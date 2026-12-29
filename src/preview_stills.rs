@@ -1395,7 +1395,7 @@ pub fn decode_pcx_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     // before the preview frame takes over.
     let (width, height, has_alpha, format) = {
         let decoded = crate::pcx::decode_with_resident(data, resident)?;
-        let image = &decoded.image;
+        let image = decoded.image();
         for pixel in 0..pixels {
             let colour = image.colour(pixel);
             let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);

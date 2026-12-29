@@ -10,18 +10,21 @@
 
 #![allow(dead_code)]
 
+use std::marker::PhantomData;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use disc_library::memory_budget::{
     apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
     ResourceMode,
 };
-use disc_library::pcx::{self, Compression, Image, PixelFormat};
+use disc_library::pcx::{self, Compression, Decoded, Image, PixelFormat};
 
 /// The width of the fixture picture.
 const WIDTH: u32 = 64;
 /// The height of the fixture picture.
 const HEIGHT: u32 = 48;
+/// The bytes the fixture picture's colour buffer holds.
+const RGB_BYTES: u64 = (WIDTH * HEIGHT * 3) as u64;
 /// The bytes the fixture picture's colour and alpha buffers hold.
 const RETAINED: u64 = (WIDTH * HEIGHT * 4) as u64;
 /// A ceiling that leaves the ledger room for the fixture picture.
@@ -73,6 +76,18 @@ impl Drop for Budget {
     fn drop(&mut self) {
         let _ = apply_shared_config(self.previous);
     }
+}
+
+/// A real PCX file without an alpha plane, written by the product's own encoder.
+fn rgb_pcx_file() -> Vec<u8> {
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let rgb = (0..pixels)
+        .flat_map(|pixel| [(pixel % 251) as u8, (pixel / 251) as u8, 0x40])
+        .collect();
+    let image = Image::new(WIDTH, HEIGHT, rgb, None).expect("the RGB fixture picture is built");
+    pcx::encode(&image, PixelFormat::Rgb24, Compression::Rle)
+        .expect("the RGB fixture picture is encoded")
+        .bytes
 }
 
 /// A real PCX file with an alpha plane, written by the product's own encoder.
@@ -143,11 +158,16 @@ fn a_copied_picture_carries_its_own_reservation() {
     let bytes = pcx_file();
     let base = shared_reserved_host_bytes();
     let decoded = pcx::decode(&bytes).expect("the picture reads back");
-    let copy = decoded.clone();
+    let copy = decoded.try_clone().expect("the copy reserves its buffers");
     assert_eq!(
         copy.retained_bytes() as u64,
         RETAINED,
         "the copy holds the same buffers"
+    );
+    assert_eq!(
+        copy.leased_bytes() as u64,
+        RETAINED,
+        "the copy holds a matching ledger reservation"
     );
     assert_eq!(
         copy.unreserved_resident_bytes(),
@@ -215,7 +235,7 @@ fn a_picture_over_the_budget_is_refused_and_stays_scoped() {
     // picture that fits is read back without trouble.
     let previous = budget(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
     let decoded = pcx::decode(&bytes).expect("the picture reads back");
-    assert_eq!(decoded.image.width, WIDTH);
+    assert_eq!(decoded.width(), WIDTH);
     drop(decoded);
     let _ = apply_shared_config(previous);
     assert_eq!(shared_reserved_host_bytes(), base);
@@ -280,4 +300,284 @@ fn the_preview_frame_takes_over_the_reservation() {
         base,
         "the preview frame's reservation goes with the frame"
     );
+}
+
+/// Decoded does not expose an infallible Clone implementation that could
+/// bypass the active R16 memory ceiling; copying must go through try_clone.
+#[test]
+fn decoded_has_no_infallible_clone_bypass() {
+    trait NotClone {
+        fn implements_clone(&self) -> bool {
+            false
+        }
+    }
+    struct CloneProbe<T>(PhantomData<T>);
+    impl<T> NotClone for CloneProbe<T> {}
+    impl<T: Clone> CloneProbe<T> {
+        fn implements_clone(&self) -> bool {
+            true
+        }
+    }
+
+    assert!(
+        CloneProbe::<Image>(PhantomData).implements_clone(),
+        "sanity check: standalone Image implements Clone"
+    );
+    assert!(
+        !CloneProbe::<Decoded>(PhantomData).implements_clone(),
+        "retained Decoded must not implement infallible Clone"
+    );
+
+    // Confirm try_clone respects Standard ceilings, allows Performance when
+    // within ceiling, and lifts software caps in YOLO while recording bytes.
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let bytes = pcx_file();
+    let base = shared_reserved_host_bytes();
+    let decoded = pcx::decode(&bytes).expect("the picture reads back");
+
+    let saved = budget(ResourceMode::Standard, Ceiling::Bytes(RETAINED));
+    assert!(
+        decoded.try_clone().is_err(),
+        "try_clone refuses when Standard ceiling cannot hold a second copy"
+    );
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + RETAINED,
+        "refused copy leaves reservation unchanged"
+    );
+
+    let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
+    let yolo_copy = decoded
+        .try_clone()
+        .expect("YOLO mode allows copying uncapped while accounting bytes");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + RETAINED * 2,
+        "YOLO copy still records its live buffers truthfully"
+    );
+    assert_eq!(yolo_copy.unreserved_resident_bytes(), 0);
+    drop(yolo_copy);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+
+    let _ = apply_shared_config(saved);
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// In-place pixel edits operate on fixed-length slices and keep the live
+/// reservation equal to the retained buffers.
+#[test]
+fn in_place_buffer_edits_stay_within_the_reservation() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let bytes = pcx_file();
+    let base = shared_reserved_host_bytes();
+    let mut decoded = pcx::decode(&bytes).expect("the picture reads back");
+
+    decoded.rgb_mut()[0] = 0xAA;
+    decoded.rgb_mut()[1] = 0xBB;
+    decoded.rgb_mut()[2] = 0xCC;
+    if let Some(alpha) = decoded.alpha_mut() {
+        alpha[0] = 0x77;
+    }
+
+    assert_eq!(decoded.colour(0), [0xAA, 0xBB, 0xCC]);
+    assert_eq!(decoded.alpha().expect("alpha plane present")[0], 0x77);
+    assert_eq!(decoded.retained_bytes() as u64, RETAINED);
+    assert_eq!(decoded.leased_bytes() as u64, RETAINED);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// Growing a retained picture by adding an alpha plane is checked against the
+/// active R16 ceiling before mutating or allocating, and clearing releases it.
+#[test]
+fn growing_alpha_plane_is_checked_against_the_memory_budget() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let bytes = rgb_pcx_file();
+    let base = shared_reserved_host_bytes();
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let mut decoded = pcx::decode(&bytes).expect("the RGB picture reads back");
+    assert_eq!(decoded.retained_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.leased_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RGB_BYTES);
+
+    // Tighten the ceiling to the exact current RGB reservation so adding an
+    // alpha plane must be refused without mutating the picture or ledger.
+    let saved = budget(ResourceMode::Standard, Ceiling::Bytes(RGB_BYTES));
+    let refused_ensure = decoded.ensure_alpha(255);
+    assert!(
+        refused_ensure.is_err(),
+        "ensure_alpha must refuse growth past the R16 ceiling"
+    );
+    assert!(decoded.alpha().is_none());
+    assert_eq!(decoded.retained_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.leased_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RGB_BYTES);
+
+    let refused_set = decoded.set_alpha(Some(vec![128; pixels]));
+    assert!(
+        refused_set.is_err(),
+        "set_alpha must refuse growth past the R16 ceiling"
+    );
+    assert!(decoded.alpha().is_none());
+    assert_eq!(decoded.retained_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.leased_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RGB_BYTES);
+
+    // Restore headroom: growth succeeds and expands the live reservation.
+    let _ = apply_shared_config(saved);
+    {
+        let alpha = decoded
+            .ensure_alpha(200)
+            .expect("ensure_alpha expands the reservation when headroom allows");
+        assert_eq!(alpha.len(), pixels);
+        assert_eq!(alpha[0], 200);
+        alpha[1] = 123;
+    }
+    assert_eq!(decoded.retained_bytes() as u64, RETAINED);
+    assert_eq!(decoded.leased_bytes() as u64, RETAINED);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+    assert_eq!(decoded.alpha().unwrap()[1], 123);
+
+    // Removing the alpha plane shrinks the reservation immediately.
+    decoded.clear_alpha();
+    assert!(decoded.alpha().is_none());
+    assert_eq!(decoded.retained_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.leased_bytes() as u64, RGB_BYTES);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RGB_BYTES);
+
+    // In YOLO mode growth stays uncapped while still recording live bytes.
+    let saved_yolo = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
+    decoded
+        .ensure_alpha(99)
+        .expect("YOLO mode allows uncapped alpha plane growth");
+    assert_eq!(decoded.retained_bytes() as u64, RETAINED);
+    assert_eq!(decoded.leased_bytes() as u64, RETAINED);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+    let _ = apply_shared_config(saved_yolo);
+
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// Replacing a retained picture's image rechecks growth against the budget and
+/// releases excess reservation when shrinking.
+#[test]
+fn replacing_retained_image_updates_the_reservation() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let bytes = pcx_file();
+    let base = shared_reserved_host_bytes();
+    let mut decoded = pcx::decode(&bytes).expect("the picture reads back");
+
+    let larger_width = WIDTH * 2;
+    let larger_pixels = (larger_width * HEIGHT) as usize;
+    let larger_bytes = (larger_pixels * 4) as u64;
+    let larger = Image::new(
+        larger_width,
+        HEIGHT,
+        vec![42u8; larger_pixels * 3],
+        Some(vec![255u8; larger_pixels]),
+    )
+    .expect("larger image builds");
+
+    // Refuse growth when ceiling only fits the original picture.
+    let saved = budget(ResourceMode::Standard, Ceiling::Bytes(RETAINED));
+    let refused = decoded.replace_image(larger.clone());
+    assert!(
+        refused.is_err(),
+        "replace_image must refuse growing past the R16 ceiling"
+    );
+    assert_eq!(decoded.width(), WIDTH);
+    assert_eq!(decoded.retained_bytes() as u64, RETAINED);
+    assert_eq!(decoded.leased_bytes() as u64, RETAINED);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+
+    // Allow growth when headroom is available.
+    let _ = apply_shared_config(saved);
+    decoded
+        .replace_image(larger)
+        .expect("replace_image expands reservation when headroom fits");
+    assert_eq!(decoded.width(), larger_width);
+    assert_eq!(decoded.retained_bytes() as u64, larger_bytes);
+    assert_eq!(decoded.leased_bytes() as u64, larger_bytes);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + larger_bytes);
+
+    // Replacing with a smaller picture immediately shrinks the reservation.
+    let smaller_bytes = (16 * 16 * 3) as u64;
+    let smaller = Image::new(16, 16, vec![7u8; smaller_bytes as usize], None)
+        .expect("smaller image builds");
+    decoded
+        .replace_image(smaller)
+        .expect("replace_image shrinks reservation");
+    assert_eq!(decoded.width(), 16);
+    assert_eq!(decoded.height(), 16);
+    assert_eq!(decoded.retained_bytes() as u64, smaller_bytes);
+    assert_eq!(decoded.leased_bytes() as u64, smaller_bytes);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + smaller_bytes);
+
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// Public construction of Decoded reserves buffers against the shared ledger
+/// and refuses over-budget or malformed images without leaking reservations.
+#[test]
+fn public_constructor_reserves_buffers_and_respects_ceiling() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(TIGHT));
+    let base = shared_reserved_host_bytes();
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let image = Image::new(
+        WIDTH,
+        HEIGHT,
+        vec![10u8; pixels * 3],
+        Some(vec![255u8; pixels]),
+    )
+    .expect("fixture image builds");
+
+    // Over-budget construction is refused cleanly.
+    let refused = Decoded::new(image.clone(), PixelFormat::Rgba32, Compression::Rle);
+    assert!(refused.is_err(), "Decoded::new refuses when over budget");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base,
+        "refused construction leaves no reservation behind"
+    );
+
+    // Roomy budget allows construction and holds a matching reservation.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let decoded = Decoded::new(image, PixelFormat::Rgba32, Compression::Rle)
+        .expect("Decoded::new succeeds within budget");
+    assert_eq!(decoded.width(), WIDTH);
+    assert_eq!(decoded.height(), HEIGHT);
+    assert_eq!(decoded.format, PixelFormat::Rgba32);
+    assert_eq!(decoded.compression, Compression::Rle);
+    assert_eq!(decoded.retained_bytes() as u64, RETAINED);
+    assert_eq!(decoded.leased_bytes() as u64, RETAINED);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+
+    // Malformed buffer dimensions are rejected without leaking a reservation.
+    let malformed = Image {
+        width: 4,
+        height: 4,
+        rgb: vec![0u8; 3],
+        alpha: None,
+    };
+    assert!(Decoded::new(malformed, PixelFormat::Rgb24, Compression::None).is_err());
+    assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
+
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
 }

@@ -960,11 +960,17 @@ pub fn import(options: &Options) -> Result<Report, String> {
         .map(reduce_rate)
         .unwrap_or(DEFAULT_RATE);
 
-    let first = read_pcx(&paths[0])?;
-    let (width, height) = (first.image.width, first.image.height);
-    let pixel_format = first.format;
-    let compression = first.compression;
-    let alpha_written = first.image.alpha.is_some();
+    let (width, height, pixel_format, compression, alpha_written) = {
+        let first = read_pcx(&paths[0])?;
+        let image = first.image();
+        (
+            image.width,
+            image.height,
+            first.format,
+            first.compression,
+            image.alpha.is_some(),
+        )
+    };
 
     let staging = staging_path(&options.output)?;
     let mut staging_guard = StagingGuard(Some(staging.clone()));
@@ -985,12 +991,13 @@ pub fn import(options: &Options) -> Result<Report, String> {
     let mut bytes_written = 0u64;
     for path in &paths {
         let decoded = read_pcx(path)?;
-        if decoded.image.width != width || decoded.image.height != height {
+        let image = decoded.image();
+        if image.width != width || image.height != height {
             return Err(format!(
                 "{OPERATION_NAME}: {}: the picture is {} x {}, the sequence is {width} x {height}",
                 path.display(),
-                decoded.image.width,
-                decoded.image.height
+                image.width,
+                image.height
             ));
         }
         if decoded.format != pixel_format {
@@ -1001,12 +1008,12 @@ pub fn import(options: &Options) -> Result<Report, String> {
                 pixel_format.name()
             ));
         }
-        let sample_len = sample_bytes(&decoded.image)?;
+        let sample_len = sample_bytes(image)?;
         // The sample buffer lives as long as the picture that filled it, so it
         // is reserved against the shared R16 memory ledger for that lifetime.
         let _sample_lease = reserve_host_memory(sample_len as u64, 0)
             .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))?;
-        let sample = source_sample(&decoded.image)?;
+        let sample = source_sample(image)?;
         writer
             .write_video_sample(&sample, true)
             .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", path.display()))?;

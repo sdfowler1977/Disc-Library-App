@@ -148,23 +148,40 @@ impl Image {
         rgb: Vec<u8>,
         alpha: Option<Vec<u8>>,
     ) -> Result<Image, String> {
-        let pixels = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| "the picture size overflows".to_owned())?;
-        if rgb.len() != pixels * 3 {
-            return Err("the picture holds a wrong number of colour samples".into());
-        }
-        if let Some(plane) = &alpha {
-            if plane.len() != pixels {
-                return Err("the picture holds a wrong number of alpha samples".into());
-            }
-        }
-        Ok(Image {
+        let image = Image {
             width,
             height,
             rgb,
             alpha,
-        })
+        };
+        image.validate_buffers()?;
+        Ok(image)
+    }
+
+    /// Verify that the colour and alpha buffers match the picture dimensions.
+    fn validate_buffers(&self) -> Result<(), String> {
+        let pixels = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .ok_or_else(|| "the picture size overflows".to_owned())?;
+        let rgb_bytes = pixels
+            .checked_mul(3)
+            .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+        if self.rgb.len() != rgb_bytes {
+            return Err("the picture holds a wrong number of colour samples".into());
+        }
+        if let Some(plane) = &self.alpha {
+            if plane.len() != pixels {
+                return Err("the picture holds a wrong number of alpha samples".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Total pixel buffer bytes this picture holds.
+    pub fn retained_bytes(&self) -> usize {
+        self.rgb
+            .len()
+            .saturating_add(self.alpha.as_ref().map_or(0, Vec::len))
     }
 
     /// The number of pixels in the picture.
@@ -197,63 +214,248 @@ pub struct Encoded {
 /// The picture holds an RAII reservation against the process-wide R16 memory
 /// ledger for as long as its colour and alpha buffers are alive, so a retained
 /// preview or sequence picture stays accounted for until it is dropped or
-/// replaced.
+/// replaced. The retained [`Image`] is private so callers cannot grow its
+/// `rgb` or `alpha` buffers past the active reservation; in-place edits use
+/// fixed-length slices and size-changing updates go through checked mutators.
+/// Copying goes through [`Decoded::try_clone`] so an over-budget copy is
+/// refused instead of bypassing the active memory ceiling.
 #[derive(Debug)]
 pub struct Decoded {
-    /// The picture the file carries.
-    pub image: Image,
     /// The format the file carried.
     pub format: PixelFormat,
     /// The storage the file carried.
     pub compression: Compression,
+    /// The picture the file carries. Declared before `memory_lease` so heap
+    /// buffers drop before the ledger reservation is released.
+    image: Image,
     /// The reservation covering the retained colour and alpha buffers.
-    memory_lease: Option<crate::memory_budget::HostMemoryLease>,
+    memory_lease: crate::memory_budget::HostMemoryLease,
 }
 
 impl Decoded {
-    /// Total pixel buffer bytes this picture currently retains.
-    pub fn retained_bytes(&self) -> usize {
-        self.image
-            .rgb
-            .len()
-            .saturating_add(self.image.alpha.as_ref().map_or(0, |plane| plane.len()))
+    /// Construct a retained decoded picture after validating its buffers and
+    /// reserving them against the active R16 memory ledger.
+    pub fn new(
+        image: Image,
+        format: PixelFormat,
+        compression: Compression,
+    ) -> Result<Decoded, String> {
+        Self::new_with_resident(image, format, compression, 0)
     }
 
-    /// Bytes this picture retains that are NOT already reserved in the shared
-    /// R16 ledger (`0` whenever the picture owns a live RAII lease).
-    pub fn unreserved_resident_bytes(&self) -> usize {
-        if self.memory_lease.is_some() {
-            0
-        } else {
-            self.retained_bytes()
+    /// Construct a retained decoded picture while accounting for `resident`
+    /// unreserved bytes already held by the caller.
+    pub fn new_with_resident(
+        image: Image,
+        format: PixelFormat,
+        compression: Compression,
+        resident: usize,
+    ) -> Result<Decoded, String> {
+        image.validate_buffers()?;
+        let lease = crate::memory_budget::reserve_host_memory(
+            image.retained_bytes() as u64,
+            resident as u64,
+        )?;
+        Ok(Decoded {
+            format,
+            compression,
+            image,
+            memory_lease: lease,
+        })
+    }
+
+    /// Read-only view of the retained picture.
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    /// The width of the retained picture in pixels.
+    pub fn width(&self) -> u32 {
+        self.image.width
+    }
+
+    /// The height of the retained picture in pixels.
+    pub fn height(&self) -> u32 {
+        self.image.height
+    }
+
+    /// Read-only view of the retained colour samples.
+    pub fn rgb(&self) -> &[u8] {
+        &self.image.rgb
+    }
+
+    /// Read-only view of the retained alpha samples, when present.
+    pub fn alpha(&self) -> Option<&[u8]> {
+        self.image.alpha.as_deref()
+    }
+
+    /// The colour of one pixel.
+    pub fn colour(&self, pixel: usize) -> [u8; 3] {
+        self.image.colour(pixel)
+    }
+
+    /// Fixed-length mutable slice of the retained colour samples.
+    ///
+    /// Samples can be updated in place without growing the buffer past its
+    /// active memory reservation.
+    pub fn rgb_mut(&mut self) -> &mut [u8] {
+        &mut self.image.rgb
+    }
+
+    /// Fixed-length mutable slice of the retained alpha samples, when present.
+    ///
+    /// Samples can be updated in place without growing the buffer past its
+    /// active memory reservation.
+    pub fn alpha_mut(&mut self) -> Option<&mut [u8]> {
+        self.image.alpha.as_deref_mut()
+    }
+
+    /// Replace the retained picture after validating its buffers and adjusting
+    /// the live memory reservation to cover the new buffer size.
+    pub fn replace_image(&mut self, image: Image) -> Result<(), String> {
+        image.validate_buffers()?;
+        let next_bytes = image.retained_bytes() as u64;
+        let current_bytes = self.memory_lease.bytes();
+        if next_bytes > current_bytes {
+            self.memory_lease.expand(next_bytes - current_bytes, 0)?;
         }
+        self.image = image;
+        if next_bytes < current_bytes {
+            self.memory_lease.shrink(next_bytes);
+        }
+        Ok(())
+    }
+
+    /// Replace the colour samples while keeping buffer dimensions and the live
+    /// memory reservation in sync.
+    pub fn set_rgb(&mut self, rgb: Vec<u8>) -> Result<(), String> {
+        let expected = self
+            .image
+            .pixels()
+            .checked_mul(3)
+            .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+        if rgb.len() != expected {
+            return Err("the picture holds a wrong number of colour samples".into());
+        }
+        let next_bytes = rgb
+            .len()
+            .saturating_add(self.image.alpha.as_ref().map_or(0, Vec::len))
+            as u64;
+        let current_bytes = self.memory_lease.bytes();
+        if next_bytes > current_bytes {
+            self.memory_lease.expand(next_bytes - current_bytes, 0)?;
+        }
+        self.image.rgb = rgb;
+        if next_bytes < current_bytes {
+            self.memory_lease.shrink(next_bytes);
+        }
+        Ok(())
+    }
+
+    /// Replace, add, or remove the alpha plane while adjusting the live memory
+    /// reservation before any growth and releasing headroom on shrink.
+    pub fn set_alpha(&mut self, alpha: Option<Vec<u8>>) -> Result<(), String> {
+        if let Some(plane) = &alpha {
+            if plane.len() != self.image.pixels() {
+                return Err("the picture holds a wrong number of alpha samples".into());
+            }
+        }
+        let next_bytes = self
+            .image
+            .rgb
+            .len()
+            .saturating_add(alpha.as_ref().map_or(0, Vec::len)) as u64;
+        let current_bytes = self.memory_lease.bytes();
+        if next_bytes > current_bytes {
+            self.memory_lease.expand(next_bytes - current_bytes, 0)?;
+        }
+        self.image.alpha = alpha;
+        if next_bytes < current_bytes {
+            self.memory_lease.shrink(next_bytes);
+        }
+        Ok(())
+    }
+
+    /// Ensure an alpha plane exists, reserving its bytes against the R16
+    /// memory ledger before allocating it, and return a fixed-length mutable
+    /// slice to the alpha samples.
+    pub fn ensure_alpha(&mut self, fill: u8) -> Result<&mut [u8], String> {
+        if self.image.alpha.is_none() {
+            let pixels = self.image.pixels();
+            let prev_bytes = self.memory_lease.bytes();
+            self.memory_lease.expand(pixels as u64, 0)?;
+            let mut plane = Vec::new();
+            if let Err(err) = plane.try_reserve_exact(pixels) {
+                self.memory_lease.shrink(prev_bytes);
+                return Err(format!("cannot allocate PCX alpha buffer: {err}"));
+            }
+            plane.resize(pixels, fill);
+            self.image.alpha = Some(plane);
+        }
+        Ok(self
+            .image
+            .alpha
+            .as_deref_mut()
+            .expect("alpha plane initialized"))
+    }
+
+    /// Remove the alpha plane (if any) and release its reserved bytes from the
+    /// live ledger reservation.
+    pub fn clear_alpha(&mut self) {
+        self.image.alpha = None;
+        self.memory_lease.shrink(self.retained_bytes() as u64);
+    }
+
+    /// Total pixel buffer bytes this picture currently retains.
+    pub fn retained_bytes(&self) -> usize {
+        self.image.retained_bytes()
+    }
+
+    /// Host bytes currently reserved in the shared R16 ledger for this picture.
+    pub fn leased_bytes(&self) -> usize {
+        usize::try_from(self.memory_lease.bytes()).unwrap_or(usize::MAX)
+    }
+
+    /// Bytes this picture retains that are NOT covered by its live R16 ledger
+    /// reservation (`0` whenever the reservation covers every retained buffer).
+    pub fn unreserved_resident_bytes(&self) -> usize {
+        self.retained_bytes().saturating_sub(self.leased_bytes())
     }
 
     /// Clone this picture, reserving its buffers against the shared R16 memory
     /// ledger before allocating, so an over-budget copy is refused instead of
     /// quietly exceeding the ceiling.
     pub fn try_clone(&self) -> Result<Decoded, String> {
-        let lease = crate::memory_budget::reserve_host_memory(self.retained_bytes() as u64, 0)?;
+        let bytes = self.retained_bytes();
+        let lease = crate::memory_budget::reserve_host_memory(
+            bytes as u64,
+            self.unreserved_resident_bytes() as u64,
+        )?;
+        let mut rgb = Vec::new();
+        rgb.try_reserve_exact(self.image.rgb.len())
+            .map_err(|e| format!("cannot allocate PCX RGB buffer: {e}"))?;
+        rgb.extend_from_slice(&self.image.rgb);
+        let alpha = match &self.image.alpha {
+            Some(plane) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(plane.len())
+                    .map_err(|e| format!("cannot allocate PCX alpha buffer: {e}"))?;
+                copy.extend_from_slice(plane);
+                Some(copy)
+            }
+            None => None,
+        };
         Ok(Decoded {
-            image: self.image.clone(),
             format: self.format,
             compression: self.compression,
-            memory_lease: Some(lease),
+            image: Image {
+                width: self.image.width,
+                height: self.image.height,
+                rgb,
+                alpha,
+            },
+            memory_lease: lease,
         })
-    }
-}
-
-impl Clone for Decoded {
-    fn clone(&self) -> Self {
-        // The copy owns a second set of buffers, so it records its own
-        // reservation rather than leaning on the original's.
-        let lease = crate::memory_budget::record_host_memory(self.retained_bytes() as u64);
-        Decoded {
-            image: self.image.clone(),
-            format: self.format,
-            compression: self.compression,
-            memory_lease: Some(lease),
-        }
     }
 }
 
@@ -664,16 +866,13 @@ pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, St
     // The scanline buffer dies with this frame, so the reservation now covers
     // only the colour and alpha buffers the picture keeps alive.
     drop(scanline);
-    let retained = image
-        .rgb
-        .len()
-        .saturating_add(image.alpha.as_ref().map_or(0, |plane| plane.len()));
+    let retained = image.retained_bytes();
     lease.shrink(retained as u64);
     Ok(Decoded {
-        image,
         format: info.format,
         compression: info.compression,
-        memory_lease: Some(lease),
+        image,
+        memory_lease: lease,
     })
 }
 
@@ -1278,13 +1477,14 @@ mod tests {
         let encoded = encode(&picture(7, 5), PixelFormat::Rgb24, Compression::Rle)
             .expect("the picture is written");
         let decoded = decode(&encoded.bytes).expect("the picture reads back");
-        let copy = decoded.clone();
+        let copy = decoded.try_clone().expect("the copy reserves its buffers");
         assert_eq!(copy.retained_bytes(), decoded.retained_bytes());
+        assert_eq!(copy.leased_bytes(), decoded.leased_bytes());
         assert_eq!(
             copy.unreserved_resident_bytes(),
             0,
             "the copy's buffers are reserved in their own right"
         );
-        assert_eq!(copy.image.rgb, decoded.image.rgb);
+        assert_eq!(copy.rgb(), decoded.rgb());
     }
 }

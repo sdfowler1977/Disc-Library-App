@@ -309,17 +309,15 @@ fn the_command_line_writes_a_pcx_sequence() {
         let decoded = read_pcx(&output.join(name));
         assert_eq!(decoded.format, PixelFormat::Rgba32, "the picture {name} is a 32 bit picture");
         assert_eq!(decoded.compression, Compression::Rle, "the picture {name} is run length coded");
-        assert_eq!(decoded.image.width, WIDTH, "the picture {name} keeps its width");
-        assert_eq!(decoded.image.height, HEIGHT, "the picture {name} keeps its height");
+        assert_eq!(decoded.width(), WIDTH, "the picture {name} keeps its width");
+        assert_eq!(decoded.height(), HEIGHT, "the picture {name} keeps its height");
         let alpha = decoded
-            .image
-            .alpha
-            .as_ref()
+            .alpha()
             .unwrap_or_else(|| panic!("the picture {name} carries its alpha plane"));
         for pixel in 0..PIXELS {
             let x = (pixel % WIDTH as usize) as u32;
             assert_eq!(
-                decoded.image.rgb[pixel * 3..pixel * 3 + 3],
+                decoded.rgb()[pixel * 3..pixel * 3 + 3],
                 expected_rgb(),
                 "the picture {name} pixel {pixel} keeps its colour"
             );
@@ -389,11 +387,11 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
             );
 
             let decoded = read_pcx(&path);
-            assert_eq!(decoded.image.width, WIDTH);
-            assert_eq!(decoded.image.height, HEIGHT);
+            assert_eq!(decoded.width(), WIDTH);
+            assert_eq!(decoded.height(), HEIGHT);
             for pixel in 0..PIXELS {
                 assert_eq!(
-                    decoded.image.rgb[pixel * 3..pixel * 3 + 3],
+                    decoded.rgb()[pixel * 3..pixel * 3 + 3],
                     expected_rgb(),
                     "the {format} picture pixel {pixel} keeps its colour"
                 );
@@ -402,11 +400,11 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
             // report says so.
             if format == "rgba32" {
                 assert_eq!(answer["alpha_written"], json!(true), "{answer}");
-                assert!(decoded.image.alpha.is_some(), "the {format} picture carries its alpha");
+                assert!(decoded.alpha().is_some(), "the {format} picture carries its alpha");
             } else {
                 assert_eq!(answer["alpha_written"], json!(false), "{answer}");
                 assert!(
-                    decoded.image.alpha.is_none(),
+                    decoded.alpha().is_none(),
                     "the {format} picture carries no alpha plane"
                 );
             }
@@ -434,9 +432,7 @@ fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     assert_eq!(answer["alpha_written"], json!(true));
     let decoded = read_pcx(&kept.join("frame0001.pcx"));
     let alpha = decoded
-        .image
-        .alpha
-        .as_ref()
+        .alpha()
         .expect("the picture carries its alpha plane");
     for pixel in 0..PIXELS {
         let x = (pixel % WIDTH as usize) as u32;
@@ -456,11 +452,11 @@ fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     assert_eq!(answer["alpha_written"], json!(false));
     let decoded = read_pcx(&dropped.join("frame0001.pcx"));
     assert!(
-        decoded.image.alpha.is_none(),
+        decoded.alpha().is_none(),
         "the picture carries no alpha plane"
     );
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 
     // The caller may ask for the alpha channel to be dropped.
@@ -475,16 +471,14 @@ fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     assert_eq!(answer["alpha_written"], json!(false));
     let decoded = read_pcx(&discarded.join("frame0001.pcx"));
     let alpha = decoded
-        .image
-        .alpha
-        .as_ref()
+        .alpha()
         .expect("the 32 bit picture carries an alpha plane");
     assert!(
         alpha.iter().all(|sample| *sample == 255),
         "the dropped alpha channel is written as opaque"
     );
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
 
@@ -512,7 +506,7 @@ fn the_frame_range_picks_the_pictures_the_caller_names() {
     let names = written_names(&answer);
     assert_eq!(names, vec!["frame0001.pcx"]);
     let decoded = read_pcx(&output.join(&names[0]));
-    let alpha = decoded.image.alpha.expect("the picture carries its alpha");
+    let alpha = decoded.alpha().expect("the picture carries its alpha");
     for pixel in 0..PIXELS {
         let x = (pixel % WIDTH as usize) as u32;
         assert_eq!(
@@ -572,8 +566,8 @@ fn another_rate_writes_the_pictures_the_rate_holds() {
     // The half rate holds the first and the last picture of the source.
     let first = read_pcx(&output.join(&names[0]));
     let last = read_pcx(&output.join(&names[1]));
-    let first_alpha = first.image.alpha.expect("the picture carries its alpha");
-    let last_alpha = last.image.alpha.expect("the picture carries its alpha");
+    let first_alpha = first.alpha().expect("the picture carries its alpha");
+    let last_alpha = last.alpha().expect("the picture carries its alpha");
     for pixel in 0..PIXELS {
         let x = (pixel % WIDTH as usize) as u32;
         assert_eq!(
@@ -784,7 +778,7 @@ fn a_saved_setting_names_the_choice() {
     let decoded = read_pcx(&output.join("frame0001.pcx"));
     assert_eq!(decoded.format, PixelFormat::Palette8);
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
 
@@ -853,15 +847,15 @@ fn the_import_reads_the_pictures_back() {
     for (frame, name) in written_names(&answer).iter().enumerate() {
         let before = read_pcx(&sequence.join(name));
         let after = read_pcx(&again.join(name));
-        assert_eq!(before.image.width, after.image.width);
-        assert_eq!(before.image.height, after.image.height);
-        let before_alpha = before.image.alpha.expect("the picture carries its alpha");
-        let after_alpha = after.image.alpha.expect("the picture carries its alpha");
+        assert_eq!(before.width(), after.width());
+        assert_eq!(before.height(), after.height());
+        let before_alpha = before.alpha().expect("the picture carries its alpha");
+        let after_alpha = after.alpha().expect("the picture carries its alpha");
         for pixel in 0..PIXELS {
             let x = (pixel % WIDTH as usize) as u32;
             assert_eq!(
-                after.image.rgb[pixel * 3..pixel * 3 + 3],
-                before.image.rgb[pixel * 3..pixel * 3 + 3],
+                after.rgb()[pixel * 3..pixel * 3 + 3],
+                before.rgb()[pixel * 3..pixel * 3 + 3],
                 "the picture {name} pixel {pixel} keeps its colour through the import"
             );
             assert_eq!(
@@ -1378,14 +1372,14 @@ fn the_served_surface_writes_the_sequence() {
     names.sort();
     assert_eq!(names, vec!["served01.pcx", "served02.pcx", "served03.pcx"]);
     let decoded = read_pcx(&output.join("served01.pcx"));
-    assert_eq!(decoded.image.width, WIDTH);
-    assert_eq!(decoded.image.height, HEIGHT);
+    assert_eq!(decoded.width(), WIDTH);
+    assert_eq!(decoded.height(), HEIGHT);
     assert!(
-        decoded.image.alpha.is_some(),
+        decoded.alpha().is_some(),
         "the served picture carries its alpha plane"
     );
     for pixel in 0..PIXELS {
-        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+        assert_eq!(decoded.rgb()[pixel * 3..pixel * 3 + 3], expected_rgb());
     }
 }
 
@@ -2070,7 +2064,7 @@ fn the_import_keeps_the_pictures_inside_the_memory_budget() {
 
     // The pictures that were read back hold the colours they were written with.
     let picture = read_pcx(&sequence.join("frame0001.pcx"));
-    assert_eq!(picture.image.width, WIDTH);
-    assert_eq!(picture.image.height, HEIGHT);
-    assert_eq!(&picture.image.rgb[0..3], &[10, 20, 30]);
+    assert_eq!(picture.width(), WIDTH);
+    assert_eq!(picture.height(), HEIGHT);
+    assert_eq!(&picture.rgb()[0..3], &[10, 20, 30]);
 }

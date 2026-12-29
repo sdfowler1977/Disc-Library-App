@@ -32498,16 +32498,16 @@ mod operation_tests {
 
         let bytes = std::fs::read(output.join("frame0001.pcx")).unwrap();
         let decoded = disc_library::pcx::decode(&bytes).unwrap();
-        assert_eq!(decoded.image.width, 8);
-        assert_eq!(decoded.image.height, 4);
+        assert_eq!(decoded.width(), 8);
+        assert_eq!(decoded.height(), 4);
         assert!(
-            decoded.image.alpha.is_some(),
+            decoded.alpha().is_some(),
             "the written picture carries its alpha plane"
         );
         let red = ((24_000u32 * 255 + 32768) / 65535) as u8;
         for pixel in 0..32usize {
             assert_eq!(
-                decoded.image.rgb[pixel * 3],
+                decoded.rgb()[pixel * 3],
                 red,
                 "the written picture keeps the colour of the source"
             );
