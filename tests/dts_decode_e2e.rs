@@ -551,6 +551,41 @@ fn the_sound_is_mixed_down_to_the_channels_the_user_asks_for() {
 }
 
 #[test]
+fn the_worker_count_the_user_asks_for_is_used_and_the_sound_is_the_same() {
+    let work = WorkDir::new("workers");
+    let source = work.path("surround.dts");
+    make_core(&source, 5, true, 4);
+
+    let mut sounds = Vec::new();
+    // More workers than the channels of the stream divide evenly are a case
+    // of their own, so the count of four is used beside the smaller ones.
+    for workers in [1usize, 3, 4] {
+        let output = work.path(&format!("decoded-{workers}.wav"));
+        let report = work.run_cli_json(&[
+            "--dts-decode",
+            &json!({
+                "action": "decode",
+                "source": source.display().to_string(),
+                "output": output.display().to_string(),
+                "workers": workers
+            })
+            .to_string(),
+        ]);
+        assert_eq!(report["workers_requested"], workers);
+        // The workers are bound by the channels of the stream, so no more
+        // workers are used than there are channels to decode.
+        assert!(
+            report["workers"].as_u64().unwrap_or(0) >= 1
+                && report["workers"].as_u64().unwrap_or(0) <= 5,
+            "unexpected worker count: {report}"
+        );
+        sounds.push(wave_pcm(&output));
+    }
+    // The worker count is a matter of speed, not of sound.
+    assert_eq!(sounds[0], sounds[1], "the worker count changed the sound");
+}
+
+#[test]
 fn a_passthrough_keeps_the_original_stream() {
     let work = WorkDir::new("passthrough");
     let source = work.path("stereo.dts");

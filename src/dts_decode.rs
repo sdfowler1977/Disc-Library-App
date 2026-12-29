@@ -19,7 +19,14 @@ type R<T> = Result<T, String>;
 pub const ACTIONS: [&str; 3] = ["status", "inspect", "decode"];
 
 /// The fields the operation understands.
-pub const ALLOWED_FIELDS: [&str; 5] = ["action", "channels", "mode", "output", "source"];
+pub const ALLOWED_FIELDS: [&str; 6] = [
+    "action",
+    "channels",
+    "mode",
+    "output",
+    "source",
+    "workers",
+];
 
 /// How the operation treats the stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +64,9 @@ pub struct DtsDecodeConfig {
     /// The number of channels the decoded sound carries.  Zero keeps the
     /// arrangement of the stream.
     pub channels: usize,
+    /// The number of workers that reconstruct the channels of the stream.
+    /// Zero leaves the choice to the resource policy of the host.
+    pub workers: usize,
 }
 
 impl Default for DtsDecodeConfig {
@@ -64,6 +74,7 @@ impl Default for DtsDecodeConfig {
         Self {
             mode: DtsMode::Decode,
             channels: 0,
+            workers: 0,
         }
     }
 }
@@ -92,6 +103,13 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
         if !(0..=8).contains(&channels) {
             return Err(format!(
                 "invalid dts_decode channels '{channels}' (expected 0 to 8)"
+            ));
+        }
+    }
+    if let Some(workers) = fields.get("workers").and_then(Value::as_i64) {
+        if workers < 0 {
+            return Err(format!(
+                "invalid dts_decode workers '{workers}' (expected 0 or more)"
             ));
         }
     }
@@ -145,6 +163,11 @@ pub fn operation(request: &Value, config: &DtsDecodeConfig) -> R<Value> {
         .and_then(Value::as_i64)
         .map(|value| value.max(0) as usize)
         .unwrap_or(config.channels);
+    let workers = fields
+        .get("workers")
+        .and_then(Value::as_i64)
+        .map(|value| value.max(0) as usize)
+        .unwrap_or(config.workers);
     match action {
         "status" => Ok(status()),
         "inspect" => {
@@ -154,7 +177,7 @@ pub fn operation(request: &Value, config: &DtsDecodeConfig) -> R<Value> {
         "decode" => {
             let source = Path::new(require_path_field(fields, "source")?);
             let output = Path::new(require_path_field(fields, "output")?);
-            decode(source, output, mode, channels)
+            decode(source, output, mode, channels, workers)
         }
         _ => unreachable!("the action is checked above"),
     }
@@ -242,6 +265,7 @@ fn decode(
     output: &Path,
     mode: DtsMode,
     channels: usize,
+    workers: usize,
 ) -> R<Value> {
     let data = std::fs::read(source)
         .map_err(|error| format!("The source cannot be read: {error}"))?;
@@ -258,7 +282,7 @@ fn decode(
             "note": "The stream was passed through unchanged",
         }));
     }
-    let pcm = dts::decode_pcm(&data)?;
+    let pcm = dts::decode_pcm_with_workers(&data, workers)?;
     let speakers = pcm.wave_speakers();
     let pcm = pcm.into_wave();
     let planes = dts::downmix(&pcm.planes, &speakers, channels)?;
@@ -298,6 +322,8 @@ fn decode(
         "extension_crc": info.extension_header.map(|header| header.crc_ok),
         "core_crc": info.core_crc,
         "truncated_bytes": info.truncated_bytes,
+        "workers_requested": workers,
+        "workers": dts::resolve_workers(workers, info.channels),
         "note": extension_note(&info),
     }))
 }

@@ -32,9 +32,6 @@ const MINIMUM_FRAME_BYTES: usize = 96;
 /// The number of subband samples of one subframe.
 const PCM_BLOCK_SAMPLES: u32 = 32;
 
-/// The largest number of workers the reconstruction of the channels uses.
-const MAX_WORKERS: usize = 8;
-
 /// The number of subbands of the synthesis filter bank.
 pub(crate) const SUBBANDS: usize = 32;
 
@@ -1791,8 +1788,18 @@ pub fn split_syncframes(buffer: &[u8]) -> DtsSyncFrames {
 }
 
 /// Decode a DTS core elementary stream into sound.
+///
+/// The channels are reconstructed with the number of workers the resource
+/// policy of the host allows.
 pub fn decode_pcm(stream: &[u8]) -> Result<DtsPcm, String> {
-    let mut decoder = DtsStreamDecoder::new();
+    decode_pcm_with_workers(stream, 0)
+}
+
+/// Decode a DTS core elementary stream into sound with a number of workers.
+///
+/// A count of zero leaves the choice to the resource policy of the host.
+pub fn decode_pcm_with_workers(stream: &[u8], requested: usize) -> Result<DtsPcm, String> {
+    let mut decoder = DtsStreamDecoder::with_workers(requested);
     decoder.decode_chunk_planes(stream)?;
     let mut planes = decoder.collect_planes();
     if !decoder.lfe_plane.is_empty() {
@@ -1828,19 +1835,23 @@ struct ChannelWorkers {
     handles: Vec<JoinHandle<()>>,
     /// The number of channels of the stream.
     channels: usize,
+    /// The number of workers that reconstruct the channels.
+    workers: usize,
 }
 
 impl ChannelWorkers {
     /// Start the workers that reconstruct the channels of a stream.
-    fn new(channels: usize) -> Result<Self, String> {
-        let workers = worker_count(channels);
-        let per_worker = channels.div_ceil(workers);
+    fn new(channels: usize, requested: usize) -> Result<Self, String> {
+        let workers = resolve_workers(requested, channels);
         let mut senders = Vec::with_capacity(workers);
         let mut handles = Vec::with_capacity(workers);
         for index in 0..workers {
             let (sender, messages) = std::sync::mpsc::sync_channel::<WorkerMessage>(2);
-            let first = index * per_worker;
-            let count = ((index + 1) * per_worker).min(channels) - first;
+            // The channels are shared out over the workers, so that every
+            // worker holds a block of the channels of the stream.
+            let first = index * channels / workers;
+            let end = (index + 1) * channels / workers;
+            let count = end - first;
             let handle = std::thread::Builder::new()
                 .name(format!("dts-channel-{index}"))
                 .spawn(move || run_worker(messages, first, count))
@@ -1852,6 +1863,7 @@ impl ChannelWorkers {
             senders,
             handles,
             channels,
+            workers,
         })
     }
 
@@ -1894,9 +1906,18 @@ impl Drop for ChannelWorkers {
 }
 
 /// The number of workers that reconstruct the channels of a stream.
-fn worker_count(channels: usize) -> usize {
-    let available = std::thread::available_parallelism().map_or(1, |value| value.get());
-    available.clamp(1, MAX_WORKERS).min(channels.max(1))
+///
+/// The count follows the compute topology of the pipeline: a count the
+/// caller names is honored as the topology does, and a count of zero follows
+/// the resource policy of the host, where the YOLO policy uses every core.
+/// The parallelism of a core stream is bounded by its channels, because the
+/// filter bank of a channel reaches back over the samples of the last frame.
+pub fn resolve_workers(requested: usize, channels: usize) -> usize {
+    // The topology of the pipeline carries the resource mode of the host, so
+    // the path is taken through the library itself: the module travels into
+    // harnesses that compile it beside the library.
+    let topology = disc_library::media_pipeline::active_topology(false);
+    topology.resolve_workers(requested, channels.max(1))
 }
 
 /// Reconstruct the channels of the frames that a worker receives.
@@ -1956,6 +1977,9 @@ pub struct DtsStreamDecoder {
     has_lfe: Option<bool>,
     /// The number of bytes that were read from the stream.
     bytes_consumed: u64,
+    /// The number of workers the caller asked for, where zero leaves the
+    /// choice to the resource policy of the host.
+    requested_workers: usize,
 }
 
 impl Default for DtsStreamDecoder {
@@ -1966,6 +1990,13 @@ impl Default for DtsStreamDecoder {
 
 impl DtsStreamDecoder {
     pub fn new() -> Self {
+        Self::with_workers(0)
+    }
+
+    /// A decoder that reconstructs the channels with a number of workers.
+    ///
+    /// A count of zero leaves the choice to the resource policy of the host.
+    pub fn with_workers(requested: usize) -> Self {
         Self {
             pending: Vec::new(),
             workers: None,
@@ -1977,7 +2008,17 @@ impl DtsStreamDecoder {
             amode: None,
             has_lfe: None,
             bytes_consumed: 0,
+            requested_workers: requested,
         }
+    }
+
+    /// The number of workers that reconstruct the channels of the stream.
+    ///
+    /// The count is known once the first frame of the stream was read.
+    pub fn workers(&self) -> usize {
+        self.workers
+            .as_ref()
+            .map_or(0, |workers| workers.workers)
     }
 
     pub fn sample_rate(&self) -> Option<u32> {
@@ -2058,7 +2099,7 @@ impl DtsStreamDecoder {
                 self.channels = Some(coding.channels + usize::from(header.lff > 0));
                 self.amode = Some(header.amode);
                 self.has_lfe = Some(header.lff > 0);
-                self.workers = Some(ChannelWorkers::new(coding.channels)?);
+                self.workers = Some(ChannelWorkers::new(coding.channels, self.requested_workers)?);
             }
             let sound = dequantize_frame(
                 &mut reader,

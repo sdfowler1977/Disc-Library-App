@@ -8766,7 +8766,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if name == "dts_decode" {
         // The saved preferences of the decoder fill the request fields the
         // caller omits; a field the request names itself is left alone.
-        for (field, key) in [("mode", "dts.mode"), ("channels", "dts.channels")] {
+        for (field, key) in [
+            ("mode", "dts.mode"),
+            ("channels", "dts.channels"),
+            ("workers", "dts.workers"),
+        ] {
             if explicit.contains_key(field) {
                 continue;
             }
@@ -8774,7 +8778,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if origin == Origin::BuiltInDefault {
                 continue;
             }
-            if field == "channels" && saved.as_int() == Some(0) {
+            if matches!(field, "channels" | "workers") && saved.as_int() == Some(0) {
                 continue;
             }
             fields.insert(field.into(), saved.to_json());
@@ -10660,6 +10664,7 @@ fn run_operation_inner(
             crate::dlna::validate_request(action, &fields)?;
             crate::dlna::operation(&x)
         }
+        crate::bonus_extras::OPERATION => crate::bonus_extras::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the
@@ -11639,6 +11644,9 @@ fn dts_decode_operation(input: &Value) -> R<Value> {
     }
     if let Ok(channels) = settings.get_int("dts.channels") {
         cfg.channels = channels.max(0) as usize;
+    }
+    if let Ok(workers) = settings.get_int("dts.workers") {
+        cfg.workers = workers.max(0) as usize;
     }
     crate::dts_decode::operation(input, &cfg)
 }

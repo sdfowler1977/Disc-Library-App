@@ -3142,6 +3142,16 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             1,
         ),
+        descriptor(
+            "dts.workers",
+            "DTS decode workers (0 follows the resource policy of the host)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
         // The voice: the suppressor, the de-esser and the loudness ride.
         descriptor(
             "audio.voice_preset",
@@ -6386,6 +6396,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "bonus_extras",
+        "Find trailers, featurettes, behind-the-scenes, deleted scenes, interviews and bonus-disc titles, then save them beside the movie (action, source, output, movie, titles, folder, name_template, container, height, replace)",
+        "{}",
+    ),
+    (
         "chroma_key",
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",
@@ -6877,7 +6892,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "dts_decode",
         "DTS Coherent Acoustics core decoder (status, inspect, decode) for a bare DTS core stream; the core is decoded to a wave file and the extension substreams of DTS-HD and of DTS-ES are reported but not reconstructed",
-        r#"{"action":"status","source":"","output":"","mode":"decode","channels":0}"#,
+        r#"{"action":"status","source":"","output":"","mode":"decode","channels":0,"workers":0}"#,
     ),
     (
         "disc_mastering",
@@ -12647,6 +12662,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "standard", "performance", "yolo"],
         ),
         (
+            "disc.bonus_extras_policy",
+            "Bonus extras handling (Auto-save, Review before saving, Skip extras)",
+            "review",
+            &["auto", "review", "skip"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -13114,6 +13135,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
+        (
+            "disc.bonus_extras_folder",
+            "Folder for saved bonus extras (empty keeps them beside the movie)",
+            "",
+        ),
+        (
+            "disc.bonus_extras_name_template",
+            "Bonus extras file name template ({movie}, {kind})",
+            "{movie} - {kind}",
+        ),
         (
             "disc.aacs_keydb_path",
             "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",

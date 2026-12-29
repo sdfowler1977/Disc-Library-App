@@ -1,6 +1,6 @@
 // Explicit bonus-volume labels are a hint. Confirm an extras-style
 // layout and no single main feature before skipping unattended imports.
-fn bonus_label(label: &str) -> bool {
+pub(crate) fn bonus_label(label: &str) -> bool {
     let label = label.to_ascii_uppercase();
     let parts: Vec<_> = label
         .split(|c: char| !c.is_ascii_alphanumeric())
