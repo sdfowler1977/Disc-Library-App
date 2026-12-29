@@ -19,7 +19,6 @@ fn properties(name: &str, props: &mut Value) {
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
-            props["profile"]["minLength"] = json!(1);
             props["source"]["minLength"] = json!(1);
         }
         "target_quality_encoding" => {

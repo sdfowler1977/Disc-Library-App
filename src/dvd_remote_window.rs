@@ -452,9 +452,6 @@ impl RemoteSession {
         report: &Value,
         frame: Option<&crate::dvd_remote::DecodedFrame>,
     ) {
-        if self.last_report["profile"] != report["profile"] {
-            return;
-        }
         self.last_report = report.clone();
         self.last_frame = frame.cloned();
         self.remote.render_report(report, frame);
@@ -467,10 +464,6 @@ impl RemoteSession {
     /// Returns `Ok(None)` when the user cancels/closes the window.
     pub fn step(&mut self) -> R<Option<bool>> {
         let mut changed = false;
-        if self.last_report["profile"] != crate::watch_state::active_profile(&self.data_dir)? {
-            self.audio_sink.pause_and_flush();
-            return Ok(None);
-        }
         while let Some(action) = self.remote.poll() {
             if action == Cancel {
                 self.audio_sink.pause_and_flush();
@@ -533,7 +526,6 @@ impl RemoteSession {
         self.last_checkpoint = Instant::now();
         if self.last_report["in_title"] == true && self.last_report["paused"] == false
             && self.last_report["playback"]["media_backed"] == true
-            && self.last_report["profile"] == crate::watch_state::active_profile(&self.data_dir)?
         {
             let report = crate::dvd_remote::operation_in(
                 &json!({"source": self.source, "action": "status"}), &self.data_dir,

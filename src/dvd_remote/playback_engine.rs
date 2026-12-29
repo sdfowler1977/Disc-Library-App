@@ -1252,7 +1252,7 @@ impl LivePlayer {
     }
 }
 
-type RegistryKey = (PathBuf, PathBuf, String);
+type RegistryKey = (PathBuf, PathBuf);
 
 struct RegistryEntry {
     module_name: String,
@@ -1264,10 +1264,10 @@ fn registry() -> &'static Mutex<BTreeMap<RegistryKey, RegistryEntry>> {
     ENGINES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn canonical_key(dir: &Path, source: &Path, viewer: &str) -> RegistryKey {
+fn canonical_key(dir: &Path, source: &Path) -> RegistryKey {
     let d = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let s = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    (d, s, viewer.into())
+    (d, s)
 }
 
 fn player_module_name(key: &RegistryKey) -> String {
@@ -1275,8 +1275,6 @@ fn player_module_name(key: &RegistryKey) -> String {
     hasher.update(key.0.to_string_lossy().as_bytes());
     hasher.update([0u8]);
     hasher.update(key.1.to_string_lossy().as_bytes());
-    hasher.update([0u8]);
-    hasher.update(key.2.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
@@ -1307,12 +1305,7 @@ pub(crate) fn active_player_count() -> usize {
 /// Unload one cached disc playback engine on demand, immediately releasing its
 /// decoded RGBA frames and residency ledger slot (R16).
 pub fn unload_player(dir: &Path, source: &Path) -> bool {
-    let Ok(viewer) = crate::watch_state::active_profile(dir) else { return false };
-    unload_viewer(dir, source, &viewer)
-}
-
-pub(super) fn unload_viewer(dir: &Path, source: &Path, viewer: &str) -> bool {
-    let key = canonical_key(dir, source, viewer);
+    let key = canonical_key(dir, source);
     let removed = {
         let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&key)
@@ -1322,20 +1315,6 @@ pub(super) fn unload_viewer(dir: &Path, source: &Path, viewer: &str) -> bool {
         true
     } else {
         false
-    }
-}
-
-/// Do not let a cached monotonic clock continue counting time while another
-/// viewer is using this library. Navigation and position remain on disk.
-pub(crate) fn release_viewer(dir: &Path, viewer: &str) {
-    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
-    let removed: Vec<_> = {
-        let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<_> = map.keys().filter(|k| k.0 == dir && k.2 == viewer).cloned().collect();
-        keys.iter().filter_map(|key| map.remove(key)).collect()
-    };
-    for entry in removed {
-        memory_budget::unload_shared(&entry.module_name);
     }
 }
 
@@ -1355,8 +1334,8 @@ pub fn unload_all_players() -> usize {
     count
 }
 
-fn get_or_create_player(dir: &Path, medium: &DiscMedium, viewer: &str) -> Arc<Mutex<LivePlayer>> {
-    let key = canonical_key(dir, medium.source(), viewer);
+fn get_or_create_player(dir: &Path, medium: &DiscMedium) -> Arc<Mutex<LivePlayer>> {
+    let key = canonical_key(dir, medium.source());
     let module_name = player_module_name(&key);
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(key).or_insert_with(|| RegistryEntry {
@@ -1373,7 +1352,7 @@ fn get_or_create_player(dir: &Path, medium: &DiscMedium, viewer: &str) -> Arc<Mu
 
 /// Read the latest live decoded RGBA frame and telemetry for a disc session, if active.
 pub fn live_frame(dir: &Path, source: &Path) -> Option<(DecodedFrame, Value)> {
-    let key = canonical_key(dir, source, &crate::watch_state::active_profile(dir).ok()?);
+    let key = canonical_key(dir, source);
     let player = {
         let map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key).map(|e| e.player.clone())
@@ -1389,8 +1368,7 @@ pub fn live_frame(dir: &Path, source: &Path) -> Option<(DecodedFrame, Value)> {
 /// Drain any newly decoded PCM audio chunks queued for real-time OS playback
 /// from the active disc session.
 pub fn drain_live_audio(dir: &Path, source: &Path) -> Vec<DecodedAudioChunk> {
-    let Ok(viewer) = crate::watch_state::active_profile(dir) else { return Vec::new() };
-    let key = canonical_key(dir, source, &viewer);
+    let key = canonical_key(dir, source);
     let Some(player) = ({
         let map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key).map(|e| e.player.clone())
@@ -1412,7 +1390,6 @@ pub fn drain_live_audio(dir: &Path, source: &Path) -> Vec<DecodedAudioChunk> {
 
 /// Inputs describing the exact playback target after a remote command or status poll.
 pub(crate) struct PlaybackRequest<'a> {
-    pub(crate) viewer: &'a str,
     pub(crate) medium: &'a DiscMedium,
     pub(crate) format: &'static str,
     pub(crate) in_title: bool,
@@ -1448,7 +1425,7 @@ pub(crate) fn sync_live_playback(
     dir: &Path,
     req: PlaybackRequest<'_>,
 ) -> Result<(u64, PlaybackSnapshot, Option<DecodedFrame>), String> {
-    let player = get_or_create_player(dir, req.medium, req.viewer);
+    let player = get_or_create_player(dir, req.medium);
     let mut guard = player.lock().unwrap_or_else(|e| e.into_inner());
 
     let new_key = StreamKey {

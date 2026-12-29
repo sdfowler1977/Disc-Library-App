@@ -79,7 +79,7 @@ impl Drop for Library {
 }
 
 #[test]
-fn files_profiles_catalog_and_threshold_survive_restarts() {
+fn files_catalog_clear_and_threshold_survive_restarts_without_viewer_records() {
     let lib = Library::new("files");
     let path = lib.movie("First.mov");
     let other = lib.movie("Second.mov");
@@ -96,7 +96,9 @@ fn files_profiles_catalog_and_threshold_survive_restarts() {
     let first = lib.watch("update", json!({"source":path,"position_ms":835}));
     assert_eq!(first["item"]["duration_ms"], 2000);
     assert_eq!(first["item"]["watched"], false);
-    assert!(first["item"]["last_watched_ms"].as_u64().unwrap() > 0);
+    assert!(first.get("profile").is_none());
+    assert!(first.get("active_profile").is_none());
+    assert!(first["item"].get("last_watched_ms").is_none());
     lib.watch("update", json!({"source":other,"position_ms":420}));
     let list = lib.watch("continue", json!({}));
     assert_eq!(list["items"][0]["source"], json!(other));
@@ -120,29 +122,38 @@ fn files_profiles_catalog_and_threshold_survive_restarts() {
             .contains(&first["item"]),
         "{catalog}"
     );
-    lib.watch("select", json!({"profile":"Evening"}));
-    assert_eq!(
-        lib.watch("profiles", json!({}))["profiles"],
-        json!(["Default", "Evening"])
+    // Persisted watch-state.json must never contain a named viewer map or identifying fields.
+    let persisted = fs::read_to_string(lib.0.join("watch-state.json")).unwrap();
+    for forbidden in [
+        "profiles",
+        "active_profile",
+        "\"active\"",
+        "\"profile\"",
+        "viewer",
+        "last_watched_ms",
+    ] {
+        assert!(!persisted.contains(forbidden), "unexpected {forbidden} in {persisted}");
+    }
+    // Named viewer actions and profile parameters must be rejected.
+    lib.run(
+        &["--watch-state", "select", r#"{"profile":"Evening"}"#],
+        false,
     );
-    assert_eq!(lib.watch("continue", json!({}))["items"], json!([]));
-    assert_eq!(
-        lib.watch("status", item.clone())["item"]["last_watched_ms"],
-        Value::Null
+    lib.run(&["--watch-state", "profiles", "{}"], false);
+    lib.run(
+        &["--watch-state", "continue", r#"{"profile":"Default"}"#],
+        false,
     );
     let done = lib.watch("update", json!({"source":path,"position_ms":1500}));
     assert_eq!(done["item"]["watched"], true);
     assert_eq!(lib.watch("resume", item.clone())["start_ms"], 0);
-    assert_eq!(lib.watch("continue", json!({}))["items"], json!([]));
+    let cont_after_done = lib.watch("continue", json!({}));
+    assert_eq!(cont_after_done["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cont_after_done["items"][0]["source"], json!(other));
     let reset = lib.watch("unwatched", item.clone());
     assert_eq!(reset["item"]["position_ms"], 0);
     assert_eq!(reset["item"]["watched"], false);
-    assert_eq!(
-        reset["item"]["last_watched_ms"],
-        done["item"]["last_watched_ms"]
-    );
     assert_eq!(lib.watch("watched", item.clone())["item"]["watched"], true);
-    lib.watch("select", json!({"profile":"Default"}));
     lib.run(
         &[
             "--watch-state",
@@ -155,7 +166,18 @@ fn files_profiles_catalog_and_threshold_survive_restarts() {
         &["--watch-state", "resume", r#"{"source":"missing.mov"}"#],
         false,
     );
-    assert_eq!(lib.watch("status", item)["item"], first["item"]);
+    // Clear one item and confirm the other remains, then clear all.
+    let cleared_one = lib.watch("clear", json!({"source":path}));
+    assert_eq!(cleared_one["cleared"], 1);
+    assert_eq!(cleared_one["remaining"], 1);
+    let remaining = lib.watch("continue", json!({}));
+    assert_eq!(remaining["items"].as_array().unwrap().len(), 1);
+    assert_eq!(remaining["items"][0]["source"], json!(other));
+    let cleared_all = lib.watch("clear", json!({}));
+    assert_eq!(cleared_all["cleared"], 1);
+    assert_eq!(cleared_all["remaining"], 0);
+    assert_eq!(lib.watch("continue", json!({}))["items"], json!([]));
+    assert_eq!(lib.watch("history", json!({}))["items"], json!([]));
     assert_eq!(fs::read(&path).unwrap(), before);
 }
 
@@ -176,12 +198,7 @@ fn served_watch_state_scopes_failures_and_reopens_saved_media() {
         descriptor["inputSchema"]["properties"]["threshold_percent"]["maximum"],
         100
     );
-    tool_call(
-        port,
-        &key,
-        "watch_state",
-        json!({"action":"select","profile":"Room"}),
-    );
+    assert!(descriptor["inputSchema"]["properties"].get("profile").is_none());
     let good = tool_call(
         port,
         &key,
@@ -189,6 +206,7 @@ fn served_watch_state_scopes_failures_and_reopens_saved_media() {
         json!({"input":{"action":"update","source":source,"position_ms":750}}),
     );
     assert_eq!(good["resume_ms"], 750);
+    assert!(good.get("profile").is_none());
     let connection = lib.0.join("connection");
     fs::write(&connection, format!("127.0.0.1:{port}\n{key}\n")).unwrap();
     let studio: Value = serde_json::from_str(&lib.run(
@@ -204,7 +222,9 @@ fn served_watch_state_scopes_failures_and_reopens_saved_media() {
     assert_eq!(studio["items"][0], good["item"]);
     for arguments in [
         json!({"action":"update","source":source,"position_ms":3000}),
-        json!({"action":"select","profile":" "}),
+        json!({"action":"select","profile":"Room"}),
+        json!({"action":"profiles"}),
+        json!({"action":"continue","profile":"Room"}),
         json!({"action":"update","source":source,"position_ms":0,"typo":true}),
     ] {
         let result = rpc_call(
@@ -256,11 +276,22 @@ fn served_watch_state_scopes_failures_and_reopens_saved_media() {
         "watch_state",
         json!({"action":"resume","source":source}),
     );
-    assert_eq!(resumed["profile"], "Room");
+    assert!(resumed.get("profile").is_none());
     assert_eq!(resumed["playback"]["frame_index"], 7);
     assert_eq!(
         lib.watch("status", json!({"source":source}))["item"],
         good["item"]
+    );
+    let cleared = tool_call(
+        port,
+        &key,
+        "watch_state",
+        json!({"action":"clear"}),
+    );
+    assert_eq!(cleared["remaining"], 0);
+    assert_eq!(
+        tool_call(port, &key, "watch_state", json!({"action":"continue"}))["items"],
+        json!([])
     );
 }
 
@@ -270,6 +301,7 @@ fn disc_titles_use_separate_clocks_and_keep_the_original_remote_session() {
     let disc = remote_disc::disc_fixture(&lib.0);
     let play = lib.remote(&disc, json!({"action":"press","button":"enter"}));
     assert_eq!(play["playback"]["media_backed"], true);
+    assert!(play.get("profile").is_none());
     let jump = lib.remote(&disc, json!({"action":"jump","chapter":2}));
     assert_eq!(jump["position_ms"], 60060);
     let legacy = Library::new("existing-session");
@@ -280,17 +312,11 @@ fn disc_titles_use_separate_clocks_and_keep_the_original_remote_session() {
     .unwrap();
     let recovered = legacy.watch("continue", json!({}));
     assert_eq!(recovered["items"][0]["position_ms"], 60060);
-    assert_eq!(recovered["items"][0]["last_watched_ms"], Value::Null);
     legacy.watch("unwatched", json!({"source":disc, "title":1}));
     assert_eq!(legacy.watch("continue", json!({}))["items"], json!([]));
     let saved = lib.watch("continue", json!({}));
     assert_eq!(saved["items"][0]["title"], 1, "{saved} {jump}");
     assert_eq!(saved["items"][0]["position_ms"], 60060);
-    lib.watch("select", json!({"profile":"Guest"}));
-    let fresh = lib.remote(&disc, json!({"action":"status"}));
-    assert_eq!(fresh["in_title"], false);
-    assert_eq!(lib.watch("continue", json!({}))["items"], json!([]));
-    lib.watch("select", json!({"profile":"Default"}));
     let old = lib.remote(
         &disc,
         json!({"action":"inspect","resume_last_position":true}),
@@ -344,6 +370,13 @@ fn disc_titles_use_separate_clocks_and_keep_the_original_remote_session() {
             .len(),
         1
     );
+    // Clearing a disc title removes it and keeps it cleared from Continue Watching.
+    let cleared = lib.watch("clear", json!({"source":disc,"title":1}));
+    assert_eq!(cleared["cleared"], 1);
+    assert_eq!(lib.watch("continue", json!({}))["items"], json!([]));
+    let session_text = fs::read_to_string(lib.0.join("dvd-remote-session.json")).unwrap();
+    assert!(!session_text.contains("profile"), "{session_text}");
+    assert!(!session_text.contains("viewer"), "{session_text}");
 }
 
 #[test]

@@ -29,7 +29,6 @@ pub use playback_engine::{
     DecodedFrame,
 };
 pub(crate) use playback_engine::active_player_count;
-pub(crate) use playback_engine::release_viewer;
 
 use disc_io::DiscMedium;
 use playback_engine::{
@@ -131,14 +130,14 @@ pub(crate) fn watch_duration(path: &Path, title: u32) -> Result<u64, String> {
 }
 
 pub(crate) fn resume_title(
-    dir: &Path, profile: &str, source: &Path, title: u32, position: u64,
+    dir: &Path, source: &Path, title: u32, position: u64,
 ) -> Result<Value, String> {
     let input = json!({"source":source, "action":"status"});
-    execute(&input, dir, Some((profile, title, position))).map(|(report, _)| report)
+    execute(&input, dir, Some((title, position))).map(|(report, _)| report)
 }
 
 fn execute(
-    input: &Value, dir: &Path, resume: Option<(&str, u32, u64)>,
+    input: &Value, dir: &Path, resume: Option<(u32, u64)>,
 ) -> Result<(Value, Option<DecodedFrame>), String> {
     let fields = input.as_object().ok_or("Expected a remote request")?;
     validate_fields(fields, false)?;
@@ -210,20 +209,10 @@ fn execute(
     let _lock = state_lock(dir, "dvd-remote-session.lock")?;
     let path = dir.join("dvd-remote-session.json");
     let mut store = read_session_store(&path)?;
-    let viewer = match resume {
-        Some((viewer, ..)) => viewer.to_owned(),
-        None => crate::watch_state::active_profile(dir)?,
-    };
-    // Keep the original path keys intact for the original viewer, including
-    // session files from before profiles were supported.
-    let session_key = if viewer == crate::watch_state::DEFAULT_PROFILE {
-        disc.source.to_string_lossy().into_owned()
-    } else {
-        json!([viewer, disc.source]).to_string()
-    };
+    let session_key = disc.source.to_string_lossy().into_owned();
     let mut remote = Remote::open(disc, dir, settings, store.sessions.get(&session_key));
     let previous = (remote.session.current_title, remote.session.position_ms);
-    if let Some((_, title, position)) = resume {
+    if let Some((title, position)) = resume {
         let chapter = (1..=remote.disc.title_chapters(title)).rev()
             .find(|&c| remote.disc.chapter_start_ms(title, c) <= position)
             .unwrap_or(1);
@@ -233,7 +222,7 @@ fn execute(
         remote.session.menu_domain = MenuDomain::None;
         remote.session.paused = false;
         remote.session.position_ms = position;
-        playback_engine::unload_viewer(dir, &remote.disc.source, &viewer);
+        playback_engine::unload_player(dir, &remote.disc.source);
     }
 
     let mut reset_clock = false;
@@ -284,7 +273,6 @@ fn execute(
     let (measured_ms, playback, decoded_frame) = sync_live_playback(
         dir,
         PlaybackRequest {
-            viewer: &viewer,
             medium: &remote.disc.medium,
             format: remote.disc.format,
             in_title: remote.session.in_title,
@@ -353,14 +341,13 @@ fn execute(
         decoded_frame.as_ref(),
         exported_frame_path.as_deref(),
     );
-    report["profile"] = json!(viewer);
     if remote.session.in_title && playback.media_backed && title_duration_ms > 0 && resume.is_none()
         && measured_ms > 0 && (previous != (remote.session.current_title, measured_ms) || freeze_clock_now)
     {
         let save = (|| {
             let threshold = crate::watch_state::preferences(dir)?.threshold_percent;
             let mut player = crate::watch_state::Playback::open(
-                dir, Some(&viewer), &remote.disc.source, remote.session.current_title,
+                dir, &remote.disc.source, remote.session.current_title,
                 title_duration_ms, threshold,
             )?;
             player.record(measured_ms)
@@ -644,8 +631,8 @@ struct SessionStore {
     migrated_from: Option<String>,
 }
 
-/// Older sessions have no watch timestamp. Keep it unknown and recover the
-/// saved position only for the original viewer, never over an explicit edit.
+/// Recover saved disc playback positions from an existing session store when
+/// not already tracked in watch-state.
 pub(crate) fn saved_positions(dir: &Path) -> Vec<(PathBuf, u32, u64)> {
     let Ok(store) = read_session_store(&dir.join("dvd-remote-session.json")) else {
         return Vec::new();
@@ -656,6 +643,41 @@ pub(crate) fn saved_positions(dir: &Path) -> Vec<(PathBuf, u32, u64)> {
         (source.is_absolute() && session.in_title && session.position_ms > 0)
             .then_some((source, session.current_title, session.position_ms))
     }).collect()
+}
+
+pub(crate) fn clear_saved_positions(dir: &Path, target: Option<(&Path, u32)>) -> Result<(), String> {
+    let path = dir.join("dvd-remote-session.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    let _lock = state_lock(dir, "dvd-remote-session.lock")?;
+    let mut store = read_session_store(&path)?;
+    let mut changed = false;
+    for (key, value) in &mut store.sessions {
+        let Some(obj) = value.as_object_mut() else {
+            continue;
+        };
+        let matches = match target {
+            None => true,
+            Some((source, title)) => {
+                let key_path = PathBuf::from(key.as_str());
+                let resolved_key = crate::watch_state::canonical(&key_path).unwrap_or(key_path);
+                let session_title = obj
+                    .get("current_title")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                resolved_key == source && session_title == title
+            }
+        };
+        if matches && obj.get("position_ms").and_then(Value::as_u64).unwrap_or(0) > 0 {
+            obj.insert("position_ms".into(), json!(0));
+            changed = true;
+        }
+    }
+    if changed {
+        save_session_store(&path, &store)?;
+    }
+    Ok(())
 }
 
 fn read_session_store(path: &Path) -> Result<SessionStore, String> {

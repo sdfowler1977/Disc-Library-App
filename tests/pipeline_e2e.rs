@@ -3721,7 +3721,10 @@ mod queue {
 #[path = "../src/queue_device.rs"]
 mod queue_device;
 
-pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry, web_page};
+pub use disc_library::{
+    audio_track_splitter, interchange_atoms, layout_scaling, live_chapter_markers, media_organizer,
+    settings_registry, tape_media, vhs_restore, web_page,
+};
 // The browser source resolves a redirect with the product's own URL rules,
 // and a camera layer registers the capture device behind it. The capture
 // studio sources are shared with the product, so the test build carries the
@@ -3732,8 +3735,8 @@ pub use disc_library::stream_ingest;
 mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
-    audio_track_splitter, captions_engine, media_organizer, monitor_picker, motion_graphics,
-    streaming_outputs, transport_rist, transport_srt,
+    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
+    transport_srt,
 };
 
 #[cfg(windows)]
@@ -3784,16 +3787,233 @@ mod css;
 #[cfg(windows)]
 #[path = "../src"]
 mod readers {
+    pub mod ad_breaks;
     pub mod legacy_footage;
 }
 #[cfg(windows)]
-use readers::legacy_footage;
+use readers::{ad_breaks, legacy_footage};
 #[cfg(windows)]
 #[path = "../src/color_scopes.rs"]
 mod color_scopes;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+#[path = "../src/subtitles_chapters.rs"]
+mod subtitles_chapters;
+#[cfg(windows)]
+mod scene_qc {
+    use crate::disc::R;
+
+    fn chroma_area(width: u32, height: u32) -> usize {
+        ((width + 1) as usize / 2) * ((height + 1) as usize / 2)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Picture {
+        pub width: u32,
+        pub height: u32,
+        pub luma: Vec<u8>,
+        pub cb: Vec<u8>,
+        pub cr: Vec<u8>,
+    }
+
+    impl Picture {
+        pub fn new(width: u32, height: u32, luma: Vec<u8>, cb: Vec<u8>, cr: Vec<u8>) -> R<Self> {
+            if width == 0 || height == 0 {
+                return Err("A picture needs a width and a height".into());
+            }
+            let area = width as usize * height as usize;
+            if luma.len() != area {
+                return Err(format!(
+                    "The luma plane carries {} bytes, the picture needs {area}",
+                    luma.len()
+                ));
+            }
+            let chroma = chroma_area(width, height);
+            if cb.len() != chroma || cr.len() != chroma {
+                return Err(format!(
+                    "A colour plane carries {} bytes, the picture needs {chroma}",
+                    cb.len().min(cr.len())
+                ));
+            }
+            Ok(Self {
+                width,
+                height,
+                luma,
+                cb,
+                cr,
+            })
+        }
+
+        pub fn solid(width: u32, height: u32, luma: u8) -> Self {
+            Self {
+                width,
+                height,
+                luma: vec![luma; width as usize * height as usize],
+                cb: vec![128; chroma_area(width, height)],
+                cr: vec![128; chroma_area(width, height)],
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Run {
+        pub first: u32,
+        pub frames: u32,
+    }
+
+    impl Run {
+        pub fn last(&self) -> u32 {
+            self.first + self.frames - 1
+        }
+    }
+}
+#[cfg(windows)]
+mod scene_chapters {
+    use crate::scene_qc::{Picture, Run};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ChapterSettings {
+        pub histogram_bins: u32,
+        pub block_step: u32,
+        pub block_change_level: u8,
+        pub cut_distance_percent: u32,
+        pub cut_change_percent: u32,
+        pub cut_dominant_percent: u32,
+        pub fade_distance_percent: u32,
+        pub fade_min_frames: u32,
+        pub fade_total_level: u8,
+        pub window: u32,
+        pub cut_gap_frames: u32,
+        pub black_luma: u8,
+        pub black_spread: u8,
+        pub black_chroma: u8,
+        pub black_min_frames: u32,
+        pub silence_level: u32,
+        pub silence_min_frames: u32,
+        pub min_chapter_frames: u32,
+        pub trim_interior_black: bool,
+    }
+
+    impl Default for ChapterSettings {
+        fn default() -> Self {
+            Self {
+                histogram_bins: 32,
+                block_step: 8,
+                block_change_level: 12,
+                cut_distance_percent: 55,
+                cut_change_percent: 30,
+                cut_dominant_percent: 70,
+                fade_distance_percent: 12,
+                fade_min_frames: 3,
+                fade_total_level: 24,
+                window: 4,
+                cut_gap_frames: 4,
+                black_luma: 24,
+                black_spread: 12,
+                black_chroma: 12,
+                black_min_frames: 12,
+                silence_level: 1_000,
+                silence_min_frames: 188,
+                min_chapter_frames: 60,
+                trim_interior_black: false,
+            }
+        }
+    }
+
+    fn round_div(value: u64, count: u64) -> u32 {
+        if count == 0 {
+            return 0;
+        }
+        ((value * 2 + count) / (count * 2)) as u32
+    }
+
+    pub fn histogram(picture: &Picture, bins: u32) -> Vec<u32> {
+        let bins = bins.clamp(2, 256) as usize;
+        let mut counts = vec![0u32; bins];
+        for &value in &picture.luma {
+            let band = (value as usize) * bins / 256;
+            counts[band.min(bins - 1)] += 1;
+        }
+        counts
+    }
+
+    pub fn histogram_distance(first: &[u32], second: &[u32]) -> u32 {
+        let total_first: u64 = first.iter().map(|&v| u64::from(v)).sum();
+        let total_second: u64 = second.iter().map(|&v| u64::from(v)).sum();
+        if total_first == 0 || total_second == 0 {
+            return 0;
+        }
+        let shared: u64 = first
+            .iter()
+            .zip(second)
+            .map(|(&a, &b)| u64::from(a.min(b)))
+            .sum();
+        let ceiling = total_first.max(total_second);
+        round_div((ceiling - shared.min(ceiling)) * 100, ceiling)
+    }
+
+    pub fn mean_luma(picture: &Picture) -> u32 {
+        let sum: u64 = picture.luma.iter().map(|&v| u64::from(v)).sum();
+        round_div(sum, picture.luma.len() as u64)
+    }
+
+    pub fn is_black_picture(picture: &Picture, settings: &ChapterSettings) -> bool {
+        let mut floor = u8::MAX;
+        let mut ceiling = 0u8;
+        for &value in &picture.luma {
+            floor = floor.min(value);
+            ceiling = ceiling.max(value);
+        }
+        if mean_luma(picture) > u32::from(settings.black_luma)
+            || u32::from(ceiling) - u32::from(floor) > u32::from(settings.black_spread)
+        {
+            return false;
+        }
+        let du: u64 = picture
+            .cb
+            .iter()
+            .map(|&v| u64::from(v).abs_diff(128))
+            .sum();
+        let dv: u64 = picture
+            .cr
+            .iter()
+            .map(|&v| u64::from(v).abs_diff(128))
+            .sum();
+        let deviation = round_div(du + dv, (picture.cb.len() + picture.cr.len()) as u64);
+        deviation <= u32::from(settings.black_chroma)
+    }
+
+    pub(crate) fn runs_of(flags: impl Iterator<Item = bool>) -> Vec<Run> {
+        let mut runs = Vec::new();
+        let mut start: Option<u32> = None;
+        let mut len = 0;
+        for (index, flag) in flags.enumerate() {
+            len = index as u32 + 1;
+            if flag {
+                if start.is_none() {
+                    start = Some(index as u32);
+                }
+            } else if let Some(first) = start.take() {
+                runs.push(Run {
+                    first,
+                    frames: index as u32 - first,
+                });
+            }
+        }
+        if let Some(first) = start {
+            runs.push(Run {
+                first,
+                frames: len - first,
+            });
+        }
+        runs
+    }
+}
+#[cfg(all(test, windows))]
+#[path = "support/recorded_break.rs"]
+mod recorded_break;
 #[cfg(windows)]
 mod per_app_audio {
     #[path = "../../src/per_app_audio/source.rs"]
@@ -3839,6 +4059,31 @@ mod engine_cli {
     pub(crate) fn load_streaming_outputs_secrets_snapshot(
     ) -> Result<std::collections::BTreeMap<String, String>, String> {
         Ok(std::collections::BTreeMap::new())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn operation(name: &str, payload: &str) -> Result<serde_json::Value, String> {
+        let mut parsed: serde_json::Value =
+            serde_json::from_str(payload).map_err(|e| e.to_string())?;
+        match name {
+            "ad_breaks" => {
+                if let Some(fields) = parsed.as_object_mut() {
+                    if let Ok(settings) = runtime_settings() {
+                        for descriptor in settings.descriptors() {
+                            if let Some(field) = descriptor.key.strip_prefix("ad_breaks.") {
+                                if !fields.contains_key(field) {
+                                    if let Ok(value) = settings.get(descriptor.key) {
+                                        fields.insert(field.to_owned(), value.to_json());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::ad_breaks::operation(&parsed)
+            }
+            other => Err(format!("Unsupported standalone test operation: {other}")),
+        }
     }
 
     #[cfg(windows)]
@@ -5613,4 +5858,56 @@ fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
     assert_eq!(remux_decoded.frames.len(), 2);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn pipeline_e2e_wires_real_ad_breaks_tracker_into_studio_recorder() {
+    use screen_capture::analysis::FrameAnalysisConfig;
+    use screen_capture::frame::Frame;
+    use screen_capture::studio::recorder::{AdSkipDebounceConfig, LiveAdSkipTracker};
+    use settings_registry::{SettingValue, SettingsRegistry};
+
+    let mut reg = SettingsRegistry::new();
+    reg.set_user("ad_breaks.stream_chunk_bytes", SettingValue::Int(16_777_216))
+        .unwrap();
+    reg.set_user("ad_breaks.audio_working_bytes", SettingValue::Int(4_194_304))
+        .unwrap();
+    let offline = ad_breaks::thresholds_from_registry(Some(&reg));
+    assert_eq!(offline.stream_chunk_bytes, 16_777_216);
+    assert_eq!(offline.audio_working_bytes, 4_194_304);
+
+    let mut tracker = LiveAdSkipTracker::with_thresholds(
+        AdSkipDebounceConfig {
+            enter_frames: 2,
+            resume_frames: 2,
+        },
+        FrameAnalysisConfig::default(),
+        offline,
+        true,
+        true,
+    );
+    let make_frame = |r: u8, g: u8, b: u8| {
+        let mut bgra = Vec::with_capacity(64 * 48 * 4);
+        for _ in 0..(64 * 48) {
+            bgra.extend_from_slice(&[b, g, r, 255]);
+        }
+        Frame {
+            width: 64,
+            height: 48,
+            bgra,
+            pts_ms: 0,
+        }
+    };
+    let mut markers = Vec::new();
+    let prog = make_frame(70, 90, 80);
+    let _ = tracker.observe_frame(&prog, None, None, 0, &mut markers);
+    assert!(!tracker.in_ad_break());
+    let bright_ad_a = make_frame(250, 20, 220);
+    let bright_ad_b = make_frame(20, 250, 220);
+    let _ = tracker.observe_frame(&bright_ad_a, Some(&prog), None, 33, &mut markers);
+    let (_, gate) = tracker.observe_frame(&bright_ad_b, Some(&bright_ad_a), None, 66, &mut markers);
+    assert_eq!(gate, Some(true));
+    assert!(tracker.in_ad_break());
+    assert!(tracker.ads_skipped_frames() >= 1);
 }

@@ -277,7 +277,6 @@ impl App {
         if self.page == Page::Preview {
             if let Some(viewing) = &self.viewing {
                 let watched = viewing.playback.item.watched;
-                c.txt(x + 236, t + 25, 170, &viewing.playback.profile, 15, true, CYAN);
                 self.btn(c, x + 418, t + 18, 164, 34, "pv:watched",
                     if watched { "Mark unwatched" } else { "Mark watched" }, 0);
             }
@@ -4138,6 +4137,35 @@ impl App {
                     summary.duration_ms as f64 / 1000.0,
                     warning_note
                 );
+                if self.studio_settings.get_bool("capture.clean_copy").unwrap_or(false) {
+                    self.status.push_str("  ·  Checking for ad breaks");
+                    let tx = self.tx.clone();
+                    let mut saved = self.jobs[0].clone();
+                    let output = summary.output.clone();
+                    std::thread::spawn(move || {
+                        match crate::ad_breaks::capture_copy(&output) {
+                            Ok(copy) => {
+                                let path = PathBuf::from(copy["output"].as_str().unwrap_or_default());
+                                let mut clean = Job::new(path.clone(), None);
+                                clean.name = format!("{} (clean copy)", saved.name);
+                                clean.phase = "Saved".into();
+                                clean.saved = path;
+                                clean.pct = 1.0;
+                                clean.note = format!(
+                                    "Ad breaks removed  ·  {}",
+                                    copy["cuts"].as_array().map_or(0, Vec::len)
+                                );
+                                let _ = clean.persist();
+                                let _ = tx.send(clean);
+                            }
+                            Err(error) => {
+                                saved.note.push_str(&format!("  ·  Clean copy failed: {error}"));
+                                let _ = saved.persist();
+                                let _ = tx.send(saved);
+                            }
+                        }
+                    });
+                }
                 true
             }
             Err(e) => {

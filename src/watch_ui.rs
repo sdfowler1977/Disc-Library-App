@@ -11,14 +11,12 @@ struct Viewing {
 impl Viewing {
     fn open(
         dir: &std::path::Path,
-        profile: Option<&str>,
         path: &std::path::Path,
         duration: u64,
     ) -> R<Self> {
         let preferences = crate::watch_state::preferences(dir)?;
         let playback = crate::watch_state::Playback::open(
             dir,
-            profile,
             path,
             0,
             duration,
@@ -47,7 +45,7 @@ impl App {
         self.flush_watch();
         let viewing = self.viewing.as_mut().ok_or("Open a timed video first")?;
         let request = serde_json::json!({
-            "action":action, "profile":viewing.playback.profile, "source":viewing.playback.item.source,
+            "action": action, "source": viewing.playback.item.source,
         });
         let result = crate::watch_state::operation_in(&request, &crate::queue::home())?;
         viewing.playback.item =
@@ -151,30 +149,19 @@ fn watch_detail(item: &OperationValue) -> String {
             pos as f64 * 100.0 / dur as f64
         ));
     }
-    if let Some(when) = item["last_watched_ms"].as_u64() {
-        let ago = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .saturating_sub(when / 1000);
-        let label = match ago {
-            0..60 => "just now".to_string(),
-            60..3600 => format!("{} min ago", ago / 60),
-            3600..86400 => format!("{} h ago", ago / 3600),
-            _ => format!("{} d ago", ago / 86400),
-        };
-        text.push_str(&format!("   ·   {label}"));
-    }
     text
 }
 
 fn watch_summary(response: &OperationValue) -> String {
-    let name = response["profile"].as_str().unwrap_or_default();
-    if response["item"].is_object() {
-        format!("{name}   ·   {}", watch_detail(&response["item"]))
+    if response["action"] == "clear" {
+        let cleared = response["cleared"].as_u64().unwrap_or_default();
+        let remaining = response["remaining"].as_u64().unwrap_or_default();
+        format!("Cleared {cleared} saved item(s)   ·   {remaining} remaining")
+    } else if response["item"].is_object() {
+        watch_detail(&response["item"])
     } else {
         format!(
-            "Viewer   {name}     ·     Watched at {}%",
+            "Local resume state     ·     Watched at {}%",
             response["threshold_percent"]
         )
     }
@@ -183,13 +170,12 @@ fn watch_summary(response: &OperationValue) -> String {
 impl App {
     fn refresh_watch_list(&mut self) -> R<()> {
         let action = match self.operation.action {
-            "profiles" | "select" => "profiles",
             "continue" | "history" | "library" => self.operation.action,
             _ => return Ok(()),
         };
         let response = crate::engine_cli::gui_operation(
             "watch_state",
-            &serde_json::json!({"action":action}).to_string(),
+            &serde_json::json!({"action": action}).to_string(),
         )?;
         self.operation.result = watch_summary(&response);
         self.operation.last_response = Some(response);
@@ -198,39 +184,27 @@ impl App {
 
     fn watch_row(&mut self, command: &str) -> R<()> {
         if self.operation.kind != "watch_state" || self.operation.running {
-            return Err("Choose a current viewing history row".into());
+            return Err("Choose a current Continue Watching row".into());
         }
         let (action, index) = command
             .split_once(':')
-            .ok_or("Choose a viewing history row")?;
+            .ok_or("Choose a Continue Watching row")?;
         let index = index.parse::<usize>().map_err(|_| "Invalid row")?;
         let response = self
             .operation
             .last_response
             .as_ref()
-            .ok_or("Refresh viewing history")?;
-        if action == "select" {
-            let name = response["profiles"][index]
-                .as_str()
-                .ok_or("Choose a viewer")?
-                .to_string();
-            self.operation.fields.insert("profile".into(), name);
-        } else {
-            if !matches!(action, "resume" | "watched" | "unwatched") {
-                return Err("Unknown viewing history action".into());
-            }
-            if crate::watch_state::active_profile(&crate::queue::home())? != response["profile"] {
-                self.refresh_watch_list()?;
-                return Ok(());
-            }
-            let row = &response["items"][index];
-            self.operation.source = row["source"].as_str().ok_or("Choose an item")?.to_owned();
-            self.operation.fields.remove("title");
-            if let Some(number) = row["title"].as_u64().filter(|n| *n > 0) {
-                self.operation
-                    .fields
-                    .insert("title".into(), number.to_string());
-            }
+            .ok_or("Refresh Continue Watching")?;
+        if !matches!(action, "resume" | "watched" | "unwatched" | "clear") {
+            return Err("Unknown Continue Watching action".into());
+        }
+        let row = &response["items"][index];
+        self.operation.source = row["source"].as_str().ok_or("Choose an item")?.to_owned();
+        self.operation.fields.remove("title");
+        if let Some(number) = row["title"].as_u64().filter(|n| *n > 0) {
+            self.operation
+                .fields
+                .insert("title".into(), number.to_string());
         }
         self.operation_action_inner(&format!("op:action:{action}"))?;
         self.operation_action_inner("op:execute")
@@ -240,30 +214,18 @@ impl App {
         let Some(response) = self.operation.last_response.as_ref() else {
             return Ok(());
         };
-        if response["action"] == "select" {
-            self.operation.fields.remove("profile");
-            self.operation.editing = "";
-            self.operation.dynamic_editing.clear();
-        }
         if response["action"] == "resume" {
             let source = PathBuf::from(
                 response["item"]["source"]
                     .as_str()
                     .ok_or("Missing playback source")?,
             );
-            let viewer = response["profile"]
-                .as_str()
-                .ok_or("Missing viewer")?
-                .to_owned();
             let start = response["start_ms"].as_u64().ok_or("Missing resume time")?;
             if response["item"]["title"] == 0 {
                 self.operation.preview = Some(source);
                 self.operation.previewing = true;
-                self.preview_for(Some(&viewer), Some(start));
+                self.preview_for(Some(start));
             } else {
-                if viewer != crate::watch_state::active_profile(&crate::queue::home())? {
-                    return Err("Viewer changed. Select the disc again.".into());
-                }
                 self.remote_window = Some(crate::dvd_remote_window::RemoteSession::open(
                     &source,
                     &crate::queue::home(),
@@ -283,13 +245,12 @@ impl App {
                 "continue" => "Continue Watching",
                 "library" => "Library",
                 "history" => "History",
-                "profiles" => "Viewers",
-                "select" => "New / switch viewer",
                 "resume" => "Play / resume",
                 "status" => "Item details",
                 "update" => "Set position",
                 "watched" => "Mark watched",
                 "unwatched" => "Mark unwatched",
+                "clear" => "Clear saved",
                 _ => action,
             };
             let key = format!("op:action:{action}");
@@ -309,22 +270,24 @@ impl App {
             );
         }
         let action = self.operation.action;
-        let list = matches!(
-            action,
-            "continue" | "library" | "history" | "profiles" | "select"
-        );
+        let list = matches!(action, "continue" | "library" | "history");
         let mut y = 310;
         let button = match action {
-            "select" => "Use viewer",
             "status" => "Read state",
             "resume" => "Play",
             "update" => "Save position",
             "watched" => "Mark watched",
             "unwatched" => "Mark unwatched",
+            "clear" => "Clear",
             _ => "Refresh",
         };
         if !list {
-            self.operation_field(c, x, y, width - 205, "source", "Media file or disc path");
+            let source_label = if action == "clear" {
+                "Media file or disc path (blank clears all)"
+            } else {
+                "Media file or disc path"
+            };
+            self.operation_field(c, x, y, width - 205, "source", source_label);
             self.operation_field(
                 c,
                 x + width - 190,
@@ -353,15 +316,11 @@ impl App {
                 );
                 y += 70;
             }
-        } else if action == "select" {
-            self.operation_field(c, x, y, width - 188, "profile", "Viewer name");
-            y += 68;
         }
-        let by = if action == "select" { y - 46 } else { y };
         self.btn(
             c,
             x + width - 172,
-            by,
+            y,
             172,
             35,
             if self.operation.running {
@@ -389,28 +348,23 @@ impl App {
         if !list {
             return;
         }
-        let profiles = matches!(action, "profiles" | "select");
         let Some(response) = self.operation.last_response.as_ref() else {
             return;
         };
-        let Some(rows) = response[if profiles { "profiles" } else { "items" }].as_array() else {
+        let Some(rows) = response["items"].as_array() else {
             return;
         };
-        let height = if profiles { 48 } else { 66 };
+        let height = 66;
         let count = ((bottom - y - 46) / height).max(1) as usize;
         let page = self
             .operation
             .job_page
             .min(rows.len().saturating_sub(1) / count);
         let pages = rows.len().div_ceil(count);
-        let active = response["active_profile"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
         if rows.is_empty() {
             let hint = match action {
                 "library" => "Refresh the library catalog to see your files here.",
-                "history" => "Play a video or a disc title to start your viewing history.",
+                "history" => "Play a video or a disc title to save local resume positions.",
                 _ => "No unfinished items. Choose Library or Play / resume to start watching.",
             };
             c.txt(x, y + 58, width, hint, 16, false, SOFT);
@@ -444,79 +398,75 @@ impl App {
         y += 45;
         for (i, row) in visible {
             c.panel(x, y, width, height - 6, 6, FIELD, LINE);
-            if profiles {
-                let viewer = row.as_str().unwrap_or_default();
-                c.txt(x + 15, y + 11, width - 170, viewer, 16, true, WHITE);
-                let selected = viewer == active;
+            let source = row["source"].as_str().unwrap_or_default();
+            let path = std::path::Path::new(source);
+            let mut title = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(source)
+                .to_owned();
+            if let Some(n) = row["title"].as_u64().filter(|n| *n > 0) {
+                title.push_str(&format!("   ·   Title {n}"));
+            }
+            if let Some(parent) = path.parent() {
+                title.push_str(&format!("     {}", parent.display()));
+            }
+            let show_clear = action != "library"
+                || row["watched"] == true
+                || row["position_ms"].as_u64().unwrap_or(0) > 0;
+            let text_w = if show_clear { width - 365 } else { width - 295 };
+            c.txt(x + 15, y + 7, text_w, &title, 16, true, WHITE);
+            c.txt(
+                x + 15,
+                y + 32,
+                text_w,
+                &watch_detail(&row),
+                13,
+                false,
+                SOFT,
+            );
+            if show_clear {
                 self.btn(
                     c,
-                    x + width - 146,
-                    y + 4,
-                    136,
-                    34,
-                    &format!("op:watch:select:{i}"),
-                    if selected {
-                        "Active viewer"
-                    } else {
-                        "Use viewer"
-                    },
-                    if selected { 2 } else { 0 },
-                );
-            } else {
-                let source = row["source"].as_str().unwrap_or_default();
-                let path = std::path::Path::new(source);
-                let mut title = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(source)
-                    .to_owned();
-                if let Some(n) = row["title"].as_u64().filter(|n| *n > 0) {
-                    title.push_str(&format!("   ·   Title {n}"));
-                }
-                if let Some(parent) = path.parent() {
-                    title.push_str(&format!("     {}", parent.display()));
-                }
-                c.txt(x + 15, y + 7, width - 295, &title, 16, true, WHITE);
-                c.txt(
-                    x + 15,
-                    y + 32,
-                    width - 295,
-                    &watch_detail(&row),
-                    13,
-                    false,
-                    SOFT,
-                );
-                let watched = row["watched"] == true;
-                let (toggle, label) = if watched {
-                    ("unwatched", "Mark unwatched")
-                } else {
-                    ("watched", "Mark watched")
-                };
-                self.btn(
-                    c,
-                    x + width - 270,
+                    x + width - 350,
                     y + 11,
-                    143,
+                    72,
                     38,
-                    &format!("op:watch:{toggle}:{i}"),
-                    label,
+                    &format!("op:watch:clear:{i}"),
+                    "Clear",
                     0,
                 );
-                self.btn(
-                    c,
-                    x + width - 117,
-                    y + 11,
-                    106,
-                    38,
-                    &format!("op:watch:resume:{i}"),
-                    if watched || row["position_ms"] == 0 {
-                        "Play"
-                    } else {
-                        "Resume"
-                    },
-                    1,
-                );
             }
+            let watched = row["watched"] == true;
+            let (toggle, label) = if watched {
+                ("unwatched", "Mark unwatched")
+            } else {
+                ("watched", "Mark watched")
+            };
+            self.btn(
+                c,
+                x + width - 270,
+                y + 11,
+                143,
+                38,
+                &format!("op:watch:{toggle}:{i}"),
+                label,
+                0,
+            );
+            self.btn(
+                c,
+                x + width - 117,
+                y + 11,
+                106,
+                38,
+                &format!("op:watch:resume:{i}"),
+                if watched || row["position_ms"] == 0 {
+                    "Play"
+                } else {
+                    "Resume"
+                },
+                1,
+            );
             y += height;
         }
     }
@@ -525,7 +475,7 @@ impl App {
 #[cfg(test)]
 mod watch_state_gui {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     fn wait(app: &mut App, canvas: &mut Canvas) {
         let end = Instant::now() + Duration::from_secs(60);
@@ -599,8 +549,8 @@ mod watch_state_gui {
         evidence(&mut canvas, "playback.png");
         let header = app.hits.iter().find(|h| h.action == "pv:watched").unwrap();
         let replay = app.hits.iter().find(|h| h.action == "preview").unwrap();
-        // The profile has a clear gutter after the title. The transport and
-        // its display information must remain inside the preview surface.
+        // The header keeps a clear gutter after the title with no viewer label.
+        // The transport and its display information must remain inside the preview surface.
         let pixels = canvas.data();
         for y in header.y..header.y + header.h {
             assert_eq!(pixels[(y * 1200 + header.x - 190) as usize], PANEL);
@@ -639,7 +589,7 @@ mod watch_state_gui {
     }
 
     #[test]
-    fn watch_state_file_playback_seek_pause_profiles_and_reopen() {
+    fn watch_state_file_playback_seek_pause_clear_and_reopen() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("watch-ui");
         let path = crate::guided::tests::playback(&data.path, true);
@@ -659,7 +609,11 @@ mod watch_state_gui {
         app.action("lib:watch").unwrap();
         app.draw(&mut canvas);
         assert_eq!(app.operation.action, "continue");
-        for action in widget_list("watch_state", "actions") {
+        let actions = widget_list("watch_state", "actions");
+        assert!(!actions.contains(&"profiles"));
+        assert!(!actions.contains(&"select"));
+        assert!(actions.contains(&"clear"));
+        for action in actions {
             assert!(app
                 .hits
                 .iter()
@@ -690,6 +644,7 @@ mod watch_state_gui {
         app.draw(&mut canvas);
         evidence(&mut canvas, "continue.png");
         assert!(app.hits.iter().any(|h| h.action == "op:watch:resume:0"));
+        assert!(app.hits.iter().any(|h| h.action == "op:watch:clear:0"));
         app.action("op:watch:resume:0").unwrap();
         wait(&mut app, &mut canvas);
         assert!(app.page == Page::Preview, "{}", app.operation.result);
@@ -754,16 +709,22 @@ mod watch_state_gui {
         app.action("op:watch:unwatched:0").unwrap();
         wait(&mut app, &mut canvas);
         assert_eq!(state()["resume_ms"], 0);
-        app.action("op:action:select").unwrap();
-        app.action("op:field:profile").unwrap();
-        app.operation.input("Shared room");
-        app.action("op:execute").unwrap();
+        app.action("op:action:history").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:watch:clear:0").unwrap();
         wait(&mut app, &mut canvas);
-        evidence(&mut canvas, "viewers.png");
-        assert_eq!(state()["profile"], "Shared room");
-        assert_eq!(state()["item"]["last_watched_ms"], Value::Null);
-        app.action("op:watch:select:0").unwrap();
-        wait(&mut app, &mut canvas);
-        assert_eq!(state()["profile"], "Default");
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["cleared"],
+            1
+        );
+        app.action("op:action:history").unwrap();
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["items"],
+            json!([])
+        );
+        let raw = fs::read_to_string(data.path.join("watch-state.json")).unwrap();
+        for forbidden in ["profiles", "active", "viewer", "last_watched_ms"] {
+            assert!(!raw.contains(forbidden), "{raw}");
+        }
     }
 }

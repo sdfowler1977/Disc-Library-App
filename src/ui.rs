@@ -1806,11 +1806,10 @@ impl App {
     }
     fn preview(&mut self) {
         let replay = self.page == Page::Preview;
-        let viewer = self.viewing.as_ref().filter(|_| replay).map(|v| v.playback.profile.clone());
-        self.preview_for(viewer.as_deref(), replay.then_some(0));
+        self.preview_for(replay.then_some(0));
     }
 
-    fn preview_for(&mut self, viewer: Option<&str>, start: Option<u64>) {
+    fn preview_for(&mut self, start: Option<u64>) {
         let path = if self.operation.previewing {
             let Some(path) = self.operation.preview.clone() else {return};
             path
@@ -1856,14 +1855,14 @@ impl App {
             picture.duration_ms = crate::watch_state::file_duration(&path).unwrap_or(0);
         }
         if picture.duration_ms > 0 {
-            match Viewing::open(&dir, viewer, &path, picture.duration_ms) {
+            match Viewing::open(&dir, &path, picture.duration_ms) {
                 Ok(viewing) => {
                     if start.is_none() && viewing.preferences.auto_resume {
                         start_ms = viewing.playback.item.resume_ms();
                     }
                     self.viewing = Some(viewing);
                 }
-                Err(e) => self.status = format!("Viewing history unavailable · {e}"),
+                Err(e) => self.status = format!("Resume state unavailable · {e}"),
             }
         }
         self.preview_view.set_picture(picture);

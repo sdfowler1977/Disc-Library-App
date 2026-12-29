@@ -2051,6 +2051,18 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "farbfeld_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The farbfeld sequence action must be text")?,
+            };
+            let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown farbfeld_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -7032,8 +7044,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
-         --watch-state ACTION JSON                    Local viewer profiles and Continue Watching\n\
-         --studio CONNECTION_FILE watch_state JSON     Viewing history and playback\n\
+         --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
+         --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
@@ -7053,6 +7065,8 @@ pub fn help() -> String {
          --legacy-intake [probe|inspect|demux|convert|remux] JSON    Inspect packets, extract streams or write a container\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
+         --capture-ad-skip-enter-frames N | --capture-ad-skip-resume-frames N    Live ad-skip debounce frame counts (positive whole numbers; override studio.json/GUI)\n\
+         --capture-ad-skip-chroma-min|--capture-ad-skip-luma-min|--capture-ad-skip-motion-min|--capture-ad-skip-black-luma-max|--capture-ad-skip-dark-luma-max|--capture-ad-skip-bright-luma-min|--capture-ad-skip-dark-scene-luma-max|--capture-ad-skip-dark-pct-min|--capture-ad-skip-grayscale-chroma-max|--capture-ad-skip-low-sat-chroma-max|--capture-ad-skip-static-motion-max|--capture-ad-skip-audio-gate-dbfs-tenths|--capture-ad-skip-audio-loud-dbfs-tenths|--capture-ad-skip-credits-* N    Live ad-skip classifier thresholds (override studio.json/GUI)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
@@ -7065,6 +7079,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--ad-breaks auto     '{"source":"recording.mp4"}'
+--ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
+--ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
+--ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
 --conversion-profiles list
 --conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
 --convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
@@ -7145,8 +7163,8 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
-Watch state: profiles, select, continue, library, history, status, update, watched, unwatched, resume.
-Use profile for a local viewer, source for a file or disc, title for a disc title, position_ms for update.
+Watch state: continue, library, history, status, update, watched, unwatched, resume, clear.
+Use source for a file or disc, title for a disc title, position_ms for update. Omit source with clear to clear all saved entries.
 Watch settings: watch_state.threshold_percent, watch_state.auto_resume, watch_state.checkpoint_ms.
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
 Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
@@ -7230,6 +7248,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "timecode_slate"
             | "render_delay"
             | "streaming_outputs"
+            | "ad_breaks"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -7660,6 +7679,9 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "ad_breaks" {
+        crate::ad_breaks::validate_defaults(&values)?;
+    }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
         return Ok(values);
@@ -8484,6 +8506,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "halftone_print"
             | "psd_sequence"
+            | "farbfeld_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8535,6 +8558,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else {
+        None
+    };
+    // The farbfeld import reads a different field set from the export, and a
+    // saved shape setting the import does not read is left out rather than
+    // carried into a request the import would refuse.
+    let farbfeld_allowed = if name == "farbfeld_sequence" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+        Some(allowed.to_vec())
     } else {
         None
     };
@@ -8711,6 +8747,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "disc_mastering"
                 | "legacy_intake"
                 | "preview_viewport"
+                | "ad_breaks"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
@@ -8745,6 +8782,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "podcast_manager"
                 | "bmp_sequence"
                 | "psd_sequence"
+                | "farbfeld_sequence"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -8930,6 +8968,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
     }
     if let Some(prefix) = match name {
+        "ad_breaks" => Some("ad_breaks."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
@@ -8947,6 +8986,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "psd_sequence" => Some("psd_sequence."),
+        "farbfeld_sequence" => Some("farbfeld_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9104,6 +9144,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
             }
             if let Some(allowed) = scene_cut_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(ref allowed) = farbfeld_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -9866,6 +9911,7 @@ fn run_operation_inner(
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "psd_sequence" => crate::psd_sequence::operation(&x),
+        "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -10081,6 +10127,10 @@ fn run_operation_inner(
         }
         "library_export" => crate::library_export::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
+        "ad_breaks" => {
+            sync_memory_budget_settings()?;
+            crate::ad_breaks::operation(&x)
+        }
         "render_delay" => {
             sync_memory_budget_settings()?;
             render_delay_operation(&x)

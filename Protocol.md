@@ -8,20 +8,23 @@ Initialize with JSON-RPC 2.0, a clientInfo object, capabilities and protocolVers
 
 Use resources/list and resources/read for **movie://queue**. To stream changes, issue resources/subscribe with that URI and open an authenticated GET on /mcp with the same session ID and Accept set to text/event-stream. When notifications/resources/updated arrives, read the queue again. Unsubscribe with resources/unsubscribe or close the session with DELETE. Periodic polling of get_job_status is also supported. The service does not send data to arbitrary callback URLs.
 
-## Local viewing history
+## Continue Watching and local resume state
 
 The `watch_state` tool accepts the same object as `--watch-state`. Supply
-`action` and optionally `profile`. When omitted, the active viewer applies.
-`select` takes a name in `profile` and creates it if needed. `profiles` lists
-the local viewers. `library` lists catalog files, `continue` returns unfinished
-items in most recently watched order and `history` includes completed items.
+`action`. Resume state is local and anonymous (no viewer names or user
+profiles are stored). `library` lists catalog files, `continue` returns
+unfinished items in most recently updated order and `history` includes
+completed items.
 
 The item actions `status`, `resume`, `watched`, `unwatched` and `update`
 take a local `source` path. Add a one-based `title` for a DVD or Blu-ray.
 `update` takes an integer `position_ms` within the measured duration and
 optionally `threshold_percent` from 0 to 100. The threshold applies when
-recording progress. `last_watched_ms` is Unix time in milliseconds or null
-when unknown. `resume_ms` is zero for a completed item.
+recording progress. `resume_ms` is zero for a completed item.
+
+`clear` removes saved resume state for one item when `source` (and optional
+one-based `title`) is supplied, or clears all saved resume entries when
+`source` is omitted.
 
 `resume` opens the saved position and decodes the corresponding picture.
 For files the reply includes `start_ms` and the decoded frame's index,

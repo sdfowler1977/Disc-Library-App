@@ -1,19 +1,19 @@
-//! Local viewing history. The same transaction is used for explicit edits,
-//! presented video frames and the disc player's measured clock.
+//! Anonymous local Continue Watching and resume state. The same transaction is
+//! used for explicit edits, presented video frames and the disc player's
+//! measured clock.
 use crate::preview_media_io::{read_source_frame, FrameSelector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, String>;
-pub const DEFAULT_PROFILE: &str = "Default";
 pub const DEFAULT_THRESHOLD: f64 = 90.0;
 pub const DEFAULT_CHECKPOINT_MS: u64 = 5000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Item {
     pub source: PathBuf,
     /// Files use zero. Disc titles are numbered from one.
@@ -21,7 +21,6 @@ pub struct Item {
     pub position_ms: u64,
     pub duration_ms: u64,
     pub watched: bool,
-    pub last_watched_ms: Option<u64>,
 }
 
 impl Item {
@@ -43,42 +42,24 @@ impl Item {
         self.position_ms = position;
         self.watched =
             position > 0 && (position as f64 * 100.0 >= self.duration_ms as f64 * threshold);
-        self.last_watched_ms = Some(now()?);
         Ok(())
     }
 }
 
-fn now() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_millis()
-        .try_into()
-        .map_err(|_| "Clock out of range".into())
-}
-
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Library {
     schema: u32,
-    active: String,
-    profiles: BTreeMap<String, Vec<Item>>,
+    items: Vec<Item>,
 }
 
 impl Default for Library {
     fn default() -> Self {
         Self {
             schema: 1,
-            active: DEFAULT_PROFILE.into(),
-            profiles: BTreeMap::from([(DEFAULT_PROFILE.into(), Vec::new())]),
+            items: Vec::new(),
         }
     }
-}
-
-fn name(value: &str) -> Result<&str> {
-    if value.trim().is_empty() || value.trim() != value || value.chars().any(char::is_control) {
-        return Err("Choose a viewer name without surrounding spaces or control characters".into());
-    }
-    Ok(value)
 }
 
 impl Library {
@@ -92,9 +73,9 @@ impl Library {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut library: Self =
             serde_json::from_slice(&data).map_err(|e| format!("{}: {e}", path.display()))?;
-        if library.schema != 1 || !library.profiles.contains_key(&library.active) {
+        if library.schema != 1 {
             return Err(format!(
-                "Unsupported or invalid viewing history at {}",
+                "Unsupported or invalid resume state at {}",
                 path.display()
             ));
         }
@@ -105,19 +86,17 @@ impl Library {
 
     #[cfg(windows)]
     fn normalize_loaded(&mut self) {
-        for items in self.profiles.values_mut() {
-            let mut normalized = Vec::with_capacity(items.len());
-            for mut item in items.drain(..) {
-                item.source = simplify_windows_path(item.source);
-                if !normalized
-                    .iter()
-                    .any(|existing: &Item| existing.source == item.source && existing.title == item.title)
-                {
-                    normalized.push(item);
-                }
+        let mut normalized = Vec::with_capacity(self.items.len());
+        for mut item in self.items.drain(..) {
+            item.source = simplify_windows_path(item.source);
+            if !normalized
+                .iter()
+                .any(|existing: &Item| existing.source == item.source && existing.title == item.title)
+            {
+                normalized.push(item);
             }
-            *items = normalized;
         }
+        self.items = normalized;
     }
 
     fn edit<T>(dir: &Path, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -139,40 +118,54 @@ impl Library {
         Ok(result)
     }
 
-    fn items(&self, profile: &str) -> Result<&[Item]> {
-        self.profiles
-            .get(name(profile)?)
-            .map(Vec::as_slice)
-            .ok_or_else(|| {
-                format!("Unknown viewer {profile:?}. Select the name to create a profile.")
-            })
-    }
-
-    fn find(&self, profile: &str, path: &Path, title: u32) -> Result<Option<&Item>> {
-        Ok(self
-            .items(profile)?
+    fn find(&self, path: &Path, title: u32) -> Option<&Item> {
+        self.items
             .iter()
-            .find(|i| i.source == path && i.title == title))
+            .find(|i| i.source == path && i.title == title)
     }
 
-    fn put(&mut self, profile: &str, item: Item) -> Result<()> {
-        let items = self.profiles.get_mut(profile).ok_or("Unknown viewer")?;
-        items.retain(|i| i.source != item.source || i.title != item.title);
-        items.insert(0, item);
-        Ok(())
+    fn put(&mut self, item: Item) {
+        self.items
+            .retain(|i| i.source != item.source || i.title != item.title);
+        self.items.insert(0, item);
+    }
+
+    fn update_in_place_or_put(&mut self, item: Item) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|i| i.source == item.source && i.title == item.title)
+        {
+            *existing = item;
+        } else {
+            self.items.insert(0, item);
+        }
+    }
+
+    fn push_if_missing(&mut self, item: Item) {
+        if self.find(&item.source, item.title).is_none() {
+            self.items.push(item);
+        }
+    }
+
+    fn remove(&mut self, path: &Path, title: u32) -> usize {
+        let before = self.items.len();
+        self.items
+            .retain(|i| i.source != path || i.title != title);
+        before - self.items.len()
+    }
+
+    fn clear(&mut self) -> usize {
+        let count = self.items.len();
+        self.items.clear();
+        count
     }
 }
 
-pub fn active_profile(dir: &Path) -> Result<String> {
-    Ok(Library::read(dir)?.active)
-}
-
-/// Bind a running player to its original viewer, even if the selection changes
-/// in a second window or process before the next checkpoint.
+/// Active local playback tracker for one media item.
 #[derive(Clone, Debug)]
 pub struct Playback {
     dir: PathBuf,
-    pub profile: String,
     pub item: Item,
     pub threshold_percent: f64,
 }
@@ -180,7 +173,6 @@ pub struct Playback {
 impl Playback {
     pub fn open(
         dir: &Path,
-        profile: Option<&str>,
         source: &Path,
         title: u32,
         duration_ms: u64,
@@ -188,10 +180,9 @@ impl Playback {
     ) -> Result<Self> {
         threshold(threshold_percent)?;
         let library = Library::read(dir)?;
-        let profile = profile.unwrap_or(&library.active);
         let source = canonical(source)?;
         let mut item = library
-            .find(profile, &source, title)?
+            .find(&source, title)
             .cloned()
             .unwrap_or_else(|| Item {
                 source,
@@ -203,7 +194,6 @@ impl Playback {
         }
         Ok(Self {
             dir: dir.to_owned(),
-            profile: profile.into(),
             item,
             threshold_percent,
         })
@@ -212,7 +202,10 @@ impl Playback {
     pub fn record(&mut self, position_ms: u64) -> Result<()> {
         let mut next = self.item.clone();
         next.progress(position_ms, self.threshold_percent)?;
-        Library::edit(&self.dir, |lib| lib.put(&self.profile, next.clone()))?;
+        Library::edit(&self.dir, |lib| {
+            lib.put(next.clone());
+            Ok(())
+        })?;
         self.item = next;
         Ok(())
     }
@@ -429,7 +422,6 @@ pub fn file_duration(path: &Path) -> Result<u64> {
 #[serde(deny_unknown_fields)]
 struct Request {
     action: String,
-    profile: Option<String>,
     source: Option<PathBuf>,
     title: Option<u32>,
     position_ms: Option<u64>,
@@ -451,14 +443,11 @@ pub fn operation_with_catalog<'a>(
         Some(value) => threshold(value)?,
         None => preferences(dir)?.threshold_percent,
     };
-    let list = matches!(
-        action,
-        "profiles" | "select" | "continue" | "history" | "library"
-    );
+    let list = matches!(action, "continue" | "history" | "library");
     if !list
         && !matches!(
             action,
-            "status" | "update" | "resume" | "watched" | "unwatched"
+            "status" | "update" | "resume" | "watched" | "unwatched" | "clear"
         )
     {
         return Err(format!("Unknown watch state action {action:?}"));
@@ -472,52 +461,60 @@ pub fn operation_with_catalog<'a>(
     if req.position_ms.is_some() != (action == "update") {
         return Err("Only update takes a position_ms and it is required".into());
     }
-    let mut library = if action == "select" {
-        let viewer = name(req.profile.as_deref().ok_or("Choose a viewer name")?)?;
-        let previous = Library::edit(dir, |lib| {
-            lib.profiles.entry(viewer.into()).or_default();
-            Ok(std::mem::replace(&mut lib.active, viewer.into()))
-        })?;
-        if previous != viewer {
-            crate::dvd_remote::release_viewer(dir, &previous);
+    let mut result = json!({
+        "operation": "watch_state",
+        "action": action,
+        "threshold_percent": percent,
+    });
+    if action == "clear" {
+        if let Some(raw_source) = req.source.as_deref() {
+            let path = canonical(raw_source)
+                .unwrap_or_else(|_| simplify_windows_path(raw_source.to_path_buf()));
+            let title = req.title.unwrap_or(0);
+            let (cleared, items) = Library::edit(dir, |lib| {
+                let removed = lib.remove(&path, title);
+                Ok((removed, lib.items.clone()))
+            })?;
+            if title > 0 {
+                crate::dvd_remote::clear_saved_positions(dir, Some((&path, title)))?;
+            }
+            result["cleared"] = json!(cleared);
+            result["remaining"] = json!(items.len());
+            result["items"] = json!(items);
+            return Ok(result);
         }
-        Library::read(dir)?
-    } else {
-        Library::read(dir)?
-    };
-    if req.profile.as_deref().unwrap_or(&library.active) == DEFAULT_PROFILE
-        && (matches!(action, "history" | "continue") || req.title.is_some())
-    {
+        if req.title.is_some() {
+            return Err("Choose a local media source".into());
+        }
+        let cleared = Library::edit(dir, |lib| Ok(lib.clear()))?;
+        crate::dvd_remote::clear_saved_positions(dir, None)?;
+        result["cleared"] = json!(cleared);
+        result["remaining"] = json!(0);
+        result["items"] = json!([]);
+        return Ok(result);
+    }
+
+    let mut library = Library::read(dir)?;
+    if matches!(action, "history" | "continue") || req.title.is_some() {
         for (source, title, position_ms) in crate::dvd_remote::saved_positions(dir) {
             let source = canonical(&source).unwrap_or_else(|_| simplify_windows_path(source));
-            if library.find(DEFAULT_PROFILE, &source, title)?.is_some() {
+            if library.find(&source, title).is_some() {
                 continue;
             }
             if let Ok(duration_ms) = crate::dvd_remote::watch_duration(&source, title) {
                 if position_ms <= duration_ms {
-                    library.put(
-                        DEFAULT_PROFILE,
-                        Item {
-                            source,
-                            title,
-                            duration_ms,
-                            position_ms,
-                            watched: position_ms as f64 * 100.0 >= duration_ms as f64 * percent,
-                            last_watched_ms: None,
-                        },
-                    )?;
+                    library.push_if_missing(Item {
+                        source,
+                        title,
+                        duration_ms,
+                        position_ms,
+                        watched: position_ms as f64 * 100.0 >= duration_ms as f64 * percent,
+                    });
                 }
             }
         }
     }
-    let profile = req.profile.as_deref().unwrap_or(&library.active);
-    let items = library.items(profile)?;
-    let mut result = json!({"operation":"watch_state", "action":action, "profile":profile,
-        "active_profile":library.active, "threshold_percent":percent});
-    if matches!(action, "profiles" | "select") {
-        result["profiles"] = json!(library.profiles.keys().collect::<Vec<_>>());
-        return Ok(result);
-    }
+    let items = library.items.as_slice();
     if action == "library" {
         let indexed = items
             .iter()
@@ -543,12 +540,10 @@ pub fn operation_with_catalog<'a>(
         return Ok(result);
     }
     if list {
-        let mut rows: Vec<_> = items
+        let rows: Vec<_> = items
             .iter()
             .filter(|item| action == "history" || item.resume_ms() > 0)
             .collect();
-        // Stable ordering keeps the latest transaction first on clock ties.
-        rows.sort_by_key(|i| std::cmp::Reverse(i.last_watched_ms));
         result["items"] = json!(rows);
         return Ok(result);
     }
@@ -564,7 +559,7 @@ pub fn operation_with_catalog<'a>(
         return Err("The source has no measurable duration".into());
     }
     let mut item = library
-        .find(profile, &path, title)?
+        .find(&path, title)
         .cloned()
         .unwrap_or_else(|| Item {
             source: path.clone(),
@@ -574,7 +569,6 @@ pub fn operation_with_catalog<'a>(
     item.duration_ms = duration;
     let mut playback = Playback {
         dir: dir.to_owned(),
-        profile: profile.to_owned(),
         item,
         threshold_percent: percent,
     };
@@ -583,17 +577,17 @@ pub fn operation_with_catalog<'a>(
         "watched" | "unwatched" => {
             playback.item = Library::edit(dir, |lib| {
                 let mut item = lib
-                    .find(profile, &path, title)?
+                    .find(&path, title)
                     .cloned()
                     .unwrap_or(playback.item);
                 item.duration_ms = duration;
                 item.watched = action == "watched";
                 if item.watched {
-                    item.last_watched_ms = Some(now()?);
+                    lib.put(item.clone());
                 } else {
                     item.position_ms = 0;
+                    lib.update_in_place_or_put(item.clone());
                 }
-                lib.put(profile, item.clone())?;
                 Ok(item)
             })?;
         }
@@ -601,7 +595,7 @@ pub fn operation_with_catalog<'a>(
             let start = playback.item.resume_ms();
             if title > 0 {
                 result["playback"] =
-                    crate::dvd_remote::resume_title(dir, profile, &path, title, start)?;
+                    crate::dvd_remote::resume_title(dir, &path, title, start)?;
             } else {
                 let selector = FrameSelector {
                     time_ms: Some(start),
@@ -700,25 +694,118 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_players_keep_their_bound_viewer_and_each_others_updates() {
+    fn concurrent_players_preserve_each_others_anonymous_updates() {
         let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("watch-viewers");
+        let data = crate::overrides::TestDataDir::new("watch-concurrent");
         let mut players = Vec::new();
         for title in 1..=6 {
-            players.push(Playback::open(&data.path, None, &data.path, title, 2000, 90.0).unwrap());
+            players.push(Playback::open(&data.path, &data.path, title, 2000, 90.0).unwrap());
         }
-        operation_in(&json!({"action":"select","profile":"Second"}), &data.path).unwrap();
         std::thread::scope(|scope| {
             for mut session in players {
                 scope.spawn(move || session.record(session.item.title as u64 * 100).unwrap());
             }
         });
         let library = Library::read(&data.path).unwrap();
-        assert!(library.items("Second").unwrap().is_empty());
-        assert_eq!(library.items(DEFAULT_PROFILE).unwrap().len(), 6);
-        for item in library.items(DEFAULT_PROFILE).unwrap() {
+        assert_eq!(library.items.len(), 6);
+        for item in &library.items {
             assert_eq!(item.position_ms, u64::from(item.title) * 100);
         }
+        let persisted: Value =
+            serde_json::from_str(&fs::read_to_string(data.path.join("watch-state.json")).unwrap())
+                .unwrap();
+        for forbidden in ["profiles", "active", "active_profile", "profile", "viewer"] {
+            assert!(persisted.get(forbidden).is_none(), "{persisted}");
+        }
+    }
+
+    #[test]
+    fn persisted_state_omits_identifying_viewer_records_and_rejects_profile_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("watch-anonymous");
+        let mut session = Playback::open(&data.path, &data.path, 1, 2000, 90.0).unwrap();
+        session.record(500).unwrap();
+        let raw = fs::read_to_string(data.path.join("watch-state.json")).unwrap();
+        let persisted: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            persisted.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["items", "schema"]
+        );
+        let item = &persisted["items"][0];
+        assert_eq!(
+            item.as_object().unwrap().keys().collect::<Vec<_>>(),
+            vec!["duration_ms", "position_ms", "source", "title", "watched"]
+        );
+        for forbidden in [
+            "profiles",
+            "active",
+            "active_profile",
+            "profile",
+            "viewer",
+            "last_watched_ms",
+        ] {
+            assert!(!raw.contains(forbidden), "unexpected {forbidden} in {raw}");
+        }
+        for invalid in [
+            json!({"action": "profiles"}),
+            json!({"action": "select", "profile": "Living room"}),
+            json!({"action": "continue", "profile": "Living room"}),
+            json!({"action": "clear", "title": 1}),
+        ] {
+            assert!(
+                operation_in(&invalid, &data.path).is_err(),
+                "expected rejection for {invalid}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(data.path.join("watch-state.json")).unwrap(),
+            raw
+        );
+    }
+
+    #[test]
+    fn continue_ordering_and_clear_single_or_all_items() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("watch-clear");
+        let first = data.path.join("first.bin");
+        let second = data.path.join("second.bin");
+        fs::write(&first, b"a").unwrap();
+        fs::write(&second, b"b").unwrap();
+
+        let mut s1 = Playback::open(&data.path, &first, 0, 2000, 90.0).unwrap();
+        s1.record(400).unwrap();
+        let mut s2 = Playback::open(&data.path, &second, 0, 2000, 90.0).unwrap();
+        s2.record(700).unwrap();
+
+        let cont = operation_in(&json!({"action": "continue"}), &data.path).unwrap();
+        assert_eq!(cont["items"][0]["source"], json!(canonical(&second).unwrap()));
+        assert_eq!(cont["items"][1]["source"], json!(canonical(&first).unwrap()));
+
+        // Updating first moves it back to the top of Continue Watching.
+        s1.record(900).unwrap();
+        let cont = operation_in(&json!({"action": "continue"}), &data.path).unwrap();
+        assert_eq!(cont["items"][0]["source"], json!(canonical(&first).unwrap()));
+        assert_eq!(cont["items"][1]["source"], json!(canonical(&second).unwrap()));
+
+        // Clear one item (even after removing the underlying file).
+        fs::remove_file(&first).unwrap();
+        let cleared_one =
+            operation_in(&json!({"action": "clear", "source": first}), &data.path).unwrap();
+        assert_eq!(cleared_one["cleared"], 1);
+        assert_eq!(cleared_one["remaining"], 1);
+        let cont = operation_in(&json!({"action": "continue"}), &data.path).unwrap();
+        assert_eq!(cont["items"].as_array().unwrap().len(), 1);
+        assert_eq!(cont["items"][0]["source"], json!(canonical(&second).unwrap()));
+
+        // Clear all remaining saved entries.
+        let cleared_all = operation_in(&json!({"action": "clear"}), &data.path).unwrap();
+        assert_eq!(cleared_all["cleared"], 1);
+        assert_eq!(cleared_all["remaining"], 0);
+        assert_eq!(cleared_all["items"], json!([]));
+        let cont = operation_in(&json!({"action": "continue"}), &data.path).unwrap();
+        assert_eq!(cont["items"], json!([]));
+        let hist = operation_in(&json!({"action": "history"}), &data.path).unwrap();
+        assert_eq!(hist["items"], json!([]));
     }
 
     #[test]
@@ -751,11 +838,14 @@ mod tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("watch-malformed");
         let path = data.path.join("watch-state.json");
-        for bytes in ["{", r#"{"schema":88,"profiles":{},"active":"Unknown"}"#] {
+        for bytes in [
+            "{",
+            r#"{"schema":88,"items":[]}"#,
+            r#"{"schema":1,"active":"Default","profiles":{"Default":[]}}"#,
+        ] {
             fs::write(&path, bytes).unwrap();
-            assert!(
-                operation_in(&json!({"action":"select","profile":"Second"}), &data.path).is_err()
-            );
+            assert!(operation_in(&json!({"action":"continue"}), &data.path).is_err());
+            assert!(operation_in(&json!({"action":"clear"}), &data.path).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         }
     }
@@ -879,20 +969,16 @@ mod tests {
             let verbatim = PathBuf::from(format!(r"\\?\{text}"));
             assert_eq!(canonical(&verbatim).unwrap(), resolved);
 
-            // A legacy watch-state.json containing a verbatim normal path normalizes on read.
+            // A persisted watch-state.json containing a verbatim normal path normalizes on read.
             let legacy = json!({
                 "schema": 1,
-                "active": DEFAULT_PROFILE,
-                "profiles": {
-                    DEFAULT_PROFILE: [{
-                        "source": verbatim,
-                        "title": 0,
-                        "position_ms": 500,
-                        "duration_ms": 2000,
-                        "watched": false,
-                        "last_watched_ms": 12345
-                    }]
-                }
+                "items": [{
+                    "source": verbatim,
+                    "title": 0,
+                    "position_ms": 500,
+                    "duration_ms": 2000,
+                    "watched": false
+                }]
             });
             fs::write(data.path.join("watch-state.json"), legacy.to_string()).unwrap();
             let list = operation_in(&json!({"action": "continue"}), &data.path).unwrap();
