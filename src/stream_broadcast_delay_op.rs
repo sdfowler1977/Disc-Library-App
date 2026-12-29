@@ -23,7 +23,6 @@ use disc_library::stream_broadcast_delay::{
     frame_audio_sample_range, live_status_snapshot, redact_endpoint, reset_live_status,
     scheduled_frame_offset_us, slice_audio_pcm_i16, AudioEndBehavior, BroadcastDelayConfig,
     BroadcastDelayStatus, FlushPace, StopBehavior, DEFAULT_CONNECT_TIMEOUT_MS,
-    DEFAULT_MIN_PACING_MS,
 };
 use disc_os_ffi::h264_annexb::LiveVideoCodec;
 use serde::{Deserialize, Serialize};
@@ -61,7 +60,7 @@ pub(crate) fn current_delay_config() -> BroadcastDelayConfig {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct PersistedBroadcastDelay {
+struct BroadcastDelaySettings {
     config: BroadcastDelayConfig,
     fps: u32,
     frame_count: u32,
@@ -76,47 +75,45 @@ struct PersistedBroadcastDelay {
     audio_bitrate_kbps: u32,
     keyframe_interval_seconds: u32,
     workers: u32,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct BroadcastDelayHistory {
+    // Older state documents stored settings alongside the last result. Keep
+    // those values as fallbacks, but never copy a resolved run into them.
+    #[serde(flatten)]
+    legacy: Option<BroadcastDelaySettings>,
     last_endpoint: Option<String>,
     last_status: BroadcastDelayStatus,
     last_run_summary: Option<Value>,
-}
-
-impl PersistedBroadcastDelay {
-    fn with_defaults() -> Self {
-        let config = active_studio_delay_config();
-        let last_status = BroadcastDelayStatus::from_config(&config);
-        Self {
-            config,
-            fps: 0,
-            frame_count: 0,
-            pacing_ms: 0,
-            min_pacing_ms: DEFAULT_MIN_PACING_MS,
-            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
-            audio_end_behavior: AudioEndBehavior::Pad,
-            video_bitrate_kbps: 1500,
-            audio_bitrate_kbps: 128,
-            keyframe_interval_seconds: 1,
-            workers: 0,
-            last_endpoint: None,
-            last_status,
-            last_run_summary: None,
-        }
-    }
 }
 
 fn state_path() -> PathBuf {
     crate::queue::home().join(STATE_FILE)
 }
 
-fn load_state() -> PersistedBroadcastDelay {
+fn load_history() -> BroadcastDelayHistory {
     let path = state_path();
     fs::read_to_string(&path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<PersistedBroadcastDelay>(&raw).ok())
-        .unwrap_or_else(PersistedBroadcastDelay::with_defaults)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
-fn save_state(state: &PersistedBroadcastDelay) -> R<()> {
+pub(crate) fn legacy_defaults() -> R<serde_json::Map<String, Value>> {
+    let Some(previous) = load_history().legacy else {
+        return Ok(serde_json::Map::new());
+    };
+    let Value::Object(mut fields) = serde_json::to_value(previous).map_err(|e| e.to_string())? else {
+        return Err("Invalid broadcast delay settings".into());
+    };
+    if let Some(Value::Object(policy)) = fields.remove("config") {
+        fields.extend(policy);
+    }
+    Ok(fields)
+}
+
+fn save_history(state: &BroadcastDelayHistory) -> R<()> {
     let path = state_path();
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -124,7 +121,7 @@ fn save_state(state: &PersistedBroadcastDelay) -> R<()> {
     }
     let body = serde_json::to_string_pretty(state)
         .map_err(|e| format!("Failed to serialize stream_broadcast_delay state: {e}"))?;
-    fs::write(&path, body)
+    crate::queue::save(&path, &body)
         .map_err(|e| format!("Failed to save stream_broadcast_delay state: {e}"))
 }
 
@@ -290,8 +287,6 @@ impl PacketSink for MeteredTransportSink {
 // ---------------------------------------------------------------------------
 // Pure-Rust streaming video & photo decoding under R16 BudgetLease
 // ---------------------------------------------------------------------------
-
-const MAX_STREAM_DECODE_WINDOW_FRAMES: usize = 16;
 
 enum StreamingVideoBackend {
     StillPhoto {
@@ -525,11 +520,8 @@ fn plan_decode_window_lease(
         .saturating_mul(header_h)
         .saturating_mul(if has_alpha { 8 } else { 6 })) as u64;
 
-    let max_batch = eff_workers
-        .max(1)
-        .min(total_frames.max(1))
-        .min(MAX_STREAM_DECODE_WINDOW_FRAMES);
-    let mut candidate_batch = max_batch;
+    // One frame per requested worker, limited by the work left and the live lease.
+    let mut candidate_batch = eff_workers.max(1).min(total_frames.max(1));
     let base_reader_frames = if supports_streaming {
         2usize
     } else {
@@ -774,7 +766,8 @@ fn prepare_yuv_frames_multicore(
     if total == 0 {
         return Ok(Vec::new());
     }
-    let worker_count = effective_workers.max(1).min(total);
+    // A large requested window can be processed in chunks on the usable CPUs.
+    let worker_count = effective_workers.max(1).min(total).min(available_cores());
     if worker_count == 1 {
         let mut out = Vec::with_capacity(total);
         for rgb in frames_rgb {
@@ -883,10 +876,8 @@ fn opt_text<'a>(input: &'a Value, key: &str) -> R<Option<&'a str>> {
     }
 }
 
-fn apply_config_overrides(
-    state: &mut PersistedBroadcastDelay,
-    input: &Value,
-) -> R<()> {
+fn broadcast_delay_settings(input: &Value) -> R<BroadcastDelaySettings> {
+    let mut state = BroadcastDelaySettings::default();
     if let Some(enabled) = opt_bool(input, "enabled")? {
         state.config.enabled = enabled;
     }
@@ -960,7 +951,7 @@ fn apply_config_overrides(
     if let Some(workers) = opt_u32(input, "workers")? {
         state.workers = workers;
     }
-    Ok(())
+    Ok(state)
 }
 
 fn available_cores() -> usize {
@@ -996,7 +987,7 @@ fn active_resource_mode(yolo: bool) -> &'static str {
 // Operation entry point (CLI, served RPC, native Operations UI)
 // ---------------------------------------------------------------------------
 
-pub(crate) fn operation(input: &Value) -> R<Value> {
+pub(crate) fn operation(input: &Value, request: &Value) -> R<Value> {
     let obj = input
         .as_object()
         .ok_or("stream_broadcast_delay request must be a JSON object")?;
@@ -1015,8 +1006,8 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
 
     match action.trim().to_ascii_lowercase().as_str() {
         "status" => action_status(),
-        "configure" => action_configure(input),
-        "reset" => action_reset(),
+        "configure" => action_configure(input, request),
+        "reset" => action_reset(request),
         "stream" => action_stream(input),
         other => Err(format!(
             "Unknown stream_broadcast_delay action {other:?} (expected stream, configure, status, or reset)"
@@ -1024,125 +1015,86 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     }
 }
 
+fn current_settings() -> R<BroadcastDelaySettings> {
+    // Status and reset accept no stream parameters. Resolve the same registry
+    // fields as a run without media or request overrides, without saving them.
+    let defaults = crate::engine_cli::operation_fields(
+        "stream_broadcast_delay",
+        &json!({"action": "configure"}),
+        false,
+    )?;
+    broadcast_delay_settings(&defaults)
+}
+
+fn configuration_response(
+    action: &str,
+    settings: &BroadcastDelaySettings,
+    status: &BroadcastDelayStatus,
+) -> R<Value> {
+    let mut response = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    response["ok"] = json!(true);
+    response["operation"] = json!("stream_broadcast_delay");
+    response["action"] = json!(action);
+    response["config"] = settings.config.to_json();
+    response["status"] = status.to_json();
+    response["effective_workers"] = json!(effective_workers(settings.workers));
+    response["available_cores"] = json!(available_cores());
+    response["resource_mode"] = json!(active_resource_mode(settings.config.yolo));
+    Ok(response)
+}
+
 fn action_status() -> R<Value> {
-    let state = load_state();
+    use disc_library::stream_broadcast_delay::DelayState;
+    let settings = current_settings()?;
+    let history = load_history();
     let live = live_status_snapshot();
-    // Prefer active live status when packets have flowed in this process, else persisted status.
-    let status = if live.packets_enqueued > 0
-        || live.buffered_packets > 0
-        || live.configured_delay_ms != 0
-        || live.enabled
-    {
-        live
+    let mut status = if matches!(live.state, DelayState::Disabled | DelayState::Idle) {
+        history.last_status
     } else {
-        let mut s = state.last_status.clone();
-        s.enabled = state.config.enabled;
-        s.configured_delay_ms = state.config.delay_ms;
-        s.memory_limit_bytes = state.config.memory_limit_bytes;
-        s.effective_memory_limit_bytes = state.config.effective_memory_limit_bytes().unwrap_or(0);
-        s.stop_behavior = state.config.stop_behavior;
-        s.flush_pace = state.config.flush_pace;
-        s.preserve_sync = state.config.preserve_sync;
-        s.yolo = state.config.effective_yolo();
-        s
+        live
     };
-    let workers = effective_workers(state.workers);
-    Ok(json!({
-        "ok": true,
-        "operation": "stream_broadcast_delay",
-        "action": "status",
-        "config": state.config.to_json(),
-        "status": status.to_json(),
-        "fps": state.fps,
-        "frame_count": state.frame_count,
-        "pacing_ms": state.pacing_ms,
-        "min_pacing_ms": state.min_pacing_ms,
-        "connect_timeout_ms": state.connect_timeout_ms,
-        "audio_end_behavior": state.audio_end_behavior.id(),
-        "video_bitrate_kbps": state.video_bitrate_kbps,
-        "audio_bitrate_kbps": state.audio_bitrate_kbps,
-        "keyframe_interval_seconds": state.keyframe_interval_seconds,
-        "workers": state.workers,
-        "effective_workers": workers,
-        "available_cores": available_cores(),
-        "resource_mode": active_resource_mode(state.config.yolo),
-        "last_endpoint": state.last_endpoint,
-        "last_run": state.last_run_summary,
-        "local_preview_immediate": true,
-        "local_recording_immediate": true,
-        "unrelated_sources_blocked": false,
-    }))
+    if matches!(status.state, DelayState::Disabled | DelayState::Idle) {
+        status = BroadcastDelayStatus::from_config(&settings.config);
+    } else if status.state == DelayState::Stopped {
+        // Retain the delivery counters while showing the next stream's policy.
+        status.enabled = settings.config.enabled;
+        status.configured_delay_ms = settings.config.delay_ms;
+        status.memory_limit_bytes = settings.config.memory_limit_bytes;
+        status.effective_memory_limit_bytes = settings.config.effective_memory_limit_bytes().unwrap_or(0);
+        status.stop_behavior = settings.config.stop_behavior;
+        status.flush_pace = settings.config.flush_pace;
+        status.preserve_sync = settings.config.preserve_sync;
+        status.yolo = settings.config.effective_yolo();
+    }
+    let mut response = configuration_response("status", &settings, &status)?;
+    response["last_endpoint"] = json!(history.last_endpoint);
+    response["last_run"] = history.last_run_summary.unwrap_or(Value::Null);
+    response["local_preview_immediate"] = json!(true);
+    response["local_recording_immediate"] = json!(true);
+    response["unrelated_sources_blocked"] = json!(false);
+    Ok(response)
 }
 
-fn action_configure(input: &Value) -> R<Value> {
-    let mut state = load_state();
-    apply_config_overrides(&mut state, input)?;
-    let status = BroadcastDelayStatus::from_config(&state.config);
-    state.last_status = status.clone();
-    reset_live_status(&state.config);
-    save_state(&state)?;
-
-    let workers = effective_workers(state.workers);
-    Ok(json!({
-        "ok": true,
-        "operation": "stream_broadcast_delay",
-        "action": "configure",
-        "config": state.config.to_json(),
-        "status": status.to_json(),
-        "fps": state.fps,
-        "frame_count": state.frame_count,
-        "pacing_ms": state.pacing_ms,
-        "min_pacing_ms": state.min_pacing_ms,
-        "connect_timeout_ms": state.connect_timeout_ms,
-        "audio_end_behavior": state.audio_end_behavior.id(),
-        "video_bitrate_kbps": state.video_bitrate_kbps,
-        "audio_bitrate_kbps": state.audio_bitrate_kbps,
-        "keyframe_interval_seconds": state.keyframe_interval_seconds,
-        "workers": state.workers,
-        "effective_workers": workers,
-        "available_cores": available_cores(),
-        "resource_mode": active_resource_mode(state.config.yolo),
-    }))
+fn action_configure(input: &Value, request: &Value) -> R<Value> {
+    let settings = broadcast_delay_settings(input)?;
+    crate::engine_cli::save_broadcast_delay_settings(request)?;
+    let mut history = load_history();
+    history.last_status = BroadcastDelayStatus::from_config(&settings.config);
+    save_history(&history)?;
+    reset_live_status(&settings.config);
+    configuration_response("configure", &settings, &history.last_status)
 }
 
-fn action_reset() -> R<Value> {
-    let state = PersistedBroadcastDelay {
-        config: BroadcastDelayConfig::default(),
-        fps: 0,
-        frame_count: 0,
-        pacing_ms: 0,
-        min_pacing_ms: DEFAULT_MIN_PACING_MS,
-        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
-        audio_end_behavior: AudioEndBehavior::Pad,
-        video_bitrate_kbps: 1500,
-        audio_bitrate_kbps: 128,
-        keyframe_interval_seconds: 1,
-        workers: 0,
-        last_endpoint: None,
-        last_status: BroadcastDelayStatus::default(),
-        last_run_summary: None,
-    };
-    reset_live_status(&state.config);
-    save_state(&state)?;
-    Ok(json!({
-        "ok": true,
-        "operation": "stream_broadcast_delay",
-        "action": "reset",
-        "config": state.config.to_json(),
-        "status": state.last_status.to_json(),
-        "min_pacing_ms": state.min_pacing_ms,
-        "connect_timeout_ms": state.connect_timeout_ms,
-        "audio_end_behavior": state.audio_end_behavior.id(),
-        "workers": 0,
-        "effective_workers": available_cores(),
-        "available_cores": available_cores(),
-        "resource_mode": active_resource_mode(false),
-    }))
+fn action_reset(request: &Value) -> R<Value> {
+    crate::engine_cli::save_broadcast_delay_settings(request)?;
+    save_history(&BroadcastDelayHistory::default())?;
+    let settings = current_settings()?;
+    reset_live_status(&settings.config);
+    configuration_response("reset", &settings, &BroadcastDelayStatus::from_config(&settings.config))
 }
 
 fn action_stream(input: &Value) -> R<Value> {
-    let mut run_state = load_state();
-    apply_config_overrides(&mut run_state, input)?;
+    let run_state = broadcast_delay_settings(input)?;
 
     let source_raw = opt_text(input, "source")?
         .map(str::trim)
@@ -1368,7 +1320,9 @@ fn action_stream(input: &Value) -> R<Value> {
 
     let mut batch_start = 0usize;
     while batch_start < total_frames {
-        let batch_end = (batch_start + media.decode_window_frames.max(1)).min(total_frames);
+        let batch_end = batch_start
+            .saturating_add(media.decode_window_frames.max(1))
+            .min(total_frames);
         let batch_len = batch_end - batch_start;
 
         // Decode and prepare ONLY this bounded batch under `media.decode_lease`.
@@ -1382,7 +1336,9 @@ fn action_stream(input: &Value) -> R<Value> {
                     source_frame_count,
                     clear_cache_after_frame,
                 } => {
-                    let mut batch_rgb = Vec::with_capacity(batch_len);
+                    let mut batch_rgb = Vec::new();
+                    batch_rgb.try_reserve_exact(batch_len)
+                        .map_err(|e| format!("Cannot allocate the video decode window: {e}"))?;
                     for idx in batch_start..batch_end {
                         let frame_idx = idx % (*source_frame_count).max(1);
                         let frame = reader.load_frame(frame_idx)?;
@@ -1664,6 +1620,8 @@ fn action_stream(input: &Value) -> R<Value> {
         "height": height,
         "fps": fps,
         "frames_encoded": total_frames,
+        "pacing_ms": run_state.pacing_ms,
+        "keyframe_interval_seconds": run_state.keyframe_interval_seconds,
         "video_duration_ms": video_duration_ms,
         "audio_packets_encoded": audio_packets_encoded,
         "audio_samples_encoded": audio_samples_encoded,
@@ -1690,10 +1648,13 @@ fn action_stream(input: &Value) -> R<Value> {
         "unrelated_sources_blocked": false,
     });
 
-    run_state.last_endpoint = Some(redacted_endpoint);
-    run_state.last_status = final_status;
-    run_state.last_run_summary = Some(summary.clone());
-    save_state(&run_state)?;
+    // Request overrides apply only to this stream. Keep its measurements
+    // separate from the settings used to start the next stream.
+    let mut history = load_history();
+    history.last_endpoint = Some(redacted_endpoint);
+    history.last_status = final_status;
+    history.last_run_summary = Some(summary.clone());
+    save_history(&history)?;
 
     Ok(summary)
 }
@@ -1705,6 +1666,7 @@ mod tests {
 
     #[test]
     fn streaming_decode_enforces_memory_budget_lease_and_bounds_window() {
+        let _lock = disc_library::memory_budget::shared_budget_test_lock();
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
             .join("tmp")
@@ -1747,15 +1709,41 @@ mod tests {
             assert_eq!(media.peak_decode_lease_bytes, (64 * 48 * 3 + 64 * 48 * 3 / 2) as u64);
         }
 
-        // Plan decode window on a long 200-frame streaming video stays bounded <= MAX_STREAM_DECODE_WINDOW_FRAMES.
-        let (window, _cache, _clear, lease, planned) =
-            plan_decode_window_lease(64, 48, false, true, 200, 200, 64, false)
-                .expect("standard mode plans bounded streaming window");
-        assert!(window <= MAX_STREAM_DECODE_WINDOW_FRAMES);
-        assert!(window < 200);
-        assert!(planned > 0);
-        drop(lease);
-
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_window_tracks_workers_remaining_frames_and_memory() {
+        let _lock = disc_library::memory_budget::shared_budget_test_lock();
+        let reader = 2 * 64 * 48 * 6;
+        let frame = 64 * 48 * 9 / 2;
+        let plan = |frames, workers, yolo| {
+            plan_decode_window_lease(64, 48, false, true, 200, frames, workers, yolo).unwrap()
+        };
+        for mode in [ResourceMode::Standard, ResourceMode::Performance] {
+            let _guard = enter_local_config(BudgetConfig {
+                mode,
+                ceiling: Ceiling::Bytes(reader + 64 * frame),
+                reserve: Some(0),
+            });
+            for (frames, workers, expected) in [(200, 64, 64), (23, 64, 23), (200, 3, 3)] {
+                let (window, _, _, lease, bytes) = plan(frames, workers, false);
+                assert_eq!(window, expected);
+                assert_eq!(bytes, reader + expected as u64 * frame);
+                assert_eq!(lease.reserved_bytes(), bytes);
+            }
+        }
+
+        let _guard = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(reader + 4 * frame),
+            reserve: Some(0),
+        });
+        let (window, _, _, lease, _) = plan(200, 64, false);
+        assert_eq!(window, 4);
+        assert_eq!(lease.reserved_bytes(), reader + 4 * frame);
+        let (window, _, _, lease, _) = plan(200, 64, true);
+        assert_eq!(window, 64);
+        assert_eq!(lease.reserved_bytes(), 0);
     }
 }

@@ -8872,9 +8872,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("status");
-        let allowed =
-            disc_library::stream_broadcast_delay::allowed_fields_for_action(action)?;
-        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        let allowed = disc_library::stream_broadcast_delay::allowed_fields_for_action(action)?;
+        // The registered fields supply the defaults for new configurations.
+        // Keep older local choices below saved settings and request overrides.
+        fields = if matches!(action.trim().to_ascii_lowercase().as_str(), "stream" | "configure") {
+            crate::stream_broadcast_delay_op::legacy_defaults()?
+        } else {
+            serde_json::Map::new()
+        };
         Some(allowed)
     } else {
         None
@@ -10362,7 +10367,7 @@ fn run_operation_inner(
         "psd_sequence" => crate::psd_sequence::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
-        "stream_broadcast_delay" => crate::stream_broadcast_delay_op::operation(&x),
+        "stream_broadcast_delay" => crate::stream_broadcast_delay_op::operation(&x, input),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
@@ -11421,6 +11426,37 @@ fn lock_studio_settings() -> R<File> {
         .map_err(|e| e.to_string())?;
     lock.lock().map_err(|e| e.to_string())?;
     Ok(lock)
+}
+
+/// Save only the fields the operator edited. Read under the writer lock so a
+/// concurrent settings change cannot be overwritten by a merged request.
+pub(crate) fn save_broadcast_delay_settings(request: &Value) -> R<()> {
+    use crate::settings_registry::SettingValue;
+
+    let _lock = lock_studio_settings()?;
+    let mut settings = runtime_settings()?;
+    let reset = request["action"]
+        .as_str()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("reset"));
+    if reset {
+        settings.clear_user_override("stream_broadcast_delay");
+    }
+    for &field in disc_library::stream_broadcast_delay::allowed_fields_for_action("configure")? {
+        if field == "action" {
+            continue;
+        }
+        let key = format!("stream_broadcast_delay.{field}");
+        if reset {
+            settings.clear_user_override(&key);
+        } else if let Some(value) = request.get(field) {
+            let descriptor = settings.descriptor(&key)
+                .ok_or_else(|| format!("Unknown setting {key}"))?;
+            let value = SettingValue::from_json(value, descriptor.kind)
+                .map_err(|e| e.to_string())?;
+            settings.set_user(&key, value).map_err(|e| e.to_string())?;
+        }
+    }
+    save_studio_settings_unlocked(&settings, &crate::queue::home())
 }
 
 /// Load the streaming_outputs state from `studio.json` (caller holds `studio.lock`).

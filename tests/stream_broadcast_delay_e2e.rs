@@ -65,6 +65,7 @@ impl Drop for Scratch {
 
 fn cli_cmd(data: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    cmd.args(["--accelerator", "cpu"]);
     cmd.current_dir(data);
     cmd.env_remove("DISC_LIBRARY_DATA");
     cmd.env_remove("DISC_LIVE_HOME");
@@ -235,6 +236,7 @@ struct TimedRtmpPacket {
 
 struct TimedRtmpCapture {
     published_key: String,
+    metadata: Vec<u8>,
     video_packets: Vec<TimedRtmpPacket>,
     audio_packets: Vec<TimedRtmpPacket>,
 }
@@ -362,6 +364,7 @@ fn spawn_timed_rtmp_receiver() -> (u16, thread::JoinHandle<TimedRtmpCapture>) {
         let mut chunk_size = 128usize;
         let mut headers: HashMap<u32, Hdr> = HashMap::new();
         let mut published_key = String::new();
+        let mut metadata = Vec::new();
         let mut publish_started = Instant::now();
         let mut video_packets = Vec::new();
         let mut audio_packets = Vec::new();
@@ -465,6 +468,7 @@ fn spawn_timed_rtmp_receiver() -> (u16, thread::JoinHandle<TimedRtmpCapture>) {
                         payload[3],
                     ]) & 0x7FFF_FFFF) as usize;
                 }
+                0x12 => metadata = payload,
                 0x14 => {
                     let tokens = decode_amf0_strings(&payload);
                     match tokens.first().map(String::as_str).unwrap_or("") {
@@ -521,6 +525,7 @@ fn spawn_timed_rtmp_receiver() -> (u16, thread::JoinHandle<TimedRtmpCapture>) {
         }
         TimedRtmpCapture {
             published_key,
+            metadata,
             video_packets,
             audio_packets,
         }
@@ -1087,6 +1092,120 @@ fn served_rpc_settings_scoped_failure_and_nonblocking_unrelated_sources() {
 }
 
 #[test]
+fn configuration_keeps_temporary_overrides_and_older_settings_separate() {
+    let scratch = Scratch::new("registry-precedence");
+    let data = scratch.data();
+    let configured = cli_cmd(&data)
+        .env("DISC_LIBRARY_STREAM_BROADCAST_DELAY_FPS", "42")
+        .args(["--stream-broadcast-delay", r#"{"action":"configure","workers":3}"#])
+        .output()
+        .unwrap();
+    assert!(configured.status.success());
+    let response: Value = serde_json::from_slice(&configured.stdout).unwrap();
+    assert_eq!(response["fps"], 42);
+    let status = || cli_ok(&data, &["--stream-broadcast-delay", r#"{"action":"status"}"#]);
+    let current = status();
+    assert_eq!(current["fps"], 0);
+    assert_eq!(current["workers"], 3);
+    assert_eq!(current["connect_timeout_ms"], 15_000);
+    assert_eq!(current["video_bitrate_kbps"], 1_500);
+
+    // Existing local settings remain a fallback when the registry has no choice.
+    let older = json!({
+        "config": disc_library::stream_broadcast_delay::BroadcastDelayConfig::default(),
+        "fps": 25, "frame_count": 45, "pacing_ms": 5, "workers": 2,
+        "video_bitrate_kbps": 850, "audio_bitrate_kbps": 128, "keyframe_interval_seconds": 1,
+        "last_status": disc_library::stream_broadcast_delay::BroadcastDelayStatus::default()
+    });
+    fs::write(data.join("stream_broadcast_delay.json"), older.to_string()).unwrap();
+    let legacy = status();
+    assert_eq!(legacy["fps"], 25);
+    assert_eq!(legacy["workers"], 3);
+    cli_ok(&data, &["--settings-set", "stream_broadcast_delay.fps=0"]);
+    assert_eq!(status()["fps"], 0);
+}
+
+#[test]
+fn registry_settings_drive_status_and_served_media() {
+    let scratch = Scratch::new("registry-stream");
+    let data = scratch.data();
+    let video = scratch.path("input.mp4");
+    let audio = scratch.path("short.wav");
+    generate_playable_mp4(&video, 64, 48, 24, 30);
+    generate_playable_wav(&audio, 200);
+
+    // A previous configuration must not mask later registry edits.
+    cli_ok(
+        &data,
+        &["--stream-broadcast-delay", r#"{"action":"configure","fps":25}"#],
+    );
+    assert_eq!(cli_ok(&data, &["--settings-get", "stream_broadcast_delay.fps"])["value"], 25);
+    let settings = json!({
+        "fps": 10, "frame_count": 23, "pacing_ms": 12, "min_pacing_ms": 30,
+        "connect_timeout_ms": 4500, "audio_end_behavior": "end",
+        "video_bitrate_kbps": 900, "audio_bitrate_kbps": 192,
+        "keyframe_interval_seconds": 2, "workers": 19
+    });
+    for (field, value) in settings.as_object().unwrap() {
+        let raw = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+        let pair = format!("stream_broadcast_delay.{field}={raw}");
+        assert_eq!(cli_ok(&data, &["--settings-set", &pair])["value"], *value);
+    }
+    let status = cli_ok(&data, &["--stream-broadcast-delay", r#"{"action":"status"}"#]);
+    for (field, value) in settings.as_object().unwrap() {
+        assert_eq!(status[field], *value, "status field {field}");
+    }
+
+    let server = Server::start(&data);
+    let (port, receiver) = spawn_timed_rtmp_receiver();
+    let result = server.call_ok(
+        "stream_broadcast_delay",
+        json!({
+            "action": "stream", "source": video, "audio_source": audio,
+            "endpoint": format!("rtmp://127.0.0.1:{port}/live/registry"), "yolo": true
+        }),
+    );
+    let capture = receiver.join().unwrap();
+    assert_eq!(result["decode_window_frames"], 19);
+    for (field, value) in settings.as_object().unwrap() {
+        let key = if field == "frame_count" { "frames_encoded" } else { field };
+        assert_eq!(result[key], *value, "stream field {field}");
+    }
+    assert_eq!(result["effective_workers"], 19);
+    assert_eq!(result["audio_samples_encoded"], 9_600);
+    assert!(result["preview_immediate"]["last_frame_offset_ms"].as_u64().unwrap() >= 22 * 12);
+    assert!(!capture.audio_packets.is_empty());
+    let frames: Vec<_> = capture.video_packets.iter()
+        .filter(|p| p.payload.get(1) == Some(&1))
+        .collect();
+    assert_eq!(frames.len(), 23);
+    assert_eq!(frames[22].ts_ms, 2_200);
+    assert_eq!(frames[10].payload[0] >> 4, 2);
+    assert_eq!(frames[20].payload[0] >> 4, 1);
+    for (key, value) in [("framerate", 10.0), ("videodatarate", 900.0), ("audiodatarate", 192.0)] {
+        let entry = [key.as_bytes(), &amf0_num(value)].concat();
+        assert!(capture.metadata.windows(entry.len()).any(|w| w == entry), "{key}");
+    }
+
+    cli_ok(&data, &["--settings-set", "stream_broadcast_delay.fps=60"]);
+    let current = server.call_ok("stream_broadcast_delay", json!({"action": "status"}));
+    assert_eq!(current["fps"], 60);
+    assert_eq!(current["last_run"]["fps"], 10);
+    assert_eq!(current["config"]["yolo"], false);
+    assert_eq!(current["last_run"]["config"]["yolo"], true);
+
+    let saved = server.call_ok("stream_broadcast_delay", json!({"action":"configure","fps":30}));
+    assert_eq!(saved["fps"], 30);
+    assert_eq!(saved["workers"], 19);
+    assert_eq!(cli_ok(&data, &["--settings-get", "stream_broadcast_delay.fps"])["value"], 30);
+    server.call_ok("stream_broadcast_delay", json!({"action":"reset"}));
+    let reset = server.call_ok("stream_broadcast_delay", json!({"action":"status"}));
+    assert_eq!(reset["fps"], 0);
+    assert_eq!(reset["workers"], 0);
+    assert!(reset["last_run"].is_null());
+}
+
+#[test]
 fn operations_widget_declaration_and_widget_diagnostics_pass() {
     let widget_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("design/widgets/widget.disc-library.operations.dzv3");
@@ -1180,7 +1299,7 @@ fn sixty_fps_stream_stays_in_av_sync_honors_high_audio_bitrate_and_streams_under
         "min_pacing_ms": 0,
         "audio_bitrate_kbps": 768,
         "connect_timeout_ms": 5000,
-        "workers": 2
+        "workers": 24
     });
 
     let response = cli_ok(&data, &["--stream-broadcast-delay", &request.to_string()]);
@@ -1197,13 +1316,9 @@ fn sixty_fps_stream_stays_in_av_sync_honors_high_audio_bitrate_and_streams_under
     assert_eq!(response["audio_bitrate_kbps"], json!(768));
     assert_eq!(response["connect_timeout_ms"], json!(5_000));
     assert_eq!(response["min_pacing_ms"], json!(0));
-    // Streaming decode under a bounded memory-budget lease (< 60 total frames).
+    // Multiple batches under the memory lease, with a partial final batch.
     assert_eq!(response["streaming_decode"], json!(true));
-    let decode_window = response["decode_window_frames"].as_u64().unwrap_or(0);
-    assert!(
-        (1..=16).contains(&decode_window) && decode_window < 60,
-        "streaming decode window must be bounded (< 60 frames), got {decode_window}"
-    );
+    assert_eq!(response["decode_window_frames"], 24);
     assert!(
         response["decode_lease_bytes"].as_u64().unwrap_or(0) > 0,
         "decode lease bytes must be recorded"
@@ -1251,12 +1366,12 @@ fn runtime_configurable_connect_timeout_pacing_floor_and_audio_end_behaviors() {
             drop(conn);
         }
     });
+    cli_ok(&data, &["--settings-set", "stream_broadcast_delay.connect_timeout_ms=250"]);
     let t0 = Instant::now();
     let timeout_req = json!({
         "action": "stream",
         "source": photo_src,
         "endpoint": format!("rtmp://127.0.0.1:{stalled_port}/live/timeout-check"),
-        "connect_timeout_ms": 250,
         "frame_count": 2
     });
     let timeout_err = cli_err(&data, &["--stream-broadcast-delay", &timeout_req.to_string()]);
@@ -1311,6 +1426,7 @@ fn runtime_configurable_connect_timeout_pacing_floor_and_audio_end_behaviors() {
 
     // 4. Runtime-configurable min_pacing_ms at 200 fps (25 frames):
     //    min_pacing_ms=15 enforces >= 360 ms producer pacing vs natural 120 ms.
+    cli_ok(&data, &["--settings-set", "stream_broadcast_delay.min_pacing_ms=15"]);
     let (pace_port, pace_rx) = spawn_timed_rtmp_receiver();
     let pace_req = json!({
         "action": "stream",
@@ -1321,7 +1437,6 @@ fn runtime_configurable_connect_timeout_pacing_floor_and_audio_end_behaviors() {
         "fps": 200,
         "frame_count": 25,
         "pacing_ms": 0,
-        "min_pacing_ms": 15,
         "audio_end_behavior": "loop"
     });
     let pace_resp = cli_ok(&data, &["--stream-broadcast-delay", &pace_req.to_string()]);

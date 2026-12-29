@@ -37595,6 +37595,10 @@ mod operation_tests {
     fn stream_broadcast_delay_gui_shows_live_status_and_scopes_action_fields() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("stream-broadcast-delay-gui");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "stream_broadcast_delay.workers=21".into(),
+        ]).unwrap();
 
         // Publish a live buffering snapshot and confirm the Operations UI displays
         // live buffered duration and status immediately when the operation opens.
@@ -37669,6 +37673,7 @@ mod operation_tests {
         assert_eq!(resp["action"], "configure");
         assert_eq!(resp["config"]["delay_ms"], 1500);
         assert_eq!(resp["config"]["stop_behavior"], "discard");
+        assert_eq!(resp["effective_workers"], 21);
         assert_eq!(resp["connect_timeout_ms"], 4000);
         assert_eq!(resp["min_pacing_ms"], 4);
         assert_eq!(resp["audio_end_behavior"], "end");
@@ -37696,6 +37701,12 @@ mod operation_tests {
             .expect(&app.operation.result);
         assert_eq!(status_resp["action"], "status");
         assert_eq!(status_resp["config"]["delay_ms"], 1500);
+        assert_eq!(status_resp["effective_workers"], 21);
+        assert_eq!(status_resp["audio_bitrate_kbps"], 768);
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_BROADCAST_DELAY_PNG") {
+            app.draw(&mut canvas);
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
         disc_library::stream_broadcast_delay::reset_live_status(
             &disc_library::stream_broadcast_delay::BroadcastDelayConfig::default(),
         );
