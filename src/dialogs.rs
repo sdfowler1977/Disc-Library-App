@@ -554,14 +554,23 @@ impl App {
             );
         } else if j.phase == "Extras review" || (j.phase == "Saved" && !j.extras.is_empty()) {
             let n = j.extras.len();
-            self.btn(c, x, t + 383, 132, 36, "extras_save", "Save extras", 2);
+            if n > 0 {
+                self.btn(c, x, t + 383, 132, 36, "extras_save", "Save extras", 2);
+            }
             if j.phase == "Extras review" {
-                self.btn(c, x + 142, t + 383, 122, 36, "extras_skip", "Skip extras", 0);
+                let skip_x = if n > 0 { x + 142 } else { x };
+                let text_x = if n > 0 { x + 280 } else { x + 142 };
+                self.btn(c, skip_x, t + 383, 122, 36, "extras_skip", "Skip extras", 0);
+                let prompt = if n > 0 {
+                    format!("{n} bonus extras found. Save them or skip them.")
+                } else {
+                    "No bonus extras are queued to save. Reinsert the disc or skip.".into()
+                };
                 c.txt(
-                    x + 280,
+                    text_x,
                     t + 393,
-                    s - 280,
-                    &format!("{n} bonus extras found. Save them or skip them."),
+                    s - (text_x - x),
+                    &prompt,
                     13,
                     false,
                     MUTED,
@@ -3790,6 +3799,7 @@ impl App {
                     j.phase = "Bonus disc".into();
                     j.note = "Bonus extras skipped.".into();
                 }
+                let _ = j.persist();
                 self.mcp.update(&self.jobs);
             }
             "extras_save" => {
@@ -3797,6 +3807,9 @@ impl App {
                     return Err("Apply your settings before saving extras".into());
                 }
                 let mut j = self.jobs[ii].clone();
+                if j.extras.is_empty() {
+                    return Err("No bonus extras are available to save".into());
+                }
                 let root = j
                     .drive
                     .as_ref()
@@ -3856,6 +3869,9 @@ impl App {
                         );
                         let _ = std::fs::remove_dir_all(&scratch);
                         let report = export?;
+                        if report.saved.is_empty() {
+                            return Err("No bonus extras were saved".into());
+                        }
                         for s in &report.saved {
                             if let Ok(Some(p)) = crate::library::on_save(&output, &s.path) {
                                 let _ = p;
@@ -3879,6 +3895,7 @@ impl App {
                             note.push_str(&format!(" · {} failed", report.failed.len()));
                         }
                         out.note = note;
+                        let _ = out.persist();
                         let _ = tx.send(out);
                         Ok(())
                     })();
@@ -3891,6 +3908,7 @@ impl App {
                         }
                         .into();
                         back.note = e;
+                        let _ = back.persist();
                         let _ = tx.send(back);
                     }
                 });

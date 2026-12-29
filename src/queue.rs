@@ -569,10 +569,15 @@ impl Job {
             return Err("This job was already saved. Refreshing the queue.".into());
         }
         fs::create_dir_all(&dir).msg()?;
+        let extras = if self.extras.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&self.extras).map_err(|e| e.to_string())?
+        };
         save(
             &dir.join("job"),
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 self.name,
                 self.label,
                 self.source.display(),
@@ -584,7 +589,8 @@ impl Job {
                 self.remote_id,
                 self.pick,
                 self.drive.as_ref().map(|x| x.key.as_str()).unwrap_or(""),
-                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or("")
+                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or(""),
+                extras
             ),
         )
     }
@@ -706,6 +712,9 @@ impl Job {
         );
         let _ = fs::remove_dir_all(&scratch);
         let report = result?;
+        if report.saved.is_empty() {
+            return Err("No bonus extras were saved".into());
+        }
         let mut note = format!("{} bonus extras saved", report.saved.len());
         if report.duplicates_skipped > 0 {
             note.push_str(&format!(" · {} duplicate skipped", report.duplicates_skipped));
@@ -1380,13 +1389,20 @@ fn read_job(dir: &Path) -> Option<Job> {
         ..Default::default()
     };
     let disc_key = next();
+    let disc_kind = next();
     if !disc_key.is_empty() {
         j.drive = Some(Drive {
             root: j.source.clone(),
             label: j.label.clone(),
             key: disc_key,
-            kind: next(),
+            kind: disc_kind,
         });
+    }
+    let extras_raw = next();
+    if !extras_raw.trim().is_empty() {
+        if let Ok(extras) = serde_json::from_str::<Vec<crate::bonus_extras::Extra>>(&extras_raw) {
+            j.extras = extras;
+        }
     }
     if j.phase.is_empty() { return None; }
     if j.phase == "Saved" {
@@ -2581,5 +2597,89 @@ mod settings_default_tests {
             !job.local().join("extras").exists(),
             "queue bonus export left scratch behind on error"
         );
+    }
+
+    #[test]
+    fn job_persist_and_read_job_round_trip_bonus_extras() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bonus-extras-persist");
+        let disc = data.path.join("disc");
+        fs::create_dir_all(&disc).unwrap();
+
+        let expected = vec![
+            crate::bonus_extras::Extra {
+                title: 2,
+                set: 1,
+                pgc: 2,
+                label: "TRAILER".into(),
+                kind: "trailer".into(),
+                secs: 120,
+                source: "bonus_disc".into(),
+            },
+            crate::bonus_extras::Extra {
+                title: 3,
+                set: 2,
+                pgc: 1,
+                label: "Behind the Scenes: Part 1".into(),
+                kind: "behind_the_scenes".into(),
+                secs: 645,
+                source: "bonus_disc".into(),
+            },
+        ];
+
+        // With an optical drive attached (typical Extras review job).
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-persist-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut with_drive = Job::new(disc.clone(), Some(drive));
+        with_drive.phase = "Extras review".into();
+        with_drive.note = "2 bonus extras found. Review them before saving.".into();
+        with_drive.extras = expected.clone();
+        with_drive.persist().unwrap();
+
+        let restored = read_job(&with_drive.local()).expect("persisted Extras review job reads back");
+        assert_eq!(restored.phase, "Extras review");
+        assert_eq!(restored.extras, expected);
+        assert!(restored.drive.is_some());
+        assert!(
+            history()
+                .iter()
+                .any(|j| j.id == with_drive.id && j.phase == "Extras review" && j.extras == expected),
+            "history() must restore persisted Job.extras"
+        );
+
+        // Without an optical drive (ensures empty drive lines do not shift the extras line).
+        let mut without_drive = Job::new(disc.clone(), None);
+        without_drive.phase = "Extras review".into();
+        without_drive.extras = expected.clone();
+        without_drive.persist().unwrap();
+        let restored_no_drive =
+            read_job(&without_drive.local()).expect("persisted job without drive reads back");
+        assert!(restored_no_drive.drive.is_none());
+        assert_eq!(restored_no_drive.extras, expected);
+
+        // Clearing extras and persisting again clears them on disk too.
+        with_drive.extras.clear();
+        with_drive.phase = "Bonus disc".into();
+        with_drive.note = "Bonus extras skipped.".into();
+        with_drive.persist().unwrap();
+        let cleared = read_job(&with_drive.local()).expect("cleared job reads back");
+        assert_eq!(cleared.phase, "Bonus disc");
+        assert!(cleared.extras.is_empty());
+
+        // Legacy 12-line job files without an extras line continue to load cleanly.
+        let legacy_dir = home().join("cache").join("999999999-1");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("job"),
+            "Sample\nSAMPLE\n/disc\n\n\nExtras review\nOld format\n0\n\n0\nkey1\nDVD\n",
+        )
+        .unwrap();
+        let legacy = read_job(&legacy_dir).expect("legacy 12-line job file reads back");
+        assert_eq!(legacy.phase, "Extras review");
+        assert!(legacy.extras.is_empty());
     }
 }

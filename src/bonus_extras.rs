@@ -26,7 +26,13 @@
 
 use std::{
     fs,
+    io,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{json, Value};
@@ -87,7 +93,7 @@ pub struct TitleInfo {
 }
 
 /// One bonus extra, ready to be reviewed and exported.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Extra {
     /// The disc-wide title number.
     pub title: u16,
@@ -399,18 +405,32 @@ pub fn render_name(template: &str, movie: &str, kind: &str, title: u16) -> Strin
         .replace("{title}", &title.to_string())
 }
 
+static NEXT_OP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_op_seq() -> u64 {
+    NEXT_OP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn candidate_path(dir: &Path, base: &str, ext: &str, copy_number: u64) -> PathBuf {
+    if copy_number <= 1 {
+        dir.join(format!("{base}.{ext}"))
+    } else {
+        dir.join(format!("{base} ({copy_number}).{ext}"))
+    }
+}
+
 /// The collision-safe target for `base.ext` inside `dir`: the plain name when
 /// it is free, otherwise `base (2).ext`, `base (3).ext`, and so on. With
 /// `replace`, the plain name is returned even when it exists.
 pub fn unique_target(dir: &Path, base: &str, ext: &str, replace: bool) -> R<PathBuf> {
     let base = sanitize_component(base);
-    let first = dir.join(format!("{base}.{ext}"));
+    let first = candidate_path(dir, &base, ext, 1);
     if replace || !first.exists() {
         return Ok(first);
     }
     let mut n: u64 = 2;
     loop {
-        let candidate = dir.join(format!("{base} ({n}).{ext}"));
+        let candidate = candidate_path(dir, &base, ext, n);
         if !candidate.exists() {
             return Ok(candidate);
         }
@@ -420,6 +440,118 @@ pub fn unique_target(dir: &Path, base: &str, ext: &str, replace: bool) -> R<Path
                 dir.display()
             )
         })?;
+    }
+}
+
+struct StagingGuard(PathBuf);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn create_unique_staging(target_dir: &Path, title: u16) -> R<(PathBuf, fs::File)> {
+    let pid = std::process::id();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    for attempt in 0..1024u32 {
+        let seq = next_op_seq();
+        let candidate = target_dir.join(format!(
+            ".extras-{title}-{pid}-{stamp}-{seq}-{attempt}.part"
+        ));
+        match fs::File::create_new(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err(format!(
+        "Could not allocate a unique staging file for title {title} in {}",
+        target_dir.display()
+    ))
+}
+
+fn publish_via_reservation(
+    target_dir: &Path,
+    staged: &Path,
+    base: &str,
+    ext: &str,
+    start: u64,
+) -> R<PathBuf> {
+    let mut n = start;
+    loop {
+        let candidate = candidate_path(target_dir, base, ext, n);
+        match fs::File::create_new(&candidate) {
+            Ok(reserved) => {
+                drop(reserved);
+                if let Err(err) = fs::rename(staged, &candidate) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err.to_string());
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                n = n.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "No unused copy number remains for `{base}.{ext}` in {}",
+                        target_dir.display()
+                    )
+                })?;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+fn publish_staged_file(
+    target_dir: &Path,
+    staged: &Path,
+    base: &str,
+    ext: &str,
+    replace: bool,
+) -> R<PathBuf> {
+    let base = sanitize_component(base);
+    if replace {
+        let dest = candidate_path(target_dir, &base, ext, 1);
+        static REPLACE_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = REPLACE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last_err = None;
+        for attempt in 0..8u32 {
+            match fs::rename(staged, &dest) {
+                Ok(()) => return Ok(dest),
+                Err(err) if cfg!(windows) && attempt < 7 => {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        return Err(last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| format!("Could not replace {}", dest.display())));
+    }
+
+    let mut n: u64 = 1;
+    loop {
+        let candidate = candidate_path(target_dir, &base, ext, n);
+        match fs::hard_link(staged, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                n = n.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "No unused copy number remains for `{base}.{ext}` in {}",
+                        target_dir.display()
+                    )
+                })?;
+                continue;
+            }
+            Err(_) => {
+                return publish_via_reservation(target_dir, staged, &base, ext, n);
+            }
+        }
     }
 }
 
@@ -574,7 +706,7 @@ pub fn export_disc(
             .collect()
     };
     if selected.is_empty() {
-        return Ok(ExportReport::default());
+        return Err("No bonus extras are selected to export".into());
     }
 
     let (inventory, _unknown) = crate::playback::title_inventory(root)
@@ -622,11 +754,14 @@ pub fn export_disc(
             }),
         }
     }
-    if report.saved.is_empty() && !report.failed.is_empty() {
-        return Err(format!(
-            "No bonus extra could be exported: {}",
-            report.failed[0].error
-        ));
+    if report.saved.is_empty() {
+        if let Some(first_failure) = report.failed.first() {
+            return Err(format!(
+                "No bonus extra could be exported: {}",
+                first_failure.error
+            ));
+        }
+        return Err("No bonus extras were exported".into());
     }
     let _ = on_progress(1.0, "Bonus extras saved");
     Ok(report)
@@ -656,7 +791,7 @@ fn export_one(
     idx["pgc"] = json!(extra.pgc);
     let chapters = idx["chapter_count"].as_u64().unwrap_or(1).max(1) as usize;
 
-    let title_dir = scratch_root.join(format!("title-{}", extra.title));
+    let title_dir = scratch_root.join(format!("title-{}-{}", extra.title, next_op_seq()));
     fs::create_dir_all(&title_dir).msg()?;
     let result = (|| -> R<SavedExtra> {
         let base_fraction = index as f32 / total as f32;
@@ -710,13 +845,17 @@ fn export_one(
             (mp4, "mp4")
         };
 
-        let dest = unique_target(target_dir, &base, ext, options.replace)?;
-        let staged = target_dir.join(format!(".extras-{}.part", extra.title));
-        fs::copy(&delivered, &staged).msg()?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).msg()?;
+        fs::create_dir_all(target_dir).msg()?;
+        let (staged, mut staged_file) = create_unique_staging(target_dir, extra.title)?;
+        let _staging_guard = StagingGuard(staged.clone());
+        {
+            let mut src = fs::File::open(&delivered).msg()?;
+            io::copy(&mut src, &mut staged_file).msg()?;
+            staged_file.sync_all().msg()?;
         }
-        fs::rename(&staged, &dest).msg()?;
+        drop(staged_file);
+        let dest = publish_staged_file(target_dir, &staged, &base, ext, options.replace)?;
+        drop(_staging_guard);
         let bytes = fs::metadata(&dest).msg()?.len();
         let _ = on_progress(
             base_fraction + span,
@@ -912,7 +1051,11 @@ pub fn operation(x: &Value) -> R<Value> {
                 replace,
                 titles,
             };
-            let scratch = std::env::temp_dir().join(format!("bonus-extras-{}", crate::queue::id()));
+            let scratch = std::env::temp_dir().join(format!(
+                "bonus-extras-{}-{}",
+                crate::queue::id(),
+                next_op_seq()
+            ));
             fs::create_dir_all(&scratch).msg()?;
             let result = export_disc(&source, &output, &scratch, &scan, &options, |_, _| Ok(()));
             let _ = fs::remove_dir_all(&scratch);
@@ -1233,7 +1376,171 @@ mod tests {
             !scratch_dir.join("title-2").exists(),
             "per-title scratch directory was left behind on failure"
         );
+        let remaining_title_dirs: Vec<String> = fs::read_dir(&scratch_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.starts_with("title-"))
+            .collect();
+        assert!(
+            remaining_title_dirs.is_empty(),
+            "per-title scratch directories were left behind on failure: {remaining_title_dirs:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn export_disc_refuses_empty_selection_instead_of_fake_success() {
+        let dir = scratch("empty-selection");
+        write_disc(&dir, 3, 1, ("SAMPLE", &["MAIN FEATURE"]));
+        let scan = scan_disc(&dir, None).unwrap();
+        assert!(scan.extras.is_empty());
+
+        let options = ExportOptions {
+            movie: "Sample".into(),
+            folder: String::new(),
+            name_template: DEFAULT_NAME_TEMPLATE.into(),
+            container: "mp4".into(),
+            height: 0,
+            replace: false,
+            titles: vec![],
+        };
+        let scratch_dir = scratch("empty-selection-scratch");
+        let err = export_disc(
+            &dir,
+            &scratch_dir.join("out"),
+            &scratch_dir,
+            &scan,
+            &options,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("No bonus extras"),
+            "empty selection must fail cleanly, got: {err}"
+        );
+
+        let op_err = operation(&json!({
+            "action": "export",
+            "source": dir,
+            "output": scratch_dir.join("out"),
+            "movie": "Sample",
+        }))
+        .unwrap_err();
+        assert!(
+            op_err.contains("No bonus extras"),
+            "operation export with no extras must fail cleanly, got: {op_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&scratch_dir);
+    }
+
+    #[test]
+    fn concurrent_publish_staged_file_never_clobbers_or_shares_staging() {
+        use std::collections::BTreeSet;
+        use std::io::Write;
+        use std::sync::{Arc, Barrier};
+
+        let dir = scratch("concurrent-publish");
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for i in 0..workers {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let payload = format!("unique-extra-payload-{i:02}-{}", "x".repeat(512));
+                barrier.wait();
+                let (staged, mut file) = create_unique_staging(&dir, 2).unwrap();
+                let _guard = StagingGuard(staged.clone());
+                file.write_all(payload.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+                drop(file);
+                let dest =
+                    publish_staged_file(&dir, &staged, "Sample - Trailer", "mp4", false).unwrap();
+                drop(_guard);
+                (dest, payload)
+            }));
+        }
+
+        let mut destinations = BTreeSet::new();
+        let mut expected_payloads = BTreeSet::new();
+        let mut actual_payloads = BTreeSet::new();
+        for handle in handles {
+            let (dest, payload) = handle.join().unwrap();
+            assert!(
+                destinations.insert(dest.clone()),
+                "two concurrent workers published to the same path: {}",
+                dest.display()
+            );
+            expected_payloads.insert(payload);
+            actual_payloads.insert(fs::read_to_string(&dest).unwrap());
+        }
+        assert_eq!(destinations.len(), workers);
+        assert_eq!(actual_payloads, expected_payloads);
+
+        let remaining: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(remaining.len(), workers, "residual staging files left behind: {remaining:?}");
+        assert!(
+            remaining
+                .iter()
+                .all(|p| p.extension().and_then(|e| e.to_str()) == Some("mp4")),
+            "unexpected non-mp4 files left in target dir: {remaining:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_publish_via_reservation_fallback_never_clobbers() {
+        use std::collections::BTreeSet;
+        use std::io::Write;
+        use std::sync::{Arc, Barrier};
+
+        let dir = scratch("concurrent-reserve");
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for i in 0..workers {
+            let dir = dir.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let payload = format!("reserved-payload-{i:02}-{}", "y".repeat(512));
+                barrier.wait();
+                let (staged, mut file) = create_unique_staging(&dir, 3).unwrap();
+                let _guard = StagingGuard(staged.clone());
+                file.write_all(payload.as_bytes()).unwrap();
+                file.sync_all().unwrap();
+                drop(file);
+                let dest =
+                    publish_via_reservation(&dir, &staged, "Sample - Featurette", "mp4", 1)
+                        .unwrap();
+                drop(_guard);
+                (dest, payload)
+            }));
+        }
+
+        let mut destinations = BTreeSet::new();
+        let mut expected_payloads = BTreeSet::new();
+        let mut actual_payloads = BTreeSet::new();
+        for handle in handles {
+            let (dest, payload) = handle.join().unwrap();
+            assert!(
+                destinations.insert(dest.clone()),
+                "two concurrent workers reserved the same path: {}",
+                dest.display()
+            );
+            expected_payloads.insert(payload);
+            actual_payloads.insert(fs::read_to_string(&dest).unwrap());
+        }
+        assert_eq!(destinations.len(), workers);
+        assert_eq!(actual_payloads, expected_payloads);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

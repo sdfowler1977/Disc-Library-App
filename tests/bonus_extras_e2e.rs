@@ -904,3 +904,178 @@ fn the_policy_and_naming_settings_are_described_and_saved() {
         "the refusal names the choices: {message}"
     );
 }
+
+#[test]
+fn export_with_no_extras_on_disc_is_refused_instead_of_fake_success() {
+    let scratch = Scratch::new("empty-export");
+    write_disc(
+        &scratch.disc,
+        &[vts(1, vec![pgc(vec![cell(1, 1), cell(1, 2)])])],
+        ("SAMPLE MOVIE", &["MAIN FEATURE"]),
+    );
+
+    let scan = scratch.operation(&json!({"action": "scan", "source": scratch.disc}));
+    assert_eq!(scan["extras"].as_array().expect("extras").len(), 0);
+
+    scratch.operation_refusal(
+        &json!({
+            "action": "export",
+            "source": scratch.disc,
+            "output": scratch.out,
+            "movie": "Sample",
+        }),
+        "No bonus extras",
+    );
+    assert_eq!(
+        fs::read_dir(&scratch.out).unwrap().count(),
+        0,
+        "a refused empty export must not write any files"
+    );
+}
+
+#[test]
+fn concurrent_exports_over_served_rpc_never_clobber_each_other() {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Barrier};
+
+    let scratch = Scratch::new("concurrent-rpc");
+    write_movie_disc(&scratch.disc);
+    fs::write(
+        scratch.data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut server = Server(
+        scratch
+            .command()
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn --serve"),
+    );
+
+    let mut address = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut address)
+        .unwrap();
+    assert!(
+        address.starts_with("http://127.0.0.1:"),
+        "unexpected server address: {address}"
+    );
+    let key = Arc::new(fs::read_to_string(scratch.data.join("server.key")).unwrap().trim().to_owned());
+
+    let workers = 4usize;
+    let barrier = Arc::new(Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let key = Arc::clone(&key);
+        let barrier = Arc::clone(&barrier);
+        let disc = scratch.disc.clone();
+        let out = scratch.out.clone();
+        handles.push(std::thread::spawn(move || {
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": (i + 1) as u32,
+                "method": "tools/call",
+                "params": {
+                    "name": "bonus_extras",
+                    "arguments": {
+                        "action": "export",
+                        "source": disc,
+                        "output": out,
+                        "movie": "Sample",
+                        "titles": [2],
+                    }
+                }
+            })
+            .to_string();
+            barrier.wait();
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(120)))
+                .unwrap();
+            write!(
+                stream,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            )
+            .unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            let offset = bytes
+                .windows(4)
+                .position(|part| part == b"\r\n\r\n")
+                .expect("HTTP response separator")
+                + 4;
+            serde_json::from_slice::<Value>(&bytes[offset..]).unwrap()
+        }));
+    }
+
+    let mut saved_paths = BTreeSet::new();
+    for handle in handles {
+        let resp = handle.join().unwrap();
+        assert!(
+            resp.get("error").is_none() && resp["result"]["isError"] != json!(true),
+            "concurrent RPC export failed: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("export payload text");
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        let saved = parsed["saved"].as_array().expect("saved array");
+        assert_eq!(saved.len(), 1, "expected 1 saved file per concurrent request: {parsed}");
+        let path = PathBuf::from(saved[0]["path"].as_str().unwrap());
+        assert!(
+            saved_paths.insert(path.clone()),
+            "concurrent RPC exports collided on the same output path: {}",
+            path.display()
+        );
+    }
+
+    assert_eq!(saved_paths.len(), workers);
+    let expected_names: BTreeSet<String> = [
+        "Sample - Trailer.mp4".to_owned(),
+        "Sample - Trailer (2).mp4".to_owned(),
+        "Sample - Trailer (3).mp4".to_owned(),
+        "Sample - Trailer (4).mp4".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    let actual_names: BTreeSet<String> = saved_paths
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(actual_names, expected_names);
+
+    let entries: Vec<PathBuf> = fs::read_dir(&scratch.out)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        entries.len(),
+        workers,
+        "unexpected residual staging/extra files in output dir: {entries:?}"
+    );
+    for path in &saved_paths {
+        let head = fs::read(path).unwrap();
+        assert!(head.len() > 100, "{} is unexpectedly small", path.display());
+        assert_eq!(&head[4..8], b"ftyp", "{} is not a valid MP4", path.display());
+        scratch.probe(path);
+    }
+
+    drop(server);
+}

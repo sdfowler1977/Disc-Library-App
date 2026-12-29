@@ -4002,6 +4002,94 @@ mod ui_tests {
     }
 
     #[test]
+    fn extras_review_persisted_round_trip_and_empty_selection_refusal() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-persist-empty");
+        let disc = data.path.join("disc");
+        fs::create_dir_all(&disc).unwrap();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "extras-roundtrip-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let extra = crate::bonus_extras::Extra {
+            title: 2,
+            set: 1,
+            pgc: 2,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 90,
+            source: "bonus_disc".into(),
+        };
+
+        // 1. Persist an Extras review job and verify reload preserves its extras.
+        let mut review = Job::new(disc.clone(), Some(drive.clone()));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "1 bonus extras found. Review them before saving.".into();
+        review.extras = vec![extra.clone()];
+        review.persist().unwrap();
+
+        let restored = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("persisted Extras review job must appear in history");
+        assert_eq!(restored.phase, "Extras review");
+        assert_eq!(restored.extras, vec![extra]);
+
+        // 2. Skip persists the cleared state so reload does not resurrect Extras review.
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+        app.selected = restored.id.clone();
+        app.title = restored.name.clone();
+        app.jobs.push(restored);
+        app.page = Page::Details;
+        app.action("extras_skip").unwrap();
+
+        let after_skip = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("skipped job remains in history");
+        assert_eq!(after_skip.phase, "Bonus disc");
+        assert!(after_skip.extras.is_empty());
+
+        // 3. An Extras review job with empty extras must NOT offer Save or report Saved/0 saved.
+        let mut empty_review = Job::new(disc, Some(drive));
+        empty_review.name = "EMPTY BONUS".into();
+        empty_review.phase = "Extras review".into();
+        empty_review.note = "Legacy review without extras".into();
+        empty_review.extras.clear();
+        let empty_id = empty_review.id.clone();
+        app.selected = empty_id.clone();
+        app.title = empty_review.name.clone();
+        app.jobs.push(empty_review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            !keys.contains(&"extras_save"),
+            "empty Extras review must not offer Save extras, got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"extras_skip"),
+            "empty Extras review should still allow Skip extras, got {keys:?}"
+        );
+        let err = app.action("extras_save").unwrap_err();
+        assert!(
+            err.contains("No bonus extras"),
+            "extras_save on empty selection must be refused, got: {err}"
+        );
+        let unchanged = app.jobs.iter().find(|j| j.id == empty_id).unwrap();
+        assert_eq!(unchanged.phase, "Extras review");
+        assert!(!unchanged.note.contains("0 bonus extras saved"));
+    }
+
+    #[test]
     fn settings_tab_hosts_the_live_config_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("settings-tab");
