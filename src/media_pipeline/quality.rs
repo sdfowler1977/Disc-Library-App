@@ -866,6 +866,27 @@ fn perceptual_score(
     (100.0 * (-distortion / PERCEPTUAL_DISTORTION_SCALE).exp()).clamp(0.0, 100.0)
 }
 
+/// Full-reference multiscale colour and detail score for one pair of RGB24
+/// pictures. Partial buffers must never look like a perfect (empty) picture.
+pub fn perceptual_rgb24(
+    reference: &[u8],
+    decoded: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<f64, String> {
+    let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(3))
+        .ok_or("Perceptual picture dimensions overflow")?;
+    if bytes == 0 || reference.len() != bytes || decoded.len() != bytes {
+        return Err("Perceptual measurement needs two complete RGB pictures".into());
+    }
+    static TABLE: std::sync::OnceLock<[f64; 256]> = std::sync::OnceLock::new();
+    let score = perceptual_score(reference, decoded, width, height, TABLE.get_or_init(linear_light_table));
+    if !score.is_finite() {
+        return Err("Perceptual measurement is not finite".into());
+    }
+    Ok(score)
+}
+
 /// Measure a whole sequence against the pictures that went in.
 ///
 /// The two lists must be in the same order: the first picture is compared
@@ -877,7 +898,6 @@ pub fn measure_sequence(
     height: usize,
 ) -> Result<QualityReport, String> {
     let count = reference.len().min(result.len());
-    let table = linear_light_table();
     let mut frames = Vec::with_capacity(count);
     let mut psnr_values = Vec::with_capacity(count);
     let mut ssim_values = Vec::with_capacity(count);
@@ -903,7 +923,7 @@ pub fn measure_sequence(
             width,
             height,
         )?;
-        let perceptual = perceptual_score(&reference_colour, &result_colour, width, height, &table);
+        let perceptual = perceptual_rgb24(&reference_colour, &result_colour, width, height)?;
         frames.push(FrameQuality {
             psnr_db: psnr,
             ssim: similarity,
@@ -1132,6 +1152,16 @@ pub fn encode_scene_to_mp4(
 mod tests {
     use super::*;
     use super::super::h264::RateControlMode;
+
+    #[test]
+    fn target_quality_requires_complete_colour_and_detects_chroma_loss() {
+        let rgb = [160, 69, 50].repeat(64);
+        let grey = vec![90; rgb.len()];
+        assert!(perceptual_rgb24(&[], &[], 0, 8).is_err());
+        assert!(perceptual_rgb24(&rgb, &grey[1..], 8, 8).is_err());
+        assert_eq!(perceptual_rgb24(&rgb, &rgb, 8, 8).unwrap(), 100.0);
+        assert!(perceptual_rgb24(&rgb, &grey, 8, 8).unwrap() < 100.0);
+    }
 
     #[test]
     fn a_picture_against_itself_is_perfect() {
