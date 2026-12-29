@@ -110,7 +110,6 @@ impl Serve {
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", data)
             .env("XDG_DATA_HOME", data.join("xdg"))
-            .env("CUDA_VISIBLE_DEVICES", "")
             .env("LIBVA_DRIVERS_PATH", "/nonexistent")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
