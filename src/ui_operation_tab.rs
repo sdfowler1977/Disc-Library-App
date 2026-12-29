@@ -10460,6 +10460,33 @@ fn operation_result_lines(
             }
             return Some((lines, "Details"));
         }
+        if kind == "frame_interpolation" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+            }
+            if let Some(detail) = resp["execution"]["frame_interpolation"].as_object() {
+                if let Some(source_frames) = detail["source_frames"].as_u64() {
+                    let generated = detail["generated_frames"].as_u64().unwrap_or_default();
+                    lines.push(format!("{source_frames} source frames   ·   {generated} generated"));
+                }
+                let numerator = detail["target_fps_num"].as_u64().unwrap_or_default();
+                let denominator = detail["target_fps_den"].as_u64().unwrap_or(1).max(1);
+                if numerator > 0 {
+                    lines.push(format!("Target rate   {numerator} / {denominator} fps"));
+                }
+                if let Some(threshold) = detail["scene_cut_threshold"].as_f64() {
+                    lines.push(format!("Scene cut threshold   {threshold:.2}"));
+                }
+            }
+            if let Some(frames) = resp["audio_frames"].as_u64() {
+                lines.push(format!("{frames} audio frames   ·   audio kept in sync"));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Output   {output}"));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
             if !lines.is_empty() {
@@ -11885,6 +11912,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "watch_state" {
+            fields.retain(|field| match self.action {
+                "continue" | "history" | "library" => false,
+                "update" => true,
+                _ => matches!(*field, "source:path" | "title:uint"),
+            });
+            return fields;
+        }
         if self.kind == "ad_breaks" {
             fields.retain(|f| match f.split(':').next().unwrap_or_default() {
                 "source" => true,
@@ -13113,6 +13148,7 @@ impl OperationPanel {
                 | "render_queue"
                 | "dvd_nav"
                 | "dvd_remote"
+                | "watch_state"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -14152,6 +14188,9 @@ impl OperationPanel {
                 );
             }
         }
+        if self.kind == "frame_interpolation" {
+            crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
@@ -14431,6 +14470,9 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if let Some(command) = key.strip_prefix("op:watch:") {
+            return self.watch_row(command);
+        }
         if key == "op:ab:close" {
             self.operation.ab_open = false;
             self.operation.ab_pair = None;
@@ -14979,7 +15021,10 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "transport_srt" {
+            self.operation.action = if value == "watch_state" {
+                self.operation.source.clear();
+                "continue"
+            } else if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
             } else if value == "ad_breaks" {
@@ -16122,6 +16167,9 @@ impl App {
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
+            if value == "watch_state" {
+                self.refresh_watch_list()?;
+            }
             return Ok(());
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
@@ -16400,6 +16448,11 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            if self.operation.kind == "watch_state" {
+                self.operation.result.clear();
+                self.operation.last_response = None;
+                self.refresh_watch_list()?;
+            }
             return Ok(());
         }
         if let Some(cmd_rest) = key.strip_prefix("op:sdi_input:") {
@@ -17410,7 +17463,9 @@ impl App {
                         if let Some(id) = job["id"].as_u64() {
                             self.operation.id = id.to_string();
                         }
-                        if self.operation.kind == "dvd_remote" {
+                        if self.operation.kind == "watch_state" {
+                            watch_summary(&v)
+                        } else if self.operation.kind == "dvd_remote" {
                             if let Some(delay) = v["repeat_delay_ms"].as_u64() {
                                 self.operation.remote_repeat_ms = delay;
                             }
@@ -17463,6 +17518,14 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "watch_state" {
+                    if let Err(e) = self.watch_completed() {
+                        self.operation.result = format!("Error: {e}");
+                    }
+                    if self.page == Page::Preview {
+                        return;
+                    }
+                }
                 if self.operation.kind == "scene_collections" {
                     let _ = self.mcp.studio_reload_scenes();
                     let _ = self.reload_studio_settings_from_disk();
@@ -18076,6 +18139,10 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
+            ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
+            ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
+            ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
             ("ad_breaks", "analyze") => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
             ("ad_breaks", "export") => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
@@ -18153,6 +18220,10 @@ impl App {
             "›",
             0,
         );
+        if self.operation.kind == "watch_state" {
+            self.draw_watch(c, x + 24, width - 48, h - 50);
+            return;
+        }
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
@@ -23792,6 +23863,133 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn frame_interpolation_ui_unifies_crf_and_audio_bit_depth_validation() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("frame-interp-ui-validation");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Settings UI accepts valid CRF (0..=51) and audio_bit_depth (auto/0/16/24).
+        for action in [
+            "cfg:set:frame_interpolation.crf:0",
+            "cfg:set:frame_interpolation.crf:20.5",
+            "cfg:set:frame_interpolation.crf:51",
+            "cfg:inc:frame_interpolation.crf",
+            "cfg:set:frame_interpolation.audio_bit_depth:auto",
+            "cfg:set:frame_interpolation.audio_bit_depth:0",
+            "cfg:set:frame_interpolation.audio_bit_depth:16",
+            "cfg:set:frame_interpolation.audio_bit_depth:24",
+            "cfg:cycle:frame_interpolation.audio_bit_depth",
+        ] {
+            app.action(action).unwrap();
+        }
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert_eq!(
+            app.studio_settings.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+            "auto"
+        );
+
+        // Settings UI rejects out-of-range CRF and unsupported audio_bit_depth without persisting.
+        let settings = data.path.join("studio.json");
+        let saved = fs::read(&settings).unwrap();
+        for bad in [
+            "cfg:set:frame_interpolation.crf:52",
+            "cfg:set:frame_interpolation.crf:-1",
+            "cfg:set:frame_interpolation.audio_bit_depth:8",
+            "cfg:set:frame_interpolation.audio_bit_depth:32",
+            "cfg:set:frame_interpolation.audio_bit_depth:-1",
+            "cfg:set:frame_interpolation.audio_bit_depth:bogus",
+            r#"cfg:set:frame_interpolation:{"crf":52}"#,
+            r#"cfg:set:frame_interpolation:{"audio_bit_depth":8}"#,
+        ] {
+            assert!(app.action(bad).is_err(), "{bad} must fail");
+            assert_eq!(fs::read(&settings).unwrap(), saved, "{bad} mutated studio.json");
+        }
+
+        // Operations panel exposes audio_bit_depth as a choice control (auto/0/16/24)
+        // rather than an unrestricted integer field, and enforces CRF 0..=51 on payload build.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:frame_interpolation").unwrap();
+        let mut found_depth_choice_btn = false;
+        let mut found_depth_uint_field = false;
+        let mut found_crf_field = false;
+        for page in 0..4 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            if app.hits.iter().any(|h| h.action == "op:field:crf") {
+                found_crf_field = true;
+            }
+            if app.hits.iter().any(|h| h.action == "op:field:audio_bit_depth") {
+                found_depth_uint_field = true;
+            }
+            if app
+                .hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:audio_bit_depth:"))
+            {
+                found_depth_choice_btn = true;
+            }
+        }
+        assert!(found_crf_field, "frame_interpolation UI must expose crf field");
+        assert!(
+            found_depth_choice_btn,
+            "frame_interpolation UI must expose audio_bit_depth choice control"
+        );
+        assert!(
+            !found_depth_uint_field,
+            "frame_interpolation UI must not expose unrestricted uint input for audio_bit_depth"
+        );
+
+        for choice in ["auto", "0", "16", "24"] {
+            app.action(&format!("op:choice:audio_bit_depth:{choice}")).unwrap();
+        }
+        assert!(app.action("op:choice:audio_bit_depth:8").is_err());
+        assert!(app.action("op:choice:audio_bit_depth:32").is_err());
+
+        app.action("op:choice:audio_bit_depth:16").unwrap();
+        app.action("op:field:crf").unwrap();
+        app.input("22.5");
+        let valid_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(valid_payload["crf"], 22.5);
+        assert_eq!(valid_payload["audio_bit_depth"], "16");
+
+        app.operation.fields.insert("crf".into(), "52".into());
+        let err = app.operation.payload().unwrap_err();
+        assert!(err.contains("crf"), "{err}");
+
+        app.operation.fields.insert("crf".into(), "-1".into());
+        let err = app.operation.payload().unwrap_err();
+        assert!(err.contains("crf"), "{err}");
+    }
+
+    #[test]
+    fn frame_interpolation_settings_ui_preserves_min_int_and_bounded_float_rules() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("min-int-and-bounded-float-ui");
+        let mut app = App::new(start(true));
+
+        // Rule::MinInt setting accepts floor and uncapped large values, clamps dec at floor,
+        // and rejects values below floor.
+        app.action("cfg:set:ad_breaks.repeat_ms:500").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        app.action("cfg:dec:ad_breaks.repeat_ms").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        app.action("cfg:set:ad_breaks.repeat_ms:600000").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 600_000);
+        assert!(app.action("cfg:set:ad_breaks.repeat_ms:499").is_err());
+
+        // Rule::BoundedFloat setting stays clamped at both ends and rejects out-of-range edits.
+        app.action("cfg:set:frame_interpolation.crf:0").unwrap();
+        app.action("cfg:dec:frame_interpolation.crf").unwrap();
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 0.0);
+        app.action("cfg:set:frame_interpolation.crf:51").unwrap();
+        app.action("cfg:inc:frame_interpolation.crf").unwrap();
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert!(app.action("cfg:set:frame_interpolation.crf:52").is_err());
     }
 
     #[test]
