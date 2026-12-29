@@ -44,6 +44,7 @@ mod audio_reverb;
 mod surround_upmix;
 mod clip_color_match;
 mod command;
+mod conversion_resources;
 pub use disc_library::content_match;
 mod crash_safe_mp4;
 mod container_recording;

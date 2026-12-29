@@ -1330,24 +1330,31 @@ impl Mp4Writer {
         // The picture track first, then the sound tracks in the order they
         // were declared. Each track comes from its own scratch file, so the
         // order the samples arrived in does not matter.
+        let schedule = super::compute::ConversionSchedule::current();
+        let preferred_chunk = schedule.as_ref().map_or(1 << 20, |s| {
+            s.io_bytes
+                .min(usize::try_from(payload_len).unwrap_or(usize::MAX).max(1))
+                .max(1)
+        });
+        let fallback_chunk = preferred_chunk.min(64 << 10).max(1);
         let mut buffer = match AccountedVec::try_with_exact_capacity(
-            1 << 20,
+            preferred_chunk,
             "mp4_writer:copy_buffer",
             "mdat copy buffer",
             self.yolo,
         ) {
             Ok(mut buf) => {
-                buf.resize_filled(1 << 20, 0u8, "mdat copy buffer")?;
+                buf.resize_filled(preferred_chunk, 0u8, "mdat copy buffer")?;
                 buf
             }
             Err(_) => {
                 let mut buf = AccountedVec::try_with_exact_capacity(
-                    64 << 10,
+                    fallback_chunk,
                     "mp4_writer:copy_buffer",
                     "mdat copy buffer",
                     self.yolo,
                 )?;
-                buf.resize_filled(64 << 10, 0u8, "mdat copy buffer")?;
+                buf.resize_filled(fallback_chunk, 0u8, "mdat copy buffer")?;
                 buf
             }
         };
@@ -1368,6 +1375,9 @@ impl Mp4Writer {
                 }
                 out.write_all(&buffer.as_slice()[..read])
                     .map_err(|e| format!("Cannot write the media payload: {e}"))?;
+                if let Some(s) = &schedule {
+                    s.record_transfer(read);
+                }
             }
             Ok(())
         };
@@ -5494,11 +5504,26 @@ pub fn read_sample_into(
         .get(index)
         .ok_or_else(|| "Sample offset out of range".to_string())?;
     use std::io::{Read, Seek, SeekFrom};
+    let schedule = super::compute::ConversionSchedule::current();
+    if let Some(s) = &schedule {
+        if u64::from(size) > s.memory_bytes {
+            return Err("Media sample exceeds conversion memory budget".into());
+        }
+        buffer.try_reserve_exact((size as usize).saturating_sub(buffer.len()))
+            .map_err(|e| format!("Sample buffer: {e}"))?;
+    }
     buffer.resize(size as usize, 0);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
-    file.read_exact(buffer)
-        .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    if let Some(s) = schedule {
+        for block in buffer.chunks_mut(s.io_bytes) {
+            file.read_exact(block).map_err(|e| format!("Cannot read the sample: {e}"))?;
+            s.record_transfer(block.len());
+        }
+    } else {
+        file.read_exact(buffer)
+            .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    }
     Ok(())
 }
 
@@ -5510,6 +5535,57 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
     let mut buffer = Vec::new();
     read_sample_into(file, track, index, &mut buffer)?;
     Ok(buffer)
+}
+
+/// Visit a sequenced sample stream without changing its mux order. Independent
+/// file descriptions avoid races between seeks. A window shares its byte
+/// allowance across all readers, including the cost of tiny/empty samples.
+pub fn visit_samples<'a, T: Sync>(
+    source: &Path,
+    samples: impl IntoIterator<Item = (&'a Mp4Track, usize, T)>,
+    mut consume: impl FnMut(T, Vec<u8>) -> R<()>,
+) -> R<()> {
+    let mut file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
+    let Some(schedule) = super::compute::ConversionSchedule::current() else {
+        for (track, i, key) in samples {
+            consume(key, read_sample(&mut file, track, i)?)?;
+        }
+        return Ok(());
+    };
+    let mut readers = vec![std::sync::Mutex::new(file)];
+    let mut samples = samples.into_iter().peekable();
+    let mut window = Vec::new();
+    while samples.peek().is_some() {
+        let mut bytes = 0usize;
+        while let Some((track, i, _)) = samples.peek() {
+            let size = *track.sizes.get(*i).ok_or("Sample index out of range")? as usize;
+            let cost = size.saturating_add(
+                2 * (std::mem::size_of::<R<Vec<u8>>>() + std::mem::size_of::<T>() + 16),
+            );
+            if !window.is_empty() && bytes.saturating_add(cost) > schedule.io_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(cost);
+            window.push(samples.next().unwrap());
+        }
+        while readers.len() < schedule.workers.min(window.len()) {
+            let Ok(reader) = File::open(source) else {
+                break;
+            };
+            readers.push(std::sync::Mutex::new(reader));
+        }
+        let buffers = schedule.ordered(window.len(), |i| {
+            let (track, s, _) = &window[i];
+            let mut reader = readers[i % readers.len()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            read_sample(&mut reader, track, *s)
+        });
+        for ((_, _, key), sample) in window.drain(..).zip(buffers) {
+            consume(key, sample?)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

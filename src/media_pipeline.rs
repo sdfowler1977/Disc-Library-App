@@ -3388,18 +3388,17 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         audio_tracks.push(idx);
     }
 
-    let mut file = std::fs::File::open(request.source)
-        .map_err(|e| format!("Cannot open the source: {e}"))?;
     let total = video.sizes.len().max(1) as u32;
-    for index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, index)?;
+    let pictures = (0..video.sizes.len()).map(|i| (video, i, i));
+    mp4::visit_samples(request.source, pictures, |index, sample| {
         let keyframe = video.sync_samples.is_empty()
             || video.sync_samples.contains(&((index + 1) as u32));
         writer.write_video_sample(&sample, keyframe)?;
         if index % 32 == 0 {
             request.progress(index as f32 / total as f32)?;
         }
-    }
+        Ok(())
+    })?;
     for (track_index, track) in audio_tracks.into_iter().zip(sounds.iter().copied()) {
         let spf = if track.is_ac3 {
             1536
@@ -3408,16 +3407,16 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         };
         let variable_durations = track.sample_durations.len() == track.sizes.len()
             && track.sample_durations.iter().any(|&d| d > 0 && d != spf);
-        for sample_index in 0..track.sizes.len() {
-            let sample = mp4::read_sample(&mut file, track, sample_index)?;
+        let packets = (0..track.sizes.len()).map(|i| (track, i, i));
+        mp4::visit_samples(request.source, packets, |sample_index, sample| {
             if variable_durations {
                 let dur = track.sample_durations[sample_index].max(1);
-                writer.write_audio_sample_with_duration(track_index, &sample, dur)?;
+                writer.write_audio_sample_with_duration(track_index, &sample, dur)
             } else {
                 writer.set_audio_frame_samples(track_index, spf);
-                writer.write_audio_sample(track_index, &sample)?;
+                writer.write_audio_sample(track_index, &sample)
             }
-        }
+        })?;
     }
     writer.finish()?;
     request.progress(1.0)?;
