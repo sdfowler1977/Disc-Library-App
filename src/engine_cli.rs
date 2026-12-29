@@ -8018,7 +8018,7 @@ fn operation_defaults_inner(
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
     if name == "audio_vibrato" {
-        crate::vibrato::validate_defaults(&values)?;
+        crate::settings_registry::vibrato_config(&values, true)?;
     }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;

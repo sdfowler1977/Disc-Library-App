@@ -8,8 +8,8 @@ use crate::audio_mastering::Soundtrack;
 use crate::conversion_resources::{self, Job, Profile};
 use crate::memory_budget::{self, ResourceMode};
 use disc_library::audio_codecs::AudioFormat;
-use disc_library::audio_vibrato::{Config, Vibrato, Waveform};
-use serde_json::{json, Map, Value};
+use disc_library::audio_vibrato::{Config, Vibrato};
+use serde_json::{json, Value};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -92,40 +92,6 @@ pub(crate) fn arguments(args: &[String]) -> R<String> {
         fields[key] = value;
     }
     Ok(fields.to_string())
-}
-
-fn config(x: &Value) -> R<Config> {
-    let mut c = Config::default();
-    if let Some(waveform) = x.get("waveform") {
-        c.waveform = match waveform.as_str() {
-            Some("sine") => Waveform::Sine,
-            Some("triangle") => Waveform::Triangle,
-            Some("smoothed_square") => Waveform::SmoothedSquare,
-            _ => return Err("Invalid vibrato waveform".into()),
-        };
-    }
-    for (key, target) in [
-        ("rate_hz", &mut c.rate_hz),
-        ("depth_cents", &mut c.depth_cents),
-        ("phase_deg", &mut c.phase_deg),
-        ("fade_in_ms", &mut c.fade_in_ms),
-        ("stereo_offset_deg", &mut c.stereo_offset_deg),
-        ("mix", &mut c.mix),
-        ("square_smoothing", &mut c.square_smoothing),
-    ] {
-        if let Some(value) = x.get(key) {
-            *target = value.as_f64().ok_or_else(|| format!("Invalid {key}"))?;
-        }
-    }
-    c.validate()?;
-    Ok(c)
-}
-
-pub(crate) fn validate_defaults(values: &Map<String, Value>) -> R<()> {
-    if values.get("overwrite").is_some_and(|v| v == true) {
-        return Err("Specify overwrite for the individual output".into());
-    }
-    config(&Value::Object(values.clone())).map(|_| ())
 }
 
 fn count(x: &Value, key: &str) -> R<usize> {
@@ -301,7 +267,10 @@ fn path<'a>(x: &'a Value, key: &str) -> R<&'a Path> {
 pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
     let source = path(x, "source")?;
     let output = path(x, "output")?;
-    let config = config(x)?;
+    let config = crate::settings_registry::vibrato_config(
+        x.as_object().ok_or("Expected vibrato settings")?,
+        false,
+    )?;
     let format = AudioFormat::resolve_output(output, x["format"].as_str())?;
     let bitrate = u32::try_from(count(x, "bitrate_kbps")?).map_err(|_| "Invalid bitrate_kbps")?;
     let overwrite = x["overwrite"].as_bool().ok_or("Invalid overwrite")?;
@@ -380,7 +349,7 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
         if matches!(format, AudioFormat::Mp4 | AudioFormat::Mov) && iso {
             return movie::render(&render, source, &staged, format, bitrate, footprint);
         }
-        let (mut program, defaults) = if format == AudioFormat::Mkv && mkv {
+        let (mut program, defaults) = if format.supports_video() && mkv {
             let (audio, defaults) =
                 crate::legacy_footage::read_matroska_audio_tracks_in_order(source)?
                     .into_iter()
@@ -389,7 +358,7 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
         } else {
             audio_io::read_media_container_order(source)?
         };
-        let mux = if format == AudioFormat::Mkv && (iso || mkv) {
+        let mux = if (format == AudioFormat::Mkv && iso) || (format.supports_video() && mkv) {
             Some(matroska::Mux::read(source, &mut program, iso)?)
         } else {
             None
@@ -434,7 +403,11 @@ pub(crate) fn operation(x: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
         }
         render.check()?;
         if let Some(mux) = mux {
-            let video = mux.write(&staged, program.audio, &defaults, &render)?;
+            let video = if format == AudioFormat::Mkv {
+                mux.write(&staged, program.audio, &defaults, &render)?
+            } else {
+                mux.write_movie(&staged, program.audio, &defaults, &render, format, bitrate)?
+            };
             audio_io::verify_output_file(&staged, format, video, reports.len())?;
             return Ok((reports, video));
         }

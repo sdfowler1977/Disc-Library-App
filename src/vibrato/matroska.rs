@@ -18,6 +18,7 @@ pub(super) struct Mux {
     audio: Vec<(u64, u64)>,
     chapters: Vec<MarkerSpan>,
     attachments: Vec<MkvAttachment>,
+    color_info: Option<(u16, u16, u16, bool)>,
     end: u64,
 }
 
@@ -129,17 +130,19 @@ impl Mux {
         let mut mux = Self::default();
         let tracks = crate::legacy_footage::matroska_tracks(path)?;
         for tr in &tracks {
+            let primaries = u16::from(tr.color_primaries.unwrap_or(2));
+            let transfer = u16::from(tr.transfer_characteristics.unwrap_or(2));
+            let matrix = u16::from(tr.matrix_coefficients.unwrap_or(2));
+            let full = tr.color_range.map(|r| r == 2);
+            if tr.kind == 1 && (primaries != 2 || transfer != 2 || matrix != 2 || full.is_some()) {
+                mux.color_info = Some((primaries, transfer, matrix, full.unwrap_or(false)));
+            }
             let kind = match tr.kind {
                 1 => MkvTrackKind::Video {
                     width: tr.width as u32,
                     height: tr.height as u32,
                     default_duration_ns: tr.default_duration,
-                    colour: colour(
-                        u16::from(tr.color_primaries.unwrap_or(2)),
-                        u16::from(tr.transfer_characteristics.unwrap_or(2)),
-                        u16::from(tr.matrix_coefficients.unwrap_or(2)),
-                        tr.color_range.map(|r| r == 2),
-                    ),
+                    colour: colour(primaries, transfer, matrix, full),
                     bits_per_channel: tr.bits_per_channel.unwrap_or(0),
                 },
                 2 => {
@@ -189,6 +192,98 @@ impl Mux {
         mux.end = metadata.duration_ms;
         mux.attachments = metadata.attachments;
         Ok(mux)
+    }
+
+    pub(super) fn write_movie(
+        self,
+        path: &Path,
+        audio: Vec<Soundtrack>,
+        defaults: &[bool],
+        render: &Render<'_>,
+        format: disc_library::audio_codecs::AudioFormat,
+        bitrate: u32,
+    ) -> R<bool> {
+        use mp4::{Mp4Brand, Mp4Writer};
+        let (width, height, last_ns) = match self.tracks.as_slice() {
+            [] => (0, 0, 0),
+            [MkvTrackSpec {
+                kind:
+                    MkvTrackKind::Video {
+                        width,
+                        height,
+                        default_duration_ns,
+                        ..
+                    },
+                ..
+            }] => (*width, *height, *default_duration_ns),
+            _ => {
+                return Err(
+                    "Keep Matroska to preserve additional picture or subtitle streams".into(),
+                )
+            }
+        };
+        let mut writer =
+            Mp4Writer::create(path, width, height, 1, &Default::default(), &self.chapters)?;
+        writer.set_brand(if format == disc_library::audio_codecs::AudioFormat::Mov {
+            Mp4Brand::QuickTime
+        } else {
+            Mp4Brand::Isom
+        });
+        for (index, (track, (_, start))) in audio.into_iter().zip(self.audio).enumerate() {
+            render.check()?;
+            let sound = super::movie::encode(track, None, bitrate)?;
+            let id = writer.add_audio(sound.spec);
+            writer.set_audio_default(id, defaults[index]);
+            writer.set_audio_lead_ms(id, start);
+            for (packet, frames) in sound.packets {
+                render.check()?;
+                writer.write_audio_sample_with_duration(id, &packet, frames)?;
+            }
+        }
+        if let Some(picture) = self.tracks.first() {
+            let (sample, config) = match picture.codec_id.as_str() {
+                "V_MPEG4/ISO/AVC" => (*b"avc1", *b"avcC"),
+                "V_MPEGH/ISO/HEVC" => (*b"hvc1", *b"hvcC"),
+                _ => return Err("Keep Matroska to preserve this video codec".into()),
+            };
+            writer.set_video_codec(sample, config, picture.codec_private.clone());
+            if let Some((p, t, m, full)) = self.color_info {
+                writer.set_color_info(p, t, m, full);
+            }
+            // One millisecond per composition unit lets the picture writer
+            // represent a variable presentation clock without rounding to fps.
+            let mut display: Vec<_> = self
+                .pictures
+                .iter()
+                .map(|p| (p.pts_ms, p.duration_ms))
+                .collect();
+            display.sort_unstable();
+            let start = display.first().ok_or("Missing Matroska pictures")?.0;
+            writer.set_picture_rate(1000, 1)?;
+            writer.set_video_delay_ms(start)?;
+            let mut durations = Vec::with_capacity(display.len());
+            for (i, block) in self.pictures.into_iter().enumerate() {
+                render.check()?;
+                let (pts, duration) = display[i];
+                let delta = if let Some(next) = display.get(i + 1) {
+                    next.0 - pts
+                } else {
+                    duration
+                        .or_else(|| (last_ns > 0).then_some(last_ns.div_ceil(1_000_000)))
+                        .unwrap_or_else(|| self.end.saturating_sub(pts))
+                };
+                if delta == 0 {
+                    return Err("Picture interval below the Matroska clock resolution".into());
+                }
+                durations.push(u32::try_from(delta).map_err(|_| "Picture duration overflow")?);
+                let offset = i32::try_from(i128::from(block.pts_ms) - i128::from(pts))
+                    .map_err(|_| "Picture offset overflow")?;
+                writer.write_video_sample_at(&block.data, block.keyframe, offset)?;
+            }
+            writer.set_video_durations(&durations)?;
+        }
+        writer.finish()?;
+        Ok(!self.tracks.is_empty())
     }
 
     pub(super) fn write(

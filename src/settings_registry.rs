@@ -6164,6 +6164,46 @@ pub fn validate_persisted_descriptor_value(
     validate_descriptor_value(descriptor, value)
 }
 
+/// Resolve the same pitch controls for a partial saved preset or a render.
+/// Paths and permission to replace an existing file apply only to one run.
+pub fn vibrato_config(
+    fields: &Map<String, Value>,
+    saved: bool,
+) -> Result<disc_library::audio_vibrato::Config, String> {
+    use disc_library::audio_vibrato::{Config, Waveform};
+    let mut config = Config::default();
+    for (key, value) in fields {
+        let number = || value.as_f64().ok_or_else(|| format!("Invalid {key}"));
+        match key.as_str() {
+            "waveform" => config.waveform = match value.as_str() {
+                Some("sine") => Waveform::Sine,
+                Some("triangle") => Waveform::Triangle,
+                Some("smoothed_square") => Waveform::SmoothedSquare,
+                _ => return Err("Invalid vibrato waveform".into()),
+            },
+            "rate_hz" => config.rate_hz = number()?,
+            "depth_cents" => config.depth_cents = number()?,
+            "phase_deg" => config.phase_deg = number()?,
+            "fade_in_ms" => config.fade_in_ms = number()?,
+            "stereo_offset_deg" => config.stereo_offset_deg = number()?,
+            "mix" => config.mix = number()?,
+            "square_smoothing" => config.square_smoothing = number()?,
+            "track" | "buffer_frames" | "workers" if value.as_u64().is_some() => {}
+            "bitrate_kbps" if value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) => {}
+            "resource_mode" if matches!(value.as_str(), Some("auto" | "standard" | "performance" | "yolo")) => {}
+            "format" if value.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)) => {}
+            "overwrite" if value == false || (!saved && value == true) => {}
+            "source" | "output" if !saved && value.is_string() => {}
+            "source" | "output" | "overwrite" if saved => {
+                return Err(format!("Specify {key} for the individual vibrato render"));
+            }
+            _ => return Err(format!("Invalid vibrato field {key}")),
+        }
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// Validate a parsed setting value against its descriptor rule and any
 /// key-specific bounds (such as `restore_presets.target_height` and
 /// user-authored custom presets for `restore_presets.default_preset`).
@@ -6183,6 +6223,11 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_vibrato" {
+        let fields = serde_json::from_str(value.as_text().ok_or("Expected vibrato settings")?)
+            .map_err(|e| format!("Invalid vibrato settings: {e}"))?;
+        vibrato_config(&fields, true)?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);

@@ -412,6 +412,51 @@ mod tests {
 
     const RATE: u32 = 12_000;
 
+    #[test]
+    fn settings_registry_round_trips_pitch_controls_and_refuses_unsafe_presets() {
+        use crate::settings_registry::{vibrato_config, SettingValue, SettingsRegistry};
+        let mut settings = SettingsRegistry::new();
+        let key = "audio_vibrato";
+        let saved = r#"{"waveform":"smoothed_square","rate_hz":5.5,"depth_cents":44.25,"phase_deg":-60,"mix":0.25,"square_smoothing":0.2,"stereo_offset_deg":90,"fade_in_ms":150,"workers":257,"resource_mode":"yolo"}"#;
+        settings
+            .set_user(key, SettingValue::Text(saved.into()))
+            .unwrap();
+        let mut restored = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+        let text = restored.get_text(key).unwrap();
+        let fields = serde_json::from_str(&text).unwrap();
+        let config = vibrato_config(&fields, true).unwrap();
+        assert_eq!(config.waveform, Waveform::SmoothedSquare);
+        assert_eq!(config.depth_cents, 44.25);
+        assert_eq!(config.rate_hz, 5.5);
+        assert_eq!(config.phase_deg, -60.0);
+        assert_eq!(config.mix, 0.25);
+        assert_eq!(config.square_smoothing, 0.2);
+        assert_eq!(config.stereo_offset_deg, 90.0);
+        assert_eq!(config.fade_in_ms, 150.0);
+        assert_eq!(fields["workers"], 257);
+        for invalid in [
+            r#"{"waveform":"pulse"}"#,
+            r#"{"rate_hz":0}"#,
+            r#"{"depth_cents":-1}"#,
+            r#"{"mix":1.1}"#,
+            r#"{"square_smoothing":0}"#,
+            r#"{"workers":-1}"#,
+            r#"{"buffer_frames":1.25}"#,
+            r#"{"overwrite":true}"#,
+            r#"{"source":"voice.wav"}"#,
+            r#"{"output":"mix.wav"}"#,
+            r#"{"unknown":true}"#,
+        ] {
+            assert!(
+                restored
+                    .set_user(key, SettingValue::Text(invalid.into()))
+                    .is_err(),
+                "{invalid}"
+            );
+            assert_eq!(restored.get_text(key).unwrap(), text);
+        }
+    }
+
     fn tone(frames: usize, channels: usize) -> Vec<f64> {
         (0..frames)
             .flat_map(|i| {

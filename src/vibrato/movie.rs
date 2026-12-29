@@ -12,11 +12,16 @@ use serde_json::Value;
 use std::fs::File;
 use std::path::Path;
 
-fn encode(track: Soundtrack, original: &Mp4Track, bitrate: u32) -> R<Replacement> {
+pub(super) fn encode(
+    track: Soundtrack,
+    original: Option<&Mp4Track>,
+    bitrate: u32,
+) -> R<Replacement> {
     let rate = track.sample_rate;
     let channels = u16::try_from(track.channels).map_err(|_| "Movie channel count overflow")?;
-    let name = &original.name;
-    let lang = original.language;
+    let clean = audio_io::clean_track_name(&track.name);
+    let name = original.map_or(clean.as_str(), |t| t.name.as_str());
+    let lang = original.map_or(track.language, |t| t.language);
     if bitrate != 0 {
         if AacEncoder::nearest_sample_rate(rate) != rate || !matches!(channels, 1..=6 | 8) {
             return Err(
@@ -36,7 +41,7 @@ fn encode(track: Soundtrack, original: &Mp4Track, bitrate: u32) -> R<Replacement
             .collect();
         return Ok(Replacement { spec, packets });
     }
-    if let (Some(pcm), Some(samples)) = (original.pcm, track.source_f64_samples) {
+    if let (Some(pcm), Some(samples)) = (original.and_then(|t| t.pcm), track.source_f64_samples) {
         let spec = AudioTrackSpec::pcm(name, lang, rate, channels, pcm.depth);
         return Replacement::pcm(spec, &samples);
     }
@@ -127,7 +132,7 @@ pub(super) fn render(
             if latency == 0 && bitrate == 0 {
                 return Ok(None);
             }
-            encode(track, original, bitrate).map(Some)
+            encode(track, Some(original), bitrate).map(Some)
         },
         || render.check(),
     )?;

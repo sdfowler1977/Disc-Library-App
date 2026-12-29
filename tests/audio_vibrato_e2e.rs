@@ -377,6 +377,7 @@ fn missing_invalid_and_truncated_sources_preserve_existing_outputs_and_recover()
         json!({"waveform":"square"}),
         json!({"rate_hz":24000}),
         json!({"output":dir.0.join("bad.flac"),"bitrate_kbps":128}),
+        json!({"workers":u64::MAX,"resource_mode":"yolo"}),
         json!({"unknown":1}),
         json!({"mix":1.1}),
         json!({"overwrite":false}),
@@ -642,6 +643,25 @@ fn served_rpc_schema_audio_movie_and_scoped_error_recovery() {
             .collect();
         assert_eq!(starts, [(*b"fra", 0), (*b"eng", 10)]);
     }
+    let returned = dir.0.join("return.mov");
+    dir.render(json!({"source":same,"output":returned,"workers":2}));
+    dir.check(&returned, 1, true);
+    let movie = mp4::read_tracks(&returned).unwrap();
+    assert_eq!(movie[0].sample_durations, [80, 120, 90, 110, 100]);
+    assert_eq!(movie[0].color_nclx, Some((1, 1, 1, true)));
+    assert_eq!(movie[1].start_delay_ms, 0);
+    assert_eq!(movie[2].start_delay_ms, 10);
+    assert_eq!(movie[2].duration_ticks, RATE as u64 / 2);
+    assert_eq!(mp4::read_chapters(&returned).unwrap()[0].label, "Opening");
+    let error = dir.cli(
+        &[
+            "--audio-vibrato",
+            &json!({"source":returned,"output":output,"overwrite":true}).to_string(),
+        ],
+        false,
+    );
+    assert!(error.contains("preserve the video"), "{error}");
+    assert_eq!(fs::read(output).unwrap(), bytes);
 }
 
 #[test]
