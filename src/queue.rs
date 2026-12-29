@@ -920,7 +920,10 @@ impl Job {
             )?;
             let mut note = String::new();
             let input = edited.as_ref().map_or_else(|| self.ready.clone(), |file| file.path("mp4"));
-            let in_process = guided || cfg!(not(windows)) || cfg.quality.cleanup();
+            let multi_track_in_process = !cfg.remote && in_process_preserves_multitrack(&input);
+            let in_process = guided
+                || cfg!(not(windows))
+                || (!cfg.remote && (cfg.quality.cleanup() || multi_track_in_process));
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
                 let label = if in_process {
@@ -945,7 +948,7 @@ impl Job {
                         &input, &local, &info, effective_height, cfg.quality, cfg.detail,
                         None, &mut notify, crate::guided::encode_dvd,
                     )
-                } else if !cfg.remote && cfg.quality.cleanup() {
+                } else if !cfg.remote && (cfg.quality.cleanup() || multi_track_in_process) {
                     crate::quality::encode(
                         &input,
                         &local,
@@ -1977,6 +1980,34 @@ fn yolo_mode_lifts_default_parallel_encode_slots_to_host_cores() {
 /// stored pixel dimension below the source (or keep both identical), return `0`
 /// so the pipeline keeps the source's native dimensions untouched (preserving
 /// 1080p, 2K DCI 2048×1080, 1440p, 4K UHD/DCI, and 8K at full resolution).
+/// True when the source carries multiple audio tracks that the in-process
+/// pure-Rust encoder can preserve intact, whereas the single-stream platform
+/// encoder on Windows would drop additional audio tracks.
+pub(crate) fn in_process_preserves_multitrack(path: &Path) -> bool {
+    match crate::media_pipeline::source::detect(path) {
+        Ok(crate::media_pipeline::source::SourceKind::Mp4) => {
+            crate::media_pipeline::mp4::read_tracks(path).is_ok_and(|tracks| {
+                let video_ok = tracks.iter().any(|t| {
+                    t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01")
+                });
+                let audio_tracks: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+                let audio_ok = audio_tracks.iter().all(|t| {
+                    t.is_ac3
+                        || t.codec == "mp4a"
+                        || matches!(t.codec.as_str(), ".mp2" | ".mp3")
+                });
+                video_ok && audio_tracks.len() > 1 && audio_ok
+            })
+        }
+        Ok(crate::media_pipeline::source::SourceKind::Matroska) => {
+            crate::media_pipeline::profile::profile(path).is_ok_and(|prof| {
+                prof.audio_tracks > 1 && matches!(prof.video.as_str(), "h264" | "mpeg2video")
+            })
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn effective_target_height(info: &media::Info, requested_height: u32) -> u32 {
     if requested_height == 0 {
         return 0;

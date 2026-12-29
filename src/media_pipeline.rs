@@ -2785,9 +2785,14 @@ fn encode_movie(
     let mut audio_tracks: Vec<usize> = Vec::new();
     for track in &sounds {
         let mut mp2_aac_encoder: Option<aac::AacEncoder> = None;
+        let name = if track.name.trim().is_empty() {
+            "Stereo"
+        } else {
+            track.name.as_str()
+        };
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
-                "Stereo",
+                name,
                 track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
@@ -2805,10 +2810,10 @@ fn encode_movie(
             let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
             let asc = enc.audio_specific_config();
             mp2_aac_encoder = Some(enc);
-            AudioTrackSpec::aac("Stereo", track.language, out_rate, out_ch, asc)
+            AudioTrackSpec::aac(name, track.language, out_rate, out_ch, asc)
         } else {
             AudioTrackSpec::aac(
-                "Stereo",
+                name,
                 track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
@@ -2816,7 +2821,9 @@ fn encode_movie(
             )
         };
         mp2_aac_encoders.push(mp2_aac_encoder);
-        audio_tracks.push(writer.add_audio(spec));
+        let idx = writer.add_audio(spec);
+        writer.set_audio_default(idx, track.enabled);
+        audio_tracks.push(idx);
     }
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
@@ -3299,8 +3306,8 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         .iter()
         .find(|t| t.is_video())
         .ok_or_else(|| "The MP4 file has no video track".to_string())?;
-    let audio = tracks.iter().find(|t| !t.is_video());
-    if let Some(track) = audio {
+    let sounds: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+    for track in &sounds {
         if track.codec == "mp4a" {
             aac_lc::validate_aac_lc_config(track.aac_config())?;
         }
@@ -3334,25 +3341,52 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
         _ => writer.set_video_config(video.avcc_record.clone()),
     }
-    let audio_track = audio.map(|track| {
+    let mut audio_tracks: Vec<usize> = Vec::with_capacity(sounds.len());
+    for track in &sounds {
+        let name = if track.name.trim().is_empty() {
+            "Stereo"
+        } else {
+            track.name.as_str()
+        };
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
-                "English",
-                *b"eng",
+                name,
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
             )
+        } else if !track.alac_cookie.is_empty() {
+            AudioTrackSpec::alac(
+                name,
+                track.language,
+                track.sample_rate.max(1),
+                track.channels.max(1),
+                track.alac_cookie.clone(),
+            )
+        } else if let Some(pcm) = track.pcm {
+            AudioTrackSpec::pcm(
+                name,
+                track.language,
+                track.sample_rate.max(1),
+                track.channels.max(1),
+                pcm.depth,
+            )
         } else {
             AudioTrackSpec::aac(
-                "English",
-                *b"eng",
+                name,
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
                 track.audio_specific_config,
             )
         };
-        writer.add_audio(spec)
-    });
+        let idx = writer.add_audio(spec);
+        writer.set_audio_default(idx, track.enabled);
+        if track.start_delay_ms > 0 {
+            writer.set_audio_lead_ms(idx, track.start_delay_ms);
+        }
+        audio_tracks.push(idx);
+    }
 
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot open the source: {e}"))?;
@@ -3366,16 +3400,23 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
             request.progress(index as f32 / total as f32)?;
         }
     }
-    if let (Some(track_index), Some(track)) = (audio_track, audio) {
+    for (track_index, track) in audio_tracks.into_iter().zip(sounds.iter().copied()) {
         let spf = if track.is_ac3 {
             1536
         } else {
             track.sample_delta.max(1)
         };
+        let variable_durations = track.sample_durations.len() == track.sizes.len()
+            && track.sample_durations.iter().any(|&d| d > 0 && d != spf);
         for sample_index in 0..track.sizes.len() {
             let sample = mp4::read_sample(&mut file, track, sample_index)?;
-            writer.set_audio_frame_samples(track_index, spf);
-            writer.write_audio_sample(track_index, &sample)?;
+            if variable_durations {
+                let dur = track.sample_durations[sample_index].max(1);
+                writer.write_audio_sample_with_duration(track_index, &sample, dur)?;
+            } else {
+                writer.set_audio_frame_samples(track_index, spf);
+                writer.write_audio_sample(track_index, &sample)?;
+            }
         }
     }
     writer.finish()?;

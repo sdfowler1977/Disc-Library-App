@@ -4006,7 +4006,15 @@ mod tests {
         job.clone().spawn(tx, cfg.clone(), true);
         let saved = rx.into_iter().last().unwrap();
         assert_eq!(saved.phase, "Saved", "{}", saved.note);
-        assert!(mp4::read_tracks(&saved.saved).unwrap().len() >= 3);
+        let published_tracks = mp4::read_tracks(&saved.saved).unwrap();
+        assert!(published_tracks.len() >= 3);
+        let audio_langs: Vec<[u8; 3]> = published_tracks
+            .iter()
+            .filter(|t| t.is_audio())
+            .map(|t| t.language)
+            .collect();
+        assert!(audio_langs.contains(b"spa"), "missing Spanish audio track: {audio_langs:?}");
+        assert!(audio_langs.contains(b"eng"), "missing English audio track: {audio_langs:?}");
         let history = || disc_library::job_notifications::history(&data.path, 0, 0).unwrap();
         let first = history();
         assert_eq!(first["total"], 1);
@@ -4018,6 +4026,61 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].saved, saved.saved);
         assert_eq!(history(), first);
+    }
+
+    #[test]
+    fn multitrack_mp4_remux_and_queue_routing_preserve_all_audio_tracks() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("multitrack-mp4-remux");
+        let multi = make_sample_mp4(&data.path, "MultiTrack.mp4");
+        assert!(
+            crate::queue::in_process_preserves_multitrack(&multi),
+            "multi-track MP4 must route through the in-process encoder on all platforms"
+        );
+
+        let remuxed = data.path.join("Remuxed.mp4");
+        let mut req = ConvertRequest::new(multi.clone(), remuxed.clone());
+        req.lossless = true;
+        convert_file(&req, |_| Ok(())).expect("lossless MP4 -> MP4 remux");
+
+        let tracks = mp4::read_tracks(&remuxed).unwrap();
+        assert_eq!(tracks.len(), 3, "expected 1 video + 2 audio tracks in remuxed MP4");
+        let audio: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(audio.len(), 2);
+        assert!(audio.iter().any(|t| t.language == *b"spa" && t.name == "Main" && t.is_ac3));
+        assert!(audio.iter().any(|t| t.language == *b"eng" && t.name == "Commentary" && t.is_ac3));
+
+        // Verify a single-audio-track MP4 does not claim multi-track routing.
+        let single = data.path.join("SingleTrack.mp4");
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 24, 500));
+        let mut writer = mp4::Mp4Writer::create(
+            &single,
+            64,
+            48,
+            24,
+            &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let a0 = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        let topo = media_pipeline::compute::ComputeTopology::discover(
+            media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let ac3_main = ac3::split_syncframes(&ac3::generate_ac3_stream(2, ac3::Ac3Role::Main)).frames;
+        for i in 0..2u64 {
+            let y = vec![(64 + i * 20) as u8; 64 * 48];
+            let c = vec![128u8; 64 * 48 / 4];
+            let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
+            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            if let Some(af) = ac3_main.get(i as usize) {
+                writer.set_audio_frame_samples(a0, 1536);
+                writer.write_audio_sample(a0, af).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        assert!(!crate::queue::in_process_preserves_multitrack(&single));
     }
 
     #[test]
