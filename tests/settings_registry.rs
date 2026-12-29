@@ -1796,6 +1796,8 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "stream.podcast_auto_sync",
         "stream.wishlist_auto_match",
         "capture.auto_skip_ads",
+        "capture.ad_skip_enter_frames",
+        "capture.ad_skip_resume_frames",
         "capture.auto_chapter_markers",
         // Optical & legacy tape preservation floor
         "disc.multi_language_audio",
@@ -1937,6 +1939,57 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+    assert_eq!(reg.get_int("capture.ad_skip_resume_frames").unwrap(), 4);
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_enter_frames"),
+        "broadcast_output"
+    );
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_resume_frames"),
+        "broadcast_output"
+    );
+    for key in ["capture.ad_skip_enter_frames", "capture.ad_skip_resume_frames"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err());
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err());
+        reg.set_user(key, SettingValue::Int(1)).unwrap();
+        reg.set_user(key, SettingValue::Int(1_000_000)).unwrap();
+        reg.set_user(key, SettingValue::Int(i128::from(i64::MAX))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), i64::MAX);
+    }
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn live_ad_skip_classifier_thresholds_are_registered_bounded_and_audit_clean() {
+    let mut reg = SettingsRegistry::new();
+    for &(key, _, _, default, min, max) in settings_registry::LIVE_AD_SKIP_THRESHOLDS {
+        assert_eq!(reg.get_int(key).unwrap(), default, "{key} default");
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "broadcast_output",
+            "{key} category"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(min) - 1)).is_err(),
+            "{key} must reject below min {min}"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(max) + 1)).is_err(),
+            "{key} must reject above max {max}"
+        );
+        reg.set_user(key, SettingValue::Int(i128::from(min))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), min);
+        reg.set_user(key, SettingValue::Int(i128::from(max))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), max);
+        reg.set_user(key, SettingValue::Int(i128::from(default))).unwrap();
+    }
+    assert!(reg.audit().is_empty());
 }
 
 #[test]
@@ -2260,6 +2313,79 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
 }
 
 #[test]
+fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
+    let reg = SettingsRegistry::new();
+    let enabled = reg
+        .descriptor("hardware_decode.enabled")
+        .expect("hardware_decode.enabled descriptor must exist");
+    assert!(
+        enabled.label.contains("D3D11VA"),
+        "hardware_decode.enabled description must include Windows D3D11VA: {}",
+        enabled.label
+    );
+    assert!(
+        enabled.label.contains("Vulkan Video"),
+        "hardware_decode.enabled description must also include Vulkan Video: {}",
+        enabled.label
+    );
+    let av1 = reg
+        .descriptor("hardware_decode.av1_enabled")
+        .expect("hardware_decode.av1_enabled descriptor must exist");
+    assert!(
+        av1.label.contains("D3D11VA") && av1.label.contains("Vulkan Video"),
+        "hardware_decode.av1_enabled description must include both D3D11VA and Vulkan Video: {}",
+        av1.label
+    );
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn ad_breaks_snap_ms_is_uncapped_and_capture_ad_features_remain_opt_in() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), 2000);
+    assert_eq!(reg.get_bool("capture.auto_skip_ads").unwrap(), false);
+    assert_eq!(reg.get_bool("capture.clean_copy").unwrap(), false);
+
+    let snap_desc = reg
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.snap_ms")
+        .expect("ad_breaks.snap_ms descriptor");
+    assert_eq!(snap_desc.rule, Rule::NonNegative);
+
+    for accepted in [0i64, 30_000, 30_001, 45_000, 1_000_000] {
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.snap_ms must accept {accepted}: {e}"));
+        assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), accepted);
+    }
+    assert!(
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(-1))
+            .is_err(),
+        "ad_breaks.snap_ms must reject negative values"
+    );
+    for key in ["ad_breaks.stream_chunk_bytes", "ad_breaks.audio_working_bytes"] {
+        assert_eq!(reg.get_int(key).unwrap(), 0, "{key} default must be 0 (auto)");
+        let desc = reg
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor missing"));
+        assert_eq!(desc.unit, Unit::Bytes);
+        assert_eq!(desc.rule, Rule::NonNegative);
+        for accepted in [0i64, 65_536, 2 * 1024 * 1024, 16 * 1024 * 1024, 256 * 1024 * 1024] {
+            reg.set_user(key, SettingValue::Int(i128::from(accepted)))
+                .unwrap_or_else(|e| panic!("{key} must accept {accepted}: {e}"));
+            assert_eq!(reg.get_int(key).unwrap(), accepted);
+        }
+        assert!(
+            reg.set_user(key, SettingValue::Int(-1)).is_err(),
+            "{key} must reject negative values"
+        );
+    }
+    assert!(reg.audit().is_empty(), "{:?}", reg.audit());
+}
+
+#[test]
 fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
     let mut reg = SettingsRegistry::new();
 
@@ -2364,6 +2490,59 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
         disc_library::tiff::Compression::labels(),
         vec!["none", "lzw", "deflate", "deflate_legacy", "packbits"]
     );
+}
+
+#[test]
+fn psd_sequence_settings_validate_all_depths_color_modes_and_runtime_tuning() {
+    let mut reg = SettingsRegistry::new();
+    for depth in [1, 8, 16, 32] {
+        reg.set_user("psd_sequence.bit_depth", SettingValue::Int(depth))
+            .unwrap_or_else(|e| panic!("psd_sequence.bit_depth={depth} rejected: {e}"));
+    }
+    for bad_depth in [0, 4, 12, 24, 64] {
+        assert!(
+            reg.set_user("psd_sequence.bit_depth", SettingValue::Int(bad_depth))
+                .is_err(),
+            "psd_sequence.bit_depth={bad_depth} must be refused"
+        );
+    }
+    for mode in [
+        "bitmap",
+        "grayscale",
+        "indexed",
+        "rgb",
+        "cmyk",
+        "multichannel",
+        "duotone",
+        "lab",
+    ] {
+        reg.set_user("psd_sequence.color_mode", SettingValue::Text(mode.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.color_mode={mode} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.color_mode", SettingValue::Text("yuv".into()))
+            .is_err(),
+        "unknown psd_sequence.color_mode must be refused"
+    );
+    reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(0)).unwrap();
+    reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(32)).unwrap();
+    assert!(reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(-1)).is_err());
+    reg.set_user("psd_sequence.queue_depth", SettingValue::Int(0)).unwrap();
+    reg.set_user("psd_sequence.queue_depth", SettingValue::Int(16)).unwrap();
+    assert!(reg.set_user("psd_sequence.queue_depth", SettingValue::Int(-1)).is_err());
+    for codec in ["lossless", "h264"] {
+        reg.set_user("psd_sequence.codec", SettingValue::Text(codec.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.codec={codec} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.codec", SettingValue::Text("vp9".into()))
+            .is_err(),
+        "unknown psd_sequence.codec must be refused"
+    );
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(150)).unwrap();
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(12000)).unwrap();
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(0)).is_err());
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(-5)).is_err());
 }
 
 /// The PNG sequence reader cache is a count, and a count the user chose
@@ -2518,4 +2697,50 @@ fn video_capture_device_and_output_video_codecs_include_vp9_hevc_and_av1() {
         assert_eq!(reply["ok"], json!(false), "{key} must refuse unknown codec");
     }
     assert!(registry.audit().is_empty());
+}
+
+#[test]
+fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
+    assert!(registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(-1))
+        .is_err());
+
+    // Accepts short and arbitrarily large positive timeouts with no artificial ceiling.
+    registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(250))
+        .unwrap();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 250);
+    registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(120_000))
+        .unwrap();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 120_000);
+
+    // Round-trips cleanly through saved JSON and CLI/RPC dispatch.
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(loaded.get_int("radio.transport_timeout_ms").unwrap(), 120_000);
+
+    let mut via_rpc = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "radio.transport_timeout_ms", "value": 750}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(via_rpc.get_int("radio.transport_timeout_ms").unwrap(), 750);
+
+    // Audit remains clean and radio setting descriptions stay brand-neutral.
+    assert!(registry.audit().is_empty());
+    for desc in registry.descriptors() {
+        if desc.key.starts_with("radio.") {
+            let label = desc.label.to_ascii_lowercase();
+            assert!(!label.contains("icecast"), "{}", desc.label);
+            assert!(!label.contains("shoutcast"), "{}", desc.label);
+        }
+    }
 }

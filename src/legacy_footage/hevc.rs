@@ -11,7 +11,7 @@ pub mod dec;
 #[path = "hevc/dsp.rs"]
 mod dsp;
 #[path = "hevc/syntax.rs"]
-mod syntax;
+pub(crate) mod syntax;
 #[path = "hevc/tables.rs"]
 mod tables;
 

@@ -24,11 +24,10 @@
 //! of faint detail and noise, so an encoder that crushes the shadows or that
 //! turns the grain into blocking is caught.
 
-use std::fs::File;
 use std::path::Path;
 
 use super::compute::ComputeTopology;
-use super::h264::{compute_psnr_db, BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+use super::h264::{compute_psnr_db, H264EncoderConfig, RealH264Encoder};
 use super::mp4::Mp4Writer;
 use super::types::{MediaTags, MemoryPolicy};
 
@@ -1111,34 +1110,15 @@ pub fn encode_scene_to_mp4(
     }
     writer.finish()?;
 
-    let tracks = super::mp4::read_tracks(target)?;
-    let track = tracks
-        .iter()
-        .find(|t| t.is_video())
-        .ok_or("The finished file holds no picture track")?;
-    let mut file = File::open(target).map_err(|e| format!("Cannot read the file: {e}"))?;
-    let mut decoder = BaselineH264Decoder::from_avcc(&encoder.avcc_record())?;
-    let count = track.sizes.len();
-    let mut in_decode_order = Vec::with_capacity(count);
-    for index in 0..count {
-        let sample = super::mp4::read_sample(&mut file, track, index)?;
-        let picture = decoder.decode_avcc_sample(&sample)?;
-        in_decode_order.push(SceneFrame {
+    let track = disc_library::media_pipeline::video_track::decode_video(target)?;
+    let decoded: Vec<SceneFrame> = track
+        .frames
+        .into_iter()
+        .map(|picture| SceneFrame {
             y: picture.y,
             u: picture.u,
             v: picture.v,
-        });
-    }
-    // A file that shows its pictures in another order says when each one is
-    // shown, so the pictures are put back into the order they are seen in.
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by_key(|index| {
-        *index as i64 * track.sample_delta as i64
-            + track.composition_offsets.get(*index).copied().unwrap_or(0) as i64
-    });
-    let decoded: Vec<SceneFrame> = order
-        .iter()
-        .map(|index| in_decode_order[*index].clone())
+        })
         .collect();
     let report = measure_sequence(&source, &decoded, width, height)?;
     Ok(SceneRun {

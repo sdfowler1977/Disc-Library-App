@@ -145,6 +145,68 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "halftone_print" => {
+            props["cell_size"] = json!({"type":"integer","minimum":1});
+            props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
+            props["angle_step"] = json!({"type":"number","minimum":-180,"maximum":180});
+            props["dither_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["intensity"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["black_generation"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            for key in ["ink", "paper"] {
+                props[key] = json!({"type":"string","minLength":0,"maxLength":7});
+            }
+        }
+        "psd_sequence" => {
+            props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
+            props["color_mode"] = json!({
+                "type": "string",
+                "enum": [
+                    "bitmap",
+                    "grayscale",
+                    "indexed",
+                    "rgb",
+                    "cmyk",
+                    "multichannel",
+                    "duotone",
+                    "lab"
+                ]
+            });
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            props["codec"] = json!({"type":"string","enum":["lossless","h264"]});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
+            props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+            props["queue_depth"] = json!({"type":"integer","minimum":0});
+        }
+        "dds_sequence" => {
+            props["compression"] = json!({
+                "type":"string",
+                "enum":[
+                    "uncompressed_rgba",
+                    "uncompressed_rgba16",
+                    "uncompressed_rgba16f",
+                    "bc1",
+                    "bc2",
+                    "bc3",
+                    "bc4",
+                    "bc5",
+                    "bc6",
+                    "bc7"
+                ]
+            });
+            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["import_codec"] = json!({
+                "type":"string",
+                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+            });
+            props["bitrate_kbps"] = uint.clone();
+            props["read_cache_frames"] = uint.clone();
+            props["memory_budget_mb"] = uint.clone();
+            props["folder"] = text.clone();
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
@@ -607,5 +669,36 @@ mod tests {
                     .unwrap_or_else(|e| panic!("valid={valid} defaults={defaults}: {e}"));
             }
         }
+    }
+
+    #[test]
+    fn halftone_print_contract_has_no_artificial_64_cap_on_workers_or_cell_size() {
+        let entry = direct("halftone_print", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "halftone_print.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        assert!(
+            props["cell_size"].get("maximum").is_none(),
+            "halftone_print.cell_size must not carry an artificial maximum: {}",
+            props["cell_size"]
+        );
+        check(
+            "halftone_print",
+            &json!({"source": "in.ppm", "output": "out.ppm", "cell_size": 128, "workers": 96}),
+            false,
+        )
+        .expect("contract accepts cell_size > 64 and workers > 64");
+        assert!(
+            check(
+                "halftone_print",
+                &json!({"source": "in.ppm", "output": "out.ppm", "cell_size": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse cell_size == 0"
+        );
     }
 }

@@ -31,6 +31,12 @@ pub fn accelerator_bench(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
     crate::frame_bench::cli(args)
 }
+
+/// Decode an encoded video media file through the hardware-first / CPU-fallback video decoder.
+pub fn accelerator_decode(args: &[String]) -> R<String> {
+    sync_memory_budget_settings()?;
+    crate::frame_bench::cli(args)
+}
 /// The number of bytes one logical sector of a drive health scan covers.
 const SECTOR_BYTES: usize = 2048;
 
@@ -1141,8 +1147,35 @@ pub fn configure_and_strip_hardware_decode_cli(args: &[String]) -> R<Vec<String>
             i += 1;
         }
     }
-    if changed {
-        let _ = sync_hardware_decode_settings();
+    if sync_hardware_decode_settings().is_err() && changed {
+        let mut cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        if let Some((_, raw)) = crate::overrides::get_cli_override("hardware_decode_enabled") {
+            if let Ok(b) = parse_bool("--hw-decode", &raw) {
+                cfg.enabled = b;
+            }
+        }
+        if let Some((_, raw)) = crate::overrides::get_cli_override("hardware_decode_av1_enabled") {
+            if let Ok(b) = parse_bool("--hw-decode-av1", &raw) {
+                cfg.av1_enabled = b;
+            }
+        }
+        if let Some((_, raw)) =
+            crate::overrides::get_cli_override("hardware_decode_av1_verify_window_frames")
+        {
+            if let Ok(n) = raw.trim().parse::<u64>() {
+                cfg.av1_verify_window_frames = n;
+            }
+        }
+        if let Some((_, raw)) =
+            crate::overrides::get_cli_override("hardware_decode_av1_verify_max_plane_mae")
+        {
+            if let Ok(v) = raw.trim().parse::<f64>() {
+                if v.is_finite() && v >= 0.0 {
+                    cfg.av1_verify_max_plane_mae = v;
+                }
+            }
+        }
+        crate::media_pipeline::hardware_decode::set_hardware_decode_config(cfg);
     }
     Ok(clean)
 }
@@ -1837,6 +1870,9 @@ fn validate_strict_operation_fields(
         "chroma_key" => {
             crate::chroma_key::validate_request_object(fields)?;
         }
+        "halftone_print" => {
+            crate::halftone_print::validate_request_object(fields)?;
+        }
         "audials_autotag" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -2000,6 +2036,42 @@ fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown bmp_sequence field {key:?}"));
+                }
+            }
+        }
+        "psd_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The layered document sequence action must be text")?,
+            };
+            let allowed = crate::psd_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown psd_sequence field {key:?}"));
+                }
+            }
+        }
+        "farbfeld_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The farbfeld sequence action must be text")?,
+            };
+            let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown farbfeld_sequence field {key:?}"));
+                }
+            }
+        }
+        "dds_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The DDS sequence action must be text")?,
+            };
+            let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown dds_sequence field {key:?}"));
                 }
             }
         }
@@ -2989,6 +3061,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown audio_reverb field {key:?}"));
+                }
+            }
+        }
+        "surround_upmix" => {
+            let allowed = crate::surround_upmix::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown surround_upmix action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown surround_upmix field {key:?}"));
                 }
             }
         }
@@ -5013,7 +5096,7 @@ const HDR_PEAK_NIT: f64 = 1000.0;
 fn picture_engine_frames(path: &Path, limit: usize) -> R<Vec<crate::scene_qc::Picture>> {
     match crate::scene_qc::pictures_of(path, limit) {
         Ok(pictures) if !pictures.is_empty() => Ok(pictures),
-        _ => crate::media_pipeline::analysis::decode_video(path)?
+        _ => crate::media_pipeline::video_track::decode_video(path)?
             .frames
             .into_iter()
             .take(limit)
@@ -6968,11 +7051,14 @@ pub fn help() -> String {
          --upscale INPUT OUTPUT WxH OWxOH [--weights FILE] [--grain-mode off|remove|preserve|synthesize]\n\
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --radio-catalog ACTION [JSON]    discover, import, list, search, add, resolve, favorite, subscribe, refresh, schedule, record, jobs, run_due, cancel, retry (supports --timeout-ms MS and radio.transport_timeout_ms)\n\
+         --radio-catalog discover '{\"source\":\"stations\"}'    Uses configured radio.station_directory_url / radio.podcast_directory_url, URLs, or local files\n\
          --studio-remote [PORT] [--max-command-bytes BYTES] [--max-connections COUNT]    Loopback WebSocket JSON-RPC at /studio (0 or --yolo = uncapped)\n\
          --vcam-status    Inspect the program camera API and provider registration\n\
          --vcam-register-machine | --vcam-unregister-machine    Install or remove the adjacent camera provider for the system service\n\
@@ -7000,6 +7086,8 @@ pub fn help() -> String {
          --legacy-intake [probe|inspect|demux|convert|remux] JSON    Inspect packets, extract streams or write a container\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
+         --capture-ad-skip-enter-frames N | --capture-ad-skip-resume-frames N    Live ad-skip debounce frame counts (positive whole numbers; override studio.json/GUI)\n\
+         --capture-ad-skip-chroma-min|--capture-ad-skip-luma-min|--capture-ad-skip-motion-min|--capture-ad-skip-black-luma-max|--capture-ad-skip-dark-luma-max|--capture-ad-skip-bright-luma-min|--capture-ad-skip-dark-scene-luma-max|--capture-ad-skip-dark-pct-min|--capture-ad-skip-grayscale-chroma-max|--capture-ad-skip-low-sat-chroma-max|--capture-ad-skip-static-motion-max|--capture-ad-skip-audio-gate-dbfs-tenths|--capture-ad-skip-audio-loud-dbfs-tenths|--capture-ad-skip-credits-* N    Live ad-skip classifier thresholds (override studio.json/GUI)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
@@ -7012,6 +7100,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--ad-breaks auto     '{"source":"recording.mp4"}'
+--ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
+--ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
+--ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
 --conversion-profiles list
 --conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
 --convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
@@ -7173,6 +7265,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "timecode_slate"
             | "render_delay"
             | "streaming_outputs"
+            | "ad_breaks"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -7554,7 +7647,7 @@ fn save_studio_settings_unlocked(
 
 // Consult the unified picture store only for requested values. An invalid
 // row must not prevent unrelated Studio work or reads of other settings.
-fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
+pub(crate) fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, requested: Option<&str>) -> R<()> {
     use crate::settings_registry::SettingValue;
     let policy = crate::overrides::load_extra_settings();
     let saved = std::fs::read_to_string(crate::queue::home().join("settings")).unwrap_or_default();
@@ -7603,6 +7696,9 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "ad_breaks" {
+        crate::ad_breaks::validate_defaults(&values)?;
+    }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
         return Ok(values);
@@ -7665,6 +7761,9 @@ fn operation_defaults_inner(
     }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
+    }
+    if name == "surround_upmix" {
+        crate::surround_upmix::validate_defaults(&values)?;
     }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
@@ -7860,6 +7959,9 @@ fn operation_defaults_inner(
     }
     if name == "chroma_key" {
         crate::chroma_key::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "halftone_print" {
+        crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
@@ -8419,6 +8521,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "midi_control"
             | "premiere_ingest"
             | "bmp_sequence"
+            | "halftone_print"
+            | "psd_sequence"
+            | "farbfeld_sequence"
+            | "dds_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8453,6 +8559,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         Some(crate::clip_color_match::allowed_fields_for_action(action)?)
+    } else if name == "dds_sequence" {
+        // The three actions of a texture sequence read different fields, and
+        // most of them are settings. A saved compression, header or naming
+        // preference would otherwise reach an import that never reads one and
+        // be refused there, so the fields an action does not read are dropped
+        // before the saved settings are merged in.
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
     } else {
         None
     };
@@ -8470,6 +8589,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else {
+        None
+    };
+    // The farbfeld import reads a different field set from the export, and a
+    // saved shape setting the import does not read is left out rather than
+    // carried into a request the import would refuse.
+    let farbfeld_allowed = if name == "farbfeld_sequence" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+        Some(allowed.to_vec())
     } else {
         None
     };
@@ -8525,6 +8657,25 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         Some(allowed)
     } else {
         None
+    };
+    // The layered document sequence reads a different set of fields for each
+    // action, so a saved setting that the action does not read is left out
+    // rather than carried into a request the action would refuse.
+    let (psd_sequence_allowed, psd_sequence_is_import) = if name == "psd_sequence" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let is_import = action == "import";
+        let allowed = crate::psd_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        if is_import {
+            fields.remove("codec");
+            fields.remove("bitrate_kbps");
+        }
+        (Some(allowed), is_import)
+    } else {
+        (None, false)
     };
     // A Targa sequence reads one picture source or one timeline edit, so a
     // saved path of the kind the request does not name is dropped rather than
@@ -8626,6 +8777,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "disc_mastering"
                 | "legacy_intake"
                 | "preview_viewport"
+                | "ad_breaks"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
@@ -8659,6 +8811,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
+                | "psd_sequence"
+                | "farbfeld_sequence"
+                | "dds_sequence"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -8702,6 +8857,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
@@ -8728,6 +8884,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
+                "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -8755,6 +8912,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_reverb" {
                 crate::audio_reverb::validate_defaults(&saved_map)?;
+            }
+            if name == "surround_upmix" {
+                crate::surround_upmix::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -8791,6 +8951,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(ref allowed) = timecode_slate_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        if let Some(ref allowed) = psd_sequence_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if name == "capture_studio_widgets" {
@@ -8841,6 +9004,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
     }
     if let Some(prefix) = match name {
+        "ad_breaks" => Some("ad_breaks."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
@@ -8857,6 +9021,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
+        "psd_sequence" => Some("psd_sequence."),
+        "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "dds_sequence" => Some("dds_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9014,6 +9181,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(ref allowed) = farbfeld_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             if let Some(allowed) = beat_analysis_allowed {
                 if !allowed.contains(&field) {
                     continue;
@@ -9023,6 +9195,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             // setting that the action does not read is left out rather than
             // carried into a request the action would refuse.
             if let Some(allowed) = &timecode_slate_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = &psd_sequence_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            // The same holds for an operation whose actions read different
+            // fields: a setting the chosen action does not read must not ride
+            // into a request that action would refuse, even when the setting
+            // still carries its built-in value.
+            if let Some(allowed) = action_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -9069,6 +9255,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // built-in defaults of those settings are where the panel
                     // or the operation starts, not a choice the caller made,
                     // so they do not ride into a request.
+                    continue
+                }
+                None if name == "psd_sequence"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
+                    && ((field == "bit_depth" && explicit.contains_key("color_mode"))
+                        || (field == "color_mode" && explicit.contains_key("bit_depth"))
+                        || (psd_sequence_is_import
+                            && matches!(field, "codec" | "bitrate_kbps"))) =>
+                {
+                    // Allow explicit color_mode/bit_depth auto-pairing, and on
+                    // import let built-in codec/bitrate defaults stay implicit
+                    // so explicit bitrate_kbps selects H.264 while default
+                    // imports preserve the lossless b64a path.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -9732,7 +9931,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" => {
+        | "chroma_key" | "halftone_print" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -9747,6 +9946,9 @@ fn run_operation_inner(
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
+        "psd_sequence" => crate::psd_sequence::operation(&x),
+        "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
+        "dds_sequence" => crate::dds_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -9802,6 +10004,10 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "surround_upmix" => {
+            sync_memory_budget_settings()?;
+            crate::surround_upmix::operation(&x)
         }
         "desktop_audio_loopback" => {
             use crate::desktop_audio_loopback as desktop;
@@ -9962,6 +10168,10 @@ fn run_operation_inner(
         }
         "library_export" => crate::library_export::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
+        "ad_breaks" => {
+            sync_memory_budget_settings()?;
+            crate::ad_breaks::operation(&x)
+        }
         "render_delay" => {
             sync_memory_budget_settings()?;
             render_delay_operation(&x)
@@ -10056,6 +10266,14 @@ pub(crate) fn color_preview(
     register_scope_codecs();
     let request = operation_input("color_scopes", &input.to_string(), true)?;
     crate::color_scopes::preview(&request)
+}
+
+/// Screen the first frame of a source for the live preview of the halftone
+/// operation panel.
+pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::halftone_print::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {
@@ -12525,6 +12743,16 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if let Some((key, text)) = replacement {
                 crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
+                if key == "accelerator" {
+                    crate::overrides::remove_cli_override("accelerator");
+                }
+                let persisted = crate::overrides::load_extra_settings();
+                crate::accelerator::configure_from_settings(
+                    &persisted.accelerator,
+                    persisted.accelerator_tile,
+                    persisted.accelerator_halo,
+                    persisted.accelerator_budget_ms,
+                )?;
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {

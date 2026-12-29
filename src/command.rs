@@ -16,7 +16,7 @@ fn explicit_weights(value: &str) -> R<std::path::PathBuf> {
 /// and the `--flag=VALUE` shapes are accepted.
 fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
     use crate::overrides::set_cli_override;
-    const FLAGS: [(&str, &str); 13] = [
+    const FLAGS: [(&str, &str); 33] = [
         ("--capture-bitrate", "capture_video_bitrate_kbps"),
         ("--capture-fps", "capture_fps"),
         ("--capture-rate-control", "capture_rate_control"),
@@ -30,6 +30,26 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
         ("--capture-audio-hz", "capture_audio_hz"),
         ("--capture-audio-channels", "capture_audio_channels"),
         ("--capture-audio-bitrate", "capture_audio_bitrate_kbps"),
+        ("--capture-ad-skip-enter-frames", "capture_ad_skip_enter_frames"),
+        ("--capture-ad-skip-resume-frames", "capture_ad_skip_resume_frames"),
+        ("--capture-ad-skip-chroma-min", "capture_ad_skip_chroma_min"),
+        ("--capture-ad-skip-luma-min", "capture_ad_skip_luma_min"),
+        ("--capture-ad-skip-motion-min", "capture_ad_skip_motion_min"),
+        ("--capture-ad-skip-black-luma-max", "capture_ad_skip_black_luma_max"),
+        ("--capture-ad-skip-dark-luma-max", "capture_ad_skip_dark_luma_max"),
+        ("--capture-ad-skip-bright-luma-min", "capture_ad_skip_bright_luma_min"),
+        ("--capture-ad-skip-dark-scene-luma-max", "capture_ad_skip_dark_scene_luma_max"),
+        ("--capture-ad-skip-dark-pct-min", "capture_ad_skip_dark_pct_min"),
+        ("--capture-ad-skip-grayscale-chroma-max", "capture_ad_skip_grayscale_chroma_max"),
+        ("--capture-ad-skip-low-sat-chroma-max", "capture_ad_skip_low_sat_chroma_max"),
+        ("--capture-ad-skip-static-motion-max", "capture_ad_skip_static_motion_max"),
+        ("--capture-ad-skip-audio-gate-dbfs-tenths", "capture_ad_skip_audio_gate_dbfs_tenths"),
+        ("--capture-ad-skip-audio-loud-dbfs-tenths", "capture_ad_skip_audio_loud_dbfs_tenths"),
+        ("--capture-ad-skip-credits-dark-pct-min", "capture_ad_skip_credits_dark_pct_min"),
+        ("--capture-ad-skip-credits-bright-pct-min", "capture_ad_skip_credits_bright_pct_min"),
+        ("--capture-ad-skip-credits-bright-pct-max", "capture_ad_skip_credits_bright_pct_max"),
+        ("--capture-ad-skip-credits-chroma-max", "capture_ad_skip_credits_chroma_max"),
+        ("--capture-ad-skip-credits-motion-min", "capture_ad_skip_credits_motion_min"),
     ];
     for (index, value) in a.iter().enumerate() {
         let container = if value == "--capture-container" {
@@ -42,6 +62,45 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
                 return Err(format!(
                     "--capture-container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4, not {container:?}"
                 ));
+            }
+        }
+        for flag in ["--capture-ad-skip-enter-frames", "--capture-ad-skip-resume-frames"] {
+            let raw = if value == flag {
+                Some(
+                    a.get(index + 1)
+                        .filter(|next| !next.starts_with("--"))
+                        .map(String::as_str)
+                        .ok_or_else(|| format!("{flag} requires a positive whole number"))?,
+                )
+            } else {
+                value.strip_prefix(&format!("{flag}="))
+            };
+            if let Some(raw) = raw {
+                let parsed = raw.trim().parse::<u64>().ok().filter(|&n| n >= 1);
+                if parsed.is_none() {
+                    return Err(format!("{flag} must be a positive whole number, not {raw:?}"));
+                }
+            }
+        }
+        for &(_, cli_key, _, min, max) in &crate::screen_capture::analysis::FrameAnalysisConfig::SPECS {
+            let flag = format!("--{}", cli_key.replace('_', "-"));
+            let raw = if value == &flag {
+                Some(
+                    a.get(index + 1)
+                        .filter(|next| !next.starts_with("--"))
+                        .map(String::as_str)
+                        .ok_or_else(|| format!("{flag} requires an integer between {min} and {max}"))?,
+                )
+            } else {
+                value.strip_prefix(&format!("{flag}="))
+            };
+            if let Some(raw) = raw {
+                let parsed = raw.trim().parse::<i64>().ok().filter(|&n| n >= min && n <= max);
+                if parsed.is_none() {
+                    return Err(format!(
+                        "{flag} must be an integer between {min} and {max}, not {raw:?}"
+                    ));
+                }
             }
         }
     }
@@ -128,6 +187,7 @@ pub fn cli(a: &[String]) -> R<String> {
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
     if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(&a); }
+    if a.iter().any(|v| v == "--accel-decode") { return crate::engine_cli::accelerator_decode(&a); }
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     if guided_dvd {
         a[1] = "--queen-dvd".into();
@@ -229,7 +289,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
             | "scene_collections" | "settings_get" | "settings_set"
             | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
-            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
+            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "preview_viewport" | "autopilot"
@@ -740,6 +800,12 @@ pub fn cli(a: &[String]) -> R<String> {
      )?;
      std::thread::sleep(std::time::Duration::from_secs(secs));
      let summary = handle.stop()?;
+     let copy = if runtime_reg.get_bool("capture.clean_copy").unwrap_or(false) {
+         match crate::ad_breaks::capture_copy(&summary.output) {
+             Ok(value) => format!("\nClean copy: {value}"),
+             Err(error) => format!("\nClean copy failed: {error}"),
+         }
+     } else { String::new() };
      if matches!(
          resolved_container,
          crate::container_recording::RecordingContainer::Mp4
@@ -748,7 +814,7 @@ pub fn cli(a: &[String]) -> R<String> {
      ) {
          let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
          Ok(format!(
-             "Captured {} (container={}, {} frames, {}ms, backend={}, moov={}, mdat={}, tracks={})",
+             "Captured {} (container={}, {} frames, {}ms, backend={}, moov={}, mdat={}, tracks={}){copy}",
              summary.output.display(),
              resolved_container.key(),
              summary.frames,
@@ -761,7 +827,7 @@ pub fn cli(a: &[String]) -> R<String> {
      } else {
          let bytes = fs::metadata(&summary.output).map(|m| m.len()).unwrap_or(0);
          Ok(format!(
-             "Captured {} (container={}, {} frames, {}ms, bytes={}, backend={})",
+             "Captured {} (container={}, {} frames, {}ms, bytes={}, backend={}){copy}",
              summary.output.display(),
              resolved_container.key(),
              summary.frames,
@@ -935,7 +1001,7 @@ pub fn cli(a: &[String]) -> R<String> {
  }
  "--hevc-av1-inspect"=>crate::engine_cli::hevc_av1_inspect(&a[2..]),
  "--radio-capture"=>crate::stream_ingest::cli_radio_capture(&a),
- "--radio-catalog"=>crate::stream_ingest::cli_radio_catalog(&a),
+ "--radio-catalog"=>{crate::engine_cli::sync_memory_budget_settings()?; crate::stream_ingest::cli_radio_catalog(&a)},
  "--radio-wishlist"=>crate::stream_ingest::cli_radio_wishlist(&a),
  "--podcast"=>crate::stream_ingest::cli_podcast(&a),
  "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),
@@ -951,7 +1017,7 @@ pub fn cli(a: &[String]) -> R<String> {
  "--quality-guard"=>crate::engine_cli::quality_guard(&a[2..]),
  "--recipe-history"=>crate::engine_cli::recipe_history(&a[2..]),
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
- _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT, --dvd-nav --subpicture PACKET PALETTE OUTPUT, or --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}' [chapter, angle, audio, subtitle optional]. Render output: video MP4/MKV/MOV or audio WAV/FLAC/ALAC/M4A/MP3/MP2/AAC/AC-3/AIFF/OGG/Opus. Watch: --render-queue watch_start JSON; enter stop to end the watch console. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE, --playbook-list, --playbook-run NAME [--var K=V], --hotkey-profile FILE [--save OUT] [--macro-run NAME], --macro-run NAME [--hotkey-profile FILE], --organize DIR [--extensions LIST] [--catalog FILE] [--apply], --catalog-scan DIR [--extensions LIST] [--catalog FILE]. Control surface: --midi-control ACTION [JSON] (devices, profiles, state, bind, unbind, learn_start, learn_cancel, profile_save, profile_delete, profile_export, profile_import, profile_activate, feedback, actions, run, listen). Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen] [--grain-mode off|remove|preserve|synthesize]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--standard|--performance|--yolo] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --deliver-network SOURCE DESTINATION [FILE-NAME], --verify-network-target DIRECTORY, --memory-budget-status, --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --presets [ID [W H [TARGET]] | --auto W H [TARGET]] [--ask], --vhs-calibrate INPUT OUTPUT [options], --vhs-restore INPUT OUTPUT [options], --legacy-intake PATH [...], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize (raw RGBA), --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Accelerator: --accel-probe, --accel-bench INPUT --out DIR [--scale N]. Shared settings: --accelerator auto|npu|gpu|cpu|dsp, --accel-tile N, --accel-halo N, --accel-budget-ms MS, --memory-budget-mode standard|performance|yolo, --yolo. Monitor capture: --list-displays [--json] [--layout FILE], --list-windows [--json] [--layout FILE], --capture-display IDS|all|primary|window:ID [--region X,Y,W,H] [--ai-region] [--layout FILE] --out FILE, --detect-region SOURCE [--ai-region] [--layout FILE], --capture-settings, --capture-source SPEC, --capture-region X,Y,W,H, --capture-region-mode manual|ai, --capture-dpi-framing on|off. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container hybrid_mp4|mp4|mkv|mov|ts|flv|fmp4, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
+ _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT, --dvd-nav --subpicture PACKET PALETTE OUTPUT, or --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}' [chapter, angle, audio, subtitle optional]. Render output: video MP4/MKV/MOV or audio WAV/FLAC/ALAC/M4A/MP3/MP2/AAC/AC-3/AIFF/OGG/Opus. Watch: --render-queue watch_start JSON; enter stop to end the watch console. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE, --playbook-list, --playbook-run NAME [--var K=V], --hotkey-profile FILE [--save OUT] [--macro-run NAME], --macro-run NAME [--hotkey-profile FILE], --organize DIR [--extensions LIST] [--catalog FILE] [--apply], --catalog-scan DIR [--extensions LIST] [--catalog FILE]. Control surface: --midi-control ACTION [JSON] (devices, profiles, state, bind, unbind, learn_start, learn_cancel, profile_save, profile_delete, profile_export, profile_import, profile_activate, feedback, actions, run, listen). Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen] [--grain-mode off|remove|preserve|synthesize]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--standard|--performance|--yolo] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --deliver-network SOURCE DESTINATION [FILE-NAME], --verify-network-target DIRECTORY, --memory-budget-status, --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --presets [ID [W H [TARGET]] | --auto W H [TARGET]] [--ask], --vhs-calibrate INPUT OUTPUT [options], --vhs-restore INPUT OUTPUT [options], --legacy-intake PATH [...], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize (raw RGBA), --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Accelerator: --accel-probe, --accel-bench INPUT --out DIR [--scale N]. Shared settings: --accelerator auto|npu|gpu|cpu|dsp, --accel-tile N, --accel-halo N, --accel-budget-ms MS, --memory-budget-mode standard|performance|yolo, --yolo. Monitor capture: --list-displays [--json] [--layout FILE], --list-windows [--json] [--layout FILE], --capture-display IDS|all|primary|window:ID [--region X,Y,W,H] [--ai-region] [--layout FILE] --out FILE, --detect-region SOURCE [--ai-region] [--layout FILE], --capture-settings, --capture-source SPEC, --capture-region X,Y,W,H, --capture-region-mode manual|ai, --capture-dpi-framing on|off. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container hybrid_mp4|mp4|mkv|mov|ts|flv|fmp4, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K, --capture-ad-skip-enter-frames N, --capture-ad-skip-resume-frames N, --capture-ad-skip-chroma-min N, --capture-ad-skip-luma-min N, --capture-ad-skip-motion-min N, --capture-ad-skip-black-luma-max N, --capture-ad-skip-dark-luma-max N, --capture-ad-skip-bright-luma-min N, --capture-ad-skip-dark-scene-luma-max N, --capture-ad-skip-dark-pct-min N, --capture-ad-skip-grayscale-chroma-max N, --capture-ad-skip-low-sat-chroma-max N, --capture-ad-skip-static-motion-max N, --capture-ad-skip-audio-gate-dbfs-tenths N, --capture-ad-skip-audio-loud-dbfs-tenths N, --capture-ad-skip-credits-dark-pct-min N, --capture-ad-skip-credits-bright-pct-min N, --capture-ad-skip-credits-bright-pct-max N, --capture-ad-skip-credits-chroma-max N, --capture-ad-skip-credits-motion-min N".into())
  }
 }
 
@@ -1086,5 +1152,268 @@ fn watch_drives(a: &[String]) -> R<String> {
             return Ok("Watch stopped".into());
         }
         thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod hw_decode_cli_tests {
+    use super::*;
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        hardware_decode::{
+            hardware_decode_config, set_hardware_decode_config, HardwareDecodeConfig,
+        },
+        hw_decode::{self, DecoderChoice},
+        mp4::Mp4Writer,
+        types::{MediaTags, MemoryPolicy},
+    };
+    use disc_os_ffi::video_decode::{BitDepth, VideoCodec};
+    use serde_json::Value;
+
+    #[test]
+    fn no_hw_decode_cli_flag_disables_d3d11va_on_auto_policy_and_decodes_real_media() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("no-hw-decode-cli");
+        crate::overrides::clear_cli_overrides();
+        let prev_cfg = hardware_decode_config();
+        set_hardware_decode_config(HardwareDecodeConfig::default());
+        hw_decode::set_session_accelerator(Some("auto"));
+
+        let dir = crate::queue::home().join("cli-no-hw-decode");
+        fs::create_dir_all(&dir).unwrap();
+        let mp4_path = dir.join("real_clip.mp4");
+        let out_dir = dir.join("decoded");
+
+        let (w, h) = (64usize, 48usize);
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::new(w, h, 24, 600);
+        let mut writer =
+            Mp4Writer::create(&mp4_path, w as u32, h as u32, 24, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for f in 0..3usize {
+            let mut y = vec![0u8; w * h];
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = (24 + ((row * 3 + col * 5 + f * 17) % 190)) as u8;
+                }
+            }
+            let u = vec![104u8; (w / 2) * (h / 2)];
+            let v = vec![152u8; (w / 2) * (h / 2)];
+            let (pkt, _) = enc.encode_yuv420p(&topology, &y, &u, &v, f as u64 * 41_667, f == 0);
+            writer
+                .write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let args: Vec<String> = [
+            "disc-library",
+            "--no-hw-decode",
+            "--accel-decode",
+            mp4_path.to_str().unwrap(),
+            "--out",
+            out_dir.to_str().unwrap(),
+            "--max-frames",
+            "2",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let raw = cli(&args).expect("--no-hw-decode --accel-decode must succeed");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON decode report");
+
+        assert_eq!(hw_decode::active_accelerator_policy(), "auto");
+        assert_eq!(
+            hw_decode::plan(VideoCodec::H264, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        assert_eq!(
+            hw_decode::plan(VideoCodec::Hevc, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        assert_eq!(
+            hw_decode::plan(VideoCodec::Av1, BitDepth::Eight).choice,
+            DecoderChoice::Software
+        );
+        assert_eq!(parsed["requested_policy"], "auto", "{parsed}");
+        assert_eq!(parsed["planned_decoder"], "software", "{parsed}");
+        assert_eq!(parsed["actual_decoder"], "software", "{parsed}");
+        assert_eq!(parsed["bytes_read_back"], 0, "{parsed}");
+        assert_eq!(parsed["host_transfers"], 0, "{parsed}");
+        assert_eq!(parsed["frames_decoded"], 2, "{parsed}");
+        let written = parsed["written_frames"].as_array().expect("written_frames");
+        assert_eq!(written.len(), 2);
+        for frame_path in written {
+            let p = Path::new(frame_path.as_str().expect("ppm path"));
+            let bytes = fs::read(p).expect("read ppm");
+            assert!(bytes.starts_with(b"P6\n"), "expected P6 PPM header");
+        }
+
+        // Passing `--hw-decode` restores runtime hardware decode enablement cleanly.
+        let reenable_args: Vec<String> = ["disc-library", "--hw-decode"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        crate::engine_cli::configure_and_strip_hardware_decode_cli(&reenable_args)
+            .expect("--hw-decode must succeed");
+        assert!(hardware_decode_config().enabled);
+        assert!(hw_decode::disabled_reason().is_none());
+
+        crate::overrides::clear_cli_overrides();
+        set_hardware_decode_config(prev_cfg);
+        hw_decode::set_session_accelerator(None);
+    }
+}
+
+#[cfg(test)]
+mod ad_skip_cli_tests {
+    use super::*;
+
+    #[test]
+    fn capture_cli_overrides_accept_uncapped_ad_skip_debounce_and_reject_invalid() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let args: Vec<String> = [
+            "disc-library",
+            "--capture-ad-skip-enter-frames",
+            "250000",
+            "--capture-ad-skip-resume-frames=90000",
+            "--help",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let filtered = capture_cli_overrides(&args).expect("valid debounce flags");
+        assert_eq!(filtered, vec!["disc-library", "--help"]);
+        assert_eq!(
+            crate::overrides::get_cli_override("capture_ad_skip_enter_frames"),
+            Some(("--capture-ad-skip-enter-frames".into(), "250000".into()))
+        );
+        assert_eq!(
+            crate::overrides::get_cli_override("capture_ad_skip_resume_frames"),
+            Some(("--capture-ad-skip-resume-frames".into(), "90000".into()))
+        );
+
+        for bad in [
+            vec!["disc-library", "--capture-ad-skip-enter-frames", "0"],
+            vec!["disc-library", "--capture-ad-skip-resume-frames=0"],
+            vec!["disc-library", "--capture-ad-skip-enter-frames=-5"],
+            vec!["disc-library", "--capture-ad-skip-resume-frames", "abc"],
+            vec!["disc-library", "--capture-ad-skip-enter-frames"],
+        ] {
+            let vec_s: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(
+                capture_cli_overrides(&vec_s).is_err(),
+                "invalid CLI debounce args must be refused: {vec_s:?}"
+            );
+        }
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn normal_cli_help_lists_ad_skip_debounce_flags() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let help_text = crate::engine_cli::help();
+        assert!(
+            help_text.contains("--capture-ad-skip-enter-frames"),
+            "normal --help must list --capture-ad-skip-enter-frames"
+        );
+        assert!(
+            help_text.contains("--capture-ad-skip-resume-frames"),
+            "normal --help must list --capture-ad-skip-resume-frames"
+        );
+
+        let args: Vec<String> = ["disc-library", "--help"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cli_out = cli(&args).expect("--help succeeds");
+        assert!(cli_out.contains("--capture-ad-skip-enter-frames"));
+        assert!(cli_out.contains("--capture-ad-skip-resume-frames"));
+        assert!(cli_out.contains("--capture-ad-skip-chroma-min"));
+        assert!(cli_out.contains("--capture-ad-skip-audio-loud-dbfs-tenths"));
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn capture_cli_overrides_accept_all_live_ad_skip_thresholds_and_reject_out_of_range() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let args: Vec<String> = [
+            "disc-library",
+            "--capture-ad-skip-chroma-min",
+            "110",
+            "--capture-ad-skip-luma-min=80",
+            "--capture-ad-skip-motion-min",
+            "6",
+            "--capture-ad-skip-black-luma-max=16",
+            "--capture-ad-skip-dark-luma-max",
+            "30",
+            "--capture-ad-skip-bright-luma-min=190",
+            "--capture-ad-skip-dark-scene-luma-max",
+            "68",
+            "--capture-ad-skip-dark-pct-min=55",
+            "--capture-ad-skip-grayscale-chroma-max",
+            "10",
+            "--capture-ad-skip-low-sat-chroma-max=42",
+            "--capture-ad-skip-static-motion-max",
+            "3",
+            "--capture-ad-skip-audio-gate-dbfs-tenths=-420",
+            "--capture-ad-skip-audio-loud-dbfs-tenths",
+            "-120",
+            "--capture-ad-skip-credits-dark-pct-min=60",
+            "--capture-ad-skip-credits-bright-pct-min",
+            "3",
+            "--capture-ad-skip-credits-bright-pct-max=30",
+            "--capture-ad-skip-credits-chroma-max",
+            "20",
+            "--capture-ad-skip-credits-motion-min=4",
+            "--help",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let filtered = capture_cli_overrides(&args).expect("all live threshold CLI flags valid");
+        assert_eq!(filtered, vec!["disc-library", "--help"]);
+
+        let mut resolved = crate::screen_capture::analysis::FrameAnalysisConfig::default();
+        resolved.apply_cli_env_overrides();
+        assert_eq!(resolved.ad_chroma_min, 110);
+        assert_eq!(resolved.ad_luma_min, 80);
+        assert_eq!(resolved.ad_motion_min, 6);
+        assert_eq!(resolved.black_luma_max, 16);
+        assert_eq!(resolved.dark_luma_max, 30);
+        assert_eq!(resolved.bright_luma_min, 190);
+        assert_eq!(resolved.dark_scene_luma_max, 68);
+        assert_eq!(resolved.dark_pct_min, 55);
+        assert_eq!(resolved.grayscale_chroma_max, 10);
+        assert_eq!(resolved.low_sat_chroma_max, 42);
+        assert_eq!(resolved.static_motion_max, 3);
+        assert_eq!(resolved.audio_gate_dbfs_tenths, -420);
+        assert_eq!(resolved.audio_loud_dbfs_tenths, -120);
+        assert_eq!(resolved.credits_dark_pct_min, 60);
+        assert_eq!(resolved.credits_bright_pct_min, 3);
+        assert_eq!(resolved.credits_bright_pct_max, 30);
+        assert_eq!(resolved.credits_chroma_max, 20);
+        assert_eq!(resolved.credits_motion_min, 4);
+
+        for bad in [
+            vec!["disc-library", "--capture-ad-skip-chroma-min", "256"],
+            vec!["disc-library", "--capture-ad-skip-luma-min=-1"],
+            vec!["disc-library", "--capture-ad-skip-dark-pct-min=101"],
+            vec!["disc-library", "--capture-ad-skip-audio-gate-dbfs-tenths=10"],
+            vec!["disc-library", "--capture-ad-skip-audio-loud-dbfs-tenths=-2500"],
+            vec!["disc-library", "--capture-ad-skip-motion-min", "not-a-number"],
+        ] {
+            let vec_s: Vec<String> = bad.into_iter().map(String::from).collect();
+            assert!(
+                capture_cli_overrides(&vec_s).is_err(),
+                "out-of-range CLI threshold must be refused: {vec_s:?}"
+            );
+        }
+        crate::overrides::clear_cli_overrides();
     }
 }
