@@ -6160,6 +6160,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
+    (
+        "motion_blur",
+        "Directional, radial, zoom, and temporal motion blur with keyframe animation (source, output, mode, strength, angle, center_x, center_y, sample_quality, samples, shutter_angle, blend, temporal, temporal_frames, temporal_decay, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
@@ -12912,6 +12917,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "dds_sequence"
         || key.starts_with("dds_sequence.")
         || key == "keyframe_motion"
+        || key == "motion_blur"
         || key == "motion_graphics"
         || key == "preview_viewport"
         || key.starts_with("timecode_slate.")

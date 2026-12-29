@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:269ad9d2d96865590f641a0f29ae08c8e018d50ad61e1010db7071c0747af831",
+  "content_digest": "sha256:1db7e7e6042596f6c8a9c6498ffe66eba14cf9be4258658b4f9a478cc0a01015",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -196,6 +196,28 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "motion_blur": {
+      "label": "Motion blur",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:directional|radial|zoom",
+        "strength:float",
+        "angle:float",
+        "center_x:float",
+        "center_y:float",
+        "sample_quality:choice:draft|balanced|high|ultra|custom",
+        "samples:uint",
+        "shutter_angle:float",
+        "blend:float",
+        "temporal:bool",
+        "temporal_frames:uint",
+        "temporal_decay:float",
+        "keyframes:list:frame.uint|strength.float|angle.float|center_x.float|center_y.float",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
