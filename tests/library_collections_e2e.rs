@@ -15,6 +15,19 @@
 //! before, so removing the movie from the collection puts the sidecar
 //! back the way the user left it.
 
+use disc_library::media_pipeline::{
+    color::rgb24_to_yuv420p,
+    compute::ComputeTopology,
+    containers::count_matroska_video_frames,
+    h264::RealH264Encoder,
+    mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+    mp4::{read_tracks, Mp4Writer},
+    probe,
+    profile::Colour,
+    source::detect,
+    types::{MediaTags, MemoryPolicy},
+    SourceKind,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -136,34 +149,153 @@ impl Drop for Scratch {
     }
 }
 
-/// Deterministic bytes for one movie. The content is what a movie holds;
-/// only its length and its SHA-256 matter here.
-fn movie_bytes(tag: &str, length: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(length);
-    while bytes.len() < length {
-        bytes.extend_from_slice(tag.as_bytes());
+const MOVIE_WIDTH: usize = 64;
+const MOVIE_HEIGHT: usize = 64;
+const MOVIE_FPS: u32 = 24;
+const MOVIE_FRAMES: usize = 4;
+
+/// Encodes deterministic H.264 frames for one test movie using the product's
+/// in-house encoder so every fixture is a valid playable video stream.
+fn encode_movie_frames(seed: u8) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::new(MOVIE_WIDTH, MOVIE_HEIGHT, MOVIE_FPS, 400);
+    let avcc = encoder.avcc_record();
+    let mut frames = Vec::with_capacity(MOVIE_FRAMES);
+    for frame_index in 0..MOVIE_FRAMES {
+        let mut rgb = Vec::with_capacity(MOVIE_WIDTH * MOVIE_HEIGHT * 3);
+        let shift = (frame_index as u16) * 19 + u16::from(seed) * 37;
+        for row in 0..MOVIE_HEIGHT {
+            for col in 0..MOVIE_WIDTH {
+                let r = ((col as u16 * 3 + shift) % 256) as u8;
+                let g = ((row as u16 * 3 + shift / 2) % 256) as u8;
+                let b = (((col + row) as u16 * 2 + u16::from(seed) * 53) % 256) as u8;
+                rgb.extend_from_slice(&[r, g, b]);
+            }
+        }
+        let (y, u, v) =
+            rgb24_to_yuv420p(&rgb, MOVIE_WIDTH, MOVIE_HEIGHT).expect("YUV420p conversion");
+        let pts_us = (frame_index as u64 * 1_000_000) / u64::from(MOVIE_FPS);
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, frame_index == 0);
+        frames.push((sample.avcc_sample, sample.keyframe));
     }
-    bytes.truncate(length);
-    bytes
+    (avcc, frames)
+}
+
+/// Writes a valid H.264 MP4 file and verifies its container and video track.
+fn write_encoded_mp4(path: &Path, title: &str, seed: u8) -> Vec<u8> {
+    let (avcc, frames) = encode_movie_frames(seed);
+    let tags = MediaTags {
+        title: title.to_owned(),
+        ..MediaTags::default()
+    };
+    let mut writer = Mp4Writer::create(
+        path,
+        MOVIE_WIDTH as u32,
+        MOVIE_HEIGHT as u32,
+        MOVIE_FPS,
+        &tags,
+        &[],
+    )
+    .unwrap_or_else(|error| panic!("create MP4 {}: {error}", path.display()));
+    writer.set_video_config(avcc);
+    for (sample, keyframe) in &frames {
+        writer
+            .write_video_sample(sample, *keyframe)
+            .unwrap_or_else(|error| panic!("write MP4 frame {}: {error}", path.display()));
+    }
+    writer
+        .finish()
+        .unwrap_or_else(|error| panic!("finish MP4 {}: {error}", path.display()));
+
+    assert_eq!(
+        detect(path).expect("detect MP4 container"),
+        SourceKind::Mp4,
+        "{} is a real MP4 container",
+        path.display()
+    );
+    let info = probe(path).expect("probe MP4 stream");
+    assert_eq!(info.size, (MOVIE_WIDTH as u32, MOVIE_HEIGHT as u32));
+    let tracks = read_tracks(path).expect("read MP4 tracks");
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .expect("MP4 contains a video track");
+    assert_eq!(video.codec, "avc1");
+    assert_eq!(video.sample_durations.len(), MOVIE_FRAMES);
+
+    fs::read(path).unwrap_or_else(|error| panic!("read MP4 {}: {error}", path.display()))
+}
+
+/// Writes a valid H.264 Matroska (.mkv) file and verifies its container and video track.
+fn write_encoded_mkv(path: &Path, title: &str, seed: u8) -> Vec<u8> {
+    let (avcc, frames) = encode_movie_frames(seed);
+    let default_duration_ns = 1_000_000_000u64 / u64::from(MOVIE_FPS);
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+        codec_private: avcc,
+        language: *b"und",
+        name: "Video".to_owned(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: MOVIE_WIDTH as u32,
+            height: MOVIE_HEIGHT as u32,
+            default_duration_ns,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut writer = MkvWriter::create(path, title, &[track])
+        .unwrap_or_else(|error| panic!("create MKV {}: {error}", path.display()));
+    for (index, (sample, keyframe)) in frames.iter().enumerate() {
+        let ts_ms = (index as u64 * 1000) / u64::from(MOVIE_FPS);
+        writer
+            .write_block(1, ts_ms, *keyframe, sample)
+            .unwrap_or_else(|error| panic!("write MKV block {}: {error}", path.display()));
+    }
+    let duration_ms = (frames.len() as u64 * 1000) / u64::from(MOVIE_FPS);
+    writer
+        .finish(Some(duration_ms))
+        .unwrap_or_else(|error| panic!("finish MKV {}: {error}", path.display()));
+
+    assert_eq!(
+        detect(path).expect("detect Matroska container"),
+        SourceKind::Matroska,
+        "{} is a real Matroska container",
+        path.display()
+    );
+    let info = probe(path).expect("probe Matroska stream");
+    assert_eq!(info.size, (MOVIE_WIDTH as u32, MOVIE_HEIGHT as u32));
+    assert_eq!(
+        count_matroska_video_frames(path).expect("count Matroska video frames"),
+        MOVIE_FRAMES as u64
+    );
+
+    fs::read(path).unwrap_or_else(|error| panic!("read MKV {}: {error}", path.display()))
 }
 
 fn digest_of(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// The library the collection actions work on: two sequels of one film
-/// and one film that stands alone, held in real folders on disk.
+/// The library the collection actions work on: two encoded H.264 MP4 sequels
+/// of one film and one standalone encoded H.264 Matroska film on disk.
 fn library_tree(library: &Path) -> Vec<(&'static str, Vec<u8>)> {
-    let files = vec![
-        ("Movies/Journey 2.mp4", movie_bytes("JOURNEY-TWO", 4096)),
-        ("Movies/Journey 3.mp4", movie_bytes("JOURNEY-THREE", 4096)),
-        ("Movies/Solo.2024.mkv", movie_bytes("SOLO-ONE", 2048)),
+    let specs = [
+        ("Movies/Journey 2.mp4", "Journey 2", 1u8, false),
+        ("Movies/Journey 3.mp4", "Journey 3", 2u8, false),
+        ("Movies/Solo.2024.mkv", "Solo 2024", 3u8, true),
     ];
-    for (relative, bytes) in &files {
+    let mut files = Vec::with_capacity(specs.len());
+    for (relative, title, seed, is_mkv) in specs {
         let path = library.join(relative);
         fs::create_dir_all(path.parent().expect("every movie has a folder")).unwrap();
-        fs::write(&path, bytes)
-            .unwrap_or_else(|error| panic!("{} is written: {error}", path.display()));
+        let bytes = if is_mkv {
+            write_encoded_mkv(&path, title, seed)
+        } else {
+            write_encoded_mp4(&path, title, seed)
+        };
+        files.push((relative, bytes));
     }
     files
 }
@@ -488,7 +620,7 @@ fn a_refused_collection_action_changes_no_state_no_metadata_and_no_media() {
 
     // A movie outside the library root is not a member of anything.
     let outside = scratch.data.join("Outside.2024.mkv");
-    fs::write(&outside, movie_bytes("OUTSIDE", 1024)).expect("the outside movie is written");
+    write_encoded_mkv(&outside, "Outside 2024", 4);
     let error = scratch.operation_error(json!({
         "action": "assign_items",
         "root": scratch.library.display().to_string(),
