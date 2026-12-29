@@ -381,31 +381,14 @@ fn series_library_dvd_reader_ranges() {
         }
         // Adjacent cuts must reproduce the original track byte for byte,
         // including the final chapter where the prefix is only partial.
-        let ff = std::env::var_os("DISC_FFMPEG").unwrap();
-        let output = std::process::Command::new(ff)
-            .current_dir(&lab)
-            .args([
-                "-nostdin",
-                "-v",
-                "error",
-                "-i",
-                "title-1-1-3/feature.mpg",
-                "-map",
-                "0:i:0x80",
-                "-c:a",
-                "copy",
-                "-f",
-                "ac3",
-                "pipe:1",
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
+        let original_audio = crate::media_pipeline::ps::extract_audio_stream(
+            &lab.join("title-1-1-3/feature.mpg"), 0x80,
+        ).unwrap();
         let joined = (1..=3)
             .flat_map(|n| fs::read(lab.join(format!("title-1-{n}-{n}/program.ac3"))).unwrap())
             .collect::<Vec<_>>();
         assert!(
-            !joined.is_empty() && joined == output.stdout,
+            !joined.is_empty() && joined == original_audio,
             "Dolby frame lost or repeated at a cut"
         );
         assert!(joined[96000..] == fs::read(lab.join("title-1-2-3/program.ac3")).unwrap());

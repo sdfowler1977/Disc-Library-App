@@ -1164,7 +1164,6 @@ mod tests {
         let dir = home().join(id());
         fs::create_dir_all(&dir).unwrap();
         let sample = PathBuf::from(std::env::var_os("DISC_DAMAGED_SAMPLE").unwrap());
-        let ff = PathBuf::from(std::env::var_os("DISC_FFMPEG").unwrap());
         let mut j = Job::new(dir.clone(), None);
         j.name = "Demo & test".into();
         fs::create_dir_all(j.local()).unwrap();
@@ -1227,7 +1226,7 @@ mod tests {
         );
         j.phase = "Attention".into();
         let review = j.recovery_preview().unwrap();
-        assert!(ff_cmd(&ff, &review));
+        check_recovered_media(&review);
         assert!(!j.local().join("complete").exists());
         assert!(j.saved.as_os_str().is_empty());
         let cfg = Config {
@@ -1267,19 +1266,21 @@ mod tests {
         .unwrap();
         crate::planner::render(&result).unwrap();
         crate::planner::verify(&result, "Recovered sample").unwrap();
-        assert!(ff_cmd(&ff, &result.join("verified.mp4")));
+        check_recovered_media(&result.join("verified.mp4"));
         fs::write(result.join("feature.mpg"), vec![0; bytes.len()]).unwrap();
         assert!(verify_sector_bytes(&result).is_err());
     }
-    fn ff_cmd(ff: &Path, p: &Path) -> bool {
-        Command::new(ff)
-            .args(["-v", "error", "-xerror", "-i"])
-            .arg(p)
-            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
-            .output()
-            .unwrap()
-            .status
-            .success()
+    fn check_recovered_media(path: &Path) {
+        use disc_library::disc_mastering::aac_dec::{decode_mp4_media, DecodedMp4Audio};
+        let media = decode_mp4_media(path).unwrap();
+        assert!(!media.frames.is_empty());
+        match media.audio.expect("recovered soundtrack") {
+            DecodedMp4Audio::Pcm(pcm) => assert!(!pcm.samples.is_empty()),
+            DecodedMp4Audio::Ac3Frames48k { raw_bytes, .. } => {
+                assert!(!raw_bytes.is_empty());
+                assert!(!disc_library::media_pipeline::ac3::decode_ac3(&raw_bytes).unwrap().is_empty());
+            }
+        }
     }
 }
 

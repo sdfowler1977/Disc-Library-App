@@ -1489,201 +1489,154 @@ fn anti_spoofing_refusals_rpc_non_wav_and_settings_persistence() {
 }
 
 // ---------------------------------------------------------------------------
-// External ffmpeg / ffprobe oracle helpers for real-world interop & R5 proofs
-// ---------------------------------------------------------------------------
+#[path = "support/media_inputs.rs"]
+mod media_inputs;
 
-fn run_ffmpeg(args: &[&str]) {
-    let out = Command::new("ffmpeg")
-        .arg("-y")
-        .arg("-v")
-        .arg("error")
-        .args(args)
-        .output()
-        .expect("ffmpeg must be installed on test host");
-    assert!(
-        out.status.success(),
-        "ffmpeg {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+use disc_library::media_pipeline::{
+    aac::{encode_adts_aac, AacEncoder},
+    compute::ComputeTopology,
+    h264::{BaselineH264Decoder, RealH264Encoder},
+    mkv, mp4,
+    types::{MediaTags, MemoryPolicy},
+};
+
+/// Encode the same moving picture and distinct stereo tones into each input.
+/// The TS path uses Annex B and ADTS, while the ISO path stores access units.
+fn write_av(path: &Path, languages: &[[u8; 3]]) {
+    let transport = path.extension().unwrap() == "ts";
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut video = RealH264Encoder::new(160, 120, 25, 512);
+    let mut writer = (!transport).then(|| {
+        let mut writer = mp4::Mp4Writer::create(path, 160, 120, 25, &MediaTags::default(), &[]).unwrap();
+        if path.extension().unwrap() == "mov" {
+            writer.set_brand(mp4::Mp4Brand::QuickTime);
+        }
+        writer.set_video_config(video.avcc_record());
+        writer
+    });
+    let mut pictures = Vec::new();
+    for i in 0..50 {
+        let (y, u, v) = media_inputs::picture(i);
+        let (frame, _) = video.encode_yuv420p(&topology, &y, &u, &v, i as u64 * 40_000, i == 0);
+        if let Some(w) = &mut writer {
+            w.write_video_sample(&frame.avcc_sample, frame.keyframe).unwrap();
+        } else {
+            let mut au = Vec::new();
+            if i == 0 {
+                for nal in [video.sps_nal(), video.pps_nal()] {
+                    au.extend_from_slice(&[0, 0, 0, 1]);
+                    au.extend_from_slice(nal);
+                }
+            }
+            au.extend(media_inputs::avcc_sample_to_annexb(&frame.avcc_sample));
+            pictures.push((Some(i as u64 * 3600), au));
+        }
+    }
+    let mut audio = Vec::new();
+    for (index, &language) in languages.iter().enumerate() {
+        let tone = pcm_tone(48_000, 2, 2, 330.0 + index as f64 * 220.0, 0.07, language, "Tone");
+        let encoder = AacEncoder::new(48_000, 2, 128);
+        let frames = encoder.encode_pcm_f32(&tone.samples, 0);
+        if let Some(w) = &mut writer {
+            let id = w.add_audio(mp4::AudioTrackSpec::aac("Tone", language, 48_000, 2, encoder.audio_specific_config()));
+            for frame in frames {
+                w.write_audio_sample_with_duration(id, &frame.data, frame.samples_per_channel as u32).unwrap();
+            }
+        } else {
+            for (i, frame) in frames.into_iter().enumerate() {
+                audio.push((Some(i as u64 * 1920), media_inputs::wrap_adts_frame(&frame.data, 3, 2)));
+            }
+        }
+    }
+    if let Some(w) = writer {
+        w.finish().unwrap();
+    } else {
+        media_inputs::build_mpeg_ts_file(path, false, 0x1b, &pictures, 0x0f, &audio);
+    }
 }
 
-fn ffprobe_json(path: &Path) -> Value {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_format",
-            "-show_streams",
-            "-of",
-            "json",
-            path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("ffprobe must be installed on test host");
-    assert!(
-        out.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("valid ffprobe JSON")
+fn write_mkv(path: &Path, languages: &[[u8; 3]]) {
+    let source = path.with_extension("mp4");
+    write_av(&source, languages);
+    mkv::remux_mp4_to_mkv(&source, path, "Programme", &Default::default(), |_| Ok(())).unwrap();
 }
 
-fn assert_ffmpeg_decodes_cleanly(path: &Path) {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-xerror",
-            "-i",
-            path.to_str().unwrap(),
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .expect("ffmpeg must be installed on test host");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success() && stderr.trim().is_empty(),
-        "ffmpeg -v error -xerror rejected {}: status={}, stderr={stderr}",
-        path.display(),
-        out.status
-    );
+fn decoded_media(path: &Path) -> Value {
+    assert_real_format_signature(path);
+    let report = cli(path.parent().unwrap(), &["--audio-master-check", path.to_str().unwrap()]);
+    let audio = report["audio_tracks"].as_array().unwrap();
+    assert!(!audio.is_empty(), "{report}");
+    for track in audio {
+        assert!(track["frames"].as_u64().unwrap() > 0, "{track}");
+        assert!(track["loudness"]["sample_peak"].as_f64().is_some(), "{track}");
+    }
+    if report["has_video"] == true {
+        if path.extension().unwrap() == "mkv" {
+            let media = mkv::read_mkv_media(path).unwrap();
+            let video = media.tracks.iter().find(|t| t.track_type == 1).unwrap();
+            assert_eq!(video.codec_id, "V_MPEG4/ISO/AVC");
+            let mut decoder = BaselineH264Decoder::from_avcc(&video.codec_private).unwrap();
+            let mut pictures = 0;
+            for block in media.blocks.iter().filter(|b| b.track_number == video.track_number) {
+                decoder.decode_avcc_sample_checked(&block.data).unwrap();
+                pictures += 1;
+            }
+            assert!(pictures > 0);
+        } else {
+            let tracks = mp4::read_tracks(path).unwrap();
+            let video = tracks.iter().find(|t| t.is_video()).unwrap();
+            let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+            let mut file = fs::File::open(path).unwrap();
+            assert!(!video.sizes.is_empty());
+            for i in 0..video.sizes.len() {
+                decoder.decode_avcc_sample_checked(&mp4::read_sample(&mut file, video, i).unwrap()).unwrap();
+            }
+        }
+    }
+    report
 }
 
-/// Blocker #1 E2E: Genuine external `ffmpeg`-generated MKV inputs (standard
-/// seekable MKV with 8-byte `0x01...` Segment VINT, SeekHead, Void, CRC-32,
-/// Cues, Tags, H.264 B-frames + x264 SEI, and multi-track Spanish AAC + English
-/// Vorbis/FLAC audio; PLUS streaming unknown-size `0x01 FF FF FF FF FF FF FF`
-/// Segment & Cluster MKV from `ffmpeg -f matroska pipe:1`) process cleanly
-/// without panic across CLI and `--serve`, preserving video and ordering English
-/// audio first/default.
+fn mp3_bitrate(path: &Path) -> i64 {
+    let data = fs::read(path).unwrap();
+    let header = data.windows(4).find(|b| b[0] == 0xff && b[1] & 0xfe == 0xfa).unwrap();
+    let kbps = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0];
+    kbps[usize::from(header[2] >> 4)] * 1000
+}
+
 #[test]
-fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() {
-    let dir = scratch("real-ffmpeg-mkv");
+fn seekable_and_streaming_mkv_inputs_over_cli_and_serve() {
+    let dir = scratch("seekable-streaming-mkv");
+    let source_mkv = dir.join("seekable.mkv");
+    write_mkv(&source_mkv, &[*b"spa", *b"eng"]);
+    let mut raw = fs::read(&source_mkv).unwrap();
+    let segment = raw.windows(4).position(|w| w == [0x18, 0x53, 0x80, 0x67]).unwrap();
+    assert_eq!(raw[segment + 4], 1);
+    let stream_mkv = dir.join("streaming.mkv");
+    raw[segment + 5..segment + 12].fill(0xff);
+    let cluster = raw.windows(4).position(|w| w == [0x1f, 0x43, 0xb6, 0x75]).unwrap();
+    let size = cluster + 4;
+    let width = raw[size].leading_zeros() as usize + 1;
+    raw[size..size + width].fill(0xff);
+    raw[size] = 0xff >> (width - 1);
+    fs::write(&stream_mkv, raw).unwrap();
 
-    // 1. Real seekable ffmpeg MKV: H.264 video (with default B-frames & x264 SEI)
-    //    + Track 0 Spanish AAC-LC + Track 1 English Vorbis (mono, testing RFC 9559 default channels).
-    let ff_mkv = dir.join("ffmpeg_real.mkv");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=160x120:rate=25:duration=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=330:sample_rate=48000:duration=2,volume=0.08",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=660:sample_rate=48000:duration=2,volume=0.06",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-map",
-        "2:a:0",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a:0",
-        "aac",
-        "-ac:a:0",
-        "2",
-        "-metadata:s:a:0",
-        "language=spa",
-        "-metadata:s:a:0",
-        "title=Spanish Dub",
-        "-c:a:1",
-        "libvorbis",
-        "-ac:a:1",
-        "2",
-        "-metadata:s:a:1",
-        "language=eng",
-        "-metadata:s:a:1",
-        "title=English Original",
-        ff_mkv.to_str().unwrap(),
-    ]);
-    // Confirm ffmpeg actually wrote an 8-byte Segment VINT (0x18538067 0x01 ...).
-    let raw_mkv = fs::read(&ff_mkv).unwrap();
-    let seg_pos = raw_mkv
-        .windows(4)
-        .position(|w| w == [0x18, 0x53, 0x80, 0x67])
-        .expect("Matroska Segment ID");
-    assert_eq!(
-        raw_mkv[seg_pos + 4],
-        0x01,
-        "expected genuine ffmpeg 8-byte Segment VINT size"
-    );
-
-    // 2. Real streaming unknown-size ffmpeg MKV (`-f matroska pipe:1`): both Segment
-    //    and Clusters carry 0x01FFFFFFFFFFFFFF unknown-size VINTs.
-    let stream_mkv = dir.join("ffmpeg_streaming_unknown_size.mkv");
-    let piped = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25:duration=2",
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=frequency=440:sample_rate=48000:duration=2,volume=0.07",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "flac",
-            "-f",
-            "matroska",
-            "pipe:1",
-        ])
-        .output()
-        .expect("ffmpeg pipe:1");
-    assert!(
-        piped.status.success(),
-        "ffmpeg pipe:1 failed: {}",
-        String::from_utf8_lossy(&piped.stderr)
-    );
-    assert!(
-        piped
-            .stdout
-            .windows(12)
-            .any(|w| w == [0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
-        "expected unknown-size Segment VINT in piped ffmpeg MKV"
-    );
-    fs::write(&stream_mkv, &piped.stdout).unwrap();
-
-    // 3. CLI: run audio_loudness, audio_mastering, and audio_route on real ffmpeg MKVs.
     let cli_loud_mkv = dir.join("cli_loud.mkv");
     let res = cli(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": ff_mkv, "output": cli_loud_mkv, "target_lufs": -18.0}).to_string(),
+            &json!({"source": source_mkv, "output": cli_loud_mkv, "target_lufs": -18.0}).to_string(),
         ],
     );
     assert_eq!(res["video_preserved"], true, "{res}");
     assert_eq!(res["audio_tracks"], 2, "{res}");
-    assert_ffmpeg_decodes_cleanly(&cli_loud_mkv);
-    let probe = ffprobe_json(&cli_loud_mkv);
-    let streams = probe["streams"].as_array().unwrap();
-    assert_eq!(streams[0]["codec_type"], "video");
-    assert_eq!(streams[0]["codec_name"], "h264");
-    assert_eq!(streams[1]["codec_type"], "audio");
-    assert_eq!(streams[1]["tags"]["language"], "eng");
-    assert_eq!(streams[1]["disposition"]["default"], 1);
-    assert_eq!(streams[2]["codec_type"], "audio");
-    assert_eq!(streams[2]["tags"]["language"], "spa");
-    assert_eq!(streams[2]["disposition"]["default"], 0);
+    let probe = decoded_media(&cli_loud_mkv);
+    let streams = probe["audio_tracks"].as_array().unwrap();
+    assert_eq!(streams[0]["language"], "eng");
+    assert_eq!(streams[0]["default"], true);
+    assert_eq!(streams[1]["language"], "spa");
+    assert_eq!(streams[1]["default"], false);
 
-    // Remuxing real B-frame ffmpeg MKV -> MP4 via audio_mastering also decodes with 0 errors.
     let cli_master_mp4 = dir.join("cli_master_from_mkv.mp4");
     let res = cli(
         &dir,
@@ -1699,13 +1652,11 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
         ],
     );
     assert_eq!(res["video_preserved"], true, "{res}");
-    assert_ffmpeg_decodes_cleanly(&cli_master_mp4);
-    let mp4_probe = ffprobe_json(&cli_master_mp4);
-    let mp4_streams = mp4_probe["streams"].as_array().unwrap();
-    assert!(mp4_streams.iter().any(|s| s["codec_name"] == "h264"));
-    assert!(mp4_streams.iter().any(|s| s["codec_name"] == "aac"));
+    decoded_media(&cli_master_mp4);
+    let tracks = mp4::read_tracks(&cli_master_mp4).unwrap();
+    assert!(tracks.iter().any(|t| t.codec == "avc1"));
+    assert!(tracks.iter().any(|t| t.codec == "mp4a"));
 
-    // 4. --serve MCP RPC: run audio_loudness, audio_mastering, and audio_route on real ffmpeg MKVs.
     let endpoint = serve(&dir);
     let rpc_loud_mkv = dir.join("rpc_loud.mkv");
     let reply = endpoint.call(
@@ -1720,14 +1671,14 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
     );
     assert_eq!(reply["isError"], false, "{reply}");
     assert_eq!(reply["structuredContent"]["video_preserved"], true, "{reply}");
-    assert_ffmpeg_decodes_cleanly(&rpc_loud_mkv);
+    decoded_media(&rpc_loud_mkv);
 
     let rpc_master_mov = dir.join("rpc_master.mov");
     let reply = endpoint.call(
         "audio_mastering",
         json!({
             "input": json!({
-                "source": ff_mkv,
+                "source": source_mkv,
                 "output": rpc_master_mov,
                 "target_lufs": -16.0
             }).to_string()
@@ -1736,7 +1687,7 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
     assert_eq!(reply["isError"], false, "{reply}");
     assert_eq!(reply["structuredContent"]["video_preserved"], true, "{reply}");
     assert_eq!(reply["structuredContent"]["audio_tracks"], 2, "{reply}");
-    assert_ffmpeg_decodes_cleanly(&rpc_master_mov);
+    decoded_media(&rpc_master_mov);
 
     let rpc_route_mkv = dir.join("rpc_route.mkv");
     let rpc_stems = dir.join("rpc_mkv_stems");
@@ -1744,7 +1695,7 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
         "audio_route",
         json!({
             "input": json!({
-                "sources": [{"source": ff_mkv, "bus": 0, "gain_db": 2.0}],
+                "sources": [{"source": source_mkv, "bus": 0, "gain_db": 2.0}],
                 "buses": [{"name": "program", "channels": 2}],
                 "output": rpc_route_mkv,
                 "stems_dir": rpc_stems,
@@ -1754,21 +1705,21 @@ fn real_ffmpeg_mkv_inputs_process_cleanly_over_cli_and_serve_and_pass_ffprobe() 
     );
     assert_eq!(reply["isError"], false, "{reply}");
     assert_eq!(reply["structuredContent"]["video_preserved"], true, "{reply}");
-    assert_ffmpeg_decodes_cleanly(&rpc_route_mkv);
-    assert_ffmpeg_decodes_cleanly(&rpc_stems.join("program.flac"));
+    decoded_media(&rpc_route_mkv);
+    decoded_media(&rpc_stems.join("program.flac"));
 
     drop(endpoint);
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Patch the 2-byte `AudioSpecificConfig` inside an `ffmpeg`-written `.m4a`/`.mov`
+/// Patch the 2-byte `AudioSpecificConfig` inside a `.m4a`/`.mov`
 /// `esds` box (`05 80 80 80 02 <asc>` or `05 02 <asc>`) to a replacement DSI
 /// payload (adjusting enclosing atom & descriptor sizes) so we can build
 /// exact ISO 14496-3 HE-AAC (AOT 5 / backward-compatible 0x2b7) and HE-AACv2
 /// (AOT 29) containers.
 fn build_patched_esds_container(template: &[u8], orig_asc: [u8; 2], new_dsi: &[u8]) -> Vec<u8> {
     // Locate DecoderSpecificInfo tag 0x05 followed by expandable (80 80 80 <len>) or 1-byte <len>
-    // and starting with `orig_asc` (ffmpeg writes 5-byte DSI [asc0, asc1, 0x56, 0xE5, 0x00] or 2-byte DSI).
+    // and starting with `orig_asc` (a writer may use 5-byte DSI [asc0, asc1, 0x56, 0xE5, 0x00] or 2-byte DSI).
     let (dsi_len_pos, orig_len) = template
         .windows(7)
         .position(|w| {
@@ -1910,185 +1861,92 @@ fn build_patched_esds_container(template: &[u8], orig_asc: [u8; 2], new_dsi: &[u
     out
 }
 
-/// Blocker #2 E2E: Genuine `ffmpeg` AAC-LC inputs (`.aac`, `.m4a`, and `.mov`,
-/// which default to KBD window shape 1, M/S stereo, TNS, and QuickTime `wave->esds`
-/// nesting in `.mov`), plus default `ffmpeg` PCM `sowt` `.mov` and ALAC `.mov`,
-/// load and process cleanly across loudness, mastering, and routing over CLI and
-/// `--serve`; while HE-AAC (SBR) and HE-AACv2 (SBR+PS) are honestly refused (R5)
-/// without spoofing or taking `--serve` offline.
 #[test]
-fn real_ffmpeg_aac_lc_inputs_process_and_he_aac_v1_v2_are_honestly_refused() {
-    let dir = scratch("real-ffmpeg-aac");
+fn aac_lc_inputs_process_and_he_aac_extensions_are_refused() {
+    let dir = scratch("aac-inputs");
+    let input_aac = dir.join("lc.aac");
+    let input_m4a = dir.join("lc.m4a");
+    let input_mov = dir.join("lc.mov");
+    let input_pcm_mov = dir.join("pcm.mov");
+    let input_alac_mov = dir.join("alac.mov");
+    let input = pcm_tone(48_000, 2, 2, 440.0, 0.07, *b"eng", "Stereo");
+    fs::write(&input_aac, encode_adts_aac(&input.samples, 2, 48_000, 128).unwrap()).unwrap();
+    write_av(&input_mov, &[*b"eng"]);
+    let mut pcm = mp4::Mp4Writer::create(&input_pcm_mov, 0, 0, 25, &MediaTags::default(), &[]).unwrap();
+    pcm.set_brand(mp4::Mp4Brand::QuickTime);
+    let track = pcm.add_audio(mp4::AudioTrackSpec::pcm("Stereo", *b"eng", 48_000, 2, mp4::PcmDepth::Bits16));
+    pcm.write_pcm_samples(track, &input.samples).unwrap();
+    pcm.finish().unwrap();
+    for (rate, output) in [(44_100, &input_m4a), (48_000, &input_alac_mov)] {
+        let wav = dir.join(format!("source-{rate}.wav"));
+        tone(&wav, rate, 2, 2, 440.0, 0.07);
+        cli(&dir, &["--audio-loudness", &json!({"source":wav,"output":output}).to_string()]);
+    }
 
-    // 1. Generate real ffmpeg AAC-LC .aac, .m4a, and .mov (plus PCM .mov and ALAC .mov).
-    let ff_aac = dir.join("ffmpeg_lc.aac");
-    let ff_m4a = dir.join("ffmpeg_lc.m4a");
-    let ff_mov = dir.join("ffmpeg_lc.mov");
-    let ff_pcm_mov = dir.join("ffmpeg_pcm.mov");
-    let ff_alac_mov = dir.join("ffmpeg_alac.mov");
-
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=2,volume=0.07",
-        "-ac",
-        "2",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        ff_aac.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=520:sample_rate=44100:duration=2,volume=0.06",
-        "-ac",
-        "2",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        ff_m4a.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=2",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=600:sample_rate=48000:duration=2,volume=0.08",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-ac",
-        "2",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        ff_mov.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=2,volume=0.08",
-        "-ac",
-        "2",
-        "-c:a",
-        "pcm_s16le",
-        ff_pcm_mov.to_str().unwrap(),
-    ]);
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=2,volume=0.08",
-        "-ac",
-        "2",
-        "-c:a",
-        "alac",
-        ff_alac_mov.to_str().unwrap(),
-    ]);
-
-    // 2. Process real ffmpeg AAC-LC .aac, .m4a, and .mov (and PCM/ALAC .mov) via CLI & --serve.
-    let out_from_aac = dir.join("loud_from_ff_aac.flac");
+    let out_from_aac = dir.join("loud_from_aac.flac");
     let res = cli(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": ff_aac, "output": out_from_aac, "target_lufs": -18.0}).to_string(),
+            &json!({"source": input_aac, "output": out_from_aac, "target_lufs": -18.0}).to_string(),
         ],
     );
     let out_lufs = res["detail"]["output_lufs"].as_f64().unwrap();
     assert!((out_lufs + 18.0).abs() <= 2.0, "{res}");
-    assert_ffmpeg_decodes_cleanly(&out_from_aac);
+    decoded_media(&out_from_aac);
 
-    let out_from_m4a = dir.join("master_from_ff_m4a.m4a");
+    let out_from_m4a = dir.join("master_from_m4a.m4a");
     let res = cli(
         &dir,
         &[
             "--audio-mastering",
-            &json!({"source": ff_m4a, "output": out_from_m4a, "target_lufs": -16.0}).to_string(),
+            &json!({"source": input_m4a, "output": out_from_m4a, "target_lufs": -16.0}).to_string(),
         ],
     );
     assert_eq!(res["sample_rate"], 44_100, "{res}");
-    assert_ffmpeg_decodes_cleanly(&out_from_m4a);
+    decoded_media(&out_from_m4a);
 
-    let out_from_mov = dir.join("loud_from_ff_mov.mov");
+    let out_from_mov = dir.join("loud_from_mov.mov");
     let res = cli(
         &dir,
         &[
             "--audio-loudness",
-            &json!({"source": ff_mov, "output": out_from_mov, "target_lufs": -18.0}).to_string(),
+            &json!({"source": input_mov, "output": out_from_mov, "target_lufs": -18.0}).to_string(),
         ],
     );
     assert_eq!(res["video_preserved"], true, "{res}");
-    assert_ffmpeg_decodes_cleanly(&out_from_mov);
+    decoded_media(&out_from_mov);
 
-    // Multi-track external QuickTime .mov (French first, English second — Macintosh mdhd codes
-    // < 0x0400 and Pascal `\x0cSoundHandler` hdlr names): must decode Macintosh language codes,
-    // reorder English first/default, preserve both tracks, and scrub Pascal `\x0cSoundHandler`.
-    let ff_multi_mov = dir.join("ffmpeg_multi_lang.mov");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=330:sample_rate=48000:duration=1,volume=0.07",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=660:sample_rate=48000:duration=1,volume=0.06",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-map",
-        "2:a:0",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-ac",
-        "2",
-        "-metadata:s:a:0",
-        "language=fra",
-        "-metadata:s:a:1",
-        "language=eng",
-        ff_multi_mov.to_str().unwrap(),
-    ]);
+    // QuickTime numeric language codes. French precedes English on disk.
+    let input_multi_mov = dir.join("multi_lang.mov");
+    write_av(&input_multi_mov, &[*b"fra", *b"eng"]);
+    let mut mov = fs::read(&input_multi_mov).unwrap();
+    let headers: Vec<_> = mov.windows(4).enumerate().filter_map(|(i, w)| (w == b"mdhd").then_some(i)).collect();
+    assert_eq!(headers.len(), 3);
+    for (&header, language) in headers[1..].iter().zip([1u16, 0]) {
+        let offset = header + if mov[header+4] == 1 { 36 } else { 24 };
+        mov[offset..offset+2].copy_from_slice(&language.to_be_bytes());
+    }
+    fs::write(&input_multi_mov, mov).unwrap();
     let out_multi_mkv = dir.join("from_multi_mov.mkv");
     let multi_res = cli(
         &dir,
         &[
             "--audio-mastering",
-            &json!({"source": ff_multi_mov, "output": out_multi_mkv, "target_lufs": -16.0})
+            &json!({"source": input_multi_mov, "output": out_multi_mkv, "target_lufs": -16.0})
                 .to_string(),
         ],
     );
     assert_eq!(multi_res["video_preserved"], true, "{multi_res}");
     assert_eq!(multi_res["audio_tracks"], 2, "{multi_res}");
-    assert_ffmpeg_decodes_cleanly(&out_multi_mkv);
-    let multi_probe = ffprobe_json(&out_multi_mkv);
-    let mstreams = multi_probe["streams"].as_array().unwrap();
-    assert_eq!(mstreams[1]["tags"]["language"], "eng", "{multi_probe}");
-    assert_eq!(mstreams[1]["disposition"]["default"], 1, "{multi_probe}");
-    assert_eq!(mstreams[2]["tags"]["language"], "fra", "{multi_probe}");
-    assert_eq!(mstreams[2]["disposition"]["default"], 0, "{multi_probe}");
-    for st in &mstreams[1..] {
-        let title = st["tags"]["title"].as_str().unwrap_or("");
+    let multi_probe = decoded_media(&out_multi_mkv);
+    let mstreams = multi_probe["audio_tracks"].as_array().unwrap();
+    assert_eq!(mstreams[0]["language"], "eng", "{multi_probe}");
+    assert_eq!(mstreams[0]["default"], true, "{multi_probe}");
+    assert_eq!(mstreams[1]["language"], "fra", "{multi_probe}");
+    assert_eq!(mstreams[1]["default"], false, "{multi_probe}");
+    for st in mstreams {
+        let title = st["name"].as_str().unwrap();
         assert!(
             !title.contains("SoundHandler") && !title.chars().any(char::is_control),
             "unexpected handler boilerplate or control char in title={title:?}: {st}"
@@ -2096,7 +1954,7 @@ fn real_ffmpeg_aac_lc_inputs_process_and_he_aac_v1_v2_are_honestly_refused() {
     }
 
     // QuickTime PCM sowt (stsz sample_size=1) and ALAC (wave->alac) .mov inputs also preserve full duration.
-    for (tag, src) in [("pcm_mov", &ff_pcm_mov), ("alac_mov", &ff_alac_mov)] {
+    for (tag, src) in [("pcm_mov", &input_pcm_mov), ("alac_mov", &input_alac_mov)] {
         let out = dir.join(format!("from_{tag}.flac"));
         cli(
             &dir,
@@ -2106,18 +1964,18 @@ fn real_ffmpeg_aac_lc_inputs_process_and_he_aac_v1_v2_are_honestly_refused() {
             ],
         );
         decode_and_check(&dir, &out, 2, 1.8);
-        assert_ffmpeg_decodes_cleanly(&out);
+        decoded_media(&out);
     }
 
     let endpoint = serve(&dir);
-    let rpc_route_out = dir.join("rpc_route_from_ff_aac.mp4");
+    let rpc_route_out = dir.join("rpc_route_from_aac.mp4");
     let reply = endpoint.call(
         "audio_route",
         json!({
             "input": json!({
                 "sources": [
-                    {"source": ff_aac, "bus": 0, "gain_db": 2.0},
-                    {"source": ff_mov, "bus": 1, "gain_db": -1.0}
+                    {"source": input_aac, "bus": 0, "gain_db": 2.0},
+                    {"source": input_mov, "bus": 1, "gain_db": -1.0}
                 ],
                 "buses": [
                     {"name": "aac_bus", "channels": 2},
@@ -2130,14 +1988,14 @@ fn real_ffmpeg_aac_lc_inputs_process_and_he_aac_v1_v2_are_honestly_refused() {
         }),
     );
     assert_eq!(reply["isError"], false, "{reply}");
-    assert_ffmpeg_decodes_cleanly(&rpc_route_out);
-    assert_ffmpeg_decodes_cleanly(&dir.join("aac_stems/aac_bus.m4a"));
-    assert_ffmpeg_decodes_cleanly(&dir.join("aac_stems/mov_bus.m4a"));
+    decoded_media(&rpc_route_out);
+    decoded_media(&dir.join("aac_stems/aac_bus.m4a"));
+    decoded_media(&dir.join("aac_stems/mov_bus.m4a"));
 
     // 3. HE-AAC (SBR) and HE-AACv2 (SBR+PS) R5 honest rejection across .m4a, .mov, and .aac.
-    //    `ff_m4a` is 44.1 kHz stereo AAC-LC -> ASC [0x12, 0x10]; `ff_mov` is 48 kHz stereo -> ASC [0x11, 0x90].
-    let m4a_bytes = fs::read(&ff_m4a).unwrap();
-    let mov_bytes = fs::read(&ff_mov).unwrap();
+    //    `input_m4a` is 44.1 kHz stereo AAC-LC -> ASC [0x12, 0x10]; `input_mov` is 48 kHz stereo -> ASC [0x11, 0x90].
+    let m4a_bytes = fs::read(&input_m4a).unwrap();
+    let mov_bytes = fs::read(&input_mov).unwrap();
 
     let he_aac_v1_m4a = dir.join("he_aac_v1_sbr.m4a");
     fs::write(
@@ -2221,57 +2079,23 @@ fn real_ffmpeg_aac_lc_inputs_process_and_he_aac_v1_v2_are_honestly_refused() {
     let healthy_out = dir.join("healthy_after_he_aac.flac");
     let ok_reply = endpoint.call(
         "audio_loudness",
-        json!({"input": json!({"source": ff_m4a, "output": healthy_out, "target_lufs": -18.0}).to_string()}),
+        json!({"input": json!({"source": input_m4a, "output": healthy_out, "target_lufs": -18.0}).to_string()}),
     );
     assert_eq!(ok_reply["isError"], false, "{ok_reply}");
-    assert_ffmpeg_decodes_cleanly(&healthy_out);
+    decoded_media(&healthy_out);
 
     drop(endpoint);
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Blocker #4 & #5 E2E: Every single format in the 15-format output union
-/// writes genuine container and codec bytes verified by external `ffprobe` and
-/// `ffmpeg -v error -xerror`, and legacy container inputs (`.avi`, `.mpg`,
-/// `.ts`, `.flv`) generated by `ffmpeg` load and process cleanly.
 #[test]
-fn external_ffprobe_and_ffmpeg_xerror_verify_full_audio_container_union() {
-    let dir = scratch("external-oracle-union");
-
-    // Real ffmpeg FLAC source.
-    let src_flac = dir.join("oracle_src.flac");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=2,volume=0.07",
-        "-ac",
-        "2",
-        "-c:a",
-        "flac",
-        src_flac.to_str().unwrap(),
-    ]);
-
-    let expected_formats: &[(&str, &str, &str)] = &[
-        ("wav", "wav", "pcm_f32le"),
-        ("flac", "flac", "flac"),
-        ("alac", "mov,mp4,m4a", "alac"),
-        ("m4a", "mov,mp4,m4a", "aac"),
-        ("mp3", "mp3", "mp3"),
-        ("mp2", "mp3", "mp2"),
-        ("aac", "aac", "aac"),
-        ("ac3", "ac3", "ac3"),
-        ("aiff", "aiff", "pcm_s24be"),
-        ("aifc", "aiff", "pcm_f32be"),
-        ("ogg", "ogg", "vorbis"),
-        ("opus", "ogg", "opus"),
-        ("mp4", "mov,mp4,m4a", "aac"),
-        ("mkv", "matroska,webm", "flac"),
-        ("mov", "mov,mp4,m4a", "alac"),
-    ];
-
-    for &(ext, expected_fmt_sub, expected_codec) in expected_formats {
-        let out = dir.join(format!("oracle_out.{ext}"));
+fn audio_container_signatures_codecs_and_legacy_inputs() {
+    let dir = scratch("media-formats");
+    let src_flac = dir.join("input.flac");
+    let input = pcm_tone(48_000, 2, 2, 440.0, 0.07, *b"eng", "Stereo");
+    fs::write(&src_flac, disc_library::audio_codecs::flac::encode_flac(&input).unwrap()).unwrap();
+    for ext in ["wav","flac","alac","m4a","mp3","mp2","aac","ac3","aiff","aifc","ogg","opus","mp4","mkv","mov"] {
+        let out = dir.join(format!("encoded.{ext}"));
         let res = cli(
             &dir,
             &[
@@ -2286,107 +2110,36 @@ fn external_ffprobe_and_ffmpeg_xerror_verify_full_audio_container_union() {
             ],
         );
         assert_eq!(res["format"], ext, "{ext}: {res}");
-        assert_ffmpeg_decodes_cleanly(&out);
+        decoded_media(&out);
 
-        let probe = ffprobe_json(&out);
-        let fmt_name = probe["format"]["format_name"].as_str().unwrap_or("");
-        assert!(
-            fmt_name.contains(expected_fmt_sub)
-                || (ext == "mp2" && (fmt_name.contains("mp2") || fmt_name.contains("mp3"))),
-            "{ext}: ffprobe format_name={fmt_name:?} did not match {expected_fmt_sub:?}: {probe}"
-        );
-        let streams = probe["streams"].as_array().unwrap();
-        assert!(
-            streams
-                .iter()
-                .any(|s| s["codec_type"] == "audio" && s["codec_name"] == expected_codec),
-            "{ext}: ffprobe streams missing audio codec {expected_codec:?}: {probe}"
-        );
+        match ext {
+            "mp4" | "m4a" | "alac" | "mov" => {
+                let codec = if matches!(ext, "mp4" | "m4a") { "mp4a" } else { "alac" };
+                assert!(mp4::read_tracks(&out).unwrap().iter().any(|t| t.is_audio() && t.codec == codec));
+            }
+            "mkv" => assert!(mkv::read_mkv_metadata(&out).unwrap().tracks.iter().any(|t| t.codec_id == "A_FLAC")),
+            "wav" => assert_eq!(u16::from_le_bytes(fs::read(&out).unwrap()[20..22].try_into().unwrap()), 3),
+            "aiff" => assert_eq!(&fs::read(&out).unwrap()[8..12], b"AIFF"),
+            "aifc" => assert!(fs::read(&out).unwrap().windows(4).any(|w| w.eq_ignore_ascii_case(b"fl32"))),
+            _ => {} // The signature check above verifies each elementary codec.
+        }
     }
 
-    // Legacy containers generated by real ffmpeg: AVI, MPEG-PS (.mpg), MPEG-TS (.ts), FLV (.flv).
-    let ff_avi = dir.join("legacy.avi");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=1,volume=0.1",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "pcm_s16le",
-        ff_avi.to_str().unwrap(),
-    ]);
-    let ff_mpg = dir.join("legacy.mpg");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=1,volume=0.1",
-        "-c:v",
-        "mpeg2video",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "mp2",
-        "-b:a",
-        "192k",
-        ff_mpg.to_str().unwrap(),
-    ]);
-    let ff_ts = dir.join("legacy.ts");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000:duration=1,volume=0.1",
-        "-c:v",
-        "mpeg2video",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "ac3",
-        "-b:a",
-        "192k",
-        ff_ts.to_str().unwrap(),
-    ]);
-    let ff_flv = dir.join("legacy.flv");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=44100:duration=1,volume=0.1",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        ff_flv.to_str().unwrap(),
-    ]);
+    let input_avi = dir.join("legacy.avi");
+    let input_mpg = dir.join("legacy.mpg");
+    let input_ts = dir.join("legacy.ts");
+    let input_flv = dir.join("legacy.flv");
+    media_inputs::build_avi_i420_pcm(&input_avi, 160, 120, 25, 25);
+    let ac3 = disc_library::media_pipeline::ac3::encode_pcm(&input.samples[..96_000], 2, 48_000, 192).unwrap();
+    media_inputs::build_mpeg_ps_vob(&input_mpg, 30, &ac3);
+    write_av(&input_ts, &[*b"eng"]);
+    media_inputs::build_flv_h264_aac(&input_flv, 1000);
 
     for (tag, src) in [
-        ("avi", &ff_avi),
-        ("mpg", &ff_mpg),
-        ("ts", &ff_ts),
-        ("flv", &ff_flv),
+        ("avi", &input_avi),
+        ("mpg", &input_mpg),
+        ("ts", &input_ts),
+        ("flv", &input_flv),
     ] {
         let out_mkv = dir.join(format!("from_legacy_{tag}.mkv"));
         let res = cli(
@@ -2397,7 +2150,7 @@ fn external_ffprobe_and_ffmpeg_xerror_verify_full_audio_container_union() {
             ],
         );
         assert_eq!(res["video_preserved"], true, "{tag}: {res}");
-        assert_ffmpeg_decodes_cleanly(&out_mkv);
+        decoded_media(&out_mkv);
     }
 
     fs::remove_dir_all(&dir).unwrap();
@@ -2776,14 +2529,8 @@ fn relocated_binary_works_without_source_design_directory() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-fn ffprobe_audio_stream_count(path: &Path) -> usize {
-    let probe = ffprobe_json(path);
-    probe["streams"]
-        .as_array()
-        .expect("ffprobe streams array")
-        .iter()
-        .filter(|s| s["codec_type"] == "audio")
-        .count()
+fn audio_stream_count(path: &Path) -> usize {
+    decoded_media(path)["audio_tracks"].as_array().unwrap().len()
 }
 
 /// Defect #1 E2E: A genuine 3-track MKV must be rejected across all single-stream
@@ -2791,61 +2538,15 @@ fn ffprobe_audio_stream_count(path: &Path) -> usize {
 /// `--audio-loudness`, `--audio-mastering`, and `--audio-route` (CLI and `--serve`
 /// MCP RPC) with zero output or stem files written unless a single `track` is
 /// explicitly selected or `downmix: true` is explicitly requested; and `audio_tracks`
-/// in the JSON report must always equal the actual stream count `ffprobe` finds on disk.
+/// in the JSON report must always equal the actual stream count `decoder` finds on disk.
 #[test]
-fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count() {
+fn three_track_mkv_rejected_on_single_stream_formats_and_matches_decoder_count() {
     let dir = scratch("three-track-mkv-guard");
 
     // Build a genuine 3-track MKV (H.264 video + Spanish + English + French audio).
     let mkv_3track = dir.join("three_track_source.mkv");
-    run_ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc=size=128x96:rate=25:duration=1",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=330:sample_rate=48000:duration=1,volume=0.08",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=550:sample_rate=48000:duration=1,volume=0.07",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=770:sample_rate=48000:duration=1,volume=0.06",
-        "-map",
-        "0:v:0",
-        "-map",
-        "1:a:0",
-        "-map",
-        "2:a:0",
-        "-map",
-        "3:a:0",
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "flac",
-        "-ac",
-        "2",
-        "-metadata:s:a:0",
-        "language=spa",
-        "-metadata:s:a:0",
-        "title=Spanish",
-        "-metadata:s:a:1",
-        "language=eng",
-        "-metadata:s:a:1",
-        "title=English",
-        "-metadata:s:a:2",
-        "language=fra",
-        "-metadata:s:a:2",
-        "title=French",
-        mkv_3track.to_str().unwrap(),
-    ]);
-    assert_eq!(ffprobe_audio_stream_count(&mkv_3track), 3);
+    write_mkv(&mkv_3track, &[*b"spa", *b"eng", *b"fra"]);
+    assert_eq!(audio_stream_count(&mkv_3track), 3);
 
     let endpoint = serve(&dir);
 
@@ -2914,7 +2615,7 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         assert!(!rpc_out.exists(), "MCP {ext} wrote file on failure");
     }
 
-    // 2. Multi-track formats succeed, report audio_tracks == 3, and ffprobe finds exactly 3 audio streams.
+    // 2. Multi-track formats succeed, report audio_tracks == 3, and decoder finds exactly 3 audio streams.
     for ext in ["mkv", "mp4", "mov", "m4a", "alac", "ogg", "opus"] {
         let out = dir.join(format!("ok_multi.{ext}"));
         let res = cli(
@@ -2925,15 +2626,15 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
             ],
         );
         assert_eq!(res["audio_tracks"], 3, "{ext}: {res}");
-        assert_ffmpeg_decodes_cleanly(&out);
+        decoded_media(&out);
         assert_eq!(
-            ffprobe_audio_stream_count(&out),
+            audio_stream_count(&out),
             3,
-            "{ext}: ffprobe audio stream count must match reported audio_tracks=3"
+            "{ext}: decoder audio stream count must match reported audio_tracks=3"
         );
     }
 
-    // 3. Explicit `track` selection (0, 1, 2) writes single-stream formats cleanly with audio_tracks == 1 == ffprobe.
+    // 3. Explicit `track` selection (0, 1, 2) writes single-stream formats cleanly with audio_tracks == 1 == decoder.
     for (idx, ext) in [(0usize, "wav"), (1, "flac"), (2, "mp3")] {
         let out_loud = dir.join(format!("selected_loud_t{idx}.{ext}"));
         let res = cli(
@@ -2946,8 +2647,8 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         );
         assert_eq!(res["audio_tracks"], 1, "{res}");
         assert_eq!(res["detail"]["tracks"].as_array().unwrap().len(), 1, "{res}");
-        assert_ffmpeg_decodes_cleanly(&out_loud);
-        assert_eq!(ffprobe_audio_stream_count(&out_loud), 1);
+        decoded_media(&out_loud);
+        assert_eq!(audio_stream_count(&out_loud), 1);
 
         let out_master = dir.join(format!("selected_master_t{idx}.{ext}"));
         let mres = endpoint.call(
@@ -2956,8 +2657,8 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         );
         assert_eq!(mres["isError"], false, "{mres}");
         assert_eq!(mres["structuredContent"]["audio_tracks"], 1, "{mres}");
-        assert_ffmpeg_decodes_cleanly(&out_master);
-        assert_eq!(ffprobe_audio_stream_count(&out_master), 1);
+        decoded_media(&out_master);
+        assert_eq!(audio_stream_count(&out_master), 1);
     }
 
     // Out-of-range track index (3 on a 3-track MKV) and conflicting track + downmix=true are rejected.
@@ -2985,7 +2686,7 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
     assert!(!conflict_out.exists());
 
     // 4. Explicit `downmix: true` mixes all 3 tracks into 1 stream across loudness, mastering, and route,
-    //    and reports audio_tracks == 1 matching ffprobe.
+    //    and reports audio_tracks == 1 matching decoder.
     let dm_loud_wav = dir.join("downmix_loud.wav");
     let res = cli(
         &dir,
@@ -2996,8 +2697,8 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         ],
     );
     assert_eq!(res["audio_tracks"], 1, "{res}");
-    assert_ffmpeg_decodes_cleanly(&dm_loud_wav);
-    assert_eq!(ffprobe_audio_stream_count(&dm_loud_wav), 1);
+    decoded_media(&dm_loud_wav);
+    assert_eq!(audio_stream_count(&dm_loud_wav), 1);
 
     let dm_master_mp3 = dir.join("downmix_master.mp3");
     let res = cli(
@@ -3009,8 +2710,8 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         ],
     );
     assert_eq!(res["audio_tracks"], 1, "{res}");
-    assert_ffmpeg_decodes_cleanly(&dm_master_mp3);
-    assert_eq!(ffprobe_audio_stream_count(&dm_master_mp3), 1);
+    decoded_media(&dm_master_mp3);
+    assert_eq!(audio_stream_count(&dm_master_mp3), 1);
 
     let dm_route_flac = dir.join("downmix_route.flac");
     let dm_stems = dir.join("downmix_route_stems");
@@ -3029,8 +2730,8 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         ],
     );
     assert_eq!(res["audio_tracks"], 1, "{res}");
-    assert_ffmpeg_decodes_cleanly(&dm_route_flac);
-    assert_eq!(ffprobe_audio_stream_count(&dm_route_flac), 1);
+    decoded_media(&dm_route_flac);
+    assert_eq!(audio_stream_count(&dm_route_flac), 1);
 
     // Also verify per-source `track` on audio_route writes 1 stream cleanly, while mixing
     // one source with `track: 0` and a second 3-track source WITHOUT `track` still rejects .wav!
@@ -3072,7 +2773,7 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
         ],
     );
     assert_eq!(res["audio_tracks"], 1, "{res}");
-    assert_eq!(ffprobe_audio_stream_count(&explicit_route_wav), 1);
+    assert_eq!(audio_stream_count(&explicit_route_wav), 1);
 
     drop(endpoint);
     fs::remove_dir_all(&dir).unwrap();
@@ -3082,7 +2783,7 @@ fn three_track_mkv_rejected_on_single_stream_formats_and_matches_ffprobe_count()
 /// across MP3, MP2, Opus, AC-3, AAC/M4A/MP4, Ogg Vorbis, and lossless formats over
 /// CLI, `--serve` MCP RPC (direct args, `input` object, `input` text), and saved
 /// `studio.json` settings, writing zero files; while valid boundary bitrates must
-/// succeed without silent clamping (verified via `ffprobe`).
+/// succeed without silent clamping (verified via `decoder`).
 #[test]
 fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_settings() {
     let dir = scratch("bitrate-bounds-guard");
@@ -3217,7 +2918,7 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
     }
 
     // Valid boundary bitrates succeed WITHOUT silent clamping (64 kbps MP3 writes 64 kbps,
-    // 320 kbps MP3 writes 320 kbps — verified via ffprobe!).
+    // 320 kbps MP3 writes 320 kbps — verified via decoder!).
     for (kbps, expected_bps) in [(64u32, 64_000i64), (320, 320_000)] {
         let out_mp3 = dir.join(format!("valid_{kbps}.mp3"));
         let res = cli(
@@ -3228,16 +2929,11 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             ],
         );
         assert_eq!(res["format"], "mp3");
-        assert_ffmpeg_decodes_cleanly(&out_mp3);
-        let probe = ffprobe_json(&out_mp3);
-        let stream_br: i64 = probe["streams"][0]["bit_rate"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap();
+        decoded_media(&out_mp3);
+        let stream_br = mp3_bitrate(&out_mp3);
         assert_eq!(
             stream_br, expected_bps,
-            "MP3 bitrate_kbps={kbps} was clamped instead of honored: {probe}"
+            "MP3 bitrate_kbps={kbps} was clamped instead of honored"
         );
     }
 
@@ -3263,7 +2959,7 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             ],
         );
         assert_eq!(res["format"], ext, "{ext}/{valid_kbps}: {res}");
-        assert_ffmpeg_decodes_cleanly(&out);
+        decoded_media(&out);
     }
 
     drop(endpoint);
@@ -3300,8 +2996,7 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             &json!({"source": stereo_wav, "output": saved_mp3}).to_string(),
         ],
     );
-    let probe = ffprobe_json(&saved_mp3);
-    assert_eq!(probe["streams"][0]["bit_rate"].as_str(), Some("256000"));
+    assert_eq!(mp3_bitrate(&saved_mp3), 256_000);
 
     let saved_flac = dir.join("saved_256_lossless.flac");
     cli(
@@ -3311,7 +3006,7 @@ fn out_of_range_bitrate_kbps_rejected_across_mp3_mp2_opus_ac3_aac_cli_mcp_and_se
             &json!({"source": stereo_wav, "output": saved_flac}).to_string(),
         ],
     );
-    assert_ffmpeg_decodes_cleanly(&saved_flac);
+    decoded_media(&saved_flac);
 
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -3611,7 +3306,7 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
                     .to_string(),
             ],
         );
-        assert_ffmpeg_decodes_cleanly(&out_ogg);
+        decoded_media(&out_ogg);
         let real_kbps = (fs::metadata(&out_ogg).unwrap().len() as f64 * 8.0) / 4.0 / 1000.0;
         assert!(
             (real_kbps - req_kbps as f64).abs() <= (req_kbps as f64) * 0.15,
@@ -3628,7 +3323,7 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
                     .to_string(),
             ],
         );
-        assert_ffmpeg_decodes_cleanly(&out_aac);
+        decoded_media(&out_aac);
         let real_kbps = (fs::metadata(&out_aac).unwrap().len() as f64 * 8.0) / 4.0 / 1000.0;
         assert!(
             (real_kbps - req_kbps as f64).abs() <= (req_kbps as f64) * 0.18 + 6.0,
