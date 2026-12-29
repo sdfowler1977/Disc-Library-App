@@ -374,6 +374,26 @@ impl SettingValue {
     }
 }
 
+/// Parse a JSON setting value for `key`, also accepting integer forms (`0`,
+/// `16`, `24`) for `frame_interpolation.audio_bit_depth` so older saved
+/// documents and integer RPC values stay compatible with its unified choice
+/// validation (`auto`, `0`, `16`, `24`).
+fn setting_value_from_json(
+    key: &str,
+    value: &Value,
+    kind: ValueType,
+) -> Result<SettingValue, RegistryError> {
+    if key == "frame_interpolation.audio_bit_depth" && kind == ValueType::Text {
+        if let Some(v) = value.as_i64() {
+            return Ok(SettingValue::Text(v.to_string()));
+        }
+        if let Some(v) = value.as_u64() {
+            return Ok(SettingValue::Text(v.to_string()));
+        }
+    }
+    SettingValue::from_json(value, kind)
+}
+
 /// The JSON a whole number is written as. A count that runs past the signed
 /// 64-bit range keeps every digit it carries, so the reader gets the number
 /// back rather than a rounded one. A number wider than JSON can hold as a
@@ -1095,6 +1115,14 @@ pub enum Rule {
         /// The largest value the setting accepts.
         max: i64,
     },
+    /// A finite floating-point value inside a fixed range, where the range
+    /// names a fact about what carries the value (e.g. codec CRF `0.0..=51.0`).
+    BoundedFloat {
+        /// The smallest value the setting accepts.
+        min: f64,
+        /// The largest value the setting accepts.
+        max: f64,
+    },
     /// A whole number with a lower floor and no upper ceiling.
     MinInt {
         /// The smallest value the setting accepts.
@@ -1284,6 +1312,12 @@ impl Rule {
                 )),
                 SettingValue::Int(v) if *v > i128::from(*max) => Err(format!(
                     "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::BoundedFloat { min, max } => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < *min || *v > *max => Err(format!(
+                    "the value must be a finite number between {min} and {max}"
                 )),
                 _ => Ok(()),
             },
@@ -2031,6 +2065,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
                 _ => "the range the renderer carries",
             },
         },
+        Rule::BoundedFloat { max, .. } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(*max),
+            quantity: "the codec quantizer range",
+        },
         Rule::MonitorIndex => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i128::from(
                 crate::projector_limits::live_display_count().saturating_sub(1) as i64,
@@ -2139,6 +2177,58 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("off".into()),
             Rule::Choice(&["off", "remove", "preserve", "synthesize"]),
+            BOTH_MODES,
+            2,
+        ),
+        // Moved-media recovery: where a moved source is looked for, and how
+        // hard a candidate is checked before it is offered as a relink.
+        descriptor(
+            "media_recovery.folders",
+            "Recovery search folders",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.search_depth",
+            "Recovery search depth",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(4),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.verify_digest",
+            "Recovery digest verification",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.max_matches",
+            "Recovery match limit",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(16),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "media_recovery.workers",
+            "Recovery scan workers",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
             BOTH_MODES,
             2,
         ),
@@ -4582,6 +4672,17 @@ fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
             None => value,
         };
     }
+    if key == "frame_interpolation.audio_bit_depth" {
+        if let Some(text) = value.as_text() {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return SettingValue::Text("auto".to_owned());
+            }
+            if matches!(trimmed, "0" | "16" | "24") {
+                return SettingValue::Text(trimmed.to_owned());
+            }
+        }
+    }
     value
 }
 
@@ -5408,6 +5509,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("frame_interpolation.") {
+                if let Err(reason) =
+                    crate::frame_interpolation::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
             if let Some(field) = d.key.strip_prefix("audials_autotag.") {
                 if let Err(reason) =
                     crate::audials_autotag::validate_default_field(field, d.default.to_json())
@@ -5643,7 +5754,7 @@ impl SettingsRegistry {
                     })?;
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
+                    setting_value_from_json(descriptor.key, value, descriptor.kind)?,
                 );
                 registry.check_persisted_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
@@ -5692,7 +5803,7 @@ impl SettingsRegistry {
                     })?;
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
+                    setting_value_from_json(descriptor.key, value, descriptor.kind)?,
                 );
                 registry.check_persisted_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
@@ -5939,6 +6050,9 @@ pub fn validate_descriptor_value(
     if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
         crate::premiere_ingest::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = descriptor.key.strip_prefix("frame_interpolation.") {
+        crate::frame_interpolation::validate_default_field(field, value.to_json())?;
+    }
     Ok(())
 }
 
@@ -6128,7 +6242,7 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
             let value = object
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
-            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            let value = setting_value_from_json(key, value, kind).map_err(|e| e.to_string())?;
             registry
                 .set(key, value, Origin::UserOverride)
                 .map_err(|e| e.to_string())?;
@@ -6146,7 +6260,7 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
             let value = object
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
-            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            let value = setting_value_from_json(key, value, kind).map_err(|e| e.to_string())?;
             registry
                 .stage_ai_proposal(key, value)
                 .map_err(|e| e.to_string())?;
@@ -6259,6 +6373,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
+    (
+        "watercolor_effect",
+        "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
@@ -6286,6 +6405,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "time_remap",
         "Time remap (source or source_path, output, speed, direction, ramp_shape, speed_points, segments, interpolation, refinements, search_radius, window_radius, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, target_fps, cfr, bit_depth, chroma, preserve_alpha, audio_mode, audio_resync, audio_sync_offset_ms, sync_reference, accelerator)",
         r#"{"speed":1}"#,
+    ),
+    (
+        "frame_interpolation",
+        "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
+        r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
     ),
     (
         "ab_compare",
@@ -6504,6 +6628,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"enabled":true,"boost_db":6,"reduction_db":9,"limit":true,"ceiling_db":-1,"format":"auto"}"#,
     ),
     (
+        "spoken_language",
+        "Identify the spoken language of audio tracks from the audio itself across twenty modeled languages with explicit unsupported-language detection, multicore CPU scheduling, measured confidence, time segments and container-tag mismatch reporting (source, sources, track, report, minimum_confidence, analysis_seconds, window_seconds, window_hop_seconds, min_speech_seconds, min_speech_share, workers, resource_mode, preferred_languages, mismatch_policy)",
+        r#"{"minimum_confidence":0.74,"analysis_seconds":60,"window_seconds":20,"window_hop_seconds":10,"min_speech_seconds":2,"min_speech_share":0.15,"workers":0,"mismatch_policy":"preserve_all"}"#,
+    ),
+    (
         "live_voice_chain",
         "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, track, downmix, format, bitrate_kbps)",
         r#"{"voice_preset":"podcast","format":"auto"}"#,
@@ -6652,6 +6781,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "preview_viewport",
         "Preview viewport media/image framing, colour management, alpha compositing, safe-area guides, compare and broadcast scopes (action inspect|transform|compare|guides|scopes, source, source_a, source_b, output, frame, time_ms, timecode, fit, resampler, zoom, pan_x, pan_y, compare_mode, compare_align, tone_map, accelerator)",
         r#"{}"#,
+    ),
+    (
+        "watch_state",
+        "Local anonymous Continue Watching and resume state. Continue lists unfinished items. Resume decodes the saved position. Clear removes one item or all saved entries. For a disc, specify a one-based title.",
+        "{}",
     ),
     (
         "dvd_remote",
@@ -7200,6 +7334,70 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "frame_interpolation.scene_cut_threshold", "Normalized luma change that protects a scene cut", ValueType::Float, Unit::Ratio,
+        SettingValue::Float(0.2), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        ("frame_interpolation.refinements", "Motion refinements"),
+        ("frame_interpolation.search_radius", "Motion search radius"),
+        ("frame_interpolation.window_radius", "Motion window radius"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(if key.ends_with("refinements") { 4 } else { 0 }),
+            Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "frame_interpolation.workers", "Motion workers (zero selects the mode default)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    for (key, label, default, choices) in [
+        ("frame_interpolation.accelerator", "Compute route for frame interpolation", "auto", & ["auto", "gpu", "npu", "cpu"][..]),
+        ("frame_interpolation.container", "Video output container", "auto", & ["auto", "mp4", "hybrid_mp4", "fmp4", "mov", "mkv", "webm", "avi", "ts", "flv"][..]),
+        ("frame_interpolation.video_codec", "Video output codec", "auto", & ["auto", "h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16", "vp8"][..]),
+        ("frame_interpolation.audio_codec", "Audio output codec", "auto", & ["auto", "aac", "pcm", "flac", "alac", "ac3", "vorbis"][..]),
+        ("frame_interpolation.rate_control", "Bitrate control mode", "vbr_1pass", & ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"][..]),
+        ("frame_interpolation.bit_depth", "Output bit depth", "auto", & ["auto", "8", "10", "12", "16"][..]),
+        ("frame_interpolation.chroma", "Output chroma subsampling", "auto", & ["auto", "420", "422", "444"][..]),
+        ("frame_interpolation.audio_bit_depth", "Audio bit depth (auto or 0 preserves source precision)", "auto", crate::frame_interpolation::AUDIO_BIT_DEPTH_CHOICES),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Text, Unit::Choice,
+            SettingValue::Text(default.into()), Rule::Choice(choices), BOTH_MODES, 2,
+        ));
+    }
+    for (key, label, default, rule) in [
+        ("frame_interpolation.bitrate_kbps", "Target video bitrate", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.max_bitrate_kbps", "Maximum video bitrate", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.qp", "Constant quantizer level", 18, Rule::BoundedInt { min: 0, max: 51 }),
+        ("frame_interpolation.passes", "Rate-control encoding passes", 1, Rule::BoundedInt { min: 1, max: 2 }),
+        ("frame_interpolation.keyframe_interval", "Keyframe interval (zero selects the encoder default)", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.audio_bitrate_kbps", "Audio bitrate (automatic when zero)", 0, Rule::NonNegativeU32),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), rule, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "frame_interpolation.crf", "Constant rate factor", ValueType::Float, Unit::Level,
+        SettingValue::Float(18.0),
+        Rule::BoundedFloat {
+            min: crate::frame_interpolation::MIN_CRF,
+            max: crate::frame_interpolation::MAX_CRF,
+        },
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "frame_interpolation.preserve_alpha", "Preserve source alpha when supported", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
@@ -8723,6 +8921,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::ZeroOrAtLeast(6),
         BOTH_MODES,
         1,
+    ));
+    entries.push(descriptor(
+        "watch_state.threshold_percent", "Watched threshold (%)", ValueType::Float, Unit::None,
+        SettingValue::Float(crate::watch_state::DEFAULT_THRESHOLD), Rule::Percentage, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "watch_state.auto_resume", "Resume unfinished files when playback opens", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "watch_state.checkpoint_ms", "Save playback progress every (ms, zero saves each frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(crate::watch_state::DEFAULT_CHECKPOINT_MS.into()), Rule::NonNegative, BOTH_MODES, 1,
     ));
     for (key, label, value) in [
         (
@@ -12246,6 +12456,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["ask", "auto_side_by_side", "auto_replace", "always_side_by_side"],
         ),
         (
+            "disc.spoken_language_mismatch_policy",
+            "What to do when a track's spoken language disagrees with its container tag (Preserve all keeps every track, Prefer detected leads with the track that speaks the wanted language, Keep tagged trusts the container)",
+            "preserve_all",
+            &["preserve_all", "prefer_detected", "keep_tagged"],
+        ),
+        (
+            "disc.spoken_language_resource_mode",
+            "Resource scheduling mode for spoken-language identification (auto, standard, performance, yolo)",
+            "auto",
+            &["auto", "standard", "performance", "yolo"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -12403,6 +12625,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
+        (
+            "disc.spoken_language_check",
+            "Read the spoken language of audio tracks before choosing one",
+            true,
+        ),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
         (
             "disc.auto_damage_recovery",
@@ -12495,6 +12722,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),
         ("vhs.chroma_shift_y", "Analog chroma vertical shift", 0, Unit::Pixels, Rule::AnyInt),
         ("compute.parallel_encodes", "Parallel encode workers (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("compute.io_chunk_bytes", "Conversion I/O chunk size in bytes (zero auto)", 0, Unit::Bytes, Rule::NonNegative),
         ("compute.threads", "Software encoder threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("compute.memory_budget_mb", "Working memory budget (zero auto)", 0, Unit::Megabytes, Rule::NonNegative),
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
@@ -12529,6 +12757,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("jpeg2000.fps_num", "Motion JPEG 2000 frame rate numerator", 24, Unit::FramesPerSecond, Rule::Positive),
         ("jpeg2000.fps_den", "Motion JPEG 2000 frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("jpeg2000.bit_depth", "JPEG 2000 target bit depth (zero preserves source precision)", 0, Unit::Count, Rule::NonNegative),
+        ("disc.spoken_language_workers", "Parallel CPU worker count for spoken-language identification (zero auto)", 0, Unit::Count, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -12581,6 +12810,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::Percentage),
         ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::Percentage),
         ("jpeg2000.quantization_step", "JPEG 2000 lossy base quantization step", 0.25, Unit::None, Rule::Positive),
+        (
+            "disc.spoken_language_minimum_confidence",
+            "Share of the posterior a language reading must hold before it may contradict a track's tag",
+            crate::spoken_language::default_minimum_confidence(),
+            Unit::None,
+            Rule::Fraction,
+        ),
+        (
+            "disc.spoken_language_analysis_seconds",
+            "How much of each audio track to read for the language reading",
+            60.0,
+            Unit::Seconds,
+            Rule::NonNegative,
+        ),
+        (
+            "disc.spoken_language_window_seconds",
+            "Analysis window duration in seconds for long spoken tracks",
+            crate::spoken_language::WINDOW_SECONDS,
+            Unit::Seconds,
+            Rule::Positive,
+        ),
+        (
+            "disc.spoken_language_window_hop_seconds",
+            "Hop duration in seconds between overlapping spoken-language windows",
+            crate::spoken_language::WINDOW_HOP_SECONDS,
+            Unit::Seconds,
+            Rule::Positive,
+        ),
+        (
+            "disc.spoken_language_min_speech_seconds",
+            "Shortest stretch of active speech in seconds that can carry a language reading",
+            crate::spoken_language::MIN_SPEECH_SECONDS,
+            Unit::Seconds,
+            Rule::Positive,
+        ),
+        (
+            "disc.spoken_language_min_speech_share",
+            "Minimum share of analyzed audio that must hold speech",
+            crate::spoken_language::MIN_SPEECH_SHARE,
+            Unit::None,
+            Rule::Fraction,
+        ),
         ("jpeg2000.compression_ratio", "JPEG 2000 lossy target compression ratio (zero uses quantization step)", 0.0, Unit::Ratio, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
@@ -13147,6 +13418,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "frame_interpolation"
+        || key.starts_with("frame_interpolation.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
@@ -13188,6 +13461,8 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key == "autopilot"
         || key.starts_with("disc.")
         || key == "dvd_remote"
+        || key == "watch_state"
+        || key.starts_with("watch_state.")
         || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
