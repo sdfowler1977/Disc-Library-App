@@ -2015,19 +2015,26 @@ fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints()
 // directory refusal, CUE chronology, CD-TEXT album performer & UTF-8 decoding.
 // ---------------------------------------------------------------------------
 
-struct BudgetGuard(disc_library::memory_budget::BudgetConfig);
+struct BudgetGuard {
+    previous: disc_library::memory_budget::BudgetConfig,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
 
 impl BudgetGuard {
     fn apply(config: disc_library::memory_budget::BudgetConfig) -> Self {
+        let lock = disc_library::memory_budget::shared_budget_test_lock();
         let previous = disc_library::memory_budget::shared_config();
         disc_library::memory_budget::apply_shared_config(config);
-        Self(previous)
+        Self {
+            previous,
+            _lock: lock,
+        }
     }
 }
 
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
-        disc_library::memory_budget::apply_shared_config(self.0);
+        disc_library::memory_budget::apply_shared_config(self.previous);
     }
 }
 

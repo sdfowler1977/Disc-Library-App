@@ -2075,6 +2075,7 @@ mod tests {
     #[test]
     fn update_surface_budget_rejects_standard_live_residency_over_50_percent_ceiling() {
         use memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
         let prev = memory_budget::shared_config();
 
         memory_budget::apply_shared_config(BudgetConfig {
