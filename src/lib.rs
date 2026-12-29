@@ -79,6 +79,7 @@ pub mod music_video_rip;
 pub mod hdr_color;
 pub mod color_scopes;
 pub mod halftone_print;
+pub mod watercolor_effect;
 pub mod overrides;
 pub mod render_delay_filter;
 pub mod pgs_subtitles;
@@ -218,6 +219,7 @@ pub mod media_pipeline {
 }
 pub mod render_queue;
 pub mod watch_folder_convert;
+pub mod watch_state;
 #[cfg(windows)]
 #[path = "win_platform.rs"]
 pub mod native;
