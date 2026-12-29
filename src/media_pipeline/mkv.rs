@@ -396,6 +396,9 @@ impl MkvWriter {
                     let mut abody = Vec::new();
                     abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
+                    if tr.codec_id == "A_PCM/FLOAT/IEEE" {
+                        abody.extend_from_slice(&elem_uint(0x6264, 32));
+                    }
                     entry.extend_from_slice(&elem_bytes(0xE1, &abody));
                 }
                 MkvTrackKind::Subtitle => {}
@@ -472,6 +475,17 @@ impl MkvWriter {
         self.write_timed_block(track_number, pts_ms, keyframe, payload, None)
     }
 
+    pub fn write_block_with_duration(
+        &mut self,
+        track_number: u64,
+        pts_ms: u64,
+        duration_ms: Option<u64>,
+        keyframe: bool,
+        payload: &[u8],
+    ) -> R<()> {
+        self.write_timed_block(track_number, pts_ms, keyframe, payload, duration_ms)
+    }
+
     /// Subtitle cues need explicit durations so a player can clear the last
     /// line even when no subsequent subtitle block follows it.
     pub fn write_subtitle(
@@ -530,18 +544,26 @@ impl MkvWriter {
         let mut block = Vec::with_capacity(payload.len() + 8);
         write_vint_track_num(&mut block, track_number);
         block.extend_from_slice(&rel.to_be_bytes());
-        block.push(if keyframe && duration.is_none() { 0x80 } else { 0x00 });
-        block.extend_from_slice(payload);
-        let elem = if let Some(ms) = duration {
-            let mut group = elem_bytes(0xA1, &block);
-            group.extend_from_slice(&elem_uint(0x9B, ms));
-            elem_bytes(0xA0, &group)
+        if let Some(dur) = duration {
+            block.push(0x00);
+            block.extend_from_slice(payload);
+            let mut grp = Vec::with_capacity(block.len() + 24);
+            grp.extend_from_slice(&elem_bytes(0xA1, &block)); // Block
+            grp.extend_from_slice(&elem_uint(0x9B, dur)); // BlockDuration
+            let elem = elem_bytes(0xA0, &grp); // BlockGroup
+            self.cluster_buf.extend_from_slice(&elem);
+            let end_ms = pts_ms.saturating_add(dur);
+            if end_ms > self.max_ts_ms {
+                self.max_ts_ms = end_ms;
+            }
         } else {
-            elem_bytes(0xA3, &block)
-        };
-        self.cluster_buf.extend_from_slice(&elem);
-        if pts_ms > self.max_ts_ms {
-            self.max_ts_ms = pts_ms;
+            block.push(if keyframe { 0x80 } else { 0x00 });
+            block.extend_from_slice(payload);
+            let elem = elem_bytes(0xA3, &block); // SimpleBlock
+            self.cluster_buf.extend_from_slice(&elem);
+            if pts_ms > self.max_ts_ms {
+                self.max_ts_ms = pts_ms;
+            }
         }
         Ok(())
     }
@@ -2509,6 +2531,831 @@ pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
         attachments: meta.attachments,
         duration_ms: meta.duration_ms,
     })
+}
+
+/// File-offset reference to one Matroska block so long recordings can stream
+/// block payloads on demand without reading the entire container into RAM.
+#[derive(Clone, Debug)]
+pub struct MkvBlockSpan {
+    pub track_number: u64,
+    pub pts_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub keyframe: bool,
+    pub block_offset: u64,
+    pub block_len: usize,
+    pub payload_offset: u64,
+    pub payload_len: usize,
+    pub laced: bool,
+}
+
+/// Streamed Matroska header, track descriptors, chapters, and block byte spans.
+#[derive(Clone, Debug)]
+pub struct MkvStreamIndex {
+    pub tracks: Vec<MkvDemuxTrack>,
+    pub blocks: Vec<MkvBlockSpan>,
+    pub chapters: Vec<super::types::MarkerSpan>,
+    pub duration_ms: u64,
+}
+
+fn stream_vint_id_reader<T: Read>(reader: &mut T, pos: &mut u64, limit: u64) -> R<Option<u32>> {
+    if *pos >= limit {
+        return Ok(None);
+    }
+    let mut first = [0u8; 1];
+    if reader.read_exact(&mut first).is_err() {
+        return Ok(None);
+    }
+    *pos += 1;
+    let lead = first[0];
+    if lead == 0 {
+        return Ok(None);
+    }
+    let len = lead.leading_zeros() as usize + 1;
+    if len > 4 || *pos + (len as u64 - 1) > limit {
+        return Ok(None);
+    }
+    let mut val = u32::from(lead);
+    if len > 1 {
+        let mut rest = [0u8; 3];
+        reader
+            .read_exact(&mut rest[..len - 1])
+            .map_err(|e| format!("Read Matroska element id: {e}"))?;
+        *pos += (len - 1) as u64;
+        for &b in &rest[..len - 1] {
+            val = (val << 8) | u32::from(b);
+        }
+    }
+    Ok(Some(val))
+}
+
+fn stream_vint_size_reader<T: Read>(
+    reader: &mut T,
+    pos: &mut u64,
+    limit: u64,
+) -> R<Option<Option<u64>>> {
+    if *pos >= limit {
+        return Ok(None);
+    }
+    let mut first = [0u8; 1];
+    if reader.read_exact(&mut first).is_err() {
+        return Ok(None);
+    }
+    *pos += 1;
+    let lead = first[0];
+    if lead == 0 {
+        return Ok(None);
+    }
+    let len = lead.leading_zeros() as usize + 1;
+    if len > 8 || *pos + (len as u64 - 1) > limit {
+        return Ok(None);
+    }
+    let mask = if len == 8 { 0 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = u64::from(lead & mask);
+    let mut all_ones = (lead & mask) == mask;
+    if len > 1 {
+        let mut rest = [0u8; 7];
+        reader
+            .read_exact(&mut rest[..len - 1])
+            .map_err(|e| format!("Read Matroska element size: {e}"))?;
+        *pos += (len - 1) as u64;
+        for &b in &rest[..len - 1] {
+            val = (val << 8) | u64::from(b);
+            if b != 0xFF {
+                all_ones = false;
+            }
+        }
+    }
+    Ok(Some(if all_ones { None } else { Some(val) }))
+}
+
+fn read_small_slice<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    max_bytes: usize,
+) -> R<Vec<u8>> {
+    let len = usize::try_from(end.saturating_sub(start))
+        .map_err(|_| "Matroska element size exceeds host memory".to_string())?;
+    if len > max_bytes {
+        return Err(format!(
+            "Matroska metadata element ({len} bytes) exceeds limit ({max_bytes} bytes)"
+        ));
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Seek Matroska metadata: {e}"))?;
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| format!("Read Matroska metadata: {e}"))?;
+    Ok(buf)
+}
+
+fn index_mkv_block_header<T: Read + Seek>(
+    reader: &mut T,
+    block_start: u64,
+    block_end: u64,
+    cluster_ts_ms: u64,
+    timestamp_scale: u64,
+) -> R<Option<MkvBlockSpan>> {
+    let block_len = usize::try_from(block_end.saturating_sub(block_start))
+        .map_err(|_| "Matroska block exceeds addressable size".to_string())?;
+    if block_len < 4 {
+        return Ok(None);
+    }
+    let header_read = block_len.min(16);
+    let mut hdr = [0u8; 16];
+    reader
+        .seek(SeekFrom::Start(block_start))
+        .map_err(|e| format!("Seek Matroska block: {e}"))?;
+    reader
+        .read_exact(&mut hdr[..header_read])
+        .map_err(|e| format!("Read Matroska block header: {e}"))?;
+    let Some((Some(track_number), after_track)) = read_vint_size_slice(&hdr[..header_read], 0)
+    else {
+        return Ok(None);
+    };
+    if after_track + 3 > header_read {
+        return Ok(None);
+    }
+    let rel_ts = i16::from_be_bytes([hdr[after_track], hdr[after_track + 1]]);
+    let flags = hdr[after_track + 2];
+    let keyframe = (flags & 0x80) != 0;
+    let lacing = (flags >> 1) & 3;
+    let payload_rel = after_track + 3;
+    let pts_ms = if rel_ts >= 0 {
+        cluster_ts_ms.saturating_add((rel_ts as u64).saturating_mul(timestamp_scale) / 1_000_000)
+    } else {
+        cluster_ts_ms
+            .saturating_sub((rel_ts.unsigned_abs() as u64).saturating_mul(timestamp_scale) / 1_000_000)
+    };
+    Ok(Some(MkvBlockSpan {
+        track_number,
+        pts_ms,
+        duration_ms: None,
+        keyframe,
+        block_offset: block_start,
+        block_len,
+        payload_offset: block_start + payload_rel as u64,
+        payload_len: block_len.saturating_sub(payload_rel),
+        laced: lacing != 0,
+    }))
+}
+
+/// Read the decoded payload bytes for one indexed Matroska block from an open file.
+pub fn read_mkv_block_span(file: &mut File, span: &MkvBlockSpan, out: &mut Vec<u8>) -> R<()> {
+    out.clear();
+    if !span.laced {
+        file.seek(SeekFrom::Start(span.payload_offset))
+            .map_err(|e| format!("Seek Matroska block payload: {e}"))?;
+        out.try_reserve_exact(span.payload_len)
+            .map_err(|e| format!("Allocate Matroska block payload: {e}"))?;
+        out.resize(span.payload_len, 0);
+        file.read_exact(out)
+            .map_err(|e| format!("Read Matroska block payload: {e}"))?;
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(span.block_offset))
+        .map_err(|e| format!("Seek laced Matroska block: {e}"))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(span.block_len)
+        .map_err(|e| format!("Allocate laced Matroska block: {e}"))?;
+    raw.resize(span.block_len, 0);
+    file.read_exact(&mut raw)
+        .map_err(|e| format!("Read laced Matroska block: {e}"))?;
+    let blk = decode_mkv_block_header(&raw, span.pts_ms, 1_000_000)
+        .ok_or("Invalid laced Matroska block")?;
+    *out = blk.data;
+    Ok(())
+}
+
+/// Stream-index tracks, chapters, and block byte offsets from a Matroska (`.mkv`)
+/// file without reading media payloads into RAM.
+pub fn index_mkv_media(path: &Path) -> R<MkvStreamIndex> {
+    const MAX_META_BYTES: usize = 32 * 1024 * 1024;
+    let file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Stat Matroska {}: {e}", path.display()))?
+        .len();
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut timestamp_scale = 1_000_000u64;
+    let mut duration_raw = 0f64;
+    let mut tracks = Vec::new();
+    let mut blocks = Vec::new();
+    let mut chapters = Vec::new();
+
+    let mut pos = 0u64;
+    while pos < file_len {
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("Seek Matroska segment: {e}"))?;
+        let Some(id) = stream_vint_id_reader(&mut reader, &mut pos, file_len)? else {
+            break;
+        };
+        let Some(sz) = stream_vint_size_reader(&mut reader, &mut pos, file_len)? else {
+            break;
+        };
+        let data_start = pos;
+        let end = sz
+            .map(|s| data_start.saturating_add(s).min(file_len))
+            .unwrap_or(file_len);
+        if id != 0x1853_8067 {
+            pos = end;
+            continue;
+        }
+        let mut child = data_start;
+        while child < end {
+            reader
+                .seek(SeekFrom::Start(child))
+                .map_err(|e| format!("Seek Matroska child: {e}"))?;
+            let Some(cid) = stream_vint_id_reader(&mut reader, &mut child, end)? else {
+                break;
+            };
+            let Some(csz) = stream_vint_size_reader(&mut reader, &mut child, end)? else {
+                break;
+            };
+            let cdata = child;
+            let cend = csz
+                .map(|s| cdata.saturating_add(s).min(end))
+                .unwrap_or(end);
+            match cid {
+                0x1549_A966 => {
+                    let info = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
+                    let mut ip = 0usize;
+                    while let Some((iid, ai)) = read_vint_id_slice(&info, ip) {
+                        let Some((isz, idata)) = read_vint_size_slice(&info, ai) else {
+                            break;
+                        };
+                        let iend = isz
+                            .map(|s| idata.saturating_add(s as usize).min(info.len()))
+                            .unwrap_or(info.len());
+                        match iid {
+                            0x2AD7_B1 => {
+                                timestamp_scale = read_ebml_uint_slice(&info[idata..iend]).max(1)
+                            }
+                            0x4489 => duration_raw = read_ebml_f64_slice(&info[idata..iend]),
+                            _ => {}
+                        }
+                        ip = iend;
+                    }
+                }
+                0x1654_AE6B => {
+                    let track_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
+                    tracks = parse_mkv_track_entries(&track_bytes);
+                }
+                0x1F43_B675 => {
+                    let mut cp = cdata;
+                    let mut cluster_ts_ms = 0u64;
+                    while cp < cend {
+                        reader
+                            .seek(SeekFrom::Start(cp))
+                            .map_err(|e| format!("Seek Matroska cluster child: {e}"))?;
+                        let Some(bid) = stream_vint_id_reader(&mut reader, &mut cp, cend)? else {
+                            break;
+                        };
+                        let Some(bsz) = stream_vint_size_reader(&mut reader, &mut cp, cend)? else {
+                            break;
+                        };
+                        let bdata = cp;
+                        let bend = bsz
+                            .map(|s| bdata.saturating_add(s).min(cend))
+                            .unwrap_or(cend);
+                        match bid {
+                            0xE7 => {
+                                let ts_bytes = read_small_slice(&mut reader, bdata, bend, 16)?;
+                                let raw_ts = read_ebml_uint_slice(&ts_bytes);
+                                cluster_ts_ms = (raw_ts.saturating_mul(timestamp_scale)) / 1_000_000;
+                            }
+                            0xA3 | 0xA1 => {
+                                if let Some(span) = index_mkv_block_header(
+                                    &mut reader,
+                                    bdata,
+                                    bend,
+                                    cluster_ts_ms,
+                                    timestamp_scale,
+                                )? {
+                                    blocks.push(span);
+                                }
+                            }
+                            0xA0 => {
+                                let mut gp = bdata;
+                                let mut span_opt: Option<MkvBlockSpan> = None;
+                                let mut dur_ms: Option<u64> = None;
+                                while gp < bend {
+                                    reader
+                                        .seek(SeekFrom::Start(gp))
+                                        .map_err(|e| format!("Seek Matroska block group: {e}"))?;
+                                    let Some(gid) = stream_vint_id_reader(&mut reader, &mut gp, bend)?
+                                    else {
+                                        break;
+                                    };
+                                    let Some(gsz) = stream_vint_size_reader(&mut reader, &mut gp, bend)?
+                                    else {
+                                        break;
+                                    };
+                                    let gdata = gp;
+                                    let gend = gsz
+                                        .map(|s| gdata.saturating_add(s).min(bend))
+                                        .unwrap_or(bend);
+                                    if gid == 0xA1 {
+                                        span_opt = index_mkv_block_header(
+                                            &mut reader,
+                                            gdata,
+                                            gend,
+                                            cluster_ts_ms,
+                                            timestamp_scale,
+                                        )?;
+                                    } else if gid == 0x9B {
+                                        let dur_bytes =
+                                            read_small_slice(&mut reader, gdata, gend, 16)?;
+                                        let raw_d = read_ebml_uint_slice(&dur_bytes);
+                                        dur_ms =
+                                            Some(raw_d.saturating_mul(timestamp_scale) / 1_000_000);
+                                    }
+                                    gp = gend;
+                                }
+                                if let Some(mut span) = span_opt {
+                                    span.duration_ms = dur_ms;
+                                    blocks.push(span);
+                                }
+                            }
+                            _ => {}
+                        }
+                        cp = bend;
+                    }
+                }
+                0x1043_A770 => {
+                    let chap_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
+                    chapters = parse_mkv_chapters(&chap_bytes);
+                }
+                _ => {}
+            }
+            child = cend;
+        }
+        break;
+    }
+
+    let duration_ms = if duration_raw > 0.0 {
+        (duration_raw * timestamp_scale as f64 / 1_000_000.0).round() as u64
+    } else {
+        blocks.iter().map(|b| b.pts_ms).max().unwrap_or(0)
+    };
+    Ok(MkvStreamIndex {
+        tracks,
+        blocks,
+        chapters,
+        duration_ms,
+    })
+}
+
+fn psi_sections(buffer: &mut Vec<u8>, data: &[u8], result: &mut Vec<Vec<u8>>) -> R<()> {
+    buffer.extend_from_slice(data);
+    let mut pos = 0usize;
+    while pos < buffer.len() {
+        if buffer[pos] == 0xFF {
+            pos = buffer.len();
+            break;
+        }
+        let section = &buffer[pos..];
+        if section.len() < 3 {
+            break;
+        }
+        let length = (usize::from(section[1] & 0x0F) << 8) | usize::from(section[2]);
+        if !(4..=1021).contains(&length) {
+            return Err("Invalid program table section length".into());
+        }
+        let total = 3 + length;
+        if section.len() < total {
+            break;
+        }
+        result.push(section[..total].to_vec());
+        pos += total;
+    }
+    buffer.drain(..pos);
+    Ok(())
+}
+
+fn psi_table_packet(
+    pid: u16,
+    start: bool,
+    payload: &[u8],
+    buffers: &mut BTreeMap<u16, Vec<u8>>,
+) -> R<Vec<Vec<u8>>> {
+    let buffer = buffers.entry(pid).or_default();
+    let mut result = Vec::new();
+    if start {
+        let pointer = usize::from(*payload.first().ok_or("Missing program table pointer")?);
+        let body = payload
+            .get(1 + pointer..)
+            .ok_or("Invalid program table pointer")?;
+        if !buffer.is_empty() {
+            psi_sections(buffer, &payload[1..1 + pointer], &mut result)?;
+            if !buffer.is_empty() {
+                return Err("Incomplete program table section".into());
+            }
+        }
+        psi_sections(buffer, body, &mut result)?;
+    } else if !buffer.is_empty() {
+        psi_sections(buffer, payload, &mut result)?;
+    }
+    Ok(result)
+}
+
+fn parse_pmt_streams_checked(table: &[u8]) -> R<Vec<(u16, TsStreamKind, [u8; 3])>> {
+    let mut out = Vec::new();
+    if table.len() < 16 || table[0] != 2 || (table[5] & 1) == 0 {
+        return Ok(out);
+    }
+    let info_len = (usize::from(table[10] & 0x0F) << 8) | usize::from(table[11]);
+    let section_end = table.len() - 4;
+    let mut pos = 12 + info_len;
+    if pos > section_end {
+        return Err("Invalid transport program info length".into());
+    }
+    while pos + 5 <= section_end {
+        let stype = table[pos];
+        let pid = (u16::from(table[pos + 1] & 0x1F) << 8) | u16::from(table[pos + 2]);
+        let dlen = (usize::from(table[pos + 3] & 0x0F) << 8) | usize::from(table[pos + 4]);
+        let end = pos + 5 + dlen;
+        if end > section_end {
+            return Err("Invalid transport descriptor length".into());
+        }
+        let mut kind = match stype {
+            0x01 | 0x02 => Some(TsStreamKind::Mpeg2),
+            0x1B => Some(TsStreamKind::H264),
+            0x24 => Some(TsStreamKind::Hevc),
+            0xEA => Some(TsStreamKind::Vc1),
+            0x03 | 0x04 => Some(TsStreamKind::MpegAudio),
+            0x0F | 0x11 => Some(TsStreamKind::Aac),
+            0x80 => Some(TsStreamKind::Lpcm),
+            0x81 => Some(TsStreamKind::Ac3),
+            0x82 | 0x85 | 0x86 => Some(TsStreamKind::Dts),
+            0x83 => Some(TsStreamKind::TrueHd),
+            0x84 | 0x87 => Some(TsStreamKind::Eac3),
+            0x90 => Some(TsStreamKind::Pgs),
+            _ => None,
+        };
+        let mut lang = *b"und";
+        let mut d = pos + 5;
+        while d + 2 <= end {
+            let next = d + 2 + usize::from(table[d + 1]);
+            if next > end {
+                return Err("Invalid transport descriptor".into());
+            }
+            if table[d] == 0x0A && next >= d + 5 {
+                lang.copy_from_slice(&table[d + 2..d + 5]);
+            }
+            if stype == 0x06 && matches!(table[d], 0x6A | 0x81) {
+                kind = Some(TsStreamKind::Ac3);
+            }
+            d = next;
+        }
+        if let Some(k) = kind {
+            out.push((pid, k, lang));
+        }
+        pos = end;
+    }
+    Ok(out)
+}
+
+fn parse_pes_pts(pes: &[u8]) -> Option<u64> {
+    if pes.len() < 14 || pes[..3] != [0, 0, 1] {
+        return None;
+    }
+    let flags2 = pes[7];
+    let hdr_len = pes[8] as usize;
+    if (flags2 & 0x80) != 0 && hdr_len >= 5 {
+        let p = &pes[9..14];
+        let v = ((u64::from(p[0] & 0x0E)) << 29)
+            | (u64::from(p[1]) << 22)
+            | ((u64::from(p[2] & 0xFE)) << 14)
+            | (u64::from(p[3]) << 7)
+            | (u64::from(p[4]) >> 1);
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn parse_pes_pts_and_payload_strict(pes: &[u8]) -> R<(Option<u64>, &[u8])> {
+    if pes.len() < 9 || pes[..3] != [0, 0, 1] {
+        return Err("Invalid transport subtitle PES header".into());
+    }
+    let flags2 = pes[7];
+    let hdr_len = usize::from(pes[8]);
+    let payload_start = 9 + hdr_len;
+    let pes_len = usize::from(u16::from_be_bytes([pes[4], pes[5]]));
+    let end = if pes_len == 0 {
+        pes.len()
+    } else {
+        6 + pes_len
+    };
+    if end > pes.len() || payload_start > end {
+        return Err("Truncated transport subtitle PES packet".into());
+    }
+    let pts = if (flags2 & 0x80) != 0 {
+        if hdr_len < 5 || payload_start < 14 {
+            return Err("Truncated transport subtitle PES PTS".into());
+        }
+        let p = &pes[9..14];
+        let v = ((u64::from(p[0] & 0x0E)) << 29)
+            | (u64::from(p[1]) << 22)
+            | ((u64::from(p[2] & 0xFE)) << 14)
+            | (u64::from(p[3]) << 7)
+            | (u64::from(p[4]) >> 1);
+        Some(v)
+    } else {
+        None
+    };
+    Ok((pts, &pes[payload_start..end]))
+}
+
+/// Extract all HDMV PGS (`0x90`, `S_HDMV/PGS`) subtitle streams and their
+/// Display Sets (aligned to the stream's earliest PTS) from an MPEG-TS / `.m2ts`
+/// transport stream.
+pub fn read_transport_subtitles(path: &Path) -> R<Vec<(MkvDemuxTrack, Vec<MkvBlock>)>> {
+    let total_bytes = std::fs::metadata(path)
+        .map_err(|e| format!("Stat {}: {e}", path.display()))?
+        .len();
+    if total_bytes < 188 * 3 {
+        return Err("Invalid MPEG transport packet sync".into());
+    }
+    let mut head_file = File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?;
+    let head_len = (total_bytes as usize).min(192 * 3);
+    let mut head_buf = vec![0u8; head_len];
+    head_file
+        .read_exact(&mut head_buf)
+        .map_err(|e| format!("Read transport header: {e}"))?;
+    drop(head_file);
+
+    let (pkt_size, pkt_prefix) = super::transport::packet_layout(&head_buf)
+        .ok_or("Invalid MPEG transport packet sync")?;
+    if total_bytes % (pkt_size as u64) != 0 {
+        return Err("Incomplete transport packet".into());
+    }
+
+    // Pass 1: stream the entire transport file (no 8 MiB prefix cap) and
+    // reassemble multi-packet PSI PAT/PMT sections with continuation support.
+    let mut pmt_pids: std::collections::BTreeSet<u16> = std::collections::BTreeSet::new();
+    let mut psi_buffers: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut discovered: BTreeMap<u16, (TsStreamKind, [u8; 3])> = BTreeMap::new();
+    let mut pes_heads: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut first_pts_by_pid: BTreeMap<u16, u64> = BTreeMap::new();
+
+    let mut scan_reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?,
+    );
+    let mut chunk = vec![0u8; pkt_size * 20_000];
+    loop {
+        let mut filled = 0usize;
+        while filled < chunk.len() {
+            let n = scan_reader
+                .read(&mut chunk[filled..])
+                .map_err(|e| format!("Read transport stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        if filled % pkt_size != 0 {
+            return Err("Incomplete transport packet".into());
+        }
+        for pkt in chunk[..filled].chunks_exact(pkt_size) {
+            let p = &pkt[pkt_prefix..pkt_prefix + 188];
+            if p[0] != 0x47 {
+                return Err("Lost transport packet sync".into());
+            }
+            if (p[1] & 0x80) != 0 {
+                return Err("Transport packet has a transmission error".into());
+            }
+            let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+            let start = (p[1] & 0x40) != 0;
+            let ctrl = (p[3] >> 4) & 3;
+            if ctrl == 0 {
+                return Err("Invalid transport adaptation control".into());
+            }
+            if (ctrl & 2) != 0 && p[4] != 0 && (p[5] & 0x80) != 0 {
+                psi_buffers.remove(&pid);
+                pes_heads.remove(&pid);
+            }
+            if (ctrl & 1) == 0 {
+                continue;
+            }
+            let off = if (ctrl & 2) != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            let payload = p
+                .get(off..)
+                .ok_or("Invalid transport adaptation length")?;
+            if payload.is_empty() || pid == 0x1FFF {
+                continue;
+            }
+            if pid == 0 {
+                for sec in psi_table_packet(pid, start, payload, &mut psi_buffers)? {
+                    if sec[0] == 0 && sec.len() >= 12 && (sec[5] & 1) != 0 {
+                        for entry in sec[8..sec.len() - 4].chunks_exact(4) {
+                            if u16::from_be_bytes([entry[0], entry[1]]) != 0 {
+                                let pmt =
+                                    (u16::from(entry[2] & 0x1F) << 8) | u16::from(entry[3]);
+                                pmt_pids.insert(pmt);
+                            }
+                        }
+                    }
+                }
+            } else if pmt_pids.contains(&pid) {
+                for sec in psi_table_packet(pid, start, payload, &mut psi_buffers)? {
+                    for (spid, kind, lang) in parse_pmt_streams_checked(&sec)? {
+                        discovered.entry(spid).or_insert((kind, lang));
+                    }
+                }
+            } else if start {
+                if let Some(prev) = pes_heads.remove(&pid) {
+                    if let Some(t) = parse_pes_pts(&prev) {
+                        first_pts_by_pid
+                            .entry(pid)
+                            .and_modify(|cur| *cur = (*cur).min(t))
+                            .or_insert(t);
+                    }
+                }
+                let take = payload.len().min(32);
+                pes_heads.insert(pid, payload[..take].to_vec());
+            } else if let Some(buf) = pes_heads.get_mut(&pid) {
+                if buf.len() < 32 {
+                    let take = (32 - buf.len()).min(payload.len());
+                    buf.extend_from_slice(&payload[..take]);
+                }
+            }
+        }
+    }
+    for (pid, prev) in pes_heads {
+        if let Some(t) = parse_pes_pts(&prev) {
+            first_pts_by_pid
+                .entry(pid)
+                .and_modify(|cur| *cur = (*cur).min(t))
+                .or_insert(t);
+        }
+    }
+    if discovered.is_empty()
+        && psi_buffers
+            .iter()
+            .any(|(pid, buf)| (*pid == 0 || pmt_pids.contains(pid)) && !buf.is_empty())
+    {
+        return Err("Incomplete program table section".into());
+    }
+
+    let first_pts_90k = discovered
+        .keys()
+        .filter_map(|pid| first_pts_by_pid.get(pid).copied())
+        .min();
+
+    let sub_pids: BTreeMap<u16, [u8; 3]> = discovered
+        .iter()
+        .filter(|(_, (kind, _))| kind.is_subtitle())
+        .map(|(&pid, &(_, lang))| (pid, lang))
+        .collect();
+    if sub_pids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let origin_90k = first_pts_90k.unwrap_or(0);
+    let mut reader = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(path).map_err(|e| format!("Open {}: {e}", path.display()))?,
+    );
+    let mut pending: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut continuity: BTreeMap<u16, u8> = BTreeMap::new();
+    let mut assemblers: BTreeMap<u16, crate::pgs_subtitles::PgsAssembler> = BTreeMap::new();
+    let mut last_pts_ms: BTreeMap<u16, u64> = BTreeMap::new();
+
+    let flush_sub = |pid: u16,
+                     pes: &[u8],
+                     assemblers: &mut BTreeMap<u16, crate::pgs_subtitles::PgsAssembler>,
+                     last_pts_ms: &mut BTreeMap<u16, u64>|
+     -> R<()> {
+        let (pts_opt, payload) = parse_pes_pts_and_payload_strict(pes)?;
+        let pts_ms = match pts_opt {
+            Some(p) => p.saturating_sub(origin_90k) / 90,
+            None => *last_pts_ms.get(&pid).unwrap_or(&0),
+        };
+        last_pts_ms.insert(pid, pts_ms);
+        if !payload.is_empty() {
+            assemblers
+                .entry(pid)
+                .or_default()
+                .push_pes_payload_checked(pts_ms, payload)?;
+        }
+        Ok(())
+    };
+
+    loop {
+        let mut filled = 0usize;
+        while filled < chunk.len() {
+            let n = reader
+                .read(&mut chunk[filled..])
+                .map_err(|e| format!("Read transport stream: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        if filled % pkt_size != 0 {
+            return Err("Incomplete transport packet".into());
+        }
+        for pkt in chunk[..filled].chunks_exact(pkt_size) {
+            let p = &pkt[pkt_prefix..pkt_prefix + 188];
+            let pid = (u16::from(p[1] & 0x1F) << 8) | u16::from(p[2]);
+            if !sub_pids.contains_key(&pid) {
+                continue;
+            }
+            let start = (p[1] & 0x40) != 0;
+            let ctrl = (p[3] >> 4) & 3;
+            if (ctrl & 2) != 0 && p[4] != 0 && (p[5] & 0x80) != 0 {
+                continuity.remove(&pid);
+                pending.remove(&pid);
+            }
+            if (ctrl & 1) == 0 {
+                continue;
+            }
+            let off = if (ctrl & 2) != 0 {
+                5 + usize::from(p[4])
+            } else {
+                4
+            };
+            let payload = p
+                .get(off..)
+                .ok_or("Invalid transport adaptation length")?;
+            if payload.is_empty() {
+                continue;
+            }
+            let counter = p[3] & 0x0F;
+            if let Some(old) = continuity.insert(pid, counter) {
+                if counter != (old + 1) & 0x0F {
+                    return Err(format!("Transport packet loss on subtitle stream {pid}"));
+                }
+            }
+            if start {
+                if let Some(prev) = pending.remove(&pid) {
+                    flush_sub(pid, &prev, &mut assemblers, &mut last_pts_ms)?;
+                }
+                pending.insert(pid, payload.to_vec());
+            } else if let Some(buf) = pending.get_mut(&pid) {
+                buf.extend_from_slice(payload);
+            }
+        }
+    }
+    for (pid, prev) in pending {
+        flush_sub(pid, &prev, &mut assemblers, &mut last_pts_ms)?;
+    }
+
+    let mut out = Vec::new();
+    for (idx, (&pid, &language)) in sub_pids.iter().enumerate() {
+        let track_number = idx as u64 + 1;
+        let sets = match assemblers.remove(&pid) {
+            Some(a) => a.finish_checked()?,
+            None => Vec::new(),
+        };
+        if sets.is_empty() {
+            continue;
+        }
+        let blocks = sets
+            .into_iter()
+            .map(|ds| MkvBlock {
+                track_number,
+                pts_ms: ds.pts_ms,
+                duration_ms: None,
+                keyframe: true,
+                data: ds.raw_segments,
+            })
+            .collect();
+        out.push((
+            MkvDemuxTrack {
+                track_number,
+                track_type: 17,
+                codec_id: "S_HDMV/PGS".into(),
+                codec_private: Vec::new(),
+                language,
+                name: "Blu-ray PGS".into(),
+                default_duration_ns: 0,
+                width: 0,
+                height: 0,
+                sample_rate: 0,
+                channels: 0,
+                bit_depth: 0,
+            },
+            blocks,
+        ));
+    }
+    Ok(out)
 }
 
 /// Losslessly remuxes a Matroska (`.mkv`) file holding H.264 video + AC-3/AAC
@@ -4705,6 +5552,236 @@ mod playback_tests {
         ebml.extend_from_slice(b"XXXXYYYZZZZZ");
         let (_, _, _, frames) = parse_block_frames(&ebml).unwrap();
         assert_eq!(frames, vec![&b"XXXX"[..], &b"YYY"[..], &b"ZZZZZ"[..]]);
+    }
+
+    fn test_make_pes(stream_id: u8, pts_90k: u64, body: &[u8]) -> Vec<u8> {
+        let mut pes = Vec::with_capacity(14 + body.len());
+        pes.extend_from_slice(&[0, 0, 1, stream_id, 0, 0, 0x80, 0x80, 5]);
+        pes.push(0x21 | (((pts_90k >> 30) as u8 & 0x07) << 1));
+        pes.push((pts_90k >> 22) as u8);
+        pes.push(0x01 | (((pts_90k >> 15) as u8 & 0x7F) << 1));
+        pes.push((pts_90k >> 7) as u8);
+        pes.push(0x01 | (((pts_90k as u8) & 0x7F) << 1));
+        pes.extend_from_slice(body);
+        pes
+    }
+
+    fn test_pgs_ds(tag: u8) -> Vec<u8> {
+        let pcs = vec![
+            0x00, 0x40, 0x00, 0x30, 0x10, 0x00, tag, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x10, 0x00, 0x10,
+        ];
+        let mut ds = Vec::new();
+        ds.push(0x16);
+        ds.extend_from_slice(&(pcs.len() as u16).to_be_bytes());
+        ds.extend_from_slice(&pcs);
+        ds.extend_from_slice(&[0x80, 0x00, 0x00]);
+        ds
+    }
+
+    fn test_emit_ts(stream: &mut Vec<u8>, cc: &mut [u8; 4096], pid: u16, payload: &[u8]) {
+        for (i, chunk) in payload.chunks(184).enumerate() {
+            let mut p = [0xFFu8; 188];
+            p[0] = 0x47;
+            p[1] = ((pid >> 8) as u8 & 0x1F) | if i == 0 { 0x40 } else { 0 };
+            p[2] = pid as u8;
+            let c = cc[pid as usize] & 0x0F;
+            cc[pid as usize] = cc[pid as usize].wrapping_add(1);
+            let pad = 184 - chunk.len();
+            if pad == 0 {
+                p[3] = 0x10 | c;
+                p[4..].copy_from_slice(chunk);
+            } else {
+                p[3] = 0x30 | c;
+                p[4] = (pad - 1) as u8;
+                if pad > 1 {
+                    p[5] = 0;
+                }
+                p[188 - chunk.len()..].copy_from_slice(chunk);
+            }
+            stream.extend_from_slice(&p);
+        }
+    }
+
+    fn test_split_pmt_section(video_pid: u16, sub_pid: u16, lang: [u8; 3]) -> Vec<u8> {
+        // Build a valid PMT section > 210 bytes so it spans 2 TS packets (requiring continuation reassembly).
+        let mut prog_desc = Vec::new();
+        for _ in 0..8 {
+            // Private/registration descriptor tag 0x05, len 20
+            prog_desc.push(0x05);
+            prog_desc.push(20);
+            prog_desc.extend_from_slice(b"HDMV0123456789ABCDEF");
+        }
+        let info_len = prog_desc.len() as u16;
+        let mut sec = vec![
+            0x02,
+            0xB0,
+            0x00,
+            0x00,
+            0x01,
+            0xC1,
+            0x00,
+            0x00,
+            0xE0 | ((video_pid >> 8) as u8 & 0x1F),
+            video_pid as u8,
+            0xF0 | ((info_len >> 8) as u8 & 0x0F),
+            info_len as u8,
+        ];
+        sec.extend_from_slice(&prog_desc);
+        // MPEG-2 video stream
+        sec.extend_from_slice(&[
+            0x02,
+            0xE0 | ((video_pid >> 8) as u8 & 0x1F),
+            video_pid as u8,
+            0xF0,
+            0x00,
+        ]);
+        // HDMV PGS subtitle stream (0x90) with ISO 639 language descriptor
+        sec.extend_from_slice(&[
+            0x90,
+            0xE0 | ((sub_pid >> 8) as u8 & 0x1F),
+            sub_pid as u8,
+            0xF0,
+            0x06,
+            0x0A,
+            0x04,
+            lang[0],
+            lang[1],
+            lang[2],
+            0x00,
+        ]);
+        sec.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+        let slen = (sec.len() - 3) as u16;
+        sec[1] = 0xB0 | ((slen >> 8) as u8 & 0x0F);
+        sec[2] = slen as u8;
+        assert!(sec.len() > 200, "PMT section must span multiple TS packets");
+        sec
+    }
+
+    #[test]
+    fn transport_subtitles_discover_split_multi_packet_pmt_and_late_tables_past_8mib() {
+        let dir = std::env::temp_dir().join(format!(
+            "mkv-ts-late-split-psi-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("late_split.ts");
+
+        let mut stream = Vec::with_capacity(9 * 1024 * 1024);
+        let mut cc = [0u8; 4096];
+
+        // Emit > 8 MiB of leading null TS packets (PID 0x1FFF) so PAT & PMT appear past the old 8 MiB prefix cap.
+        let mut null_pkt = [0xFFu8; 188];
+        null_pkt[0] = 0x47;
+        null_pkt[1] = 0x1F;
+        null_pkt[2] = 0xFF;
+        null_pkt[3] = 0x10;
+        for _ in 0..46_000 {
+            stream.extend_from_slice(&null_pkt);
+        }
+        assert!(stream.len() > 8 * 1024 * 1024);
+
+        // Emit PAT split across two TS packets using a continuation packet + pointer_field.
+        let pat_sec = [
+            0x00, 0xB0, 13, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0, 0, 0, 0,
+        ];
+        // Packet 1: PUSI=1, pointer=0, first 10 bytes of PAT
+        let mut pat_p1 = vec![0x00];
+        pat_p1.extend_from_slice(&pat_sec[..10]);
+        test_emit_ts(&mut stream, &mut cc, 0, &pat_p1);
+        // Packet 2: PUSI=1, pointer=6 (finishing the remaining 6 bytes of PAT, followed by a fresh PAT)
+        let mut pat_p2 = vec![6u8];
+        pat_p2.extend_from_slice(&pat_sec[10..]);
+        pat_p2.extend_from_slice(&pat_sec);
+        test_emit_ts(&mut stream, &mut cc, 0, &pat_p2);
+
+        // Emit multi-packet split PMT (>200 bytes -> spans 2 TS packets with continuation packet).
+        let pmt_sec = test_split_pmt_section(0x0101, 0x0102, *b"eng");
+        let mut pmt_payload = vec![0u8];
+        pmt_payload.extend_from_slice(&pmt_sec);
+        test_emit_ts(&mut stream, &mut cc, 0x0100, &pmt_payload);
+
+        // Emit video PES at origin PTS 90_000 (1000ms) and PGS Display Set at +2500ms.
+        test_emit_ts(&mut stream, &mut cc, 0x0101, &test_make_pes(0xE0, 90_000, &[0, 0, 1, 0xB3, 0, 0, 0, 0]));
+        let ds = test_pgs_ds(7);
+        test_emit_ts(
+            &mut stream,
+            &mut cc,
+            0x0102,
+            &test_make_pes(0xBD, 90_000 + 2500 * 90, &ds),
+        );
+        std::fs::write(&path, &stream).unwrap();
+
+        let subs = read_transport_subtitles(&path)
+            .expect("split multi-packet PSI and late tables past 8 MiB must succeed");
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0].0.codec_id, "S_HDMV/PGS");
+        assert_eq!(subs[0].0.language, *b"eng");
+        assert_eq!(subs[0].1.len(), 1);
+        assert_eq!(subs[0].1[0].pts_ms, 2500);
+        assert_eq!(subs[0].1[0].data, ds);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transport_subtitles_surface_errors_on_corrupt_pgs_and_pes() {
+        let dir = std::env::temp_dir().join(format!(
+            "mkv-ts-corrupt-pgs-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_ts_with_sub_pes = |name: &str, sub_pes: &[u8]| -> std::path::PathBuf {
+            let p = dir.join(name);
+            let mut stream = Vec::new();
+            let mut cc = [0u8; 4096];
+            test_emit_ts(
+                &mut stream,
+                &mut cc,
+                0,
+                &[0, 0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE1, 0, 0, 0, 0, 0],
+            );
+            let mut pmt = vec![0u8];
+            pmt.extend_from_slice(&test_split_pmt_section(0x0101, 0x0102, *b"eng"));
+            test_emit_ts(&mut stream, &mut cc, 0x0100, &pmt);
+            test_emit_ts(&mut stream, &mut cc, 0x0101, &test_make_pes(0xE0, 90_000, &[0, 0, 1, 0xB3, 0, 0, 0, 0]));
+            test_emit_ts(&mut stream, &mut cc, 0x0102, sub_pes);
+            std::fs::write(&p, &stream).unwrap();
+            p
+        };
+
+        // 1. Truncated PGS segment (declared length 40 bytes, only 4 bytes present)
+        let trunc_pgs = test_make_pes(0xBD, 90_000, &[0x16, 0x00, 0x28, 0x00, 0x40, 0x00, 0x30]);
+        let err1 = read_transport_subtitles(&write_ts_with_sub_pes("trunc_pgs.ts", &trunc_pgs))
+            .expect_err("truncated PGS segment must surface error");
+        assert!(err1.contains("Truncated PGS"), "{err1}");
+
+        // 2. Invalid PGS segment type 0xFF
+        let bad_seg = test_make_pes(0xBD, 90_000, &[0xFF, 0x00, 0x00]);
+        let err2 = read_transport_subtitles(&write_ts_with_sub_pes("bad_seg.ts", &bad_seg))
+            .expect_err("invalid PGS segment type must surface error");
+        assert!(err2.contains("Invalid PGS"), "{err2}");
+
+        // 3. Unclosed PGS Display Set (valid PCS without END 0x80)
+        let pcs_only = test_make_pes(
+            0xBD,
+            90_000,
+            &[0x16, 0x00, 0x0B, 0x00, 0x40, 0x00, 0x30, 0x10, 0x00, 0x01, 0x80, 0x00, 0x00, 0x00],
+        );
+        let err3 = read_transport_subtitles(&write_ts_with_sub_pes("unclosed_ds.ts", &pcs_only))
+            .expect_err("unclosed PGS Display Set must surface error");
+        assert!(err3.contains("Incomplete PGS"), "{err3}");
+
+        // 4. Corrupt subtitle PES header
+        let bad_pes = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x00, 0x80, 0x00, 0x00];
+        let err4 = read_transport_subtitles(&write_ts_with_sub_pes("bad_pes.ts", &bad_pes))
+            .expect_err("corrupt subtitle PES header must surface error");
+        assert!(err4.contains("PES"), "{err4}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -70,6 +70,10 @@ mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
+mod ad_breaks;
+#[cfg(test)]
+#[path = "../tests/support/recorded_break.rs"]
+mod recorded_break;
 mod scene_cut;
 mod scene_qc;
 mod smart_crop;
@@ -143,6 +147,7 @@ mod jpeg_sequence;
 mod qoi_sequence;
 mod bmp_sequence;
 mod psd_sequence;
+mod farbfeld_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;
