@@ -1127,6 +1127,77 @@ fn served_rpc_executes_and_isolates_scoped_failures() {
 }
 
 #[test]
+fn extreme_max_blur_succeeds_over_cli_and_served_rpc_without_cap_or_stall() {
+    let home = ScratchDir::new("extreme-max-blur");
+    let (w, h) = (48usize, 48usize);
+    let rgba = make_checker_rgba8(w, h, 4);
+    let src = home.join("scene.png");
+    fs::write(&src, encode_rgba8_png_bytes(w, h, &rgba)).unwrap();
+
+    let server = ServeHarness::start(&home);
+
+    for (tag, max_blur) in [("1e10", 1e10f64), ("1e300", 1e300f64)] {
+        let cli_out = home.join(format!("cli_{tag}.png"));
+        let rpc_out = home.join(format!("rpc_{tag}.png"));
+        let req_cli = json!({
+            "source": src,
+            "output": cli_out,
+            "position": 0.5,
+            "angle": 0.0,
+            "focus_width": 0.25,
+            "transition_width": 0.15,
+            "max_blur": max_blur,
+            "saturation": 1.0,
+            "contrast": 1.0,
+            "workers": 2
+        });
+        let req_rpc = json!({
+            "source": src,
+            "output": rpc_out,
+            "position": 0.5,
+            "angle": 0.0,
+            "focus_width": 0.25,
+            "transition_width": 0.15,
+            "max_blur": max_blur,
+            "saturation": 1.0,
+            "contrast": 1.0,
+            "workers": 2
+        });
+
+        let cli_res = cli_ok(&home, &req_cli);
+        let rpc_res = server.call_ok(req_rpc);
+        assert_eq!(cli_res["width"], json!(w));
+        assert_eq!(cli_res["height"], json!(h));
+        assert_eq!(cli_res["tilt_shift"]["max_blur"], json!(max_blur));
+        assert_eq!(rpc_res["tilt_shift"]["max_blur"], json!(max_blur));
+
+        let cli_bytes = fs::read(&cli_out).unwrap();
+        let rpc_bytes = fs::read(&rpc_out).unwrap();
+        assert_eq!(
+            cli_bytes, rpc_bytes,
+            "CLI and served RPC must match byte-for-byte for max_blur={tag}"
+        );
+
+        let dec = decode_png(&cli_bytes).unwrap();
+        assert_eq!((dec.width, dec.height), (w, h));
+        assert_eq!(dec.components.len(), 4);
+        let center_var = row_variance_i64(&dec.components[0].samples, w, h / 2);
+        let top_var = row_variance_i64(&dec.components[0].samples, w, 2);
+        assert!(
+            top_var < center_var * 0.1,
+            "outer band should blur strongly at max_blur={tag} ({top_var} vs {center_var})"
+        );
+        for i in 0..(w * h) {
+            assert_eq!(
+                dec.components[3].samples[i] as u8,
+                rgba[i * 4 + 3],
+                "alpha mismatch at pixel {i} for max_blur={tag}"
+            );
+        }
+    }
+}
+
+#[test]
 fn operations_widget_declaration_publishes_tilt_shift_with_valid_digest() {
     let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
     let mut doc: Value = serde_json::from_str(raw).expect("operations.dzv3 parses as JSON");

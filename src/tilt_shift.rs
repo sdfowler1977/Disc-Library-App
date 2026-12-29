@@ -508,7 +508,10 @@ fn eval_track(
             }
             let u = (time_seconds - t0) / span;
             let f = easing.evaluate(u);
-            return v0 + (v1 - v0) * f;
+            if v0 == v1 {
+                return v0;
+            }
+            return v0 * (1.0 - f) + v1 * f;
         }
     }
     points[last].1
@@ -870,7 +873,7 @@ where
 
 /// Build strictly increasing blur radii from `0.0` to `max_blur`.
 fn blur_radius_schedule(max_blur: f64) -> Vec<f64> {
-    if max_blur <= 1e-6 {
+    if !max_blur.is_finite() || max_blur <= 1e-6 {
         return vec![0.0];
     }
     let mut radii = vec![0.0];
@@ -878,13 +881,68 @@ fn blur_radius_schedule(max_blur: f64) -> Vec<f64> {
     while r < max_blur - 1e-6 {
         radii.push(r);
         let next = (r * 1.35).max(r + 1.0);
-        if max_blur - next < 0.35 * (next - r) {
+        if !next.is_finite() || max_blur - next < 0.35 * (next - r) {
             break;
         }
         r = next;
     }
     radii.push(max_blur);
     radii
+}
+
+/// Build strictly increasing blur radii tailored to a `width x height` frame,
+/// avoiding thousands of redundant intermediate levels above the asymptotic
+/// clamped-blur convergence scale while preserving all finite `max_blur` values
+/// with no artificial cap.
+fn blur_radius_schedule_for_frame(
+    max_blur: f64,
+    width: usize,
+    height: usize,
+    min_local_r: Option<f64>,
+) -> Vec<f64> {
+    if !max_blur.is_finite() || max_blur <= 1e-6 {
+        return vec![0.0];
+    }
+    let max_dim = width.max(height).max(1) as f64;
+    // Above `1e6 * max_dim`, the clamped box blur differs from the infinite-radius
+    // limit by at most `0.5e-6` per pass (< 0.04 of a 16-bit code value).
+    let r_sat = max_dim * 1_000_000.0;
+    if max_blur <= r_sat {
+        return blur_radius_schedule(max_blur);
+    }
+    let Some(min_r) = min_local_r else {
+        return vec![0.0];
+    };
+    if min_r >= r_sat {
+        return vec![0.0, r_sat, max_blur];
+    }
+    let mut radii = vec![0.0];
+    let mut r = if min_r > 1.35 {
+        (min_r / 1.35).min(r_sat)
+    } else {
+        1.0f64.min(r_sat)
+    };
+    while r < r_sat - 1e-6 {
+        radii.push(r);
+        let next = (r * 1.35).max(r + 1.0);
+        if !next.is_finite() || r_sat - next < 0.35 * (next - r) {
+            break;
+        }
+        r = next;
+    }
+    radii.push(r_sat);
+    radii.push(max_blur);
+    radii
+}
+
+/// Overflow-free incremental Gaussian standard deviation `sqrt(s_curr^2 - s_prev^2)`.
+#[inline]
+fn delta_gaussian_sigma(s_prev: f64, s_curr: f64) -> f64 {
+    if !s_curr.is_finite() || s_curr <= s_prev || s_curr <= 0.0 {
+        return 0.0;
+    }
+    let ratio = (s_prev / s_curr).clamp(0.0, 1.0);
+    s_curr * (1.0 - ratio * ratio).max(0.0).sqrt()
 }
 
 /// Normalized 1D symmetric Gaussian kernel for standard deviation `sigma`.
@@ -903,23 +961,89 @@ fn gaussian_kernel_1d(sigma: f64) -> Vec<f32> {
     kernel.into_iter().map(|w| (w * inv_sum) as f32).collect()
 }
 
-/// Kovesi exact-sigma 3-pass symmetric box blur radii.
-fn box_blur_radii_for_sigma(sigma: f64) -> [usize; 3] {
-    let ideal = ((12.0 * sigma * sigma / 3.0) + 1.0).sqrt();
-    let mut wl = ideal.floor() as usize;
+/// Radius for one pass of the Kovesi 3-pass separable box blur.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BoxRadius {
+    /// Exact integer radius representable in `usize`.
+    Exact(usize),
+    /// Finite radius exceeding `usize::MAX`.
+    Huge(f64),
+}
+
+impl BoxRadius {
+    #[inline]
+    fn is_zero(self) -> bool {
+        matches!(self, BoxRadius::Exact(0))
+    }
+
+    /// Return `Some(r)` only when `r < dim - 1` so the sliding window operates
+    /// strictly within the finite buffer dimensions; otherwise callers use the
+    /// O(dim) clamped full-span formula with `self.as_f64()`.
+    #[inline]
+    fn sliding_within(self, dim: usize) -> Option<usize> {
+        match self {
+            BoxRadius::Exact(r) if r < dim.saturating_sub(1) => Some(r),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn as_f64(self) -> f64 {
+        match self {
+            BoxRadius::Exact(r) => r as f64,
+            BoxRadius::Huge(r) => r,
+        }
+    }
+}
+
+/// Kovesi exact-sigma 3-pass symmetric box blur radii with checked arithmetic
+/// across all finite `sigma > 0.0` (up to `f64::MAX`).
+fn box_blur_radii_for_sigma(sigma: f64) -> [BoxRadius; 3] {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return [BoxRadius::Exact(0); 3];
+    }
+    const MAX_EXACT_SIGMA: f64 = (usize::MAX / 4) as f64;
+    if sigma >= MAX_EXACT_SIGMA {
+        return [BoxRadius::Huge(sigma); 3];
+    }
+    let ideal = (2.0 * sigma).hypot(1.0);
+    let wl_floor = ideal.floor();
+    if !wl_floor.is_finite() || wl_floor >= (usize::MAX - 2) as f64 {
+        return [BoxRadius::Huge(sigma); 3];
+    }
+    let mut wl = wl_floor as usize;
     if wl % 2 == 0 {
         wl = wl.saturating_sub(1);
     }
     wl = wl.max(1);
-    let wu = wl + 2;
-    let m_ideal =
-        (12.0 * sigma * sigma - 3.0 * (wl * wl) as f64 - 12.0 * wl as f64 - 9.0)
-            / (-4.0 * wl as f64 - 4.0);
+    let Some(wu) = wl.checked_add(2) else {
+        return [BoxRadius::Huge(sigma); 3];
+    };
+
+    // Algebraically equivalent to Kovesi's `(12*sigma^2 - 3*wl^2 - 12*wl - 9) / (-4*wl - 4)`:
+    // use checked `wl * wl` while exact in IEEE-754 integers, and the factored
+    // `0.75 * (wu - ideal) * ((wu + ideal) / (wl + 1))` identity otherwise so
+    // neither integer nor floating-point squaring can overflow.
+    let m_ideal = if let Some(wl_sq) = wl.checked_mul(wl) {
+        if (wl_sq as u128) <= (1u128 << 52) && (12.0 * sigma * sigma).is_finite() {
+            (12.0 * sigma * sigma - 3.0 * (wl_sq as f64) - 12.0 * (wl as f64) - 9.0)
+                / (-4.0 * (wl as f64) - 4.0)
+        } else {
+            let wl_f = wl as f64;
+            let wu_f = wu as f64;
+            0.75 * (wu_f - ideal) * ((wu_f + ideal) / (wl_f + 1.0))
+        }
+    } else {
+        let wl_f = wl as f64;
+        let wu_f = wu as f64;
+        0.75 * (wu_f - ideal) * ((wu_f + ideal) / (wl_f + 1.0))
+    };
+
     let m = m_ideal.round().clamp(0.0, 3.0) as usize;
-    let mut radii = [0usize; 3];
+    let mut radii = [BoxRadius::Exact(0); 3];
     for (idx, slot) in radii.iter_mut().enumerate() {
         let w = if idx < m { wl } else { wu };
-        *slot = w / 2;
+        *slot = BoxRadius::Exact(w / 2);
     }
     radii
 }
@@ -935,7 +1059,7 @@ fn separable_gaussian_rgba(
     sigma: f64,
     workers: usize,
 ) -> R<()> {
-    if sigma <= 1e-5 {
+    if !sigma.is_finite() || sigma <= 1e-5 {
         dst.copy_from_slice(src);
         return Ok(());
     }
@@ -996,94 +1120,238 @@ fn separable_gaussian_rgba(
         return Ok(());
     }
 
-    // Large sigma: O(1)-per-pixel Kovesi 3-pass separable sliding-window box blur.
+    // Large sigma: O(1)-per-pixel Kovesi 3-pass separable box blur with
+    // O(min(radius, dim)) initialization (never proportional to radius).
     let box_radii = box_blur_radii_for_sigma(sigma);
     dst.copy_from_slice(src);
+    let max_x = width.saturating_sub(1);
+    let max_y = height.saturating_sub(1);
     for radius in box_radii {
-        if radius == 0 {
+        if radius.is_zero() {
             continue;
         }
-        let inv = 1.0f64 / (2 * radius + 1) as f64;
-        let max_x = width.saturating_sub(1) as isize;
-        let max_y = height.saturating_sub(1) as isize;
-        let r = radius as isize;
 
-        // Horizontal sliding window: dst -> temp
-        let src_ref: &[[f32; 4]] = dst;
-        parallel_row_bands(temp, width, height, workers, |start_row, out_band| {
-            let rows = out_band.len() / width;
-            for local_y in 0..rows {
-                let y = start_row + local_y;
-                let src_row = &src_ref[y * width..(y + 1) * width];
-                let dst_row = &mut out_band[local_y * width..(local_y + 1) * width];
-                let mut sum = [0.0f64; 4];
-                for k in -r..=r {
-                    let p = src_row[k.clamp(0, max_x) as usize];
-                    for ch in 0..4 {
-                        sum[ch] += f64::from(p[ch]);
-                    }
-                }
-                for x in 0..width {
-                    dst_row[x] = [
-                        (sum[0] * inv) as f32,
-                        (sum[1] * inv) as f32,
-                        (sum[2] * inv) as f32,
-                        (sum[3] * inv) as f32,
+        // Horizontal pass: dst -> temp
+        if let Some(r) = radius.sliding_within(width) {
+            let window_len = r
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .ok_or("Tilt-shift horizontal blur window overflows")?;
+            let inv = 1.0f64 / (window_len as f64);
+            let r_f = r as f64;
+            let src_ref: &[[f32; 4]] = dst;
+            parallel_row_bands(temp, width, height, workers, |start_row, out_band| {
+                let rows = out_band.len() / width;
+                for local_y in 0..rows {
+                    let y = start_row + local_y;
+                    let src_row = &src_ref[y * width..(y + 1) * width];
+                    let dst_row = &mut out_band[local_y * width..(local_y + 1) * width];
+                    let p0 = src_row[0];
+                    let mut sum = [
+                        f64::from(p0[0]) * r_f,
+                        f64::from(p0[1]) * r_f,
+                        f64::from(p0[2]) * r_f,
+                        f64::from(p0[3]) * r_f,
                     ];
-                    let ix = x as isize;
-                    let sub = src_row[(ix - r).clamp(0, max_x) as usize];
-                    let add = src_row[(ix + r + 1).clamp(0, max_x) as usize];
-                    for ch in 0..4 {
-                        sum[ch] += f64::from(add[ch]) - f64::from(sub[ch]);
-                    }
-                }
-            }
-        })?;
-
-        // Vertical pass: temp -> dst (row-band parallel with running column sums per band)
-        let temp_ref: &[[f32; 4]] = temp;
-        parallel_row_bands(dst, width, height, workers, |start_row, out_band| {
-            let rows = out_band.len() / width;
-            let mut col_sums = vec![[0.0f64; 4]; width];
-            let first_y = start_row as isize;
-            for k in -r..=r {
-                let sy = (first_y + k).clamp(0, max_y) as usize;
-                let row = &temp_ref[sy * width..(sy + 1) * width];
-                for x in 0..width {
-                    let p = row[x];
-                    for ch in 0..4 {
-                        col_sums[x][ch] += f64::from(p[ch]);
-                    }
-                }
-            }
-            for local_y in 0..rows {
-                let y = start_row + local_y;
-                let dst_row = &mut out_band[local_y * width..(local_y + 1) * width];
-                for x in 0..width {
-                    let s = col_sums[x];
-                    dst_row[x] = [
-                        (s[0] * inv) as f32,
-                        (s[1] * inv) as f32,
-                        (s[2] * inv) as f32,
-                        (s[3] * inv) as f32,
-                    ];
-                }
-                if local_y + 1 < rows {
-                    let iy = y as isize;
-                    let sub_row =
-                        &temp_ref[(iy - r).clamp(0, max_y) as usize * width..((iy - r).clamp(0, max_y) as usize + 1) * width];
-                    let add_row =
-                        &temp_ref[(iy + r + 1).clamp(0, max_y) as usize * width..((iy + r + 1).clamp(0, max_y) as usize + 1) * width];
-                    for x in 0..width {
-                        let sub = sub_row[x];
-                        let add = add_row[x];
+                    for p in &src_row[..=r] {
                         for ch in 0..4 {
-                            col_sums[x][ch] += f64::from(add[ch]) - f64::from(sub[ch]);
+                            sum[ch] += f64::from(p[ch]);
+                        }
+                    }
+                    for x in 0..width {
+                        dst_row[x] = [
+                            (sum[0] * inv) as f32,
+                            (sum[1] * inv) as f32,
+                            (sum[2] * inv) as f32,
+                            (sum[3] * inv) as f32,
+                        ];
+                        let sub = src_row[x.saturating_sub(r)];
+                        let add = src_row[x.saturating_add(r).saturating_add(1).min(max_x)];
+                        for ch in 0..4 {
+                            sum[ch] += f64::from(add[ch]) - f64::from(sub[ch]);
                         }
                     }
                 }
+            })?;
+        } else if width <= 1 {
+            temp.copy_from_slice(dst);
+        } else {
+            // Radius >= width - 1: every window covers the entire row plus
+            // exact closed-form left/right edge clamp multiplicities in O(width).
+            let r_f = radius.as_f64();
+            let inv_r = 1.0 / r_f;
+            let denom = 2.0 + inv_r;
+            let w_int = inv_r / denom;
+            let max_xf = max_x as f64;
+            let src_ref: &[[f32; 4]] = dst;
+            parallel_row_bands(temp, width, height, workers, |start_row, out_band| {
+                let rows = out_band.len() / width;
+                for local_y in 0..rows {
+                    let y = start_row + local_y;
+                    let src_row = &src_ref[y * width..(y + 1) * width];
+                    let dst_row = &mut out_band[local_y * width..(local_y + 1) * width];
+                    let mut total = [0.0f64; 4];
+                    for p in src_row {
+                        for ch in 0..4 {
+                            total[ch] += f64::from(p[ch]);
+                        }
+                    }
+                    let first = src_row[0];
+                    let last = src_row[max_x];
+                    for x in 0..width {
+                        let xf = x as f64;
+                        let w_left = (1.0 - xf * inv_r).max(0.0) / denom;
+                        let w_right = (1.0 + (xf - max_xf) * inv_r).max(0.0) / denom;
+                        dst_row[x] = [
+                            (w_left * f64::from(first[0])
+                                + w_int * total[0]
+                                + w_right * f64::from(last[0]))
+                                as f32,
+                            (w_left * f64::from(first[1])
+                                + w_int * total[1]
+                                + w_right * f64::from(last[1]))
+                                as f32,
+                            (w_left * f64::from(first[2])
+                                + w_int * total[2]
+                                + w_right * f64::from(last[2]))
+                                as f32,
+                            (w_left * f64::from(first[3])
+                                + w_int * total[3]
+                                + w_right * f64::from(last[3]))
+                                as f32,
+                        ];
+                    }
+                }
+            })?;
+        }
+
+        // Vertical pass: temp -> dst
+        if let Some(r) = radius.sliding_within(height) {
+            let window_len = r
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(1))
+                .ok_or("Tilt-shift vertical blur window overflows")?;
+            let inv = 1.0f64 / (window_len as f64);
+            let temp_ref: &[[f32; 4]] = temp;
+            parallel_row_bands(dst, width, height, workers, |start_row, out_band| {
+                let rows = out_band.len() / width;
+                let mut col_sums = vec![[0.0f64; 4]; width];
+                let top_pad = r.saturating_sub(start_row) as f64;
+                let lo = start_row.saturating_sub(r);
+                let hi = start_row.saturating_add(r).min(max_y);
+                let bot_pad = start_row.saturating_add(r).saturating_sub(max_y) as f64;
+                if top_pad > 0.0 {
+                    let first_row = &temp_ref[..width];
+                    for x in 0..width {
+                        let p = first_row[x];
+                        for ch in 0..4 {
+                            col_sums[x][ch] += f64::from(p[ch]) * top_pad;
+                        }
+                    }
+                }
+                for sy in lo..=hi {
+                    let row = &temp_ref[sy * width..(sy + 1) * width];
+                    for x in 0..width {
+                        let p = row[x];
+                        for ch in 0..4 {
+                            col_sums[x][ch] += f64::from(p[ch]);
+                        }
+                    }
+                }
+                if bot_pad > 0.0 {
+                    let last_row = &temp_ref[max_y * width..(max_y + 1) * width];
+                    for x in 0..width {
+                        let p = last_row[x];
+                        for ch in 0..4 {
+                            col_sums[x][ch] += f64::from(p[ch]) * bot_pad;
+                        }
+                    }
+                }
+                for local_y in 0..rows {
+                    let y = start_row + local_y;
+                    let dst_row = &mut out_band[local_y * width..(local_y + 1) * width];
+                    for x in 0..width {
+                        let s = col_sums[x];
+                        dst_row[x] = [
+                            (s[0] * inv) as f32,
+                            (s[1] * inv) as f32,
+                            (s[2] * inv) as f32,
+                            (s[3] * inv) as f32,
+                        ];
+                    }
+                    if local_y + 1 < rows {
+                        let sub_y = y.saturating_sub(r);
+                        let add_y = y.saturating_add(r).saturating_add(1).min(max_y);
+                        let sub_row = &temp_ref[sub_y * width..(sub_y + 1) * width];
+                        let add_row = &temp_ref[add_y * width..(add_y + 1) * width];
+                        for x in 0..width {
+                            let sub = sub_row[x];
+                            let add = add_row[x];
+                            for ch in 0..4 {
+                                col_sums[x][ch] += f64::from(add[ch]) - f64::from(sub[ch]);
+                            }
+                        }
+                    }
+                }
+            })?;
+        } else if height <= 1 {
+            dst.copy_from_slice(temp);
+        } else {
+            // Radius >= height - 1: every column window covers the full column
+            // plus exact closed-form top/bottom edge clamp multiplicities in O(height).
+            let r_f = radius.as_f64();
+            let inv_r = 1.0 / r_f;
+            let denom = 2.0 + inv_r;
+            let w_int = inv_r / denom;
+            let max_yf = max_y as f64;
+            let temp_ref: &[[f32; 4]] = temp;
+            let mut col_totals = vec![[0.0f64; 4]; width];
+            for y in 0..height {
+                let row = &temp_ref[y * width..(y + 1) * width];
+                for x in 0..width {
+                    let p = row[x];
+                    for ch in 0..4 {
+                        col_totals[x][ch] += f64::from(p[ch]);
+                    }
+                }
             }
-        })?;
+            let first_row = &temp_ref[..width];
+            let last_row = &temp_ref[max_y * width..(max_y + 1) * width];
+            let totals_ref: &[[f64; 4]] = &col_totals;
+            parallel_row_bands(dst, width, height, workers, |start_row, out_band| {
+                let rows = out_band.len() / width;
+                for local_y in 0..rows {
+                    let y = start_row + local_y;
+                    let yf = y as f64;
+                    let w_top = (1.0 - yf * inv_r).max(0.0) / denom;
+                    let w_bot = (1.0 + (yf - max_yf) * inv_r).max(0.0) / denom;
+                    let dst_row = &mut out_band[local_y * width..(local_y + 1) * width];
+                    for x in 0..width {
+                        let first = first_row[x];
+                        let last = last_row[x];
+                        let tot = totals_ref[x];
+                        dst_row[x] = [
+                            (w_top * f64::from(first[0])
+                                + w_int * tot[0]
+                                + w_bot * f64::from(last[0]))
+                                as f32,
+                            (w_top * f64::from(first[1])
+                                + w_int * tot[1]
+                                + w_bot * f64::from(last[1]))
+                                as f32,
+                            (w_top * f64::from(first[2])
+                                + w_int * tot[2]
+                                + w_bot * f64::from(last[2]))
+                                as f32,
+                            (w_top * f64::from(first[3])
+                                + w_int * tot[3]
+                                + w_bot * f64::from(last[3]))
+                                as f32,
+                        ];
+                    }
+                }
+            })?;
+        }
     }
     Ok(())
 }
@@ -1210,8 +1478,6 @@ fn execute_tilt_shift_f32(
         return Err("Tilt-shift pixel buffer is smaller than picture dimensions".into());
     }
     let workers = effective_workers(height, requested_workers, policy);
-    let radii = blur_radius_schedule(params.max_blur);
-    let levels = radii.len().saturating_sub(1);
 
     // Precompute per-pixel signed distance and blur weight into a compact buffer.
     let mut mask_buf = WorkBuffer::<[f32; 2]>::allocate(count, policy, "focus mask")?;
@@ -1245,19 +1511,34 @@ fn execute_tilt_shift_f32(
         },
     )?;
 
-    // Count focus/transition/max-blur coverage deterministically.
+    // Count focus/transition/max-blur coverage deterministically and track the
+    // smallest nonzero blur weight so huge radii skip empty lower brackets.
     let mut in_focus_pixels = 0u64;
     let mut transition_pixels = 0u64;
     let mut max_blur_pixels = 0u64;
+    let mut min_nonzero_weight = f64::INFINITY;
     for &[_, w] in &mask_buf.data {
         if w <= 0.0 {
             in_focus_pixels += 1;
-        } else if w >= 1.0 {
-            max_blur_pixels += 1;
         } else {
-            transition_pixels += 1;
+            let wf = f64::from(w);
+            if wf < min_nonzero_weight {
+                min_nonzero_weight = wf;
+            }
+            if w >= 1.0 {
+                max_blur_pixels += 1;
+            } else {
+                transition_pixels += 1;
+            }
         }
     }
+    let min_local_r = if min_nonzero_weight.is_finite() {
+        Some(min_nonzero_weight * params.max_blur)
+    } else {
+        None
+    };
+    let radii = blur_radius_schedule_for_frame(params.max_blur, width, height, min_local_r);
+    let levels = radii.len().saturating_sub(1);
 
     // Start output from sharp source pixels (preserves in-focus pixels & alpha).
     out_rgba[..count].copy_from_slice(&src_rgba[..count]);
@@ -1299,7 +1580,7 @@ fn execute_tilt_shift_f32(
             let r_curr = radii[level];
             let s_prev = r_prev * 0.5;
             let s_curr = r_curr * 0.5;
-            let delta_sigma = (s_curr * s_curr - s_prev * s_prev).max(0.0).sqrt();
+            let delta_sigma = delta_gaussian_sigma(s_prev, s_curr);
 
             separable_gaussian_rgba(
                 &prev_buf.data,
@@ -1945,5 +2226,247 @@ mod tests {
         let rep = process_bytes(&mut out, w, h, &params, false, 2, &policy).unwrap();
         assert!(rep.blur_levels >= 5);
         assert!(row_variance(&out, w, 2) < row_variance(&original, w, 2) * 0.15);
+    }
+
+    #[test]
+    fn box_blur_radii_checked_across_extreme_and_boundary_sigmas() {
+        // Moderate sigmas match Kovesi's exact variance equation closely.
+        for sigma in [8.5, 10.0, 12.5, 40.0, 500.0] {
+            let radii = box_blur_radii_for_sigma(sigma);
+            let total_var: f64 = radii
+                .iter()
+                .map(|r| {
+                    let w = 2.0 * r.as_f64() + 1.0;
+                    (w * w - 1.0) / 12.0
+                })
+                .sum();
+            let target_var = sigma * sigma;
+            assert!(
+                (total_var - target_var).abs() / target_var < 0.05,
+                "sigma={sigma}: got variance {total_var} vs {target_var}"
+            );
+        }
+
+        // Boundary and extreme finite sigmas never overflow or produce non-finite radii.
+        let sigmas = [
+            40_000.0,
+            100_000.0,
+            2.5e9,
+            1e10,
+            1e15,
+            1e18,
+            1e19,
+            1e20,
+            1e154,
+            1e200,
+            f64::MAX * 0.5,
+            1e308,
+            f64::MAX,
+        ];
+        let mut prev_min = 0.0f64;
+        for sigma in sigmas {
+            let radii = box_blur_radii_for_sigma(sigma);
+            for r in radii {
+                let rf = r.as_f64();
+                assert!(rf.is_finite() && rf > 0.0, "sigma={sigma} produced {r:?}");
+                assert!(
+                    rf >= prev_min * 0.99,
+                    "sigma={sigma} radius {rf} regressed below {prev_min}"
+                );
+            }
+            prev_min = radii
+                .iter()
+                .map(|r| r.as_f64())
+                .fold(f64::INFINITY, f64::min);
+        }
+    }
+
+    #[test]
+    fn sliding_window_and_full_span_box_blur_match_reference_clamped_blur() {
+        fn brute_force_box_1d(src: &[[f32; 4]], radius: usize) -> Vec<[f32; 4]> {
+            let n = src.len();
+            let max_i = n.saturating_sub(1) as isize;
+            let r = radius as isize;
+            let inv = 1.0f64 / (2 * radius + 1) as f64;
+            (0..n)
+                .map(|i| {
+                    let mut sum = [0.0f64; 4];
+                    for k in -r..=r {
+                        let idx = (i as isize + k).clamp(0, max_i) as usize;
+                        for ch in 0..4 {
+                            sum[ch] += f64::from(src[idx][ch]);
+                        }
+                    }
+                    [
+                        (sum[0] * inv) as f32,
+                        (sum[1] * inv) as f32,
+                        (sum[2] * inv) as f32,
+                        (sum[3] * inv) as f32,
+                    ]
+                })
+                .collect()
+        }
+
+        fn brute_force_separable_3pass(
+            src: &[[f32; 4]],
+            width: usize,
+            height: usize,
+            sigma: f64,
+        ) -> Vec<[f32; 4]> {
+            let radii = box_blur_radii_for_sigma(sigma);
+            let mut buf = src.to_vec();
+            let mut tmp = vec![[0.0f32; 4]; width * height];
+            for r in radii {
+                let BoxRadius::Exact(radius) = r else {
+                    panic!("expected exact radius for small test sigma={sigma}");
+                };
+                if radius == 0 {
+                    continue;
+                }
+                for y in 0..height {
+                    let row = brute_force_box_1d(&buf[y * width..(y + 1) * width], radius);
+                    tmp[y * width..(y + 1) * width].copy_from_slice(&row);
+                }
+                for x in 0..width {
+                    let col: Vec<[f32; 4]> = (0..height).map(|y| tmp[y * width + x]).collect();
+                    let blurred = brute_force_box_1d(&col, radius);
+                    for y in 0..height {
+                        buf[y * width + x] = blurred[y];
+                    }
+                }
+            }
+            buf
+        }
+
+        let (w, h) = (17usize, 13usize);
+        let src: Vec<[f32; 4]> = (0..(w * h))
+            .map(|i| {
+                [
+                    ((i * 37) % 256) as f32 / 255.0,
+                    ((i * 73 + 11) % 256) as f32 / 255.0,
+                    ((i * 19 + 97) % 256) as f32 / 255.0,
+                    0.75,
+                ]
+            })
+            .collect();
+
+        // Exercise radii strictly below dim-1 (sliding window), crossing dim-1
+        // (mixed horizontal/vertical), and strictly above both dims (full-span).
+        for sigma in [9.0, 12.0, 16.0, 25.0] {
+            let expected = brute_force_separable_3pass(&src, w, h, sigma);
+            let mut temp = vec![[0.0f32; 4]; w * h];
+            let mut actual = vec![[0.0f32; 4]; w * h];
+            separable_gaussian_rgba(&src, &mut temp, &mut actual, w, h, sigma, 3).unwrap();
+            for (idx, (a, e)) in actual.iter().zip(expected.iter()).enumerate() {
+                for ch in 0..4 {
+                    assert!(
+                        (a[ch] - e[ch]).abs() < 1e-5,
+                        "sigma={sigma} pixel={idx} ch={ch}: got {} expected {}",
+                        a[ch],
+                        e[ch]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_max_blur_values_complete_without_overflow_or_stall() {
+        let policy = shared_system_policy();
+        let (w, h) = (48usize, 48usize);
+        let original = synthetic_checkerboard(w, h, 4);
+        let sharp_top_var = row_variance(&original, w, 2);
+
+        for max_blur in [1e6, 1e10, 1e20, 1e155, 1e300, f64::MAX] {
+            let params = FrameParams {
+                position: 0.5,
+                angle: 0.0,
+                focus_width: 0.25,
+                transition_width: 0.15,
+                max_blur,
+                saturation: 1.0,
+                contrast: 1.0,
+            };
+
+            let started = Instant::now();
+            let mut out_w1 = original.clone();
+            let mut out_w4 = original.clone();
+            let rep1 = process_bytes(&mut out_w1, w, h, &params, false, 1, &policy).unwrap();
+            let rep4 = process_bytes(&mut out_w4, w, h, &params, false, 4, &policy).unwrap();
+            assert!(
+                started.elapsed().as_secs() < 5,
+                "max_blur={max_blur:e} took too long: {:?}",
+                started.elapsed()
+            );
+
+            // No artificial cap: the accepted max_blur is preserved verbatim.
+            assert_eq!(rep1.first_frame_params.max_blur, max_blur);
+            assert_eq!(rep4.first_frame_params.max_blur, max_blur);
+            assert_eq!(out_w1, out_w4, "worker determinism failed for max_blur={max_blur:e}");
+
+            // Focus band stays exact; out-of-focus rows blur strongly; alpha preserved.
+            let center_row = h / 2;
+            for x in 0..w {
+                let off = (center_row * w + x) * 4;
+                assert_eq!(&out_w1[off..off + 4], &original[off..off + 4]);
+            }
+            assert!(
+                row_variance(&out_w1, w, 2) < sharp_top_var * 0.1,
+                "outer band did not blur for max_blur={max_blur:e}"
+            );
+            for (orig_px, out_px) in original.chunks_exact(4).zip(out_w1.chunks_exact(4)) {
+                assert_eq!(out_px[3], orig_px[3]);
+            }
+        }
+
+        // Also verify 16-bit path at f64::MAX preserves alpha and completes promptly.
+        let orig16: Vec<crate::video_filters::Sample16> = original
+            .chunks_exact(4)
+            .enumerate()
+            .map(|(i, p)| crate::video_filters::Sample16 {
+                r: u16::from(p[0]) * 257,
+                g: u16::from(p[1]) * 257,
+                b: u16::from(p[2]) * 257,
+                a: ((i * 257) % 65536) as u16,
+            })
+            .collect();
+        let mut out16 = orig16.clone();
+        let params_max = FrameParams {
+            position: 0.5,
+            angle: 0.0,
+            focus_width: 0.25,
+            transition_width: 0.15,
+            max_blur: f64::MAX,
+            saturation: 1.0,
+            contrast: 1.0,
+        };
+        let rep16 = process_samples(&mut out16, w, h, &params_max, false, 2, &policy).unwrap();
+        assert_eq!(rep16.first_frame_params.max_blur, f64::MAX);
+        for (o, p) in orig16.iter().zip(out16.iter()) {
+            assert_eq!(p.a, o.a);
+        }
+    }
+
+    #[test]
+    fn keyframes_with_extreme_max_blur_interpolate_without_overflow() {
+        let req = json!({
+            "position": 0.5,
+            "focus_width": 0.2,
+            "transition_width": 0.15,
+            "max_blur": 10.0,
+            "keyframes": [
+                {"time_seconds": 0.0, "max_blur": 10.0, "easing": "linear"},
+                {"time_seconds": 1.0, "max_blur": 1e300, "easing": "linear"}
+            ]
+        });
+        let settings = Settings::from_json(&req).unwrap();
+        let mid = settings.resolve_at_time(0.5, (10, 1));
+        assert!(mid.max_blur.is_finite() && mid.max_blur > 1e299);
+
+        let policy = shared_system_policy();
+        let (w, h) = (32, 32);
+        let mut px = synthetic_checkerboard(w, h, 4);
+        let rep = process_bytes(&mut px, w, h, &mid, false, 2, &policy).unwrap();
+        assert!(rep.first_frame_params.max_blur.is_finite());
     }
 }

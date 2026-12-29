@@ -2,9 +2,11 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_ducking;
+pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
+pub use disc_library::frame_interpolation;
 pub use disc_library::media_hub;
 pub use disc_library::music_video_rip;
 pub use disc_library::memory_budget;
@@ -13,6 +15,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::spoken_language;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -2671,6 +2674,24 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
 }
 
 #[test]
+fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
+    let mut settings = SettingsRegistry::new();
+    for (key, value) in [
+        ("watch_state.threshold_percent", SettingValue::Float(81.25)),
+        ("watch_state.auto_resume", SettingValue::Bool(false)),
+        ("watch_state.checkpoint_ms", SettingValue::Int(0)),
+    ] {
+        settings.set_user(key, value).unwrap();
+        assert_eq!(settings_registry::setting_category(key), "disc_tape_compute");
+    }
+    assert!(settings.set_user("watch_state.threshold_percent", SettingValue::Float(101.0)).is_err());
+    let restored = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert_eq!(restored.get_float("watch_state.threshold_percent").unwrap(), 81.25);
+    assert!(!restored.get_bool("watch_state.auto_resume").unwrap());
+    assert_eq!(restored.get_int("watch_state.checkpoint_ms").unwrap(), 0);
+}
+
+#[test]
 fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
@@ -2781,5 +2802,317 @@ fn audio_visualization_fft_size_respects_memory_budget_and_yolo_uncapped() {
         registry
             .set_user(key, value)
             .unwrap_or_else(|e| panic!("failed setting {key}: {e}"));
+    }
+}
+
+#[test]
+fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
+    let mut registry = SettingsRegistry::new();
+
+    // Values wider than 12 up to u32::MAX are accepted cleanly.
+    for valid in [1i64, 13, 24, i64::from(u32::MAX)] {
+        registry
+            .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(i128::from(valid)))
+            .unwrap_or_else(|e| panic!("frame_digits={valid} must be accepted: {e}"));
+        assert_eq!(
+            registry.get_int("sgi_rgb_sequence.frame_digits").unwrap(),
+            valid
+        );
+    }
+
+    // Zero, negative, and out-of-range (> u32::MAX) values are rejected.
+    for invalid in [0i128, -1, i128::from(u32::MAX) + 1, i128::from(u32::MAX) + 2] {
+        assert!(
+            registry
+                .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(invalid))
+                .is_err(),
+            "frame_digits={invalid} must be rejected"
+        );
+    }
+
+    // Descriptor upper bound reflects the 32-bit unsigned count, never an artificial cap of 12.
+    let desc = built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "sgi_rgb_sequence.frame_digits")
+        .expect("sgi_rgb_sequence.frame_digits descriptor exists");
+    assert_eq!(
+        desc.upper_bound,
+        UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i128::from(u32::MAX)),
+            quantity: "a 32-bit unsigned count",
+        }
+    );
+}
+
+#[test]
+fn library_search_settings_validate_the_default_sort_and_saved_path() {
+    let mut reg = SettingsRegistry::new();
+
+    // The built-in defaults hold the catalog's own order and the product data
+    // folder, so a fresh install searches by title and stores saved searches
+    // beside the rest of the library state.
+    assert_eq!(reg.get_text("library.search.default_sort").unwrap(), "title");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+
+    // The default sort is a closed choice over the indexable fields; every
+    // field the search engine knows is accepted and anything else is refused.
+    for field in [
+        "title",
+        "year",
+        "size",
+        "duration",
+        "path",
+        "modified",
+        "format",
+        "resolution",
+        "genre",
+        "collection",
+    ] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into()))
+            .unwrap_or_else(|e| panic!("library.search.default_sort={field} must be accepted: {e}"));
+        assert_eq!(reg.get_text("library.search.default_sort").unwrap(), field);
+    }
+    for bad in ["bogus", "sideways", "TITLE", "year asc", ""] {
+        assert!(
+            reg.set_user(
+                "library.search.default_sort",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "library.search.default_sort must reject {bad:?}"
+        );
+    }
+    // A non-text value never reaches the choice rule.
+    assert!(
+        reg.set_user("library.search.default_sort", SettingValue::Int(7))
+            .is_err(),
+        "library.search.default_sort must reject a whole number"
+    );
+
+    // The saved path is free text: a folder, a full .json file, or empty to
+    // fall back to the product data folder.
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved-searches".into()),
+    )
+    .expect("a folder path is accepted");
+    assert_eq!(
+        reg.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved-searches"
+    );
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/tmp/custom.json".into()),
+    )
+    .expect("a .json file path is accepted");
+    reg.set_user("library.search.saved_path", SettingValue::Text(String::new()))
+        .expect("empty falls back to the default folder");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+    assert!(
+        reg.set_user("library.search.saved_path", SettingValue::Bool(true))
+            .is_err(),
+        "library.search.saved_path must reject a boolean"
+    );
+
+    // Both custom values survive a save and reload untouched, and a persisted
+    // document carrying an unknown sort field is refused on load.
+    reg.set_user("library.search.default_sort", SettingValue::Text("year".into()))
+        .unwrap();
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved".into()),
+    )
+    .unwrap();
+    assert!(reg.audit().is_empty(), "valid library search values audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("library.search.default_sort").unwrap(), "year");
+    assert_eq!(
+        reloaded.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved"
+    );
+    assert!(
+        SettingsRegistry::from_json(
+            r#"{"overrides":{"library.search.default_sort":"sideways"}}"#
+        )
+        .is_err(),
+        "a persisted document must refuse an unknown default sort"
+    );
+
+    // The parallel container-probe worker setting defaults to 0 (automatic
+    // multicore topology), accepts any non-negative worker count without an
+    // artificial upper cap, and refuses negative or non-integer values.
+    assert_eq!(reg.get_int("library.search.workers").unwrap(), 0);
+    for count in [0i64, 1, 8, 64, 1024] {
+        reg.set_user("library.search.workers", SettingValue::Int(i128::from(count)))
+            .unwrap_or_else(|e| panic!("library.search.workers={count} must be accepted: {e}"));
+        assert_eq!(reg.get_int("library.search.workers").unwrap(), count);
+    }
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Text("4".into()))
+        .is_err());
+    let reloaded_workers = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded_workers.get_int("library.search.workers").unwrap(),
+        1024
+    );
+}
+
+#[test]
+fn frame_interpolation_crf_and_audio_bit_depth_share_engine_validation() {
+    let mut registry = SettingsRegistry::new();
+    assert!(registry.audit().is_empty());
+
+    // CRF must stay within 0.0..=51.0 across direct API, CLI, and RPC.
+    for valid in [0.0, 18.5, 51.0] {
+        registry
+            .set_user("frame_interpolation.crf", SettingValue::Float(valid))
+            .unwrap();
+        assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), valid);
+    }
+    for invalid in [-0.1, -1.0, 51.1, 52.0, 100.0] {
+        assert!(
+            registry
+                .set_user("frame_interpolation.crf", SettingValue::Float(invalid))
+                .is_err(),
+            "crf {invalid} must be rejected"
+        );
+    }
+    assert!(matches!(
+        cli_dispatch(
+            &[
+                "--settings-set".to_owned(),
+                "frame_interpolation.crf=52".to_owned(),
+            ],
+            &mut registry
+        ),
+        CliOutcome::Failed(_)
+    ));
+    assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), 51.0);
+
+    // audio_bit_depth accepts auto, 0, 16, 24 and rejects unsupported depths.
+    assert_eq!(
+        registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "auto"
+    );
+    for valid in ["auto", "0", "16", "24"] {
+        registry
+            .set_user(
+                "frame_interpolation.audio_bit_depth",
+                SettingValue::Text(valid.to_owned()),
+            )
+            .unwrap();
+        assert_eq!(
+            registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+            valid
+        );
+    }
+    for invalid in ["8", "32", "-1", "bogus", ""] {
+        assert!(
+            registry
+                .set_user(
+                    "frame_interpolation.audio_bit_depth",
+                    SettingValue::Text(invalid.to_owned()),
+                )
+                .is_err(),
+            "audio_bit_depth {invalid:?} must be rejected"
+        );
+    }
+    assert!(matches!(
+        cli_dispatch(
+            &[
+                "--settings-set".to_owned(),
+                "frame_interpolation.audio_bit_depth=8".to_owned(),
+            ],
+            &mut registry
+        ),
+        CliOutcome::Failed(_)
+    ));
+    assert_eq!(
+        registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "24"
+    );
+
+    // Integer JSON values (0, 16, 24) stay compatible on RPC and persisted documents,
+    // while invalid integers like 8 are rejected.
+    let ok_rpc: Value = serde_json::from_str(&rpc_dispatch(
+        &mut registry,
+        r#"{"method":"settings.set","key":"frame_interpolation.audio_bit_depth","value":16}"#,
+    ))
+    .unwrap();
+    assert_eq!(ok_rpc["ok"], json!(true));
+    assert_eq!(
+        registry.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "16"
+    );
+    let bad_rpc: Value = serde_json::from_str(&rpc_dispatch(
+        &mut registry,
+        r#"{"method":"settings.set","key":"frame_interpolation.audio_bit_depth","value":8}"#,
+    ))
+    .unwrap();
+    assert_eq!(bad_rpc["ok"], json!(false));
+
+    let legacy_doc = r#"{"mode":"standard","overrides":{"frame_interpolation.audio_bit_depth":24}}"#;
+    let loaded = SettingsRegistry::from_json(legacy_doc).unwrap();
+    assert_eq!(
+        loaded.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+        "24"
+    );
+    let bad_doc = r#"{"mode":"standard","overrides":{"frame_interpolation.audio_bit_depth":8}}"#;
+    assert!(SettingsRegistry::from_json(bad_doc).is_err());
+}
+
+#[test]
+fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
+    let mut registry = SettingsRegistry::new();
+
+    // Master's Rule::MinInt enforces lower floors without artificial upper ceilings.
+    let repeat_desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.repeat_ms")
+        .expect("ad_breaks.repeat_ms descriptor");
+    assert_eq!(repeat_desc.rule, Rule::MinInt { min: 500 });
+    for accepted in [500i64, 2500, 60_000, 3_600_000] {
+        registry
+            .set_user("ad_breaks.repeat_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.repeat_ms must accept {accepted}: {e}"));
+        assert_eq!(registry.get_int("ad_breaks.repeat_ms").unwrap(), accepted);
+    }
+    assert!(
+        registry
+            .set_user("ad_breaks.repeat_ms", SettingValue::Int(499))
+            .is_err(),
+        "ad_breaks.repeat_ms must reject values below its MinInt floor"
+    );
+
+    // Lane's Rule::BoundedFloat enforces finite bounds on codec CRF.
+    let crf_desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "frame_interpolation.crf")
+        .expect("frame_interpolation.crf descriptor");
+    assert_eq!(
+        crf_desc.rule,
+        Rule::BoundedFloat {
+            min: frame_interpolation::MIN_CRF,
+            max: frame_interpolation::MAX_CRF,
+        }
+    );
+    for accepted in [0.0, 18.0, 51.0] {
+        registry
+            .set_user("frame_interpolation.crf", SettingValue::Float(accepted))
+            .unwrap_or_else(|e| panic!("frame_interpolation.crf must accept {accepted}: {e}"));
+        assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), accepted);
+    }
+    for rejected in [-0.1, 51.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            registry
+                .set_user("frame_interpolation.crf", SettingValue::Float(rejected))
+                .is_err(),
+            "frame_interpolation.crf must reject {rejected}"
+        );
     }
 }
