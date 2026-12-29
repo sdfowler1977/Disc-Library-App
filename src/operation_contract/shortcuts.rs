@@ -94,6 +94,8 @@ pub(super) fn properties(props: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkey_macros::Operation;
+    use std::collections::BTreeSet;
 
     #[test]
     fn nested_contracts_are_closed_and_include_live_context() {
@@ -110,10 +112,16 @@ mod tests {
             assert!(props.get(key).is_some(), "missing {key}");
         }
         let binding_action = &props["bindings"]["anyOf"][0]["additionalProperties"];
-        assert_eq!(binding_action["oneOf"].as_array().unwrap().len(), 8);
-        for variant in binding_action["oneOf"].as_array().unwrap() {
+        let variants = binding_action["oneOf"].as_array().unwrap();
+        let catalog = Operation::catalog();
+        let expected: BTreeSet<_> = catalog.iter().map(Operation::name).collect();
+        let mut kinds = BTreeSet::new();
+        for variant in variants {
             assert_eq!(variant["additionalProperties"], false);
+            let kind = variant["properties"]["kind"]["const"].as_str().unwrap();
+            assert!(kinds.insert(kind), "duplicate action {kind}");
         }
+        assert_eq!(kinds, expected);
         assert_eq!(
             props["macros"]["items"]["properties"]["steps"]["items"]["additionalProperties"],
             false
@@ -127,6 +135,32 @@ mod tests {
                 .len(),
             5
         );
+    }
+
+    #[test]
+    fn catalog_actions_validate_in_bindings_and_macro_steps() {
+        for operation in Operation::catalog() {
+            let mut action = operation.to_json();
+            // Catalog entries use empty placeholders for user-supplied arguments.
+            for field in ["scene", "source", "name"] {
+                if action[field] == "" {
+                    action[field] = json!("main");
+                }
+            }
+            let binding = json!({"stroke":"ctrl+q","operation":action});
+            let sequence = json!({"name":"cue","steps":[{"delay_ms":0,"operation":action}]});
+            for request in [
+                json!({"bindings":{"ctrl+q":action}}),
+                json!({"bindings":[binding],"macros":[sequence]}),
+                json!({"profile":{
+                    "format":"hotkey-macro-profile",
+                    "bindings":[binding],"macros":[sequence],"rules":[]
+                }}),
+            ] {
+                super::super::check("hotkey_macros", &request, false)
+                    .unwrap_or_else(|error| panic!("{request}: {error}"));
+            }
+        }
     }
 
     #[test]
