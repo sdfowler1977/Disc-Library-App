@@ -503,6 +503,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_ducking"
                 | "auto_reframe"
                 | "speech_boost"
+                | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
