@@ -6540,6 +6540,8 @@ mod tests {
                     channel_mask: input.channel_mask,
                     samples: streamed,
                     source_pcm_bits: input.source_pcm_bits,
+                    source_pcm_float: input.source_pcm_float,
+                    source_f64_samples: None,
                     language: input.language,
                     name: input.name.clone(),
                 };
