@@ -54,6 +54,7 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"integer","minimum":min,"maximum":max});
             }
             props["overwrite"] = json!({"type":"boolean"});
+            props["manifest_write_buffer_bytes"] = uint.clone();
         }
         "jpeg_sequence" => {
             props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");

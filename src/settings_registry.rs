@@ -6406,7 +6406,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "pcx_sequence",
-        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite)",
+        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite, manifest_write_buffer_bytes)",
         "{}",
     ),
     (
@@ -7963,6 +7963,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "pcx_sequence.overwrite", "Replace a file the operation wrote before", ValueType::Bool, Unit::None,
         SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.manifest_write_buffer_bytes",
+        "Manifest write buffer size in bytes (zero selects automatically from the active resource mode; uncapped in YOLO mode)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,

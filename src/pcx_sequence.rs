@@ -10,14 +10,12 @@
 //! The pictures are written by the product's own codec in
 //! [`disc_library::pcx`]; no third-party library takes part in it.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -26,7 +24,7 @@ use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReade
 use crate::media_pipeline::compute;
 use crate::media_pipeline::mp4::Mp4Writer;
 use crate::media_pipeline::types::MediaTags;
-use crate::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease};
+use crate::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease, ResourceMode};
 use crate::time_remap::Picture;
 use disc_library::pcx::{self, Compression, Image, PixelFormat};
 
@@ -138,6 +136,9 @@ pub struct Options {
     pub digits: u32,
     /// Whether a file the operation wrote before may be replaced.
     pub overwrite: bool,
+    /// Streaming buffer size in bytes used when saving the manifest (`0`
+    /// selects automatically from the active resource mode; YOLO lifts caps).
+    pub manifest_write_buffer_bytes: u64,
 }
 
 impl Default for Options {
@@ -156,6 +157,7 @@ impl Default for Options {
             start_number: DEFAULT_START_NUMBER,
             digits: DEFAULT_DIGITS,
             overwrite: false,
+            manifest_write_buffer_bytes: 0,
         }
     }
 }
@@ -192,6 +194,8 @@ pub struct Report {
     pub fps: (u32, u32),
     /// The number of bytes written.
     pub bytes_written: u64,
+    /// Effective manifest write buffer size in bytes used when saving the manifest.
+    pub manifest_write_buffer_bytes: usize,
 }
 
 impl Report {
@@ -213,12 +217,54 @@ impl Report {
             "fps": self.fps.0,
             "fps_denominator": self.fps.1,
             "bytes_written": self.bytes_written,
+            "manifest_write_buffer_bytes": self.manifest_write_buffer_bytes,
         })
     }
 }
 
-/// Maximum streaming write buffer size used when saving a manifest.
-const MANIFEST_WRITE_BUFFER_MAX: usize = 64 * 1024;
+/// Default manifest write buffer size in Standard mode when
+/// `manifest_write_buffer_bytes` is automatic (`0`).
+pub const DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Default manifest write buffer size in Performance mode when
+/// `manifest_write_buffer_bytes` is automatic (`0`).
+pub const DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Resolve the manifest write buffer size in bytes from the runtime setting,
+/// the active R16 resource mode, any configured global `compute.io_chunk_bytes`
+/// override, and the exact serialized manifest length.
+///
+/// - In YOLO mode all software I/O buffer caps are lifted so the full manifest
+///   writes in a single pass (`serialized_len.max(1)`).
+/// - In Standard and Performance modes, a positive `requested` value is
+///   honoured directly with no hard-coded maximum (bounded only by
+///   `serialized_len` so a small manifest does not reserve unused headroom).
+/// - When `requested == 0`, Standard uses `io_chunk_override` or 64 KiB and
+///   Performance uses `io_chunk_override` or 256 KiB (bounded by
+///   `serialized_len`).
+pub fn resolve_manifest_write_buffer_bytes(
+    requested: u64,
+    mode: ResourceMode,
+    io_chunk_override: Option<usize>,
+    serialized_len: usize,
+) -> usize {
+    let needed = serialized_len.max(1);
+    if mode.is_yolo() {
+        return needed;
+    }
+    if requested > 0 {
+        let cap = usize::try_from(requested).unwrap_or(usize::MAX).max(1);
+        needed.min(cap)
+    } else {
+        let default_target = match mode {
+            ResourceMode::Standard => DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES,
+            ResourceMode::Performance => DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES,
+            ResourceMode::Yolo => return needed,
+        };
+        let target = io_chunk_override.unwrap_or(default_target).max(1);
+        needed.min(target)
+    }
+}
 
 /// Failure classification for [`Manifest::load`] so [`Manifest::load_lenient`]
 /// ignores missing or malformed sidecar files without swallowing memory-budget
@@ -239,16 +285,49 @@ impl ManifestLoadError {
     }
 }
 
-/// Conservative resident memory (in bytes) for one `(name, digest)` entry in
-/// `Manifest::files`, including both `String` heap buffers and `BTreeMap` node
-/// overhead (up to 2x slot occupancy plus node metadata).
-fn manifest_entry_bytes(name_bytes: usize, digest_bytes: usize) -> Result<u64, String> {
-    let overhead = std::mem::size_of::<(String, String)>() * 2 + 32;
-    let total = overhead
-        .checked_add(name_bytes)
-        .and_then(|v| v.checked_add(digest_bytes))
+/// Standard-library `BTreeMap` branching factor (`B = 6`).
+const BTREE_B: usize = 6;
+/// Maximum keys stored in one `BTreeMap` node (`2 * B - 1`).
+const BTREE_MAX_KEYS: usize = 2 * BTREE_B - 1;
+/// Maximum child edges stored in one `BTreeMap` internal node (`2 * B`).
+const BTREE_MAX_EDGES: usize = 2 * BTREE_B;
+
+/// Conservative byte size of one `BTreeMap<String, String>` internal node
+/// (strictly larger than a leaf node, covering parent/length metadata, all
+/// key/value slots, child edge pointers, and allocator rounding).
+const fn btree_node_bytes() -> usize {
+    let header = 4 * std::mem::size_of::<usize>();
+    let kv_slots = BTREE_MAX_KEYS * std::mem::size_of::<(String, String)>();
+    let edges = BTREE_MAX_EDGES * std::mem::size_of::<usize>();
+    header + kv_slots + edges
+}
+
+/// Worst-case total heap allocation (in bytes) for all `BTreeMap<String, String>`
+/// nodes when the map holds `entry_count` entries.
+///
+/// An empty `BTreeMap` allocates no nodes. A non-empty map allocates a full
+/// node immediately on the first insertion and holds at most
+/// `1 + (n - 1) / (B - 1)` nodes for `n` entries (covering split allocations
+/// created when inserting the `n`-th entry).
+fn btree_map_node_bytes(entry_count: usize) -> Result<u64, String> {
+    if entry_count == 0 {
+        return Ok(0);
+    }
+    let max_nodes = 1usize
+        .checked_add((entry_count - 1) / (BTREE_B - 1))
+        .ok_or_else(|| format!("{OPERATION_NAME}: manifest size overflow"))?;
+    let total = max_nodes
+        .checked_mul(btree_node_bytes())
         .ok_or_else(|| format!("{OPERATION_NAME}: manifest size overflow"))?;
     u64::try_from(total).map_err(|_| format!("{OPERATION_NAME}: manifest size overflow"))
+}
+
+/// Total resident memory (in bytes) attributed to `Manifest::files` given its
+/// entry count and the exact sum of all key and value `String` capacities.
+fn manifest_resident_bytes(entry_count: usize, string_bytes: u64) -> Result<u64, String> {
+    btree_map_node_bytes(entry_count)?
+        .checked_add(string_bytes)
+        .ok_or_else(|| format!("{OPERATION_NAME}: manifest size overflow"))
 }
 
 /// Allocate an owned `String` copy of `text` with fallible exact reservation.
@@ -355,393 +434,653 @@ struct ManifestWire<'a> {
     rate: Option<[u32; 2]>,
 }
 
-/// Deserializes a JSON string as `Some(Cow::Borrowed/Owned)` and ignores any
-/// non-string JSON value without allocating.
-struct OptionalStringSeed;
+/// Maximum JSON nesting depth accepted by the manifest parser so malformed
+/// deeply nested sidecar files fail cleanly without stack overflow.
+const MAX_JSON_DEPTH: usize = 128;
 
-impl<'de> DeserializeSeed<'de> for OptionalStringSeed {
-    type Value = Option<Cow<'de, str>>;
+/// A validated JSON string slice within the raw manifest buffer.
+///
+/// Unescaped strings borrow directly from the raw manifest buffer with zero
+/// heap allocation. Escaped strings carry the raw inner slice and exact
+/// decoded UTF-8 byte length so callers can reserve host memory before
+/// allocating any owned `String`.
+#[derive(Clone, Copy)]
+enum JsonStr<'a> {
+    Borrowed(&'a str),
+    Escaped {
+        raw_inner: &'a str,
+        decoded_len: usize,
+    },
+}
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct OptionalStringVisitor;
+impl<'a> JsonStr<'a> {
+    fn decoded_len(self) -> usize {
+        match self {
+            JsonStr::Borrowed(s) => s.len(),
+            JsonStr::Escaped { decoded_len, .. } => decoded_len,
+        }
+    }
 
-        impl<'de> Visitor<'de> for OptionalStringVisitor {
-            type Value = Option<Cow<'de, str>>;
+    /// Write the decoded UTF-8 text into `out`, which must already have
+    /// reserved at least `self.decoded_len()` bytes.
+    fn write_into(self, out: &mut String) {
+        match self {
+            JsonStr::Borrowed(s) => out.push_str(s),
+            JsonStr::Escaped { raw_inner, .. } => decode_json_escaped_into(raw_inner, out),
+        }
+    }
 
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON value")
-            }
-
-            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Borrowed(v)))
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Owned(v.to_owned())))
-            }
-
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(Some(Cow::Owned(v)))
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(None)
+    /// Compare against a short ASCII field name (such as `"files"` or `"rate"`)
+    /// using stack storage only, with zero heap allocation.
+    fn eq_ascii(self, expected: &str) -> bool {
+        match self {
+            JsonStr::Borrowed(s) => s == expected,
+            JsonStr::Escaped {
+                raw_inner,
+                decoded_len,
+            } => {
+                if decoded_len != expected.len() || decoded_len > 16 {
+                    return false;
+                }
+                let mut buf = [0u8; 16];
+                let written = decode_json_escaped_to_stack(raw_inner, &mut buf);
+                written == expected.len() && &buf[..written] == expected.as_bytes()
             }
         }
-
-        deserializer.deserialize_any(OptionalStringVisitor)
     }
 }
 
-/// Streams a `"files"` JSON object directly into `Manifest`, charging every
-/// inserted entry against the R16 memory budget before allocating strings.
-struct ManifestFilesSeed<'a> {
-    manifest: &'a mut Manifest,
-    fatal: &'a mut Option<ManifestLoadError>,
+fn hex_nibble(byte: u8) -> Option<u16> {
+    match byte {
+        b'0'..=b'9' => Some(u16::from(byte - b'0')),
+        b'a'..=b'f' => Some(u16::from(byte - b'a' + 10)),
+        b'A'..=b'F' => Some(u16::from(byte - b'A' + 10)),
+        _ => None,
+    }
 }
 
-impl<'de> DeserializeSeed<'de> for ManifestFilesSeed<'_> {
-    type Value = ();
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    Some(
+        (hex_nibble(bytes[0])? << 12)
+            | (hex_nibble(bytes[1])? << 8)
+            | (hex_nibble(bytes[2])? << 4)
+            | hex_nibble(bytes[3])?,
+    )
+}
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct FilesVisitor<'a> {
-            manifest: &'a mut Manifest,
-            fatal: &'a mut Option<ManifestLoadError>,
+/// Decode a pre-validated escaped JSON string body into `out`.
+fn decode_json_escaped_into(raw_inner: &str, out: &mut String) {
+    let bytes = raw_inner.as_bytes();
+    let mut pos = 0usize;
+    let mut seg_start = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'\\' {
+            pos += 1;
+            continue;
         }
-
-        impl<'de> Visitor<'de> for FilesVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a files object")
+        if seg_start < pos {
+            out.push_str(&raw_inner[seg_start..pos]);
+        }
+        pos += 1;
+        match bytes[pos] {
+            b'"' => {
+                out.push('"');
+                pos += 1;
             }
+            b'\\' => {
+                out.push('\\');
+                pos += 1;
+            }
+            b'/' => {
+                out.push('/');
+                pos += 1;
+            }
+            b'b' => {
+                out.push('\u{0008}');
+                pos += 1;
+            }
+            b'f' => {
+                out.push('\u{000C}');
+                pos += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                pos += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                pos += 1;
+            }
+            b't' => {
+                out.push('\t');
+                pos += 1;
+            }
+            b'u' => {
+                pos += 1;
+                let u1 = parse_hex4(&bytes[pos..]).unwrap_or(0);
+                pos += 4;
+                let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                    pos += 2; // validated `\u`
+                    let u2 = parse_hex4(&bytes[pos..]).unwrap_or(0);
+                    pos += 4;
+                    let cp = 0x10000 + ((u32::from(u1 - 0xD800) << 10) | u32::from(u2 - 0xDC00));
+                    char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER)
+                } else {
+                    char::from_u32(u32::from(u1)).unwrap_or(char::REPLACEMENT_CHARACTER)
+                };
+                out.push(ch);
+            }
+            _ => {
+                pos += 1;
+            }
+        }
+        seg_start = pos;
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&raw_inner[seg_start..]);
+    }
+}
 
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
+/// Decode a pre-validated short escaped JSON string body into a stack buffer.
+fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
+    let bytes = raw_inner.as_bytes();
+    let mut pos = 0usize;
+    let mut out = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'\\' {
+            if out < dst.len() {
+                dst[out] = bytes[pos];
+            }
+            out += 1;
+            pos += 1;
+            continue;
+        }
+        pos += 1;
+        let single = match bytes[pos] {
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            b'/' => Some(b'/'),
+            b'b' => Some(0x08),
+            b'f' => Some(0x0C),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            _ => None,
+        };
+        if let Some(b) = single {
+            if out < dst.len() {
+                dst[out] = b;
+            }
+            out += 1;
+            pos += 1;
+        } else if bytes[pos] == b'u' {
+            pos += 1;
+            let u1 = parse_hex4(&bytes[pos..]).unwrap_or(0);
+            pos += 4;
+            let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                pos += 2;
+                let u2 = parse_hex4(&bytes[pos..]).unwrap_or(0);
+                pos += 4;
+                let cp = 0x10000 + ((u32::from(u1 - 0xD800) << 10) | u32::from(u2 - 0xDC00));
+                char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER)
+            } else {
+                char::from_u32(u32::from(u1)).unwrap_or(char::REPLACEMENT_CHARACTER)
+            };
+            let mut enc = [0u8; 4];
+            let s = ch.encode_utf8(&mut enc);
+            for &b in s.as_bytes() {
+                if out < dst.len() {
+                    dst[out] = b;
+                }
+                out += 1;
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+/// Zero-allocation RFC 8259 streaming JSON scanner for manifest documents.
+///
+/// Every heap allocation happens inside `Manifest::record_json_entry`, strictly
+/// after reserving the exact decoded byte count and `BTreeMap` node overhead
+/// against the active R16 host-memory ledger.
+struct JsonScanner<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn expect_byte(&mut self, expected: u8) -> Result<(), String> {
+        self.skip_ws();
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(format!(
+                "expected '{}' at byte {}",
+                expected as char, self.pos
+            ))
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("invalid JSON literal at byte {}", self.pos))
+        }
+    }
+
+    /// Scan and validate a JSON string literal, returning either a zero-copy
+    /// `&str` or a validated escaped slice with its exact decoded UTF-8 length.
+    fn scan_string(&mut self) -> Result<JsonStr<'a>, String> {
+        self.expect_byte(b'"')?;
+        let start = self.pos;
+        let mut has_escape = false;
+        let mut decoded_len = 0usize;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            match b {
+                b'"' => {
+                    let end = self.pos;
+                    self.pos += 1;
+                    let inner = &self.src[start..end];
+                    return if has_escape {
+                        Ok(JsonStr::Escaped {
+                            raw_inner: inner,
+                            decoded_len,
+                        })
+                    } else {
+                        Ok(JsonStr::Borrowed(inner))
+                    };
+                }
+                0x00..=0x1F => {
+                    return Err(format!(
+                        "unescaped control character in JSON string at byte {}",
+                        self.pos
+                    ));
+                }
+                b'\\' => {
+                    has_escape = true;
+                    self.pos += 1;
+                    if self.pos >= self.bytes.len() {
+                        return Err("unterminated JSON string escape".to_owned());
+                    }
+                    match self.bytes[self.pos] {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
+                            self.pos += 1;
+                            decoded_len = decoded_len
+                                .checked_add(1)
+                                .ok_or_else(|| "JSON string length overflow".to_owned())?;
+                        }
+                        b'u' => {
+                            self.pos += 1;
+                            let u1 = parse_hex4(&self.bytes[self.pos..])
+                                .ok_or_else(|| format!("invalid \\u escape at byte {}", self.pos))?;
+                            self.pos += 4;
+                            let ch_len = if (0xD800..=0xDBFF).contains(&u1) {
+                                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                    return Err(format!(
+                                        "unpaired high surrogate at byte {}",
+                                        self.pos
+                                    ));
+                                }
+                                self.pos += 2;
+                                let u2 = parse_hex4(&self.bytes[self.pos..]).ok_or_else(|| {
+                                    format!("invalid low surrogate escape at byte {}", self.pos)
+                                })?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) {
+                                    return Err(format!(
+                                        "invalid low surrogate value at byte {}",
+                                        self.pos
+                                    ));
+                                }
+                                self.pos += 4;
+                                4usize
+                            } else if (0xDC00..=0xDFFF).contains(&u1) {
+                                return Err(format!("unpaired low surrogate at byte {}", self.pos));
+                            } else {
+                                char::from_u32(u32::from(u1))
+                                    .ok_or_else(|| "invalid unicode scalar".to_owned())?
+                                    .len_utf8()
+                            };
+                            decoded_len = decoded_len
+                                .checked_add(ch_len)
+                                .ok_or_else(|| "JSON string length overflow".to_owned())?;
+                        }
+                        _ => {
+                            return Err(format!("invalid escape character at byte {}", self.pos));
+                        }
+                    }
+                }
+                _ => {
+                    self.pos += 1;
+                    decoded_len = decoded_len
+                        .checked_add(1)
+                        .ok_or_else(|| "JSON string length overflow".to_owned())?;
+                }
+            }
+        }
+        Err("unterminated JSON string".to_owned())
+    }
+
+    /// Scan and validate an RFC 8259 JSON number and return its raw slice.
+    fn scan_number(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid JSON number at byte {}", self.pos)),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("invalid JSON fraction at byte {}", self.pos));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("invalid JSON exponent at byte {}", self.pos));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        Ok(&self.src[start..self.pos])
+    }
+
+    /// Validate and skip any JSON value with zero heap allocation.
+    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'"') => {
+                let _ = self.scan_string()?;
+                Ok(())
+            }
+            Some(b't') => self.expect_literal(b"true"),
+            Some(b'f') => self.expect_literal(b"false"),
+            Some(b'n') => self.expect_literal(b"null"),
+            Some(b'-' | b'0'..=b'9') => {
+                let _ = self.scan_number()?;
+                Ok(())
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    let _ = self.scan_string()?;
+                    self.expect_byte(b':')?;
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(());
+                        }
+                        _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+                    }
+                }
+            }
+            _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
+        }
+    }
+
+    fn parse_optional_u64(&mut self, depth: usize) -> Result<Option<u64>, String> {
+        self.skip_ws();
+        if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
+            let text = self.scan_number()?;
+            if text.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(text.parse::<u64>().ok());
+            }
+            return Ok(None);
+        }
+        self.skip_value(depth)?;
+        Ok(None)
+    }
+
+    fn parse_optional_rate(&mut self, depth: usize) -> Result<Option<(u32, u32)>, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_owned());
+        }
+        self.skip_ws();
+        if self.peek() != Some(b'[') {
+            self.skip_value(depth)?;
+            return Ok(None);
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(None);
+        }
+        let first = self.parse_optional_u64(depth + 1)?;
+        self.skip_ws();
+        match self.peek() {
+            Some(b']') => {
+                self.pos += 1;
+                return Ok(None);
+            }
+            Some(b',') => self.pos += 1,
+            _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+        }
+        let second = self.parse_optional_u64(depth + 1)?;
+        self.skip_ws();
+        let mut extra = false;
+        while self.peek() == Some(b',') {
+            extra = true;
+            self.pos += 1;
+            self.skip_value(depth + 1)?;
+            self.skip_ws();
+        }
+        if self.peek() != Some(b']') {
+            return Err(format!("expected ']' at byte {}", self.pos));
+        }
+        self.pos += 1;
+        if extra {
+            return Ok(None);
+        }
+        if let (Some(numerator), Some(denominator)) = (first, second) {
+            if let (Ok(numerator), Ok(denominator)) =
+                (u32::try_from(numerator), u32::try_from(denominator))
             {
-                while let Some(name) = map.next_key::<Cow<'de, str>>()? {
-                    if let Some(digest) = map.next_value_seed(OptionalStringSeed)? {
-                        if let Err(err) = self.manifest.record_classified(&name, &digest) {
-                            *self.fatal = Some(err);
-                            return Err(serde::de::Error::custom(
-                                "manifest entry exceeded budget or allocation failed",
+                if numerator > 0 && denominator > 0 {
+                    return Ok(Some((numerator, denominator)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn parse_err(path: &Path, msg: String) -> ManifestLoadError {
+        ManifestLoadError::IoOrParse(format!(
+            "{OPERATION_NAME}: cannot read {}: {msg}",
+            path.display()
+        ))
+    }
+
+    fn parse_files_object(
+        &mut self,
+        manifest: &mut Manifest,
+        depth: usize,
+    ) -> Result<(), ManifestLoadError> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(Self::parse_err(
+                &manifest.path,
+                "JSON nesting depth exceeded".to_owned(),
+            ));
+        }
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return self
+                .skip_value(depth)
+                .map_err(|msg| Self::parse_err(&manifest.path, msg));
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        loop {
+            let name = self
+                .scan_string()
+                .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+            self.expect_byte(b':')
+                .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+            self.skip_ws();
+            if self.peek() == Some(b'"') {
+                let digest = self
+                    .scan_string()
+                    .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+                manifest.record_json_entry(name, digest)?;
+            } else {
+                self.skip_value(depth + 1)
+                    .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(Self::parse_err(
+                        &manifest.path,
+                        format!("expected ',' or '}}' at byte {}", self.pos),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn parse_manifest(mut self, manifest: &mut Manifest) -> Result<(), ManifestLoadError> {
+        self.skip_ws();
+        if self.peek() == Some(b'{') {
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+            } else {
+                loop {
+                    let key = self
+                        .scan_string()
+                        .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+                    self.expect_byte(b':')
+                        .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+                    if key.eq_ascii("files") {
+                        self.parse_files_object(manifest, 1)?;
+                    } else if key.eq_ascii("rate") {
+                        if let Some(rate) = self
+                            .parse_optional_rate(1)
+                            .map_err(|msg| Self::parse_err(&manifest.path, msg))?
+                        {
+                            manifest.rate = Some(rate);
+                        }
+                    } else {
+                        self.skip_value(1)
+                            .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        _ => {
+                            return Err(Self::parse_err(
+                                &manifest.path,
+                                format!("expected ',' or '}}' at byte {}", self.pos),
                             ));
                         }
                     }
                 }
-                Ok(())
             }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(())
-            }
+        } else {
+            self.skip_value(0)
+                .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
         }
-
-        deserializer.deserialize_any(FilesVisitor {
-            manifest: self.manifest,
-            fatal: self.fatal,
-        })
-    }
-}
-
-/// Parses an optional two-element positive `u32` `[numerator, denominator]`
-/// rate without allocating a DOM.
-struct OptionalRateSeed;
-
-impl<'de> DeserializeSeed<'de> for OptionalRateSeed {
-    type Value = Option<(u32, u32)>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct OptionalU64Seed;
-
-        impl<'de> DeserializeSeed<'de> for OptionalU64Seed {
-            type Value = Option<u64>;
-
-            fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                struct U64Visitor;
-                impl<'de> Visitor<'de> for U64Visitor {
-                    type Value = Option<u64>;
-                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_str("an integer")
-                    }
-                    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
-                        Ok(Some(v))
-                    }
-                    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
-                        Ok(u64::try_from(v).ok())
-                    }
-                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                        Ok(None)
-                    }
-                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                        Ok(None)
-                    }
-                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                        Ok(None)
-                    }
-                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                        Ok(None)
-                    }
-                    fn visit_none<E>(self) -> Result<Self::Value, E> {
-                        Ok(None)
-                    }
-                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-                    where
-                        A: SeqAccess<'de>,
-                    {
-                        while seq.next_element::<IgnoredAny>()?.is_some() {}
-                        Ok(None)
-                    }
-                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-                    where
-                        A: MapAccess<'de>,
-                    {
-                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                        Ok(None)
-                    }
-                }
-                deserializer.deserialize_any(U64Visitor)
-            }
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(Self::parse_err(
+                &manifest.path,
+                format!("trailing JSON characters at byte {}", self.pos),
+            ));
         }
-
-        struct RateVisitor;
-
-        impl<'de> Visitor<'de> for RateVisitor {
-            type Value = Option<(u32, u32)>;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a rate pair")
-            }
-
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let Some(first) = seq.next_element_seed(OptionalU64Seed)? else {
-                    return Ok(None);
-                };
-                let Some(second) = seq.next_element_seed(OptionalU64Seed)? else {
-                    return Ok(None);
-                };
-                let mut extra = false;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
-                    extra = true;
-                }
-                if extra {
-                    return Ok(None);
-                }
-                if let (Some(numerator), Some(denominator)) = (first, second) {
-                    if let (Ok(numerator), Ok(denominator)) =
-                        (u32::try_from(numerator), u32::try_from(denominator))
-                    {
-                        if numerator > 0 && denominator > 0 {
-                            return Ok(Some((numerator, denominator)));
-                        }
-                    }
-                }
-                Ok(None)
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(None)
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(None)
-            }
-        }
-
-        deserializer.deserialize_any(RateVisitor)
-    }
-}
-
-/// Streams a manifest JSON document directly into `Manifest` without building
-/// a `serde_json::Value` DOM.
-struct ManifestSeed<'a> {
-    manifest: &'a mut Manifest,
-    fatal: &'a mut Option<ManifestLoadError>,
-}
-
-impl<'de> DeserializeSeed<'de> for ManifestSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct RootVisitor<'a> {
-            manifest: &'a mut Manifest,
-            fatal: &'a mut Option<ManifestLoadError>,
-        }
-
-        impl<'de> Visitor<'de> for RootVisitor<'_> {
-            type Value = ();
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a manifest JSON document")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                    match key.as_ref() {
-                        "files" => {
-                            map.next_value_seed(ManifestFilesSeed {
-                                manifest: self.manifest,
-                                fatal: self.fatal,
-                            })?;
-                        }
-                        "rate" => {
-                            if let Some(rate) = map.next_value_seed(OptionalRateSeed)? {
-                                self.manifest.rate = Some(rate);
-                            }
-                        }
-                        _ => {
-                            let _ = map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(())
-            }
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(())
-            }
-        }
-
-        deserializer.deserialize_any(RootVisitor {
-            manifest: self.manifest,
-            fatal: self.fatal,
-        })
+        Ok(())
     }
 }
 
@@ -756,9 +1095,12 @@ struct Manifest {
     path: PathBuf,
     /// The digest of every file the operation wrote.
     files: BTreeMap<String, String>,
+    /// Exact sum of `key.capacity() + value.capacity()` across `files`.
+    string_bytes: u64,
     /// The rate the written sequence runs at.
     rate: Option<(u32, u32)>,
-    /// Active R16 host-memory reservation covering every entry in `files`.
+    /// Active R16 host-memory reservation covering BTreeMap nodes and all
+    /// entry strings in `files`.
     memory_lease: HostMemoryLease,
 }
 
@@ -768,6 +1110,7 @@ impl Manifest {
         Manifest {
             path: folder.join(MANIFEST_NAME),
             files: BTreeMap::new(),
+            string_bytes: 0,
             rate: None,
             memory_lease: HostMemoryLease::empty(),
         }
@@ -783,13 +1126,15 @@ impl Manifest {
         Manifest {
             path: folder.join(format!(".{name}.pcx-sequence.json")),
             files: BTreeMap::new(),
+            string_bytes: 0,
             rate: None,
             memory_lease: HostMemoryLease::empty(),
         }
     }
 
-    /// Read the manifest, charging both the raw file buffer and every loaded
-    /// entry against the active R16 memory budget.
+    /// Read the manifest, charging the raw file buffer, any escaped parse
+    /// temporaries, all entry strings, and full `BTreeMap` node overhead
+    /// against the active R16 memory budget before allocation.
     fn load(mut manifest: Manifest) -> Result<Manifest, ManifestLoadError> {
         let mut file = match fs::File::open(&manifest.path) {
             Ok(file) => file,
@@ -848,26 +1193,16 @@ impl Manifest {
             ))
         })?;
 
-        let mut fatal = None;
-        let mut deserializer = serde_json::Deserializer::from_slice(&raw);
-        let parse_result = ManifestSeed {
-            manifest: &mut manifest,
-            fatal: &mut fatal,
-        }
-        .deserialize(&mut deserializer)
-        .and_then(|()| deserializer.end());
-        drop(raw);
-        drop(raw_lease);
-
-        if let Some(err) = fatal {
-            return Err(err);
-        }
-        if let Err(error) = parse_result {
-            return Err(ManifestLoadError::IoOrParse(format!(
+        let parse_result = match std::str::from_utf8(&raw) {
+            Ok(text) => JsonScanner::new(text).parse_manifest(&mut manifest),
+            Err(error) => Err(ManifestLoadError::IoOrParse(format!(
                 "{OPERATION_NAME}: cannot read {}: {error}",
                 manifest.path.display()
-            )));
-        }
+            ))),
+        };
+        drop(raw);
+        drop(raw_lease);
+        parse_result?;
         Ok(manifest)
     }
 
@@ -885,6 +1220,7 @@ impl Manifest {
             Err(ManifestLoadError::IoOrParse(_)) => Ok(Manifest {
                 path,
                 files: BTreeMap::new(),
+                string_bytes: 0,
                 rate: None,
                 memory_lease: HostMemoryLease::empty(),
             }),
@@ -897,95 +1233,183 @@ impl Manifest {
         self.files.get(name).is_some_and(|written| written == digest)
     }
 
-    /// Record a written file entry while accounting for its heap and BTree
-    /// memory against the active R16 ledger.
-    fn record_classified(&mut self, name: &str, digest: &str) -> Result<(), ManifestLoadError> {
+    /// Record a parsed JSON `(name, digest)` entry, reserving any escaped-key
+    /// temporary, entry string buffers, and full `BTreeMap` node overhead
+    /// against the active R16 ledger strictly before every allocation.
+    fn record_json_entry(
+        &mut self,
+        name: JsonStr<'_>,
+        digest: JsonStr<'_>,
+    ) -> Result<(), ManifestLoadError> {
         let prev_lease = self.memory_lease.bytes();
-        if let Some((existing_key, existing_digest)) = self.files.get_key_value(name) {
-            let key_cap = existing_key.capacity();
-            let old_bytes = manifest_entry_bytes(key_cap, existing_digest.capacity())
-                .map_err(ManifestLoadError::Budget)?;
-            let est_new = manifest_entry_bytes(key_cap, digest.len())
-                .map_err(ManifestLoadError::Budget)?;
-            if est_new > old_bytes {
-                self.memory_lease
-                    .expand(est_new - old_bytes, 0)
-                    .map_err(|error| {
-                        ManifestLoadError::Budget(format!(
-                            "{OPERATION_NAME}: manifest {}: {error}",
-                            self.path.display()
-                        ))
-                    })?;
+        let budget_err = |path: &Path, error: String| {
+            ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest {}: {error}", path.display()))
+        };
+        let overflow_err = || {
+            ManifestLoadError::Budget(format!("{OPERATION_NAME}: manifest size overflow"))
+        };
+
+        // If `name` contains JSON escapes, reserve its exact decoded length
+        // before allocating and unescaping so the temporary key is fully
+        // leased (and moved directly into `self.files` on insert without a
+        // second clone).
+        let mut escaped_name: Option<String> = None;
+        if let JsonStr::Escaped { decoded_len, .. } = name {
+            let name_est = u64::try_from(decoded_len).map_err(|_| overflow_err())?;
+            self.memory_lease
+                .expand(name_est, 0)
+                .map_err(|e| budget_err(&self.path, e))?;
+            let mut buf = String::new();
+            if let Err(error) = buf.try_reserve_exact(decoded_len) {
+                self.memory_lease.shrink(prev_lease);
+                return Err(ManifestLoadError::Allocation(format!(
+                    "{OPERATION_NAME}: cannot allocate manifest key: {error}"
+                )));
             }
-            let new_digest = match try_clone_str(digest, "manifest digest") {
-                Ok(value) => value,
-                Err(error) => {
-                    self.memory_lease.shrink(prev_lease);
-                    return Err(ManifestLoadError::Allocation(error));
-                }
-            };
-            let actual_new = manifest_entry_bytes(key_cap, new_digest.capacity())
-                .map_err(ManifestLoadError::Budget)?;
-            let target_lease = prev_lease.saturating_sub(old_bytes).saturating_add(actual_new);
-            if target_lease > self.memory_lease.bytes() {
-                if let Err(error) = self
-                    .memory_lease
-                    .expand(target_lease - self.memory_lease.bytes(), 0)
+            name.write_into(&mut buf);
+            let name_cap = u64::try_from(buf.capacity()).map_err(|_| overflow_err())?;
+            let after_name = prev_lease.checked_add(name_cap).ok_or_else(overflow_err)?;
+            if after_name > self.memory_lease.bytes() {
+                if let Err(e) = self.memory_lease.expand(after_name - self.memory_lease.bytes(), 0)
                 {
+                    drop(buf);
                     self.memory_lease.shrink(prev_lease);
-                    return Err(ManifestLoadError::Budget(format!(
-                        "{OPERATION_NAME}: manifest {}: {error}",
-                        self.path.display()
-                    )));
+                    return Err(budget_err(&self.path, e));
                 }
-            } else if target_lease < self.memory_lease.bytes() {
-                self.memory_lease.shrink(target_lease);
             }
-            if let Some(slot) = self.files.get_mut(name) {
+            escaped_name = Some(buf);
+        }
+
+        let name_str: &str = match (&escaped_name, name) {
+            (Some(buf), _) => buf.as_str(),
+            (None, JsonStr::Borrowed(s)) => s,
+            (None, JsonStr::Escaped { .. }) => unreachable!(),
+        };
+
+        if let Some((_, existing_digest)) = self.files.get_key_value(name_str) {
+            let old_digest_cap = existing_digest.capacity() as u64;
+            let digest_len = digest.decoded_len();
+            let digest_est = u64::try_from(digest_len).map_err(|_| overflow_err())?;
+            // Reserve the replacement digest while both `existing_digest` and
+            // any `escaped_name` temporary remain live.
+            if let Err(e) = self.memory_lease.expand(digest_est, 0) {
+                drop(escaped_name);
+                self.memory_lease.shrink(prev_lease);
+                return Err(budget_err(&self.path, e));
+            }
+            let mut new_digest = String::new();
+            if let Err(error) = new_digest.try_reserve_exact(digest_len) {
+                drop(escaped_name);
+                self.memory_lease.shrink(prev_lease);
+                return Err(ManifestLoadError::Allocation(format!(
+                    "{OPERATION_NAME}: cannot allocate manifest digest: {error}"
+                )));
+            }
+            digest.write_into(&mut new_digest);
+            let new_digest_cap = u64::try_from(new_digest.capacity()).map_err(|_| overflow_err())?;
+            if new_digest_cap > digest_est {
+                if let Err(e) = self.memory_lease.expand(new_digest_cap - digest_est, 0) {
+                    drop(new_digest);
+                    drop(escaped_name);
+                    self.memory_lease.shrink(prev_lease);
+                    return Err(budget_err(&self.path, e));
+                }
+            }
+            if let Some(slot) = self.files.get_mut(name_str) {
                 *slot = new_digest;
             }
+            drop(escaped_name);
+            self.string_bytes = self
+                .string_bytes
+                .saturating_sub(old_digest_cap)
+                .checked_add(new_digest_cap)
+                .ok_or_else(overflow_err)?;
+            let target_lease = manifest_resident_bytes(self.files.len(), self.string_bytes)
+                .map_err(ManifestLoadError::Budget)?;
+            self.memory_lease.shrink(target_lease);
             return Ok(());
         }
 
-        let est_bytes =
-            manifest_entry_bytes(name.len(), digest.len()).map_err(ManifestLoadError::Budget)?;
-        self.memory_lease.expand(est_bytes, 0).map_err(|error| {
-            ManifestLoadError::Budget(format!(
-                "{OPERATION_NAME}: manifest {}: {error}",
-                self.path.display()
-            ))
-        })?;
-        let name_owned = match try_clone_str(name, "manifest key") {
-            Ok(value) => value,
-            Err(error) => {
-                self.memory_lease.shrink(prev_lease);
-                return Err(ManifestLoadError::Allocation(error));
+        let next_len = self.files.len().checked_add(1).ok_or_else(overflow_err)?;
+        let curr_node_bytes =
+            btree_map_node_bytes(self.files.len()).map_err(ManifestLoadError::Budget)?;
+        let next_node_bytes =
+            btree_map_node_bytes(next_len).map_err(ManifestLoadError::Budget)?;
+        let node_delta = next_node_bytes.saturating_sub(curr_node_bytes);
+        let name_need = if escaped_name.is_some() {
+            0
+        } else {
+            u64::try_from(name.decoded_len()).map_err(|_| overflow_err())?
+        };
+        let digest_len = digest.decoded_len();
+        let digest_need = u64::try_from(digest_len).map_err(|_| overflow_err())?;
+        let expand_by = node_delta
+            .checked_add(name_need)
+            .and_then(|v| v.checked_add(digest_need))
+            .ok_or_else(overflow_err)?;
+        if let Err(e) = self.memory_lease.expand(expand_by, 0) {
+            drop(escaped_name);
+            self.memory_lease.shrink(prev_lease);
+            return Err(budget_err(&self.path, e));
+        }
+
+        let name_owned = match escaped_name {
+            Some(buf) => buf,
+            None => {
+                let mut buf = String::new();
+                if let Err(error) = buf.try_reserve_exact(name.decoded_len()) {
+                    self.memory_lease.shrink(prev_lease);
+                    return Err(ManifestLoadError::Allocation(format!(
+                        "{OPERATION_NAME}: cannot allocate manifest key: {error}"
+                    )));
+                }
+                name.write_into(&mut buf);
+                buf
             }
         };
-        let digest_owned = match try_clone_str(digest, "manifest digest") {
-            Ok(value) => value,
-            Err(error) => {
-                self.memory_lease.shrink(prev_lease);
-                return Err(ManifestLoadError::Allocation(error));
-            }
-        };
-        let actual_bytes = manifest_entry_bytes(name_owned.capacity(), digest_owned.capacity())
+        let mut digest_owned = String::new();
+        if let Err(error) = digest_owned.try_reserve_exact(digest_len) {
+            drop(name_owned);
+            self.memory_lease.shrink(prev_lease);
+            return Err(ManifestLoadError::Allocation(format!(
+                "{OPERATION_NAME}: cannot allocate manifest digest: {error}"
+            )));
+        }
+        digest.write_into(&mut digest_owned);
+
+        let entry_string_bytes = u64::try_from(name_owned.capacity())
+            .ok()
+            .and_then(|k| u64::try_from(digest_owned.capacity()).ok()?.checked_add(k))
+            .ok_or_else(overflow_err)?;
+        let new_string_bytes = self
+            .string_bytes
+            .checked_add(entry_string_bytes)
+            .ok_or_else(overflow_err)?;
+        let target_lease = manifest_resident_bytes(next_len, new_string_bytes)
             .map_err(ManifestLoadError::Budget)?;
-        let target_lease = prev_lease.saturating_add(actual_bytes);
         if target_lease > self.memory_lease.bytes() {
-            if let Err(error) = self
+            if let Err(e) = self
                 .memory_lease
                 .expand(target_lease - self.memory_lease.bytes(), 0)
             {
+                drop(digest_owned);
+                drop(name_owned);
                 self.memory_lease.shrink(prev_lease);
-                return Err(ManifestLoadError::Budget(format!(
-                    "{OPERATION_NAME}: manifest {}: {error}",
-                    self.path.display()
-                )));
+                return Err(budget_err(&self.path, e));
             }
         }
         self.files.insert(name_owned, digest_owned);
+        self.string_bytes = new_string_bytes;
+        if target_lease < self.memory_lease.bytes() {
+            self.memory_lease.shrink(target_lease);
+        }
         Ok(())
+    }
+
+    /// Record a written file entry while accounting for its heap and BTree
+    /// node memory against the active R16 ledger.
+    fn record_classified(&mut self, name: &str, digest: &str) -> Result<(), ManifestLoadError> {
+        self.record_json_entry(JsonStr::Borrowed(name), JsonStr::Borrowed(digest))
     }
 
     /// Name a file the operation wrote.
@@ -997,16 +1421,21 @@ impl Manifest {
     /// Remove a tracked entry and release its reserved bytes immediately.
     fn remove(&mut self, name: &str) {
         if let Some((key, value)) = self.files.remove_entry(name) {
-            if let Ok(entry_bytes) = manifest_entry_bytes(key.capacity(), value.capacity()) {
-                let remaining = self.memory_lease.bytes().saturating_sub(entry_bytes);
-                self.memory_lease.shrink(remaining);
+            let removed = (key.capacity() as u64).saturating_add(value.capacity() as u64);
+            drop(key);
+            drop(value);
+            self.string_bytes = self.string_bytes.saturating_sub(removed);
+            if let Ok(target) = manifest_resident_bytes(self.files.len(), self.string_bytes) {
+                self.memory_lease.shrink(target);
             }
         }
     }
 
-    /// Stream-write the manifest to disk through a bounded, R16-leased write
-    /// buffer without building an intermediate map, JSON DOM, or full string.
-    fn save(&self) -> Result<(), String> {
+    /// Stream-write the manifest to disk through a runtime-configurable,
+    /// R16-leased write buffer (uncapped in YOLO mode) without building an
+    /// intermediate map, JSON DOM, or full string. Returns the effective write
+    /// buffer size in bytes.
+    fn save(&self, requested_buffer_bytes: u64) -> Result<usize, String> {
         let wire = ManifestWire {
             files: &self.files,
             rate: self.rate.map(|(numerator, denominator)| [numerator, denominator]),
@@ -1014,7 +1443,12 @@ impl Manifest {
         let mut counter = ByteCounter(0);
         serde_json::to_writer_pretty(&mut counter, &wire)
             .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
-        let buf_len = counter.0.min(MANIFEST_WRITE_BUFFER_MAX).max(1);
+        let buf_len = resolve_manifest_write_buffer_bytes(
+            requested_buffer_bytes,
+            crate::memory_budget::shared_mode(),
+            crate::memory_budget::shared_io_chunk_bytes(),
+            counter.0,
+        );
 
         let nonce = getrandom::u64()
             .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
@@ -1050,7 +1484,7 @@ impl Manifest {
                 self.path.display()
             ));
         }
-        Ok(())
+        Ok(buf_len)
     }
 }
 
@@ -1586,7 +2020,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
                 files.push(path);
             }
             if manifest_dirty {
-                manifest.save()?;
+                let _ = manifest.save(options.manifest_write_buffer_bytes)?;
                 manifest_dirty = false;
             }
         }
@@ -1595,7 +2029,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
 
     if let Err(err) = loop_result {
         if manifest_dirty {
-            let _ = manifest.save();
+            let _ = manifest.save(options.manifest_write_buffer_bytes);
         }
         return Err(err);
     }
@@ -1675,7 +2109,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
     }
 
     manifest.rate = Some(fps);
-    manifest.save()?;
+    let manifest_write_buffer_bytes = manifest.save(options.manifest_write_buffer_bytes)?;
     drop(manifest);
     drop(batch);
     drop(reader);
@@ -1697,6 +2131,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
         exact,
         fps,
         bytes_written,
+        manifest_write_buffer_bytes,
     })
 }
 
@@ -1709,56 +2144,120 @@ struct CollectedFiles {
     memory_lease: HostMemoryLease,
 }
 
+/// Scratch headroom reserved while reading directory entry names from
+/// `fs::read_dir` (covers the transient `DirEntry` / `OsString` file name
+/// before a candidate `PathBuf` is reserved or skipped).
+const DIR_ENTRY_SCRATCH_BYTES: u64 = 1024;
+
 /// Memory (in bytes) attributed to one collected path outside the `Vec<PathBuf>`
-/// slot array: the `PathBuf` heap buffer plus the JSON report `Value` and
-/// serialized path copies (matching `reserve_files` on export).
-fn collected_path_entry_bytes(path: &PathBuf) -> Result<u64, String> {
-    let path_len = path.as_os_str().len() as u128;
-    let path_cap = (path.capacity() as u128).max(path_len);
+/// slot array given its OS string byte length and allocated capacity: the
+/// `PathBuf` heap buffer plus the JSON report `Value` and serialized path
+/// copies (matching `reserve_files` on export).
+fn collected_path_bytes_for(path_len: usize, path_cap: usize) -> Result<u64, String> {
+    let len = path_len as u128;
+    let cap = (path_cap as u128).max(len);
     let value_bytes = std::mem::size_of::<Value>() as u128;
-    bytes(value_bytes + path_cap + 2 * path_len)
+    bytes(value_bytes + cap + 2 * len)
+}
+
+/// Memory (in bytes) attributed to one collected `PathBuf` outside the
+/// `Vec<PathBuf>` slot array.
+fn collected_path_entry_bytes(path: &PathBuf) -> Result<u64, String> {
+    collected_path_bytes_for(path.as_os_str().len(), path.capacity())
+}
+
+/// Construct an owned `PathBuf` from `&Path` using fallible exact reservation.
+fn try_clone_path(source: &Path) -> Result<PathBuf, String> {
+    let raw = source.as_os_str();
+    let mut os = OsString::new();
+    os.try_reserve_exact(raw.len())
+        .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+    os.push(raw);
+    Ok(PathBuf::from(os))
+}
+
+/// Construct `dir.join(file_name)` using fallible exact reservation so no
+/// reallocation occurs after reserving `dir.len() + 1 + file_name.len()`.
+fn try_join_path(dir: &Path, file_name: &OsStr) -> Result<PathBuf, String> {
+    let est_len = dir
+        .as_os_str()
+        .len()
+        .checked_add(1)
+        .and_then(|v| v.checked_add(file_name.len()))
+        .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+    let mut os = OsString::new();
+    os.try_reserve_exact(est_len)
+        .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+    let mut path = PathBuf::from(os);
+    path.push(dir);
+    path.push(file_name);
+    Ok(path)
 }
 
 /// The PCX files of a folder, or the one file that was named, enumerated and
-/// retained within the active R16 memory budget.
+/// retained within the active R16 memory budget. Every candidate `PathBuf` is
+/// reserved against the ledger before allocation.
 fn collect_pcx_files(source: &Path) -> Result<CollectedFiles, String> {
     let metadata = fs::symlink_metadata(source)
         .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
     let mut memory_lease = HostMemoryLease::empty();
     let mut paths: Vec<PathBuf> = Vec::new();
     if !metadata.is_dir() {
-        let single = source.to_path_buf();
-        let entry_bytes = collected_path_entry_bytes(&single)?;
+        let source_len = source.as_os_str().len();
+        let est_entry_bytes = collected_path_bytes_for(source_len, source_len)?;
         let vec_bytes = bytes(std::mem::size_of::<PathBuf>() as u128)?;
-        let total = entry_bytes
+        let total = est_entry_bytes
             .checked_add(vec_bytes)
             .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        // Reserve before allocating either `single: PathBuf` or `paths`.
         memory_lease
             .expand(total, 0)
             .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+        let single = try_clone_path(source)?;
+        let entry_bytes = collected_path_entry_bytes(&single)?;
         paths
             .try_reserve_exact(1)
             .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
-        paths.push(single);
-        let live_vec_bytes = bytes(paths.capacity() as u128 * std::mem::size_of::<PathBuf>() as u128)?;
+        let live_vec_bytes =
+            bytes(paths.capacity() as u128 * std::mem::size_of::<PathBuf>() as u128)?;
         let live_total = entry_bytes
             .checked_add(live_vec_bytes)
             .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
-        sync_host_lease(&mut memory_lease, live_total, "the file list")?;
+        if let Err(err) = sync_host_lease(&mut memory_lease, live_total, "the file list") {
+            drop(single);
+            drop(paths);
+            return Err(err);
+        }
+        paths.push(single);
         return Ok(CollectedFiles {
             paths,
             memory_lease,
         });
     }
 
+    // Reserve scratch headroom covering the transient `DirEntry` / `OsString`
+    // filename while enumerating entries. Declared before `entries` so the
+    // iterator drops before its scratch lease releases.
+    let mut entry_scratch_lease = reserve_host_memory(DIR_ENTRY_SCRATCH_BYTES, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
     let entries = fs::read_dir(source)
         .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
+    let dir_len = source.as_os_str().len();
     let mut live_entry_bytes = 0u64;
     for entry in entries {
         let entry = entry
             .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
-        let path = entry.path();
-        if !path
+        let file_name = entry.file_name();
+        let file_name_cap = file_name.capacity() as u64;
+        if file_name_cap > entry_scratch_lease.bytes() {
+            if let Err(err) =
+                sync_host_lease(&mut entry_scratch_lease, file_name_cap, "the file list")
+            {
+                drop(file_name);
+                return Err(err);
+            }
+        }
+        if !Path::new(&file_name)
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pcx"))
@@ -1790,15 +2289,35 @@ fn collect_pcx_files(source: &Path) -> Result<CollectedFiles, String> {
                 .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
             sync_host_lease(&mut memory_lease, live_total, "the file list")?;
         }
-        let entry_bytes = collected_path_entry_bytes(&path)?;
+        let est_path_len = dir_len
+            .checked_add(1)
+            .and_then(|v| v.checked_add(file_name.len()))
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        let est_entry_bytes = collected_path_bytes_for(est_path_len, est_path_len)?;
+        // Reserve the candidate `PathBuf` bytes strictly BEFORE allocating the
+        // joined `PathBuf`, so failures never allocate an unleased path.
         memory_lease
-            .expand(entry_bytes, 0)
+            .expand(est_entry_bytes, 0)
             .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
-        live_entry_bytes = live_entry_bytes
+        let path = try_join_path(source, &file_name)?;
+        drop(file_name);
+        let entry_bytes = collected_path_entry_bytes(&path)?;
+        let next_entry_bytes = live_entry_bytes
             .checked_add(entry_bytes)
             .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        let live_vec_bytes =
+            bytes(paths.capacity() as u128 * std::mem::size_of::<PathBuf>() as u128)?;
+        let live_total = next_entry_bytes
+            .checked_add(live_vec_bytes)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        if let Err(err) = sync_host_lease(&mut memory_lease, live_total, "the file list") {
+            drop(path);
+            return Err(err);
+        }
+        live_entry_bytes = next_entry_bytes;
         paths.push(path);
     }
+    drop(entry_scratch_lease);
     // Directory entry paths are unique, so unstable sort matches stable sort
     // identically without auxiliary heap allocation.
     paths.sort_unstable();
@@ -2021,7 +2540,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
     })?;
     manifest.record(&name, &written_digest)?;
     manifest.rate = Some(fps);
-    manifest.save()?;
+    let manifest_write_buffer_bytes = manifest.save(options.manifest_write_buffer_bytes)?;
     drop(manifest);
 
     let frames = collected.paths.len();
@@ -2045,6 +2564,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
         exact: true,
         fps,
         bytes_written,
+        manifest_write_buffer_bytes,
     })
 }
 
@@ -2171,6 +2691,14 @@ fn settings(request: &Value) -> Result<Options, String> {
             None => Ok(false),
             Some(value) => value.as_bool().ok_or_else(|| {
                 format!("{OPERATION_NAME}: overwrite must be true or false")
+            }),
+        }?,
+        manifest_write_buffer_bytes: match request.get("manifest_write_buffer_bytes") {
+            None => Ok(0),
+            Some(value) => value.as_u64().ok_or_else(|| {
+                format!(
+                    "{OPERATION_NAME}: manifest_write_buffer_bytes must be an unsigned 64-bit integer"
+                )
             }),
         }?,
         ..Options::default()
@@ -2374,7 +2902,7 @@ mod tests {
         let manifest_leased = manifest.memory_lease.bytes();
         assert!(manifest_leased > 400 * 100);
         assert_eq!(shared_reserved_host_bytes(), base + manifest_leased);
-        manifest.save().expect("save succeeds in roomy budget");
+        manifest.save(0).expect("save succeeds in roomy budget");
         let on_disk_len = fs::metadata(&manifest.path).expect("manifest exists").len();
         assert!(on_disk_len > 30_000, "manifest file size is {on_disk_len}");
 
@@ -2385,7 +2913,7 @@ mod tests {
             reserve: None,
         });
         let save_err = manifest
-            .save()
+            .save(0)
             .expect_err("Manifest::save must refuse when write buffer exceeds headroom");
         assert!(
             save_err.contains("memory budget"),
@@ -2460,7 +2988,7 @@ mod tests {
         let yolo_loaded = Manifest::load_lenient(Manifest::folder(&scratch_dir))
             .expect("YOLO loads large manifest uncapped");
         assert_eq!(yolo_loaded.files.len(), 400);
-        yolo_loaded.save().expect("YOLO saves manifest uncapped");
+        yolo_loaded.save(0).expect("YOLO saves manifest uncapped");
         drop(yolo_loaded);
         assert_eq!(shared_reserved_host_bytes(), base);
     }
@@ -2547,6 +3075,461 @@ mod tests {
         assert_eq!(yolo.paths.len(), 400);
         assert_eq!(shared_reserved_host_bytes(), base + yolo.memory_lease.bytes());
         drop(yolo);
+        assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    #[test]
+    fn btree_map_node_overhead_is_reserved_before_first_insert_and_across_splits() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Mutex, OnceLock};
+
+        static NODE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = NODE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(shared_config());
+
+        let node_size = btree_node_bytes() as u64;
+        assert!(
+            node_size >= 512,
+            "single BTreeMap<String, String> node reservation ({node_size}) must cover a full node"
+        );
+        assert_eq!(btree_map_node_bytes(0).unwrap(), 0);
+        assert_eq!(btree_map_node_bytes(1).unwrap(), node_size);
+        assert_eq!(btree_map_node_bytes(6).unwrap(), 2 * node_size);
+        assert_eq!(btree_map_node_bytes(11).unwrap(), 3 * node_size);
+        assert_eq!(btree_map_node_bytes(12).unwrap(), 3 * node_size);
+
+        let base = shared_reserved_host_bytes();
+        // A ceiling that covers only the old per-entry formula (128 + strings)
+        // but NOT a full BTreeMap leaf/internal node must refuse the very first insert.
+        let key = "frame0001.pcx";
+        let digest = "b".repeat(64);
+        let strings_only = (key.len() + digest.len()) as u64;
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + strings_only + 256),
+            reserve: None,
+        });
+        let mut manifest = Manifest::folder(Path::new("."));
+        let err = manifest
+            .record(key, &digest)
+            .expect_err("first insert must fail when ceiling cannot fit full BTreeMap node");
+        assert!(err.contains("memory budget"), "unexpected error: {err}");
+        assert!(manifest.files.is_empty());
+        assert_eq!(manifest.memory_lease.bytes(), 0);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Raising the ceiling to cover the full node + strings admits the insert.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + node_size + strings_only + 64),
+            reserve: None,
+        });
+        manifest
+            .record(key, &digest)
+            .expect("first insert succeeds once full BTreeMap node fits");
+        assert!(manifest.memory_lease.bytes() >= node_size + strings_only);
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + manifest.memory_lease.bytes()
+        );
+
+        // Updating an existing key reserves replacement digest while both old and new live,
+        // then shrinks cleanly to exact resident bytes.
+        let long_digest = "c".repeat(256);
+        let update_err = manifest
+            .record(key, &long_digest)
+            .expect_err("update must refuse when old + new digest exceed ceiling");
+        assert!(update_err.contains("memory budget"), "{update_err}");
+        assert_eq!(manifest.files.get(key).map(String::as_str), Some(digest.as_str()));
+
+        // Removing the final entry releases both string and node reservations to zero.
+        manifest.remove(key);
+        assert!(manifest.files.is_empty());
+        assert_eq!(manifest.memory_lease.bytes(), 0);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Splitting across 30 entries tracks node growth monotonically and releases cleanly.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + 1024 * 1024),
+            reserve: None,
+        });
+        for i in 0..30u32 {
+            manifest
+                .record(&format!("frame{i:04}.pcx"), &digest)
+                .expect("split insert succeeds");
+        }
+        assert!(manifest.memory_lease.bytes() >= btree_map_node_bytes(30).unwrap() + 30 * strings_only);
+        drop(manifest);
+        assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    #[test]
+    fn escaped_manifest_strings_are_reserved_before_allocation() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Mutex, OnceLock};
+
+        static ESCAPE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = ESCAPE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _restore = RestoreBudget(shared_config());
+        let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("pcx-manifest-escape-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch_dir);
+        fs::create_dir_all(&scratch_dir).expect("scratch dir created");
+        let _cleanup = CleanupDir(scratch_dir.clone());
+
+        // Construct a manifest with:
+        // - an escaped root key ("fi\u006ces")
+        // - a large ignored escaped value (must consume 0 heap allocations)
+        // - a large escaped key and escaped digest inside "files" (including unicode + surrogate pair)
+        let big_escaped_key = format!("frame\\u005f{}\\uD83D\\uDE00.pcx", "k".repeat(4096));
+        let big_escaped_digest = format!("\\u0061{}", "d".repeat(4096));
+        let ignored_blob = format!("\\n{}", "x".repeat(2048));
+        let json_doc = format!(
+            "{{\"ignored\":\"{ignored_blob}\",\"fi\\u006ces\":{{\"{big_escaped_key}\":\"{big_escaped_digest}\",\"non_string\":[1,2,3]}},\"ra\\u0074e\":[24,1]}}"
+        );
+        let manifest_path = scratch_dir.join(MANIFEST_NAME);
+        fs::write(&manifest_path, json_doc.as_bytes()).expect("escaped manifest written");
+        let file_len = json_doc.len() as u64;
+
+        let base = shared_reserved_host_bytes();
+        // Ceiling covers raw file + 1024 bytes, which is NOT enough for the
+        // 4 KiB escaped key allocation — must refuse cleanly BEFORE allocating.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + file_len + 1024),
+            reserve: None,
+        });
+        let err = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .err()
+            .expect("tight ceiling must refuse escaped key/digest before allocation");
+        assert!(err.contains("memory budget"), "unexpected error: {err}");
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Ceiling covering raw file + escaped key + BTreeMap node, but NOT the
+        // 4 KiB escaped digest, must also refuse cleanly and release everything.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + file_len + 4096 + btree_node_bytes() as u64 + 256),
+            reserve: None,
+        });
+        let err = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .err()
+            .expect("tight ceiling must refuse escaped digest before allocation");
+        assert!(err.contains("memory budget"), "unexpected error: {err}");
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Roomy ceiling decodes escapes, surrogate pairs, and rate faithfully.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + file_len + 32 * 1024),
+            reserve: None,
+        });
+        let loaded = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .expect("roomy ceiling loads escaped manifest");
+        let expected_key = format!("frame_{}\u{1F600}.pcx", "k".repeat(4096));
+        let expected_digest = format!("a{}", "d".repeat(4096));
+        assert_eq!(loaded.files.len(), 1);
+        assert_eq!(
+            loaded.files.get(&expected_key).map(String::as_str),
+            Some(expected_digest.as_str())
+        );
+        assert_eq!(loaded.rate, Some((24, 1)));
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + loaded.memory_lease.bytes()
+        );
+        drop(loaded);
+        assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    #[test]
+    fn collect_pcx_files_reserves_single_and_folder_paths_before_allocation() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Mutex, OnceLock};
+
+        static PRE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = PRE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _restore = RestoreBudget(shared_config());
+        let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("pcx-collect-prereserve-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch_dir);
+        fs::create_dir_all(&scratch_dir).expect("scratch dir created");
+        let _cleanup = CleanupDir(scratch_dir.clone());
+
+        let single_file = scratch_dir.join("frame0001.pcx");
+        fs::write(&single_file, b"pcx").expect("single pcx created");
+        fs::write(scratch_dir.join("ignore.txt"), b"txt").expect("non-pcx created");
+
+        let base = shared_reserved_host_bytes();
+        // Single-file collection must refuse before allocating PathBuf when
+        // ceiling is smaller than one path entry.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + 32),
+            reserve: None,
+        });
+        let single_err = collect_pcx_files(&single_file)
+            .err()
+            .expect("single-file collection must refuse below path entry bytes");
+        assert!(
+            single_err.contains("the file list") && single_err.contains("memory budget"),
+            "{single_err}"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Folder collection must refuse when ceiling covers scratch + vec slots
+        // but NOT the candidate `.pcx` PathBuf, leaving zero leased bytes.
+        let vec_16_bytes = (16 * std::mem::size_of::<PathBuf>()) as u64;
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + DIR_ENTRY_SCRATCH_BYTES + vec_16_bytes + 16),
+            reserve: None,
+        });
+        let folder_err = collect_pcx_files(&scratch_dir)
+            .err()
+            .expect("folder collection must refuse before allocating candidate PathBuf");
+        assert!(
+            folder_err.contains("the file list") && folder_err.contains("memory budget"),
+            "{folder_err}"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Roomy ceiling collects only the `.pcx` file, skips `ignore.txt`, and
+        // releases the transient directory scratch lease before returning.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + 64 * 1024),
+            reserve: None,
+        });
+        let collected = collect_pcx_files(&scratch_dir).expect("roomy folder collection succeeds");
+        assert_eq!(collected.paths, vec![single_file]);
+        assert_eq!(
+            shared_reserved_host_bytes(),
+            base + collected.memory_lease.bytes()
+        );
+        drop(collected);
+        assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    #[test]
+    fn manifest_write_buffer_is_runtime_configurable_and_uncapped_in_yolo() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Mutex, OnceLock};
+
+        static BUF_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = BUF_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let _restore = RestoreBudget(shared_config());
+
+        // Pure resolver unit assertions across all modes and explicit overrides.
+        let large_manifest = 300 * 1024usize;
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(0, ResourceMode::Standard, None, large_manifest),
+            DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES
+        );
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(0, ResourceMode::Performance, None, large_manifest),
+            DEFAULT_PERFORMANCE_MANIFEST_WRITE_BUFFER_BYTES
+        );
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(
+                0,
+                ResourceMode::Standard,
+                Some(128 * 1024),
+                large_manifest
+            ),
+            128 * 1024
+        );
+        // Explicit user buffer sizes are honoured both below and above 64 KiB.
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(4096, ResourceMode::Standard, None, large_manifest),
+            4096
+        );
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(
+                196 * 1024,
+                ResourceMode::Standard,
+                None,
+                large_manifest
+            ),
+            196 * 1024
+        );
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(
+                u64::MAX,
+                ResourceMode::Standard,
+                None,
+                large_manifest
+            ),
+            large_manifest
+        );
+        // YOLO lifts all software buffer caps regardless of default or saved value.
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(0, ResourceMode::Yolo, None, large_manifest),
+            large_manifest
+        );
+        assert_eq!(
+            resolve_manifest_write_buffer_bytes(4096, ResourceMode::Yolo, None, large_manifest),
+            large_manifest
+        );
+
+        // Request parsing accepts wide u64 values and rejects negative/non-integer values.
+        let parsed = options_from_request(&json!({
+            "source": "/tmp/a.mov",
+            "output": "/tmp/out",
+            "manifest_write_buffer_bytes": u64::MAX
+        }))
+        .expect("u64::MAX buffer setting parses");
+        assert_eq!(parsed.manifest_write_buffer_bytes, u64::MAX);
+        assert!(
+            options_from_request(&json!({
+                "source": "/tmp/a.mov",
+                "output": "/tmp/out",
+                "manifest_write_buffer_bytes": -1
+            }))
+            .is_err()
+        );
+
+        // Real Manifest::save (> 64 KiB manifest on disk) verifies actual buffer behavior.
+        let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("pcx-manifest-buf-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch_dir);
+        fs::create_dir_all(&scratch_dir).expect("scratch dir created");
+        let _cleanup = CleanupDir(scratch_dir.clone());
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+            reserve: None,
+        });
+        let base = shared_reserved_host_bytes();
+        let mut manifest = Manifest::folder(&scratch_dir);
+        let dummy_digest = "e".repeat(64);
+        for i in 0..1000u32 {
+            manifest
+                .record(&format!("frame{i:06}.pcx"), &dummy_digest)
+                .expect("record succeeds");
+        }
+        manifest.rate = Some((24, 1));
+        let manifest_leased = manifest.memory_lease.bytes();
+
+        // Standard default uses 64 KiB for > 64 KiB manifest.
+        let std_buf = manifest.save(0).expect("Standard default save succeeds");
+        let on_disk_len = fs::metadata(&manifest.path).expect("manifest written").len() as usize;
+        assert!(
+            on_disk_len > 80 * 1024,
+            "manifest must exceed 64 KiB (actual {on_disk_len})"
+        );
+        assert_eq!(std_buf, DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES);
+
+        // Explicit 128 KiB buffer is NOT capped at 64 KiB.
+        let wide_buf = manifest
+            .save(128 * 1024)
+            .expect("explicit > 64 KiB buffer succeeds");
+        assert_eq!(wide_buf, on_disk_len.min(128 * 1024));
+        assert!(wide_buf > DEFAULT_STANDARD_MANIFEST_WRITE_BUFFER_BYTES);
+
+        // Tight headroom (16 KiB above manifest_leased) refuses 64 KiB default
+        // but succeeds when runtime-configured to a 4 KiB buffer.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + manifest_leased + 16 * 1024),
+            reserve: None,
+        });
+        assert!(
+            manifest.save(0).is_err(),
+            "64 KiB default write buffer must refuse under 16 KiB headroom"
+        );
+        let small_buf = manifest
+            .save(4096)
+            .expect("4 KiB configured buffer succeeds under 16 KiB headroom");
+        assert_eq!(small_buf, 4096);
+
+        // YOLO mode lifts the buffer cap to the full serialized manifest length.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        let yolo_buf = manifest.save(0).expect("YOLO save succeeds uncapped");
+        assert_eq!(yolo_buf, on_disk_len);
+
+        drop(manifest);
         assert_eq!(shared_reserved_host_bytes(), base);
     }
 }

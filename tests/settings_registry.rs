@@ -3116,3 +3116,99 @@ fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
         );
     }
 }
+
+#[test]
+fn pcx_sequence_manifest_write_buffer_bytes_is_wide_persisted_and_validated() {
+    let mut registry = SettingsRegistry::new();
+    let desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "pcx_sequence.manifest_write_buffer_bytes")
+        .expect("pcx_sequence.manifest_write_buffer_bytes descriptor");
+    assert_eq!(desc.rule, Rule::NonNegativeU64);
+    assert_eq!(
+        registry
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        0
+    );
+
+    for accepted in [0u64, 4096, 131_072, 4_294_967_296, u64::MAX] {
+        registry
+            .set_user(
+                "pcx_sequence.manifest_write_buffer_bytes",
+                SettingValue::Int(i128::from(accepted)),
+            )
+            .unwrap_or_else(|e| {
+                panic!("pcx_sequence.manifest_write_buffer_bytes must accept {accepted}: {e}")
+            });
+        assert_eq!(
+            registry
+                .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+                .unwrap(),
+            accepted
+        );
+    }
+
+    for rejected in [
+        SettingValue::Int(-1),
+        SettingValue::Text("65536".into()),
+        SettingValue::Float(4096.5),
+    ] {
+        assert!(
+            registry
+                .set_user("pcx_sequence.manifest_write_buffer_bytes", rejected.clone())
+                .is_err(),
+            "pcx_sequence.manifest_write_buffer_bytes must reject {rejected:?}"
+        );
+    }
+    assert_eq!(
+        registry
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // JSON round-trip preserves u64::MAX cleanly.
+    let doc = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(
+        loaded
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // CLI and RPC dispatch accept wide non-negative values.
+    let mut cli_reg = SettingsRegistry::new();
+    let outcome = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "pcx_sequence.manifest_write_buffer_bytes=262144".to_owned(),
+        ],
+        &mut cli_reg,
+    );
+    match outcome {
+        CliOutcome::Set(view) => assert_eq!(view.value, SettingValue::Int(262_144)),
+        other => panic!("CLI must set pcx_sequence.manifest_write_buffer_bytes: {other:?}"),
+    }
+
+    let mut rpc_reg = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut rpc_reg,
+        &json!({
+            "method": "settings.set",
+            "key": "pcx_sequence.manifest_write_buffer_bytes",
+            "value": 131_072u64
+        })
+        .to_string(),
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        rpc_reg
+            .get_u64("pcx_sequence.manifest_write_buffer_bytes")
+            .unwrap(),
+        131_072
+    );
+}

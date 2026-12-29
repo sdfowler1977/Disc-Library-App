@@ -1420,6 +1420,7 @@ fn the_published_fields_round_trip_and_a_misspelled_field_is_refused() {
     request.insert("start_number".into(), json!(1));
     request.insert("digits".into(), json!(2));
     request.insert("overwrite".into(), json!(true));
+    request.insert("manifest_write_buffer_bytes".into(), json!(131_072));
 
     // The published surface and the request agree on the field names.
     let tools = server.tools_list();
@@ -2919,4 +2920,245 @@ fn the_import_accounts_for_large_folder_and_manifest_in_memory_budget() {
     );
     assert_eq!(yolo_large["frames"], json!(LARGE_COUNT), "{yolo_large}");
     assert!(yolo_large_out.is_file() && fs::metadata(&yolo_large_out).unwrap().len() > 0);
+}
+
+/// The manifest write buffer is runtime-configurable across CLI, persisted
+/// `settings_registry`, and served RPC (never hard-capped at 64 KiB) and is
+/// uncapped in YOLO mode. Invalid buffer values fail locally without affecting
+/// subsequent valid operations.
+#[test]
+fn the_manifest_write_buffer_is_runtime_configurable_and_uncapped_in_yolo() {
+    let scratch = Scratch::new("manifest-write-buffer-config");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Create a 1,000-frame uncompressed movie (tiny 4x4 frames) so the exported
+    // `.pcx-sequence.json` manifest exceeds 64 KiB (~90 KiB) on real media.
+    const FRAME_COUNT: usize = 900;
+    let frame = Picture::with_alpha(
+        4,
+        4,
+        vec![Colour::new(0x40_00, 0x80_00, 0xC0_00); 16],
+        None,
+    )
+    .expect("tiny picture built");
+    let pictures = vec![frame; FRAME_COUNT];
+    let source = root.join("tiny-900.mov");
+    write_uncompressed_rgba(&source, &pictures);
+
+    // 1. Default Standard mode uses 64 KiB for a > 64 KiB manifest.
+    let out_std = root.join("seq-std");
+    let std_answer = export(
+        &data,
+        &source,
+        &out_std,
+        json!({ "pixel_format": "rgb24", "compression": "rle" }),
+    );
+    let manifest_len = fs::metadata(out_std.join(".pcx-sequence.json"))
+        .expect("exported manifest exists")
+        .len();
+    assert!(
+        manifest_len > 64 * 1024,
+        "exported manifest must exceed 64 KiB (actual {manifest_len})"
+    );
+    assert_eq!(
+        std_answer["manifest_write_buffer_bytes"],
+        json!(64 * 1024),
+        "Standard automatic default must use 64 KiB: {std_answer}"
+    );
+
+    // 2. Explicit CLI override > 64 KiB (128 KiB) is honoured with no 64 KiB cap.
+    let out_wide = root.join("seq-wide");
+    let wide_answer = export(
+        &data,
+        &source,
+        &out_wide,
+        json!({
+            "pixel_format": "rgb24",
+            "compression": "rle",
+            "manifest_write_buffer_bytes": 131_072
+        }),
+    );
+    let wide_expected = manifest_len.min(131_072);
+    assert_eq!(
+        wide_answer["manifest_write_buffer_bytes"],
+        json!(wide_expected),
+        "explicit 128 KiB buffer must not be capped at 64 KiB: {wide_answer}"
+    );
+    assert!(wide_expected > 64 * 1024);
+
+    // 3. Persisted `pcx_sequence.manifest_write_buffer_bytes` setting drives
+    //    subsequent CLI and served RPC calls.
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            "pcx_sequence.manifest_write_buffer_bytes=4096",
+        ],
+    );
+    let server = Server::start(&data);
+    let out_rpc_small = root.join("seq-rpc-small");
+    let rpc_answer = server.call(
+        "pcx_sequence",
+        json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output": out_rpc_small.to_string_lossy(),
+            "pixel_format": "rgb24",
+            "compression": "rle"
+        }),
+    );
+    assert_eq!(rpc_answer["isError"], false, "{rpc_answer}");
+    let rpc_payload: Value =
+        serde_json::from_str(&answer_text(&rpc_answer)).expect("RPC response JSON");
+    assert_eq!(
+        rpc_payload["manifest_write_buffer_bytes"],
+        json!(4096),
+        "persisted 4 KiB buffer setting must govern served RPC export: {rpc_payload}"
+    );
+
+    // 4. Scoped refusal: negative buffer size fails locally without degrading RPC.
+    let bad_rpc = server.call(
+        "pcx_sequence",
+        json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output": root.join("seq-bad").to_string_lossy(),
+            "manifest_write_buffer_bytes": -5
+        }),
+    );
+    assert_eq!(bad_rpc["isError"], true, "negative buffer size must be refused");
+    assert!(!root.join("seq-bad").exists());
+
+    // Subsequent valid RPC call succeeds cleanly in the same server process.
+    let out_rpc_after = root.join("seq-rpc-after");
+    let recovered = server.call(
+        "pcx_sequence",
+        json!({
+            "action": "export",
+            "source": source.to_string_lossy(),
+            "output": out_rpc_after.to_string_lossy(),
+            "frame_count": 2,
+            "manifest_write_buffer_bytes": 4096
+        }),
+    );
+    assert_eq!(recovered["isError"], false, "RPC stays healthy after scoped refusal: {recovered}");
+    drop(server);
+
+    // 5. YOLO mode lifts the buffer cap completely (even with the persisted
+    //    4096 setting still stored), using the full serialized manifest length.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let out_yolo = root.join("seq-yolo");
+    let yolo_answer = export(
+        &data,
+        &source,
+        &out_yolo,
+        json!({ "pixel_format": "rgb24", "compression": "rle" }),
+    );
+    let yolo_manifest_len = fs::metadata(out_yolo.join(".pcx-sequence.json"))
+        .expect("YOLO manifest exists")
+        .len();
+    assert_eq!(
+        yolo_answer["manifest_write_buffer_bytes"],
+        json!(yolo_manifest_len),
+        "YOLO mode must lift manifest write buffer cap to full serialized length: {yolo_answer}"
+    );
+    assert!(yolo_manifest_len > 64 * 1024);
+}
+
+/// Escaped-string manifests are charged before allocation through the public
+/// CLI import path, refused cleanly under a tight Standard ceiling, and
+/// accepted under a roomy ceiling or YOLO mode.
+#[test]
+fn escaped_manifest_strings_are_accounted_in_cli_import() {
+    let scratch = Scratch::new("escaped-manifest-cli-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let src_dir = root.join("escaped-folder");
+    fs::create_dir_all(&src_dir).expect("folder created");
+    let frame = flat_picture(8, 8, [64, 128, 192]);
+    write_pcx(&src_dir.join("frame0001.pcx"), &frame, PixelFormat::Rgb24, Compression::Rle);
+
+    // Build a manifest with ~80 KiB of escaped string entries (each entry uses
+    // `\u0061` escapes so it would previously allocate unleased temporaries).
+    let mut entries = Vec::with_capacity(400);
+    let escaped_digest = format!("\\u0061{}", "f".repeat(120));
+    for i in 0..400usize {
+        entries.push(format!(
+            "\"frame\\u005f{i:06}.pcx\":\"{escaped_digest}\""
+        ));
+    }
+    let manifest_body = format!("{{\"files\":{{{}}},\"rate\":[30,1]}}", entries.join(","));
+    fs::write(src_dir.join(".pcx-sequence.json"), &manifest_body).expect("escaped manifest written");
+    let manifest_len = manifest_body.len() as u64;
+
+    // Ceiling covers raw manifest + 4 KiB, too small for parsed entries + BTree nodes.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": manifest_len + 4096
+            })
+            .to_string(),
+        ],
+    );
+    let refused_out = root.join("escaped-refused.mov");
+    let err = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": src_dir.to_string_lossy(),
+                "output": refused_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("manifest") && err.contains("memory budget"),
+        "tight ceiling must refuse escaped manifest against memory budget: {err}"
+    );
+    assert!(!refused_out.exists());
+
+    // Roomy ceiling imports cleanly and preserves the manifest rate (30/1).
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 16 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let ok_out = root.join("escaped-ok.mov");
+    let ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": src_dir.to_string_lossy(),
+            "output": ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(ok["frames"], json!(1), "{ok}");
+    assert_eq!(ok["fps"], json!(30), "{ok}");
+    assert!(ok_out.is_file());
 }
