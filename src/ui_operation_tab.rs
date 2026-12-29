@@ -13065,6 +13065,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "rolling_shutter"
                 | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
@@ -35927,6 +35928,130 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn rolling_shutter_gui_runs_ordinary_and_scoped_failure_cleanly() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("rolling-shutter-gui");
+        let source = data.path.join("clip.m2v");
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                frame_count: 4,
+                aspect: VideoAspect::Ratio4x3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 176,
+            }),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Saved defaults accept tuning fields (including uncapped audio_bitrate_kbps
+        // and shear_sample_rows) and refuse request-owned fields or invalid counts.
+        app.action(r#"cfg:set:rolling_shutter:{"correction_strength":1.25,"workers":1,"shear_sample_rows":12,"analysis_height":32,"audio_bitrate_kbps":640}"#)
+            .unwrap();
+        assert!(
+            app.action(r#"cfg:set:rolling_shutter:{"output":"nope.mp4"}"#)
+                .is_err()
+        );
+        assert!(
+            app.action(r#"cfg:set:rolling_shutter:{"audio_bitrate_kbps":0}"#)
+                .is_err()
+        );
+        assert!(
+            app.action(r#"cfg:set:rolling_shutter:{"shear_sample_rows":1}"#)
+                .is_err()
+        );
+
+        app.action("operations_page").unwrap();
+        let page = operation_names()
+            .iter()
+            .position(|k| *k == "rolling_shutter")
+            .unwrap()
+            / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:rolling_shutter"));
+
+        app.action("op:kind:rolling_shutter").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:source"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:analyze"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:preview"));
+
+        // Second field page exposes shear_sample_rows and audio_bitrate_kbps on the Operations UI.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:shear_sample_rows"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:audio_bitrate_kbps"));
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // Ordinary artifact-free analyze execution through the GUI uses saved defaults.
+        app.action("op:action:analyze").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["operation"], "rolling_shutter");
+        assert_eq!(response["action"], "analyze");
+        assert_eq!(response["frames"], 4);
+        assert_eq!(response["correction_strength"], 1.25);
+        assert_eq!(response["shear_sample_rows"], 12);
+        assert_eq!(response["audio_bitrate_kbps"], 640);
+
+        // Explicit UI audio_bitrate_kbps and shear_sample_rows override saved defaults.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:audio_bitrate_kbps").unwrap();
+        app.input("64");
+        app.action("op:field:shear_sample_rows").unwrap();
+        app.input("48");
+        execute(&mut app, &mut canvas);
+        let custom_audio = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(custom_audio["audio_bitrate_kbps"], 64);
+        assert_eq!(custom_audio["shear_sample_rows"], 48);
+        assert_eq!(custom_audio["effective_shear_sample_rows"], 48);
+
+        // Scoped failure (out-of-range preview frame) fails locally without
+        // disabling subsequent operations.
+        app.action("op:action:preview").unwrap();
+        app.draw(&mut canvas);
+        app.operation.fields.insert("frame".into(), "99".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("out of range"),
+            "expected scoped out-of-range message in GUI result, got: {}",
+            app.operation.result
+        );
+
+        // Subsequent ordinary analyze succeeds cleanly in the same GUI session.
+        app.operation.fields.remove("frame");
+        app.action("op:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let recovered = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(recovered["operation"], "rolling_shutter");
+        assert_eq!(recovered["frames"], 4);
+        assert_eq!(recovered["audio_bitrate_kbps"], 64);
+        assert_eq!(recovered["shear_sample_rows"], 48);
     }
 
     #[test]
