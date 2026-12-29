@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:99a061b4ec3279abed3b5e336a01efab43384eee2f38d9c8bef56e08e3b06000",
+  "content_digest": "sha256:3ea61f3d51657aa865da85b59b3917ab05fbe28da062de5ec8201eafa85bd332",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -710,6 +710,43 @@
         "yolo:bool"
       ]
     },
+    "sgi_rgb_sequence": {
+      "label": "SGI RGB sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "timeline:path",
+        "timeline_text:text",
+        "sources:list:reel.text|path.path",
+        "bit_depth:choice:8|16",
+        "channels:choice:1|2|3|4",
+        "compression:choice:verbatim|rle",
+        "orientation:choice:left_to_right_top_to_bottom|right_to_left_top_to_bottom|left_to_right_bottom_to_top|right_to_left_bottom_to_top|left_to_right_top_to_bottom_column_plane_interleave|right_to_left_top_to_bottom_column_plane_interleave|left_to_right_bottom_to_top_column_plane_interleave|right_to_left_bottom_to_top_column_plane_interleave",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "start_number:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_step:uint",
+        "fps:uint",
+        "denominator:uint",
+        "image_name:text",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "memory_budget_bytes:uint",
+        "yolo:bool",
+        "width:uint",
+        "height:uint",
+        "sample_limit:uint"
+      ]
+    },
+
     "keyframe_motion": {
       "label": "Keyframe motion",
       "fields": [
@@ -2853,6 +2890,42 @@
         "output:path",
         "format:choice:m3u|pls|json",
         "overwrite:bool"
+      ]
+    },
+    "library_search": {
+      "label": "Library search",
+      "actions": [
+        "search",
+        "save",
+        "list_saved",
+        "delete_saved",
+        "index",
+        "reindex"
+      ],
+      "fields": [
+        "root:path",
+        "directory:path",
+        "query:text",
+        "format:text",
+        "year_min:int",
+        "year_max:int",
+        "resolution:text",
+        "codec:text",
+        "audio_language:text",
+        "subtitle_language:text",
+        "genre:text",
+        "collection:text",
+        "person:text",
+        "min_duration_seconds:uint",
+        "max_duration_seconds:uint",
+        "has_duplicate:bool",
+        "sort:text",
+        "limit:uint",
+        "offset:uint",
+        "saved:text",
+        "name:text",
+        "digest:bool",
+        "workers:uint"
       ]
     },
     "radio_hub": {
