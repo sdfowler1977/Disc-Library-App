@@ -736,6 +736,8 @@ impl EngineSettings {
                 self.basic.region_mode
             ));
         }
+        disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&self.basic.window_method)
+            .map_err(|e| format!("Invalid basic window capture method: {e}"))?;
         validate_encode_choices("basic", &self.basic.video_codec, &self.basic.rate_control, &self.basic.timing, &self.basic.container)?;
         validate_encode_choices("studio", &self.studio.video_codec, &self.studio.rate_control, &self.studio.timing, &self.studio.container)?;
         validate_audio_tracks(&self.basic.audio_tracks)?;

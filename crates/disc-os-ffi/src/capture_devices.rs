@@ -1430,6 +1430,8 @@ mod platform {
         root_window: unsafe extern "C" fn(P, i32) -> usize,
         get_image: unsafe extern "C" fn(P, usize, i32, i32, u32, u32, u64, i32) -> *mut XImage,
         destroy_image: unsafe extern "C" fn(*mut XImage) -> i32,
+        free_pixmap: unsafe extern "C" fn(P, u64) -> i32,
+        sync: unsafe extern "C" fn(P, i32) -> i32,
         set_error_handler: unsafe extern "C" fn(Option<unsafe extern "C" fn(P, P) -> i32>) -> P,
         get_default: unsafe extern "C" fn(P, *const std::ffi::c_char, *const std::ffi::c_char) -> *const std::ffi::c_char,
         get_atom_name: unsafe extern "C" fn(P, u64) -> *const std::ffi::c_char,
@@ -1495,6 +1497,8 @@ mod platform {
                 root_window: symbol(handle, "XRootWindow")?,
                 get_image: symbol(handle, "XGetImage")?,
                 destroy_image: symbol(handle, "XDestroyImage")?,
+                free_pixmap: symbol(handle, "XFreePixmap")?,
+                sync: symbol(handle, "XSync")?,
                 set_error_handler: symbol(handle, "XSetErrorHandler")?,
                 get_default: symbol(handle, "XGetDefault")?,
                 get_atom_name: symbol(handle, "XGetAtomName")?,
@@ -1766,6 +1770,7 @@ mod platform {
     }
 
     struct XCompositeLib {
+        query_extension: unsafe extern "C" fn(P, *mut i32, *mut i32) -> i32,
         redirect_window: unsafe extern "C" fn(P, u64, i32),
         name_window_pixmap: unsafe extern "C" fn(P, u64) -> u64,
     }
@@ -1792,6 +1797,7 @@ mod platform {
                 return None;
             }
             Some(XCompositeLib {
+                query_extension: symbol(handle, "XCompositeQueryExtension")?,
                 redirect_window: symbol(handle, "XCompositeRedirectWindow")?,
                 name_window_pixmap: symbol(handle, "XCompositeNameWindowPixmap")?,
             })
@@ -1871,6 +1877,8 @@ mod platform {
             // SAFETY: self.display and self.root are live and exclusively owned by `&mut self`.
             let (w, h, mut bgra) = unsafe { capture_region_on_display(self.x, self.display, self.root, rect)? };
             if self.options.capture_cursor {
+                let origin_x = rect.x.max(self.bounds.x);
+                let origin_y = rect.y.max(self.bounds.y);
                 unsafe {
                     composite_xfixes_cursor_onto_bgra(
                         self.x,
@@ -1878,8 +1886,8 @@ mod platform {
                         &mut bgra,
                         w,
                         h,
-                        rect.x,
-                        rect.y,
+                        origin_x,
+                        origin_y,
                     );
                 }
             }
@@ -1917,14 +1925,14 @@ mod platform {
                 let win_rect = rect_override.unwrap_or_else(|| {
                     CaptureRect::new(wx, wy, attr.width as u32, attr.height as u32).even()
                 });
-                let try_composite = || -> super::R<(usize, usize, Vec<u8>)> {
-                    let drawable = if let Some(xc) = xcomposite() {
-                        (xc.redirect_window)(self.display, window_id, 0);
-                        let pix = (xc.name_window_pixmap)(self.display, window_id);
-                        if pix != 0 { pix as usize } else { window_id as usize }
-                    } else {
-                        window_id as usize
-                    };
+                let try_composite = || -> super::R<(usize, usize, Vec<u8>, i32, i32)> {
+                    let xc = xcomposite()
+                        .ok_or_else(|| "libXcomposite.so.1 is not available".to_string())?;
+                    let mut ev_base = 0i32;
+                    let mut err_base = 0i32;
+                    if (xc.query_extension)(self.display, &mut ev_base, &mut err_base) == 0 {
+                        return Err("XComposite extension is not enabled on this X server".into());
+                    }
                     let sub_x = (win_rect.x - wx).max(0);
                     let sub_y = (win_rect.y - wy).max(0);
                     let max_w = (attr.width - sub_x).max(0) as u32;
@@ -1934,9 +1942,15 @@ mod platform {
                     if w < 2 || h < 2 {
                         return Err("X11 window capture rectangle collapsed below 2x2".into());
                     }
+                    (xc.redirect_window)(self.display, window_id, 0);
+                    (self.x.sync)(self.display, 0);
+                    let pix = (xc.name_window_pixmap)(self.display, window_id);
+                    if pix == 0 {
+                        return Err("XCompositeNameWindowPixmap returned null pixmap".into());
+                    }
                     let img = (self.x.get_image)(
                         self.display,
-                        drawable,
+                        pix as usize,
                         sub_x,
                         sub_y,
                         w,
@@ -1944,52 +1958,80 @@ mod platform {
                         !0u64,
                         2,
                     );
-                    if img.is_null() {
-                        return Err("XGetImage on window drawable returned null".into());
-                    }
-                    let mut bgra = vec![0u8; w as usize * h as usize * 4];
-                    let ok = copy_ximage_into(img, w as usize, h as usize, 0, 0, w as usize, &mut bgra);
-                    (self.x.destroy_image)(img);
-                    if !ok {
-                        return Err("Unsupported X11 window pixel layout".into());
-                    }
-                    Ok((w as usize, h as usize, bgra))
+                    let result = if img.is_null() {
+                        Err("XGetImage on XComposite window pixmap returned null".into())
+                    } else {
+                        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+                        let ok =
+                            copy_ximage_into(img, w as usize, h as usize, 0, 0, w as usize, &mut bgra);
+                        (self.x.destroy_image)(img);
+                        if !ok {
+                            Err("Unsupported X11 window pixel layout".into())
+                        } else {
+                            Ok((w as usize, h as usize, bgra, wx + sub_x, wy + sub_y))
+                        }
+                    };
+                    (self.x.free_pixmap)(self.display, pix);
+                    result
                 };
 
                 let prefer_composite = matches!(self.options.method, M::Auto | M::X11Composite);
-                let (w, h, mut bgra, method_used, fallback_reason) = if prefer_composite {
-                    match try_composite() {
-                        Ok((w, h, bgra)) => (w, h, bgra, M::X11Composite, None),
-                        Err(err) => {
-                            let (w, h, bgra) = capture_region_on_display(
-                                self.x,
-                                self.display,
-                                self.root,
-                                win_rect,
-                            )?;
-                            let reason = if self.options.method == M::X11Composite {
-                                Some(format!(
-                                    "requested 'x11_composite' unavailable ({err}); fell back to 'x11_ximage'"
-                                ))
-                            } else {
-                                None
-                            };
-                            (w, h, bgra, M::X11XImage, reason)
+                let (w, h, mut bgra, origin_x, origin_y, method_used, fallback_reason) =
+                    if prefer_composite {
+                        match try_composite() {
+                            Ok((w, h, bgra, ox, oy)) => {
+                                (w, h, bgra, ox, oy, M::X11Composite, None)
+                            }
+                            Err(err) => {
+                                let (w, h, bgra) = capture_region_on_display(
+                                    self.x,
+                                    self.display,
+                                    self.root,
+                                    win_rect,
+                                )?;
+                                let reason = if self.options.method == M::X11Composite {
+                                    Some(format!(
+                                        "requested 'x11_composite' unavailable ({err}); fell back to 'x11_ximage'"
+                                    ))
+                                } else {
+                                    None
+                                };
+                                (
+                                    w,
+                                    h,
+                                    bgra,
+                                    win_rect.x.max(self.bounds.x),
+                                    win_rect.y.max(self.bounds.y),
+                                    M::X11XImage,
+                                    reason,
+                                )
+                            }
                         }
-                    }
-                } else {
-                    let (w, h, bgra) =
-                        capture_region_on_display(self.x, self.display, self.root, win_rect)?;
-                    let reason = if self.options.method != M::X11XImage {
-                        Some(format!(
-                            "requested '{}' unavailable on X11; fell back to 'x11_ximage'",
-                            self.options.method.as_str()
-                        ))
                     } else {
-                        None
+                        let (w, h, bgra) = capture_region_on_display(
+                            self.x,
+                            self.display,
+                            self.root,
+                            win_rect,
+                        )?;
+                        let reason = if self.options.method != M::X11XImage {
+                            Some(format!(
+                                "requested '{}' unavailable on X11; fell back to 'x11_ximage'",
+                                self.options.method.as_str()
+                            ))
+                        } else {
+                            None
+                        };
+                        (
+                            w,
+                            h,
+                            bgra,
+                            win_rect.x.max(self.bounds.x),
+                            win_rect.y.max(self.bounds.y),
+                            M::X11XImage,
+                            reason,
+                        )
                     };
-                    (w, h, bgra, M::X11XImage, reason)
-                };
 
                 if self.options.capture_cursor {
                     composite_xfixes_cursor_onto_bgra(
@@ -1998,8 +2040,8 @@ mod platform {
                         &mut bgra,
                         w,
                         h,
-                        win_rect.x,
-                        win_rect.y,
+                        origin_x,
+                        origin_y,
                     );
                 }
                 Ok(WindowCaptureFrame {
@@ -2899,8 +2941,17 @@ pub fn capture_region_bgra_with_options(
     {
         let mut session = LinuxDisplaySession::open_with_options(options)?;
         let (width, height, bgra) = session.capture_region_bgra(rect)?;
-        let method_used = session.method_used();
-        let fallback_reason = session.fallback_reason().map(str::to_owned);
+        let (method_used, fallback_reason) = if session.method_used() == WindowCaptureMethod::X11Composite {
+            (
+                WindowCaptureMethod::X11XImage,
+                Some("requested 'x11_composite' requires a window target; fell back to 'x11_ximage'".to_owned()),
+            )
+        } else {
+            (
+                session.method_used(),
+                session.fallback_reason().map(str::to_owned),
+            )
+        };
         Ok(WindowCaptureFrame {
             width,
             height,
@@ -3098,6 +3149,27 @@ impl LinuxDisplaySession {
         match self {
             Self::WaylandPipeWire { session, .. } => session.capture_region_bgra(rect),
             Self::X11 { session, .. } => session.capture_region_bgra(rect),
+        }
+    }
+
+    pub fn capture_window_bgra(
+        &mut self,
+        window_id: u64,
+        rect_override: Option<CaptureRect>,
+    ) -> R<WindowCaptureFrame> {
+        match self {
+            Self::WaylandPipeWire { session, .. } => {
+                let rect = rect_override.unwrap_or_else(|| session.bounds()).even();
+                let (width, height, bgra) = session.capture_region_bgra(rect)?;
+                Ok(WindowCaptureFrame {
+                    width,
+                    height,
+                    bgra,
+                    method_used: WindowCaptureMethod::WaylandPipeWire,
+                    fallback_reason: None,
+                })
+            }
+            Self::X11 { session, .. } => session.capture_window_bgra(window_id, rect_override),
         }
     }
 

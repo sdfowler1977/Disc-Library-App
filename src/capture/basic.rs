@@ -1803,12 +1803,12 @@ pub fn start_basic_capture_with_pause(
                 // settings, at the geometry the first recorded frame carried.
                 let video = settings::video_settings(
                     &settings,
-                    EngineMode::Basic,
+                    EngineMode::Standard,
                     geometry.0 as u32,
                     geometry.1 as u32,
                     EncodePixelFormat::Nv12,
                 );
-                let audio = settings::audio_tracks(&settings, EngineMode::Basic);
+                let audio = settings::audio_tracks(&settings, EngineMode::Standard);
                 let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
                 recorder = Some(open_basic_recorder(
                     &out_dir,
@@ -2168,7 +2168,19 @@ pub fn start_basic_capture_with_pause(
     let region = planned.grab;
     let allow_partial_clip = matches!(settings.basic.focus, MonitorFocus::Window(_));
     #[cfg(target_os = "linux")]
-    let (gw, gh, _) = x11_session.capture_region_bgra(region)?;
+    let target_window_id = match settings.basic.focus {
+        MonitorFocus::Window(id) => Some(id),
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let (gw, gh, _) = if let Some(win_id) = target_window_id {
+        match x11_session.capture_window_bgra(win_id, Some(region)) {
+            Ok(frame) => (frame.width, frame.height, frame.bgra),
+            Err(_) => x11_session.capture_region_bgra(region)?,
+        }
+    } else {
+        x11_session.capture_region_bgra(region)?
+    };
     #[cfg(not(target_os = "linux"))]
     let (gw, gh, _) = cd::capture_region_bgra(region)?;
     disc_os_ffi::capture_devices::validate_framebuffer_coverage(region, gw, gh, allow_partial_clip)?;
@@ -2260,7 +2272,14 @@ pub fn start_basic_capture_with_pause(
             let tick = Instant::now();
             let pts_ms = started.elapsed().as_millis() as u64;
             #[cfg(target_os = "linux")]
-            let (gw, gh, bgra) = x11_session.capture_region_bgra(region)?;
+            let (gw, gh, bgra) = if let Some(win_id) = target_window_id {
+                match x11_session.capture_window_bgra(win_id, Some(region)) {
+                    Ok(frame) => (frame.width, frame.height, frame.bgra),
+                    Err(_) => x11_session.capture_region_bgra(region)?,
+                }
+            } else {
+                x11_session.capture_region_bgra(region)?
+            };
             #[cfg(not(target_os = "linux"))]
             let (gw, gh, bgra) = cd::capture_region_bgra(region)?;
             let frame = Frame::from_bgra(gw as u32, gh as u32, pts_ms, bgra)?;

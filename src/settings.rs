@@ -252,8 +252,14 @@ pub fn apply_studio(
         }
     }
     if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
-        let mapped = match v.as_str() {
-            "abr" | "vbr_1pass" => "vbr",
+        let normalized = v.trim().to_ascii_lowercase();
+        let mapped = match normalized.as_str() {
+            "crf" => "crf",
+            "cqp" => "cqp",
+            "cbr" => "cbr",
+            "abr" | "vbr" | "vbr_1pass" | "vbr1pass" | "1pass" => "vbr",
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "vbr2pass" | "2pass" | "two_pass" | "twopass" => "vbr_2pass",
+            "lossless" => "lossless",
             other => other,
         };
         if disc_os_ffi::encode_settings::EncodeRateControl::parse(mapped).is_some() {
@@ -606,7 +612,7 @@ pub fn video_settings(
     pixel_format: EncodePixelFormat,
 ) -> VideoEncodeSettings {
     let (bitrate_kbps, fps, rate_control, codec, keyframes, bframes, lookahead) = match mode {
-        EngineMode::Basic => (
+        EngineMode::Standard => (
             engine.basic.video_bitrate_kbps,
             engine.basic.fps,
             engine.basic.rate_control.as_str(),
@@ -658,7 +664,7 @@ fn audio_track_settings(choice: &AudioTrackChoice) -> AudioTrackSettings {
 /// default track rather than a fixed single-track shape.
 pub fn audio_tracks(engine: &EngineSettings, mode: EngineMode) -> Vec<AudioTrackSettings> {
     let choices = match mode {
-        EngineMode::Basic => &engine.basic.audio_tracks,
+        EngineMode::Standard => &engine.basic.audio_tracks,
         EngineMode::Studio => &engine.studio.audio_tracks,
     };
     if choices.is_empty() {
@@ -701,7 +707,7 @@ mod tests {
     #[test]
     fn an_uncapped_rate_and_frame_rate_reach_the_encoder_settings() {
         let engine = basic_engine();
-        let video = video_settings(&engine, EngineMode::Basic, 3840, 2160, EncodePixelFormat::Nv12);
+        let video = video_settings(&engine, EngineMode::Standard, 3840, 2160, EncodePixelFormat::Nv12);
         // 250,000 kbps is far beyond any product ceiling and is carried whole.
         assert_eq!(video.bitrate_bps, 250_000_000);
         assert_eq!(video.bitrate_attr(), 250_000_000);
@@ -732,7 +738,7 @@ mod tests {
                 bitrate_kbps: 192 + i * 64,
             })
             .collect();
-        let tracks = audio_tracks(&engine, EngineMode::Basic);
+        let tracks = audio_tracks(&engine, EngineMode::Standard);
         assert_eq!(tracks.len(), 6);
         assert_eq!(tracks[0].codec, EncodeAudioCodec::Aac);
         assert_eq!(tracks[1].codec, EncodeAudioCodec::Pcm);
@@ -742,7 +748,7 @@ mod tests {
     #[test]
     fn an_empty_track_list_falls_back_to_the_default_track() {
         let engine = EngineSettings::default();
-        let tracks = audio_tracks(&engine, EngineMode::Basic);
+        let tracks = audio_tracks(&engine, EngineMode::Standard);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].codec, EncodeAudioCodec::Aac);
         assert_eq!(tracks[0].sample_rate, 48_000);
@@ -769,7 +775,7 @@ mod tests {
         assert_eq!(engine.basic.rate_control, "lossless");
         assert_eq!(engine.basic.video_codec, "av1");
         assert_eq!(engine.basic.audio_tracks.len(), 2);
-        let video = video_settings(&engine, EngineMode::Basic, 1920, 1080, EncodePixelFormat::Nv12);
+        let video = video_settings(&engine, EngineMode::Standard, 1920, 1080, EncodePixelFormat::Nv12);
         assert_eq!(video.bitrate_bps, 60_000_000);
         assert_eq!(video.fps, 120);
         assert_eq!(video.rate_control, EncodeRateControl::Lossless);
@@ -898,5 +904,52 @@ mod tests {
             assert_eq!(video.frame_timestamp_hns(fps as u64), 10_000_000);
             assert!(video.frame_duration_hns() > 0);
         }
+    }
+
+    #[test]
+    fn apply_studio_preserves_crf_distinct_from_cqp_and_vbr_2pass() {
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("output.rate_control", SettingValue::Text("crf".into()))
+            .expect("set output.rate_control=crf");
+        let mut engine = EngineSettings::default();
+        apply_studio(&mut engine, &reg).expect("apply_studio crf");
+        assert_eq!(engine.basic.rate_control, "crf");
+        assert_eq!(engine.studio.rate_control, "crf");
+        assert_eq!(
+            video_settings(&engine, EngineMode::Standard, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::ConstantRateFactor
+        );
+        assert_eq!(
+            video_settings(&engine, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::ConstantRateFactor
+        );
+
+        reg.set_user("output.rate_control", SettingValue::Text("cqp".into()))
+            .expect("set output.rate_control=cqp");
+        let mut engine_cqp = EngineSettings::default();
+        apply_studio(&mut engine_cqp, &reg).expect("apply_studio cqp");
+        assert_eq!(engine_cqp.basic.rate_control, "cqp");
+        assert_eq!(engine_cqp.studio.rate_control, "cqp");
+        assert_eq!(
+            video_settings(&engine_cqp, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::ConstantQuantizer
+        );
+
+        reg.set_user("output.rate_control", SettingValue::Text("vbr_2pass".into()))
+            .expect("set output.rate_control=vbr_2pass");
+        let mut engine_vbr2 = EngineSettings::default();
+        apply_studio(&mut engine_vbr2, &reg).expect("apply_studio vbr_2pass");
+        assert_eq!(engine_vbr2.basic.rate_control, "vbr_2pass");
+        assert_eq!(engine_vbr2.studio.rate_control, "vbr_2pass");
+        assert_eq!(
+            video_settings(&engine_vbr2, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::VariableBitrate2Pass
+        );
     }
 }
