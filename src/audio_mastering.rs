@@ -232,9 +232,16 @@ impl ChannelLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Soundtrack {
     pub sample_rate: u32,
-    /// Significant bits of integer PCM at decode, retained through retiming.
+    /// Significant bits of PCM at decode, retained through retiming.
     pub source_pcm_bits: Option<u16>,
+    /// Whether the decoded source carried IEEE floating-point PCM samples.
+    pub source_pcm_float: bool,
+    /// Exact 64-bit IEEE floating-point samples when the source carried Float64 PCM.
+    pub source_f64_samples: Option<Vec<f64>>,
     pub channels: usize,
+    /// Optional explicit WAVEFORMATEXTENSIBLE speaker channel mask (`dwChannelMask`).
+    /// When set, WAV writers serialize this mask instead of inferring one from channel count.
+    pub channel_mask: Option<u32>,
     pub samples: Vec<f32>,
     pub language: [u8; 3],
     pub name: String,
@@ -245,7 +252,10 @@ impl Soundtrack {
         Self {
             sample_rate: sample_rate.max(1),
             source_pcm_bits: None,
+            source_pcm_float: false,
+            source_f64_samples: None,
             channels: channels.max(1),
+            channel_mask: None,
             samples,
             language: *b"und",
             name: "Sound".into(),
@@ -1894,15 +1904,19 @@ fn channel_mask(channels: usize) -> u32 {
 /// Read a wave file (standard 32-bit RIFF WAVE or EBU Tech 3306 RF64 WAVE).
 pub fn read_wave(path: &Path) -> R<Soundtrack> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = std::io::Cursor::new(bytes.as_slice());
+    decode_wave(&bytes)
+}
+
+pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
+    let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
     let is_rf64 = &header[0..4] == b"RF64";
     if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
-    let mut format: Option<(u16, usize, u32, u16)> = None;
-    let mut sound: Option<Vec<u8>> = None;
+    let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
+    let mut sound: Option<&[u8]> = None;
     let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -1917,18 +1931,17 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
         };
         let size = usize::try_from(size_u64)
             .map_err(|_| "The wave chunk size exceeds host addressable memory")?;
-        let mut body = Vec::new();
-        body.try_reserve_exact(size)
-            .map_err(|e| format!("Could not allocate wave chunk: {e}"))?;
-        body.resize(size, 0);
-        take(&mut reader, &mut body)?;
+        let start = reader.position() as usize;
+        let end = start.checked_add(size).ok_or("Invalid wave chunk size")?;
+        let body = bytes.get(start..end).ok_or("Truncated wave chunk")?;
+        reader.set_position(end as u64);
         match &chunk[0..4] {
             b"ds64" if body.len() >= 28 => {
                 ds64_data_size = Some(u64::from_le_bytes([
                     body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
                 ]));
             }
-            b"fmt " => format = Some(parse_format(&body)?),
+            b"fmt " => format = Some(parse_format(body)?),
             b"data" => sound = Some(body),
             _ => {}
         }
@@ -1937,9 +1950,11 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
             let _ = reader.read_exact(&mut pad);
         }
     }
-    let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
+    let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let body = sound.ok_or("The wave file carries no sound")?;
-    decode_samples(&body, channels, rate, bits, code)
+    let mut track = decode_samples(body, channels, rate, bits, code)?;
+    track.channel_mask = mask;
+    Ok(track)
 }
 
 /// Stream at most `max_frames` frames from a WAV file without reading the full
@@ -1960,7 +1975,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
-    let mut format: Option<(u16, usize, u32, u16)> = None;
+    let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
     let mut data_span: Option<(u64, u64)> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -2003,7 +2018,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
             break;
         }
     }
-    let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
+    let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let (data_offset, data_size) = data_span.ok_or("The wave file carries no sound")?;
     if channels == 0 {
         return Err("The wave file carries no channels".into());
@@ -2019,11 +2034,11 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     }
     file.seek(SeekFrom::Start(data_offset))
         .map_err(|e| format!("Failed to seek wave data: {e}"))?;
-    let mut samples = Vec::with_capacity(
-        target_frames
-            .checked_mul(channels)
-            .ok_or("Wave sample buffer overflow")?,
-    );
+    let total_samples = target_frames
+        .checked_mul(channels)
+        .ok_or("Wave sample buffer overflow")?;
+    let mut samples = Vec::with_capacity(total_samples);
+    let mut samples_f64 = (code == 3 && bits == 64).then(|| Vec::with_capacity(total_samples));
     let chunk_frames = (65_536 / frame_bytes).max(1).min(4096);
     let mut buf = vec![0u8; chunk_frames * frame_bytes];
     let mut remaining = target_frames;
@@ -2032,10 +2047,25 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
         let need_bytes = take_frames * frame_bytes;
         take(&mut file, &mut buf[..need_bytes])?;
         bytes_read += need_bytes as u64;
-        decode_samples_into(&buf[..need_bytes], channels, bits, code, stride, &mut samples);
+        decode_samples_into(
+            &buf[..need_bytes],
+            channels,
+            bits,
+            code,
+            stride,
+            &mut samples,
+            &mut samples_f64,
+        );
         remaining -= take_frames;
     }
-    Ok((Soundtrack::new(rate, channels, samples), bytes_read))
+    let mut track = Soundtrack::new(rate, channels, samples);
+    track.channel_mask = mask;
+    if code == 3 {
+        track.source_pcm_float = true;
+        track.source_pcm_bits = Some(bits);
+    }
+    track.source_f64_samples = samples_f64;
+    Ok((track, bytes_read))
 }
 
 fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
@@ -2059,6 +2089,7 @@ fn decode_samples_into(
     code: u16,
     stride: usize,
     out: &mut Vec<f32>,
+    out_f64: &mut Option<Vec<f64>>,
 ) {
     let frames = body.len() / (stride * channels);
     for frame in 0..frames {
@@ -2086,16 +2117,22 @@ fn decode_samples_into(
                 (3, 32) => {
                     f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
                 }
-                (3, 64) => f64::from_le_bytes([
-                    body[at],
-                    body[at + 1],
-                    body[at + 2],
-                    body[at + 3],
-                    body[at + 4],
-                    body[at + 5],
-                    body[at + 6],
-                    body[at + 7],
-                ]) as f32,
+                (3, 64) => {
+                    let exact = f64::from_le_bytes([
+                        body[at],
+                        body[at + 1],
+                        body[at + 2],
+                        body[at + 3],
+                        body[at + 4],
+                        body[at + 5],
+                        body[at + 6],
+                        body[at + 7],
+                    ]);
+                    if let Some(buf) = out_f64.as_mut() {
+                        buf.push(exact);
+                    }
+                    exact as f32
+                }
                 _ => 0.0,
             };
             out.push(sample);
@@ -2110,7 +2147,7 @@ fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
 }
 
 /// Read the format chunk of a wave file.
-fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16)> {
+fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
     if body.len() < 16 {
         return Err("The format chunk is too short".into());
     }
@@ -2118,12 +2155,23 @@ fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16)> {
     let channels = u16::from_le_bytes([body[2], body[3]]) as usize;
     let rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
     let bits = u16::from_le_bytes([body[14], body[15]]);
+    let mask = if body.len() >= 24 {
+        let cb_size = u16::from_le_bytes([body[16], body[17]]);
+        if cb_size >= 22 {
+            let raw = u32::from_le_bytes([body[20], body[21], body[22], body[23]]);
+            (raw != 0).then_some(raw)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     // An extended header names the real encoding inside the extension.
     if code == 0xfffe && body.len() >= 26 {
         let inner = u16::from_le_bytes([body[24], body[25]]);
-        return Ok((inner, channels, rate, bits));
+        return Ok((inner, channels, rate, bits, mask));
     }
-    Ok((code, channels, rate, bits))
+    Ok((code, channels, rate, bits, mask))
 }
 
 /// Turn the bytes of a wave file into samples.
@@ -2146,10 +2194,12 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
     };
     let frames = body.len() / (stride * channels);
     let mut samples = vec![0.0f32; frames * channels];
+    let mut samples_f64 = (code == 3 && bits == 64).then(|| vec![0.0f64; frames * channels]);
     for frame in 0..frames {
         for channel in 0..channels {
             let at = (frame * channels + channel) * stride;
-            samples[frame * channels + channel] = match (code, bits) {
+            let idx = frame * channels + channel;
+            samples[idx] = match (code, bits) {
                 (1, 8) => (f32::from(body[at]) - 128.0) / 128.0,
                 (1, 16) => f32::from(i16::from_le_bytes([body[at], body[at + 1]])) / 32768.0,
                 (1, 24) => {
@@ -2169,21 +2219,33 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
                 ]) as f32
                     / 2147483648.0,
                 (3, 32) => f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
-                (3, 64) => f64::from_le_bytes([
-                    body[at],
-                    body[at + 1],
-                    body[at + 2],
-                    body[at + 3],
-                    body[at + 4],
-                    body[at + 5],
-                    body[at + 6],
-                    body[at + 7],
-                ]) as f32,
+                (3, 64) => {
+                    let exact = f64::from_le_bytes([
+                        body[at],
+                        body[at + 1],
+                        body[at + 2],
+                        body[at + 3],
+                        body[at + 4],
+                        body[at + 5],
+                        body[at + 6],
+                        body[at + 7],
+                    ]);
+                    if let Some(buf) = samples_f64.as_mut() {
+                        buf[idx] = exact;
+                    }
+                    exact as f32
+                }
                 _ => 0.0,
             };
         }
     }
-    Ok(Soundtrack::new(rate, channels, samples))
+    let mut track = Soundtrack::new(rate, channels, samples);
+    if code == 3 {
+        track.source_pcm_float = true;
+        track.source_pcm_bits = Some(bits);
+    }
+    track.source_f64_samples = samples_f64;
+    Ok(track)
 }
 
 /// Write a wave file.
@@ -2201,7 +2263,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     let code = format_code(format, extended);
     let inner_code = format_code(format, false);
     let format_len = if extended { 40 } else { 18 };
-    let mut out = Vec::with_capacity(12 + 8 + format_len + 8 + body_len);
+    let mut out = Vec::with_capacity(12 + 8 + format_len + 8);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&((4 + 8 + format_len + 8 + body_len) as u32).to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -2217,7 +2279,10 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     if extended {
         out.extend_from_slice(&22u16.to_le_bytes());
         out.extend_from_slice(&format.bits().to_le_bytes());
-        out.extend_from_slice(&channel_mask(track.channels).to_le_bytes());
+        let mask = track
+            .channel_mask
+            .unwrap_or_else(|| channel_mask(track.channels));
+        out.extend_from_slice(&mask.to_le_bytes());
         let mut subformat = [0u8; 16];
         subformat[0..2].copy_from_slice(&inner_code.to_le_bytes());
         subformat[6] = 0x10;
@@ -2232,25 +2297,43 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     }
     out.extend_from_slice(b"data");
     out.extend_from_slice(&(body_len as u32).to_le_bytes());
-    for frame in 0..frames {
-        for channel in 0..track.channels {
-            let value = track.samples[frame * track.channels + channel].clamp(-1.0, 1.0);
-            match format {
-                WaveFormat::Pcm16 => out
-                    .extend_from_slice(&((value * 32767.0).round() as i16).to_le_bytes()),
-                WaveFormat::Pcm24 => {
-                    let value = (value * 8388607.0).round() as i32;
-                    out.push((value & 0xff) as u8);
-                    out.push(((value >> 8) & 0xff) as u8);
-                    out.push(((value >> 16) & 0xff) as u8);
+    use crate::media_pipeline::compute::ConversionSchedule;
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(&out).map_err(|e| e.to_string())?;
+    let schedule =
+        ConversionSchedule::current().unwrap_or_else(|| ConversionSchedule::new(1, 64 << 10));
+    let block = (schedule.io_bytes / stride).clamp(1, 16384);
+    for input in track.samples[..frames * track.channels].chunks(block * schedule.workers) {
+        let output = schedule.ordered(input.len().div_ceil(block), |index| {
+            let samples = &input[index * block..input.len().min((index + 1) * block)];
+            let mut out = Vec::with_capacity(samples.len() * stride);
+            for &sample in samples {
+                let value = sample.clamp(-1.0, 1.0);
+                match format {
+                    WaveFormat::Pcm16 => {
+                        out.extend_from_slice(&((value * 32767.0).round() as i16).to_le_bytes())
+                    }
+                    WaveFormat::Pcm24 => {
+                        let value = (value * 8388607.0).round() as i32;
+                        out.push((value & 0xff) as u8);
+                        out.push(((value >> 8) & 0xff) as u8);
+                        out.push(((value >> 16) & 0xff) as u8);
+                    }
+                    WaveFormat::Pcm32 => out
+                        .extend_from_slice(&((value * 2147483647.0).round() as i32).to_le_bytes()),
+                    WaveFormat::Float32 => out.extend_from_slice(&value.to_le_bytes()),
                 }
-                WaveFormat::Pcm32 => out
-                    .extend_from_slice(&((value * 2147483647.0).round() as i32).to_le_bytes()),
-                WaveFormat::Float32 => out.extend_from_slice(&value.to_le_bytes()),
             }
+            out
+        });
+        for bytes in output {
+            file.write_all(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            schedule.record_transfer(bytes.len());
         }
     }
-    std::fs::write(path, out).map_err(|error| format!("{}: {error}", path.display()))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3241,6 +3324,57 @@ mod tests {
             !mark.exists(),
             "the mastering started an external program"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn float64_wave_read_preserves_sample_format_and_bits() {
+        let dir = std::env::temp_dir().join(format!(
+            "audio-mastering-f64-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("f64.wav");
+        let expected = vec![
+            -0.0f64,
+            1.2500000000000002f64,
+            -1.1250000000000002f64,
+            0.12345678901234566f64,
+            1.0e-45f64,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ];
+        let rate = 44_100u32;
+        let size = (expected.len() * 8) as u32;
+        let mut wave = b"RIFF".to_vec();
+        wave.extend((size + 36).to_le_bytes());
+        wave.extend(b"WAVEfmt \x10\0\0\0\x03\0\x02\0");
+        wave.extend(rate.to_le_bytes());
+        wave.extend((rate * 16).to_le_bytes());
+        wave.extend(b"\x10\0\x40\0data");
+        wave.extend(size.to_le_bytes());
+        for s in &expected {
+            wave.extend(s.to_le_bytes());
+        }
+        std::fs::write(&path, wave).unwrap();
+
+        let full = read_wave(&path).unwrap();
+        assert!(full.source_pcm_float);
+        assert_eq!(full.source_pcm_bits, Some(64));
+        let got_full = full.source_f64_samples.as_ref().expect("f64 samples kept");
+        assert_eq!(got_full.len(), expected.len());
+        for (got, want) in got_full.iter().zip(&expected) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+
+        let (bounded, _) = read_wave_bounded(&path, 2).unwrap();
+        assert!(bounded.source_pcm_float);
+        assert_eq!(bounded.source_pcm_bits, Some(64));
+        let got_bounded = bounded.source_f64_samples.as_ref().expect("f64 samples kept");
+        assert_eq!(got_bounded.len(), 4);
+        for (got, want) in got_bounded.iter().zip(&expected[..4]) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

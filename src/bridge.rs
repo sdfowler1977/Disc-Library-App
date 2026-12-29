@@ -8499,6 +8499,38 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "directory": {"type": "string"},
                     "digest": {"type": ["boolean", "null"]}
                 });
+            } else if name == "library_search" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]},
+                    "root": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "query": {"type": "string"},
+                    "text": {"type": "string"},
+                    "q": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "format": {"type": "string"},
+                    "year_min": {"type": "integer"},
+                    "year_max": {"type": "integer"},
+                    "resolution": {"type": "string"},
+                    "codec": {"type": "string"},
+                    "audio_language": {"type": "string"},
+                    "subtitle_language": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "person": {"type": "string"},
+                    "min_duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_duration_seconds": {"type": "integer", "minimum": 0},
+                    "has_duplicate": {"type": "boolean"},
+                    "sort": {"type": ["string", "array", "object"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "saved": {"type": "string"},
+                    "name": {"type": "string"}
+                });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -9808,6 +9840,208 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "surround_upmix" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "layout".into(),
+                    json!({"type": "string", "enum": [
+                        "5.1",
+                        "7.1",
+                        "2.0",
+                        "3.0",
+                        "4.0",
+                        "5.0",
+                        "6.0",
+                        "6.1",
+                        "7.0",
+                        "2.1",
+                        "4.1",
+                        "5.1.2",
+                        "5.1.4",
+                        "5.1.6",
+                        "7.1.2",
+                        "7.1.4",
+                        "7.1.6"
+                    ]}),
+                );
+                props.insert(
+                    "mode".into(),
+                    json!({"type": "string", "enum": ["dpl", "matrix", "passthrough"]}),
+                );
+                props.insert(
+                    "lfe_source".into(),
+                    json!({"type": "string", "enum": ["extract", "off", "synthesize"]}),
+                );
+                props.insert(
+                    "center_extract".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "center_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 12}),
+                );
+                props.insert(
+                    "correlation_window_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 1000}),
+                );
+                props.insert(
+                    "correlation_smooth_ms".into(),
+                    json!({"type": "number", "minimum": 0.1, "maximum": 1000}),
+                );
+                props.insert(
+                    "surround_level".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "surround_width".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "surround_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 120}),
+                );
+                props.insert(
+                    "surround_side_gain".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 4}),
+                );
+                props.insert(
+                    "surround_crossfeed".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "ambience".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "modulation_depth_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "modulation_hz".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20}),
+                );
+                props.insert(
+                    "surround_side_offset_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "back_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 250}),
+                );
+                props.insert(
+                    "back_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 250}),
+                );
+                props.insert(
+                    "height_corner_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 20000}),
+                );
+                props.insert(
+                    "height_front_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_middle_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "height_rear_share".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "crossover_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                props.insert(
+                    "lfe_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 12}),
+                );
+                props.insert(
+                    "sub_amount".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "sub_fundamental_min_hz".into(),
+                    json!({"type": "number", "minimum": 15, "maximum": 500}),
+                );
+                props.insert(
+                    "sub_fundamental_max_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                props.insert(
+                    "sub_envelope_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 1000}),
+                );
+                props.insert(
+                    "bass_rolloff_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                for gain_key in [
+                    "front_left_gain_db",
+                    "front_right_gain_db",
+                    "front_center_gain_db",
+                    "surround_left_gain_db",
+                    "surround_right_gain_db",
+                    "back_gain_db",
+                    "height_gain_db",
+                ] {
+                    props.insert(
+                        gain_key.into(),
+                        json!({"type": "number", "minimum": -60, "maximum": 12}),
+                    );
+                }
+                props.insert(
+                    "binaural_distance".into(),
+                    json!({"type": "number", "minimum": 0.25, "maximum": 2}),
+                );
+                props.insert(
+                    "binaural_notch_depth".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -24, "maximum": 0}),
+                );
+                props.insert(
+                    "limiter_lookahead_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 100}),
+                );
+                props.insert(
+                    "limiter_release_ms".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": 5000}),
+                );
+                for flag_key in ["bass_management", "binaural", "limiter", "overwrite", "strip_metadata"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -10653,6 +10887,34 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limiter_attack_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
+                });
+            } else if name == "spoken_language" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "track": {"type": "integer", "minimum": 0},
+                    "report": {"type": "string"},
+                    "minimum_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "analysis_seconds": {"type": "number", "minimum": 0.0},
+                    "window_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "window_hop_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_share": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "resource_mode": {
+                        "type": "string",
+                        "enum": ["auto", "standard", "performance", "yolo"]
+                    },
+                    "preferred_languages": {"type": "string"},
+                    "mismatch_policy": {
+                        "type": "string",
+                        "enum": ["preserve_all", "prefer_detected", "keep_tagged"]
+                    }
                 });
             } else if name == "audio_ducking" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -11874,12 +12136,20 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "compute.parallel_encodes" {
+                    crate::overrides::remove_cli_override("parallel_encodes");
+                }
+                if key == "compute.io_chunk_bytes" {
+                    crate::overrides::remove_cli_override("io_chunk_bytes");
+                }
                 if key == "stream.max_fanout_frames" {
                     crate::overrides::remove_cli_override("stream_max_fanout_frames");
                 } else if key == "stream.max_buffer_frames" {
                     crate::overrides::remove_cli_override("stream_max_buffer_frames");
                 }
-                if key.starts_with("memory_budget.") {
+                if key.starts_with("memory_budget.")
+                    || matches!(key, "compute.parallel_encodes" | "compute.io_chunk_bytes")
+                {
                     crate::engine_cli::sync_memory_budget_settings()?;
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
@@ -15027,6 +15297,7 @@ mod tests {
     #[test]
     fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
         let out = replay_test_dir("copy-accounting");
         let studio = filled_replay_studio();
