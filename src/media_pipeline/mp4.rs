@@ -774,6 +774,19 @@ impl Mp4Writer {
         Ok(())
     }
 
+    /// Flush buffered video and audio scratch files to disk during streaming capture.
+    pub fn flush_scratches(&mut self) -> R<()> {
+        if let Some(ref mut vf) = self.video_file {
+            vf.flush()
+                .map_err(|e| format!("Cannot flush the video scratch file: {e}"))?;
+        }
+        for af in self.audio_files.iter_mut().flatten() {
+            af.flush()
+                .map_err(|e| format!("Cannot flush the audio scratch file: {e}"))?;
+        }
+        Ok(())
+    }
+
     /// Write numeric interleaved PCM with the same descriptor used by stsd.
     pub fn write_pcm_samples(&mut self, track: usize, samples: &[f32]) -> R<()> {
         let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
@@ -2148,7 +2161,7 @@ fn normalize_iso639_2t(code: [u8; 3]) -> [u8; 3] {
     }
 }
 
-fn write_esds_aac(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
+pub fn write_esds_aac(asc: &[u8; 2], bitrate_bps: u32) -> Vec<u8> {
     let mut body = Vec::with_capacity(40);
     body.push(0x03);
     body.push(25);
@@ -2661,7 +2674,7 @@ pub fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<Ac
 
 /// Read the Nero chapter markers (`moov/udta/chpl`) of an existing MP4 file.
 pub fn read_chapters(path: &Path) -> R<Vec<MarkerSpan>> {
-    let yolo = disc_library::memory_budget::shared_config().mode.is_yolo();
+    let yolo = disc_library::memory_budget::effective_config().mode.is_yolo();
     let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
     let Some(udta) = find_box(&moov_data, b"udta") else {
         return Ok(Vec::new());

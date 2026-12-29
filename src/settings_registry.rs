@@ -267,8 +267,9 @@ impl ValueType {
 pub enum SettingValue {
     /// A switch, on or off.
     Bool(bool),
-    /// A whole number.
-    Int(i64),
+    /// A whole number. The range is wide enough to carry a count that runs
+    /// past the signed 64-bit range without rounding it.
+    Int(i128),
     /// A number with a fraction.
     Float(f64),
     /// A name, an address or a path.
@@ -295,9 +296,17 @@ impl SettingValue {
     }
 
     /// The whole number the value holds.
-    pub fn as_int(&self) -> Option<i64> {
+    pub fn as_int(&self) -> Option<i128> {
         match self {
             SettingValue::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// The whole number the value holds as an unsigned count.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            SettingValue::Int(v) => u64::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -323,7 +332,7 @@ impl SettingValue {
     pub fn to_json(&self) -> Value {
         match self {
             SettingValue::Bool(v) => json!(v),
-            SettingValue::Int(v) => json!(v),
+            SettingValue::Int(v) => whole_number_json(*v),
             SettingValue::Float(v) => json!(v),
             SettingValue::Text(v) => json!(v),
         }
@@ -338,12 +347,17 @@ impl SettingValue {
                 .ok_or_else(|| RegistryError::Malformed {
                     reason: "a switch was expected".into(),
                 }),
-            ValueType::Int => value
-                .as_i64()
-                .map(SettingValue::Int)
-                .ok_or_else(|| RegistryError::Malformed {
-                    reason: "a whole number was expected".into(),
-                }),
+            ValueType::Int => {
+                if let Some(v) = value.as_i64() {
+                    Ok(SettingValue::Int(i128::from(v)))
+                } else if let Some(v) = value.as_u64() {
+                    Ok(SettingValue::Int(i128::from(v)))
+                } else {
+                    Err(RegistryError::Malformed {
+                        reason: "a whole number was expected".into(),
+                    })
+                }
+            }
             ValueType::Float => value
                 .as_f64()
                 .map(SettingValue::Float)
@@ -357,6 +371,17 @@ impl SettingValue {
                     reason: "a name was expected".into(),
                 }),
         }
+    }
+}
+
+/// The JSON a whole number is written as. A count that runs past the signed
+/// 64-bit range keeps every digit it carries, so the reader gets the number
+/// back rather than a rounded one. A number wider than JSON can hold as a
+/// number is written as its own text, which loses nothing.
+fn whole_number_json(value: i128) -> Value {
+    match serde_json::Number::from_i128(value) {
+        Some(number) => Value::Number(number),
+        None => Value::String(value.to_string()),
     }
 }
 
@@ -1054,6 +1079,8 @@ pub enum Rule {
     PositiveU32,
     /// A count of zero or more that fits in an unsigned 32-bit integer.
     NonNegativeU32,
+    /// A count of zero or more that fits in an unsigned 64-bit integer.
+    NonNegativeU64,
     /// One of the 14 ISO/IEC 11172-3 MPEG-1 Layer III CBR bitrates (32..=320 kbps).
     Mpeg1Layer3Bitrate,
     /// A number of zero or more.
@@ -1150,6 +1177,14 @@ impl Rule {
                 kind.label()
             ));
         }
+        if let SettingValue::Int(v) = value {
+            // Every rule but the 64-bit-wide one keeps the whole-number range
+            // it has always carried, so widening one count never widens the
+            // rest of the registry.
+            if !matches!(self, Rule::NonNegativeU64) && i64::try_from(*v).is_err() {
+                return Err("the value must fit in a 64-bit whole number".to_owned());
+            }
+        }
         match self {
             Rule::Boolean | Rule::AnyInt => Ok(()),
             Rule::AnyFloat => match value {
@@ -1180,7 +1215,7 @@ impl Rule {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
                 }
-                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                SettingValue::Int(v) if *v > i128::from(u32::MAX) => {
                     Err(format!("the value must not exceed {}", u32::MAX))
                 }
                 _ => Ok(()),
@@ -1189,8 +1224,17 @@ impl Rule {
                 SettingValue::Int(v) if *v < 0 => {
                     Err("the value must not be below zero".to_owned())
                 }
-                SettingValue::Int(v) if *v > i64::from(u32::MAX) => {
+                SettingValue::Int(v) if *v > i128::from(u32::MAX) => {
                     Err(format!("the value must not exceed {}", u32::MAX))
+                }
+                _ => Ok(()),
+            },
+            Rule::NonNegativeU64 => match value {
+                SettingValue::Int(v) if *v < 0 => {
+                    Err("the value must not be below zero".to_owned())
+                }
+                SettingValue::Int(v) if *v > i128::from(u64::MAX) => {
+                    Err(format!("the value must not exceed {}", u64::MAX))
                 }
                 _ => Ok(()),
             },
@@ -1219,28 +1263,31 @@ impl Rule {
             },
             Rule::ZeroOrAtLeast(min) => match value {
                 SettingValue::Int(0) => Ok(()),
-                SettingValue::Int(v) if *v >= *min => Ok(()),
+                SettingValue::Int(v) if *v >= i128::from(*min) => Ok(()),
                 SettingValue::Int(_) => Err(format!(
                     "the value must be 0 (automatic) or at least {min}"
                 )),
                 _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::BoundedInt { min, max } => match value {
-                SettingValue::Int(v) if *v < *min => Err(format!(
+                SettingValue::Int(v) if *v < i128::from(*min) => Err(format!(
                     "the value must be at least {min}"
                 )),
-                SettingValue::Int(v) if *v > *max => Err(format!(
+                SettingValue::Int(v) if *v > i128::from(*max) => Err(format!(
                     "the value must not exceed {max}"
                 )),
                 _ => Ok(()),
             },
             Rule::MonitorIndex => match value {
                 SettingValue::Int(index) => {
+                    let index = i64::try_from(*index).map_err(|_| {
+                        "the value must fit in a 64-bit whole number".to_owned()
+                    })?;
                     let displays = crate::projector_limits::live_display_count();
-                    if crate::projector_limits::monitor_index_binds(*index, displays) {
+                    if crate::projector_limits::monitor_index_binds(index, displays) {
                         Ok(())
                     } else {
-                        Err(crate::projector_limits::monitor_index_refusal(*index, displays))
+                        Err(crate::projector_limits::monitor_index_refusal(index, displays))
                     }
                 }
                 _ => Err("the value must be a whole number".to_owned()),
@@ -1349,7 +1396,7 @@ impl Rule {
                 None => Err("the value must be a name".to_owned()),
             },
             Rule::IntChoice(allowed) => match value {
-                SettingValue::Int(v) if allowed.contains(v) => Ok(()),
+                SettingValue::Int(v) if allowed.iter().any(|choice| i128::from(*choice) == *v) => Ok(()),
                 SettingValue::Int(_) => Err(format!(
                     "use one of: {}",
                     allowed
@@ -1412,7 +1459,7 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::PixelExtent { min, max } => match value {
-                SettingValue::Int(v) if *v < i64::from(*min) || *v > i64::from(*max) => {
+                SettingValue::Int(v) if *v < i128::from(*min) || *v > i128::from(*max) => {
                     Err(format!("the pixel count must be between {min} and {max}"))
                 }
                 _ => Ok(()),
@@ -1896,21 +1943,25 @@ fn bound_for(rule: &Rule) -> UpperBound {
             quantity: "one hundred percent",
         },
         Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(i64::from(u32::MAX)),
+            value: SettingValue::Int(i128::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
+        },
+        Rule::NonNegativeU64 => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i128::from(u64::MAX)),
+            quantity: "a 64-bit unsigned count",
         },
         Rule::BoundedInt { max: i64::MAX, .. } => UpperBound::Unbounded,
         Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(*max),
+            value: SettingValue::Int(i128::from(*max)),
             quantity: match *min {
                 0 => "the value the host carries",
                 _ => "the range the renderer carries",
             },
         },
         Rule::MonitorIndex => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(
+            value: SettingValue::Int(i128::from(
                 crate::projector_limits::live_display_count().saturating_sub(1) as i64,
-            ),
+            )),
             quantity: "the displays the host reports",
         },
         Rule::LayoutScalePreference => UpperBound::PhysicalMaximum {
@@ -1922,7 +1973,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             quantity: "the display-scale contract DPI range",
         },
         Rule::PixelExtent { max, .. } => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(i64::from(*max)),
+            value: SettingValue::Int(i128::from(*max)),
             quantity: "the supported physical window and display coordinate extent",
         },
         Rule::AudioBitrate => UpperBound::PhysicalMaximum {
@@ -2478,6 +2529,229 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(false),
             Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        // The universal auto capture: the shared automation both modes run.
+        // These keys are visible in both modes on purpose, because the
+        // automation they drive is the same automation in both modes.
+        descriptor(
+            "cap.universal_auto.auto_start",
+            "Start the capture on its own",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.auto_stop",
+            "Stop the capture when the playback ends",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.auto_crop",
+            "Crop the black bars automatically",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.auto_upscale",
+            "Upscale the picture automatically",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.black_luma",
+            "Luma level a black bar pixel sits under",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(25),
+            Rule::BoundedInt { min: 0, max: 255 },
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.min_area_fraction",
+            "Smallest picture the crop may keep",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.1),
+            Rule::Fraction,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.resource_profile",
+            "Resource profile the capture runs under",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("standard".to_owned()),
+            Rule::Choice(&["standard", "performance", "yolo"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.workers",
+            "Worker threads for capture preparation (0 = automatic topology default)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "cap.universal_auto.queue_depth",
+            "In-flight frame queue depth (0 = automatic profile default)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "cap.universal_auto.lookahead",
+            "Lookahead analysis frames (-1 = automatic profile default)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(-1),
+            Rule::AnyInt,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "cap.universal_auto.content_start_streak",
+            "Consecutive content frames required before auto start",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(4),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.content_end_streak",
+            "Consecutive empty or silent frames required before auto stop",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(45),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.stop_after_seconds",
+            "Automatic recording duration limit in seconds (0 = disabled)",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.duration_seconds",
+            "Maximum capture duration in seconds (0 = unbounded)",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.motion_threshold",
+            "Mean frame change threshold for motion activity detection",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.02),
+            Rule::Fraction,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.silence_threshold_db",
+            "Audio RMS floor below which sound counts as silence",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-50.0),
+            Rule::SilenceThresholdDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.codec",
+            "Video codec for universal auto capture output",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("h264".to_owned()),
+            Rule::Choice(&["h264", "hevc", "av1"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.container",
+            "Output container format for universal auto capture",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("mp4".to_owned()),
+            Rule::Choice(&["mp4", "mkv", "mov"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.rate_control",
+            "Video encoder rate control mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("cbr".to_owned()),
+            Rule::Choice(&["cbr", "vbr", "crf", "cqp", "lossless"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.keyframe_interval_seconds",
+            "Keyframe interval in seconds",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(2),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.audio_bitrate_kbps",
+            "Audio track encoding bitrate in kbps",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(192),
+            Rule::AudioBitrate,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.accelerators",
+            "Hardware compute and media accelerator policy",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(&["auto", "cpu", "gpu", "npu", "media"]),
             BOTH_MODES,
             2,
         ),
@@ -4449,11 +4723,28 @@ impl SettingsRegistry {
 
     /// The whole number a setting holds.
     pub fn get_int(&self, key: &str) -> Result<i64, RegistryError> {
-        self.get(key)?
-            .as_int()
-            .ok_or_else(|| RegistryError::UnknownKey {
+        let number = self.get(key)?.as_int().ok_or_else(|| {
+            RegistryError::UnknownKey {
                 key: key.to_owned(),
-            })
+            }
+        })?;
+        i64::try_from(number).map_err(|_| RegistryError::Refused {
+            key: key.to_owned(),
+            reason: "the value does not fit in a 64-bit whole number".into(),
+        })
+    }
+
+    /// The whole number a setting holds as an unsigned count.
+    pub fn get_u64(&self, key: &str) -> Result<u64, RegistryError> {
+        let number = self.get(key)?.as_int().ok_or_else(|| {
+            RegistryError::UnknownKey {
+                key: key.to_owned(),
+            }
+        })?;
+        u64::try_from(number).map_err(|_| RegistryError::Refused {
+            key: key.to_owned(),
+            reason: "the value is not an unsigned count".into(),
+        })
     }
 
     /// The number a setting holds.
@@ -4706,12 +4997,15 @@ impl SettingsRegistry {
         }
         if key == "replay.retention_seconds" {
             let secs = value.as_int().unwrap_or(0);
-            let ms = secs.checked_mul(1000).ok_or_else(|| RegistryError::Refused {
-                key: descriptor.key.to_owned(),
-                reason: "replay retention overflows milliseconds".into(),
-            })?;
+            let ms = secs
+                .checked_mul(1000)
+                .and_then(|ms| i64::try_from(ms).ok())
+                .ok_or_else(|| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: "replay retention overflows milliseconds".into(),
+                })?;
             self.write_layer("replay.retention_seconds", SettingValue::Int(secs), origin);
-            self.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+            self.write_layer("replay.retention_ms", SettingValue::Int(i128::from(ms)), origin);
             return Ok(());
         }
         if key == "replay.retention_ms" {
@@ -5245,7 +5539,11 @@ impl SettingsRegistry {
                         key: "replay.retention_seconds".to_owned(),
                         reason: "replay retention overflows milliseconds".into(),
                     })?;
-                    registry.write_layer("replay.retention_ms", SettingValue::Int(ms), origin);
+                    registry.write_layer(
+                        "replay.retention_ms",
+                        SettingValue::Int(i128::from(ms)),
+                        origin,
+                    );
                 }
             } else if values.contains_key("replay.retention_ms")
                 && !values.contains_key("replay.retention_seconds")
@@ -5254,7 +5552,7 @@ impl SettingsRegistry {
                     let secs = ((ms - 1) / 1000) + 1;
                     registry.write_layer(
                         "replay.retention_seconds",
-                        SettingValue::Int(secs),
+                        SettingValue::Int(i128::from(secs)),
                         origin,
                     );
                 }
@@ -5503,6 +5801,20 @@ pub fn validate_descriptor_value(
     Ok(())
 }
 
+/// Read a whole number from the text of a command line. A count that runs
+/// past the signed 64-bit range is read as an unsigned number, so a value
+/// that a rule refuses is refused by the rule and not by the parser.
+fn parse_whole_number(text: &str) -> Result<SettingValue, String> {
+    let trimmed = text.trim();
+    if let Ok(value) = trimmed.parse::<i64>() {
+        return Ok(SettingValue::Int(i128::from(value)));
+    }
+    trimmed
+        .parse::<u64>()
+        .map(|value| SettingValue::Int(i128::from(value)))
+        .map_err(|_| "the value must be a whole number".to_owned())
+}
+
 /// Read a value from the text of a command line.
 pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, String> {
     match kind {
@@ -5511,11 +5823,7 @@ pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, Str
             "false" | "off" | "no" | "0" => Ok(SettingValue::Bool(false)),
             _ => Err("the value must be true or false".to_owned()),
         },
-        ValueType::Int => text
-            .trim()
-            .parse::<i64>()
-            .map(SettingValue::Int)
-            .map_err(|_| "the value must be a whole number".to_owned()),
+        ValueType::Int => parse_whole_number(text),
         ValueType::Float => text
             .trim()
             .parse::<f64>()
@@ -5731,6 +6039,15 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 
+/// The standing settings of the beat and tempo analyzer: the document the
+/// operation starts from when a request names none of them, and the shape
+/// [`crate::beat_analysis`] reads and validates.
+pub const BEAT_ANALYSIS_DEFAULTS_JSON: &str = concat!(
+    r#"{"beats_per_bar":4,"sensitivity":1.0,"split_format":"pcm16","split_mode":"beats","#,
+    r#""tempo_change_tolerance_percent":5,"tempo_max_bpm":220,"tempo_min_bpm":40,"#,
+    r#""tempo_window_seconds":5.0,"window_ms":46.0,"workers":0,"write_bpm_tag":false}"#
+);
+
 /// The standing thresholds of the scene-cut detector: the document the
 /// operation starts from when a request names none of them, and the shape
 /// [`crate::scene_cut`] reads and validates. The detector module re-exports
@@ -5740,6 +6057,13 @@ pub const SCENE_CUT_DEFAULTS_JSON: &str = concat!(
     r#""black_threshold":16,"block_change_percent":35,"block_delta":8,"block_size":16,"#,
     r#""cut_gap_frames":12,"cut_margin_percent":250,"cut_mode":"segments","freeze_min_frames":2,"#,
     r#""freeze_threshold":1,"histogram_bins":64,"max_frames":0,"stream_copy":true,"workers":0}"#
+);
+
+pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
+    r#"{"target_quality":90.0,"min_qp":0,"max_qp":51,"qp_step":1,"shortfall":"fail","#,
+    r#""keyframe_interval":48,"audio_kbps":192,"workers":0,"max_frames":0,"histogram_bins":64,"#,
+    r#""block_size":16,"block_delta":8,"block_change_percent":35,"adaptive_window":96,"#,
+    r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
 );
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
@@ -5818,6 +6142,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "dpx_sequence_export",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
+        "{}",
+    ),
+    (
+        "radiance_hdr_export",
+        "Radiance HDR image-sequence export (source, output_dir, compression, exposure, row_order, start_frame, end_frame, frame_rate, name_prefix, number_digits, number_start, background, overwrite)",
+        r#"{"compression":"rle","exposure":1.0,"row_order":"top_down","frame_rate":"source","name_prefix":"frame","number_digits":4,"number_start":0,"background":"black","overwrite":false}"#,
+    ),
+    (
         "tiff_sequence_export",
         "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, channel_bits, channel_sample_formats, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution_x, resolution_y, resolution_unit, workers, overwrite)",
         "{}",
@@ -5825,6 +6159,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
+        "contact_sheet",
+        "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
+        "{}",
+    ),
+    (
+        "adaptive_stream_export",
+        "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
         "{}",
     ),
     (
@@ -5904,6 +6248,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"fade"},"widget.disc-library.macro-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
     ),
     (
+        "universal_auto_capture",
+        "Universal auto capture and shared automation (plan, capture; mode, source, monitor, window, region, fps, output, output_height, bitrate_kbps, codec, container, rate_control, keyframe_interval_seconds, audio_bitrate_kbps, resource_profile, accelerators, workers, queue_depth, lookahead, black_luma, min_area_fraction, motion_threshold, silence_threshold_db, content_start_streak, content_end_streak, stop_after_seconds, auto_start, auto_stop, auto_crop, auto_upscale, duration_seconds, max_frames, crop_top, crop_bottom, crop_left, crop_right)",
+        r#"{}"#,
+    ),
+    (
         "layout_scaling",
         "Display scale profile, layout metrics, typography ladder and keyboard focus order (action, displays)",
         "{}",
@@ -5954,6 +6303,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_reverb",
+        "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
+        r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
+    ),
+    (
         "audio_mastering",
         "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
         r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
@@ -5999,6 +6353,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "dlna",
+        "Network media server for TVs and players (status, start, stop, discover, renderers, browse, search, send, control; renderer, source, object_id, filter, command, position, volume, timeout_ms, title)",
+        r#"{}"#,
+    ),
+    (
         "output_projector",
         "Fullscreen and windowed output projectors (targets, open, render_frame, configure, close, close_all, status; source, monitor, mode, style, x, y, width, height, output, source_path, badge, safe_guides)",
         r#"{}"#,
@@ -6027,6 +6386,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "desktop_audio_loopback",
         "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
+    ),
+    (
+        "target_quality_encoding",
+        "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0–100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
+        TARGET_QUALITY_DEFAULTS_JSON,
+    ),
+    (
+        "beat_analysis",
+        "Music beat and tempo analysis (analyze, export, split; input, output, overwrite, sensitivity, tempo_min_bpm, tempo_max_bpm, window_ms, beats_per_bar, tempo_window_seconds, tempo_change_tolerance_percent, split_mode, split_format, write_bpm_tag, workers)",
+        BEAT_ANALYSIS_DEFAULTS_JSON,
     ),
     (
         "scene_cut",
@@ -6835,6 +7204,90 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ));
     }
     entries.push(descriptor(
+        "dpx_sequence_export.bit_depth", "DPX sample bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("16".into()),
+        Rule::Choice(&["8", "10", "12", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.endianness", "DPX raster endianness", ValueType::Text, Unit::Choice,
+        SettingValue::Text("big".into()),
+        Rule::Choice(&["big", "little"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.descriptor", "DPX image descriptor", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "luma", "rgb", "rgba", "abgr"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bt709".into()),
+        Rule::Choice(&["linear", "bt709"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.first", "First DPX frame index", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.last", "Last DPX frame index, inclusive (-1 = the last frame)", ValueType::Int, Unit::None,
+        SettingValue::Int(-1), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.count", "Number of DPX frames to export (0 = through the last frame)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.name_template", "DPX file-name template carrying one %d placeholder", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.name_start", "First sequence number used in DPX file names", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.resource_mode", "DPX export resource mode (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "standard", "performance", "yolo"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.workers", "DPX export CPU worker budget (0 = automatic multicore)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.read_cache_frames", "DPX export reader frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.probe_cache_frames", "DPX export probe frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.memory_budget_mb", "DPX export resident memory budget ceiling in MiB (0 = follow memory_budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.compression", "Radiance HDR pixel run-length encoding", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.exposure", "Radiance HDR exposure factor applied to the light values", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.row_order", "Radiance HDR row order written into the files", ValueType::Text, Unit::Choice,
+        SettingValue::Text("top_down".into()),
+        Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
     ));
@@ -6887,6 +7340,114 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("interval".into()),
+        Rule::Choice(&["interval", "count", "scene", "chapter"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.interval_seconds", "Contact sheet interval between sampled frames", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.frame_count", "Contact sheet frames to sample when sampling by count", ValueType::Int, Unit::Count,
+        SettingValue::Int(25), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_change_percent", "Contact sheet scene change threshold as a percent of the baseline", ValueType::Int, Unit::None,
+        SettingValue::Int(250), Rule::BoundedInt { min: 1, max: 100_000 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_gap", "Contact sheet minimum frames between scene changes", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_scan_frames", "Contact sheet frames the scene scan covers (zero scans the whole range)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.rows", "Contact sheet rows per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.columns", "Contact sheet columns per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(5), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_width", "Contact sheet thumbnail width", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(320), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_height", "Contact sheet thumbnail height (zero keeps the source aspect)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scale_filter", "Contact sheet thumbnail resampling filter", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bilinear".into()),
+        Rule::Choice(&["nearest", "bilinear", "box"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.fit", "Contact sheet thumbnail fit", ValueType::Text, Unit::Choice,
+        SettingValue::Text("contain".into()),
+        Rule::Choice(&["contain", "stretch", "crop"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.spacing", "Contact sheet spacing between thumbnails", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.margin", "Contact sheet margin around the sheet", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.background", "Contact sheet background colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_timestamp", "Contact sheet draws a timestamp on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_chapter", "Contact sheet draws a chapter title on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_px", "Contact sheet label text size in pixels", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(14), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_color", "Contact sheet label colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#FFFFFF".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.format", "Contact sheet image format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("png".into()),
+        Rule::Choice(&["png", "jpeg", "bmp", "webp", "qoi"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.name_pattern", "Contact sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_contact_sheet_{page}".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.output_dir", "Contact sheet output folder", ValueType::Text, Unit::Folder,
+        SettingValue::Text(String::new()), Rule::OutputFolder, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.start_ms", "Contact sheet range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.end_ms", "Contact sheet range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
@@ -7077,6 +7638,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "bmp_sequence.row_order", "Order the rows of a written picture are stored in", ValueType::Text, Unit::Choice,
         SettingValue::Text("bottom_up".into()),
         Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.frame_rate", "Radiance HDR export frame rate; \"source\" keeps the source rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.name_prefix", "Radiance HDR file name prefix", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_digits", "Radiance HDR frame number zero-padding width", ValueType::Int, Unit::None,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 12 },
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_start", "Radiance HDR first frame number", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.background", "Radiance HDR background composited under translucent source pixels", ValueType::Text, Unit::Choice,
+        SettingValue::Text("black".into()),
+        Rule::Choice(&["black", "white"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.overwrite", "Whether existing Radiance HDR output files may be replaced", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
@@ -7305,7 +7896,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             label,
             ValueType::Int,
             Unit::None,
-            SettingValue::Int(value),
+            SettingValue::Int(i128::from(value)),
             rule,
             BOTH_MODES,
             1,
@@ -7550,7 +8141,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Repeat delay of the virtual remote in milliseconds",
         ValueType::Int,
         Unit::None,
-        SettingValue::Int(DVD_REMOTE_REPEAT_DELAY_MS),
+        SettingValue::Int(i128::from(DVD_REMOTE_REPEAT_DELAY_MS)),
         Rule::NonNegative,
         BOTH_MODES,
         1,
@@ -7670,11 +8261,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
-    // pixel-verification window and tolerance).
+    // Hardware video decoding runtime controls (Windows D3D11VA H.264/HEVC/AV1
+    // and Linux Vulkan Video H.264/AV1 + startup pixel-verification window and
+    // tolerance).
     entries.push(descriptor(
         "hardware_decode.enabled",
-        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        "Enable hardware video decoding (Windows D3D11VA H.264/HEVC/AV1 and Vulkan Video H.264/AV1)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -7684,7 +8276,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "hardware_decode.av1_enabled",
-        "Enable Vulkan Video AV1 hardware decoding",
+        "Enable AV1 hardware decoding (Windows D3D11VA and Vulkan Video)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -7780,6 +8372,119 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The beat and tempo analyzer's own settings. Every one of them is a
+    // setting the user can hold, so each one is registered here and read by
+    // the operation, and each default is the value the analyzer ships with.
+    entries.push(descriptor(
+        "beat_analysis.beats_per_bar",
+        "Beats in one bar of the detected music",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 64 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.sensitivity",
+        "Onset detection sensitivity (higher reads quieter onsets)",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(1.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.split_format",
+        "Sample encoding of split audio segments (pcm16 or float32)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("pcm16".into()),
+        Rule::Choice(&["pcm16", "float32"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.split_mode",
+        "Split boundary source (beats or bars)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("beats".into()),
+        Rule::Choice(&["beats", "bars"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_change_tolerance_percent",
+        "Percent two neighbouring tempo estimates may differ and stay one run",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(5),
+        Rule::BoundedInt { min: 0, max: 100 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_max_bpm",
+        "Upper tempo bound of the search",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(220),
+        Rule::BoundedInt { min: 1, max: 10000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_min_bpm",
+        "Lower tempo bound of the search",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(40),
+        Rule::BoundedInt { min: 1, max: 10000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_window_seconds",
+        "Seconds of audio each tempo estimate covers",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(5.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.window_ms",
+        "Spectral analysis window in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(46.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.workers",
+        "Worker threads the detector runs on, zero for every core",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.write_bpm_tag",
+        "Write a BPM sidecar tag next to the source",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
         Rule::Boolean,
         BOTH_MODES,
         1,
@@ -8309,6 +9014,35 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
+        ValueType::Float, Unit::None, SettingValue::Float(90.0), Rule::Percentage, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "target_quality_encoding.shortfall", "Unreachable target (fail or publish with a warning)",
+        ValueType::Text, Unit::Choice, SettingValue::Text("fail".into()),
+        Rule::Choice(&["fail", "report"]), BOTH_MODES, 1,
+    ));
+    for (key, label, default, min, max) in [
+        ("target_quality_encoding.min_qp", "Finest scene quantizer", 0, 0, 51),
+        ("target_quality_encoding.max_qp", "Coarsest scene quantizer", 51, 0, 51),
+        ("target_quality_encoding.qp_step", "Quantizer search step (one tests every value)", 1, 1, 51),
+        ("target_quality_encoding.keyframe_interval", "Keyframe interval in frames", 48, 1, u32::MAX as i64),
+        ("target_quality_encoding.audio_kbps", "AAC bitrate in kbps", 192, 1, u32::MAX as i64),
+        ("target_quality_encoding.workers", "Scene search workers (zero for automatic)", 0, 0, i64::MAX),
+        ("target_quality_encoding.max_frames", "Frames to encode (zero for all)", 0, 0, i64::MAX),
+        ("target_quality_encoding.histogram_bins", "Luma histogram bins", 64, 4, 256),
+        ("target_quality_encoding.block_size", "Scene analysis block edge in pixels", 16, 2, i64::MAX),
+        ("target_quality_encoding.block_delta", "Block change in luma levels", 8, 0, 255),
+        ("target_quality_encoding.block_change_percent", "Minimum percentage of changed blocks", 35, 0, 100),
+        ("target_quality_encoding.adaptive_window", "Scene analysis history in frames", 96, 4, i64::MAX),
+        ("target_quality_encoding.cut_margin_percent", "Cut margin as percent of standard deviation", 250, 0, i64::MAX),
+        ("target_quality_encoding.cut_gap_frames", "Minimum spacing between cuts in frames", 1, 0, i64::MAX),
+        ("target_quality_encoding.hard_cut_percent", "Immediate cut at this global change percentage (zero for adaptive only)", 30, 0, 100),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
+    }
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -8621,7 +9355,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Matching verification read passes required per block in secure mode",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,
@@ -8631,7 +9365,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Maximum additional rereads per block on mismatch or read error",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
         Rule::NonNegativeU32,
         BOTH_MODES,
         1,
@@ -8651,7 +9385,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Overlapping CD-DA frames read across block boundaries for jitter alignment",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
         Rule::NonNegativeU32,
         BOTH_MODES,
         1,
@@ -8661,7 +9395,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Drive read sample offset compensation in stereo samples",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
         Rule::BoundedInt {
             min: i64::from(i32::MIN),
             max: i64::from(i32::MAX),
@@ -8684,7 +9418,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "CD-DA frames requested per read block",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,
@@ -8694,7 +9428,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "CD-DA frames transferred per optical drive I/O call",
         ValueType::Int,
         Unit::Count,
-        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
+        SettingValue::Int(i128::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,
@@ -8820,7 +9554,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Matroska metadata read limit in bytes (zero uncapped)",
         ValueType::Int,
         Unit::Bytes,
-        SettingValue::Int(crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64),
+        SettingValue::Int(i128::from(
+            crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64,
+        )),
         Rule::NonNegative,
         BOTH_MODES,
         1,
@@ -8894,7 +9630,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Count,
         SettingValue::Int(0),
-        Rule::NonNegativeU32,
+        Rule::NonNegativeU64,
         BOTH_MODES,
         1,
     ));
@@ -9871,6 +10607,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             SettingValue::Int(0),
             Rule::NonNegativeU32,
         ),
+        (
+            "tga_sequence_export.yolo",
+            "Lift software memory and worker budget caps for this export",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
     ] {
         entries.push(descriptor(
             key,
@@ -10436,7 +11180,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "vp8",
                 "prores",
                 "prores_proxy",
+                "prores_422_proxy",
                 "prores_lt",
+                "prores_422_lt",
                 "prores_422",
                 "prores_422_hq",
                 "prores_hq",
@@ -11098,7 +11844,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             label,
             ValueType::Int,
             unit,
-            SettingValue::Int(value),
+            SettingValue::Int(i128::from(value)),
             rule,
             BOTH_MODES,
             2,
@@ -11347,6 +12093,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.extend(slideshow_settings());
+    entries.extend(dlna_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
     entries.push(descriptor(
@@ -11644,6 +12391,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("web_page.")
         || key.starts_with("radio.")
         || key.starts_with("podcast.")
+        || key.starts_with("dlna.")
         || key == MODE_KEY
     {
         "broadcast_output"
@@ -11668,6 +12416,10 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "dpx_sequence_export"
+        || key.starts_with("dpx_sequence_export.")
+        || key == "radiance_hdr_export"
+        || key.starts_with("radiance_hdr_export.")
         || key == "png_sequence"
         || key.starts_with("png_sequence.")
         || key == "tiff_sequence_export"
@@ -11748,6 +12500,227 @@ pub fn slideshow_settings() -> Vec<SettingDescriptor> {
         choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
         number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
         number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
+}
+
+/// The name a media server answers to when nothing overrides it.
+pub const DLNA_DEFAULT_SERVER_NAME: &str = "Disc Library Media Server";
+/// The port the media HTTP listener binds.
+pub const DLNA_DEFAULT_HTTP_PORT: u16 = 8200;
+/// The port the discovery responder binds.
+pub const DLNA_DEFAULT_SSDP_PORT: u16 = 1900;
+/// The interval between discovery announcements, in seconds.
+pub const DLNA_DEFAULT_ADVERTISE_SECONDS: u64 = 60;
+/// The picture bitrate a conversion targets, in kilobits per second.
+pub const DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS: u32 = 8000;
+/// The default HTTP request body limit in Standard and Performance modes, in
+/// bytes (1 MiB). The effective limit is always held within the active mode's
+/// measured memory ceiling; zero follows that measured ceiling, and only YOLO
+/// resource mode lifts the software cap.
+pub const DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 1024 * 1024;
+/// The default concurrent media connection setting: zero follows the measured
+/// Standard or Performance connection budget, and YOLO lifts the cap.
+pub const DLNA_DEFAULT_MAX_CONNECTIONS: u64 = 0;
+/// The default per-connection HTTP worker thread stack size, in bytes (2 MiB).
+pub const DLNA_DEFAULT_CONNECTION_STACK_BYTES: usize = 2 << 20;
+/// The default per-connection I/O buffer size for media delivery, in bytes (64 KiB).
+pub const DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES: usize = 64 * 1024;
+/// The default per-connection request header working set, in bytes (64 KiB).
+pub const DLNA_DEFAULT_HEADER_WORKING_SET_BYTES: usize = 64 * 1024;
+/// The default HTTP connection read timeout, in milliseconds (30 seconds; zero waits indefinitely).
+pub const DLNA_DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
+/// The default HTTP connection write timeout, in milliseconds (30 seconds; zero waits indefinitely).
+pub const DLNA_DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+/// The default SSDP discovery socket read timeout, in milliseconds.
+pub const DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS: u64 = 500;
+/// The default initial HTTP request buffer capacity, in bytes (8 KiB).
+pub const DLNA_DEFAULT_REQUEST_BUFFER_BYTES: usize = 8 * 1024;
+/// The default HTTP request read chunk size, in bytes (4 KiB).
+pub const DLNA_DEFAULT_REQUEST_CHUNK_BYTES: usize = 4 * 1024;
+
+/// Shared defaults, units and ranges for the network media server.
+pub fn dlna_settings() -> Vec<SettingDescriptor> {
+    vec![
+        descriptor(
+            "dlna.server_name",
+            "Name the media server answers to",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(DLNA_DEFAULT_SERVER_NAME.into()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.http_port",
+            "Port the media is served from",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_HTTP_PORT)),
+            Rule::Port,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.ssdp_port",
+            "Port discovery answers on",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_SSDP_PORT)),
+            Rule::Port,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.advertise_interval_seconds",
+            "Seconds between discovery announcements",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_ADVERTISE_SECONDS)),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.library_root",
+            "Folder the library is served from",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_enabled",
+            "Convert an item a player cannot carry",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_height",
+            "Converted picture height (zero keeps the source)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::PictureSizeOrKeep,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_bitrate_kbps",
+            "Converted picture bitrate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS)),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.max_request_body_bytes",
+            "Maximum HTTP request body size in bytes (zero follows the measured memory budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES)),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.max_connections",
+            "Concurrent media connections (zero follows the measured budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_MAX_CONNECTIONS)),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.connection_stack_bytes",
+            "HTTP connection worker thread stack size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_STACK_BYTES as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.connection_io_buffer_bytes",
+            "HTTP connection I/O buffer size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.header_working_set_bytes",
+            "HTTP request header working set in bytes (excess charged to measured budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_HEADER_WORKING_SET_BYTES as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.read_timeout_ms",
+            "HTTP connection read timeout in milliseconds (zero disables the timeout)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_READ_TIMEOUT_MS)),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.write_timeout_ms",
+            "HTTP connection write timeout in milliseconds (zero disables the timeout)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_WRITE_TIMEOUT_MS)),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.ssdp_read_timeout_ms",
+            "SSDP discovery socket read timeout in milliseconds",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(i128::from(DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS)),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.request_buffer_bytes",
+            "Initial HTTP request buffer capacity in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_BUFFER_BYTES as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.request_chunk_bytes",
+            "HTTP request read chunk size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_CHUNK_BYTES as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
     ]
 }
 

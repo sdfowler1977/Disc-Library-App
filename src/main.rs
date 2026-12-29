@@ -2,6 +2,7 @@
 mod comparison;
 mod output_audit;
 mod accelerator;
+mod adaptive_stream_export;
 mod animated_gif;
 mod frame_bench;
 mod restore_presets;
@@ -16,9 +17,11 @@ mod auto_reframe;
 mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
+mod beat_analysis;
 mod bridge;
 mod capture;
 mod capture_select;
+mod universal_auto_capture;
 mod audio_sub_widgets;
 #[allow(dead_code)] mod capture_widgets;
 mod capture_studio_widgets;
@@ -36,6 +39,7 @@ mod drive_widgets;
 mod color_scopes;
 mod motion_tracking_masks;
 mod loudness_normalizer;
+mod audio_reverb;
 mod clip_color_match;
 mod command;
 mod conversion_resources;
@@ -86,6 +90,7 @@ mod codec_widgets;
 mod jpeg2000_widgets;
 mod detail;
 mod detail_reconstruct;
+mod dlna;
 mod engine_cli;
 mod operation_contract;
 mod streaming_backend;
@@ -127,8 +132,10 @@ mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod alpha_channel;
+mod dpx_sequence;
 mod tiff_sequence;
 mod cineon_sequence;
+mod contact_sheet;
 mod webp;
 mod webp_sequence;
 mod jpeg_sequence;
@@ -157,7 +164,7 @@ mod queue;
 mod queue_device;
 mod serve_controls;
 mod watch_folder_convert_live;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, radiance_hdr, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::jpeg;
 use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
@@ -191,7 +198,7 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
-    if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench") {
+    if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench" || s == "--accel-decode") {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),
             Err(error) => { eprintln!("{error}"); std::process::exit(1); }
@@ -242,6 +249,86 @@ fn main() {
     }
     if a.get(1).is_some_and(|s| s == "--stream-ingest") {
         match disc_library::stream_ingest::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-record") {
+        match disc_library::radio_podcast::cli_radio(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-multi") {
+        match disc_library::radio_podcast::cli_radio_multi(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-catalog") {
+        match disc_library::radio_podcast::cli_radio_catalog(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-wishlist") {
+        match disc_library::radio_podcast::cli_radio_wishlist(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-schedule") {
+        match disc_library::radio_podcast::cli_radio_schedule(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-record") {
+        match disc_library::radio_podcast::cli_podcast(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-subscribe") {
+        match disc_library::radio_podcast::cli_podcast_subscribe(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-sync") {
+        match disc_library::radio_podcast::cli_podcast_sync(&a) {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
@@ -508,7 +595,11 @@ fn main() {
             output_projector::close_all_native_windows_on_exit();
         }
         match result {
-            Ok(s) => println!("{s}"),
+            Ok(s) => {
+                if !s.is_empty() {
+                    println!("{s}");
+                }
+            }
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)

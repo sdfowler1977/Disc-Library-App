@@ -5,6 +5,7 @@ pub mod accel;
 pub mod capture_devices;
 pub mod cdda;
 pub mod compute;
+pub mod video_decode;
 pub mod drives;
 pub mod encode_settings;
 pub mod dvd_css_io;
@@ -102,6 +103,22 @@ pub(crate) mod win_kernel {
         pub(crate) fn GetFileInformationByHandle(
             handle: *mut core::ffi::c_void,
             info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+}
+
+/// Canonical Windows dwmapi declarations shared across all Windows FFI
+/// modules in this crate so `DwmGetWindowAttribute` has a single extern
+/// signature everywhere.
+#[cfg(windows)]
+pub(crate) mod win_dwm {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub(crate) fn DwmGetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *mut core::ffi::c_void,
+            cb_attribute: u32,
         ) -> i32;
     }
 }

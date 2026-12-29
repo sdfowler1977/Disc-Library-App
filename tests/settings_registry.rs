@@ -11,6 +11,7 @@ pub use disc_library::memory_budget;
 pub use disc_library::spectral_editor_defaults;
 pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
+pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
 
 #[path = "../src/settings_registry.rs"]
@@ -1340,13 +1341,13 @@ fn output_projector_settings_bounds_match_projector_limits() {
     assert!(reg
         .set_user(
             "output_projector.default_window_width",
-            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE)
+            SettingValue::Int(i128::from(projector_limits::MAX_PICTURE_EDGE))
         )
         .is_ok());
     assert!(reg
         .set_user(
             "output_projector.default_window_width",
-            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE + 1)
+            SettingValue::Int(i128::from(projector_limits::MAX_PICTURE_EDGE) + 1)
         )
         .is_err());
     assert!(reg
@@ -1381,7 +1382,12 @@ fn music_video_rip_settings_match_effective_defaults() {
         assert!(registry.set_user(&key, SettingValue::Int(number)).is_err(), "{name}");
     }
     for duration in [0, i64::from(u32::MAX) + 1] {
-        registry.set_user("music_video_rip.max_clip_ms", SettingValue::Int(duration)).unwrap();
+        registry
+            .set_user(
+                "music_video_rip.max_clip_ms",
+                SettingValue::Int(i128::from(duration)),
+            )
+            .unwrap();
         assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
     }
 }
@@ -1948,12 +1954,12 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
         assert!(reg.set_user(key, SettingValue::Int(0)).is_err(), "{key} must refuse 0");
         assert!(reg.set_user(key, SettingValue::Int(-1)).is_err(), "{key} must refuse -1");
         assert!(
-            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX) + 1)).is_err(),
+            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX) + 1)).is_err(),
             "{key} must refuse u32::MAX + 1"
         );
         assert!(reg.set_user(key, SettingValue::Int(1)).is_ok(), "{key} must accept 1");
         assert!(
-            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX))).is_ok(),
+            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX))).is_ok(),
             "{key} must accept u32::MAX"
         );
     }
@@ -2029,12 +2035,182 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
         assert!(
             reg.set_user(
                 "premiere_ingest.mkv_metadata_limit_bytes",
-                SettingValue::Int(valid_bytes)
+                SettingValue::Int(i128::from(valid_bytes))
             )
             .is_ok(),
             "premiere_ingest.mkv_metadata_limit_bytes must accept {valid_bytes}"
         );
     }
+}
+
+#[test]
+fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
+    use std::collections::BTreeSet;
+
+    // The dotted registry keys and the built-in operation defaults name the
+    // same fields, so a saved dotted value and a saved whole-operation default
+    // can never disagree about which fields exist.
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("radiance_hdr_export."))
+        .collect();
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "radiance_hdr_export")
+        .expect("radiance_hdr_export registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    radiance_hdr::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, registry_fields,
+        "radiance_hdr_export.* registry keys must match the built-in defaults"
+    );
+
+    let mut registry = SettingsRegistry::new();
+
+    // Every supported compression and row order is accepted by the registry.
+    for choice in ["rle", "none"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.compression",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept compression={choice:?}: {e}"));
+    }
+    for choice in ["top_down", "bottom_up"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.row_order",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept row_order={choice:?}: {e}"));
+    }
+    for choice in ["black", "white"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.background",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept background={choice:?}: {e}"));
+    }
+
+    // The number digits stay inside the one-to-twelve padding range and the
+    // exposure stays at zero or above.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_digits", SettingValue::Int(8))
+            .is_ok()
+    );
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(13))
+        .is_err());
+    assert!(registry
+        .set_user("radiance_hdr_export.exposure", SettingValue::Float(2.5))
+        .is_ok());
+    assert!(registry
+        .set_user("radiance_hdr_export.exposure", SettingValue::Float(-1.0))
+        .is_err());
+
+    // Unsupported choices and out-of-range numbers are refused everywhere the
+    // settings can enter.
+    for bad in [
+        ("radiance_hdr_export.compression", "lz4"),
+        ("radiance_hdr_export.row_order", "sideways"),
+        ("radiance_hdr_export.background", "grey"),
+    ] {
+        assert!(
+            registry
+                .set_user(bad.0, SettingValue::Text(bad.1.to_owned()))
+                .is_err(),
+            "set_user must refuse {}={:?}",
+            bad.0,
+            bad.1
+        );
+        let doc = json!({"overrides": {bad.0: bad.1}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {}={:?}",
+            bad.0,
+            bad.1
+        );
+    }
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON,
+    // including number_start values above u32::MAX (matching validate_defaults)
+    // and the overwrite boolean switch.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_start", SettingValue::Int(-1))
+            .is_err(),
+        "number_start must reject negative values"
+    );
+    let above_u32_max = i64::from(u32::MAX) + 1;
+    for valid_start in [0i64, 100, above_u32_max, 5_000_000_000, i64::MAX] {
+        registry
+            .set_user(
+                "radiance_hdr_export.number_start",
+                SettingValue::Int(i128::from(valid_start)),
+            )
+            .unwrap_or_else(|e| {
+                panic!("registry must accept radiance_hdr_export.number_start={valid_start}: {e}")
+            });
+    }
+    assert_eq!(
+        registry.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        false,
+        "overwrite must default to false"
+    );
+    assert!(
+        SettingsRegistry::from_json(r#"{"overrides":{"radiance_hdr_export.overwrite":"yes"}}"#)
+            .is_err(),
+        "overwrite must reject non-boolean values"
+    );
+    registry
+        .set_user(
+            "radiance_hdr_export.compression",
+            SettingValue::Text("none".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.row_order",
+            SettingValue::Text("bottom_up".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.name_prefix",
+            SettingValue::Text("radiance".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.number_start",
+            SettingValue::Int(i128::from(above_u32_max)),
+        )
+        .unwrap();
+    registry
+        .set_user("radiance_hdr_export.overwrite", SettingValue::Bool(true))
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("radiance_hdr_export.compression").unwrap(), "none");
+    assert_eq!(reloaded.get_text("radiance_hdr_export.row_order").unwrap(), "bottom_up");
+    assert_eq!(reloaded.get_text("radiance_hdr_export.name_prefix").unwrap(), "radiance");
+    assert_eq!(
+        reloaded.get_int("radiance_hdr_export.number_start").unwrap(),
+        above_u32_max
+    );
+    assert_eq!(
+        reloaded.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        true
+    );
 }
 
 #[test]
@@ -2081,6 +2257,33 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
             "cineon_sequence_export.sources must reject {bad}"
         );
     }
+}
+
+#[test]
+fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
+    let reg = SettingsRegistry::new();
+    let enabled = reg
+        .descriptor("hardware_decode.enabled")
+        .expect("hardware_decode.enabled descriptor must exist");
+    assert!(
+        enabled.label.contains("D3D11VA"),
+        "hardware_decode.enabled description must include Windows D3D11VA: {}",
+        enabled.label
+    );
+    assert!(
+        enabled.label.contains("Vulkan Video"),
+        "hardware_decode.enabled description must also include Vulkan Video: {}",
+        enabled.label
+    );
+    let av1 = reg
+        .descriptor("hardware_decode.av1_enabled")
+        .expect("hardware_decode.av1_enabled descriptor must exist");
+    assert!(
+        av1.label.contains("D3D11VA") && av1.label.contains("Vulkan Video"),
+        "hardware_decode.av1_enabled description must include both D3D11VA and Vulkan Video: {}",
+        av1.label
+    );
+    assert!(reg.audit().is_empty());
 }
 
 #[test]
@@ -2187,5 +2390,130 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
     assert_eq!(
         disc_library::tiff::Compression::labels(),
         vec!["none", "lzw", "deflate", "deflate_legacy", "packbits"]
+    );
+}
+
+/// The PNG sequence reader cache is a count, and a count the user chose
+/// reaches past the signed 32-bit range without being rounded.
+#[test]
+fn the_png_sequence_read_cache_carries_a_count_past_the_32_bit_range() {
+    let mut registry = SettingsRegistry::new();
+
+    // The count just past the signed 32-bit range is taken as it was written.
+    let past_the_signed_range = 4_294_967_296i128;
+    registry
+        .set_user(
+            "png_sequence.read_cache_frames",
+            SettingValue::Int(past_the_signed_range),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_int("png_sequence.read_cache_frames").unwrap(),
+        4_294_967_296
+    );
+
+    // The widest count the setting carries is taken whole as well.
+    registry
+        .set_user(
+            "png_sequence.read_cache_frames",
+            SettingValue::Int(i128::from(u64::MAX)),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_u64("png_sequence.read_cache_frames").unwrap(),
+        u64::MAX
+    );
+
+    // A count below zero, a count past the widest one and a value that is
+    // not a count at all are each refused, and the refusal says why.
+    for refused in [
+        SettingValue::Int(-1),
+        SettingValue::Int(i128::from(u64::MAX) + 1),
+        SettingValue::Text("not a count".into()),
+        SettingValue::Float(1.5),
+    ] {
+        let answer = registry.set_user("png_sequence.read_cache_frames", refused.clone());
+        assert!(
+            answer.is_err(),
+            "png_sequence.read_cache_frames must refuse {refused:?}"
+        );
+    }
+
+    // The value the user chose is still the one that is held.
+    assert_eq!(
+        registry.get_u64("png_sequence.read_cache_frames").unwrap(),
+        u64::MAX
+    );
+}
+
+/// The count the user chose travels the command line, the request surface
+/// and the saved document without losing a digit.
+#[test]
+fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_document() {
+    // The command line writes the count as it was typed.
+    let mut from_the_command_line = SettingsRegistry::new();
+    let set = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            format!("png_sequence.read_cache_frames={}", u64::MAX),
+        ],
+        &mut from_the_command_line,
+    );
+    match set {
+        CliOutcome::Set(view) => {
+            assert_eq!(view.value, SettingValue::Int(i128::from(u64::MAX)))
+        }
+        other => panic!("the command line must write the setting: {other:?}"),
+    }
+    assert_eq!(
+        from_the_command_line
+            .get_u64("png_sequence.read_cache_frames")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // The request surface writes the count as it was sent.
+    let mut from_the_request = SettingsRegistry::new();
+    let request = json!({
+        "method": "settings.set",
+        "key": "png_sequence.read_cache_frames",
+        "value": 4_294_967_296u64
+    });
+    let answered = rpc_dispatch(&mut from_the_request, &request.to_string());
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        from_the_request
+            .get_int("png_sequence.read_cache_frames")
+            .unwrap(),
+        4_294_967_296
+    );
+
+    // The request surface reads the count back whole.
+    let answered = rpc_dispatch(
+        &mut from_the_request,
+        r#"{"method": "settings.get", "key": "png_sequence.read_cache_frames"}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["result"]["value"], json!(4_294_967_296u64));
+
+    // The saved document carries the count and gives it back unchanged.
+    let mut saved = SettingsRegistry::new();
+    saved
+        .set_user(
+            "png_sequence.read_cache_frames",
+            SettingValue::Int(i128::from(u64::MAX)),
+        )
+        .unwrap();
+    let document = saved.to_json_string();
+    assert!(
+        document.contains(&u64::MAX.to_string()),
+        "the document must carry the count whole: {document}"
+    );
+    let loaded = SettingsRegistry::from_json(&document).unwrap();
+    assert_eq!(
+        loaded.get_u64("png_sequence.read_cache_frames").unwrap(),
+        u64::MAX
     );
 }
