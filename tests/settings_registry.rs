@@ -1797,6 +1797,8 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "stream.podcast_auto_sync",
         "stream.wishlist_auto_match",
         "capture.auto_skip_ads",
+        "capture.ad_skip_enter_frames",
+        "capture.ad_skip_resume_frames",
         "capture.auto_chapter_markers",
         // Optical & legacy tape preservation floor
         "disc.multi_language_audio",
@@ -1938,6 +1940,57 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+    assert_eq!(reg.get_int("capture.ad_skip_resume_frames").unwrap(), 4);
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_enter_frames"),
+        "broadcast_output"
+    );
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_resume_frames"),
+        "broadcast_output"
+    );
+    for key in ["capture.ad_skip_enter_frames", "capture.ad_skip_resume_frames"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err());
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err());
+        reg.set_user(key, SettingValue::Int(1)).unwrap();
+        reg.set_user(key, SettingValue::Int(1_000_000)).unwrap();
+        reg.set_user(key, SettingValue::Int(i128::from(i64::MAX))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), i64::MAX);
+    }
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn live_ad_skip_classifier_thresholds_are_registered_bounded_and_audit_clean() {
+    let mut reg = SettingsRegistry::new();
+    for &(key, _, _, default, min, max) in settings_registry::LIVE_AD_SKIP_THRESHOLDS {
+        assert_eq!(reg.get_int(key).unwrap(), default, "{key} default");
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "broadcast_output",
+            "{key} category"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(min) - 1)).is_err(),
+            "{key} must reject below min {min}"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(max) + 1)).is_err(),
+            "{key} must reject above max {max}"
+        );
+        reg.set_user(key, SettingValue::Int(i128::from(min))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), min);
+        reg.set_user(key, SettingValue::Int(i128::from(max))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), max);
+        reg.set_user(key, SettingValue::Int(i128::from(default))).unwrap();
+    }
+    assert!(reg.audit().is_empty());
 }
 
 #[test]
@@ -2288,6 +2341,52 @@ fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
 }
 
 #[test]
+fn ad_breaks_snap_ms_is_uncapped_and_capture_ad_features_remain_opt_in() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), 2000);
+    assert_eq!(reg.get_bool("capture.auto_skip_ads").unwrap(), false);
+    assert_eq!(reg.get_bool("capture.clean_copy").unwrap(), false);
+
+    let snap_desc = reg
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.snap_ms")
+        .expect("ad_breaks.snap_ms descriptor");
+    assert_eq!(snap_desc.rule, Rule::NonNegative);
+
+    for accepted in [0i64, 30_000, 30_001, 45_000, 1_000_000] {
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.snap_ms must accept {accepted}: {e}"));
+        assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), accepted);
+    }
+    assert!(
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(-1))
+            .is_err(),
+        "ad_breaks.snap_ms must reject negative values"
+    );
+    for key in ["ad_breaks.stream_chunk_bytes", "ad_breaks.audio_working_bytes"] {
+        assert_eq!(reg.get_int(key).unwrap(), 0, "{key} default must be 0 (auto)");
+        let desc = reg
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor missing"));
+        assert_eq!(desc.unit, Unit::Bytes);
+        assert_eq!(desc.rule, Rule::NonNegative);
+        for accepted in [0i64, 65_536, 2 * 1024 * 1024, 16 * 1024 * 1024, 256 * 1024 * 1024] {
+            reg.set_user(key, SettingValue::Int(i128::from(accepted)))
+                .unwrap_or_else(|e| panic!("{key} must accept {accepted}: {e}"));
+            assert_eq!(reg.get_int(key).unwrap(), accepted);
+        }
+        assert!(
+            reg.set_user(key, SettingValue::Int(-1)).is_err(),
+            "{key} must reject negative values"
+        );
+    }
+    assert!(reg.audit().is_empty(), "{:?}", reg.audit());
+}
+
+#[test]
 fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
     let mut reg = SettingsRegistry::new();
 
@@ -2597,5 +2696,158 @@ fn intro_credits_markers_workers_has_no_256_cap() {
             .set_user("intro_credits_markers.workers", SettingValue::Int(-1))
             .is_err(),
         "negative worker counts must be refused"
+    );
+}
+
+#[test]
+fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
+    assert!(registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(-1))
+        .is_err());
+
+    // Accepts short and arbitrarily large positive timeouts with no artificial ceiling.
+    registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(250))
+        .unwrap();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 250);
+    registry
+        .set_user("radio.transport_timeout_ms", SettingValue::Int(120_000))
+        .unwrap();
+    assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 120_000);
+
+    // Round-trips cleanly through saved JSON and CLI/RPC dispatch.
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(loaded.get_int("radio.transport_timeout_ms").unwrap(), 120_000);
+
+    let mut via_rpc = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "radio.transport_timeout_ms", "value": 750}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(via_rpc.get_int("radio.transport_timeout_ms").unwrap(), 750);
+
+    // Audit remains clean and radio setting descriptions stay brand-neutral.
+    assert!(registry.audit().is_empty());
+    for desc in registry.descriptors() {
+        if desc.key.starts_with("radio.") {
+            let label = desc.label.to_ascii_lowercase();
+            assert!(!label.contains("icecast"), "{}", desc.label);
+            assert!(!label.contains("shoutcast"), "{}", desc.label);
+        }
+    }
+}
+
+#[test]
+fn audio_visualization_fft_size_respects_memory_budget_and_yolo_uncapped() {
+    let mut registry = SettingsRegistry::new();
+
+    // No fixed 65,536 ceiling: 131,072 is accepted under ordinary host RAM.
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect("131072-point FFT should be accepted without a fixed 65536 ceiling");
+    assert_eq!(
+        registry.get_int("audio_visualization.fft_size").unwrap(),
+        131_072
+    );
+
+    // Non-power-of-two and below-64 values remain refused.
+    assert!(registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(100_000))
+        .is_err());
+    assert!(registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(32))
+        .is_err());
+
+    // Under a tight 2 MiB Standard ceiling, 131,072 (~3.67 MiB) is refused
+    // because it exceeds the active Standard budget.
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(2048))
+        .unwrap();
+    registry
+        .set_user(
+            "memory_budget.ceiling_bytes",
+            SettingValue::Int(2 * 1024 * 1024),
+        )
+        .unwrap();
+    let refused = registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect_err("over-budget FFT size must be refused in Standard mode");
+    assert!(
+        refused.to_string().contains("Standard"),
+        "refusal should name Standard budget: {refused}"
+    );
+
+    // Switching to YOLO lifts software memory budget caps.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    registry
+        .set_user("audio_visualization.fft_size", SettingValue::Int(131_072))
+        .expect("YOLO mode lifts software FFT memory cap");
+    assert_eq!(
+        registry.get_int("audio_visualization.fft_size").unwrap(),
+        131_072
+    );
+
+    // Profile, H.264 rate control, multi-track, and worker settings are registered.
+    for (key, value) in [
+        ("audio_visualization.rdd36_profile", SettingValue::Text("4444".into())),
+        ("audio_visualization.h264_rate_control", SettingValue::Text("cqp".into())),
+        ("audio_visualization.h264_crf", SettingValue::Int(14)),
+        ("audio_visualization.h264_bitrate_kbps", SettingValue::Int(6000)),
+        ("audio_visualization.audio_track_mode", SettingValue::Text("mix".into())),
+        ("audio_visualization.audio_track", SettingValue::Int(2)),
+        ("audio_visualization.workers", SettingValue::Int(16)),
+    ] {
+        registry
+            .set_user(key, value)
+            .unwrap_or_else(|e| panic!("failed setting {key}: {e}"));
+    }
+}
+
+#[test]
+fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
+    let mut registry = SettingsRegistry::new();
+
+    // Values wider than 12 up to u32::MAX are accepted cleanly.
+    for valid in [1i64, 13, 24, i64::from(u32::MAX)] {
+        registry
+            .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(i128::from(valid)))
+            .unwrap_or_else(|e| panic!("frame_digits={valid} must be accepted: {e}"));
+        assert_eq!(
+            registry.get_int("sgi_rgb_sequence.frame_digits").unwrap(),
+            valid
+        );
+    }
+
+    // Zero, negative, and out-of-range (> u32::MAX) values are rejected.
+    for invalid in [0i128, -1, i128::from(u32::MAX) + 1, i128::from(u32::MAX) + 2] {
+        assert!(
+            registry
+                .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(invalid))
+                .is_err(),
+            "frame_digits={invalid} must be rejected"
+        );
+    }
+
+    // Descriptor upper bound reflects the 32-bit unsigned count, never an artificial cap of 12.
+    let desc = built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "sgi_rgb_sequence.frame_digits")
+        .expect("sgi_rgb_sequence.frame_digits descriptor exists");
+    assert_eq!(
+        desc.upper_bound,
+        UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i128::from(u32::MAX)),
+            quantity: "a 32-bit unsigned count",
+        }
     );
 }

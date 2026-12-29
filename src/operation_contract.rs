@@ -180,6 +180,47 @@ fn properties(name: &str, props: &mut Value) {
             props["read_cache_frames"] = json!({"type":"integer","minimum":0});
             props["queue_depth"] = json!({"type":"integer","minimum":0});
         }
+        "dds_sequence" => {
+            props["compression"] = json!({
+                "type":"string",
+                "enum":[
+                    "uncompressed_rgba",
+                    "uncompressed_rgba16",
+                    "uncompressed_rgba16f",
+                    "bc1",
+                    "bc2",
+                    "bc3",
+                    "bc4",
+                    "bc5",
+                    "bc6",
+                    "bc7"
+                ]
+            });
+            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["import_codec"] = json!({
+                "type":"string",
+                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+            });
+            props["bitrate_kbps"] = uint.clone();
+            props["read_cache_frames"] = uint.clone();
+            props["memory_budget_mb"] = uint.clone();
+            props["folder"] = text.clone();
+        }
+        "sgi_rgb_sequence" => {
+            props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+            props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+            props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+            props["resource_mode"] =
+                json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+            props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+            props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["frame_step"] = json!({"type":"integer","minimum":1});
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));

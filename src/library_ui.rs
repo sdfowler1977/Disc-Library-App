@@ -141,6 +141,7 @@ struct Librarian {
     convert_pct: f32,
     convert_job: Option<Receiver<ConvertEvent>>,
     stream_view: bool,
+    radio: RadioPanel,
     stream_tab: usize,
     stream_url: String,
     stream_title: String,
@@ -240,6 +241,7 @@ impl App {
             self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
         }
         self.lib.stream_view = true;
+        self.lib.radio.visible = false;
         self.lib.convert_view = false;
         self.lib.resync_view = false;
         self.lib.library_view = false;
@@ -287,7 +289,7 @@ impl App {
     }
 
     fn poll_library(&mut self) -> bool {
-        let mut change = false;
+        let mut change = self.poll_radio();
         if let Some(rx) = &self.lib.waiting {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => (),
@@ -648,6 +650,15 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if let Some(action) = k.strip_prefix("radio-") {
+            return self.radio_action(action);
+        }
+        if self.lib.radio.visible && k.starts_with("edit:radio-") {
+            if k=="edit:radio-source" {self.lib.radio.selected=None;}
+            self.lib.field = k[5..].into();
+            self.all = true;
+            return Ok(());
+        }
         if k == "open" {
             if self.cfg != self.edit {
                 return Err("Apply your movie folder first.".into());
@@ -2115,15 +2126,20 @@ impl App {
         }
         if self.lib.stream_view {
             c.panel(l, t, sw, sh, 21, PANEL, 0x3c536a);
+            if self.lib.radio.visible {
+                self.radio_panel(c, x, t, span, bottom);
+                return;
+            }
             c.txt(
                 x,
                 t + 16,
-                span - 120,
+                span - 300,
                 "Stream Capture, Scheduler, Radio & Podcasts",
                 22,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 285, t + 14, 179, 32, "lib:radio-open", "Radio & Podcasts", 2);
             self.btn(c, right - 96, t + 14, 96, 32, "lib:stream-back", "Back", 0);
 
             // R6 segmented workspace switcher (zero scrolling, zero dropdowns).
@@ -2368,7 +2384,7 @@ impl App {
                 span,
                 "stream-url",
                 &url_text,
-                "https://example.com/live/master.m3u8  or  rtsp://camera/stream",
+                "Stream URL or playlist address",
             );
 
             c.txt(

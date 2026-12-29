@@ -163,8 +163,10 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "profile.rs"]
     pub mod profile;
-    #[path = "prores.rs"]
-    pub mod prores;
+    #[path = "rdd36.rs"]
+    pub mod rdd36;
+    /// Compatibility alias for legacy callers of the SMPTE RDD 36 codec module.
+    pub use rdd36 as prores;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]
@@ -238,6 +240,7 @@ pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;
 pub mod stream_ingest;
+pub(crate) mod radio_catalog;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;

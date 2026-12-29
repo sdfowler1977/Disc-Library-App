@@ -2226,7 +2226,6 @@ fn read_matroska_audio_track_inner(
         FlatBytes(Vec<u8>),
         Packets(Vec<Vec<u8>>),
     }
-
     let mut sink = match track.codec.as_str() {
         "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => MkvStreamDecode::Aac {
             dec: crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(
@@ -2437,6 +2436,29 @@ fn read_matroska_inner(
                 let (width, height, decoded) = hevc::decode_hvcc_samples(&video.private, &samples)?;
                 shape = Some((width, height));
                 frames = decoded;
+            }
+            "V_MS/VFW/FOURCC" => {
+                let header = &video.private;
+                let depth = u16le(header, 14)?;
+                let w = u32le(header, 4)? as usize;
+                let h = u32le(header, 8)? as i32;
+                if !matches!(depth, 24 | 32)
+                    || u32le(header, 16)? != 0
+                    || w == 0
+                    || h == 0
+                    || (w, h.unsigned_abs() as usize) != (video.width, video.height)
+                {
+                    return Err("Unsupported Matroska bitmap format".into());
+                }
+                shape = Some((video.width, video.height));
+                for &(off, len, _) in &timeline.frames {
+                    let data = MediaSpan {
+                        start: off,
+                        end: off + len as u64,
+                    }
+                    .read(&mut file, &budget)?;
+                    frames.push(frame_rgb::<3>(&data, video.width, video.height, depth, h < 0)?);
+                }
             }
             "V_FFV1" => {
                 let w = video.width;
@@ -2787,6 +2809,7 @@ fn read_avi_audio_track_inner(
     }
     let mut sound = Soundtrack::new(sound_rate, sound_channels, samples);
     if matches!(codec, 1 | 3) { sound.source_pcm_bits = Some(bits); }
+    if codec == 3 { sound.source_pcm_float = true; }
     sound.name = format!("Sound {}", audio_track_index + 1);
     sound.language = *b"und";
     Ok(Some((sound, bytes_read, decode_peak_bytes)))

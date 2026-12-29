@@ -444,6 +444,52 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     decode_mpeg_video(&video, info.fps, soundtracks)
 }
 
+pub(crate) fn program_tracks(
+    path: &Path,
+    mut video: Option<&mut Vec<u8>>,
+) -> Result<Vec<Soundtrack>, String> {
+    let audio = {
+        let mut demux = PsDemuxer::open(path)?.all_audio();
+        let mut audio = Vec::<(u8, Vec<u8>)>::new();
+        while let Some(chunk) = demux.next_chunk()? {
+            match chunk.kind {
+                EsKind::Video => {
+                    if let Some(data) = &mut video {
+                        data.extend_from_slice(&chunk.data);
+                    }
+                }
+                EsKind::Audio => {
+                    let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                    if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
+                        continue;
+                    }
+                    if let Some((_, bytes)) = audio.iter_mut().find(|(track, _)| *track == id) {
+                        bytes.extend_from_slice(&chunk.data);
+                    } else {
+                        audio.push((id, chunk.data));
+                    }
+                }
+            }
+        }
+        audio
+    };
+    let mut soundtracks = audio
+        .into_iter()
+        .map(|(id, bytes)| {
+            let (mut track, number) = if (0xC0..=0xDF).contains(&id) {
+                (pcm_from_mp2(&bytes)?, id - 0xC0 + 1)
+            } else {
+                (pcm_from_ac3(&bytes)?, id - 0x80 + 1)
+            };
+            track.name = format!("Sound {number}");
+            track.language = dvd_language(path, id).unwrap_or(*b"und");
+            Ok(track)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+    Ok(soundtracks)
+}
+
 pub(crate) fn mpeg_streams(path: &Path, program: bool) -> Result<(Vec<u8>, Vec<Soundtrack>), String> {
     let (video, audio) = if program {
         let mut demux = PsDemuxer::open(path)?.all_audio();
@@ -795,13 +841,16 @@ fn read_mp4_inner(
                     pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
                 }
                 (pictures, None)
-            } else if matches!(video.codec.as_str(), "apco" | "apcs" | "apcn" | "apch") {
+            } else if matches!(
+                video.codec.as_str(),
+                "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x"
+            ) {
                 let mut pictures = Vec::with_capacity(video.sizes.len());
                 for index in 0..video.sizes.len() {
                     let sample = mp4::read_sample(&mut file, video, index)?;
-                    let frame = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                    let frame = crate::media_pipeline::rdd36::decode_rdd36_frame(&sample)?;
                     if frame.width != video.width as usize || frame.height != video.height as usize {
-                        return Err("ProRes picture dimensions differ from the track".into());
+                        return Err("SMPTE RDD 36 picture dimensions differ from the track".into());
                     }
                     let (y, u, v) = frame.to_yuv420p_8bit();
                     pictures.push(color::yuv420p_to_rgb24(&y, &u, &v, frame.width, frame.height)?);
@@ -926,6 +975,25 @@ fn read_mp4_inner(
         if !frames.is_empty() && track.sizes.is_empty() && track.sample_durations.is_empty() {
             continue;
         }
+        audio.push(mp4_sound(&mut file, track)?);
+    }
+    }
+    if frames.is_empty() && audio.is_empty() {
+        return Err("The file has no decodable picture or sound track".into());
+    }
+    Ok((
+        Clip {
+            width,
+            height,
+            fps,
+            frames,
+            audio,
+        },
+        rgba_frames,
+    ))
+}
+
+pub(crate) fn mp4_sound(mut file: &mut std::fs::File, track: &mp4::Mp4Track) -> Result<Soundtrack, String> {
         let mut sound = if track.is_ac3 {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
@@ -973,11 +1041,12 @@ fn read_mp4_inner(
             sound
         } else if matches!(
             track.codec.as_str(),
-            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+            "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
         ) {
             let raw = read_mp4_track_contiguous(&mut file, track)?;
             let ch = usize::from(track.channels.max(1));
             let rate = track.sample_rate.max(1);
+            let mut f64_samples: Option<Vec<f64>> = None;
             let pcm: Vec<f32> = match track.codec.as_str() {
                 "sowt" => raw
                     .chunks_exact(2)
@@ -1001,15 +1070,39 @@ fn read_mp4_inner(
                     .chunks_exact(4)
                     .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
                     .collect(),
+                "fl64" => {
+                    let exact: Vec<f64> = raw
+                        .chunks_exact(8)
+                        .map(|c| {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            if track.pcm_little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            }
+                        })
+                        .collect();
+                    let narrowed = exact.iter().map(|&v| v as f32).collect();
+                    f64_samples = Some(exact);
+                    narrowed
+                }
                 _ => raw
                     .chunks_exact(4)
-                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .map(|c| {
+                        if track.pcm_little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }
+                    })
                     .collect(),
             };
             let mut sound = Soundtrack::new(rate, ch, pcm);
             sound.source_pcm_bits = Some(match track.codec.as_str() {
-                "in24" => 24, "in32" | "fl32" => 32, _ => 16,
+                "in24" => 24, "in32" | "fl32" => 32, "fl64" => 64, _ => 16,
             });
+            sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+            sound.source_f64_samples = f64_samples;
             sound
         } else {
             return Err(format!(
@@ -1019,22 +1112,7 @@ fn read_mp4_inner(
         };
         sound.language = track.language;
         sound.name = track.name.clone();
-        audio.push(sound);
-    }
-    }
-    if frames.is_empty() && audio.is_empty() {
-        return Err("The file has no decodable picture or sound track".into());
-    }
-    Ok((
-        Clip {
-            width,
-            height,
-            fps,
-            frames,
-            audio,
-        },
-        rgba_frames,
-    ))
+        Ok(sound)
 }
 
 pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
@@ -1568,17 +1646,20 @@ pub(crate) fn read_mp4_audio_track(
         sound
     } else if matches!(
         track.codec.as_str(),
-        "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+        "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
     ) {
         let ch = usize::from(track.channels.max(1));
         let rate = track.sample_rate.max(1);
         let sample_width = match track.codec.as_str() {
             "sowt" | "twos" | "lpcm" => 2usize,
             "in24" => 3usize,
+            "fl64" => 8usize,
             _ => 4usize,
         };
         let mut pcm: Vec<f32> = Vec::new();
+        let mut f64_samples: Option<Vec<f64>> = (track.codec == "fl64").then(Vec::new);
         let codec_name = track.codec.as_str();
+        let little_endian = track.pcm_little_endian;
         let read_b = stream_mp4_track_chunks(&mut file, track, 64 * 1024, sample_width, |raw| {
             match codec_name {
                 "sowt" => {
@@ -1611,15 +1692,40 @@ pub(crate) fn read_mp4_audio_track(
                         );
                     }
                 }
+                "fl64" => {
+                    pcm.reserve(raw.len() / 8);
+                    if let Some(buf) = f64_samples.as_mut() {
+                        buf.reserve(raw.len() / 8);
+                        for c in raw.chunks_exact(8) {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            let v = if little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            };
+                            buf.push(v);
+                            pcm.push(v as f32);
+                        }
+                    }
+                }
                 _ => {
                     pcm.reserve(raw.len() / 4);
                     for c in raw.chunks_exact(4) {
-                        pcm.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                        let v = if little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        };
+                        pcm.push(v);
                     }
                 }
             }
             let live = (pcm.len() as u64)
                 .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(
+                    f64_samples.as_ref().map_or(0, |b| b.len() as u64)
+                        .saturating_mul(std::mem::size_of::<f64>() as u64),
+                )
                 .saturating_add(raw.len() as u64);
             decode_peak_bytes = decode_peak_bytes.max(live);
             if let Some(limit) = budget_bytes {
@@ -1634,8 +1740,10 @@ pub(crate) fn read_mp4_audio_track(
         bytes_read = bytes_read.saturating_add(read_b);
         let mut sound = Soundtrack::new(rate, ch, pcm);
         sound.source_pcm_bits = Some(match track.codec.as_str() {
-            "in24" => 24, "in32" | "fl32" => 32, _ => 16,
+            "in24" => 24, "in32" | "fl32" => 32, "fl64" => 64, _ => 16,
         });
+        sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+        sound.source_f64_samples = f64_samples;
         sound
     } else {
         return Err(format!(
@@ -4469,10 +4577,10 @@ pub(crate) fn write_rgba_mkv_with_audio(
                 mp4::AudioCodec::Alac { magic_cookie } => ("A_ALAC", magic_cookie.clone()),
                 mp4::AudioCodec::Ac3 => ("A_AC3", Vec::new()),
                 mp4::AudioCodec::Pcm { depth } => (
-                    if *depth == mp4::PcmDepth::Bits24 {
-                        "A_PCM/INT/BIG"
-                    } else {
-                        "A_PCM/INT/LIT"
+                    match depth {
+                        mp4::PcmDepth::Bits24 => "A_PCM/INT/BIG",
+                        mp4::PcmDepth::Float32 | mp4::PcmDepth::Float64 => "A_PCM/FLOAT/IEEE",
+                        mp4::PcmDepth::Bits16 => "A_PCM/INT/LIT",
                     },
                     Vec::new(),
                 ),
