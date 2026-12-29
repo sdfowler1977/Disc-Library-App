@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:28f874f12405fef4ce8bb7916f564c143c17ddef4150be186dce16976d62e00d",
+  "content_digest": "sha256:d5fc3502ce0dbef4f475949490b4115f7027ebc413076089a3e2d457fb693081",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -384,6 +384,35 @@
         "audio_resync_horizon_ms:uint"
       ]
     },
+    "frame_interpolation": {
+      "label": "Frame interpolation",
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_fps:text",
+        "scene_cut_threshold:float",
+        "refinements:uint",
+        "search_radius:uint",
+        "window_radius:uint",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|cpu",
+        "container:choice:auto|mp4|hybrid_mp4|fmp4|mov|mkv|webm|avi|ts|flv",
+        "video_codec:choice:auto|h264|h264_intra|hevc_intra|v210|yuv16|rgba16|vp8",
+        "audio_codec:choice:auto|aac|pcm|flac|alac|ac3|vorbis",
+        "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf|lossless",
+        "bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp:uint",
+        "crf:float",
+        "passes:uint",
+        "keyframe_interval:uint",
+        "bit_depth:choice:auto|8|10|12|16",
+        "chroma:choice:auto|420|422|444",
+        "preserve_alpha:bool",
+        "audio_bitrate_kbps:uint",
+        "audio_bit_depth:choice:auto|0|16|24"
+      ]
+    },
     "ab_compare": {
       "label": "A/B comparison",
       "fields": [
@@ -571,6 +600,20 @@
         "workers:uint"
       ]
     },
+    "hdr_metadata": {
+      "label": "HDR metadata",
+      "actions": [
+        "inspect",
+        "preserve"
+      ],
+      "fields": [
+        "action:choice:inspect|preserve",
+        "source:path",
+        "output:path",
+        "mode:choice:off|preserve|strict",
+        "overwrite:bool"
+      ]
+    },
     "adaptive_stream_export": {
       "label": "Adaptive streaming export",
       "actions": ["export", "inspect", "validate"],
@@ -677,6 +720,32 @@
         "digits:uint",
         "overwrite:bool",
         "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "jpeg_xl_sequence_export": {
+      "label": "JPEG XL sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "name:text",
+        "first_frame:uint",
+        "last_frame:uint",
+        "frame_step:uint",
+        "bit_depth:choice:0|8|10|12|16",
+        "quality:uint",
+        "encoding_mode:choice:auto|modular|vardct",
+        "progressive:bool",
+        "passes:uint",
+        "color_profile:choice:auto|srgb|bt709|display_p3|p3_pq|bt2020_sdr|bt2020_pq|bt2020_hlg|linear_srgb|linear_bt2020",
+        "icc_profile:path",
+        "max_icc_profile_bytes:uint",
+        "memory_budget_bytes:uint",
+        "intensity_target:float",
+        "accelerator:choice:auto|gpu|simd|cpu",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "overwrite:bool",
         "yolo:bool"
       ]
     },
@@ -1436,6 +1505,25 @@
         "limiter_attack_ms:float",
         "limiter_release_ms:float",
         "limiter_lookahead_ms:float"
+      ]
+    },
+    "spoken_language": {
+      "label": "Spoken language reading",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "track:uint",
+        "report:path",
+        "minimum_confidence:float",
+        "analysis_seconds:float",
+        "window_seconds:float",
+        "window_hop_seconds:float",
+        "min_speech_seconds:float",
+        "min_speech_share:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "preferred_languages:text",
+        "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged"
       ]
     },
     "loudness_normalizer": {

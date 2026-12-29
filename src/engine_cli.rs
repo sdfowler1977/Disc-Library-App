@@ -3331,6 +3331,32 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "spoken_language" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "sources",
+                "track",
+                "report",
+                "minimum_confidence",
+                "analysis_seconds",
+                "window_seconds",
+                "window_hop_seconds",
+                "min_speech_seconds",
+                "min_speech_share",
+                "workers",
+                "resource_mode",
+                "preferred_languages",
+                "mismatch_policy",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown spoken_language action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown spoken_language field {key:?}"));
+                }
+            }
+        }
         "audio_ducking" => {
             const ALLOWED: &[&str] = &[
                 "action",
@@ -7226,7 +7252,10 @@ pub fn help() -> String {
          --capture-ad-skip-chroma-min|--capture-ad-skip-luma-min|--capture-ad-skip-motion-min|--capture-ad-skip-black-luma-max|--capture-ad-skip-dark-luma-max|--capture-ad-skip-bright-luma-min|--capture-ad-skip-dark-scene-luma-max|--capture-ad-skip-dark-pct-min|--capture-ad-skip-grayscale-chroma-max|--capture-ad-skip-low-sat-chroma-max|--capture-ad-skip-static-motion-max|--capture-ad-skip-audio-gate-dbfs-tenths|--capture-ad-skip-audio-loud-dbfs-tenths|--capture-ad-skip-credits-* N    Live ad-skip classifier thresholds (override studio.json/GUI)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
-         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
+         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\
+         --moved-media-status | --moved-media-scan\n\
+         --moved-media-relink ID PATH [--force]    Point a moved, renamed or deleted job source at a replacement\n\
+         --moved-media-retry ID | --moved-media-skip ID | --moved-media-remove ID [--delete-file]\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
     for (name, description, _) in crate::settings_registry::OPERATIONS {
@@ -7545,8 +7574,10 @@ pub fn operation_name(flag: &str) -> Option<&'static str> {
         .map(|op| op.0)
 }
 
-const UNIFIED_KEYS: [&str; 5] = [
+const UNIFIED_KEYS: [&str; 10] = [
     "accelerator", "accelerator_tile", "accelerator_halo", "accelerator_budget_ms", "denoise_grain.mode",
+    "media_recovery.folders", "media_recovery.search_depth", "media_recovery.verify_digest",
+    "media_recovery.max_matches", "media_recovery.workers",
 ];
 
 fn remove_unified_overrides(document: &mut Value) {
@@ -7891,6 +7922,11 @@ pub(crate) fn picture_settings(settings: &mut crate::settings_registry::Settings
             "accelerator_halo" => SettingValue::Int(policy.accelerator_halo.try_into().map_err(|_| "Invalid saved adv.accelerator_halo")?),
             "accelerator_budget_ms" => SettingValue::Float(policy.accelerator_budget_ms),
             "denoise_grain.mode" => SettingValue::Text(crate::overrides::denoise_grain_mode()?),
+            "media_recovery.folders" => SettingValue::Text(policy.recovery_folders.clone()),
+            "media_recovery.search_depth" => SettingValue::Int(policy.recovery_search_depth as i128),
+            "media_recovery.verify_digest" => SettingValue::Bool(policy.recovery_verify_digest),
+            "media_recovery.max_matches" => SettingValue::Int(policy.recovery_max_matches as i128),
+            "media_recovery.workers" => SettingValue::Int(policy.recovery_workers as i128),
             _ => return Err(format!("Unknown picture setting {key}")),
         };
         if cli {
@@ -7968,7 +8004,12 @@ fn operation_defaults_inner(
     }
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+        "audio_loudness"
+            | "audio_mastering"
+            | "audio_route"
+            | "speech_boost"
+            | "spoken_language"
+            | "live_voice_chain"
     ) {
         if values.is_empty() {
             return Err(format!(
@@ -7992,6 +8033,9 @@ fn operation_defaults_inner(
     }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
+    }
+    if name == "frame_interpolation" {
+        crate::frame_interpolation::validate_defaults(&values)?;
     }
     if name == "spherical_video" {
         crate::spherical_video::validate_defaults(&values)?;
@@ -8251,6 +8295,9 @@ pub(crate) fn validate_dotted_operation_setting(
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("disc.spoken_language_") {
+        crate::sound::validate_spoken_language_field(field, &value.to_json())?;
+    }
     if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
         disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
     }
@@ -8283,6 +8330,9 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("frame_interpolation.") {
+        crate::frame_interpolation::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
         let mut map = serde_json::Map::new();
@@ -8544,8 +8594,8 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain" =>
-            crate::sound::validate_saved_audio_operation_defaults(name, fields),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "spoken_language"
+        | "live_voice_chain" => crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
@@ -8604,6 +8654,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
                 crate::sound::validate_remap_options(&normalized)
             }
         }
+        "frame_interpolation" => crate::frame_interpolation::validate_request(request),
         _ => Ok(()),
     };
     match detail {
@@ -8749,6 +8800,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_route"
             | "universal_auto_capture"
             | "speech_boost"
+            | "spoken_language"
             | "audio_ducking"
             | "web_page"
             | "motion_tracking_masks"
@@ -8779,7 +8831,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
-        | "spherical_video")
+        | "spherical_video" | "frame_interpolation")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -9043,6 +9095,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
                 | "time_remap"
+                | "frame_interpolation"
                 | "interchange_atoms"
                 | "nested_sequences"
                 | "autopilot"
@@ -9095,6 +9148,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     // operation's own state document rather than request fields, so the
     // state is loaded where the action runs.
     let (defaults, origin) = settings.get_with_origin(name).map_err(|e| e.to_string())?;
+    // The fields the operation's own saved document names. The document is
+    // the operation's own, so a setting that only the family carries does
+    // not ride over the field the document itself names.
+    let mut saved_document_fields: Vec<String> = Vec::new();
     if origin != Origin::BuiltInDefault && name != "streaming_outputs" && name != "stream_health" {
         let saved = defaults.to_json();
         let mut saved_map =
@@ -9193,7 +9250,12 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
         } else if matches!(
             name,
-            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+            "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
+                | "speech_boost"
+                | "spoken_language"
+                | "live_voice_chain"
         ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
@@ -9234,6 +9296,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 saved_map.retain(|key, _| allowed.contains(&key.as_str()));
             }
         }
+        saved_document_fields = saved_map.keys().cloned().collect();
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -9289,6 +9352,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_srt" => Some("srt."),
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
+        "frame_interpolation" => Some("frame_interpolation."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
@@ -9296,6 +9360,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -9305,6 +9370,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
+        "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
@@ -9343,6 +9409,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // The extra speech-boost track carries its own band, gate and front-end
         // settings, so its saved settings sit under the operation's own name.
         "speech_boost" => Some("speech_boost."),
+        // The spoken-language reading keeps its own confidence floor, read
+        // length and disagreement policy beside the operation that asks for it.
+        "spoken_language" => Some("disc.spoken_language_"),
         "disc_mastering" => Some("burn."),
         "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
@@ -9395,6 +9464,25 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if prefix == "disc.spoken_language_" {
+                // The spoken-language family carries a switch for the delivery
+                // pipeline beside the operational parameters the command reads;
+                // a switch that names no request field is left out.
+                const CONSUMED: &[&str] = &[
+                    "minimum_confidence",
+                    "analysis_seconds",
+                    "window_seconds",
+                    "window_hop_seconds",
+                    "min_speech_seconds",
+                    "min_speech_share",
+                    "workers",
+                    "resource_mode",
+                    "mismatch_policy",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
             if prefix == "radio." && name == "radio_recorder" {
                 const CONSUMED: &[&str] = &[
                     "output_dir",
@@ -9426,6 +9514,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
                 || (name == "output_projector" && fields.contains_key(field))
+            {
+                continue;
+            }
+            // The operation's own saved document is the operation's own
+            // choice, so the family setting does not ride over the field
+            // the document names. Without this the two settings would be
+            // honoured or ignored by turns, depending on whether the
+            // family setting happened to be left at its built-in value.
+            if name == "spoken_language"
+                && saved_document_fields.iter().any(|saved| saved == field)
             {
                 continue;
             }
@@ -10247,6 +10345,7 @@ fn run_operation_inner(
                 catalog.entries().values().map(|entry| entry.path.as_str()))
         }
         "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
+        "hdr_metadata" => crate::hdr_passthrough::operation(&x),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
@@ -10257,6 +10356,7 @@ fn run_operation_inner(
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
+        "jpeg_xl_sequence_export" => crate::jpegxl::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -10272,7 +10372,8 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "spoken_language" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
+        "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
@@ -13063,17 +13164,25 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 return Ok(view_to_json(&row).to_string());
             }
             if let Some((key, text)) = replacement {
-                crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
-                if key == "accelerator" {
-                    crate::overrides::remove_cli_override("accelerator");
-                }
-                let persisted = crate::overrides::load_extra_settings();
-                crate::accelerator::configure_from_settings(
-                    &persisted.accelerator,
-                    persisted.accelerator_tile,
-                    persisted.accelerator_halo,
-                    persisted.accelerator_budget_ms,
+                crate::overrides::save_accelerator_setting(
+                    &format!("adv.{}", key.replace('.', "_")),
+                    text,
                 )?;
+                if matches!(
+                    key,
+                    "accelerator" | "accelerator_tile" | "accelerator_halo" | "accelerator_budget_ms"
+                ) {
+                    if key == "accelerator" {
+                        crate::overrides::remove_cli_override("accelerator");
+                    }
+                    let persisted = crate::overrides::load_extra_settings();
+                    crate::accelerator::configure_from_settings(
+                        &persisted.accelerator,
+                        persisted.accelerator_tile,
+                        persisted.accelerator_halo,
+                        persisted.accelerator_budget_ms,
+                    )?;
+                }
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {
