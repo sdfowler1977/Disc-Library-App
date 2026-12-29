@@ -30,7 +30,7 @@
 //! reports as JSON, so the command line, the RPC surface and the settings
 //! panel all speak the same document.
 
-use crate::audio_io::{self, MediaProgram};
+use crate::audio_io;
 use crate::audio_mastering::Soundtrack;
 use crate::memory_budget::{BudgetPolicy, DispatchLease, ResourceMode};
 use disc_library::audio_codecs::AudioFormat;
@@ -63,9 +63,6 @@ const MAX_FEEDBACK: f64 = 0.95;
 
 /// The longest time a figure takes to arrive at a new value, in milliseconds.
 const MAX_SMOOTHING_MS: f64 = 1_000.0;
-
-/// The number of frames the offline render carries at a time.
-const BLOCK_FRAMES: usize = 4_096;
 
 /// The number of frames the live preview pushes at a time.
 const MONITOR_CHUNK_FRAMES: usize = 4_096;
@@ -214,13 +211,19 @@ struct Comb {
 }
 
 impl Comb {
+    fn length(max_delay_frames: usize) -> R<usize> {
+        max_delay_frames
+            .checked_add(3)
+            .map(|len| len.max(8))
+            .ok_or_else(|| "Flanger delay line length overflow".to_string())
+    }
+
     /// Open a line that holds `max_delay_frames` of delay.
-    fn new(max_delay_frames: usize) -> Self {
-        let length = max_delay_frames.saturating_add(3).max(8);
-        Self {
-            line: vec![0.0; length],
+    fn new(max_delay_frames: usize) -> R<Self> {
+        Ok(Self {
+            line: try_vec_zeroed(Self::length(max_delay_frames)?, "flanger delay line")?,
             write: 0,
-        }
+        })
     }
 
     /// The signal the line holds `delay_frames` frames behind the input.
@@ -346,15 +349,27 @@ struct ChannelState {
 }
 
 impl ChannelState {
-    fn new(rate: u32, config: &FlangerConfig, channel: usize) -> Self {
-        let phase = config.phase + phase_offset(config, channel);
-        Self {
-            comb: Comb::new(max_delay_frames(rate, config)),
-            phase: phase - phase.floor(),
-            min_delay_ms: f64::INFINITY,
-            max_delay_ms: f64::NEG_INFINITY,
-            peak_wet: 0.0,
+    fn bank(rate: u32, config: &FlangerConfig, channels: usize) -> R<Vec<Self>> {
+        let mut states = try_vec_capacity(channels, "flanger channel states")?;
+        for channel in 0..channels {
+            let phase = config.phase + phase_offset(config, channel);
+            states.push(Self {
+                comb: Comb::new(max_delay_frames(rate, config))?,
+                phase: phase - phase.floor(),
+                min_delay_ms: f64::INFINITY,
+                max_delay_ms: f64::NEG_INFINITY,
+                peak_wet: 0.0,
+            });
         }
+        Ok(states)
+    }
+
+    fn bank_bytes(rate: u32, config: &FlangerConfig, channels: usize) -> R<usize> {
+        let line = Comb::length(max_delay_frames(rate, config))?;
+        line.checked_mul(size_of::<f64>())
+            .and_then(|bytes| bytes.checked_add(size_of::<Self>()))
+            .and_then(|bytes| bytes.checked_mul(channels))
+            .ok_or_else(|| "Flanger delay line memory accounting overflow".to_string())
     }
 }
 
@@ -382,6 +397,71 @@ fn step_channel(state: &mut ChannelState, params: &FrameParams, rate: u32, input
     (input * (1.0 - params.mix) + wet * params.mix) * params.gain
 }
 
+/// Join every sibling even on failure. A partial set of results cannot be
+/// published, and a second panic must not unwind the caller's thread scope.
+fn join_workers<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>) -> R<Vec<T>> {
+    let started = handles.len();
+    let mut completed = Vec::with_capacity(started);
+    for handle in handles {
+        if let Ok(result) = handle.join() {
+            completed.push(result);
+        }
+    }
+    if completed.len() != started {
+        return Err("A flanger worker panicked".to_owned());
+    }
+    Ok(completed)
+}
+
+/// A worker owns whole channels, including their feedback history. Output
+/// planes stay in channel order regardless of which worker finishes first.
+fn run_channels(
+    states: &mut [ChannelState],
+    planes: &mut [f64],
+    limit: usize,
+    run: impl Fn(usize, &mut ChannelState, &mut [f64]) + Sync,
+) -> R<usize> {
+    let channels = states.len();
+    let frames = planes.len() / channels;
+    let workers = limit.clamp(1, channels);
+    let group = |first: usize, states: &mut [ChannelState], planes: &mut [f64]| {
+        for (offset, (state, out)) in states
+            .iter_mut()
+            .zip(planes.chunks_exact_mut(frames))
+            .enumerate()
+        {
+            run(first + offset, state, out);
+        }
+    };
+    if workers == 1 {
+        group(0, states, planes);
+        return Ok(1);
+    }
+
+    std::thread::scope(|scope| {
+        let mut handles = try_vec_capacity(workers, "flanger worker handles")?;
+        let mut remaining_states = states;
+        let mut remaining_planes = planes;
+        let mut first = 0;
+        for index in 0..workers {
+            let count = channels / workers + usize::from(index < channels % workers);
+            let (bank, rest) = remaining_states.split_at_mut(count);
+            let (out, tail) = remaining_planes.split_at_mut(count * frames);
+            remaining_states = rest;
+            remaining_planes = tail;
+            match std::thread::Builder::new().spawn_scoped(scope, move || group(first, bank, out)) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    join_workers(handles)?;
+                    return Err(format!("Cannot start flanger channel worker: {error}"));
+                }
+            }
+            first += count;
+        }
+        Ok(join_workers(handles)?.len())
+    })
+}
+
 // ---------------------------------------------------------------------------
 // The engine
 // ---------------------------------------------------------------------------
@@ -402,6 +482,11 @@ pub struct FlangerEngine {
     rate: u32,
     /// The state each channel carries.
     states: Vec<ChannelState>,
+    /// Reused for each bounded chunk, including the last partial chunk.
+    params: Vec<FrameParams>,
+    planes: Vec<f64>,
+    worker_limit: usize,
+    workers_used: usize,
     /// The loudest dry sample the engine carried.
     peak_dry: f64,
     /// The number of frames the engine has run.
@@ -417,16 +502,19 @@ impl FlangerEngine {
         let channels = channels.max(1);
         let params = params_of(config);
         let coefficient = smoothing_coefficient(rate, config.smoothing_ms);
-        let mut states = Vec::with_capacity(channels);
-        for channel in 0..channels {
-            states.push(ChannelState::new(rate, config, channel));
-        }
+        let samples = MONITOR_CHUNK_FRAMES
+            .checked_mul(channels)
+            .ok_or_else(|| "Live flanger chunk size overflow".to_string())?;
         Ok(Self {
             config: config.clone(),
             current: params,
             coefficient,
             rate,
-            states,
+            states: ChannelState::bank(rate, config, channels)?,
+            params: try_vec_capacity(MONITOR_CHUNK_FRAMES, "flanger frame parameters")?,
+            planes: try_vec_zeroed(samples, "live flanger channel buffers")?,
+            worker_limit: crate::memory_budget::host_cpu_cores(),
+            workers_used: 0,
             peak_dry: 0.0,
             frames_seen: 0,
         })
@@ -461,16 +549,32 @@ impl FlangerEngine {
         }
         let frames = block.len() / channels;
         let target = params_of(&self.config);
-        for frame in 0..frames {
-            self.current.smooth_toward(&target, self.coefficient);
-            for channel in 0..channels {
-                let index = frame * channels + channel;
-                let dry = block[index];
-                if dry.abs() > self.peak_dry {
-                    self.peak_dry = dry.abs();
+        for chunk in block.chunks_mut(MONITOR_CHUNK_FRAMES * channels) {
+            let count = chunk.len() / channels;
+            // Advance smoothing exactly once per frame, shared by all channels.
+            self.params.clear();
+            for _ in 0..count {
+                self.current.smooth_toward(&target, self.coefficient);
+                self.params.push(self.current);
+            }
+            let planes = &mut self.planes[..chunk.len()];
+            let used = run_channels(
+                &mut self.states,
+                planes,
+                self.worker_limit,
+                |channel, state, out| {
+                    for (frame, value) in out.iter_mut().enumerate() {
+                        let dry = chunk[frame * channels + channel];
+                        *value = step_channel(state, &self.params[frame], self.rate, dry);
+                    }
+                },
+            )?;
+            self.workers_used = self.workers_used.max(used);
+            for (frame, samples) in chunk.chunks_exact_mut(channels).enumerate() {
+                for (channel, sample) in samples.iter_mut().enumerate() {
+                    self.peak_dry = self.peak_dry.max(sample.abs());
+                    *sample = planes[channel * count + frame];
                 }
-                let out = step_channel(&mut self.states[channel], &self.current, self.rate, dry);
-                block[index] = out;
             }
         }
         self.frames_seen += frames as u64;
@@ -650,122 +754,52 @@ pub fn apply_with_policy(
         return Err("The audio track carries no frames".to_string());
     }
 
-    let channel_workers = workers.max(1).clamp(1, channels);
-    let delay_frames = max_delay_frames(rate, config);
-    let line_bytes = (delay_frames as u64)
-        .saturating_add(3)
-        .checked_mul(std::mem::size_of::<f64>() as u64)
-        .and_then(|value| value.checked_mul(channels as u64))
-        .ok_or_else(|| "Flanger delay line memory accounting overflow".to_string())?;
-    let scratch_bytes = (BLOCK_FRAMES as u64)
-        .checked_mul(std::mem::size_of::<f64>() as u64)
-        .ok_or_else(|| "Flanger scratch memory accounting overflow".to_string())?;
-    let working_bytes = line_bytes
-        .checked_add(scratch_bytes)
+    // The caller retains the decoded source. Read it directly and reserve all
+    // additional storage before allocating either full-length buffer.
+    let sample_count = frames
+        .checked_mul(channels)
+        .ok_or_else(|| "Flanger sample count overflow".to_string())?;
+    let state_bytes = ChannelState::bank_bytes(rate, config, channels)?;
+    let working_bytes = sample_count
+        .checked_mul(size_of::<f64>() + size_of::<f32>())
+        .and_then(|bytes| bytes.checked_add(state_bytes))
         .ok_or_else(|| "Flanger working-set byte count overflow".to_string())?;
-    let _lease = reserve_for_policy(policy, working_bytes, "offline flanger render")?;
+    let _lease = reserve_for_policy(policy, working_bytes as u64, "offline flanger render")?;
 
+    let mut states = ChannelState::bank(rate, config, channels)?;
+    let mut mixed = try_vec_zeroed(sample_count, "flanger channel buffers")?;
     let params = params_of(config);
-    let source = track.samples.clone();
-    let mut mixed: Vec<Vec<f64>> = Vec::with_capacity(channels);
-    for _ in 0..channels {
-        mixed.push(try_vec_zeroed(frames, "flanger channel buffer")?);
-    }
-
-    let run_channel = |channel: usize, state: &mut ChannelState, out: &mut [f64]| {
-        let mut position = 0usize;
-        let mut block = vec![0.0f64; BLOCK_FRAMES];
-        while position < frames {
-            let count = BLOCK_FRAMES.min(frames - position);
-            for frame in 0..count {
-                block[frame] = f64::from(source[(position + frame) * channels + channel]);
+    let channel_workers = run_channels(
+        &mut states,
+        &mut mixed,
+        effective_workers(workers, policy),
+        |channel, state, out| {
+            for (frame, sample) in out.iter_mut().enumerate() {
+                let dry = f64::from(track.samples[frame * channels + channel]);
+                *sample = step_channel(state, &params, rate, dry);
             }
-            for frame in 0..count {
-                out[position + frame] = step_channel(state, &params, rate, block[frame]);
-            }
-            position += count;
-        }
-    };
+        },
+    )?;
 
-    let mut states: Vec<ChannelState> = Vec::with_capacity(channels);
-    for channel in 0..channels {
-        states.push(ChannelState::new(rate, config, channel));
-    }
-
-    if channel_workers > 1 {
-        let group = channels.div_ceil(channel_workers);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = states
-                .chunks_mut(group)
-                .zip(mixed.chunks_mut(group))
-                .enumerate()
-                .map(|(index, (state_group, out_group))| {
-                    let start = index * group;
-                    scope.spawn(move || {
-                        for (offset, (state, out)) in
-                            state_group.iter_mut().zip(out_group.iter_mut()).enumerate()
-                        {
-                            run_channel(start + offset, state, out);
-                        }
-                    })
-                })
-                .collect();
-            for handle in handles {
-                let _ = handle.join();
-            }
-        });
-    } else {
-        for channel in 0..channels {
-            run_channel(channel, &mut states[channel], &mut mixed[channel]);
-        }
-    }
-
-    let mut peak_in = 0.0f64;
-    let mut peak_wet = 0.0f64;
-    for channel in 0..channels {
-        for frame in 0..frames {
-            let dry = f64::from(source[frame * channels + channel]).abs();
-            if dry > peak_in {
-                peak_in = dry;
-            }
-            let wet = mixed[channel][frame].abs();
-            if wet > peak_wet {
-                peak_wet = wet;
-            }
-        }
-    }
-
+    let peak_in = peak(&track.samples[..sample_count]);
+    let peak_wet = mixed
+        .iter()
+        .fold(0.0f64, |peak, sample| peak.max(sample.abs()));
     let ceiling = 10f64.powf(config.peak_ceiling_db / 20.0);
-    let mut peak_out = 0.0f64;
-    for channel in mixed.iter() {
-        for value in channel.iter() {
-            let absolute = value.abs();
-            if absolute > peak_out {
-                peak_out = absolute;
-            }
-        }
-    }
-    let ceiling_trim_db = if peak_out > ceiling && peak_out > 0.0 {
-        let trim = ceiling / peak_out;
-        for channel in mixed.iter_mut() {
-            for value in channel.iter_mut() {
-                *value *= trim;
-            }
-        }
-        20.0 * trim.log10()
+    let trim = if peak_wet > ceiling {
+        ceiling / peak_wet
     } else {
-        0.0
+        1.0
     };
+    let ceiling_trim_db = 20.0 * trim.log10();
 
-    let mut samples = Vec::new();
-    samples
-        .try_reserve_exact(frames * channels)
-        .map_err(|error| format!("Could not allocate flanger delivery: {error}"))?;
+    let mut samples = try_vec_capacity(sample_count, "flanger delivery")?;
     for frame in 0..frames {
-        for channel in mixed.iter() {
-            samples.push(channel[frame] as f32);
+        for channel in mixed.chunks_exact(frames) {
+            samples.push((channel[frame] * trim) as f32);
         }
     }
+    let peak_out = peak(&samples);
     let mut output = Soundtrack::new(rate, channels, samples);
     output.language = track.language;
     output.name = track.name.clone();
@@ -824,8 +858,6 @@ pub struct FlangerMonitor {
     _lease: Option<DispatchLease>,
     /// The resource mode the preview runs under.
     resource_mode: String,
-    /// The number of CPU cores the preview uses.
-    workers: usize,
     /// The loudest sample the preview carried.
     peak: f64,
     /// The figures the request named, which keep their own values.
@@ -852,19 +884,17 @@ impl FlangerMonitor {
         let pcm_cap = MONITOR_CHUNK_FRAMES
             .checked_mul(channels)
             .ok_or_else(|| "Live flanger PCM chunk size overflow".to_string())?;
-        let pcm_bytes = (pcm_cap as u64)
-            .checked_mul(std::mem::size_of::<i16>() as u64)
-            .ok_or_else(|| "Live flanger PCM byte count overflow".to_string())?;
-        let line_bytes = (max_delay_frames(rate, config) as u64)
-            .saturating_add(3)
-            .checked_mul(std::mem::size_of::<f64>() as u64)
-            .and_then(|value| value.checked_mul(channels as u64))
-            .ok_or_else(|| "Live flanger delay line memory accounting overflow".to_string())?;
-        let total_bytes = pcm_bytes
-            .checked_add(line_bytes)
+        let state_bytes = ChannelState::bank_bytes(rate, config, channels)?;
+        // Interleaved input, worker output planes and the sink's PCM chunk
+        // overlap. All three are bounded independently of programme length.
+        let total_bytes = pcm_cap
+            .checked_mul(2 * size_of::<f64>() + size_of::<i16>())
+            .and_then(|bytes| bytes.checked_add(MONITOR_CHUNK_FRAMES * size_of::<FrameParams>()))
+            .and_then(|bytes| bytes.checked_add(state_bytes))
             .ok_or_else(|| "Live flanger memory accounting overflow".to_string())?;
-        let lease = reserve_for_policy(policy, total_bytes, "live flanger preview")?;
-        let engine = FlangerEngine::new(rate, channels, config)?;
+        let lease = reserve_for_policy(policy, total_bytes as u64, "live flanger preview")?;
+        let mut engine = FlangerEngine::new(rate, channels, config)?;
+        engine.worker_limit = effective_workers(workers, policy);
         let sink = AudioOutputSink::open(rate, allow_hardware);
         let owned = named_fields(config);
         let mut pcm = Vec::new();
@@ -878,7 +908,6 @@ impl FlangerMonitor {
             pcm,
             _lease: lease,
             resource_mode: policy.mode.key().to_string(),
-            workers: workers.max(1),
             peak: 0.0,
             owned,
         })
@@ -919,7 +948,7 @@ impl FlangerMonitor {
             min_delay_ms,
             max_delay_ms,
             resource_mode: self.resource_mode.clone(),
-            workers: self.workers,
+            workers: self.engine.workers_used,
         })
     }
 
@@ -1456,32 +1485,44 @@ fn write_report(path: &Path, document: &Value) -> R<()> {
     Ok(())
 }
 
-/// Fold a programme with more than two channels down to stereo.
-fn fold_to_stereo(track: &Soundtrack) -> Soundtrack {
+/// Reuse the decoded allocation. Each stereo pair ends before the next
+/// unread source frame, even for a three-channel input.
+fn fold_to_stereo(track: &mut Soundtrack) {
     if track.channels <= 2 {
-        return track.clone();
+        return;
     }
     let frames = track.frames();
-    let mut samples = Vec::with_capacity(frames * 2);
     for frame in 0..frames {
-        let mut sum = 0.0f32;
-        for channel in 0..track.channels {
-            sum += track.samples[frame * track.channels + channel];
-        }
+        let start = frame * track.channels;
+        let sum: f32 = track.samples[start..start + track.channels].iter().sum();
         let value = sum / track.channels as f32;
-        samples.push(value);
-        samples.push(value);
+        track.samples[frame * 2..frame * 2 + 2].fill(value);
     }
-    let mut folded = Soundtrack::new(track.sample_rate, 2, samples);
-    folded.language = track.language;
-    folded.name = track.name.clone();
-    folded.source_pcm_bits = track.source_pcm_bits;
-    folded.source_pcm_float = track.source_pcm_float;
-    folded
+    track.samples.truncate(frames * 2);
+    track.channels = 2;
+    track.channel_mask = None;
+    track.source_f64_samples = None;
+}
+
+/// Keep the decoded samples accounted for until their replacements have
+/// been written. A rendered track has at most as many samples as its input.
+fn reserve_audio(policy: &BudgetPolicy, tracks: &[Soundtrack]) -> R<Option<DispatchLease>> {
+    let bytes = tracks
+        .iter()
+        .try_fold(0usize, |bytes, track| {
+            let pcm = track.samples.capacity().checked_mul(size_of::<f32>())?;
+            let exact = track
+                .source_f64_samples
+                .as_ref()
+                .map_or(0, Vec::capacity)
+                .checked_mul(size_of::<f64>())?;
+            bytes.checked_add(pcm)?.checked_add(exact)
+        })
+        .ok_or_else(|| "Flanger source memory accounting overflow".to_string())?;
+    reserve_for_policy(policy, bytes as u64, "decoded flanger audio")
 }
 
 /// The loudest sample a set of samples carries.
-#[cfg(test)]
 fn peak(samples: &[f32]) -> f64 {
     let mut loudest = 0.0f64;
     for value in samples {
@@ -1502,25 +1543,29 @@ fn peak_dbfs(value: f64) -> f64 {
     }
 }
 
-/// A zeroed buffer, or an honest refusal when it cannot be had.
-fn try_vec_zeroed(len: usize, what: &str) -> R<Vec<f64>> {
-    let mut buffer: Vec<f64> = Vec::new();
+fn try_vec_capacity<T>(len: usize, what: &str) -> R<Vec<T>> {
+    let mut buffer = Vec::new();
     buffer
         .try_reserve_exact(len)
         .map_err(|error| format!("Could not allocate the {what}: {error}"))?;
+    Ok(buffer)
+}
+
+fn try_vec_zeroed(len: usize, what: &str) -> R<Vec<f64>> {
+    let mut buffer = try_vec_capacity(len, what)?;
     buffer.resize(len, 0.0);
     Ok(buffer)
 }
 
-/// Resolve the effective worker count for `policy`, honoring an explicit
-/// non-zero `requested` budget without arbitrary ceilings and defaulting to
-/// the host's multicore baseline when `requested == 0`.
+/// A request is an upper bound on parallel work, including across files.
 fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
-    if requested > 0 {
-        requested
+    let limits = policy.runtime_limits();
+    let budget = if requested == 0 {
+        limits.parallel_encodes
     } else {
-        policy.runtime_limits().parallel_encodes.max(1)
-    }
+        requested
+    };
+    budget.clamp(1, limits.cpu_cores)
 }
 
 /// Resolve an optional per-request `resource_mode` into a `BudgetPolicy`
@@ -1530,6 +1575,17 @@ pub fn resolve_resource_policy(resource_mode: Option<ResourceMode>) -> BudgetPol
         Some(mode) => crate::memory_budget::system_policy_for(mode),
         None => crate::memory_budget::shared_system_policy(),
     }
+}
+
+/// Batch workers do not inherit thread-local settings. Bind an explicit
+/// request on the thread that reads, processes and writes this source.
+fn request_budget(request: &Request) -> Option<crate::memory_budget::LocalBudgetGuard> {
+    request.resource_mode.map(|mode| {
+        crate::memory_budget::enter_local_config(crate::memory_budget::BudgetConfig {
+            mode,
+            ..crate::memory_budget::effective_config()
+        })
+    })
 }
 
 /// Reserve `host_bytes` against `policy` in Standard/Performance modes while
@@ -1556,26 +1612,14 @@ fn reserve_for_policy(
             policy.capacity.system_available
         ));
     }
-    match crate::memory_budget::reserve_dispatch(policy, host_bytes, None) {
-        Ok(lease) => Ok(Some(lease)),
-        Err(error) => {
-            let shared_mode = crate::memory_budget::shared_config().mode;
-            if policy.mode == ResourceMode::Performance
-                && shared_mode == ResourceMode::Standard
-                && host_bytes <= ceiling
-            {
-                let live_reserved = crate::memory_budget::shared_reserved_host_bytes();
-                let total = live_reserved.saturating_add(host_bytes);
-                if total <= ceiling {
-                    return Ok(None);
-                }
-            }
-            Err(format!(
+    crate::memory_budget::reserve_dispatch(policy, host_bytes, None)
+        .map(Some)
+        .map_err(|error| {
+            format!(
                 "flanger_effect: {context} exceeds {} memory budget: {error}",
                 policy.mode.key()
-            ))
-        }
-    }
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,8 +1652,9 @@ fn process_source(
             output.display()
         ));
     }
-    let program = audio_io::read_media(source)?;
-    if program.audio.is_empty() {
+    let _budget = request_budget(request);
+    let mut delivery = audio_io::read_media(source)?;
+    if delivery.audio.is_empty() {
         return Err(format!(
             "{} carries no decodable audio track",
             source.display()
@@ -1617,7 +1662,7 @@ fn process_source(
     }
 
     let format = AudioFormat::resolve_output(output, request.format.as_deref())?;
-    let carries_video = program.has_video();
+    let carries_video = delivery.has_video();
     if carries_video && !format.supports_video() {
         return Err(format!(
             "{} carries video, which a .{} delivery cannot hold; name an mp4, mkv or mov output",
@@ -1626,31 +1671,27 @@ fn process_source(
         ));
     }
 
-    let selected: Vec<Soundtrack> = match request.track {
-        Some(index) => {
-            let track = program.audio.get(index).ok_or_else(|| {
-                format!(
-                    "{} carries {} audio tracks, so track {index} does not exist",
-                    source.display(),
-                    program.audio.len()
-                )
-            })?;
-            vec![track.clone()]
+    if let Some(index) = request.track {
+        if index >= delivery.audio.len() {
+            return Err(format!(
+                "{} carries {} audio tracks, so track {index} does not exist",
+                source.display(),
+                delivery.audio.len()
+            ));
         }
-        None => program.audio.clone(),
-    };
+        delivery.audio.swap(0, index);
+        delivery.audio.truncate(1);
+    }
 
-    let mut rendered = Vec::with_capacity(selected.len());
-    let mut reports = Vec::with_capacity(selected.len());
-    for track in &selected {
-        let track = if request.downmix {
-            fold_to_stereo(track)
-        } else {
-            track.clone()
-        };
-        let (flanged, report) = apply_with_policy(&track, &request.config, policy, workers)?;
-        rendered.push(flanged);
-        reports.push(report);
+    let _audio_lease = reserve_audio(policy, &delivery.audio)?;
+    let mut first_report = None;
+    for track in &mut delivery.audio {
+        if request.downmix {
+            fold_to_stereo(track);
+        }
+        let (flanged, report) = apply_with_policy(track, &request.config, policy, workers)?;
+        *track = flanged;
+        first_report.get_or_insert(report);
     }
 
     if let Some(parent) = output.parent() {
@@ -1660,11 +1701,6 @@ fn process_source(
         }
     }
 
-    let mut delivery = MediaProgram {
-        video_compressed: program.video_compressed,
-        video_decoded: program.video_decoded,
-        audio: rendered,
-    };
     if request.strip_metadata {
         for track in delivery.audio.iter_mut() {
             track.name = String::new();
@@ -1711,10 +1747,7 @@ fn process_source(
     }
 
     let bytes = delivery_bytes(output)?;
-    let mut report = reports
-        .into_iter()
-        .next()
-        .ok_or_else(|| "the flanger produced no report".to_string())?;
+    let mut report = first_report.ok_or_else(|| "the flanger produced no report".to_string())?;
     report.video_preserved = carries_video && receipt.video_preserved;
     let document = json!({
         "source": source.display().to_string(),
@@ -1743,9 +1776,20 @@ fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<(Value, Flanger
         let mut out = Vec::with_capacity(total);
         for source in &request.sources {
             let output = output_for(source, request)?;
-            out.push(process_source(source, &output, request, policy, per_file_workers)?);
+            out.push(process_source(
+                source,
+                &output,
+                request,
+                policy,
+                per_file_workers,
+            )?);
         }
-        return Ok((out, total_workers));
+        let used = out
+            .iter()
+            .map(|(_, report)| report.workers)
+            .max()
+            .unwrap_or(0);
+        return Ok((out, used));
     }
 
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1769,17 +1813,20 @@ fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<(Value, Flanger
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
-            .collect()
-    });
+        join_workers(handles)
+    })?;
 
     let mut results: Vec<Option<R<(Value, FlangerReport)>>> = vec![None; total];
+    let mut used = 0;
     for batch in batches {
+        let mut widest = 0;
         for (index, outcome) in batch {
+            if let Ok((_, report)) = &outcome {
+                widest = widest.max(report.workers);
+            }
             results[index] = Some(outcome);
         }
+        used += widest;
     }
     let mut out = Vec::with_capacity(total);
     for (index, result) in results.into_iter().enumerate() {
@@ -1791,49 +1838,52 @@ fn run_batch(request: &Request, policy: &BudgetPolicy) -> R<(Vec<(Value, Flanger
             None => return Err("a flanger worker produced no result".to_string()),
         }
     }
-    Ok((out, total_workers))
+    Ok((out, used))
 }
 
 /// Play every source the request names through the live preview.
 ///
 /// The programme streams to the sound card as it is read, so the listener
 /// hears the flanger while the file is still being decoded.
-fn run_monitor(request: &Request, policy: &BudgetPolicy, workers: usize) -> R<Vec<Value>> {
+fn run_monitor(request: &Request, policy: &BudgetPolicy) -> R<(Vec<Value>, usize)> {
     let mut documents = Vec::with_capacity(request.sources.len());
+    let mut workers = 0;
     for source in &request.sources {
-        documents.push(monitor_source(source, request, policy, workers)?);
+        let report = monitor_source(source, request, policy)?;
+        // Sources play sequentially, so report the widest completed block.
+        workers = workers.max(report.workers);
+        documents.push(json!({
+            "source": source.display().to_string(),
+            "report": report.to_json(),
+        }));
     }
-    Ok(documents)
+    Ok((documents, workers))
 }
 
 /// Stream one source through the live preview and out to the sound card.
-fn monitor_source(
-    source: &Path,
-    request: &Request,
-    policy: &BudgetPolicy,
-    workers: usize,
-) -> R<Value> {
+fn monitor_source(source: &Path, request: &Request, policy: &BudgetPolicy) -> R<MonitorReport> {
     refuse_traversal(source, "source")?;
-    let program = audio_io::read_media(source)?;
-    if program.audio.is_empty() {
+    let _budget = request_budget(request);
+    let audio = audio_io::read_media(source)?.audio;
+    if audio.is_empty() {
         return Err(format!(
             "{} carries no decodable audio track",
             source.display()
         ));
     }
     let index = request.track.unwrap_or(0);
-    let track = program.audio.get(index).ok_or_else(|| {
+    let tracks = audio.len();
+    let mut track = audio.into_iter().nth(index).ok_or_else(|| {
         format!(
             "{} carries {} audio tracks, so track {index} does not exist",
             source.display(),
-            program.audio.len()
+            tracks
         )
     })?;
-    let track = if request.downmix {
-        fold_to_stereo(track)
-    } else {
-        track.clone()
-    };
+    let _audio_lease = reserve_audio(policy, std::slice::from_ref(&track))?;
+    if request.downmix {
+        fold_to_stereo(&mut track);
+    }
     let channels = track.channels.max(1);
 
     let mut monitor = FlangerMonitor::new_with_policy(
@@ -1842,22 +1892,19 @@ fn monitor_source(
         &request.config,
         request.hardware,
         policy,
-        workers,
+        request.workers,
     )?;
     let frames = track.frames();
-    let mut block = vec![0.0f64; MONITOR_CHUNK_FRAMES * channels];
+    let mut block = try_vec_zeroed(MONITOR_CHUNK_FRAMES * channels, "live flanger input")?;
     let mut position = 0usize;
     let mut panel_checked_at = 0u64;
     while position < frames {
         let count = MONITOR_CHUNK_FRAMES.min(frames - position);
-        for frame in 0..count {
-            for channel in 0..channels {
-                let index = frame * channels + channel;
-                let source_index = (position + frame) * track.channels + channel;
-                block[index] = track.samples.get(source_index).copied().unwrap_or(0.0) as f64;
-            }
+        let input = &track.samples[position * channels..(position + count) * channels];
+        for (sample, &dry) in block.iter_mut().zip(input) {
+            *sample = f64::from(dry);
         }
-        monitor.push(&mut block[..count * channels])?;
+        monitor.push(&mut block[..input.len()])?;
         position += count;
         // The figures are read from the settings panel between blocks, so a
         // figure changed while the programme plays takes effect at once.
@@ -1871,11 +1918,7 @@ fn monitor_source(
             }
         }
     }
-    let report = monitor.finish()?;
-    Ok(json!({
-        "source": source.display().to_string(),
-        "report": report.to_json(),
-    }))
+    monitor.finish()
 }
 
 /// Run the flanger operation over the sources the request names.
@@ -1884,8 +1927,7 @@ pub fn operation(input: &Value) -> R<Value> {
     let policy = resolve_resource_policy(request.resource_mode);
 
     if request.action == Action::Monitor {
-        let workers = effective_workers(request.workers, &policy);
-        let documents = run_monitor(&request, &policy, workers)?;
+        let (documents, workers) = run_monitor(&request, &policy)?;
         let summary = json!({
             "processed": documents.len(),
             "action": request.action.name(),
@@ -1965,7 +2007,7 @@ mod tests {
 
     #[test]
     fn the_delay_line_returns_the_sample_it_holds() {
-        let mut comb = Comb::new(64);
+        let mut comb = Comb::new(64).unwrap();
         comb.process(1.0, 4.0, 0.0);
         comb.process(2.0, 4.0, 0.0);
         comb.process(3.0, 4.0, 0.0);
@@ -1977,7 +2019,7 @@ mod tests {
 
     #[test]
     fn the_delay_line_reads_between_frames() {
-        let mut comb = Comb::new(64);
+        let mut comb = Comb::new(64).unwrap();
         comb.process(0.0, 4.0, 0.0);
         comb.process(10.0, 4.0, 0.0);
         comb.process(20.0, 4.0, 0.0);
@@ -1987,7 +2029,7 @@ mod tests {
 
     #[test]
     fn the_feedback_returns_the_delay_into_the_line() {
-        let mut comb = Comb::new(64);
+        let mut comb = Comb::new(64).unwrap();
         // The line starts empty, so the first two frames return silence.
         assert!((comb.process(1.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
         assert!((comb.process(0.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
@@ -2002,7 +2044,7 @@ mod tests {
 
     #[test]
     fn the_comb_delays_the_programme_without_feedback() {
-        let mut comb = Comb::new(64);
+        let mut comb = Comb::new(64).unwrap();
         assert!((comb.process(1.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
         assert!((comb.process(2.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
         assert!((comb.process(3.0, 4.0, 0.0) - 0.0).abs() < 1e-12);
@@ -2090,6 +2132,104 @@ mod tests {
     }
 
     #[test]
+    fn the_render_reserves_both_full_length_buffers_in_bounded_modes() {
+        let config = FlangerConfig::default();
+        let track = tone(0.5, 48_000, 2, 330.0);
+        // Enough for the double-precision mix, but not its simultaneous delivery.
+        let limit = track.samples.len() * size_of::<f64>() + 32_768;
+        for mode in [
+            ResourceMode::Standard,
+            ResourceMode::Performance,
+            ResourceMode::Yolo,
+        ] {
+            let mut policy = resolve_resource_policy(Some(mode));
+            policy.ceiling = crate::memory_budget::Ceiling::Bytes(limit as u64);
+            let result = apply_with_policy(&track, &config, &policy, 2);
+            if mode.is_yolo() {
+                assert_eq!(result.unwrap().0.frames(), track.frames());
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error.contains("offline flanger render") && error.contains(mode.key()),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channel_workers_own_disjoint_planes_and_all_failures_are_joined() {
+        let mut states = ChannelState::bank(48_000, &FlangerConfig::default(), 5).unwrap();
+        let mut planes = vec![0.0; 5 * 7];
+        let threads = std::sync::Mutex::new(std::collections::HashSet::new());
+        let used = run_channels(&mut states, &mut planes, 3, |channel, _, out| {
+            threads.lock().unwrap().insert(std::thread::current().id());
+            out.fill((channel + 1) as f64);
+        })
+        .unwrap();
+        assert_eq!(used, 3);
+        assert_eq!(threads.into_inner().unwrap().len(), used);
+        for (index, plane) in planes.chunks_exact(7).enumerate() {
+            assert_eq!(plane, &[(index + 1) as f64; 7]);
+        }
+
+        // Two workers fail. An early return after the first join would let
+        // the other panic escape the scope instead of refusing this render.
+        let error = run_channels(&mut states, &mut planes, 3, |channel, _, out| {
+            if channel == 0 || channel == 2 {
+                panic!("channel processing failed");
+            }
+            out.fill(0.5);
+        })
+        .unwrap_err();
+        assert!(error.contains("worker panicked"), "{error}");
+        assert_eq!(&planes[4 * 7..], &[0.5; 7]);
+    }
+
+    #[test]
+    fn monitor_workers_preserve_feedback_and_smoothing_across_partial_blocks() {
+        let policy = resolve_resource_policy(None);
+        let mut config = FlangerConfig::default();
+        let mut serial =
+            FlangerMonitor::new_with_policy(48_000, 5, &config, false, &policy, 1).unwrap();
+        let mut parallel =
+            FlangerMonitor::new_with_policy(48_000, 5, &config, false, &policy, 3).unwrap();
+        assert_eq!(parallel.finish().unwrap().workers, 0);
+        for frames in [701, MONITOR_CHUNK_FRAMES + 37, 61] {
+            let mut input: Vec<_> = (0..frames * 5).map(|i| (i as f64 * 0.017).sin()).collect();
+            let mut other = input.clone();
+            serial.push(&mut input).unwrap();
+            parallel.push(&mut other).unwrap();
+            assert_eq!(input, other);
+            config.rate_hz += 1.0;
+            config.mix *= 0.5;
+            serial.apply(&config);
+            parallel.apply(&config);
+        }
+        let mut report = parallel.finish().unwrap();
+        assert_eq!(
+            report.workers,
+            crate::memory_budget::host_cpu_cores().min(3)
+        );
+        report.workers = 1;
+        assert_eq!(report.to_json(), serial.finish().unwrap().to_json());
+    }
+
+    #[test]
+    fn stereo_folding_reuses_the_source_without_overwriting_unread_frames() {
+        let mut track = Soundtrack::new(
+            48_000,
+            3,
+            vec![0.25, 0.5, 0.75, -0.5, 0.0, -0.25, 1.0, 0.0, -1.0],
+        );
+        let source = track.samples.as_ptr();
+        fold_to_stereo(&mut track);
+        assert_eq!(track.channels, 2);
+        assert_eq!(track.samples.as_ptr(), source);
+        assert_eq!(track.samples, [0.5, 0.5, -0.25, -0.25, 0.0, 0.0]);
+    }
+
+    #[test]
     fn linked_channels_run_the_same_oscillator() {
         let track = tone(0.3, 48_000, 2, 440.0);
         let config = FlangerConfig {
@@ -2141,6 +2281,7 @@ mod tests {
         let loudest = peak(&flanged.samples);
         assert!(loudest <= ceiling + 1e-4, "the delivery ran over the ceiling");
         assert!(report.ceiling_trim_db < 0.0);
+        assert_eq!(report.output_peak_dbfs, 20.0 * loudest.log10());
     }
 
     #[test]

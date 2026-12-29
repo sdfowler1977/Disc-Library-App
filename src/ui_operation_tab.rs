@@ -13148,6 +13148,7 @@ impl OperationPanel {
     }
     fn field(&self, key: &str) -> &str {
         match key {
+            "action" if self.kind == "flanger_effect" => self.action,
             "source" => &self.source,
             "output" => &self.output,
             "bind" => &self.bind,
@@ -16348,6 +16349,10 @@ impl App {
                 .any(|v| v == choice)
             {
                 return Err("Unknown choice".into());
+            }
+            if self.operation.kind == "flanger_effect" && field == "action" {
+                // Both sets of render/monitor buttons must send the same action.
+                return self.operation_action_inner(&format!("op:action:{choice}"));
             }
             self.operation
                 .fields
@@ -30727,6 +30732,66 @@ mod operation_tests {
             lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn flanger_panel_shows_the_delivered_peak_and_runs_headless_monitoring() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flanger-panel");
+        let source = data.path.join("input.wav");
+        let output = data.path.join("delivery.wav");
+        let track = crate::audio_mastering::Soundtrack::new(48_000, 2, vec![0.5; 9_600]);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        ).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1600, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:flanger_effect").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:choice:action:monitor", "op:action:monitor"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:choice:action:monitor").unwrap();
+        assert_eq!(app.operation.action, "monitor");
+        app.action("op:choice:action:render").unwrap();
+        assert_eq!(app.operation.action, "render");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:peak_ceiling_db").unwrap();
+        app.input("-12");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert!(output.is_file());
+        assert!(response["files"][0]["report"]["ceiling_trim_db"].as_f64().unwrap() < 0.0);
+        let (lines, _) = operation_result_lines(
+            "flanger_effect",
+            Some(response),
+            &app.operation.result,
+        ).unwrap();
+        assert!(lines.join(" ").contains("output -12.0 dBFS"), "{lines:?}");
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-delivery");
+
+        app.action("op:action:monitor").unwrap();
+        assert_eq!(app.operation.display_choice("action"), "monitor");
+        app.action("op:toggle:hardware").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("8");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = &response["files"][0]["report"];
+        assert_eq!(report["hardware_active"], false);
+        assert_eq!(report["frames_in"], 4_800);
+        assert_eq!(report["workers"], crate::memory_budget::host_cpu_cores().min(2));
+        assert_eq!(response["workers"], report["workers"]);
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-monitor");
     }
 
     #[test]

@@ -594,6 +594,7 @@ fn the_monitor_reports_dry_and_wet_peaks_and_delay_span() {
         &json!({
             "action": "monitor",
             "hardware": false,
+            "workers": 8,
             "source": source,
             "waveform": "triangle",
             "rate_hz": 10.0,
@@ -605,6 +606,8 @@ fn the_monitor_reports_dry_and_wet_peaks_and_delay_span() {
     );
     let report = &result["files"][0]["report"];
     assert_eq!(report["hardware_active"], false);
+    assert_eq!(report["workers"], 1);
+    assert_eq!(result["workers"], 1);
     assert_eq!(report["frames_in"], samples.len());
     for (field, expected) in [
         ("input_peak_dbfs", 20.0 * 0.5f64.log10()),
@@ -615,6 +618,41 @@ fn the_monitor_reports_dry_and_wet_peaks_and_delay_span() {
     ] {
         let measured = report[field].as_f64().expect(field);
         assert!((measured - expected).abs() < 0.001, "{field}: {measured}");
+    }
+}
+
+#[test]
+fn served_stereo_monitor_uses_only_available_channel_workers() {
+    let scratch = Scratch::new("served-monitor");
+    let source = programme_wav(scratch.path());
+    let server = Server::start(&scratch.data());
+    let monitor = |workers| {
+        let answer = server.call(
+            "flanger_effect",
+            json!({"action": "monitor", "hardware": false, "source": source, "workers": workers}),
+        );
+        assert_eq!(answer["isError"], false, "{answer}");
+        answer["structuredContent"].clone()
+    };
+    let serial = monitor(1);
+    assert_eq!(serial["workers"], 1);
+    let expected = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+    for workers in [0, 300] {
+        let result = monitor(workers);
+        let report = &result["files"][0]["report"];
+        assert_eq!(result["workers"], expected);
+        assert_eq!(report["workers"], expected);
+        assert_eq!(report["frames_in"], RATE);
+        assert_eq!(report["samples_written"], RATE);
+        for key in [
+            "peak_dbfs",
+            "input_peak_dbfs",
+            "wet_peak_dbfs",
+            "min_delay_ms",
+            "max_delay_ms",
+        ] {
+            assert_eq!(report[key], serial["files"][0]["report"][key], "{key}");
+        }
     }
 }
 
@@ -821,6 +859,12 @@ fn the_peak_ceiling_holds_the_delivery() {
     let trim = report["ceiling_trim_db"].as_f64().expect("a trim");
     assert!(trim < 0.0, "the ceiling trimmed the delivery by {trim} dB");
     let delivered = read_wav(&output);
+    let reported = report["output_peak_dbfs"].as_f64().unwrap();
+    let measured = peak_dbfs(&delivered);
+    assert!(
+        (reported - measured).abs() < 1e-9,
+        "{reported} vs {measured}"
+    );
     let ceiling = 10f64.powf(-12.0 / 20.0);
     let loudest = delivered
         .samples
@@ -830,6 +874,40 @@ fn the_peak_ceiling_holds_the_delivery() {
         loudest <= ceiling + 0.001,
         "the delivery ran over the ceiling at {loudest}"
     );
+}
+
+#[test]
+fn the_render_budget_covers_the_whole_programme_before_publication() {
+    let scratch = Scratch::new("render-budget");
+    let data = scratch.data();
+    let source = programme_wav(scratch.path());
+    let output = scratch.path().join("limited.wav");
+    // The mix and delivery fit on their own (96,000 * 12 bytes), but the
+    // decoded source still occupies at least 96,000 * 4 bytes during mixing.
+    settings_set(&data, "memory_budget.ceiling_bytes=1300000");
+    for mode in ["standard", "performance"] {
+        let request = json!({"source": source, "output": output, "resource_mode": mode});
+        let error = cli_fails(&data, &["--flanger-effect", &request.to_string()], &[]);
+        assert!(
+            error.contains("offline flanger render") && error.contains(mode),
+            "{error}"
+        );
+        assert!(!output.exists());
+    }
+    let uncapped = scratch.path().join("uncapped.wav");
+    let run = flanger(
+        &data,
+        &json!({
+            "source": source, "output": uncapped, "resource_mode": "yolo"
+        }),
+    );
+    assert_eq!(run["resource_mode"], "yolo");
+    assert_eq!(read_wav(&uncapped).samples.len(), RATE as usize * 2);
+
+    settings_set(&data, "memory_budget.ceiling_bytes=16777216");
+    let result = flanger(&data, &json!({"source": source, "output": output}));
+    assert_eq!(result["processed"], 1);
+    assert_eq!(read_wav(&output).samples.len(), RATE as usize * 2);
 }
 
 #[test]
@@ -1154,6 +1232,7 @@ fn the_served_mcp_surface_publishes_the_flanger() {
             "output": output,
             "rate_hz": 1.0,
             "mix": 0.75,
+            "peak_ceiling_db": -18.0,
         }),
     );
     assert_eq!(answer["isError"], json!(false), "{answer}");
@@ -1164,6 +1243,11 @@ fn the_served_mcp_surface_publishes_the_flanger() {
     let delivered: Value = serde_json::from_str(&text).expect("the answer is JSON");
     assert_eq!(delivered["processed"], json!(1));
     assert_eq!(delivered["action"], json!("render"));
+    let report = &delivered["files"][0]["report"];
+    assert!(report["ceiling_trim_db"].as_f64().unwrap() < 0.0);
+    assert!(
+        (report["output_peak_dbfs"].as_f64().unwrap() - peak_dbfs(&read_wav(&output))).abs() < 1e-9
+    );
     assert_eq!(
         delivered["files"][0]["report"]["output_frames"],
         json!(PROGRAMME_SECONDS * RATE as usize),

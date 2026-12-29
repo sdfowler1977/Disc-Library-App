@@ -1154,7 +1154,7 @@ fn write_media_scheduled(
             .map(|tr| std::mem::size_of_val(&tr.samples[..]) as u64)
             .fold(0u64, u64::saturating_add);
         let profile =
-            crate::conversion_resources::Profile::current(crate::memory_budget::shared_config());
+            crate::conversion_resources::Profile::current(crate::memory_budget::effective_config());
         let job = profile.admit(bytes.saturating_mul(4), usize::MAX, bytes)?;
         return job.schedule.run(|| {
             write_media_inner(
