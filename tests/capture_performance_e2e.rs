@@ -475,6 +475,11 @@ fn threshold_patches_round_trip_through_flat_and_nested_spellings() {
 // video stream through the product's media reader, never canned measurements.
 fn start_media_scene(server: &Server, data: &Path, name: &str) -> Value {
     use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    // The file is the only source. Do not open a microphone or wait for
+    // another session to release an unrelated desktop audio device.
+    for key in ["audio.mic_device_1", "audio.desktop_device_1"] {
+        rpc_ok(server, "settings_set", json!({"key":key, "value":"Disabled"}));
+    }
     let video = data.join("source.m2v");
     fs::write(
         &video,

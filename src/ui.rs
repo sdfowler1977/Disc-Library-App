@@ -5422,6 +5422,11 @@ mod ui_tests {
     fn capture_performance_gui_reports_live_warnings_and_keeps_recording() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-performance-gui");
+        let mut settings = crate::engine_cli::runtime_settings().unwrap();
+        for key in ["audio.mic_device_1", "audio.desktop_device_1"] {
+            settings.set_user(key, crate::settings_registry::SettingValue::Text("Disabled".into())).unwrap();
+        }
+        crate::engine_cli::save_runtime_settings(&settings).unwrap();
         let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
         scenes.scenes[0].width = 64;
         scenes.scenes[0].height = 64;
