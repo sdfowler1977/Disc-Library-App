@@ -462,3 +462,148 @@ fn render_retries_publish_only_the_terminal_result_and_honor_explicit_workers() 
         assert_eq!(record["phase"], job["state"]);
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_desktop_toast_creates_verifies_shortcut_and_delivers() {
+    use disc_os_ffi::notifications::{
+        clear_windows_toast_history, verify_windows_shortcut, windows_shortcut_path,
+        windows_toast_history, windows_toast_setting, WindowsNotificationSetting,
+        WINDOWS_APP_USER_MODEL_ID,
+    };
+
+    struct ShortcutRestoreGuard {
+        path: PathBuf,
+        original: Option<Vec<u8>>,
+    }
+    impl ShortcutRestoreGuard {
+        fn capture(path: PathBuf) -> Self {
+            let original = fs::read(&path).ok();
+            Self { path, original }
+        }
+    }
+    impl Drop for ShortcutRestoreGuard {
+        fn drop(&mut self) {
+            let _ = clear_windows_toast_history();
+            match &self.original {
+                Some(bytes) => {
+                    let _ = fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    let shortcut = windows_shortcut_path().expect("Start Menu Programs path");
+    let _restore = ShortcutRestoreGuard::capture(shortcut.clone());
+    let _ = clear_windows_toast_history();
+    if shortcut.exists() {
+        fs::remove_file(&shortcut).expect("remove existing shortcut for fresh-creation check");
+    }
+    assert!(!shortcut.exists());
+
+    let lib = Library::new("win-toast");
+    let source = lib.sample("Surface Delivery.flac");
+    let output = lib.0.join("Surface Delivery.wav");
+    let corrupt = lib.0.join("Truncated Delivery.flac");
+    fs::write(&corrupt, &fs::read(&source).unwrap()[..16]).unwrap();
+    let failed = lib.0.join("Truncated Delivery.wav");
+
+    let cfg = lib.json(&[
+        "--job-notifications",
+        "configure",
+        r#"{"desktop":true,"sound":false,"quiet_enabled":false}"#,
+    ]);
+    assert_eq!(cfg["settings"]["desktop"], true);
+    assert_eq!(cfg["settings"]["quiet_enabled"], false);
+
+    // 1. Ordinary successful conversion creates and verifies the Start menu shortcut
+    // carrying System.AppUserModel.ID, then submits a real Windows toast.
+    lib.cli(&["--convert", path(&source), path(&output)], true);
+    let wave = fs::read(&output).unwrap();
+    assert_eq!(&wave[..4], b"RIFF");
+    assert_eq!(&wave[8..12], b"WAVE");
+    assert!(wave.len() >= 9600 && wave[44..].iter().any(|&s| s != 0));
+
+    let verified = verify_windows_shortcut(&shortcut).expect("verified Start menu shortcut");
+    assert_eq!(
+        verified.app_user_model_id.as_deref(),
+        Some(WINDOWS_APP_USER_MODEL_ID)
+    );
+    let expected_exe = Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    assert_eq!(
+        fs::canonicalize(&verified.target).unwrap(),
+        fs::canonicalize(expected_exe).unwrap(),
+        "shortcut target must point at the running disc-library binary"
+    );
+
+    let history = lib.history();
+    assert_eq!(history["total"], 1, "{history}");
+    assert_eq!(history["entries"][0]["event"], "success");
+    assert_eq!(history["entries"][0]["delivery"], "submitted");
+    assert_eq!(history["entries"][0]["sound_requested"], false);
+    assert_eq!(history["entries"][0]["name"], "Surface Delivery.flac");
+
+    let setting = windows_toast_setting().expect("query ToastNotifier.Setting");
+    assert_ne!(
+        setting,
+        WindowsNotificationSetting::DisabledByManifest,
+        "AUMID must be accepted by Windows notification service"
+    );
+    let wait_for_history = |needle: &str| {
+        for _ in 0..20 {
+            let items = windows_toast_history().expect("query ToastNotificationHistory");
+            if items.iter().any(|xml| xml.contains(needle)) {
+                return items;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        windows_toast_history().expect("query ToastNotificationHistory")
+    };
+    if setting == WindowsNotificationSetting::Enabled {
+        let items = wait_for_history("Surface Delivery.flac");
+        assert!(
+            items
+                .iter()
+                .any(|xml| xml.contains("Conversion finished") && xml.contains("Surface Delivery.flac")),
+            "expected delivered success toast in Windows notification history: {items:?}"
+        );
+    }
+
+    // 2. Corrupt the shortcut on disk and trigger a scoped conversion failure with sound=true;
+    // the app must repair and re-verify the shortcut before delivering the failure toast.
+    fs::write(&shortcut, b"corrupted-shortcut-bytes").unwrap();
+    assert!(verify_windows_shortcut(&shortcut).is_err());
+    lib.cli(&["--settings-set", "job_notifications.sound=true"], true);
+    lib.cli(&["--convert", path(&corrupt), path(&failed)], false);
+    assert!(!failed.exists());
+
+    let repaired = verify_windows_shortcut(&shortcut).expect("repaired Start menu shortcut");
+    assert_eq!(
+        repaired.app_user_model_id.as_deref(),
+        Some(WINDOWS_APP_USER_MODEL_ID)
+    );
+    assert_eq!(
+        fs::canonicalize(&repaired.target).unwrap(),
+        fs::canonicalize(expected_exe).unwrap()
+    );
+
+    let history = lib.history();
+    assert_eq!(history["total"], 2, "{history}");
+    assert_eq!(history["entries"][0]["event"], "failure");
+    assert_eq!(history["entries"][0]["delivery"], "submitted");
+    assert_eq!(history["entries"][0]["sound_requested"], true);
+    assert_eq!(history["entries"][0]["name"], "Truncated Delivery.flac");
+
+    if setting == WindowsNotificationSetting::Enabled {
+        let items = wait_for_history("Truncated Delivery.flac");
+        assert!(
+            items
+                .iter()
+                .any(|xml| xml.contains("Conversion failed") && xml.contains("Truncated Delivery.flac")),
+            "expected delivered failure toast in Windows notification history: {items:?}"
+        );
+    }
+}
