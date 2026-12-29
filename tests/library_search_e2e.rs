@@ -11,6 +11,12 @@
 //! saved searches; incremental index updates; scoped failure isolation; and
 //! strict field and action refusals on both surfaces.
 
+use disc_library::audio_track_splitter::audio_codecs::{
+    flac as flac_encoder, mpeg_audio, ogg as ogg_encoder, opus as opus_encoder, PcmTrack,
+};
+use disc_library::audio_track_splitter::stream::write_wav;
+use disc_library::audio_track_splitter::tags::{prepend_id3v2_with_cover, TrackTags};
+use disc_library::cover_art::CoverArt;
 use disc_library::media_pipeline::aac::AacEncoder;
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
@@ -42,7 +48,7 @@ const ACTIONS: [&str; 6] = [
 ];
 
 /// The indexed fields the report must name, in the module's own order.
-const INDEXED_FIELDS: [&str; 11] = [
+const INDEXED_FIELDS: [&str; 20] = [
     "title",
     "people",
     "year",
@@ -54,6 +60,15 @@ const INDEXED_FIELDS: [&str; 11] = [
     "codecs",
     "duration_seconds",
     "path",
+    "artist",
+    "album_artist",
+    "album",
+    "composer",
+    "track_number",
+    "disc_number",
+    "bitrate_bps",
+    "has_chapters",
+    "has_cover_art",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1685,5 +1700,685 @@ fn cli_and_rpc_verify_real_encoded_mp4_unbounded_people_workers_and_scoped_failu
     assert_eq!(
         rpc_hit["structuredContent"]["results"][0]["title"],
         "Audit Geometry Sample"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Real audio fixtures: the in-house encoders produce the files and the
+// product's own tag stack writes their metadata, so the library search and
+// the media_metadata operation are verified over real audio material.
+// ---------------------------------------------------------------------------
+
+/// One second of a quiet two-tone stereo signal at the given rate.
+fn tone_track(sample_rate: u32, frequency: f64) -> PcmTrack {
+    let frames = usize::try_from(sample_rate).expect("sample rate fits usize");
+    let mut samples = Vec::with_capacity(frames * 2);
+    for n in 0..frames {
+        let t = n as f64 / f64::from(sample_rate);
+        let left = (0.4 * (2.0 * std::f64::consts::PI * frequency * t).sin()) as f32;
+        let right = (0.4 * (2.0 * std::f64::consts::PI * frequency * (t + 0.37)).sin()) as f32;
+        samples.push(left);
+        samples.push(right);
+    }
+    PcmTrack::new(sample_rate, 2, samples)
+}
+
+/// A minimal but structurally valid 8x8 JPEG the cover readers accept.
+fn cover_jpeg() -> Vec<u8> {
+    let mut out = vec![0xff, 0xd8];
+    out.extend_from_slice(&[0xff, 0xc0, 0x00, 0x11, 0x08]);
+    out.extend_from_slice(&8u16.to_be_bytes());
+    out.extend_from_slice(&8u16.to_be_bytes());
+    out.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+    out.extend_from_slice(&[0xff, 0xd9]);
+    out
+}
+
+/// The body of a FLAC PICTURE metadata block around one picture.
+fn flac_picture_body(mime: &str, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&3u32.to_be_bytes()); // front cover
+    body.extend_from_slice(&(mime.len() as u32).to_be_bytes());
+    body.extend_from_slice(mime.as_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes()); // no description
+    body.extend_from_slice(&8u32.to_be_bytes()); // width
+    body.extend_from_slice(&8u32.to_be_bytes()); // height
+    body.extend_from_slice(&24u32.to_be_bytes()); // depth
+    body.extend_from_slice(&0u32.to_be_bytes()); // no palette
+    body.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    body.extend_from_slice(data);
+    body
+}
+
+fn write_tagged_mp3(path: &Path) {
+    let mut track = tone_track(44_100, 440.0);
+    track.language = *b"eng";
+    track.name = "Kindness".to_owned();
+    let mpeg = mpeg_audio::encode_mp3(&track, 128).expect("encode the mp3");
+    let tags = TrackTags {
+        title: Some("Kindness".to_owned()),
+        artist: Some("Harbor Light".to_owned()),
+        album: Some("Quiet Harbor Sessions".to_owned()),
+        track_number: Some(3),
+        track_total: Some(12),
+        year: Some(2023),
+        genre: Some("Ambient".to_owned()),
+        ..TrackTags::default()
+    };
+    let cover = CoverArt {
+        data: cover_jpeg(),
+        mime: "image/jpeg".to_owned(),
+    };
+    fs::write(path, prepend_id3v2_with_cover(mpeg, &tags, Some(&cover))).expect("write the mp3");
+}
+
+fn write_tagged_flac(path: &Path) {
+    let mut track = tone_track(44_100, 554.0);
+    track.language = *b"eng";
+    track.name = "Paper Lanterns".to_owned();
+    let comments = vec![
+        ("TITLE".to_owned(), "Paper Lanterns".to_owned()),
+        ("ARTIST".to_owned(), "Harbor Light".to_owned()),
+        ("ALBUM".to_owned(), "Quiet Harbor Sessions".to_owned()),
+        ("COMPOSER".to_owned(), "Iris Vale".to_owned()),
+        ("TRACKNUMBER".to_owned(), "5".to_owned()),
+        ("DATE".to_owned(), "2023-04-02".to_owned()),
+        ("GENRE".to_owned(), "Ambient".to_owned()),
+    ];
+    let picture = flac_picture_body("image/jpeg", &cover_jpeg());
+    let bytes = flac_encoder::encode_flac_with_comments_and_picture(
+        &track,
+        &comments,
+        Some(&picture),
+    )
+    .expect("encode the flac");
+    fs::write(path, bytes).expect("write the flac");
+}
+
+fn write_tagged_vorbis(path: &Path) {
+    let mut track = tone_track(44_100, 330.0);
+    track.language = *b"eng";
+    track.name = "Night Ferry".to_owned();
+    let comments = vec![
+        ("TITLE".to_owned(), "Night Ferry".to_owned()),
+        ("ARTIST".to_owned(), "Harbor Light".to_owned()),
+        ("ALBUM".to_owned(), "Quiet Harbor Sessions".to_owned()),
+        ("TRACKNUMBER".to_owned(), "2".to_owned()),
+        ("GENRE".to_owned(), "Ambient".to_owned()),
+    ];
+    let bytes =
+        ogg_encoder::encode_ogg_vorbis_with_comments(&[track], 128, &comments)
+            .expect("encode the vorbis");
+    fs::write(path, bytes).expect("write the ogg");
+}
+
+fn write_tagged_opus(path: &Path) {
+    let mut track = tone_track(48_000, 220.0);
+    track.language = *b"eng";
+    track.name = "Voice of the Harbour".to_owned();
+    let comments = vec![
+        ("TITLE".to_owned(), "Voice of the Harbour".to_owned()),
+        ("ARTIST".to_owned(), "Quay Speakers".to_owned()),
+        ("ALBUM".to_owned(), "Harbour Broadcasts".to_owned()),
+    ];
+    let bytes =
+        opus_encoder::encode_ogg_opus(&[track], 96, &comments).expect("encode the opus");
+    fs::write(path, bytes).expect("write the opus");
+}
+
+fn write_untagged_wav(path: &Path) {
+    let track = tone_track(44_100, 110.0);
+    let bytes = write_wav(&track).expect("encode the wav");
+    fs::write(path, bytes).expect("write the wav");
+}
+
+fn build_audio_library(library: &Path) {
+    fs::create_dir_all(library).unwrap();
+    write_tagged_mp3(&library.join("track03.mp3"));
+    write_tagged_flac(&library.join("track05.flac"));
+    write_tagged_vorbis(&library.join("track02.ogg"));
+    write_tagged_opus(&library.join("voice.opus"));
+    write_untagged_wav(&library.join("noise.wav"));
+}
+
+/// One library row by its file name suffix.
+fn row_by_suffix<'a>(report: &'a Value, suffix: &str) -> &'a Value {
+    report["results"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no results in {report}"))
+        .iter()
+        .find(|row| row["path"].as_str().unwrap_or("").ends_with(suffix))
+        .unwrap_or_else(|| panic!("no row for {suffix}"))
+}
+
+fn one_file_metadata(path: &Path, request: &Value) -> Value {
+    let output = bin_cmd(path.parent().expect("a parent"))
+        .arg("--media-metadata")
+        .arg(request.to_string())
+        .output()
+        .expect("run disc-library --media-metadata");
+    assert!(
+        output.status.success(),
+        "expected success for {request}, stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    parse_stdout(&output)
+}
+
+#[test]
+fn cli_real_audio_library_indexes_wider_metadata_and_answers_new_questions() {
+    let scratch = ScratchDir::new("audio-index");
+    let root = scratch.library().to_path_buf();
+    let directory = scratch.catalog();
+    build_audio_library(&root);
+
+    let report = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory}),
+    );
+    assert_eq!(report["action"], "search");
+    assert_eq!(report["total_indexed"], 5);
+    assert_eq!(report["matched"], 5);
+    assert_eq!(report["indexed_fields"], json!(INDEXED_FIELDS));
+    assert_eq!(report["refresh"], "incremental");
+
+    // The MP3: its ID3 tags, its frame geometry and its embedded cover.
+    let mp3 = row_by_suffix(&report, "track03.mp3").clone();
+    assert_eq!(mp3["format"], "audio");
+    assert_eq!(mp3["title"], "Kindness"); // the container title outranks the file stem
+    assert_eq!(mp3["artist"], "Harbor Light");
+    assert_eq!(mp3["album"], "Quiet Harbor Sessions");
+    assert_eq!(mp3["track_number"], 3);
+    assert_eq!(mp3["track_total"], 12);
+    assert_eq!(mp3["year"], 2023);
+    assert_eq!(mp3["genre"], "Ambient");
+    assert_eq!(mp3["has_cover_art"], true);
+    assert_eq!(mp3["has_chapters"], false);
+    assert_eq!(mp3["codecs"], json!(["mp3"]));
+    assert_eq!(mp3["duration_seconds"], 1);
+    let mp3_bitrate = mp3["bitrate_bps"].as_u64().expect("the mp3 carries a bitrate");
+    assert!((90_000..200_000).contains(&mp3_bitrate), "{mp3_bitrate}");
+    let people = mp3["people"].as_array().expect("the people list");
+    assert!(
+        people.iter().any(|person| person == "Harbor Light"),
+        "{people:?}"
+    );
+
+    // The FLAC: its Vorbis comments and its PICTURE block.
+    let flac = row_by_suffix(&report, "track05.flac").clone();
+    assert_eq!(flac["title"], "Paper Lanterns");
+    assert_eq!(flac["artist"], "Harbor Light");
+    assert_eq!(flac["album"], "Quiet Harbor Sessions");
+    assert_eq!(flac["composer"], "Iris Vale");
+    assert_eq!(flac["track_number"], 5);
+    assert_eq!(flac["year"], 2023); // DATE 2023-04-02 states the year
+    assert_eq!(flac["genre"], "Ambient");
+    assert_eq!(flac["has_cover_art"], true);
+    assert_eq!(flac["codecs"], json!(["flac"]));
+    assert_eq!(flac["duration_seconds"], 1);
+
+    // The Ogg Vorbis and the Ogg Opus: identification plus comments.
+    let ogg = row_by_suffix(&report, "track02.ogg").clone();
+    assert_eq!(ogg["title"], "Night Ferry");
+    assert_eq!(ogg["artist"], "Harbor Light");
+    assert_eq!(ogg["album"], "Quiet Harbor Sessions");
+    assert_eq!(ogg["track_number"], 2);
+    assert_eq!(ogg["has_cover_art"], false);
+    assert_eq!(ogg["duration_seconds"], 1);
+
+    let opus = row_by_suffix(&report, "voice.opus").clone();
+    assert_eq!(opus["title"], "Voice of the Harbour");
+    assert_eq!(opus["artist"], "Quay Speakers");
+    assert_eq!(opus["album"], "Harbour Broadcasts");
+    assert_eq!(opus["duration_seconds"], 1);
+
+    // The untagged WAV: timing only, no invented people.
+    let wav = row_by_suffix(&report, "noise.wav").clone();
+    assert_eq!(wav["title"], "noise");
+    assert!(wav["artist"].is_null());
+    assert!(wav["album"].is_null());
+    assert_eq!(wav["duration_seconds"], 1);
+    let wav_bitrate = wav["bitrate_bps"].as_u64().expect("the wav carries a bitrate");
+    assert!(wav_bitrate > 1_000_000, "{wav_bitrate}"); // 24-bit stereo audio
+
+    // The new filters: artist, album, exact track, cover art, chapters.
+    let artist_hits = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory, "artist": "harbor"}),
+    );
+    assert_eq!(artist_hits["matched"], 3);
+    let album_hits = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "album": "quiet harbor sessions"
+        }),
+    );
+    assert_eq!(album_hits["matched"], 3);
+    let track_hits = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory, "track_number": 5}),
+    );
+    assert_eq!(track_hits["matched"], 1);
+    assert_eq!(track_hits["results"][0]["title"], "Paper Lanterns");
+    let cover_hits = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory, "has_cover_art": true}),
+    );
+    assert_eq!(cover_hits["matched"], 2);
+    let chapter_hits = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory, "has_chapters": true}),
+    );
+    assert_eq!(chapter_hits["matched"], 0);
+    let codec_hits = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory, "codec": "opus"}),
+    );
+    assert_eq!(codec_hits["matched"], 1);
+    assert_eq!(codec_hits["results"][0]["title"], "Voice of the Harbour");
+
+    // The bitrate window: exactly the files above the threshold.
+    let bitrates: Vec<u64> = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["bitrate_bps"].as_u64().expect("every row carries a bitrate"))
+        .collect();
+    let mut sorted = bitrates.clone();
+    sorted.sort_unstable();
+    let window = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "min_bitrate_bps": sorted[1]
+        }),
+    );
+    assert_eq!(window["matched"], 4);
+    let ceiling = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "max_bitrate_bps": sorted[3]
+        }),
+    );
+    assert_eq!(ceiling["matched"], 4);
+
+    // The new sorts: artist and album order (untagged files sort first),
+    // track order and bitrate order.
+    let by_artist = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "sort": [{"field": "artist", "direction": "asc"}]
+        }),
+    );
+    let artists: Vec<&str> = by_artist["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["artist"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        artists,
+        ["", "Harbor Light", "Harbor Light", "Harbor Light", "Quay Speakers"]
+    );
+    let by_track = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "sort": [{"field": "track", "direction": "desc"}]
+        }),
+    );
+    let tracks: Vec<u64> = by_track["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["track_number"].as_u64())
+        .collect();
+    assert_eq!(tracks, [5, 3, 2]); // descending, the untagged files last
+
+    // A free-text query still finds the music by its container title.
+    let text_hits = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory, "query": "night ferry"}),
+    );
+    assert_eq!(text_hits["matched"], 1);
+    assert_eq!(text_hits["results"][0]["title"], "Night Ferry");
+}
+
+#[test]
+fn cli_audio_library_refresh_and_field_settings_take_effect() {
+    let scratch = ScratchDir::new("audio-refresh");
+    let root = scratch.library().to_path_buf();
+    let directory = scratch.catalog();
+    build_audio_library(&root);
+    let studio = scratch.path().join("studio.json");
+
+    // The first index adds every file.
+    let first = cli_ok(
+        scratch.path(),
+        &json!({"action": "index", "root": root, "directory": directory}),
+    );
+    assert_eq!(first["incremental"]["added"], 5);
+    assert_eq!(first["refresh"], "incremental");
+
+    // An untouched library keeps every document.
+    let second = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory}),
+    );
+    assert_eq!(second["incremental"]["added"], 0);
+    assert_eq!(second["incremental"]["updated"], 0);
+    assert_eq!(second["incremental"]["kept"], 5);
+
+    // refresh=always re-probes every document on every search.
+    fs::write(
+        &studio,
+        r#"{"overrides":{"library.search.refresh":"always"}}"#,
+    )
+    .unwrap();
+    let always = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory}),
+    );
+    assert_eq!(always["refresh"], "always");
+    assert_eq!(always["incremental"]["updated"], 5);
+    assert_eq!(always["incremental"]["kept"], 0);
+
+    // A request may override the configured refresh mode back.
+    let overridden = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "refresh": "incremental"
+        }),
+    );
+    assert_eq!(overridden["incremental"]["kept"], 5);
+
+    // library.search.fields=technical scopes the extraction: the re-probed
+    // documents keep their timing but drop every descriptive fold.
+    fs::write(
+        &studio,
+        r#"{"overrides":{"library.search.refresh":"always","library.search.fields":"technical"}}"#,
+    )
+    .unwrap();
+    let technical = cli_ok(
+        scratch.path(),
+        &json!({"action": "search", "root": root, "directory": directory}),
+    );
+    let mp3 = row_by_suffix(&technical, "track03.mp3").clone();
+    assert_eq!(mp3["title"], "track03"); // back to the file stem
+    assert!(mp3["artist"].is_null());
+    assert!(mp3["album"].is_null());
+    assert!(mp3["track_number"].is_null());
+    assert_eq!(mp3["has_cover_art"], false);
+    assert_eq!(mp3["duration_seconds"], 1); // timing survives
+    assert!(mp3["bitrate_bps"].as_u64().is_some());
+
+    // A request may override the configured field selection too.
+    let descriptive = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search", "root": root, "directory": directory,
+            "fields": "descriptive"
+        }),
+    );
+    let mp3 = row_by_suffix(&descriptive, "track03.mp3").clone();
+    assert_eq!(mp3["title"], "Kindness");
+    assert_eq!(mp3["artist"], "Harbor Light");
+    assert_eq!(mp3["track_number"], 3);
+    assert!(mp3["duration_seconds"].is_null()); // timing was not selected
+    assert!(mp3["bitrate_bps"].is_null());
+}
+
+#[test]
+fn cli_media_metadata_extracts_real_audio_and_scopes_read_failures() {
+    let scratch = ScratchDir::new("audio-media-metadata");
+    let root = scratch.library().to_path_buf();
+    build_audio_library(&root);
+
+    // A file that cannot be read: its failure stays scoped to that one file.
+    let broken = root.join("broken.mp3");
+    fs::write(&broken, b"not audio at all").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&broken, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    let report = one_file_metadata(
+        &root,
+        &json!({"root": root, "workers": 2}),
+    );
+    assert_eq!(report["operation"], "media_metadata");
+    assert_eq!(report["files_total"], 6);
+    assert_eq!(report["files_ok"], 5);
+    assert_eq!(report["files_failed"], 1);
+    assert_eq!(report["workers"], 2);
+    assert_eq!(
+        report["fields"],
+        json!(["descriptive", "technical", "chapters", "cover_art", "streams"])
+    );
+
+    let files = report["files"].as_array().expect("the file list");
+    let file_row = |suffix: &str| {
+        files
+            .iter()
+            .find(|entry| entry["path"].as_str().unwrap_or("").ends_with(suffix))
+            .unwrap_or_else(|| panic!("no entry for {suffix}"))
+            .clone()
+    };
+
+    let mp3 = file_row("track03.mp3");
+    assert_eq!(mp3["container"], "mp3");
+    assert_eq!(mp3["ok"], true);
+    assert_eq!(mp3["descriptive"]["title"], "Kindness");
+    assert_eq!(mp3["descriptive"]["artist"], "Harbor Light");
+    assert_eq!(mp3["descriptive"]["album"], "Quiet Harbor Sessions");
+    assert_eq!(mp3["descriptive"]["track_number"], 3);
+    assert_eq!(mp3["descriptive"]["track_total"], 12);
+    assert_eq!(mp3["descriptive"]["year"], 2023);
+    assert_eq!(mp3["cover_art"]["mime"], "image/jpeg");
+    assert_eq!(mp3["cover_art"]["size_bytes"], 23);
+    let mp3_duration = mp3["technical"]["duration_seconds"]
+        .as_f64()
+        .expect("the mp3 duration");
+    assert!(mp3_duration > 0.9 && mp3_duration < 1.2, "{mp3_duration}");
+    let mp3_streams = mp3["streams"].as_array().expect("the mp3 streams");
+    assert_eq!(mp3_streams.len(), 1);
+    assert_eq!(mp3_streams[0]["kind"], "audio");
+    assert_eq!(mp3_streams[0]["codec"], "mp3");
+    assert_eq!(mp3_streams[0]["sample_rate_hz"], 44100);
+    assert_eq!(mp3_streams[0]["channels"], 2);
+
+    let flac = file_row("track05.flac");
+    assert_eq!(flac["container"], "flac");
+    assert_eq!(flac["descriptive"]["title"], "Paper Lanterns");
+    assert_eq!(flac["descriptive"]["composer"], "Iris Vale");
+    assert_eq!(flac["descriptive"]["track_number"], 5);
+    assert_eq!(flac["cover_art"]["mime"], "image/jpeg");
+    assert_eq!(flac["streams"][0]["codec"], "flac");
+
+    let ogg = file_row("track02.ogg");
+    assert_eq!(ogg["container"], "ogg_vorbis");
+    assert_eq!(ogg["descriptive"]["title"], "Night Ferry");
+    assert_eq!(ogg["streams"][0]["codec"], "vorbis");
+
+    let opus = file_row("voice.opus");
+    assert_eq!(opus["container"], "ogg_opus");
+    assert_eq!(opus["descriptive"]["title"], "Voice of the Harbour");
+    assert_eq!(opus["streams"][0]["codec"], "opus");
+    let opus_duration = opus["technical"]["duration_seconds"]
+        .as_f64()
+        .expect("the opus duration");
+    assert!((opus_duration - 1.0).abs() < 0.01, "{opus_duration}");
+
+    let wav = file_row("noise.wav");
+    assert_eq!(wav["container"], "wav");
+    assert!(wav["descriptive"]["title"].is_null());
+    let wav_duration = wav["technical"]["duration_seconds"]
+        .as_f64()
+        .expect("the wav duration");
+    assert!((wav_duration - 1.0).abs() < 0.001, "{wav_duration}");
+    assert_eq!(wav["streams"][0]["sample_rate_hz"], 44100);
+    assert_eq!(wav["streams"][0]["bit_depth"], 24);
+
+    // The unreadable file failed on its own; the run carried on around it.
+    let broken_row = file_row("broken.mp3");
+    assert_eq!(broken_row["container"], "unknown");
+    assert_eq!(broken_row["ok"], false);
+    let errors = broken_row["errors"].as_array().expect("the errors");
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0].as_str().unwrap_or("").contains("media_metadata"),
+        "{errors:?}"
+    );
+    let containers = report["containers"].as_object().expect("the containers");
+    assert_eq!(containers["unknown"], 1);
+    assert_eq!(containers["mp3"], 1);
+    assert_eq!(containers["flac"], 1);
+    assert_eq!(containers["ogg_vorbis"], 1);
+    assert_eq!(containers["ogg_opus"], 1);
+    assert_eq!(containers["wav"], 1);
+
+    // A single named path extracts exactly that file.
+    let single = one_file_metadata(
+        &root,
+        &json!({"path": root.join("track03.mp3")}),
+    );
+    assert_eq!(single["files_total"], 1);
+    assert_eq!(single["files_ok"], 1);
+    assert_eq!(single["files"][0]["descriptive"]["title"], "Kindness");
+    assert_eq!(single["path"], root.join("track03.mp3").display().to_string());
+
+    // The field selection narrows what every file carries.
+    let technical = one_file_metadata(&root, &json!({"root": root, "fields": "technical"}));
+    let entry = technical["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"].as_str().unwrap_or("").ends_with("track03.mp3"))
+        .expect("the mp3 entry")
+        .clone();
+    assert!(entry["descriptive"].is_null());
+    assert!(entry["cover_art"].is_null());
+    assert!(entry["technical"]["duration_seconds"].as_f64().is_some());
+
+    // An unknown field group is refused strictly, and the refusal names it.
+    let output = bin_cmd(scratch.path())
+        .arg("--media-metadata")
+        .arg(json!({"root": root, "fields": "nonsense"}).to_string())
+        .output()
+        .expect("run disc-library --media-metadata");
+    assert!(!output.status.success());
+    let refusal = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        refusal.contains("Unknown media metadata field \"nonsense\""),
+        "{refusal}"
+    );
+
+    // No path at all is refused too.
+    let output = bin_cmd(scratch.path())
+        .arg("--media-metadata")
+        .arg("{}")
+        .output()
+        .expect("run disc-library --media-metadata");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("provide a path or a root"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn served_rpc_publishes_media_metadata_and_answers_audio_questions() {
+    let scratch = ScratchDir::new("audio-rpc");
+    let root = scratch.library().to_path_buf();
+    let directory = scratch.catalog();
+    build_audio_library(&root);
+    let harness = ServeHarness::start(scratch.path());
+
+    // The published tool carries the closed media_metadata schema.
+    let tools = harness.list_tools();
+    let tool = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "media_metadata")
+        .expect("the media_metadata tool is published");
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["path"]["type"], "string");
+    assert_eq!(schema["properties"]["root"]["type"], "string");
+    assert_eq!(schema["properties"]["fields"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["workers"],
+        json!({"type": "integer", "minimum": 0})
+    );
+    assert_eq!(schema["properties"]["input"]["type"], json!(["object", "string"]));
+
+    // The operation runs over the request surface, in both request forms.
+    let rpc = harness.call_tool("media_metadata", json!({"input": {"root": root}}));
+    assert_eq!(rpc["isError"], false, "{}", rpc_error_text(&rpc));
+    let content = &rpc["structuredContent"];
+    assert_eq!(content["operation"], "media_metadata");
+    assert_eq!(content["files_total"], 5);
+    assert_eq!(content["files_ok"], 5);
+    assert_eq!(content["files_failed"], 0);
+    let titles: Vec<&str> = content["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["descriptive"]["title"].as_str())
+        .collect();
+    assert_eq!(titles.len(), 4); // the untagged WAV states no title
+
+    let direct = harness.call_tool(
+        "media_metadata",
+        json!({"path": root.join("track05.flac")}),
+    );
+    assert_eq!(direct["isError"], false, "{}", rpc_error_text(&direct));
+    assert_eq!(direct["structuredContent"]["files_total"], 1);
+    assert_eq!(
+        direct["structuredContent"]["files"][0]["descriptive"]["composer"],
+        "Iris Vale"
+    );
+
+    // The search surface answers the new audio questions over the RPC too.
+    let search = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search", "root": root, "directory": directory,
+                "artist": "quay speakers"
+            }
+        }),
+    );
+    assert_eq!(search["isError"], false, "{}", rpc_error_text(&search));
+    assert_eq!(search["structuredContent"]["matched"], 1);
+    assert_eq!(
+        search["structuredContent"]["results"][0]["title"],
+        "Voice of the Harbour"
+    );
+}
+
+#[test]
+fn widget_diagnostics_accepts_the_wider_operations_declaration() {
+    let scratch = ScratchDir::new("widget-diagnostics");
+    let output = bin_cmd(scratch.path())
+        .arg("--widget-diagnostics")
+        .output()
+        .expect("run --widget-diagnostics");
+    assert!(
+        output.status.success(),
+        "--widget-diagnostics failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }

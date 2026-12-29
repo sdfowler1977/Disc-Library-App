@@ -8522,14 +8522,35 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "genre": {"type": "string"},
                     "collection": {"type": "string"},
                     "person": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "album_artist": {"type": "string"},
+                    "album": {"type": "string"},
+                    "composer": {"type": "string"},
+                    "track_number": {"type": "integer", "minimum": 0},
+                    "disc_number": {"type": "integer", "minimum": 0},
+                    "min_bitrate_bps": {"type": "integer", "minimum": 0},
+                    "max_bitrate_bps": {"type": "integer", "minimum": 0},
+                    "has_chapters": {"type": "boolean"},
+                    "has_cover_art": {"type": "boolean"},
                     "min_duration_seconds": {"type": "integer", "minimum": 0},
                     "max_duration_seconds": {"type": "integer", "minimum": 0},
                     "has_duplicate": {"type": "boolean"},
+                    "refresh": {"type": ["string", "boolean"]},
+                    "fields": {"type": "string"},
                     "sort": {"type": ["string", "array", "object"]},
                     "limit": {"type": "integer", "minimum": 0},
                     "offset": {"type": "integer", "minimum": 0},
                     "saved": {"type": "string"},
                     "name": {"type": "string"}
+                });
+            } else if name == "media_metadata" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string"},
+                    "root": {"type": "string"},
+                    "fields": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0}
                 });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

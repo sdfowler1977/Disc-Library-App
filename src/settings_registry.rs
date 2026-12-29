@@ -6625,7 +6625,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "{}",
+    ),
+    (
+        "media_metadata",
+        "In-house descriptive, technical, chapter, cover-art and stream metadata extraction for the audio, video and image containers the library carries (path or root, fields, workers)",
         "{}",
     ),
     (
@@ -12346,7 +12351,31 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "resolution",
             "genre",
             "collection",
+            "artist",
+            "album",
+            "bitrate",
+            "track",
         ]),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.fields",
+        "Metadata field groups library indexing reads (empty reads every group)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.refresh",
+        "How library indexing refreshes its documents: re-probe only changed files, or every file",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("incremental".to_owned()),
+        Rule::Choice(&["incremental", "always"]),
         BOTH_MODES,
         3,
     ));
