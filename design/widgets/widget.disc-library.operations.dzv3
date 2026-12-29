@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d9a1bbfb380eb5e6a2f86fc58fbdd0793e842e9390d0c380eb5b4dd78cf3c7b4",
+  "content_digest": "sha256:48716cd6c9b0f82f70bf51c0d0141c0a3459e8c12d6da6cd84090719f0fa35a1",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2011,6 +2011,7 @@
         "split:bool",
         "episode_title:text",
         "split_metrics_queue_capacity:uint",
+        "tick_interval_ms:uint",
         "yolo:bool"
       ]
     },
@@ -2517,6 +2518,34 @@
         "guide_colour:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "target_quality_encoding": {
+      "label": "Target quality encoding",
+      "actions": [
+        "encode"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_quality:float",
+        "shortfall:choice:fail|report",
+        "min_qp:uint",
+        "max_qp:uint",
+        "qp_step:uint",
+        "keyframe_interval:uint",
+        "audio_kbps:uint",
+        "workers:uint",
+        "max_frames:uint",
+        "overwrite:bool",
+        "hard_cut_percent:uint",
+        "cut_gap_frames:uint",
+        "cut_margin_percent:uint",
+        "adaptive_window:uint",
+        "histogram_bins:uint",
+        "block_size:uint",
+        "block_delta:uint",
+        "block_change_percent:uint"
       ]
     },
     "beat_analysis": {

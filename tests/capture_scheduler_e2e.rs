@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use disc_library::auto_split::{
+use disc_library::capture_splitter::{
     name_segments, naming_template, plan, BoundaryDetector, BoundaryKind, SplitRules, SplitTick,
     SplitUnit, DEFAULT_NAMING_TEMPLATE,
 };
@@ -563,6 +563,13 @@ fn the_saved_settings_describe_the_split_knobs() {
         "capture_scheduler.naming_template",
         "capture_scheduler.episode_title",
         "capture_scheduler.split_metrics_queue_capacity",
+        "capture_scheduler.tick_interval_ms",
+        "capture_scheduler.split_poll_interval_ms",
+        "capture_scheduler.settings_refresh_polls",
+        "capture_scheduler.signal_cooldown_seconds",
+        "capture_scheduler.lease_ttl_ms",
+        "capture_scheduler.scene_confirm_frames",
+        "capture_scheduler.motion_average_weight",
     ] {
         assert!(keys.contains(&key), "the settings describe {key}");
     }
@@ -1959,6 +1966,7 @@ fn the_operations_widget_declares_the_scheduler() {
         "split:bool",
         "episode_title:text",
         "split_metrics_queue_capacity:uint",
+        "tick_interval_ms:uint",
         "yolo:bool",
     ] {
         assert!(
@@ -1966,4 +1974,237 @@ fn the_operations_widget_declares_the_scheduler() {
             "the widget offers {field}"
         );
     }
+}
+
+#[test]
+fn malformed_schedule_store_is_refused_without_overwriting_and_stays_scoped() {
+    let scratch = Scratch::new("malformed-store");
+    let data = scratch.data();
+    let corrupt = "{ malformed schedule store json";
+    fs::write(schedule_file(&data), corrupt).expect("corrupt store written");
+
+    // CLI list, add, and due must fail loudly rather than returning count: 0.
+    let list_err = refused(&data, &json!({"action": "list"}));
+    assert!(
+        list_err.contains("Could not parse schedule store"),
+        "list must report malformed store: {list_err}"
+    );
+    let add_err = refused(
+        &data,
+        &json!({
+            "action": "add",
+            "name": "Must Not Overwrite",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 30
+        }),
+    );
+    assert!(
+        add_err.contains("Could not parse schedule store"),
+        "add must report malformed store: {add_err}"
+    );
+    let due_err = refused(&data, &json!({"action": "due", "minute": 600}));
+    assert!(
+        due_err.contains("Could not parse schedule store"),
+        "due must report malformed store: {due_err}"
+    );
+
+    // The corrupted file must remain untouched on disk.
+    assert_eq!(
+        fs::read_to_string(schedule_file(&data)).unwrap(),
+        corrupt,
+        "malformed schedule store must not be overwritten"
+    );
+
+    // Scoped failure isolation: unrelated operations (`rules`, `disarm`) still succeed.
+    let rules = run(&data, &json!({"action": "rules"})).expect("rules succeeds");
+    assert_eq!(rules["action"], "rules");
+    let disarmed = run(&data, &json!({"action": "disarm"})).expect("disarm succeeds");
+    assert_eq!(disarmed["armed"], false);
+}
+
+#[test]
+fn scheduler_timing_and_lease_settings_are_runtime_configurable_without_caps() {
+    let scratch = Scratch::new("r16-timing");
+    let data = scratch.data();
+
+    set_setting(&data, "capture_scheduler.tick_interval_ms", "1500");
+    set_setting(&data, "capture_scheduler.split_poll_interval_ms", "45");
+    set_setting(&data, "capture_scheduler.settings_refresh_polls", "20");
+    set_setting(&data, "capture_scheduler.signal_cooldown_seconds", "180");
+    set_setting(&data, "capture_scheduler.lease_ttl_ms", "30000");
+    set_setting(&data, "capture_scheduler.scene_confirm_frames", "4");
+    set_setting(&data, "capture_scheduler.motion_average_weight", "0.25");
+
+    let rules = run(&data, &json!({"action": "rules"})).expect("rules read");
+    assert_eq!(rules["rules"]["tick_interval_ms"], 1500);
+    assert_eq!(rules["rules"]["split_poll_interval_ms"], 45);
+    assert_eq!(rules["rules"]["settings_refresh_polls"], 20);
+    assert_eq!(rules["rules"]["signal_cooldown_seconds"], 180);
+    assert_eq!(rules["rules"]["lease_ttl_ms"], 30000);
+    assert_eq!(rules["rules"]["scene_confirm_frames"], 4);
+    assert_eq!(rules["rules"]["motion_average_weight"], 0.25);
+
+    let st = run(&data, &json!({"action": "status"})).expect("status reads");
+    assert_eq!(st["cadence_ms"], 1500);
+    assert_eq!(st["lease_ttl_ms"], 30000);
+    assert_eq!(st["timing"]["split_poll_interval_ms"], 45);
+    assert_eq!(st["timing"]["settings_refresh_polls"], 20);
+    assert_eq!(st["timing"]["signal_cooldown_seconds"], 180);
+}
+
+#[test]
+fn durable_armed_state_resumes_across_served_restarts_with_writer_lease() {
+    let scratch = Scratch::new("durable-resume-rpc");
+    let data = scratch.data();
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+    set_setting(&data, "capture_scheduler.lease_ttl_ms", "150");
+
+    // 1. Arm on first server instance with custom cadence.
+    {
+        let srv1 = server(&data);
+        let armed = srv1.call(
+            "capture_scheduler",
+            json!({"action": "arm", "tick_interval_ms": 120}),
+        );
+        assert_eq!(armed["armed"], true);
+        assert_eq!(armed["persisted_armed"], true);
+        assert_eq!(armed["cadence_ms"], 120);
+        let state_file = data.join("capture-scheduler-state.json");
+        assert!(
+            state_file.is_file(),
+            "durable scheduler state must be written on arm"
+        );
+    }
+
+    // 2. Wait for the old process's bounded lease TTL to expire, then start a
+    //    second server against the same data directory and confirm auto-resume.
+    std::thread::sleep(Duration::from_millis(350));
+    let srv2 = server(&data);
+    let st = srv2.call("capture_scheduler", json!({"action": "status"}));
+    assert_eq!(st["armed"], true, "second server must resume durable armed state: {st}");
+    assert_eq!(st["persisted_armed"], true);
+    assert_eq!(st["continuation_active"], true);
+    assert_eq!(st["cadence_ms"], 120);
+
+    // 3. Stale expired writer lease file is reclaimed automatically by `add`.
+    let lease_file = data.join("capture-schedules.lease.json");
+    fs::write(
+        &lease_file,
+        json!({
+            "pid": 888888,
+            "token": 7,
+            "acquired_epoch_ms": 1,
+            "expires_epoch_ms": 2
+        })
+        .to_string(),
+    )
+    .expect("stale lease written");
+    let added = srv2.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "After Stale Lease",
+            "trigger": {"kind": "at", "minute": 720},
+            "duration_minutes": 15
+        }),
+    );
+    assert_eq!(added["schedule"]["name"], "After Stale Lease");
+    assert!(!lease_file.exists(), "writer lease must be released after add");
+
+    let disarmed = srv2.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], false);
+    assert_eq!(disarmed["persisted_armed"], false);
+}
+
+#[test]
+fn consecutive_due_scheduled_start_preserves_previous_results_over_served_rpc() {
+    let scratch = Scratch::new("consecutive-preserve-rpc");
+    let data = scratch.data();
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+
+    // Pre-seed durable state with finalized results from a prior finished capture.
+    let prior_part = scratch.0.join("Prior-Capture-1.mp4");
+    fs::write(
+        data.join("capture-scheduler-state.json"),
+        json!({
+            "armed": false,
+            "tick_interval_ms": 50,
+            "owner_pid": null,
+            "lease_expires_epoch_ms": null,
+            "fired": {},
+            "last_parts": [prior_part.to_string_lossy()],
+            "last_boundaries": [{
+                "at_ms": 12000,
+                "kind": "episode",
+                "title": "Prior Ep 2",
+                "pre_roll_ms": 200,
+                "post_roll_ms": 200
+            }],
+            "last_error": null
+        })
+        .to_string(),
+    )
+    .expect("prior durable state written");
+
+    // Add a due every-1-minute schedule whose output folder is blocked so the
+    // scheduled start attempt executes deterministically even without a display.
+    let blocked_folder = scratch.0.join("blocked-consecutive-folder");
+    fs::write(&blocked_folder, b"blocking-file").expect("blocking file written");
+
+    let srv = server(&data);
+    srv.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Consecutive Due Show",
+            "trigger": {"kind": "every", "every_minutes": 1, "from_minute": 0},
+            "duration_minutes": 1,
+            "folder": blocked_folder.to_string_lossy(),
+            "mode": "studio",
+            "split": false
+        }),
+    );
+    srv.call(
+        "capture_scheduler",
+        json!({"action": "arm", "tick_interval_ms": 50}),
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let observed = loop {
+        let st = srv.call("capture_scheduler", json!({"action": "status"}));
+        if st["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Consecutive Due Show"))
+        {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scheduled due start did not fire in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    assert_eq!(
+        observed["last_parts"],
+        json!([prior_part.to_string_lossy()]),
+        "scheduled start attempt must preserve prior capture's last_parts: {observed}"
+    );
+    assert_eq!(
+        observed["last_boundaries"].as_array().unwrap().len(),
+        1,
+        "scheduled start attempt must preserve prior capture's last_boundaries: {observed}"
+    );
+
+    let disarmed = srv.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], false);
+    assert_eq!(disarmed["last_parts"], json!([prior_part.to_string_lossy()]));
 }

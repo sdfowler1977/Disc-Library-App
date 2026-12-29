@@ -34,7 +34,7 @@ use disc_os_ffi::encode_settings::{
     VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, SourceRegistry, ColorSource};
+use super::sources::{ColorSource, FrameSource, SourceKind, SourceRegistry};
 use super::sources::application_audio::{self, ApplicationFrame, ApplicationSources};
 use disc_library::studio_audio_mixer::application_inputs;
 use super::stream::{
@@ -367,7 +367,7 @@ pub struct LiveProgramAudioFrame {
 
 /// Default bounded capacity for the live split metrics queue outside YOLO mode.
 pub const DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY: usize =
-    disc_library::auto_split::DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY;
+    disc_library::capture_splitter::DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY;
 
 /// Capacity policy for `LiveCaptureControl::split_metrics_queue`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2529,12 +2529,12 @@ fn run(
         // new scene settles, whereas a one-frame flash returns to the anchor.
         let split_motion_energy = if let Some(anchor) = scene_cut_anchor.take() {
             let anchor_motion = mean_channel_motion(&frame.canvas, &anchor);
-            if anchor_motion >= disc_library::auto_split::SCENE_FLOOR {
+            if anchor_motion >= disc_library::capture_splitter::SCENE_FLOOR {
                 analysis.motion_energy.max(anchor_motion)
             } else {
                 anchor_motion
             }
-        } else if analysis.motion_energy >= disc_library::auto_split::SCENE_FLOOR {
+        } else if analysis.motion_energy >= disc_library::capture_splitter::SCENE_FLOOR {
             scene_cut_anchor = prev_canvas.clone();
             analysis.motion_energy
         } else {
@@ -8701,7 +8701,7 @@ impl Mp4Sink {
             .and_then(|s| s.to_str())
             .unwrap_or("mp4");
         let next_path =
-            disc_library::auto_split::segment_path(&self.base_path, stem, ext, self.segment_index);
+            disc_library::capture_splitter::segment_path(&self.base_path, stem, ext, self.segment_index);
         let next_writer = open_writer(&next_path, self.preference, &self.video, &self.audio)?;
         self.writer = Some(next_writer);
         self.segment_path = next_path.clone();
@@ -11531,20 +11531,20 @@ mod tests {
         assert_eq!(ch2.len(), 1);
         assert_eq!(ch2[0].label, "PartTwo");
 
-        // auto_split::name_segments must find and rename all 3 parts cleanly.
-        let rules = disc_library::auto_split::SplitRules::defaults();
-        let segments = disc_library::auto_split::plan(
+        // capture_splitter::name_segments must find and rename all 3 parts cleanly.
+        let rules = disc_library::capture_splitter::SplitRules::defaults();
+        let segments = disc_library::capture_splitter::plan(
             &[
-                disc_library::auto_split::Boundary {
+                disc_library::capture_splitter::Boundary {
                     at_ms: 264,
-                    kind: disc_library::auto_split::BoundaryKind::SceneChange,
+                    kind: disc_library::capture_splitter::BoundaryKind::SceneChange,
                     title: None,
                     pre_roll_ms: 0,
                     post_roll_ms: 0,
                 },
-                disc_library::auto_split::Boundary {
+                disc_library::capture_splitter::Boundary {
                     at_ms: 528,
-                    kind: disc_library::auto_split::BoundaryKind::Silence,
+                    kind: disc_library::capture_splitter::BoundaryKind::Silence,
                     title: None,
                     pre_roll_ms: 0,
                     post_roll_ms: 0,
@@ -11555,7 +11555,7 @@ mod tests {
         );
         let template =
             disc_library::streaming_outputs::FileNameTemplate::parse("{scene}-{index}").unwrap();
-        let named = disc_library::auto_split::name_segments(
+        let named = disc_library::capture_splitter::name_segments(
             &base_output,
             &segments,
             &template,

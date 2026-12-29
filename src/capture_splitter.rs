@@ -37,6 +37,7 @@
 
 use crate::settings_registry::SettingsRegistry;
 use crate::streaming_outputs::{FileNameTemplate, TemplateContext};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -113,6 +114,11 @@ pub struct SplitRules {
     /// Maximum buffered samples for the live split metrics queue outside YOLO
     /// mode (`0` means uncapped).
     pub split_metrics_queue_capacity: usize,
+    /// Consecutive frames that must exceed the scene-change ratio before a
+    /// scene boundary is confirmed.
+    pub scene_confirm_frames: u32,
+    /// Exponential moving-average weight for baseline motion energy (`0.0..=1.0`).
+    pub motion_average_weight: f64,
 }
 
 impl Default for SplitRules {
@@ -127,6 +133,8 @@ impl Default for SplitRules {
             pre_roll_ms: 250,
             post_roll_ms: 250,
             split_metrics_queue_capacity: DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY,
+            scene_confirm_frames: crate::settings_registry::DEFAULT_SCENE_CONFIRM_FRAMES,
+            motion_average_weight: crate::settings_registry::DEFAULT_MOTION_AVERAGE_WEIGHT,
         }
     }
 }
@@ -194,6 +202,18 @@ impl SplitRules {
                 rules.split_metrics_queue_capacity = capacity;
             }
         }
+        if let Ok(value) = registry.get_int(crate::settings_registry::SCENE_CONFIRM_FRAMES_KEY) {
+            if let Ok(frames) = u32::try_from(value) {
+                if frames >= 1 {
+                    rules.scene_confirm_frames = frames;
+                }
+            }
+        }
+        if let Ok(value) = registry.get_float(crate::settings_registry::MOTION_AVERAGE_WEIGHT_KEY) {
+            if value.is_finite() && (0.0..=1.0).contains(&value) && value > 0.0 {
+                rules.motion_average_weight = value;
+            }
+        }
         rules
     }
 
@@ -215,12 +235,15 @@ impl SplitRules {
             "pre_roll_ms": self.pre_roll_ms,
             "post_roll_ms": self.post_roll_ms,
             "split_metrics_queue_capacity": self.split_metrics_queue_capacity,
+            "scene_confirm_frames": self.scene_confirm_frames,
+            "motion_average_weight": self.motion_average_weight,
         })
     }
 }
 
 /// Why a recording was cut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BoundaryKind {
     /// A run of quiet.
     Silence,
@@ -242,7 +265,7 @@ impl BoundaryKind {
 }
 
 /// One cut point in a recording.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Boundary {
     /// Where the cut sits on the recording timeline.
     pub at_ms: u64,
@@ -306,13 +329,6 @@ pub const MAX_MOTION_ENERGY: u32 = 3 * 255;
 /// scene transitions trigger while still desktops, noise, and small scrolling
 /// bands do not false-trigger against a quiet average.
 pub const SCENE_FLOOR: u32 = 75;
-
-/// How many pictures in a row have to carry the motion before the change is
-/// taken for a scene change and not for a shake of the camera.
-const SCENE_CONFIRM_FRAMES: u32 = 2;
-
-/// The share of the moving average the motion average keeps.
-const MOTION_AVERAGE_WEIGHT: f64 = 0.1;
 
 /// The cut points one running capture has found.
 #[derive(Clone, Debug)]
@@ -425,10 +441,18 @@ impl BoundaryDetector {
     /// measured against what the picture usually does.
     fn update_motion_average(&mut self, tick: &SplitTick) {
         let energy = f64::from(tick.motion_energy);
+        let weight = if self.rules.motion_average_weight.is_finite()
+            && self.rules.motion_average_weight > 0.0
+            && self.rules.motion_average_weight <= 1.0
+        {
+            self.rules.motion_average_weight
+        } else {
+            crate::settings_registry::DEFAULT_MOTION_AVERAGE_WEIGHT
+        };
         self.motion_average = if self.motion_samples == 0 {
             energy
         } else {
-            self.motion_average * (1.0 - MOTION_AVERAGE_WEIGHT) + energy * MOTION_AVERAGE_WEIGHT
+            self.motion_average * (1.0 - weight) + energy * weight
         };
         self.motion_samples += 1;
     }
@@ -440,6 +464,7 @@ impl BoundaryDetector {
         }
         let ratio = f64::from(self.rules.scene_ratio_percent) / 100.0;
         let average = self.motion_average.max(1.0);
+        let confirm_frames = self.rules.scene_confirm_frames.max(1);
         let hot =
             tick.motion_energy >= SCENE_FLOOR && f64::from(tick.motion_energy) >= average * ratio;
         if hot {
@@ -447,7 +472,7 @@ impl BoundaryDetector {
             if self.scene_streak_frames == 1 {
                 self.scene_streak_since_ms = Some(tick.at_ms);
             }
-            if self.scene_streak_frames < SCENE_CONFIRM_FRAMES {
+            if self.scene_streak_frames < confirm_frames {
                 return None;
             }
             let at_ms = self.scene_streak_since_ms.unwrap_or(tick.at_ms);
@@ -985,7 +1010,8 @@ fn materialize_mp4_segments(
     }
 
     let video_bitrate_kbps = ((total_video_bytes.saturating_mul(8)) / actual_total_ms.max(1))
-        .clamp(1_000, 20_000) as u32;
+        .max(1_000)
+        .min(u64::from(u32::MAX)) as u32;
     let audio_bitrate_kbps = 192u32;
 
     let stamp = std::time::SystemTime::now()
@@ -1650,6 +1676,10 @@ mod tests {
             .expect("episode_title setting accepted");
         reg.set("capture_scheduler.split_metrics_queue_capacity", SettingValue::Int(100_000), Origin::UserOverride)
             .expect("uncapped split_metrics_queue_capacity accepted");
+        reg.set("capture_scheduler.scene_confirm_frames", SettingValue::Int(4), Origin::UserOverride)
+            .expect("custom scene_confirm_frames accepted");
+        reg.set("capture_scheduler.motion_average_weight", SettingValue::Float(0.25), Origin::UserOverride)
+            .expect("custom motion_average_weight accepted");
 
         let parsed = SplitRules::from_registry(&reg);
         assert_eq!(parsed.min_silence_ms, 60_000);
@@ -1658,7 +1688,27 @@ mod tests {
         assert_eq!(parsed.pre_roll_ms, 30_000);
         assert_eq!(parsed.post_roll_ms, 30_000);
         assert_eq!(parsed.split_metrics_queue_capacity, 100_000);
+        assert_eq!(parsed.scene_confirm_frames, 4);
+        assert!((parsed.motion_average_weight - 0.25).abs() < 1e-9);
         assert_eq!(episode_title(&reg).as_deref(), Some("Show S02E01"));
+
+        // Verify scene_confirm_frames takes effect in BoundaryDetector.
+        let mut custom = rules();
+        custom.scene_confirm_frames = 3;
+        let mut detector = BoundaryDetector::new(custom);
+        for step in 0..10 {
+            assert!(detector.feed(&tick(step * 100, Some(-200), 10)).is_none());
+        }
+        assert!(detector.feed(&tick(1_500, Some(-200), 300)).is_none());
+        assert!(
+            detector.feed(&tick(1_600, Some(-200), 300)).is_none(),
+            "2 hot frames must not confirm when scene_confirm_frames is 3"
+        );
+        let confirmed = detector
+            .feed(&tick(1_700, Some(-200), 300))
+            .expect("3rd consecutive hot frame must confirm when scene_confirm_frames is 3");
+        assert_eq!(confirmed.kind, BoundaryKind::SceneChange);
+        assert_eq!(confirmed.at_ms, 1_500);
 
         // Explicit 0 represents an uncapped queue.
         reg.set("capture_scheduler.split_metrics_queue_capacity", SettingValue::Int(0), Origin::UserOverride)

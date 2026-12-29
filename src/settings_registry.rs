@@ -1874,8 +1874,50 @@ pub const EPISODE_TITLE_KEY: &str = "capture_scheduler.episode_title";
 pub const SPLIT_METRICS_QUEUE_CAPACITY_KEY: &str =
     "capture_scheduler.split_metrics_queue_capacity";
 
+/// The key the armed scheduler clock tick interval lives under (milliseconds).
+pub const TICK_INTERVAL_MS_KEY: &str = "capture_scheduler.tick_interval_ms";
+
+/// The key the live split metrics poll interval lives under (milliseconds).
+pub const SPLIT_POLL_INTERVAL_MS_KEY: &str = "capture_scheduler.split_poll_interval_ms";
+
+/// The key the runtime-settings refresh cadence (in split polls) lives under.
+pub const SETTINGS_REFRESH_POLLS_KEY: &str = "capture_scheduler.settings_refresh_polls";
+
+/// The key the on-start signal cooldown lives under (seconds).
+pub const SIGNAL_COOLDOWN_SECONDS_KEY: &str = "capture_scheduler.signal_cooldown_seconds";
+
+/// The key the schedule-store and runner lease TTL lives under (milliseconds).
+pub const LEASE_TTL_MS_KEY: &str = "capture_scheduler.lease_ttl_ms";
+
+/// The key the consecutive scene-change confirmation frame count lives under.
+pub const SCENE_CONFIRM_FRAMES_KEY: &str = "capture_scheduler.scene_confirm_frames";
+
+/// The key the motion moving-average weight lives under (`0.0..=1.0`).
+pub const MOTION_AVERAGE_WEIGHT_KEY: &str = "capture_scheduler.motion_average_weight";
+
 /// Default bounded capacity for the live split metrics queue outside YOLO mode.
 pub const DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY: usize = 2048;
+
+/// Default armed scheduler clock tick interval in milliseconds.
+pub const DEFAULT_TICK_INTERVAL_MS: u64 = 500;
+
+/// Default live split metrics poll interval in milliseconds.
+pub const DEFAULT_SPLIT_POLL_INTERVAL_MS: u64 = 20;
+
+/// Default number of split polls between runtime-settings refreshes.
+pub const DEFAULT_SETTINGS_REFRESH_POLLS: u32 = 10;
+
+/// Default signal-trigger cooldown in seconds.
+pub const DEFAULT_SIGNAL_COOLDOWN_SECONDS: u64 = 60;
+
+/// Default bounded writer and runner lease TTL in milliseconds.
+pub const DEFAULT_LEASE_TTL_MS: u64 = 10_000;
+
+/// Default number of consecutive hot frames required to confirm a scene change.
+pub const DEFAULT_SCENE_CONFIRM_FRAMES: u32 = 2;
+
+/// Default exponential moving average weight for motion energy.
+pub const DEFAULT_MOTION_AVERAGE_WEIGHT: f64 = 0.1;
 
 /// The name the earlier builds saved for the Standard mode.
 const LEGACY_STANDARD_MODE: &str = "basic";
@@ -4276,6 +4318,76 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             1,
         ),
+        descriptor(
+            TICK_INTERVAL_MS_KEY,
+            "Scheduler clock tick interval",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DEFAULT_TICK_INTERVAL_MS as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            SPLIT_POLL_INTERVAL_MS_KEY,
+            "Split metrics poll interval",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DEFAULT_SPLIT_POLL_INTERVAL_MS as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            SETTINGS_REFRESH_POLLS_KEY,
+            "Split settings refresh interval (polls)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(DEFAULT_SETTINGS_REFRESH_POLLS as i128),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            SIGNAL_COOLDOWN_SECONDS_KEY,
+            "Signal trigger cooldown",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(DEFAULT_SIGNAL_COOLDOWN_SECONDS as i128),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            LEASE_TTL_MS_KEY,
+            "Scheduler writer and runner lease TTL",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DEFAULT_LEASE_TTL_MS as i128),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            SCENE_CONFIRM_FRAMES_KEY,
+            "Split scene confirmation frames",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(DEFAULT_SCENE_CONFIRM_FRAMES as i128),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            MOTION_AVERAGE_WEIGHT_KEY,
+            "Split motion moving-average weight",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(DEFAULT_MOTION_AVERAGE_WEIGHT),
+            Rule::Fraction,
+            BOTH_MODES,
+            1,
+        ),
     ];
     studio_entries(&mut entries);
     midi_entries(&mut entries);
@@ -6220,6 +6332,13 @@ pub const SCENE_CUT_DEFAULTS_JSON: &str = concat!(
     r#""freeze_threshold":1,"histogram_bins":64,"max_frames":0,"stream_copy":true,"workers":0}"#
 );
 
+pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
+    r#"{"target_quality":90.0,"min_qp":0,"max_qp":51,"qp_step":1,"shortfall":"fail","#,
+    r#""keyframe_interval":48,"audio_kbps":192,"workers":0,"max_frames":0,"histogram_bins":64,"#,
+    r#""block_size":16,"block_delta":8,"block_change_percent":35,"adaptive_window":96,"#,
+    r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "photo_slideshow",
@@ -6545,6 +6664,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "desktop_audio_loopback",
         "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
+    ),
+    (
+        "target_quality_encoding",
+        "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0–100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
+        TARGET_QUALITY_DEFAULTS_JSON,
     ),
     (
         "beat_analysis",
@@ -8415,11 +8539,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
-    // pixel-verification window and tolerance).
+    // Hardware video decoding runtime controls (Windows D3D11VA H.264/HEVC/AV1
+    // and Linux Vulkan Video H.264/AV1 + startup pixel-verification window and
+    // tolerance).
     entries.push(descriptor(
         "hardware_decode.enabled",
-        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        "Enable hardware video decoding (Windows D3D11VA H.264/HEVC/AV1 and Vulkan Video H.264/AV1)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -8429,7 +8554,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "hardware_decode.av1_enabled",
-        "Enable Vulkan Video AV1 hardware decoding",
+        "Enable AV1 hardware decoding (Windows D3D11VA and Vulkan Video)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -9167,6 +9292,35 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
+        ValueType::Float, Unit::None, SettingValue::Float(90.0), Rule::Percentage, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "target_quality_encoding.shortfall", "Unreachable target (fail or publish with a warning)",
+        ValueType::Text, Unit::Choice, SettingValue::Text("fail".into()),
+        Rule::Choice(&["fail", "report"]), BOTH_MODES, 1,
+    ));
+    for (key, label, default, min, max) in [
+        ("target_quality_encoding.min_qp", "Finest scene quantizer", 0, 0, 51),
+        ("target_quality_encoding.max_qp", "Coarsest scene quantizer", 51, 0, 51),
+        ("target_quality_encoding.qp_step", "Quantizer search step (one tests every value)", 1, 1, 51),
+        ("target_quality_encoding.keyframe_interval", "Keyframe interval in frames", 48, 1, u32::MAX as i64),
+        ("target_quality_encoding.audio_kbps", "AAC bitrate in kbps", 192, 1, u32::MAX as i64),
+        ("target_quality_encoding.workers", "Scene search workers (zero for automatic)", 0, 0, i64::MAX),
+        ("target_quality_encoding.max_frames", "Frames to encode (zero for all)", 0, 0, i64::MAX),
+        ("target_quality_encoding.histogram_bins", "Luma histogram bins", 64, 4, 256),
+        ("target_quality_encoding.block_size", "Scene analysis block edge in pixels", 16, 2, i64::MAX),
+        ("target_quality_encoding.block_delta", "Block change in luma levels", 8, 0, 255),
+        ("target_quality_encoding.block_change_percent", "Minimum percentage of changed blocks", 35, 0, 100),
+        ("target_quality_encoding.adaptive_window", "Scene analysis history in frames", 96, 4, i64::MAX),
+        ("target_quality_encoding.cut_margin_percent", "Cut margin as percent of standard deviation", 250, 0, i64::MAX),
+        ("target_quality_encoding.cut_gap_frames", "Minimum spacing between cuts in frames", 1, 0, i64::MAX),
+        ("target_quality_encoding.hard_cut_percent", "Immediate cut at this global change percentage (zero for adaptive only)", 30, 0, 100),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), Rule::BoundedInt { min, max }, BOTH_MODES, 1));
+    }
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -11304,7 +11458,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "vp8",
                 "prores",
                 "prores_proxy",
+                "prores_422_proxy",
                 "prores_lt",
+                "prores_422_lt",
                 "prores_422",
                 "prores_422_hq",
                 "prores_hq",

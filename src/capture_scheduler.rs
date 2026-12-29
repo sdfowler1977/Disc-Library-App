@@ -23,7 +23,7 @@
 //! running is skipped and reported rather than fought over.
 //!
 //! The recording a schedule starts is cut into tracks, episodes or chapters
-//! while it runs, by the rules `auto_split` works to. The boundaries are
+//! while it runs, by the rules `capture_splitter` works to. The boundaries are
 //! measured from the picture and the audio the capture engine already
 //! measures: a run of quiet, a change in the picture, or a new title for
 //! the programme. The files the cut produces are named after the template
@@ -37,12 +37,14 @@ use crate::screen_capture::studio::recorder::{
     DisplaySource, LiveCaptureControl, SplitMetricsQueueLimit,
 };
 use crate::screen_capture::studio::sources::FrameSource;
-use disc_library::auto_split::{
+use disc_library::capture_splitter::{
     self, LiveSplitter, SplitRules, SplitTick, SplitUnit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -72,6 +74,10 @@ pub const ACTIONS: [&str; 13] = [
 /// The file the schedules are kept in, inside the application data folder.
 pub const STORE_FILE: &str = "capture-schedules.json";
 
+/// The file durable scheduler armed/runner state and last results are kept in,
+/// inside the application data folder.
+pub const STATE_FILE: &str = "capture-scheduler-state.json";
+
 /// The minutes in a day.
 const MINUTES_PER_DAY: u32 = 24 * 60;
 
@@ -82,26 +88,107 @@ const MINUTES_PER_WEEK: u32 = 7 * MINUTES_PER_DAY;
 /// Bitmask covering all seven days of the week (`0..7`).
 const ALL_WEEKDAYS_MASK: u8 = 0b0111_1111;
 
-/// How often the armed scheduler looks at the clock.
-const TICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Runtime-configurable scheduler timing and lease parameters loaded from the
+/// settings registry with no artificial upper caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerTiming {
+    /// How often the armed scheduler looks at the clock, in milliseconds.
+    pub tick_interval_ms: u64,
+    /// How often the automatic split drains the capture metrics queue, in milliseconds.
+    pub split_poll_interval_ms: u64,
+    /// How many split poll cycles between re-checking runtime settings.
+    pub settings_refresh_polls: u32,
+    /// How long a signal schedule waits before it can fire again, in seconds.
+    pub signal_cooldown_seconds: u64,
+    /// Bounded expiring lease TTL for schedule writes and active runner ownership, in milliseconds.
+    pub lease_ttl_ms: u64,
+}
 
-/// How often the automatic split drains the capture metrics queue.
-const SPLIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+impl Default for SchedulerTiming {
+    fn default() -> Self {
+        Self {
+            tick_interval_ms: disc_library::settings_registry::DEFAULT_TICK_INTERVAL_MS,
+            split_poll_interval_ms: disc_library::settings_registry::DEFAULT_SPLIT_POLL_INTERVAL_MS,
+            settings_refresh_polls: disc_library::settings_registry::DEFAULT_SETTINGS_REFRESH_POLLS,
+            signal_cooldown_seconds:
+                disc_library::settings_registry::DEFAULT_SIGNAL_COOLDOWN_SECONDS,
+            lease_ttl_ms: disc_library::settings_registry::DEFAULT_LEASE_TTL_MS,
+        }
+    }
+}
 
-/// How many split poll cycles between re-checking runtime settings for live
-/// episode title updates.
-const SETTINGS_REFRESH_POLLS: u32 = 10;
+impl SchedulerTiming {
+    /// Read scheduler timing parameters from the settings registry.
+    pub fn from_registry(registry: &disc_library::settings_registry::SettingsRegistry) -> Self {
+        let mut timing = Self::default();
+        if let Ok(value) = registry.get_int(disc_library::settings_registry::TICK_INTERVAL_MS_KEY) {
+            if let Ok(ms) = u64::try_from(value) {
+                if ms >= 1 {
+                    timing.tick_interval_ms = ms;
+                }
+            }
+        }
+        if let Ok(value) =
+            registry.get_int(disc_library::settings_registry::SPLIT_POLL_INTERVAL_MS_KEY)
+        {
+            if let Ok(ms) = u64::try_from(value) {
+                if ms >= 1 {
+                    timing.split_poll_interval_ms = ms;
+                }
+            }
+        }
+        if let Ok(value) =
+            registry.get_int(disc_library::settings_registry::SETTINGS_REFRESH_POLLS_KEY)
+        {
+            if let Ok(polls) = u32::try_from(value) {
+                if polls >= 1 {
+                    timing.settings_refresh_polls = polls;
+                }
+            }
+        }
+        if let Ok(value) =
+            registry.get_int(disc_library::settings_registry::SIGNAL_COOLDOWN_SECONDS_KEY)
+        {
+            if let Ok(secs) = u64::try_from(value) {
+                timing.signal_cooldown_seconds = secs;
+            }
+        }
+        if let Ok(value) = registry.get_int(disc_library::settings_registry::LEASE_TTL_MS_KEY) {
+            if let Ok(ms) = u64::try_from(value) {
+                if ms >= 1 {
+                    timing.lease_ttl_ms = ms;
+                }
+            }
+        }
+        timing
+    }
 
-/// How long a signal schedule waits before it can fire again, in seconds.
-const SIGNAL_COOLDOWN_SECONDS: u64 = 60;
+    /// Read the active timing parameters from the current runtime settings.
+    pub fn current() -> Self {
+        crate::engine_cli::runtime_settings()
+            .map(|registry| Self::from_registry(&registry))
+            .unwrap_or_default()
+    }
+
+    /// Serialize timing parameters for reports.
+    pub fn to_value(self) -> Value {
+        json!({
+            "tick_interval_ms": self.tick_interval_ms,
+            "split_poll_interval_ms": self.split_poll_interval_ms,
+            "settings_refresh_polls": self.settings_refresh_polls,
+            "signal_cooldown_seconds": self.signal_cooldown_seconds,
+            "lease_ttl_ms": self.lease_ttl_ms,
+        })
+    }
+}
 
 /// What the product says when a schedule asks for a cut the recording
 /// cannot deliver: the plain recording carries no sound and is not measured
 /// while it runs, so there is nothing to cut it on.
 const SPLIT_NEEDS_A_MEASURED_RECORDING: &str = "The automatic recording carries no sound and is not measured while it runs, so it cannot be cut into parts; use the studio recording or turn the split off";
 
-/// The settings the automatic split reads.
-const SPLIT_SETTINGS: [&str; 11] = [
+/// The settings the scheduler and automatic split read.
+const SPLIT_SETTINGS: [&str; 18] = [
     disc_library::settings_registry::AUTO_SPLIT_KEY,
     disc_library::settings_registry::SPLIT_UNIT_KEY,
     disc_library::settings_registry::SILENCE_DB_KEY,
@@ -113,6 +200,13 @@ const SPLIT_SETTINGS: [&str; 11] = [
     disc_library::settings_registry::NAMING_TEMPLATE_KEY,
     disc_library::settings_registry::EPISODE_TITLE_KEY,
     disc_library::settings_registry::SPLIT_METRICS_QUEUE_CAPACITY_KEY,
+    disc_library::settings_registry::SCENE_CONFIRM_FRAMES_KEY,
+    disc_library::settings_registry::MOTION_AVERAGE_WEIGHT_KEY,
+    disc_library::settings_registry::TICK_INTERVAL_MS_KEY,
+    disc_library::settings_registry::SPLIT_POLL_INTERVAL_MS_KEY,
+    disc_library::settings_registry::SETTINGS_REFRESH_POLLS_KEY,
+    disc_library::settings_registry::SIGNAL_COOLDOWN_SECONDS_KEY,
+    disc_library::settings_registry::LEASE_TTL_MS_KEY,
 ];
 
 /// What makes a recording start by itself.
@@ -334,6 +428,185 @@ impl CaptureSchedule {
     }
 }
 
+/// Current wall-clock time in milliseconds since `UNIX_EPOCH`.
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Monotonic lease token counter so concurrent threads inside the same process
+/// never collide on lease ownership tokens or temp filenames.
+static NEXT_LEASE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// On-disk record for a bounded, expiring writer lease.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct WriterLeaseRecord {
+    pid: u32,
+    token: u64,
+    acquired_epoch_ms: u64,
+    expires_epoch_ms: u64,
+}
+
+/// Bounded, expiring file-based writer lease preventing overlapping concurrent
+/// read-modify-write clobbering across CLI, `--serve`, and GUI processes.
+#[derive(Debug)]
+struct StoreWriterLease {
+    path: PathBuf,
+    token: u64,
+}
+
+impl StoreWriterLease {
+    fn lease_path_for(target: &Path) -> PathBuf {
+        let stem = target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capture-schedules");
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        parent.join(format!("{stem}.lease.json"))
+    }
+
+    fn reject_symlink(path: &Path) -> R<()> {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("{} must not be a symbolic link", path.display()));
+        }
+        Ok(())
+    }
+
+    fn acquire(target: &Path, ttl_ms: u64) -> R<Self> {
+        Self::reject_symlink(target)?;
+        if let Some(folder) = target.parent() {
+            if !folder.as_os_str().is_empty() {
+                std::fs::create_dir_all(folder)
+                    .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+            }
+        }
+        let lease_path = Self::lease_path_for(target);
+        Self::reject_symlink(&lease_path)?;
+        let ttl_ms = ttl_ms.max(1);
+        let wait_budget_ms = ttl_ms.min(2_000);
+        let deadline = std::time::Instant::now() + Duration::from_millis(wait_budget_ms);
+        let token = NEXT_LEASE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+
+        loop {
+            let now_ms = now_epoch_ms();
+            let record = WriterLeaseRecord {
+                pid,
+                token,
+                acquired_epoch_ms: now_ms,
+                expires_epoch_ms: now_ms.saturating_add(ttl_ms),
+            };
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lease_path)
+            {
+                Ok(mut file) => {
+                    let body = serde_json::to_vec(&record)
+                        .map_err(|e| format!("Could not serialize writer lease: {e}"))?;
+                    if let Err(err) = file.write_all(&body).and_then(|()| file.sync_all()) {
+                        let _ = std::fs::remove_file(&lease_path);
+                        return Err(format!(
+                            "Could not write writer lease {}: {err}",
+                            lease_path.display()
+                        ));
+                    }
+                    return Ok(Self {
+                        path: lease_path,
+                        token,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Self::reject_symlink(&lease_path)?;
+                    let existing = std::fs::read_to_string(&lease_path)
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<WriterLeaseRecord>(&text).ok());
+                    let now_check = now_epoch_ms();
+                    let expired_or_invalid = match &existing {
+                        None => true,
+                        Some(rec) => now_check >= rec.expires_epoch_ms,
+                    };
+                    if expired_or_invalid {
+                        let _ = std::fs::remove_file(&lease_path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let holder = existing.expect("checked Some above");
+                        return Err(format!(
+                            "The writer lease for {} is currently held by process {} until {} ms",
+                            target.display(),
+                            holder.pid,
+                            holder.expires_epoch_ms
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "Could not acquire writer lease {}: {err}",
+                        lease_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreWriterLease {
+    fn drop(&mut self) {
+        let owned = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<WriterLeaseRecord>(&text).ok())
+            .is_some_and(|rec| rec.pid == std::process::id() && rec.token == self.token);
+        if owned {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Atomically write JSON text to `path` via a unique sibling temp file so
+/// concurrent writers never collide on temp paths and a crash mid-write leaves
+/// the previous file intact.
+fn write_json_atomic(path: &Path, text: &str) -> R<()> {
+    StoreWriterLease::reject_symlink(path)?;
+    if let Some(folder) = path.parent() {
+        if !folder.as_os_str().is_empty() {
+            std::fs::create_dir_all(folder)
+                .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
+        }
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture-schedules");
+    let unique = NEXT_LEASE_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let temporary = parent.join(format!(
+        ".{stem}.{}.{unique}.json.tmp",
+        std::process::id()
+    ));
+    StoreWriterLease::reject_symlink(&temporary)?;
+    let write_res = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Could not write {}: {err}", temporary.display()));
+    }
+    if let Err(err) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("Could not write {}: {err}", path.display()));
+    }
+    Ok(())
+}
+
 /// The schedules that are held.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ScheduleStore {
@@ -348,40 +621,66 @@ impl ScheduleStore {
         crate::queue::home().join(STORE_FILE)
     }
 
-    /// Read the schedules held in the given file.
-    pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }
-
-    /// Read the schedules the program holds.
-    pub fn load() -> Self {
-        Self::load_from(&Self::default_path())
-    }
-
-    /// Write the schedules to the given file, beside itself first so a
-    /// crash mid-write leaves the old file whole.
-    pub fn save_to(&self, path: &Path) -> R<()> {
-        if let Some(folder) = path.parent() {
-            if !folder.as_os_str().is_empty() {
-                std::fs::create_dir_all(folder)
-                    .map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
-            }
+    /// Read the schedules held in the given file, returning an explicit error
+    /// if an existing file cannot be read or contains malformed JSON instead
+    /// of silently succeeding with an empty list.
+    pub fn try_load_from(path: &Path) -> R<Self> {
+        StoreWriterLease::reject_symlink(path)?;
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                format!(
+                    "Could not parse schedule store {}: {e}",
+                    path.display()
+                )
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!(
+                "Could not read schedule store {}: {err}",
+                path.display()
+            )),
         }
+    }
+
+    /// Read the schedules the program holds, surfacing malformed-store errors.
+    pub fn try_load() -> R<Self> {
+        Self::try_load_from(&Self::default_path())
+    }
+
+    /// Write the schedules to the given file without acquiring a lease
+    /// (callers must hold [`StoreWriterLease`] on `path`).
+    fn save_to_unlocked(&self, path: &Path) -> R<()> {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Could not write the schedules: {e}"))?;
-        let temporary = path.with_extension("json.tmp");
-        std::fs::write(&temporary, text)
-            .map_err(|e| format!("Could not write {}: {e}", temporary.display()))?;
-        std::fs::rename(&temporary, path)
-            .map_err(|e| format!("Could not write {}: {e}", path.display()))
+        write_json_atomic(path, &text)
+    }
+
+    /// Write the schedules to the given file under a bounded, expiring writer
+    /// lease and atomic sibling temp file so concurrent writers never race and
+    /// a crash mid-write leaves the old file whole.
+    #[allow(dead_code)]
+    pub fn save_to(&self, path: &Path) -> R<()> {
+        let ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+        let _lease = StoreWriterLease::acquire(path, ttl_ms)?;
+        self.save_to_unlocked(path)
     }
 
     /// Write the schedules the program holds.
+    #[allow(dead_code)]
     pub fn save(&self) -> R<()> {
         self.save_to(&Self::default_path())
+    }
+
+    /// Execute a read-modify-write mutation on `path` while holding its
+    /// bounded, expiring writer lease for the entire cycle.
+    pub fn mutate_with_lease<T, F>(path: &Path, lease_ttl_ms: u64, mutator: F) -> R<T>
+    where
+        F: FnOnce(&mut Self) -> R<T>,
+    {
+        let _lease = StoreWriterLease::acquire(path, lease_ttl_ms)?;
+        let mut store = Self::try_load_from(path)?;
+        let result = mutator(&mut store)?;
+        store.save_to_unlocked(path)?;
+        Ok(result)
     }
 
     /// The schedule with the given name.
@@ -675,12 +974,91 @@ impl WorkerSlot {
     }
 }
 
+/// Durable resumable state of the stream capture scheduler persisted inside
+/// the application data folder so armed intent, cadence, expiring runner
+/// ownership, per-minute deduplication, and finalized capture results survive
+/// process restarts and are truthfully reported across CLI and served runs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PersistedSchedulerState {
+    /// Whether the operator armed the scheduler to run continuously.
+    #[serde(default)]
+    pub armed: bool,
+    /// Configured or active clock cadence in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tick_interval_ms: Option<u64>,
+    /// PID of the process currently holding the active clock runner lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_pid: Option<u32>,
+    /// Epoch timestamp (milliseconds) when the active clock runner lease expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_expires_epoch_ms: Option<u64>,
+    /// Per-schedule last fired minute (`epoch_secs / 60`) for restart-safe dedup.
+    #[serde(default)]
+    pub fired: BTreeMap<String, u64>,
+    /// Output files written by the most recent finished capture.
+    #[serde(default)]
+    pub last_parts: Vec<PathBuf>,
+    /// Split boundaries observed during the most recent finished capture.
+    #[serde(default)]
+    pub last_boundaries: Vec<capture_splitter::Boundary>,
+    /// Scoped failure from the most recent finished capture or scheduled start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+impl PersistedSchedulerState {
+    /// Where durable scheduler state is kept.
+    pub fn default_path() -> PathBuf {
+        crate::queue::home().join(STATE_FILE)
+    }
+
+    /// Read durable scheduler state from `path`, failing truthfully on
+    /// malformed JSON rather than silently discarding corruption.
+    pub fn try_load_from(path: &Path) -> R<Self> {
+        StoreWriterLease::reject_symlink(path)?;
+        match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                format!(
+                    "Could not parse scheduler state {}: {e}",
+                    path.display()
+                )
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!(
+                "Could not read scheduler state {}: {err}",
+                path.display()
+            )),
+        }
+    }
+
+    /// Read durable scheduler state from the default application data folder.
+    pub fn try_load() -> R<Self> {
+        Self::try_load_from(&Self::default_path())
+    }
+
+    /// Persist durable scheduler state under a bounded expiring writer lease.
+    pub fn save_to(&self, path: &Path, lease_ttl_ms: u64) -> R<()> {
+        let _lease = StoreWriterLease::acquire(path, lease_ttl_ms)?;
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Could not write scheduler state: {e}"))?;
+        write_json_atomic(path, &text)
+    }
+
+    /// Whether a live runner lease is currently unexpired at `now_ms`.
+    pub fn has_active_runner_lease(&self, now_ms: u64) -> bool {
+        self.owner_pid.is_some()
+            && self
+                .lease_expires_epoch_ms
+                .is_some_and(|expires| expires > now_ms)
+    }
+}
+
 /// Summary of finalized captures collected after their worker threads exited.
 #[derive(Clone, Debug, Default)]
 struct FinalizedCaptures {
     stopped: usize,
     parts: Vec<PathBuf>,
-    boundaries: Vec<auto_split::Boundary>,
+    boundaries: Vec<capture_splitter::Boundary>,
     errors: Vec<String>,
 }
 
@@ -742,7 +1120,7 @@ pub struct RunningCapture {
     /// shared between schedule updates and the capture worker loop.
     pub split_queue_override: Arc<Mutex<(Option<usize>, bool)>>,
     /// Split boundaries observed on the metrics timeline during this capture.
-    pub boundaries: Arc<Mutex<Vec<auto_split::Boundary>>>,
+    pub boundaries: Arc<Mutex<Vec<capture_splitter::Boundary>>>,
     /// Output part paths written once the capture finishes.
     pub parts: Arc<Mutex<Vec<PathBuf>>>,
     /// Worker join synchronization so every stop path waits for finalization.
@@ -780,7 +1158,7 @@ impl RunningCapture {
     }
 
     /// Split boundaries observed on the metrics timeline for this recording.
-    pub fn boundaries(&self) -> Vec<auto_split::Boundary> {
+    pub fn boundaries(&self) -> Vec<capture_splitter::Boundary> {
         self.boundaries
             .lock()
             .map(|held| held.clone())
@@ -865,6 +1243,16 @@ impl StopSignal {
 /// The scheduler that runs in this process.
 pub struct Scheduler {
     armed: bool,
+    /// Whether this scheduler session persists durable armed/runner state and
+    /// results to `capture-scheduler-state.json`.
+    persist_state: bool,
+    /// Whether in-process runtime results (`last_parts`, `last_boundaries`,
+    /// `last_error`) have been recorded in this process.
+    has_runtime_results: bool,
+    /// Active runtime-configurable timing and lease parameters.
+    timing: SchedulerTiming,
+    /// Optional explicit tick interval override supplied to `arm`.
+    tick_interval_override_ms: Option<u64>,
     stop: Arc<StopSignal>,
     worker: Option<JoinHandle<()>>,
     running: Vec<RunningCapture>,
@@ -874,12 +1262,12 @@ pub struct Scheduler {
     fired: BTreeMap<String, u64>,
     /// The second of the epoch each signal schedule last fired in.
     fired_signal: BTreeMap<String, u64>,
-    /// Scoped failure from the most recent finished capture, if any.
+    /// Scoped failure from the most recent finished capture or scheduled start, if any.
     last_error: Option<String>,
     /// Output files written by the most recent finished capture.
     last_parts: Vec<PathBuf>,
     /// Split boundaries observed during the most recent finished capture.
-    last_boundaries: Vec<auto_split::Boundary>,
+    last_boundaries: Vec<capture_splitter::Boundary>,
 }
 
 impl Default for Scheduler {
@@ -904,6 +1292,10 @@ impl Scheduler {
     pub fn new() -> Self {
         Self {
             armed: false,
+            persist_state: false,
+            has_runtime_results: false,
+            timing: SchedulerTiming::default(),
+            tick_interval_override_ms: None,
             stop: Arc::new(StopSignal::new()),
             worker: None,
             running: Vec::new(),
@@ -925,12 +1317,63 @@ impl Scheduler {
         &self.running
     }
 
-    /// Arm the scheduler, so it looks at the clock.
+    /// Effective clock tick interval in milliseconds.
+    pub fn effective_tick_interval_ms(&self) -> u64 {
+        self.tick_interval_override_ms
+            .unwrap_or(self.timing.tick_interval_ms)
+            .max(1)
+    }
+
+    /// Build a durable state snapshot reflecting current in-process state.
+    fn snapshot_state(&self, durable_armed: bool, active_runner: bool) -> PersistedSchedulerState {
+        let now_ms = now_epoch_ms();
+        let ttl_ms = self.timing.lease_ttl_ms.max(1);
+        PersistedSchedulerState {
+            armed: durable_armed,
+            tick_interval_ms: Some(self.effective_tick_interval_ms()),
+            owner_pid: if active_runner {
+                Some(std::process::id())
+            } else {
+                None
+            },
+            lease_expires_epoch_ms: if active_runner {
+                Some(now_ms.saturating_add(ttl_ms))
+            } else {
+                None
+            },
+            fired: self.fired.clone(),
+            last_parts: self.last_parts.clone(),
+            last_boundaries: self.last_boundaries.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    /// Arm the scheduler, so it looks at the clock using the current runtime
+    /// `capture_scheduler.tick_interval_ms` setting.
+    #[allow(dead_code)]
     pub fn arm(&mut self) {
-        self.arm_with_interval(TICK_INTERVAL);
+        self.timing = SchedulerTiming::current();
+        let interval = Duration::from_millis(self.effective_tick_interval_ms());
+        self.arm_with_interval(interval);
     }
 
     fn arm_with_interval(&mut self, interval: Duration) {
+        let ms = (interval.as_millis() as u64).max(1);
+        self.tick_interval_override_ms = Some(ms);
+        if self.armed {
+            return;
+        }
+        self.armed = true;
+        let stop = Arc::new(StopSignal::new());
+        self.stop = stop.clone();
+        self.worker = Some(std::thread::spawn(move || run_scheduler(stop, interval)));
+    }
+
+    fn arm_durable(&mut self, tick_override_ms: Option<u64>) {
+        self.timing = SchedulerTiming::current();
+        self.tick_interval_override_ms = tick_override_ms;
+        self.persist_state = true;
+        let interval = Duration::from_millis(self.effective_tick_interval_ms());
         if self.armed {
             return;
         }
@@ -975,24 +1418,38 @@ impl Scheduler {
         }
     }
 
-    /// Start a recording now.
-    pub fn start(&mut self, schedule: &CaptureSchedule) -> R<RunningCapture> {
+    /// Start a recording now using the given launcher while preserving the
+    /// prior finished capture's `last_parts`, `last_boundaries`, and
+    /// `last_error` until this new capture finishes (unless launching itself
+    /// fails immediately, in which case `last_error` records the launch error
+    /// while still preserving prior `last_parts` and `last_boundaries`).
+    fn start_with_launcher<F>(
+        &mut self,
+        schedule: &CaptureSchedule,
+        launcher: F,
+    ) -> R<RunningCapture>
+    where
+        F: FnOnce(&CaptureSchedule) -> R<RunningCapture>,
+    {
         if !self.running.is_empty() {
             return Err("The recorder is already recording".to_owned());
         }
-        self.last_error = None;
-        self.last_parts.clear();
-        self.last_boundaries.clear();
-        match launch(schedule) {
+        match launcher(schedule) {
             Ok(capture) => {
                 self.running.push(capture.clone());
                 Ok(capture)
             }
             Err(reason) => {
+                self.has_runtime_results = true;
                 self.last_error = Some(reason.clone());
                 Err(reason)
             }
         }
+    }
+
+    /// Start a recording now.
+    pub fn start(&mut self, schedule: &CaptureSchedule) -> R<RunningCapture> {
+        self.start_with_launcher(schedule, launch)
     }
 
     /// Signal every running capture to stop and return cloned capture handles
@@ -1026,6 +1483,7 @@ impl Scheduler {
         }
         let summary = collect_capture_results(&newly_completed);
         if !newly_completed.is_empty() {
+            self.has_runtime_results = true;
             if summary.errors.is_empty() {
                 self.last_error = None;
             } else {
@@ -1086,7 +1544,7 @@ impl Scheduler {
             let registry = crate::engine_cli::runtime_settings().ok();
             let rules = registry
                 .as_ref()
-                .map(auto_split::SplitRules::from_registry)
+                .map(capture_splitter::SplitRules::from_registry)
                 .unwrap_or_default();
             let (limit, effective_yolo) =
                 resolve_split_metrics_queue_policy(capacity, yolo, &rules, registry.as_ref());
@@ -1097,15 +1555,19 @@ impl Scheduler {
         }
     }
 
-    /// Apply updated runtime settings (such as `capture_scheduler.episode_title`
-    /// and split metrics queue policy) immediately onto every running capture's
-    /// shared metrics timeline.
-    fn sync_runtime_settings(&self, registry: &disc_library::settings_registry::SettingsRegistry) {
+    /// Apply updated runtime settings (such as `capture_scheduler.episode_title`,
+    /// scheduler timing parameters, and split metrics queue policy) immediately
+    /// onto the scheduler and every running capture's shared metrics timeline.
+    fn sync_runtime_settings(
+        &mut self,
+        registry: &disc_library::settings_registry::SettingsRegistry,
+    ) {
+        self.timing = SchedulerTiming::from_registry(registry);
         if self.running.is_empty() {
             return;
         }
-        let settings_title = auto_split::episode_title(registry);
-        let rules = auto_split::SplitRules::from_registry(registry);
+        let settings_title = capture_splitter::episode_title(registry);
+        let rules = capture_splitter::SplitRules::from_registry(registry);
         for capture in &self.running {
             let (sched_cap, sched_yolo) = capture
                 .split_queue_override
@@ -1153,11 +1615,12 @@ impl Scheduler {
             .unwrap_or(0);
         let epoch_minute = epoch_secs / 60;
         let minute = (epoch_minute % MINUTES_PER_DAY as u64) as u32;
+        let signal_cooldown = self.timing.signal_cooldown_seconds;
         // Prune previous-minute markers so recurring schedules fire again on
         // subsequent days/weeks and memory stays bounded.
         self.fired.retain(|_, fired_at| *fired_at == epoch_minute);
         self.fired_signal.retain(|_, fired_at| {
-            epoch_secs >= *fired_at && epoch_secs.saturating_sub(*fired_at) < SIGNAL_COOLDOWN_SECONDS
+            epoch_secs >= *fired_at && epoch_secs.saturating_sub(*fired_at) < signal_cooldown
         });
         let mut fired = Vec::new();
         for schedule in store.due_at(minute) {
@@ -1181,9 +1644,11 @@ impl Scheduler {
             if !stands {
                 continue;
             }
-            if self.fired_signal.get(&schedule.id).is_some_and(|at| {
-                epoch_secs >= *at && epoch_secs.saturating_sub(*at) < SIGNAL_COOLDOWN_SECONDS
-            }) {
+            if signal_cooldown > 0
+                && self.fired_signal.get(&schedule.id).is_some_and(|at| {
+                    epoch_secs >= *at && epoch_secs.saturating_sub(*at) < signal_cooldown
+                })
+            {
                 continue;
             }
             self.fired_signal.insert(schedule.id.clone(), epoch_secs);
@@ -1207,12 +1672,12 @@ impl Scheduler {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let epoch_minute = epoch_secs / 60;
+        let signal_cooldown = self.timing.signal_cooldown_seconds;
         // Always prune stale fired markers as time advances, even while a
         // recording is running.
         self.fired.retain(|_, fired_at| *fired_at == epoch_minute);
         self.fired_signal.retain(|_, fired_at| {
-            epoch_secs >= *fired_at
-                && epoch_secs.saturating_sub(*fired_at) < SIGNAL_COOLDOWN_SECONDS
+            epoch_secs >= *fired_at && epoch_secs.saturating_sub(*fired_at) < signal_cooldown
         });
         let finishing: Vec<RunningCapture> = self
             .running
@@ -1240,14 +1705,26 @@ impl Scheduler {
     }
 
     /// Phase 2 of a scheduler tick: start any schedule due at `now` when the
-    /// recorder is free.
-    fn tick_start_due(&mut self, now: SystemTime) {
+    /// recorder is free, preserving prior capture results across starts.
+    fn tick_start_due_with_launcher<F>(&mut self, now: SystemTime, mut launcher: F)
+    where
+        F: FnMut(&CaptureSchedule) -> R<RunningCapture>,
+    {
         if !self.armed || !self.running.is_empty() {
             // The recorder is one resource: nothing else starts until this
             // recording is done.
             return;
         }
-        let store = ScheduleStore::load();
+        let store = match ScheduleStore::try_load() {
+            Ok(store) => store,
+            Err(err) => {
+                // Scoped failure: surface malformed or unreadable store error
+                // without disarming the scheduler or clobbering the file.
+                self.has_runtime_results = true;
+                self.last_error = Some(err);
+                return;
+            }
+        };
         let fired = self.collect_due(&store, now);
         let mut start_errors = Vec::new();
         for schedule in fired {
@@ -1256,7 +1733,7 @@ impl Scheduler {
                 // same tick yields to the recording that just started.
                 break;
             }
-            if let Err(reason) = self.start(&schedule) {
+            if let Err(reason) = self.start_with_launcher(&schedule, |s| launcher(s)) {
                 start_errors.push(format!(
                     "Scheduled start failed for {} ({}): {reason}",
                     schedule.name, schedule.id
@@ -1264,13 +1741,22 @@ impl Scheduler {
             }
         }
         if !start_errors.is_empty() {
+            self.has_runtime_results = true;
             self.last_error = Some(start_errors.join("; "));
         }
     }
 
+    fn tick_start_due(&mut self, now: SystemTime) {
+        self.tick_start_due_with_launcher(now, launch);
+    }
+
     /// Look at the clock, finalize expired or ended recordings with their
-    /// worker results preserved, and start what is due.
-    pub fn tick(&mut self, now: SystemTime) {
+    /// worker results preserved, and start what is due using `launcher`.
+    #[allow(dead_code)]
+    fn tick_with_launcher<F>(&mut self, now: SystemTime, launcher: F)
+    where
+        F: FnMut(&CaptureSchedule) -> R<RunningCapture>,
+    {
         if !self.armed {
             return;
         }
@@ -1281,7 +1767,14 @@ impl Scheduler {
         if !finishing.is_empty() {
             self.complete_captures(&finishing);
         }
-        self.tick_start_due(now);
+        self.tick_start_due_with_launcher(now, launcher);
+    }
+
+    /// Look at the clock, finalize expired or ended recordings with their
+    /// worker results preserved, and start what is due.
+    #[allow(dead_code)]
+    pub fn tick(&mut self, now: SystemTime) {
+        self.tick_with_launcher(now, launch);
     }
 }
 
@@ -1291,13 +1784,100 @@ fn scheduler() -> &'static Mutex<Scheduler> {
     SCHEDULER.get_or_init(|| Mutex::new(Scheduler::new()))
 }
 
+/// Persist a durable scheduler state snapshot outside the scheduler mutex.
+fn persist_snapshot_best_effort(snapshot: PersistedSchedulerState, lease_ttl_ms: u64) {
+    let _ = snapshot.save_to(&PersistedSchedulerState::default_path(), lease_ttl_ms);
+}
+
+/// Resume the scheduler automatically on startup of a long-lived host process
+/// (such as `--serve`) when durable state records `armed: true` and no other
+/// live process currently holds an unexpired runner lease.
+pub fn resume_if_armed() {
+    let persisted = match PersistedSchedulerState::try_load() {
+        Ok(state) => state,
+        Err(_) => return,
+    };
+    if !persisted.armed {
+        return;
+    }
+    let now_ms = now_epoch_ms();
+    if persisted.has_active_runner_lease(now_ms)
+        && persisted.owner_pid != Some(std::process::id())
+    {
+        return;
+    }
+    let timing = SchedulerTiming::current();
+    let snapshot = {
+        let Ok(mut held) = scheduler().lock() else {
+            return;
+        };
+        if held.armed() {
+            return;
+        }
+        held.timing = timing;
+        if held.fired.is_empty() {
+            held.fired = persisted.fired;
+        }
+        if !held.has_runtime_results {
+            held.last_parts = persisted.last_parts;
+            held.last_boundaries = persisted.last_boundaries;
+            held.last_error = persisted.last_error;
+            held.has_runtime_results = !held.last_parts.is_empty()
+                || !held.last_boundaries.is_empty()
+                || held.last_error.is_some();
+        }
+        held.arm_durable(persisted.tick_interval_ms);
+        held.snapshot_state(true, true)
+    };
+    persist_snapshot_best_effort(snapshot, timing.lease_ttl_ms);
+}
+
+/// Stop the in-process scheduler clock thread and any running captures on
+/// graceful process shutdown, releasing the active runner lease while
+/// preserving durable `armed` intent so the next served run can resume.
+pub fn shutdown() {
+    let (was_armed, was_persistent, timing, worker, captures) = {
+        let Ok(mut held) = scheduler().lock() else {
+            return;
+        };
+        let was_armed = held.armed();
+        let was_persistent = held.persist_state;
+        let timing = held.timing;
+        let (worker, captures) = held.begin_disarm();
+        (was_armed, was_persistent, timing, worker, captures)
+    };
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
+    for capture in &captures {
+        capture.join_worker();
+    }
+    let snapshot = {
+        let Ok(mut held) = scheduler().lock() else {
+            return;
+        };
+        if !captures.is_empty() {
+            held.complete_captures(&captures);
+        }
+        if was_persistent {
+            Some(held.snapshot_state(was_armed, false))
+        } else {
+            None
+        }
+    };
+    if let Some(snapshot) = snapshot {
+        persist_snapshot_best_effort(snapshot, timing.lease_ttl_ms);
+    }
+}
+
 /// Immediately propagate persisted runtime settings (including
-/// `capture_scheduler.episode_title` and live split queue policy) onto any
-/// currently running scheduled captures' metrics timelines.
+/// `capture_scheduler.episode_title`, timing parameters, and live split queue
+/// policy) onto the scheduler and any currently running scheduled captures'
+/// metrics timelines.
 pub(crate) fn sync_runtime_settings(
     registry: &disc_library::settings_registry::SettingsRegistry,
 ) {
-    if let Ok(held) = scheduler().lock() {
+    if let Ok(mut held) = scheduler().lock() {
         held.sync_runtime_settings(registry);
     }
 }
@@ -1308,22 +1888,37 @@ pub(crate) fn sync_runtime_settings(
 /// OUTSIDE the global `scheduler()` mutex, then atomically removed from
 /// `running` together with publishing its `last_parts`, `last_boundaries`,
 /// and `last_error`.
-fn run_scheduler(stop: Arc<StopSignal>, interval: Duration) {
+fn run_scheduler(stop: Arc<StopSignal>, initial_interval: Duration) {
+    let mut last_lease_renew = std::time::Instant::now()
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or_else(std::time::Instant::now);
     while !stop.is_stopped() {
         let now = SystemTime::now();
-        let finishing = {
+        let (finishing, mut persist_now, mut sleep_interval, mut lease_ttl_ms) = {
             match scheduler().lock() {
                 Ok(mut held) => {
                     if stop.is_stopped() {
                         break;
                     }
+                    let interval = Duration::from_millis(held.effective_tick_interval_ms());
+                    let ttl = held.timing.lease_ttl_ms;
                     let finishing = held.begin_tick_finish(now);
+                    let mut snap = None;
                     if finishing.is_empty() {
+                        let prev_fired_len = held.fired.len();
+                        let prev_err = held.last_error.clone();
                         held.tick_start_due(now);
+                        let changed = held.fired.len() != prev_fired_len
+                            || held.last_error != prev_err;
+                        let renew_due = last_lease_renew.elapsed()
+                            >= Duration::from_millis((ttl / 2).max(250));
+                        if held.persist_state && (changed || renew_due) {
+                            snap = Some(held.snapshot_state(true, true));
+                        }
                     }
-                    finishing
+                    (finishing, snap, interval, ttl)
                 }
-                Err(_) => Vec::new(),
+                Err(_) => (Vec::new(), None, initial_interval, disc_library::settings_registry::DEFAULT_LEASE_TTL_MS),
             }
         };
         if !finishing.is_empty() {
@@ -1335,9 +1930,18 @@ fn run_scheduler(stop: Arc<StopSignal>, interval: Duration) {
                 if !stop.is_stopped() {
                     held.tick_start_due(SystemTime::now());
                 }
+                sleep_interval = Duration::from_millis(held.effective_tick_interval_ms());
+                lease_ttl_ms = held.timing.lease_ttl_ms;
+                if held.persist_state {
+                    persist_now = Some(held.snapshot_state(held.armed(), held.armed()));
+                }
             }
         }
-        stop.wait_timeout(interval);
+        if let Some(snapshot) = persist_now {
+            persist_snapshot_best_effort(snapshot, lease_ttl_ms);
+            last_lease_renew = std::time::Instant::now();
+        }
+        stop.wait_timeout(sleep_interval);
     }
 }
 
@@ -1442,7 +2046,7 @@ fn drain_and_observe_split_metrics<F>(
     initial_episode_title: &mut Option<String>,
     mut on_boundary: F,
 ) where
-    F: FnMut(&auto_split::Boundary),
+    F: FnMut(&capture_splitter::Boundary),
 {
     let (queued, fallback_sample) = match control.lock() {
         Ok(mut held) => {
@@ -1554,7 +2158,11 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
     let registry = crate::engine_cli::runtime_settings().ok();
     let rules = registry
         .as_ref()
-        .map(auto_split::SplitRules::from_registry)
+        .map(capture_splitter::SplitRules::from_registry)
+        .unwrap_or_default();
+    let initial_timing = registry
+        .as_ref()
+        .map(SchedulerTiming::from_registry)
         .unwrap_or_default();
     let split = schedule.split && rules.enabled && schedule.can_split();
     let (queue_limit, queue_yolo) = resolve_split_metrics_queue_policy(
@@ -1563,7 +2171,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         &rules,
         registry.as_ref(),
     );
-    let initial_settings_title = registry.as_ref().and_then(auto_split::episode_title);
+    let initial_settings_title = registry.as_ref().and_then(capture_splitter::episode_title);
     let mut ctrl = LiveCaptureControl::default();
     ctrl.split_metrics_enabled = split;
     ctrl.split_metrics_queue_limit = queue_limit;
@@ -1573,7 +2181,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
     let initial_explicit_title = ctrl.active_episode_title();
     let control = Arc::new(Mutex::new(ctrl));
 
-    let boundaries = Arc::new(Mutex::new(Vec::<auto_split::Boundary>::new()));
+    let boundaries = Arc::new(Mutex::new(Vec::<capture_splitter::Boundary>::new()));
     let parts = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let worker_stop = stop.clone();
     let worker_state = state.clone();
@@ -1617,6 +2225,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         }
         let mut split_errors: Vec<String> = Vec::new();
         let mut poll_count: u32 = 0;
+        let mut active_timing = initial_timing;
 
         while !worker_stop.load(Ordering::Acquire) {
             if split {
@@ -1643,10 +2252,12 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
                     },
                 );
                 poll_count = poll_count.wrapping_add(1);
-                if poll_count % SETTINGS_REFRESH_POLLS == 0 {
+                let refresh_every = active_timing.settings_refresh_polls.max(1);
+                if poll_count % refresh_every == 0 {
                     if let Ok(fresh) = crate::engine_cli::runtime_settings() {
-                        let fresh_settings_title = auto_split::episode_title(&fresh);
-                        let fresh_rules = auto_split::SplitRules::from_registry(&fresh);
+                        active_timing = SchedulerTiming::from_registry(&fresh);
+                        let fresh_settings_title = capture_splitter::episode_title(&fresh);
+                        let fresh_rules = capture_splitter::SplitRules::from_registry(&fresh);
                         let (sched_cap, sched_yolo) = worker_queue_override
                             .lock()
                             .map(|held| *held)
@@ -1668,7 +2279,9 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
                     }
                 }
             }
-            std::thread::sleep(SPLIT_POLL_INTERVAL);
+            std::thread::sleep(Duration::from_millis(
+                active_timing.split_poll_interval_ms.max(1),
+            ));
         }
         let summary = handle.stop();
         let final_state = match summary {
@@ -1762,7 +2375,7 @@ fn resolve_live_episode_title(
 /// and write the title of each into the file.
 fn name_the_parts(
     summary: &CaptureSummary,
-    boundaries: &[auto_split::Boundary],
+    boundaries: &[capture_splitter::Boundary],
     rules: SplitRules,
     registry: &disc_library::settings_registry::SettingsRegistry,
     started_epoch_secs: u64,
@@ -1772,19 +2385,19 @@ fn name_the_parts(
     if boundaries.is_empty() {
         return Ok(vec![summary.output.clone()]);
     }
-    let mut segments = auto_split::plan(boundaries, summary.duration_ms, &rules);
+    let mut segments = capture_splitter::plan(boundaries, summary.duration_ms, &rules);
     if let (Some(first), Some(title)) = (segments.first_mut(), initial_episode_title) {
-        first.title = auto_split::segment_title(rules.unit, first.index, Some(title));
+        first.title = capture_splitter::segment_title(rules.unit, first.index, Some(title));
     }
-    let template = auto_split::naming_template(registry)?;
-    let (date, time) = auto_split::date_and_time(started_epoch_secs);
+    let template = capture_splitter::naming_template(registry)?;
+    let (date, time) = capture_splitter::date_and_time(started_epoch_secs);
     let scene = summary
         .output
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("capture")
         .to_owned();
-    auto_split::name_segments(
+    capture_splitter::name_segments(
         &summary.output,
         &segments,
         &template,
@@ -1831,7 +2444,7 @@ fn recording_name(schedule: &CaptureSchedule) -> String {
 #[allow(dead_code)]
 pub fn split_rules() -> SplitRules {
     crate::engine_cli::runtime_settings()
-        .map(|registry| auto_split::SplitRules::from_registry(&registry))
+        .map(|registry| capture_splitter::SplitRules::from_registry(&registry))
         .unwrap_or_default()
 }
 
@@ -1839,15 +2452,16 @@ pub fn split_rules() -> SplitRules {
 /// settings.
 pub fn naming_template() -> String {
     crate::engine_cli::runtime_settings()
-        .and_then(|registry| auto_split::naming_template(&registry))
+        .and_then(|registry| capture_splitter::naming_template(&registry))
         .map(|template| template.as_str().to_owned())
-        .unwrap_or_else(|_| auto_split::DEFAULT_NAMING_TEMPLATE.to_owned())
+        .unwrap_or_else(|_| capture_splitter::DEFAULT_NAMING_TEMPLATE.to_owned())
 }
 
 /// The fields each action of the operation accepts.
 pub fn allowed_fields(action: &str) -> &'static [&'static str] {
     match action {
-        "list" | "arm" | "disarm" | "status" | "stop" | "rules" => &["action"],
+        "list" | "disarm" | "status" | "stop" | "rules" => &["action"],
+        "arm" => &["action", "tick_interval_ms"],
         "due" => &["action", "minute"],
         "remove" | "enable" | "disable" => &["action", "id"],
         "start" => &["action", "id"],
@@ -1903,7 +2517,7 @@ pub fn operation(input: &Value) -> R<Value> {
         "remove" => remove(input),
         "enable" => set_enabled(input, true),
         "disable" => set_enabled(input, false),
-        "arm" => arm(),
+        "arm" => arm(input),
         "disarm" => disarm(),
         "status" => status(),
         "start" => start(input),
@@ -1923,7 +2537,7 @@ fn object(input: &Value) -> R<&Map<String, Value>> {
 
 /// The schedules the program holds.
 fn list() -> R<Value> {
-    let store = ScheduleStore::load();
+    let store = ScheduleStore::try_load()?;
     Ok(json!({
         "action": "list",
         "count": store.schedules.len(),
@@ -1931,9 +2545,8 @@ fn list() -> R<Value> {
     }))
 }
 
-/// Add a schedule.
+/// Add a schedule under a bounded expiring writer lease.
 fn add(input: &Value) -> R<Value> {
-    let mut store = ScheduleStore::load();
     let name = required_text(input, "name")?;
     let trigger = trigger_from_input(input)?
         .ok_or_else(|| "The schedule needs a trigger".to_owned())?;
@@ -1944,85 +2557,135 @@ fn add(input: &Value) -> R<Value> {
     let mode = optional_text(input, "mode")?.unwrap_or_else(|| "studio".to_owned());
     let measured = CaptureSchedule::engine_mode_for(&mode) == EngineMode::Studio;
     let split = optional_bool(input, "split")?.unwrap_or(measured);
-    let schedule = CaptureSchedule {
-        id: store.fresh_id(&name),
-        name,
-        enabled: true,
-        trigger,
-        duration_minutes,
-        folder: PathBuf::from(optional_text(input, "folder")?.unwrap_or_default()),
-        mode,
-        split,
-        episode_title: optional_text(input, "episode_title")?,
-        split_metrics_queue_capacity: optional_usize(input, "split_metrics_queue_capacity")?,
-        yolo: optional_bool(input, "yolo")?.unwrap_or(false),
-    };
-    if schedule.split && !schedule.can_split() {
-        return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
-    }
-    if let Some(clash) = find_conflict(&store, &schedule) {
-        return Err(format!(
-            "The schedule clashes with {}: {}",
-            clash.name, clash.reason
-        ));
-    }
-    store.schedules.push(schedule.clone());
-    store.save()?;
+    let folder = PathBuf::from(optional_text(input, "folder")?.unwrap_or_default());
+    let episode_title = optional_text(input, "episode_title")?;
+    let split_metrics_queue_capacity = optional_usize(input, "split_metrics_queue_capacity")?;
+    let yolo = optional_bool(input, "yolo")?.unwrap_or(false);
+    let lease_ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+
+    let schedule = ScheduleStore::mutate_with_lease(
+        &ScheduleStore::default_path(),
+        lease_ttl_ms,
+        |store| {
+            let schedule = CaptureSchedule {
+                id: store.fresh_id(&name),
+                name,
+                enabled: true,
+                trigger,
+                duration_minutes,
+                folder,
+                mode,
+                split,
+                episode_title,
+                split_metrics_queue_capacity,
+                yolo,
+            };
+            if schedule.split && !schedule.can_split() {
+                return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
+            }
+            if let Some(clash) = find_conflict(store, &schedule) {
+                return Err(format!(
+                    "The schedule clashes with {}: {}",
+                    clash.name, clash.reason
+                ));
+            }
+            store.schedules.push(schedule.clone());
+            Ok(schedule)
+        },
+    )?;
     Ok(json!({ "action": "add", "schedule": schedule.to_value() }))
 }
 
-/// Change a schedule.
+/// Change a schedule under a bounded expiring writer lease.
 fn update(input: &Value) -> R<Value> {
-    let mut store = ScheduleStore::load();
     let id = required_text(input, "id")?;
-    let position = store
-        .schedules
-        .iter()
-        .position(|s| s.id == id)
-        .ok_or_else(|| format!("There is no schedule called {id}"))?;
-    let mut schedule = store.schedules[position].clone();
-    if let Some(name) = optional_text(input, "name")? {
-        schedule.name = name;
-    }
-    if let Some(trigger) = trigger_from_input(input)? {
-        schedule.trigger = trigger;
-    }
-    if input.get("duration_minutes").is_some() {
-        schedule.duration_minutes = optional_minutes(input)?;
-    }
-    if let Some(folder) = optional_text(input, "folder")? {
-        schedule.folder = folder.into();
-    }
-    if let Some(mode) = optional_text(input, "mode")? {
-        schedule.mode = mode;
-    }
-    if input.get("split").is_some() {
-        schedule.split = optional_bool(input, "split")?.unwrap_or(false);
-    }
+    let new_name = optional_text(input, "name")?;
+    let new_trigger = trigger_from_input(input)?;
+    let duration_updated = input.get("duration_minutes").is_some();
+    let new_duration = if duration_updated {
+        optional_minutes(input)?
+    } else {
+        None
+    };
+    let new_folder = optional_text(input, "folder")?;
+    let new_mode = optional_text(input, "mode")?;
+    let split_updated = input.get("split").is_some();
+    let new_split = if split_updated {
+        optional_bool(input, "split")?.unwrap_or(false)
+    } else {
+        false
+    };
     let episode_title_updated = input.get("episode_title").is_some();
-    if episode_title_updated {
-        schedule.episode_title = optional_text(input, "episode_title")?;
-    }
-    let queue_policy_updated =
-        input.get("split_metrics_queue_capacity").is_some() || input.get("yolo").is_some();
-    if input.get("split_metrics_queue_capacity").is_some() {
-        schedule.split_metrics_queue_capacity =
-            optional_usize(input, "split_metrics_queue_capacity")?;
-    }
-    if input.get("yolo").is_some() {
-        schedule.yolo = optional_bool(input, "yolo")?.unwrap_or(false);
-    }
-    if schedule.split && !schedule.can_split() {
-        return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
-    }
-    if let Some(clash) = find_conflict(&store, &schedule) {
-        return Err(format!(
-            "The schedule clashes with {}: {}",
-            clash.name, clash.reason
-        ));
-    }
-    store.schedules[position] = schedule.clone();
-    store.save()?;
+    let new_episode_title = if episode_title_updated {
+        optional_text(input, "episode_title")?
+    } else {
+        None
+    };
+    let capacity_updated = input.get("split_metrics_queue_capacity").is_some();
+    let new_capacity = if capacity_updated {
+        optional_usize(input, "split_metrics_queue_capacity")?
+    } else {
+        None
+    };
+    let yolo_updated = input.get("yolo").is_some();
+    let new_yolo = if yolo_updated {
+        optional_bool(input, "yolo")?.unwrap_or(false)
+    } else {
+        false
+    };
+    let queue_policy_updated = capacity_updated || yolo_updated;
+    let lease_ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+
+    let schedule = ScheduleStore::mutate_with_lease(
+        &ScheduleStore::default_path(),
+        lease_ttl_ms,
+        |store| {
+            let position = store
+                .schedules
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or_else(|| format!("There is no schedule called {id}"))?;
+            let mut schedule = store.schedules[position].clone();
+            if let Some(name) = new_name {
+                schedule.name = name;
+            }
+            if let Some(trigger) = new_trigger {
+                schedule.trigger = trigger;
+            }
+            if duration_updated {
+                schedule.duration_minutes = new_duration;
+            }
+            if let Some(folder) = new_folder {
+                schedule.folder = folder.into();
+            }
+            if let Some(mode) = new_mode {
+                schedule.mode = mode;
+            }
+            if split_updated {
+                schedule.split = new_split;
+            }
+            if episode_title_updated {
+                schedule.episode_title = new_episode_title;
+            }
+            if capacity_updated {
+                schedule.split_metrics_queue_capacity = new_capacity;
+            }
+            if yolo_updated {
+                schedule.yolo = new_yolo;
+            }
+            if schedule.split && !schedule.can_split() {
+                return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
+            }
+            if let Some(clash) = find_conflict(store, &schedule) {
+                return Err(format!(
+                    "The schedule clashes with {}: {}",
+                    clash.name, clash.reason
+                ));
+            }
+            store.schedules[position] = schedule.clone();
+            Ok(schedule)
+        },
+    )?;
     if episode_title_updated || queue_policy_updated {
         if let Ok(held) = scheduler().lock() {
             if episode_title_updated {
@@ -2040,17 +2703,22 @@ fn update(input: &Value) -> R<Value> {
     Ok(json!({ "action": "update", "schedule": schedule.to_value() }))
 }
 
-/// Remove a schedule.
+/// Remove a schedule under a bounded expiring writer lease.
 fn remove(input: &Value) -> R<Value> {
-    let mut store = ScheduleStore::load();
     let id = required_text(input, "id")?;
-    let position = store
-        .schedules
-        .iter()
-        .position(|s| s.id == id)
-        .ok_or_else(|| format!("There is no schedule called {id}"))?;
-    let removed = store.schedules.remove(position);
-    store.save()?;
+    let lease_ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+    let removed = ScheduleStore::mutate_with_lease(
+        &ScheduleStore::default_path(),
+        lease_ttl_ms,
+        |store| {
+            let position = store
+                .schedules
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or_else(|| format!("There is no schedule called {id}"))?;
+            Ok(store.schedules.remove(position))
+        },
+    )?;
     Ok(json!({
         "action": "remove",
         "id": removed.id,
@@ -2059,47 +2727,87 @@ fn remove(input: &Value) -> R<Value> {
     }))
 }
 
-/// Turn a schedule on or off.
+/// Turn a schedule on or off under a bounded expiring writer lease.
 fn set_enabled(input: &Value, enabled: bool) -> R<Value> {
-    let mut store = ScheduleStore::load();
     let id = required_text(input, "id")?;
-    let position = store
-        .schedules
-        .iter()
-        .position(|s| s.id == id)
-        .ok_or_else(|| format!("There is no schedule called {id}"))?;
-    store.schedules[position].enabled = enabled;
-    let schedule = store.schedules[position].clone();
-    store.save()?;
+    let lease_ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+    let schedule = ScheduleStore::mutate_with_lease(
+        &ScheduleStore::default_path(),
+        lease_ttl_ms,
+        |store| {
+            let position = store
+                .schedules
+                .iter()
+                .position(|s| s.id == id)
+                .ok_or_else(|| format!("There is no schedule called {id}"))?;
+            store.schedules[position].enabled = enabled;
+            Ok(store.schedules[position].clone())
+        },
+    )?;
     Ok(json!({
         "action": if enabled { "enable" } else { "disable" },
         "schedule": schedule.to_value(),
     }))
 }
 
-/// Arm the scheduler.
-fn arm() -> R<Value> {
-    let mut held = scheduler()
-        .lock()
-        .map_err(|_| "The scheduler is busy".to_owned())?;
-    held.arm();
-    Ok(json!({ "action": "arm", "armed": true }))
+/// Arm the scheduler, persisting durable armed intent and expiring runner
+/// ownership so long-lived served hosts resume automatically on restart and
+/// status reports truthful cadence and continuation ownership.
+fn arm(input: &Value) -> R<Value> {
+    let tick_override_ms = optional_positive_u64(input, "tick_interval_ms")?;
+    let timing = SchedulerTiming::current();
+    let persisted_prior = PersistedSchedulerState::try_load()?;
+    let (snapshot, cadence_ms) = {
+        let mut held = scheduler()
+            .lock()
+            .map_err(|_| "The scheduler is busy".to_owned())?;
+        if held.fired.is_empty() {
+            held.fired = persisted_prior.fired;
+        }
+        if !held.has_runtime_results
+            && (!persisted_prior.last_parts.is_empty()
+                || !persisted_prior.last_boundaries.is_empty()
+                || persisted_prior.last_error.is_some())
+        {
+            held.last_parts = persisted_prior.last_parts;
+            held.last_boundaries = persisted_prior.last_boundaries;
+            held.last_error = persisted_prior.last_error;
+            held.has_runtime_results = true;
+        }
+        held.arm_durable(tick_override_ms);
+        let cadence_ms = held.effective_tick_interval_ms();
+        let snapshot = held.snapshot_state(true, true);
+        (snapshot, cadence_ms)
+    };
+    snapshot.save_to(&PersistedSchedulerState::default_path(), timing.lease_ttl_ms)?;
+    Ok(json!({
+        "action": "arm",
+        "armed": true,
+        "persisted_armed": true,
+        "cadence_ms": cadence_ms,
+        "owner_pid": snapshot.owner_pid,
+        "lease_expires_epoch_ms": snapshot.lease_expires_epoch_ms,
+        "lease_ttl_ms": timing.lease_ttl_ms,
+    }))
 }
 
 /// Disarm the scheduler, join its clock worker and any running capture
-/// workers outside the mutex, and preserve and deliver the final capture
-/// results (`parts`, `boundaries`, `last_parts`, `last_boundaries`, and
-/// `last_error`).
+/// workers outside the mutex, persist durable disarmed state and finalized
+/// results, and deliver `parts`, `boundaries`, `last_parts`,
+/// `last_boundaries`, and `last_error`.
 ///
 /// The mutex guard is released BEFORE joining threads so a clock worker
 /// blocked on `scheduler().lock()` can acquire the lock, observe its stop
 /// signal, and exit cleanly without deadlocking.
 fn disarm() -> R<Value> {
-    let (worker, captures) = {
+    let (worker, captures, was_persistent, lease_ttl_ms) = {
         let mut held = scheduler()
             .lock()
             .map_err(|_| "The scheduler is busy".to_owned())?;
-        held.begin_disarm()
+        let was_persistent = held.persist_state;
+        let ttl = held.timing.lease_ttl_ms;
+        let (worker, captures) = held.begin_disarm();
+        (worker, captures, was_persistent, ttl)
     };
     if let Some(worker) = worker {
         let _ = worker.join();
@@ -2108,13 +2816,21 @@ fn disarm() -> R<Value> {
         capture.join_worker();
     }
     let summary = collect_capture_results(&captures);
-    let (last_parts, last_boundaries, last_error) = {
+    let (last_parts, last_boundaries, last_error, snapshot_to_save) = {
         let mut held = scheduler()
             .lock()
             .map_err(|_| "The scheduler is busy".to_owned())?;
         if !captures.is_empty() {
             held.complete_captures(&captures);
         }
+        held.persist_state = false;
+        let should_persist =
+            was_persistent || PersistedSchedulerState::default_path().exists();
+        let snap = if should_persist {
+            Some(held.snapshot_state(false, false))
+        } else {
+            None
+        };
         (
             held.last_parts
                 .iter()
@@ -2122,11 +2838,15 @@ fn disarm() -> R<Value> {
                 .collect::<Vec<String>>(),
             held.last_boundaries
                 .iter()
-                .map(auto_split::Boundary::to_value)
+                .map(capture_splitter::Boundary::to_value)
                 .collect::<Vec<Value>>(),
             held.last_error.clone(),
+            snap,
         )
     };
+    if let Some(snapshot) = snapshot_to_save {
+        snapshot.save_to(&PersistedSchedulerState::default_path(), lease_ttl_ms)?;
+    }
     let parts_json: Vec<String> = summary
         .parts
         .iter()
@@ -2135,11 +2855,12 @@ fn disarm() -> R<Value> {
     let boundaries_json: Vec<Value> = summary
         .boundaries
         .iter()
-        .map(auto_split::Boundary::to_value)
+        .map(capture_splitter::Boundary::to_value)
         .collect();
     Ok(json!({
         "action": "disarm",
         "armed": false,
+        "persisted_armed": false,
         "stopped": summary.stopped,
         "parts": parts_json,
         "boundaries": boundaries_json,
@@ -2151,11 +2872,24 @@ fn disarm() -> R<Value> {
 
 /// What the scheduler is doing.
 fn status() -> R<Value> {
-    let store = ScheduleStore::load();
+    let store = ScheduleStore::try_load()?;
+    let persisted = PersistedSchedulerState::try_load()?;
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let rules = registry
+        .as_ref()
+        .map(capture_splitter::SplitRules::from_registry)
+        .unwrap_or_default();
+    let timing = registry
+        .as_ref()
+        .map(SchedulerTiming::from_registry)
+        .unwrap_or_default();
+    let (queue_limit, queue_yolo) =
+        resolve_split_metrics_queue_policy(None, false, &rules, registry.as_ref());
     let held = scheduler()
         .lock()
         .map_err(|_| "The scheduler is busy".to_owned())?;
     let minute = now_minute();
+    let now_ms = now_epoch_ms();
     let due = store
         .due_at(minute)
         .into_iter()
@@ -2183,7 +2917,7 @@ fn status() -> R<Value> {
             let boundaries: Vec<Value> = capture
                 .boundaries()
                 .iter()
-                .map(auto_split::Boundary::to_value)
+                .map(capture_splitter::Boundary::to_value)
                 .collect();
             json!({
                 "schedule_id": capture.schedule_id,
@@ -2197,32 +2931,73 @@ fn status() -> R<Value> {
             })
         })
         .collect::<Vec<_>>();
-    let last_parts: Vec<String> = held
-        .last_parts
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    let last_boundaries: Vec<Value> = held
-        .last_boundaries
-        .iter()
-        .map(auto_split::Boundary::to_value)
-        .collect();
-    let last_error = held.last_error.clone().or_else(|| {
-        held.running.iter().find_map(|capture| match capture.state() {
-            CaptureState::Failed(reason) => Some(reason),
-            _ => None,
-        })
+    let use_runtime = held.has_runtime_results
+        || !held.last_parts.is_empty()
+        || !held.last_boundaries.is_empty()
+        || held.last_error.is_some();
+    let last_parts: Vec<String> = if use_runtime {
+        held.last_parts
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        persisted
+            .last_parts
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    };
+    let last_boundaries: Vec<Value> = if use_runtime {
+        held.last_boundaries
+            .iter()
+            .map(capture_splitter::Boundary::to_value)
+            .collect()
+    } else {
+        persisted
+            .last_boundaries
+            .iter()
+            .map(capture_splitter::Boundary::to_value)
+            .collect()
+    };
+    let running_error = held.running.iter().find_map(|capture| match capture.state() {
+        CaptureState::Failed(reason) => Some(reason),
+        _ => None,
     });
-    let registry = crate::engine_cli::runtime_settings().ok();
-    let rules = registry
-        .as_ref()
-        .map(auto_split::SplitRules::from_registry)
-        .unwrap_or_default();
-    let (queue_limit, queue_yolo) =
-        resolve_split_metrics_queue_policy(None, false, &rules, registry.as_ref());
+    let last_error = running_error.or_else(|| {
+        if use_runtime {
+            held.last_error.clone()
+        } else {
+            persisted.last_error.clone()
+        }
+    });
+    let in_process_armed = held.armed();
+    let active_runner_lease_valid = persisted.has_active_runner_lease(now_ms);
+    let continuation_active = in_process_armed || active_runner_lease_valid;
+    let cadence_ms = if in_process_armed {
+        held.effective_tick_interval_ms()
+    } else {
+        persisted.tick_interval_ms.unwrap_or(timing.tick_interval_ms)
+    };
     Ok(json!({
         "action": "status",
-        "armed": held.armed(),
+        "armed": in_process_armed,
+        "persisted_armed": persisted.armed,
+        "continuation_active": continuation_active,
+        "cadence_ms": cadence_ms,
+        "active_runner_pid": if in_process_armed {
+            Some(std::process::id())
+        } else if active_runner_lease_valid {
+            persisted.owner_pid
+        } else {
+            None
+        },
+        "lease_expires_epoch_ms": if active_runner_lease_valid {
+            persisted.lease_expires_epoch_ms
+        } else {
+            None
+        },
+        "lease_ttl_ms": timing.lease_ttl_ms,
+        "timing": timing.to_value(),
         "count": store.schedules.len(),
         "enabled": store.schedules.iter().filter(|s| s.enabled).count(),
         "minute_of_day": minute,
@@ -2240,7 +3015,7 @@ fn status() -> R<Value> {
 /// Start a scheduled recording now.
 fn start(input: &Value) -> R<Value> {
     let id = required_text(input, "id")?;
-    let store = ScheduleStore::load();
+    let store = ScheduleStore::try_load()?;
     let schedule = store
         .find(&id)
         .ok_or_else(|| format!("There is no schedule called {id}"))?
@@ -2273,10 +3048,25 @@ fn stop() -> R<Value> {
         capture.join_worker();
     }
     let summary = collect_capture_results(&captures);
-    if !captures.is_empty() {
+    let persist = if !captures.is_empty() {
         if let Ok(mut held) = scheduler().lock() {
             held.complete_captures(&captures);
+            if held.persist_state || PersistedSchedulerState::default_path().exists() {
+                Some((
+                    held.snapshot_state(held.armed(), held.armed()),
+                    held.timing.lease_ttl_ms,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some((snapshot, ttl_ms)) = persist {
+        persist_snapshot_best_effort(snapshot, ttl_ms);
     }
     if !summary.errors.is_empty() {
         return Err(summary.errors.join("; "));
@@ -2289,7 +3079,7 @@ fn stop() -> R<Value> {
     let boundaries_json: Vec<Value> = summary
         .boundaries
         .iter()
-        .map(auto_split::Boundary::to_value)
+        .map(capture_splitter::Boundary::to_value)
         .collect();
     Ok(json!({
         "action": "stop",
@@ -2299,24 +3089,34 @@ fn stop() -> R<Value> {
     }))
 }
 
-/// The rules the automatic split runs on.
+/// The rules the automatic split and scheduler run on.
 fn rules() -> R<Value> {
     let registry = crate::engine_cli::runtime_settings().ok();
     let rules = registry
         .as_ref()
-        .map(auto_split::SplitRules::from_registry)
+        .map(capture_splitter::SplitRules::from_registry)
+        .unwrap_or_default();
+    let timing = registry
+        .as_ref()
+        .map(SchedulerTiming::from_registry)
         .unwrap_or_default();
     let (queue_limit, queue_yolo) =
         resolve_split_metrics_queue_policy(None, false, &rules, registry.as_ref());
     let mut shown = rules.to_value();
     shown["naming_template"] = json!(naming_template());
-    shown["episode_title"] = json!(registry.as_ref().and_then(auto_split::episode_title));
+    shown["episode_title"] = json!(registry.as_ref().and_then(capture_splitter::episode_title));
     shown["split_metrics_queue_uncapped"] =
         json!(matches!(queue_limit, SplitMetricsQueueLimit::Uncapped));
     shown["yolo"] = json!(queue_yolo);
+    shown["tick_interval_ms"] = json!(timing.tick_interval_ms);
+    shown["split_poll_interval_ms"] = json!(timing.split_poll_interval_ms);
+    shown["settings_refresh_polls"] = json!(timing.settings_refresh_polls);
+    shown["signal_cooldown_seconds"] = json!(timing.signal_cooldown_seconds);
+    shown["lease_ttl_ms"] = json!(timing.lease_ttl_ms);
     Ok(json!({
         "action": "rules",
         "rules": shown,
+        "timing": timing.to_value(),
         "units": SplitUnit::all()
             .iter()
             .map(|unit| unit.as_str())
@@ -2337,7 +3137,7 @@ fn due(input: &Value) -> R<Value> {
         }
         None => now_minute(),
     };
-    let store = ScheduleStore::load();
+    let store = ScheduleStore::try_load()?;
     let due = store
         .due_at(minute)
         .into_iter()
@@ -2392,6 +3192,28 @@ fn optional_bool(input: &Value, field: &str) -> R<Option<bool>> {
         None => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(format!("The capture scheduler field {field} must be true or false")),
+    }
+}
+
+/// An optional positive whole number (`>= 1`) with no artificial upper cap
+/// (`null` leaves it unset).
+fn optional_positive_u64(input: &Value, field: &str) -> R<Option<u64>> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let value = number.as_u64().ok_or_else(|| {
+                format!("The capture scheduler field {field} must be a positive whole number")
+            })?;
+            if value == 0 {
+                return Err(format!(
+                    "The capture scheduler field {field} must be at least 1"
+                ));
+            }
+            Ok(Some(value))
+        }
+        Some(_) => Err(format!(
+            "The capture scheduler field {field} must be a positive whole number"
+        )),
     }
 }
 
@@ -2547,7 +3369,13 @@ pub fn format_operation_lines(response: &Value) -> Vec<String> {
                 response["name"].as_str().unwrap_or("")
             ));
         }
-        "arm" => lines.push("The scheduler is armed".to_owned()),
+        "arm" => {
+            if let Some(cadence) = response["cadence_ms"].as_u64() {
+                lines.push(format!("The scheduler is armed (cadence: {cadence} ms)"));
+            } else {
+                lines.push("The scheduler is armed".to_owned());
+            }
+        }
         "disarm" => {
             lines.push("The scheduler is disarmed".to_owned());
             let stopped = response["stopped"].as_u64().unwrap_or(0);
@@ -2576,9 +3404,14 @@ pub fn format_operation_lines(response: &Value) -> Vec<String> {
         }
         "status" => {
             lines.push(format!(
-                "Scheduler armed: {}",
-                response["armed"].as_bool().unwrap_or(false)
+                "Scheduler armed: {} (persisted: {}, continuation active: {})",
+                response["armed"].as_bool().unwrap_or(false),
+                response["persisted_armed"].as_bool().unwrap_or(false),
+                response["continuation_active"].as_bool().unwrap_or(false),
             ));
+            if let Some(cadence) = response["cadence_ms"].as_u64() {
+                lines.push(format!("Cadence: {cadence} ms"));
+            }
             lines.push(format!(
                 "Schedules held: {} ({} taking part)",
                 response["count"].as_u64().unwrap_or(0),
@@ -2806,7 +3639,7 @@ mod tests {
         let mut store = ScheduleStore::default();
         store.schedules.push(schedule("news", at(1_200), Some(60)));
         store.save_to(&path).expect("the schedules are written");
-        let read = ScheduleStore::load_from(&path);
+        let read = ScheduleStore::try_load_from(&path).expect("the schedules read");
         assert_eq!(read.schedules.len(), 1);
         assert_eq!(read.schedules[0].id, "news");
         assert_eq!(read.schedules[0].trigger, at(1_200));
@@ -2955,6 +3788,8 @@ mod tests {
 
     #[test]
     fn disarm_releases_scheduler_mutex_before_joining_worker_without_deadlock() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-disarm-deadlock");
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             for _ in 0..40 {
@@ -3003,7 +3838,7 @@ mod tests {
         }
         // Two consecutive real scene-transition frame pairs measured by analyze_frame.
         let a1 = analyze_frame(&transition, Some(&dark), None);
-        assert!(a1.motion_energy <= auto_split::MAX_MOTION_ENERGY);
+        assert!(a1.motion_energy <= capture_splitter::MAX_MOTION_ENERGY);
         assert!(splitter
             .observe(&SplitTick {
                 at_ms: 2_000,
@@ -3014,7 +3849,7 @@ mod tests {
             .is_none());
 
         let a2 = analyze_frame(&bright, Some(&transition), None);
-        assert!(a2.motion_energy <= auto_split::MAX_MOTION_ENERGY);
+        assert!(a2.motion_energy <= capture_splitter::MAX_MOTION_ENERGY);
         let boundary = splitter
             .observe(&SplitTick {
                 at_ms: 2_100,
@@ -3023,7 +3858,7 @@ mod tests {
                 episode_title: None,
             })
             .expect("real analyze_frame scene transition must trigger LiveSplitter");
-        assert_eq!(boundary.kind, auto_split::BoundaryKind::SceneChange);
+        assert_eq!(boundary.kind, capture_splitter::BoundaryKind::SceneChange);
     }
 
     #[test]
@@ -3113,12 +3948,12 @@ mod tests {
             let analysis = analyze_frame(cur, prev.as_ref(), None);
             if let Some(saved) = anchor.take() {
                 let anchor_motion = mean_channel_motion(cur, &saved);
-                if anchor_motion >= auto_split::SCENE_FLOOR {
+                if anchor_motion >= capture_splitter::SCENE_FLOOR {
                     analysis.motion_energy.max(anchor_motion)
                 } else {
                     anchor_motion
                 }
-            } else if analysis.motion_energy >= auto_split::SCENE_FLOOR {
+            } else if analysis.motion_energy >= capture_splitter::SCENE_FLOOR {
                 *anchor = prev.clone();
                 analysis.motion_energy
             } else {
@@ -3185,7 +4020,7 @@ mod tests {
                 episode_title: None,
             })
             .expect("real hard scene cut (dark -> bright -> bright) must trigger split");
-        assert_eq!(boundary.kind, auto_split::BoundaryKind::SceneChange);
+        assert_eq!(boundary.kind, capture_splitter::BoundaryKind::SceneChange);
         assert_eq!(boundary.at_ms, 2_000);
     }
 
@@ -3208,9 +4043,9 @@ mod tests {
             chapters_sidecar: None,
             warnings: Vec::new(),
         };
-        let boundaries = vec![auto_split::Boundary {
+        let boundaries = vec![capture_splitter::Boundary {
             at_ms: 5_000,
-            kind: auto_split::BoundaryKind::SceneChange,
+            kind: capture_splitter::BoundaryKind::SceneChange,
             title: None,
             pre_roll_ms: 0,
             post_roll_ms: 0,
@@ -3537,12 +4372,12 @@ mod tests {
             vec![
                 (
                     2_000,
-                    auto_split::BoundaryKind::Episode,
+                    capture_splitter::BoundaryKind::Episode,
                     Some("Show S01E02".to_owned()),
                 ),
                 (
                     4_000,
-                    auto_split::BoundaryKind::Episode,
+                    capture_splitter::BoundaryKind::Episode,
                     Some("Show S01E03".to_owned()),
                 ),
             ],
@@ -3569,7 +4404,7 @@ mod tests {
 
         let mut ctrl = LiveCaptureControl::default();
         ctrl.split_metrics_enabled = true;
-        ctrl.set_split_settings_episode_title(auto_split::episode_title(&reg));
+        ctrl.set_split_settings_episode_title(capture_splitter::episode_title(&reg));
         let control = Arc::new(Mutex::new(ctrl));
 
         let mut sched = Scheduler::new();
@@ -3637,7 +4472,7 @@ mod tests {
             split_points,
             vec![(
                 2_100,
-                auto_split::BoundaryKind::Episode,
+                capture_splitter::BoundaryKind::Episode,
                 Some("Settings Ep 2".to_owned()),
             )],
             "live settings episode_title update must split at exact metrics-timeline pts_ms"
@@ -3709,7 +4544,7 @@ mod tests {
         );
 
         assert_eq!(boundaries.len(), 1);
-        assert_eq!(boundaries[0].kind, auto_split::BoundaryKind::Episode);
+        assert_eq!(boundaries[0].kind, capture_splitter::BoundaryKind::Episode);
         assert_eq!(boundaries[0].at_ms, 1_800);
         assert_eq!(boundaries[0].title.as_deref(), Some("Seeded Ep 2"));
     }
@@ -3721,12 +4556,12 @@ mod tests {
         duration_minutes: Option<u32>,
         finalize_delay: Duration,
         written_parts: Vec<PathBuf>,
-        written_boundaries: Vec<auto_split::Boundary>,
+        written_boundaries: Vec<capture_splitter::Boundary>,
         final_state: CaptureState,
     ) -> RunningCapture {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(CaptureState::Recording));
-        let boundaries = Arc::new(Mutex::new(Vec::<auto_split::Boundary>::new()));
+        let boundaries = Arc::new(Mutex::new(Vec::<capture_splitter::Boundary>::new()));
         let parts = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
 
         let worker_stop = stop.clone();
@@ -3774,9 +4609,9 @@ mod tests {
         let _data = crate::overrides::TestDataDir::new("sched-expiry-parts");
         let part1 = PathBuf::from("/tmp/test-capture/Show-1.mp4");
         let part2 = PathBuf::from("/tmp/test-capture/Show-2.mp4");
-        let boundary = auto_split::Boundary {
+        let boundary = capture_splitter::Boundary {
             at_ms: 30_000,
-            kind: auto_split::BoundaryKind::Episode,
+            kind: capture_splitter::BoundaryKind::Episode,
             title: Some("Show Ep 2".to_owned()),
             pre_roll_ms: 250,
             post_roll_ms: 250,
@@ -3863,9 +4698,9 @@ mod tests {
 
         // 1. Disarm while a capture is running and finalizes cleanly with parts.
         let part1 = PathBuf::from("/tmp/test-capture/Disarm-1.mp4");
-        let boundary = auto_split::Boundary {
+        let boundary = capture_splitter::Boundary {
             at_ms: 12_000,
-            kind: auto_split::BoundaryKind::Silence,
+            kind: capture_splitter::BoundaryKind::Silence,
             title: None,
             pre_roll_ms: 100,
             post_roll_ms: 100,
@@ -3955,9 +4790,9 @@ mod tests {
         let _ = disarm();
 
         let part = PathBuf::from("/tmp/test-capture/Atomic-Expiry-1.mp4");
-        let boundary = auto_split::Boundary {
+        let boundary = capture_splitter::Boundary {
             at_ms: 5_000,
-            kind: auto_split::BoundaryKind::SceneChange,
+            kind: capture_splitter::BoundaryKind::SceneChange,
             title: None,
             pre_roll_ms: 200,
             post_roll_ms: 200,
@@ -4017,5 +4852,478 @@ mod tests {
             json!([part.to_string_lossy()]),
             "idle disarm preserves finalized duration-expiry parts"
         );
+    }
+
+    #[test]
+    fn consecutive_due_captures_preserve_expired_results_while_next_capture_runs() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-consecutive-due");
+
+        // Capture A runs at minute 600 for 1 minute; Capture B is due right at minute 601.
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("first-show", at(600), Some(1)));
+        store.schedules.push(schedule("second-show", at(601), Some(1)));
+        store.save().expect("store saved");
+
+        let base_day_secs = 20_000u64 * 86_400;
+        let first_start_secs = base_day_secs + 600 * 60;
+        let second_start_secs = base_day_secs + 601 * 60;
+
+        let first_part1 = PathBuf::from("/tmp/test-capture/First-1.mp4");
+        let first_part2 = PathBuf::from("/tmp/test-capture/First-2.mp4");
+        let first_boundary = capture_splitter::Boundary {
+            at_ms: 25_000,
+            kind: capture_splitter::BoundaryKind::Episode,
+            title: Some("First Ep 2".to_owned()),
+            pre_roll_ms: 200,
+            post_roll_ms: 200,
+        };
+        let second_part1 = PathBuf::from("/tmp/test-capture/Second-1.mp4");
+        let second_boundary = capture_splitter::Boundary {
+            at_ms: 40_000,
+            kind: capture_splitter::BoundaryKind::Silence,
+            title: None,
+            pre_roll_ms: 150,
+            post_roll_ms: 150,
+        };
+
+        let first_capture = spawn_async_test_capture(
+            "first-show",
+            "First Show",
+            first_start_secs,
+            Some(1),
+            Duration::from_millis(30),
+            vec![first_part1.clone(), first_part2.clone()],
+            vec![first_boundary.clone()],
+            CaptureState::Finished,
+        );
+
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        sched.running.push(first_capture);
+
+        // Tick at minute 601: first-show expires AND second-show is immediately due.
+        let second_part_for_launch = second_part1.clone();
+        let second_boundary_for_launch = second_boundary.clone();
+        let mut launched_ids = Vec::new();
+        sched.tick_with_launcher(
+            UNIX_EPOCH + Duration::from_secs(second_start_secs),
+            |s| {
+                launched_ids.push(s.id.clone());
+                Ok(spawn_async_test_capture(
+                    &s.id,
+                    &s.name,
+                    second_start_secs,
+                    s.duration_minutes,
+                    Duration::from_millis(30),
+                    vec![second_part_for_launch.clone()],
+                    vec![second_boundary_for_launch.clone()],
+                    CaptureState::Finished,
+                ))
+            },
+        );
+
+        assert_eq!(launched_ids, vec!["second-show".to_owned()]);
+        assert_eq!(sched.running().len(), 1);
+        assert_eq!(sched.running()[0].schedule_id, "second-show");
+        // Critical regression check: starting second-show MUST NOT clear first-show's results.
+        assert_eq!(sched.last_error, None);
+        assert_eq!(
+            sched.last_parts,
+            vec![first_part1.clone(), first_part2.clone()],
+            "expired capture's last_parts must remain preserved while the next due capture runs"
+        );
+        assert_eq!(
+            sched.last_boundaries,
+            vec![first_boundary.clone()],
+            "expired capture's last_boundaries must remain preserved while the next due capture runs"
+        );
+
+        // Once second-show expires at minute 602, last_parts and last_boundaries update atomically.
+        sched.tick_with_launcher(
+            UNIX_EPOCH + Duration::from_secs(second_start_secs + 60),
+            |_| panic!("no third schedule is due at minute 602"),
+        );
+        assert!(sched.running().is_empty());
+        assert_eq!(sched.last_error, None);
+        assert_eq!(sched.last_parts, vec![second_part1]);
+        assert_eq!(sched.last_boundaries, vec![second_boundary]);
+    }
+
+    #[test]
+    fn consecutive_due_captures_preserve_expired_error_until_next_capture_finishes() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-consecutive-err");
+
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("first-err", at(610), Some(1)));
+        store.schedules.push(schedule("second-ok", at(611), Some(1)));
+        store.save().expect("store saved");
+
+        let base_day_secs = 20_000u64 * 86_400;
+        let first_start_secs = base_day_secs + 610 * 60;
+        let second_start_secs = base_day_secs + 611 * 60;
+        let err_msg = "Expected split part 2 missing on disk".to_owned();
+        let second_part = PathBuf::from("/tmp/test-capture/Second-OK-1.mp4");
+
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        sched.running.push(spawn_async_test_capture(
+            "first-err",
+            "First Err",
+            first_start_secs,
+            Some(1),
+            Duration::from_millis(20),
+            Vec::new(),
+            Vec::new(),
+            CaptureState::Failed(err_msg.clone()),
+        ));
+
+        let part_clone = second_part.clone();
+        sched.tick_with_launcher(
+            UNIX_EPOCH + Duration::from_secs(second_start_secs),
+            |s| {
+                Ok(spawn_async_test_capture(
+                    &s.id,
+                    &s.name,
+                    second_start_secs,
+                    s.duration_minutes,
+                    Duration::from_millis(20),
+                    vec![part_clone.clone()],
+                    Vec::new(),
+                    CaptureState::Finished,
+                ))
+            },
+        );
+
+        assert_eq!(sched.running().len(), 1);
+        assert_eq!(sched.running()[0].schedule_id, "second-ok");
+        assert_eq!(
+            sched.last_error.as_deref(),
+            Some(err_msg.as_str()),
+            "expired capture's last_error must remain visible while the next due capture runs"
+        );
+
+        // Once second-ok finishes cleanly, last_error clears and last_parts updates.
+        sched.tick_with_launcher(
+            UNIX_EPOCH + Duration::from_secs(second_start_secs + 60),
+            |_| panic!("no schedule due at 612"),
+        );
+        assert!(sched.running().is_empty());
+        assert_eq!(sched.last_error, None);
+        assert_eq!(sched.last_parts, vec![second_part]);
+    }
+
+    #[test]
+    fn consecutive_due_capture_start_failure_preserves_prior_parts_and_records_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-consecutive-start-fail");
+
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("first-ok", at(620), Some(1)));
+        store.schedules.push(schedule("second-blocked", at(621), Some(1)));
+        store.save().expect("store saved");
+
+        let base_day_secs = 20_000u64 * 86_400;
+        let first_start_secs = base_day_secs + 620 * 60;
+        let second_start_secs = base_day_secs + 621 * 60;
+        let first_part = PathBuf::from("/tmp/test-capture/First-Preserved-1.mp4");
+        let first_boundary = capture_splitter::Boundary {
+            at_ms: 15_000,
+            kind: capture_splitter::BoundaryKind::SceneChange,
+            title: None,
+            pre_roll_ms: 100,
+            post_roll_ms: 100,
+        };
+
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        sched.running.push(spawn_async_test_capture(
+            "first-ok",
+            "First OK",
+            first_start_secs,
+            Some(1),
+            Duration::from_millis(20),
+            vec![first_part.clone()],
+            vec![first_boundary.clone()],
+            CaptureState::Finished,
+        ));
+
+        sched.tick_with_launcher(
+            UNIX_EPOCH + Duration::from_secs(second_start_secs),
+            |_| Err("Could not create blocked output folder".to_owned()),
+        );
+
+        assert!(sched.running().is_empty());
+        assert!(sched.armed());
+        assert_eq!(
+            sched.last_parts,
+            vec![first_part],
+            "failed start of next due schedule must not erase prior finished capture's last_parts"
+        );
+        assert_eq!(
+            sched.last_boundaries,
+            vec![first_boundary],
+            "failed start of next due schedule must not erase prior finished capture's last_boundaries"
+        );
+        let err = sched
+            .last_error
+            .as_deref()
+            .expect("launch failure must be recorded in last_error");
+        assert!(
+            err.contains("second-blocked") && err.contains("Could not create blocked output folder"),
+            "unexpected last_error: {err}"
+        );
+    }
+
+    #[test]
+    fn run_scheduler_consecutive_due_capture_preserves_expired_results_in_status() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("sched-bg-consecutive");
+        let _ = disarm();
+
+        // Add a due every-1-minute schedule pointing to a blocked file path so
+        // `run_scheduler` immediately executes `tick_start_due` -> `start()` right
+        // after `complete_captures(&finishing)` even on a headless host.
+        let blocked_folder = data.path.join("blocked-next");
+        std::fs::write(&blocked_folder, b"not-a-dir").unwrap();
+        let mut store = ScheduleStore::default();
+        let mut next_due = schedule(
+            "due-next",
+            ScheduleTrigger::Every {
+                every_minutes: 1,
+                from_minute: 0,
+            },
+            Some(1),
+        );
+        next_due.folder = blocked_folder;
+        store.schedules.push(next_due);
+        store.save().expect("store saved");
+
+        let part = PathBuf::from("/tmp/test-capture/BG-Expired-1.mp4");
+        let boundary = capture_splitter::Boundary {
+            at_ms: 8_000,
+            kind: capture_splitter::BoundaryKind::Silence,
+            title: None,
+            pre_roll_ms: 100,
+            post_roll_ms: 100,
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        {
+            let mut held = scheduler().lock().expect("scheduler lock");
+            held.last_error = None;
+            held.last_parts.clear();
+            held.last_boundaries.clear();
+            held.fired.clear();
+            held.running.push(spawn_async_test_capture(
+                "bg-expired",
+                "BG Expired",
+                now_secs.saturating_sub(61),
+                Some(1),
+                Duration::from_millis(40),
+                vec![part.clone()],
+                vec![boundary],
+                CaptureState::Finished,
+            ));
+            held.arm_with_interval(Duration::from_millis(10));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let st = loop {
+            let st = status().expect("status succeeds");
+            if st["running"].as_array().unwrap().is_empty()
+                && st["last_error"].as_str().is_some_and(|e| e.contains("due-next"))
+            {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run_scheduler did not finish expired capture and attempt due-next: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // Even though `tick_start_due` immediately ran `start()` for `due-next`,
+        // `bg-expired`'s finalized `last_parts` and `last_boundaries` are preserved!
+        assert_eq!(st["last_parts"], json!([part.to_string_lossy()]));
+        assert_eq!(st["last_boundaries"].as_array().unwrap().len(), 1);
+        assert!(st["last_error"].as_str().unwrap().contains("due-next"));
+
+        let _ = disarm();
+    }
+
+    #[test]
+    fn malformed_schedule_store_returns_error_without_overwriting_file() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("sched-malformed-store");
+        let store_path = data.path.join(STORE_FILE);
+        let corrupt = "{ not valid json !!!";
+        std::fs::write(&store_path, corrupt).expect("corrupt store written");
+
+        // Direct load, list, add, and due must all fail truthfully.
+        let load_err = ScheduleStore::try_load_from(&store_path)
+            .expect_err("malformed store must not silently return empty");
+        assert!(load_err.contains("Could not parse schedule store"), "{load_err}");
+
+        let list_err = operation(&json!({"action": "list"}))
+            .expect_err("list must fail on malformed schedule store");
+        assert!(list_err.contains("Could not parse schedule store"), "{list_err}");
+
+        let add_err = operation(&json!({
+            "action": "add",
+            "name": "Must Not Clobber",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 30
+        }))
+        .expect_err("add must fail rather than overwriting malformed schedule store");
+        assert!(add_err.contains("Could not parse schedule store"), "{add_err}");
+
+        // The malformed file on disk must remain untouched.
+        assert_eq!(
+            std::fs::read_to_string(&store_path).unwrap(),
+            corrupt,
+            "malformed schedule store must not be overwritten"
+        );
+
+        // Unrelated operations (`rules`) still succeed (scoped failure isolation).
+        let rules_res = operation(&json!({"action": "rules"}))
+            .expect("rules must remain available when schedule store is malformed");
+        assert_eq!(rules_res["action"], json!("rules"));
+
+        // An armed scheduler tick records the store error without disarming.
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        sched.tick(UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 600 * 60));
+        assert!(sched.armed(), "malformed store must not disarm scheduler");
+        assert!(
+            sched
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Could not parse schedule store")),
+            "tick must surface store parse error in last_error: {:?}",
+            sched.last_error
+        );
+    }
+
+    #[test]
+    fn writer_lease_blocks_unexpired_conflict_and_reclaims_expired_lease() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("sched-writer-lease");
+        let store_path = data.path.join(STORE_FILE);
+        let lease_path = StoreWriterLease::lease_path_for(&store_path);
+
+        // 1. An active unexpired lease held by another process blocks concurrent acquisition.
+        let unexpired = WriterLeaseRecord {
+            pid: 999_999,
+            token: 42,
+            acquired_epoch_ms: now_epoch_ms(),
+            expires_epoch_ms: now_epoch_ms().saturating_add(60_000),
+        };
+        std::fs::write(&lease_path, serde_json::to_vec(&unexpired).unwrap()).unwrap();
+        let err = StoreWriterLease::acquire(&store_path, 50)
+            .expect_err("unexpired writer lease must block overlapping writer");
+        assert!(
+            err.contains("999999") && err.contains("writer lease"),
+            "unexpected lease contention error: {err}"
+        );
+
+        // 2. An expired lease is reclaimed cleanly and removed on drop.
+        let expired = WriterLeaseRecord {
+            pid: 999_999,
+            token: 43,
+            acquired_epoch_ms: 1,
+            expires_epoch_ms: 2,
+        };
+        std::fs::write(&lease_path, serde_json::to_vec(&expired).unwrap()).unwrap();
+        {
+            let _lease = StoreWriterLease::acquire(&store_path, 5_000)
+                .expect("expired lease must be reclaimed");
+            assert!(lease_path.exists());
+        }
+        assert!(
+            !lease_path.exists(),
+            "writer lease file must be released on drop"
+        );
+    }
+
+    #[test]
+    fn durable_scheduler_state_persists_armed_intent_cadence_and_resumes() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-durable-resume");
+        let _ = disarm();
+
+        // 1. Arm with an explicit cadence override and verify durable state is persisted.
+        let armed = operation(&json!({
+            "action": "arm",
+            "tick_interval_ms": 125
+        }))
+        .expect("arm with custom cadence succeeds");
+        assert_eq!(armed["armed"], json!(true));
+        assert_eq!(armed["persisted_armed"], json!(true));
+        assert_eq!(armed["cadence_ms"], json!(125));
+        assert!(armed["owner_pid"].as_u64().is_some());
+        assert!(armed["lease_expires_epoch_ms"].as_u64().is_some());
+
+        let persisted = PersistedSchedulerState::try_load().expect("persisted state reads");
+        assert!(persisted.armed);
+        assert_eq!(persisted.tick_interval_ms, Some(125));
+        assert_eq!(persisted.owner_pid, Some(std::process::id()));
+
+        // 2. Graceful shutdown stops the worker and releases the active runner
+        //    lease while preserving `armed: true` for the next startup.
+        shutdown();
+        let after_shutdown = PersistedSchedulerState::try_load().expect("persisted state reads");
+        assert!(after_shutdown.armed, "shutdown must preserve durable armed intent");
+        assert_eq!(after_shutdown.owner_pid, None, "shutdown must release runner lease");
+        assert_eq!(after_shutdown.lease_expires_epoch_ms, None);
+
+        // Status truthfully reports in-process armed=false, persisted_armed=true, continuation_active=false.
+        let st_down = status().expect("status succeeds after shutdown");
+        assert_eq!(st_down["armed"], json!(false));
+        assert_eq!(st_down["persisted_armed"], json!(true));
+        assert_eq!(st_down["continuation_active"], json!(false));
+        assert_eq!(st_down["cadence_ms"], json!(125));
+
+        // 3. `resume_if_armed()` restores the armed runner and cadence automatically.
+        resume_if_armed();
+        let st_resumed = status().expect("status succeeds after resume");
+        assert_eq!(st_resumed["armed"], json!(true));
+        assert_eq!(st_resumed["persisted_armed"], json!(true));
+        assert_eq!(st_resumed["continuation_active"], json!(true));
+        assert_eq!(st_resumed["cadence_ms"], json!(125));
+
+        // 4. Explicit disarm clears durable armed intent too.
+        let disarmed = disarm().expect("disarm succeeds");
+        assert_eq!(disarmed["armed"], json!(false));
+        assert_eq!(disarmed["persisted_armed"], json!(false));
+        let after_disarm = PersistedSchedulerState::try_load().expect("persisted state reads");
+        assert!(!after_disarm.armed);
+    }
+
+    #[test]
+    fn scheduler_timing_parameters_read_uncapped_values_from_registry() {
+        use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+
+        let mut reg = SettingsRegistry::new();
+        reg.set("capture_scheduler.tick_interval_ms", SettingValue::Int(2_500), Origin::UserOverride)
+            .unwrap();
+        reg.set("capture_scheduler.split_poll_interval_ms", SettingValue::Int(75), Origin::UserOverride)
+            .unwrap();
+        reg.set("capture_scheduler.settings_refresh_polls", SettingValue::Int(25), Origin::UserOverride)
+            .unwrap();
+        reg.set("capture_scheduler.signal_cooldown_seconds", SettingValue::Int(300), Origin::UserOverride)
+            .unwrap();
+        reg.set("capture_scheduler.lease_ttl_ms", SettingValue::Int(45_000), Origin::UserOverride)
+            .unwrap();
+
+        let timing = SchedulerTiming::from_registry(&reg);
+        assert_eq!(timing.tick_interval_ms, 2_500);
+        assert_eq!(timing.split_poll_interval_ms, 75);
+        assert_eq!(timing.settings_refresh_polls, 25);
+        assert_eq!(timing.signal_cooldown_seconds, 300);
+        assert_eq!(timing.lease_ttl_ms, 45_000);
     }
 }
