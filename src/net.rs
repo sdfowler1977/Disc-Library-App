@@ -507,6 +507,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"
@@ -638,6 +639,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["output"] = json!({"type":"string"});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
+            "farbfeld_sequence" => {
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
             }
             "cineon_sequence_export" => {
