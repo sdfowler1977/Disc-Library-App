@@ -2275,6 +2275,22 @@ impl App {
         c.txt(edit_x, bottom - 46, edit_w, &note, 13, false, AMBER);
     }
 
+    const HOTKEY_OPERATION_LABELS: &[&str] = &[
+        "Switch scene",
+        "Toggle mute",
+        "Flush replay",
+        "Toggle record",
+        "Toggle stream",
+        "Run macro",
+        "Pause record",
+        "Mute source",
+        "Unmute source",
+        "Push to talk",
+        "End push talk",
+        "Add chapter marker",
+        "Split recording",
+    ];
+
     fn draw_hotkey_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
         self.hits.clear();
         for p in c.data() {
@@ -2340,20 +2356,7 @@ impl App {
         self.btn(c, x + 352, t + 96, 170, 28, "hk:focus_cycle", focus_label, 0);
 
         if self.hk_tab == 0 {
-            let op_names = [
-                "Switch scene",
-                "Toggle mute",
-                "Flush replay",
-                "Toggle record",
-                "Toggle stream",
-                "Run macro",
-                "Pause record",
-                "Mute source",
-                "Unmute source",
-                "Push to talk",
-                "End push talk",
-            ];
-            let op_label = op_names[self.hk_op_idx % op_names.len()];
+            let op_label = Self::HOTKEY_OPERATION_LABELS[self.hk_op_idx];
             c.txt(x, t + 132, half, "Key stroke", 12, true, WHITE);
             let stroke = self.hk_stroke.clone();
             self.studio_field(
@@ -2379,7 +2382,7 @@ impl App {
                 "hk:edit:target",
                 self.hk_editing == "target",
                 &target,
-                "Scene, macro, or source",
+                "Scene, macro, source or label",
             );
             self.btn(c, x, t + 186, 144, 28, "hk:add_binding", "Add binding", 1);
             let mname = self.hk_macro_name.clone();
@@ -3572,7 +3575,7 @@ impl App {
     fn current_hotkey_operation(&self) -> R<crate::hotkey_macros::Operation> {
         use crate::hotkey_macros::Operation;
         let target = self.hk_target.trim().to_owned();
-        Ok(match self.hk_op_idx % 11 {
+        Ok(match self.hk_op_idx {
             0 => {
                 if target.is_empty() {
                     return Err("Enter a target scene name.".into());
@@ -3609,13 +3612,16 @@ impl App {
                     Some(target)
                 },
             },
-            _ => Operation::PushToTalkEnd {
+            10 => Operation::PushToTalkEnd {
                 source: if target.is_empty() {
                     None
                 } else {
                     Some(target)
                 },
             },
+            11 => Operation::AddChapterMarker { label: target },
+            12 => Operation::SplitRecording,
+            _ => return Err("Choose a hotkey operation.".into()),
         })
     }
 
@@ -3785,7 +3791,7 @@ impl App {
                 };
             }
             "op_cycle" => {
-                self.hk_op_idx = (self.hk_op_idx + 1) % 11;
+                self.hk_op_idx = (self.hk_op_idx + 1) % Self::HOTKEY_OPERATION_LABELS.len();
             }
             "rule_kind_cycle" => {
                 self.hk_rule_kind_idx = (self.hk_rule_kind_idx + 1) % 5;

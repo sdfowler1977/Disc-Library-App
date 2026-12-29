@@ -9260,6 +9260,60 @@ audio_mute track=3 mute=true
     }
 
     #[test]
+    fn gui_hotkey_editor_saves_every_catalog_action_in_bindings_and_macros() {
+        use crate::hotkey_macros::Operation;
+        use std::collections::BTreeSet;
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-hotkey-catalog");
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capture_page").unwrap();
+        app.action("cap_hk_open").unwrap();
+        app.hk_suppress_source = false;
+        // Give Run macro a valid target before building the sequence.
+        app.hk_macro_name = "Intro".into();
+        app.action("hk:add_macro_step").unwrap();
+        app.hk_target = "Intro".into();
+        app.hk_macro_name = "Sequence".into();
+        let first = app.hk_op_idx;
+        let catalog = Operation::catalog();
+        for i in 1..=catalog.len() {
+            app.hk_stroke = format!("control+f{i}");
+            app.action("hk:add_binding").unwrap();
+            app.action("hk:add_macro_step").unwrap();
+            if let Operation::AddChapterMarker { label } = app.current_hotkey_operation().unwrap() {
+                assert_eq!(label, "Intro");
+                if let Ok(path) = std::env::var("DISC_TEST_HOTKEY_GUI_PNG") {
+                    let mut canvas = Canvas::new(1200, 750);
+                    app.draw(&mut canvas);
+                    canvas.save_snapshot(&path, "Hotkeys and macros");
+                }
+            }
+            app.action("hk:op_cycle").unwrap();
+        }
+        assert_eq!(app.hk_op_idx, first);
+        app.action("hk:save").unwrap();
+        app.hk_profile = Default::default();
+        app.action("hk:load").unwrap();
+        let bindings = &app.hk_profile.bindings;
+        let steps = &app
+            .hk_profile
+            .macros
+            .iter()
+            .find(|m| m.name == "Sequence")
+            .unwrap()
+            .steps;
+        assert_eq!(bindings.len(), catalog.len());
+        assert_eq!(steps.len(), catalog.len());
+        let mut kinds = BTreeSet::new();
+        for (binding, step) in bindings.iter().zip(steps) {
+            assert_eq!(binding.operation, step.operation);
+            kinds.insert(binding.operation.name());
+        }
+        assert_eq!(kinds, catalog.iter().map(Operation::name).collect());
+    }
+
+    #[test]
     fn gui_repeated_push_to_talk_hotkey_restores_original_mute_state() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("gui-ptt-repeated-starts");
