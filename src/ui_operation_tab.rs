@@ -23050,6 +23050,32 @@ mod operation_tests {
     }
 
     #[test]
+    fn frame_interpolation_settings_ui_preserves_min_int_and_bounded_float_rules() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("min-int-and-bounded-float-ui");
+        let mut app = App::new(start(true));
+
+        // Rule::MinInt setting accepts floor and uncapped large values, clamps dec at floor,
+        // and rejects values below floor.
+        app.action("cfg:set:ad_breaks.repeat_ms:500").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        app.action("cfg:dec:ad_breaks.repeat_ms").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        app.action("cfg:set:ad_breaks.repeat_ms:600000").unwrap();
+        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 600_000);
+        assert!(app.action("cfg:set:ad_breaks.repeat_ms:499").is_err());
+
+        // Rule::BoundedFloat setting stays clamped at both ends and rejects out-of-range edits.
+        app.action("cfg:set:frame_interpolation.crf:0").unwrap();
+        app.action("cfg:dec:frame_interpolation.crf").unwrap();
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 0.0);
+        app.action("cfg:set:frame_interpolation.crf:51").unwrap();
+        app.action("cfg:inc:frame_interpolation.crf").unwrap();
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert!(app.action("cfg:set:frame_interpolation.crf:52").is_err());
+    }
+
+    #[test]
     fn time_remap_panel_uses_live_defaults_and_explicit_edits() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("remap-panel");

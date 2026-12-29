@@ -686,3 +686,256 @@ fn crf_and_audio_bit_depth_validation_is_unified_across_settings_cli_rpc_and_eng
     assert_eq!(ok["video_frames"], json!(FRAMES * 2));
     assert!(rpc_out.exists());
 }
+
+#[test]
+fn reverse_time_remap_with_motion_preserves_frame_pair_order_in_yuv_and_rgb() {
+    use disc_library::time_remap::{Colour, Picture};
+    use media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+    use media_pipeline::types::MediaTags;
+
+    let work = Work::new("reverse-motion-pair-order");
+
+    // Opposing motion across the two halves of the clip: frames 0..=3 move right
+    // (+10 px/frame) while frames 4..=7 move left (-10 px/frame). During reverse
+    // playback, descending frame pairs would receive the opposite half's motion
+    // field if pair estimation order diverged from pair_index insertion order.
+    let yuv_centers = [32.0_f64, 42.0, 52.0, 62.0, 62.0, 52.0, 42.0, 32.0];
+    let make_rgb8_blob = |w: usize, h: usize, cx: f64, sigma: f64| -> Vec<u8> {
+        let cy = h as f64 * 0.5;
+        (0..h)
+            .flat_map(|row| {
+                (0..w).map(move |col| {
+                    let dx = col as f64 + 0.5 - cx;
+                    let dy = row as f64 + 0.5 - cy;
+                    let value = (255.0 * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp())
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    [value, value, value]
+                })
+            })
+            .flatten()
+            .collect()
+    };
+
+    // 1. YUV motion-rendering branch: real H.264/AAC MP4.
+    let yuv_frames: Vec<Vec<u8>> = yuv_centers
+        .iter()
+        .map(|&cx| make_rgb8_blob(WIDTH, HEIGHT, cx, 10.0))
+        .collect();
+    let yuv_reversed_frames: Vec<Vec<u8>> = yuv_frames.iter().rev().cloned().collect();
+    let audio_frames =
+        (yuv_frames.len() as f64 / FPS.0 as f64 * SAMPLE_RATE as f64).ceil() as usize;
+
+    let yuv_src = work.file("opposing-yuv.mp4");
+    footage::write(&yuv_src, &synth_clip(yuv_frames, audio_frames), 1200).unwrap();
+    let yuv_rev_src = work.file("opposing-yuv-reversed.mp4");
+    footage::write(&yuv_rev_src, &synth_clip(yuv_reversed_frames, audio_frames), 1200).unwrap();
+
+    let yuv_reverse_motion = work.file("yuv-reverse-motion.mp4");
+    let yuv_rev_receipt = work.cli(
+        "time_remap",
+        json!({
+            "source": yuv_src,
+            "output": yuv_reverse_motion,
+            "speed": 2.0,
+            "direction": "reverse",
+            "interpolation": "motion",
+            "refinements": 6,
+            "search_radius": 12,
+            "window_radius": 5
+        }),
+    );
+    assert_eq!(yuv_rev_receipt["video_frames"], json!(yuv_centers.len() * 2));
+    assert!(
+        yuv_rev_receipt["execution"]["motion_compute_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "YUV reverse motion must run optical flow: {yuv_rev_receipt}"
+    );
+
+    let yuv_forward_ref = work.file("yuv-forward-ref-motion.mp4");
+    let yuv_fwd_receipt = work.cli(
+        "time_remap",
+        json!({
+            "source": yuv_rev_src,
+            "output": yuv_forward_ref,
+            "speed": 2.0,
+            "direction": "forward",
+            "interpolation": "motion",
+            "refinements": 6,
+            "search_radius": 12,
+            "window_radius": 5
+        }),
+    );
+    assert_eq!(yuv_fwd_receipt["video_frames"], json!(yuv_centers.len() * 2));
+
+    let yuv_reverse_blend = work.file("yuv-reverse-blend.mp4");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": yuv_src,
+            "output": yuv_reverse_blend,
+            "speed": 2.0,
+            "direction": "reverse",
+            "interpolation": "blend"
+        }),
+    );
+
+    let dec_yuv_rev = footage::read(&yuv_reverse_motion).unwrap();
+    let dec_yuv_fwd = footage::read(&yuv_forward_ref).unwrap();
+    let dec_yuv_blend = footage::read(&yuv_reverse_blend).unwrap();
+    assert_eq!(dec_yuv_rev.frames.len(), yuv_centers.len() * 2);
+    assert_eq!(dec_yuv_fwd.frames.len(), yuv_centers.len() * 2);
+    assert!(!dec_yuv_rev.audio.is_empty(), "YUV reverse motion must preserve audio");
+
+    // On every moving synthesized odd frame, reverse motion must match forward motion
+    // on the reversed clip closely (not tear apart from opposite-half flow) and differ
+    // from plain blending.
+    let yuv_keyframe_noise = mean_difference(&dec_yuv_rev.frames[0], &dec_yuv_fwd.frames[0]);
+    for idx in [1usize, 3, 5, 9, 11, 13] {
+        let rev_vs_fwd = mean_difference(&dec_yuv_rev.frames[idx], &dec_yuv_fwd.frames[idx]);
+        let rev_vs_blend = mean_difference(&dec_yuv_rev.frames[idx], &dec_yuv_blend.frames[idx]);
+        assert!(
+            rev_vs_fwd <= yuv_keyframe_noise * 4.0 + 2.5,
+            "YUV reverse motion frame {idx} diverged from forward-on-reversed reference: \
+             diff={rev_vs_fwd:.3} (keyframe noise={yuv_keyframe_noise:.3}, vs blend={rev_vs_blend:.3})"
+        );
+        assert!(
+            rev_vs_blend > 0.25,
+            "YUV reverse motion frame {idx} did not differ from blend (diff={rev_vs_blend:.3})"
+        );
+    }
+
+    // 2. RGB motion-rendering branch: real 16-bit RGBA (b64a) QuickTime MOV.
+    let rgb_w = 96usize;
+    let rgb_h = 64usize;
+    let rgb_centers = [20.0_f64, 28.0, 36.0, 44.0, 44.0, 36.0, 28.0, 20.0];
+    let make_rgba16_blob = |cx: f64, alpha_base: u16| -> Picture {
+        let cy = rgb_h as f64 * 0.5;
+        let sigma = 7.0;
+        let mut pixels = Vec::with_capacity(rgb_w * rgb_h);
+        let mut alpha = Vec::with_capacity(rgb_w * rgb_h);
+        for row in 0..rgb_h {
+            for col in 0..rgb_w {
+                let dx = col as f64 + 0.5 - cx;
+                let dy = row as f64 + 0.5 - cy;
+                let v = (65535.0 * (-(dx * dx + dy * dy) / (2.0 * sigma * sigma)).exp())
+                    .round()
+                    .clamp(0.0, 65535.0) as u16;
+                pixels.push(Colour::new(v, v, v));
+                alpha.push(alpha_base.saturating_add(v / 4));
+            }
+        }
+        Picture::with_alpha(rgb_w as u32, rgb_h as u32, pixels, Some(alpha)).unwrap()
+    };
+
+    let write_b64a_mov = |path: &PathBuf, pics: &[Picture]| {
+        let mut writer =
+            Mp4Writer::create(path, rgb_w as u32, rgb_h as u32, 25, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_picture_rate(25, 1).unwrap();
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for pic in pics {
+            writer
+                .write_video_sample(&footage::pack_b64a(pic), true)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    };
+
+    let rgb_pics: Vec<Picture> = rgb_centers
+        .iter()
+        .enumerate()
+        .map(|(i, &cx)| make_rgba16_blob(cx, 20_000 + (i as u16) * 2_000))
+        .collect();
+    let rgb_rev_pics: Vec<Picture> = rgb_pics.iter().rev().cloned().collect();
+
+    let rgb_src = work.file("opposing-rgb.mov");
+    write_b64a_mov(&rgb_src, &rgb_pics);
+    let rgb_rev_src = work.file("opposing-rgb-reversed.mov");
+    write_b64a_mov(&rgb_rev_src, &rgb_rev_pics);
+
+    let rgb_reverse_motion = work.file("rgb-reverse-motion.mov");
+    let rgb_rev_receipt = work.cli(
+        "time_remap",
+        json!({
+            "source": rgb_src,
+            "output": rgb_reverse_motion,
+            "speed": 2.0,
+            "direction": "reverse",
+            "interpolation": "motion",
+            "refinements": 6,
+            "search_radius": 10,
+            "window_radius": 4
+        }),
+    );
+    assert_eq!(rgb_rev_receipt["video_frames"], json!(rgb_centers.len() * 2));
+    assert!(
+        rgb_rev_receipt["execution"]["motion_compute_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "RGB reverse motion must run optical flow: {rgb_rev_receipt}"
+    );
+
+    let rgb_forward_ref = work.file("rgb-forward-ref-motion.mov");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": rgb_rev_src,
+            "output": rgb_forward_ref,
+            "speed": 2.0,
+            "direction": "forward",
+            "interpolation": "motion",
+            "refinements": 6,
+            "search_radius": 10,
+            "window_radius": 4
+        }),
+    );
+
+    let rgb_reverse_blend = work.file("rgb-reverse-blend.mov");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": rgb_src,
+            "output": rgb_reverse_blend,
+            "speed": 2.0,
+            "direction": "reverse",
+            "interpolation": "blend"
+        }),
+    );
+
+    let dec_rgb_rev = footage::read_precision(&rgb_reverse_motion).unwrap();
+    let dec_rgb_fwd = footage::read_precision(&rgb_forward_ref).unwrap();
+    let dec_rgb_blend = footage::read_precision(&rgb_reverse_blend).unwrap();
+    assert!(dec_rgb_rev.has_alpha, "RGB reverse motion must preserve 16-bit alpha");
+    assert_eq!(dec_rgb_rev.bit_depth, 16);
+    assert_eq!(dec_rgb_rev.frames.len(), rgb_centers.len() * 2);
+    assert_eq!(dec_rgb_fwd.frames.len(), rgb_centers.len() * 2);
+
+    // Lossless 16-bit RGBA reverse motion must match forward-on-reversed frame for frame.
+    for idx in 0..dec_rgb_rev.frames.len() {
+        match (&dec_rgb_rev.frames[idx], &dec_rgb_fwd.frames[idx]) {
+            (footage::PrecisionFrame::Rgb16(rev), footage::PrecisionFrame::Rgb16(fwd)) => {
+                assert_eq!(
+                    rev, fwd,
+                    "RGB reverse motion frame {idx} did not match forward-on-reversed reference"
+                );
+            }
+            _ => panic!("expected Rgb16 frames at index {idx}"),
+        }
+    }
+    for idx in [1usize, 3, 5, 9, 11, 13] {
+        match (&dec_rgb_rev.frames[idx], &dec_rgb_blend.frames[idx]) {
+            (footage::PrecisionFrame::Rgb16(rev), footage::PrecisionFrame::Rgb16(blend)) => {
+                assert_ne!(
+                    rev, blend,
+                    "RGB reverse motion frame {idx} unexpectedly matched plain blend"
+                );
+            }
+            _ => panic!("expected Rgb16 frames at index {idx}"),
+        }
+    }
+}

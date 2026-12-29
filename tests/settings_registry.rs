@@ -2820,3 +2820,56 @@ fn frame_interpolation_crf_and_audio_bit_depth_share_engine_validation() {
     let bad_doc = r#"{"mode":"standard","overrides":{"frame_interpolation.audio_bit_depth":8}}"#;
     assert!(SettingsRegistry::from_json(bad_doc).is_err());
 }
+
+#[test]
+fn min_int_and_bounded_float_rules_both_enforce_their_bounds() {
+    let mut registry = SettingsRegistry::new();
+
+    // Master's Rule::MinInt enforces lower floors without artificial upper ceilings.
+    let repeat_desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.repeat_ms")
+        .expect("ad_breaks.repeat_ms descriptor");
+    assert_eq!(repeat_desc.rule, Rule::MinInt { min: 500 });
+    for accepted in [500i64, 2500, 60_000, 3_600_000] {
+        registry
+            .set_user("ad_breaks.repeat_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.repeat_ms must accept {accepted}: {e}"));
+        assert_eq!(registry.get_int("ad_breaks.repeat_ms").unwrap(), accepted);
+    }
+    assert!(
+        registry
+            .set_user("ad_breaks.repeat_ms", SettingValue::Int(499))
+            .is_err(),
+        "ad_breaks.repeat_ms must reject values below its MinInt floor"
+    );
+
+    // Lane's Rule::BoundedFloat enforces finite bounds on codec CRF.
+    let crf_desc = registry
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "frame_interpolation.crf")
+        .expect("frame_interpolation.crf descriptor");
+    assert_eq!(
+        crf_desc.rule,
+        Rule::BoundedFloat {
+            min: frame_interpolation::MIN_CRF,
+            max: frame_interpolation::MAX_CRF,
+        }
+    );
+    for accepted in [0.0, 18.0, 51.0] {
+        registry
+            .set_user("frame_interpolation.crf", SettingValue::Float(accepted))
+            .unwrap_or_else(|e| panic!("frame_interpolation.crf must accept {accepted}: {e}"));
+        assert_eq!(registry.get_float("frame_interpolation.crf").unwrap(), accepted);
+    }
+    for rejected in [-0.1, 51.1, f64::NAN, f64::INFINITY] {
+        assert!(
+            registry
+                .set_user("frame_interpolation.crf", SettingValue::Float(rejected))
+                .is_err(),
+            "frame_interpolation.crf must reject {rejected}"
+        );
+    }
+}

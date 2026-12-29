@@ -4025,6 +4025,7 @@ fn render_chunk(
 
         let mut cut_pairs = BTreeSet::new();
         let mut pair_index = BTreeMap::new();
+        let mut motion_pairs_to_estimate = Vec::new();
         for &(a, b) in &unique_pairs {
             let is_cut = scene_cut_threshold.is_some_and(|threshold| {
                 luma_change_u16(local_yuv[a].y(), local_yuv[b].y(), f64::from(local_yuv[a].max_sample()))
@@ -4033,11 +4034,11 @@ fn render_chunk(
             if is_cut {
                 cut_pairs.insert((a, b));
             } else {
-                let index = pair_index.len();
+                let index = motion_pairs_to_estimate.len();
+                motion_pairs_to_estimate.push((a, b));
                 pair_index.insert((a, b), index);
             }
         }
-        let motion_pairs_to_estimate: Vec<(usize, usize)> = pair_index.keys().copied().collect();
 
         // Stage 2: Topology-scheduled bidirectional optical flow (forward & backward
         // directions scheduled concurrently across CPU cores + GPU/self-owned CDSP).
@@ -4158,17 +4159,18 @@ fn render_chunk(
 
         let mut cut_pairs = BTreeSet::new();
         let mut pair_index = BTreeMap::new();
+        let mut motion_pairs_to_estimate = Vec::new();
         for &(a, b) in &unique_pairs {
             let is_cut = scene_cut_threshold
                 .is_some_and(|threshold| luma_change_rgb(&local_rgb[a], &local_rgb[b]) > threshold);
             if is_cut {
                 cut_pairs.insert((a, b));
             } else {
-                let index = pair_index.len();
+                let index = motion_pairs_to_estimate.len();
+                motion_pairs_to_estimate.push((a, b));
                 pair_index.insert((a, b), index);
             }
         }
-        let motion_pairs_to_estimate: Vec<(usize, usize)> = pair_index.keys().copied().collect();
 
         let motion_pairs: Vec<MotionPair> = if !motion_pairs_to_estimate.is_empty() {
             let motion_t0 = Instant::now();
