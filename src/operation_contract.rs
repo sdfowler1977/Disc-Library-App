@@ -211,6 +211,10 @@ fn properties(name: &str, props: &mut Value) {
                 "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
             });
             props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({
+                "type": "boolean",
+                "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
+            });
             props["yolo"] = json!({"type":"boolean"});
         }
         "halftone_print" => {

@@ -4584,6 +4584,8 @@ pub struct SequenceOptions {
     pub passes: u32,
     /// Requested CPU worker count (`0` = automatic multicore default; explicit values honored without clamping).
     pub workers: usize,
+    /// Whether existing output files may be replaced (`false` by default; refuses before writing).
+    pub overwrite: bool,
     /// Lift software worker, memory, and ICC ceilings for this export.
     pub yolo: bool,
     /// Colour profile mode (`"auto"` preserves source ICC/HDR/CICP, or an explicit preset).
@@ -4708,6 +4710,7 @@ impl SequenceReport {
         map.insert("hdr".into(), json!(is_hdr));
         map.insert("workers".into(), json!(self.workers));
         map.insert("requested_workers".into(), json!(self.options.workers));
+        map.insert("overwrite".into(), json!(self.options.overwrite));
         map.insert("yolo".into(), json!(self.yolo));
         map.insert("memory_mode".into(), json!(self.memory_mode));
         map.insert("memory_admitted".into(), json!(true));
@@ -5175,6 +5178,7 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
     let passes = passes_u64 as u32;
     let progressive = progressive_flag || passes >= 2;
     let workers = parse_optional_usize(request, "workers")?;
+    let overwrite = parse_optional_bool(request, "overwrite")?;
     let yolo = parse_optional_bool(request, "yolo")?;
     let color_profile = parse_color_profile_name(request)?;
     let icc_profile = match request.get("icc_profile") {
@@ -5215,6 +5219,7 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
         progressive,
         passes,
         workers,
+        overwrite,
         yolo,
         color_profile,
         icc_profile,
@@ -5483,11 +5488,14 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
     let accel_plan = AcceleratorPlan::resolve(options.accelerator, topology.accelerators_enabled);
     let accel_counters = AccelCounters::default();
 
+    preflight_overwrite(&options.output, &jobs, options.overwrite)?;
+
     std::fs::create_dir_all(&options.output)
         .map_err(|error| format!("{}: {error}", options.output.display()))?;
 
     let reader_pool: Mutex<Vec<crate::footage::PrecisionVideoReader>> = Mutex::new(vec![reader]);
     let source_path = &options.source;
+    let overwrite = options.overwrite;
 
     let (outcomes, receipt, admission) = parallel_map_admitted(
         &topology,
@@ -5532,8 +5540,7 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
                 &accel_counters,
             );
             let encoded = encode_with_accel(&picture, &coding, &accel_plan, &accel_counters)?;
-            std::fs::write(&job.path, &encoded)
-                .map_err(|error| format!("{}: {error}", job.path.display()))?;
+            write_frame_bytes(&job.path, &encoded, overwrite)?;
             Ok(WrittenFrame {
                 index: job.index,
                 name: job.name.clone(),
@@ -5623,6 +5630,61 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         frames,
         bytes,
     })
+}
+
+/// Preflights the destination directory and every planned frame path before
+/// creating directories or writing any output file.
+fn preflight_overwrite(output: &Path, jobs: &[FrameJob], overwrite: bool) -> Result<(), String> {
+    if let Ok(meta) = std::fs::metadata(output) {
+        if !meta.is_dir() {
+            return Err(format!(
+                "{OPERATION_NAME}: output path {} is not a directory",
+                output.display()
+            ));
+        }
+    } else if output.symlink_metadata().is_ok() {
+        return Err(format!(
+            "{OPERATION_NAME}: output path {} is not a directory",
+            output.display()
+        ));
+    }
+    if !overwrite && output.exists() {
+        for job in jobs {
+            if job.path.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "{OPERATION_NAME}: refusing to overwrite existing output {} (set overwrite=true to replace existing files)",
+                    job.path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes one encoded frame, enforcing `create_new` when `overwrite` is false
+/// so concurrent creation cannot silently overwrite an existing file.
+fn write_frame_bytes(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
+    if overwrite {
+        std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+    } else {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "{OPERATION_NAME}: refusing to overwrite existing output {} (set overwrite=true to replace existing files)",
+                        path.display()
+                    )
+                } else {
+                    format!("{}: {error}", path.display())
+                }
+            })?;
+        file.write_all(bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
 }
 
 /// Builds the planar picture from a decoded 16-bit RGB/RGBA frame using the
@@ -7239,5 +7301,120 @@ mod tests {
         let big_vardct = encode(&big_pic, &CodingOptions::vardct(8, 88, true))
             .expect("multi-group progressive VarDCT encodes");
         assert_eq!(&big_vardct[..2], &[0xFF, 0x0A]);
+    }
+
+    #[test]
+    fn overwrite_option_defaults_false_and_validates_type() {
+        let base = json!({
+            "source": "input.mov",
+            "output": "out_dir"
+        });
+        let opts = options_from_request(&base).expect("default request parses");
+        assert!(!opts.overwrite, "overwrite must default to false");
+
+        let explicit_true = json!({
+            "source": "input.mov",
+            "output": "out_dir",
+            "overwrite": true
+        });
+        assert!(options_from_request(&explicit_true).unwrap().overwrite);
+
+        let explicit_false = json!({
+            "source": "input.mov",
+            "output": "out_dir",
+            "overwrite": false
+        });
+        assert!(!options_from_request(&explicit_false).unwrap().overwrite);
+
+        let string_true = json!({
+            "source": "input.mov",
+            "output": "out_dir",
+            "overwrite": "true"
+        });
+        assert!(options_from_request(&string_true).unwrap().overwrite);
+
+        let invalid = json!({
+            "source": "input.mov",
+            "output": "out_dir",
+            "overwrite": "sometimes"
+        });
+        let err = options_from_request(&invalid).expect_err("invalid overwrite string rejected");
+        assert!(err.contains(OPERATION_NAME) && err.contains("overwrite"), "{err}");
+
+        let invalid_int = json!({
+            "source": "input.mov",
+            "output": "out_dir",
+            "overwrite": 1
+        });
+        let err_int = options_from_request(&invalid_int).expect_err("integer overwrite rejected");
+        assert!(err_int.contains(OPERATION_NAME) && err_int.contains("overwrite"), "{err_int}");
+    }
+
+    #[test]
+    fn preflight_and_write_frame_bytes_protect_existing_files_until_overwrite_true() {
+        let root = std::env::temp_dir().join(format!(
+            "jxl-overwrite-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let jobs = vec![
+            FrameJob {
+                index: 0,
+                name: "frame_0000.jxl".to_owned(),
+                path: out_dir.join("frame_0000.jxl"),
+            },
+            FrameJob {
+                index: 1,
+                name: "frame_0001.jxl".to_owned(),
+                path: out_dir.join("frame_0001.jxl"),
+            },
+        ];
+
+        // Clean directory passes preflight with overwrite=false.
+        preflight_overwrite(&out_dir, &jobs, false).expect("empty output directory passes");
+
+        // Later-frame collision is caught in preflight before frame 0 is created.
+        let sentinel = b"existing-frame-sentinel";
+        std::fs::write(&jobs[1].path, sentinel).unwrap();
+        let err = preflight_overwrite(&out_dir, &jobs, false)
+            .expect_err("later-frame collision must fail preflight");
+        assert!(
+            err.contains(OPERATION_NAME)
+                && err.contains("refusing to overwrite")
+                && err.contains("frame_0001.jxl"),
+            "{err}"
+        );
+        assert!(!jobs[0].path.exists(), "frame 0 must not exist after preflight refusal");
+
+        // Direct write helper refuses overwriting existing file when overwrite=false.
+        let write_err = write_frame_bytes(&jobs[1].path, b"new-bytes", false)
+            .expect_err("create_new must refuse existing file");
+        assert!(
+            write_err.contains(OPERATION_NAME) && write_err.contains("refusing to overwrite"),
+            "{write_err}"
+        );
+        assert_eq!(std::fs::read(&jobs[1].path).unwrap(), sentinel);
+
+        // With overwrite=true, preflight succeeds and write replaces the sentinel.
+        preflight_overwrite(&out_dir, &jobs, true).expect("overwrite=true passes preflight");
+        write_frame_bytes(&jobs[1].path, b"replaced-bytes", true)
+            .expect("overwrite=true replaces existing file");
+        assert_eq!(std::fs::read(&jobs[1].path).unwrap(), b"replaced-bytes");
+
+        // Non-directory output path is refused cleanly.
+        let regular_file = root.join("not-a-dir");
+        std::fs::write(&regular_file, b"file").unwrap();
+        let dir_err = preflight_overwrite(&regular_file, &jobs, true)
+            .expect_err("non-directory output path must be refused");
+        assert!(dir_err.contains("not a directory"), "{dir_err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

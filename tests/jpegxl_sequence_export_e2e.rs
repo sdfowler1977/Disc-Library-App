@@ -270,6 +270,7 @@ fn command(data: &Path, args: &[&str]) -> Command {
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_ICC_PROFILE",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_INTENSITY_TARGET",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_WORKERS",
+        "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_OVERWRITE",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_YOLO",
     ] {
         command.env_remove(name);
@@ -709,6 +710,7 @@ fn the_served_surface_publishes_and_runs_the_operation() {
         "intensity_target",
         "accelerator",
         "workers",
+        "overwrite",
         "yolo",
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
@@ -723,6 +725,7 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     assert_eq!(properties["icc_profile"]["type"], json!("string"));
     assert_eq!(properties["intensity_target"]["type"], json!("number"));
     assert_eq!(properties["workers"]["type"], json!("integer"));
+    assert_eq!(properties["overwrite"]["type"], json!("boolean"));
     assert_eq!(properties["yolo"]["type"], json!("boolean"));
     assert_eq!(
         properties["bit_depth"]["type"],
@@ -880,6 +883,7 @@ fn the_operations_widget_carries_the_jpeg_xl_control_and_a_valid_digest() {
         "intensity_target",
         "accelerator",
         "workers",
+        "overwrite",
         "yolo",
     ] {
         assert!(
@@ -2734,4 +2738,276 @@ fn merged_operations_widget_and_contract_preserve_jpegxl_and_master_capabilities
         names.contains(&"halftone_print"),
         "served tools must advertise halftone_print from master"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Overwrite policy (default refuse with preflight, explicit overwrite, settings).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_cli_refuses_overwrite_by_default_preflights_later_frames_and_honors_explicit_overwrite() {
+    let scratch = Scratch::new("cli-overwrite-policy");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let pictures = fixture_pictures();
+    write_uncompressed_rgba(&source, &pictures);
+    let output = root.join("out");
+    fs::create_dir_all(&output).expect("output dir created");
+
+    // Place a sentinel on frame 2 (a later frame) while frames 0, 1, and 3 do not exist.
+    let sentinel = b"cli-sentinel-do-not-overwrite\n";
+    fs::write(output.join("shot_0002.jxl"), sentinel).expect("sentinel written");
+
+    // Default export (overwrite omitted) must refuse in preflight before writing frame 0 or 1.
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "name": "shot_%04d",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("jpeg_xl_sequence_export")
+            && refusal.contains("overwrite")
+            && refusal.contains("shot_0002.jxl"),
+        "CLI overwrite refusal must identify the operation, policy, and colliding file: {refusal}"
+    );
+    assert_eq!(
+        fs::read(output.join("shot_0002.jxl")).unwrap(),
+        sentinel,
+        "default refusal must preserve existing file bytes"
+    );
+    assert_eq!(
+        files_in(&output),
+        vec!["shot_0002.jxl".to_owned()],
+        "preflight refusal must write zero partial frames before failing"
+    );
+
+    // Explicit overwrite=true replaces the sentinel and writes all 4 valid lossless frames.
+    let receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "name": "shot_%04d",
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(receipt["overwrite"], json!(true));
+    assert_eq!(receipt["frame_count"], json!(FRAMES));
+    assert_eq!(
+        files_in(&output),
+        vec![
+            "shot_0000.jxl".to_owned(),
+            "shot_0001.jxl".to_owned(),
+            "shot_0002.jxl".to_owned(),
+            "shot_0003.jxl".to_owned(),
+        ]
+    );
+    let replaced_bytes = fs::read(output.join("shot_0002.jxl")).unwrap();
+    assert_ne!(replaced_bytes.as_slice(), sentinel);
+    let decoded = jpegxl::decode(&replaced_bytes).expect("overwritten frame decodes losslessly");
+    let picture = &pictures[2];
+    let alpha = picture.alpha().unwrap();
+    for (i, colour) in picture.pixels().iter().enumerate() {
+        let (x, y) = ((i as u32 % WIDTH) as usize, (i as u32 / WIDTH) as usize);
+        assert_eq!(decoded.sample(0, x, y), u32::from(colour.r));
+        assert_eq!(decoded.sample(1, x, y), u32::from(colour.g));
+        assert_eq!(decoded.sample(2, x, y), u32::from(colour.b));
+        assert_eq!(decoded.sample(3, x, y), u32::from(alpha[i]));
+    }
+
+    // Re-running with explicit overwrite=false refuses replacing frame 0 and preserves bytes.
+    let sentinel0 = b"frame-zero-sentinel\n";
+    fs::write(output.join("shot_0000.jxl"), sentinel0).unwrap();
+    let refusal0 = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "name": "shot_%04d",
+                "overwrite": false,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(refusal0.contains("overwrite"), "{refusal0}");
+    assert_eq!(fs::read(output.join("shot_0000.jxl")).unwrap(), sentinel0);
+}
+
+#[test]
+fn the_served_surface_enforces_overwrite_policy_and_isolates_refusals() {
+    let scratch = Scratch::new("rpc-overwrite-policy");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let pictures = fixture_pictures();
+    write_uncompressed_rgba(&source, &pictures);
+    let output = root.join("out");
+    fs::create_dir_all(&output).expect("output dir created");
+
+    let sentinel = b"rpc-sentinel-frame-3\n";
+    fs::write(output.join("frame_0003.jxl"), sentinel).expect("sentinel written");
+
+    let server = Server::start(&data);
+
+    // Default RPC call (overwrite omitted) refuses in preflight without partial writes.
+    let refused = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    let refused_text = answer_text(&refused);
+    assert!(
+        refused_text.contains("overwrite") && refused_text.contains("frame_0003.jxl"),
+        "RPC refusal must explain overwrite policy and colliding file: {refused_text}"
+    );
+    assert_eq!(fs::read(output.join("frame_0003.jxl")).unwrap(), sentinel);
+    assert_eq!(
+        files_in(&output),
+        vec!["frame_0003.jxl".to_owned()],
+        "RPC preflight refusal must leave zero partial files"
+    );
+
+    // Unrelated RPC operations stay healthy after the scoped refusal.
+    let (status_code, status_body) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "tools/call",
+        "params": { "name": "library_catalog", "arguments": { "action": "status" } }
+    }));
+    assert_eq!(status_code, 200, "catalog status HTTP 200: {status_body}");
+    assert!(status_body.get("error").is_none(), "catalog status healthy: {status_body}");
+
+    // Explicit overwrite=true through RPC replaces the sentinel cleanly.
+    let allowed = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "overwrite": true,
+        }),
+    );
+    let allowed_text = answer_text(&allowed);
+    let receipt: Value = serde_json::from_str(&allowed_text)
+        .unwrap_or_else(|e| panic!("RPC overwrite answer is JSON: {e}: {allowed_text}"));
+    assert_eq!(receipt["overwrite"], json!(true));
+    assert_eq!(receipt["frame_count"], json!(FRAMES));
+    let replaced = fs::read(output.join("frame_0003.jxl")).unwrap();
+    assert_ne!(replaced.as_slice(), sentinel);
+    let decoded = jpegxl::decode(&replaced).expect("RPC overwritten frame decodes");
+    assert_eq!(decoded.width, WIDTH as usize);
+    assert_eq!(decoded.height, HEIGHT as usize);
+}
+
+#[test]
+fn persisted_overwrite_setting_flows_into_cli_and_rpc_while_explicit_request_overrides() {
+    let scratch = Scratch::new("settings-overwrite-policy");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = root.join("out");
+
+    // Default setting reads back as false.
+    let initial = cli_ok(&data, &["--settings-get", "jpeg_xl_sequence_export.overwrite"]);
+    assert_eq!(initial["value"], json!(false));
+
+    // First export writes clean output.
+    let first = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(first["overwrite"], json!(false));
+    assert_eq!(first["frame_count"], json!(FRAMES));
+
+    // Enable overwrite via persisted settings CLI.
+    let set_out = command(
+        &data,
+        &["--settings-set", "jpeg_xl_sequence_export.overwrite=true"],
+    )
+    .output()
+    .expect("settings-set runs");
+    assert!(
+        set_out.status.success(),
+        "settings-set succeeds: {}",
+        combined(&set_out)
+    );
+    let after_set = cli_ok(&data, &["--settings-get", "jpeg_xl_sequence_export.overwrite"]);
+    assert_eq!(after_set["value"], json!(true));
+
+    // CLI export with overwrite omitted inherits the saved setting (true) and replaces sentinel.
+    let sentinel = b"settings-sentinel\n";
+    fs::write(output.join("frame_0000.jxl"), sentinel).unwrap();
+    let second = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(second["overwrite"], json!(true));
+    assert_ne!(fs::read(output.join("frame_0000.jxl")).unwrap().as_slice(), sentinel);
+
+    // Explicit overwrite=false in the request overrides the saved true setting and refuses.
+    fs::write(output.join("frame_0000.jxl"), sentinel).unwrap();
+    let refused = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "overwrite": false,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(refusal_mentions_overwrite(&refused), "{refused}");
+    assert_eq!(fs::read(output.join("frame_0000.jxl")).unwrap(), sentinel);
+
+    // Served RPC also inherits persisted overwrite=true when omitted, and respects explicit false.
+    let server = Server::start(&data);
+    let rpc_ok = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    let rpc_text = answer_text(&rpc_ok);
+    let rpc_receipt: Value = serde_json::from_str(&rpc_text)
+        .unwrap_or_else(|e| panic!("RPC inherited overwrite answer is JSON: {e}: {rpc_text}"));
+    assert_eq!(rpc_receipt["overwrite"], json!(true));
+    assert_ne!(fs::read(output.join("frame_0000.jxl")).unwrap().as_slice(), sentinel);
+
+    fs::write(output.join("frame_0000.jxl"), sentinel).unwrap();
+    let rpc_refused = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "overwrite": false,
+        }),
+    );
+    let rpc_refused_text = answer_text(&rpc_refused);
+    assert!(refusal_mentions_overwrite(&rpc_refused_text), "{rpc_refused_text}");
+    assert_eq!(fs::read(output.join("frame_0000.jxl")).unwrap(), sentinel);
+}
+
+fn refusal_mentions_overwrite(text: &str) -> bool {
+    text.contains("overwrite") && text.contains("frame_0000.jxl")
 }
