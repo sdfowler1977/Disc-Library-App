@@ -2617,6 +2617,119 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn an SGI RGB sequence report into the lines the operations page shows.
+fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let plural = |count: u64| if count == 1 { "" } else { "s" };
+    let mut lines = Vec::new();
+    if response["action"].as_str() == Some("probe") {
+        let width = response["width"].as_u64().unwrap_or(0);
+        let height = response["height"].as_u64().unwrap_or(0);
+        let depth = response["bit_depth"].as_u64().unwrap_or(0);
+        let channels = response["channel_count"].as_u64().unwrap_or(0);
+        let storage = response["storage"].as_str().unwrap_or("verbatim");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{storage} SGI  ·  {width} × {height}  ·  {channels} channel{}  ·  {depth} bit",
+                plural(channels)
+            ),
+        );
+        if let Some(orientation) = response["orientation"].as_str() {
+            push_wrapped(&mut lines, format!("Order {orientation}"));
+        }
+        if let Some(path) = response["path"].as_str() {
+            push_wrapped(&mut lines, format!("File {path}"));
+        }
+        if let Some(size) = response["file_size"].as_u64() {
+            push_wrapped(&mut lines, format!("Size {}", format_byte_count(size)));
+        }
+        if let Some(image_name) = response["image_name"].as_str() {
+            if !image_name.is_empty() {
+                push_wrapped(&mut lines, format!("Image name {image_name}"));
+            }
+        }
+        let omitted = response["samples_omitted"].as_u64().unwrap_or(0);
+        if omitted > 0 {
+            push_wrapped(
+                &mut lines,
+                format!("{omitted} further sample{} omitted", plural(omitted)),
+            );
+        }
+        if let Some(mode) = response["resource_mode"].as_str() {
+            let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+                "uncapped".to_owned()
+            } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
+                format_byte_count(budget)
+            } else {
+                "auto".to_owned()
+            };
+            let peak = response["peak_resident_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Mode {mode}  ·  budget {budget_label}  ·  peak {}",
+                    format_byte_count(peak)
+                ),
+            );
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let compression = response["compression"].as_str().unwrap_or("verbatim");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {channels} channel{}  ·  {depth} bit  ·  {compression}",
+            plural(frames),
+            plural(channels)
+        ),
+    );
+    if let Some(orientation) = response["orientation"].as_str() {
+        push_wrapped(&mut lines, format!("Order {orientation}"));
+    }
+    if let Some(files) = response["files"].as_array() {
+        if let Some(first) = files.first().and_then(|file| file["path"].as_str()) {
+            let last = files
+                .last()
+                .and_then(|file| file["path"].as_str())
+                .unwrap_or(first);
+            if first == last {
+                push_wrapped(&mut lines, format!("File {first}"));
+            } else {
+                push_wrapped(&mut lines, format!("Files {first} to {last}"));
+            }
+        }
+    }
+    if let Some(output) = response["output_dir"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+            "uncapped".to_owned()
+        } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
+            format_byte_count(budget)
+        } else {
+            "auto".to_owned()
+        };
+        let peak = response["peak_resident_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Mode {mode}  ·  budget {budget_label}  ·  peak {}",
+                format_byte_count(peak)
+            ),
+        );
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10361,6 +10474,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "sgi_rgb_sequence" {
+            let lines = format_sgi_rgb_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -12820,6 +12939,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "sgi_rgb_sequence" {
+            if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12978,6 +13105,7 @@ impl OperationPanel {
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "dds_sequence"
+                | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "hdr_metadata"
                 | "target_quality_encoding"
@@ -13179,7 +13307,7 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence" || self.kind == "farbfeld_sequence") && key == "sources"
+                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence" || self.kind == "farbfeld_sequence" || self.kind == "sgi_rgb_sequence") && key == "sources"
                     {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
@@ -14863,6 +14991,8 @@ impl App {
                 "export"
             } else if value == "dds_sequence" {
                 "export"
+            } else if value == "sgi_rgb_sequence" {
+                "export"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -15504,6 +15634,12 @@ impl App {
                     if let Some(enabled) = defaults[key].as_bool() {
                         self.operation.bool_defaults.insert(key.into(), enabled);
                     }
+                }
+            }
+            if value == "audio_visualization" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                if let Some(enabled) = defaults["show_title"].as_bool() {
+                    self.operation.bool_defaults.insert("show_title".into(), enabled);
                 }
             }
             if value == "vhs_restore" {
@@ -17206,6 +17342,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dds_sequence" {
                             format_dds_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "sgi_rgb_sequence" {
+                            format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -18038,6 +18176,9 @@ impl App {
                 ("farbfeld_sequence", "import") => "Import pictures",
                 ("dds_sequence", "export") => "Export textures",
                 ("dds_sequence", "import") => "Import textures",
+                ("sgi_rgb_sequence", "export") => "Export frames",
+                ("sgi_rgb_sequence", "export_timeline") => "Export timeline",
+                ("sgi_rgb_sequence", "probe") => "Probe",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -18665,6 +18806,30 @@ impl App {
                             "wav" => "WAV",
                             "flac" => "FLAC",
                             "aac" => "AAC",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "audio_visualization" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "h264" => "H.264",
+                            "rdd36" => "RDD 36",
+                            "mp4" => "MP4",
+                            "mov" => "MOV",
+                            "linear" => "Linear",
+                            "log" => "Log",
+                            "proxy" => "Proxy",
+                            "lt" => "LT",
+                            "standard" => "Standard",
+                            "hq" => "HQ",
+                            "4444" => "4444",
+                            "4444_xq" => "4444 XQ",
+                            "crf" => "CRF",
+                            "cqp" => "CQP",
+                            "vbr" => "VBR",
+                            "cbr" => "CBR",
+                            "lossless" => "Lossless",
+                            "select" => "Select",
+                            "mix" => "Mix",
                             other => other,
                         }
                     } else if self.operation.kind == "photo_slideshow" {
@@ -21242,6 +21407,210 @@ mod operation_tests {
         assert_eq!(app.operation.preview.as_ref(), Some(&movie));
         assert_eq!(crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0].sizes.len(), 3);
         snapshot(&mut canvas, "result.png");
+    }
+
+    #[test]
+    fn audio_visualization_controls_render_paginate_and_export() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-visualization-gui");
+        let tone = data.path.join("tone.wav");
+        let rate = 44_100u32;
+        let samples: Vec<f32> = (0..rate)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                let envelope = (t * 10.0).min(1.0);
+                ((t * 440.0 * std::f32::consts::TAU).sin() * 0.30
+                    + (t * 660.0 * std::f32::consts::TAU).sin() * 0.20)
+                    * envelope
+            })
+            .flat_map(|s| [s, s])
+            .collect();
+        crate::audio_mastering::write_wave(
+            &tone,
+            &crate::audio_mastering::Soundtrack::new(rate, 2, samples),
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+        let movie = data.path.join("visualization.mp4");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_AUDIO_VISUALIZATION_SNAPSHOTS") {
+                fs::write(
+                    PathBuf::from(dir).join(name),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+                )
+                .unwrap();
+            }
+        };
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_visualization").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "panel.png");
+
+        // The panel paginates the twenty-two controls across three pages and shows the first nine.
+        assert_eq!(app.operation.visible_fields().len(), 22);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:source"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:output"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:title"));
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:show_title"));
+        assert!(app.hits.iter().any(|h| h.action == "op:pick:source"));
+        assert!(app.hits.iter().any(|h| h.action == "op:pick:background"));
+        assert!(app.hits.iter().any(|h| h.action == "op:fields:1"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:pick:output"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:fft_size"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:choice:colors:ember"));
+        // The title switch starts from the engine default so the panel shows
+        // what a run will do, and the toggle overrides it in both directions.
+        assert!(app.operation.effective_bool("show_title"));
+        app.action("op:toggle:show_title").unwrap();
+        assert!(!app.operation.effective_bool("show_title"));
+        app.action("op:toggle:show_title").unwrap();
+        assert!(app.operation.effective_bool("show_title"));
+
+        app.action("op:field:source").unwrap();
+        app.input(tone.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:field:title").unwrap();
+        app.input("Lane Tone");
+        for (key, value) in [
+            ("width", "128"),
+            ("height", "72"),
+            ("fps", "10"),
+            ("denominator", "1"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "analysis.png");
+        assert!(app.hits.iter().any(|h| h.action == "op:field:fft_size"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:smoothing"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:frequency_scale:linear"));
+        // The four colour schemes are more than three, so the panel shows a
+        // single cycle button that steps through them.
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:colors:default"));
+        let codec_choices: Vec<&str> = app
+            .hits
+            .iter()
+            .filter_map(|h| h.action.strip_prefix("op:choice:codec:"))
+            .collect();
+        assert_eq!(codec_choices, vec!["auto", "h264", "rdd36"]);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:container:mp4"));
+        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:rdd36_profile:")));
+        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:h264_rate_control:")));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:h264_crf"));
+        assert!(app.hits.iter().any(|h| h.action == "op:fields:2"));
+        app.action("op:field:fft_size").unwrap();
+        app.input("1024");
+        app.action("op:field:smoothing").unwrap();
+        app.input("0.5");
+        app.action("op:choice:frequency_scale:linear").unwrap();
+        app.action("op:choice:colors:default").unwrap();
+        assert_eq!(app.operation.field("colors"), "default");
+        app.action("op:choice:colors:ember").unwrap();
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:container:mp4").unwrap();
+        app.action("op:choice:rdd36_profile:standard").unwrap();
+        app.action("op:choice:h264_rate_control:cqp").unwrap();
+        app.action("op:field:h264_crf").unwrap();
+        app.input("20");
+
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:h264_bitrate_kbps"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:audio_track_mode:select"));
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:audio_track_mode:mix"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:audio_track"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:workers"));
+        app.action("op:field:h264_bitrate_kbps").unwrap();
+        app.input("2400");
+        app.action("op:choice:audio_track_mode:select").unwrap();
+        app.action("op:field:audio_track").unwrap();
+        app.input("1");
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+
+        let payload = app.operation.payload().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["source"], serde_json::json!(tone.to_str().unwrap()));
+        assert_eq!(parsed["output"], serde_json::json!(movie.to_str().unwrap()));
+        assert_eq!(parsed["title"], serde_json::json!("Lane Tone"));
+        assert_eq!(parsed["show_title"], serde_json::json!(true));
+        assert_eq!(parsed["width"], serde_json::json!(128));
+        assert_eq!(parsed["height"], serde_json::json!(72));
+        assert_eq!(parsed["fps"], serde_json::json!(10));
+        assert_eq!(parsed["denominator"], serde_json::json!(1));
+        assert_eq!(parsed["fft_size"], serde_json::json!(1024));
+        assert_eq!(parsed["smoothing"], serde_json::json!(0.5));
+        assert_eq!(parsed["frequency_scale"], serde_json::json!("linear"));
+        assert_eq!(parsed["colors"], serde_json::json!("ember"));
+        assert_eq!(parsed["codec"], serde_json::json!("h264"));
+        assert_eq!(parsed["container"], serde_json::json!("mp4"));
+        assert_eq!(parsed["rdd36_profile"], serde_json::json!("standard"));
+        assert_eq!(parsed["h264_rate_control"], serde_json::json!("cqp"));
+        assert_eq!(parsed["h264_crf"], serde_json::json!(20));
+        assert_eq!(parsed["h264_bitrate_kbps"], serde_json::json!(2400));
+        assert_eq!(parsed["audio_track_mode"], serde_json::json!("select"));
+        assert_eq!(parsed["audio_track"], serde_json::json!(1));
+        assert_eq!(parsed["workers"], serde_json::json!(2));
+        assert!(parsed.get("background").is_none());
+
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "result.png");
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["frames"], serde_json::json!(10), "{response}");
+        assert_eq!(response["width"], serde_json::json!(128));
+        assert_eq!(response["height"], serde_json::json!(72));
+        assert_eq!(response["codec"], serde_json::json!("h264"));
+        assert_eq!(response["container"], serde_json::json!("mp4"));
+        assert_eq!(response["colors"], serde_json::json!("ember"));
+        assert_eq!(response["frequency_scale"], serde_json::json!("linear"));
+        assert_eq!(response["fft_size"], serde_json::json!(1024));
+        assert_eq!(response["h264_rate_control"], serde_json::json!("cqp"));
+        assert_eq!(response["h264_crf"], serde_json::json!(20));
+        assert_eq!(response["h264_bitrate_kbps"], serde_json::json!(2400));
+        assert_eq!(response["audio_track_mode"], serde_json::json!("select"));
+        assert_eq!(response["selected_audio_track"], serde_json::json!(1));
+        assert_eq!(response["source_audio_tracks"], serde_json::json!(1));
+        assert_eq!(response["workers"], serde_json::json!(2));
+        assert_eq!(response["sample_rate"], serde_json::json!(44100));
+        assert_eq!(response["channels"], serde_json::json!(2));
+        assert_eq!(response["audio_samples"], serde_json::json!(44100));
+        assert_eq!(response["audio_track"], serde_json::json!("in24"));
+        assert_eq!(app.operation.preview.as_ref(), Some(&movie));
+        let tracks = crate::media_pipeline::mp4::read_tracks(&movie).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert_eq!(video.codec, "avc1");
+        assert_eq!((video.width, video.height), (128, 72));
+        assert_eq!(video.sizes.len(), 10);
+        let sound = tracks.iter().find(|t| t.is_audio()).expect("sound track");
+        assert_eq!(sound.codec, "in24");
+        assert_eq!((sound.sample_rate, sound.channels), (44100, 2));
+        assert_eq!(sound.duration_ticks, 44100);
+
+        // A second run over the same movie is a scoped refusal, not a rewrite.
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "{}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("already exists"),
+            "{}",
+            app.operation.result
+        );
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(
+            crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0].sizes.len(),
+            10
+        );
     }
 
     #[test]
@@ -36102,5 +36471,282 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn sgi_rgb_sequence_and_contact_sheet_gui_send_the_selected_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sequence-sheet-actions");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        for (kind, action) in [
+            ("sgi_rgb_sequence", "export"),
+            ("sgi_rgb_sequence", "export_timeline"),
+            ("contact_sheet", "export"),
+            ("sgi_rgb_sequence", "probe"),
+        ] {
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            if action != "export" {
+                app.action(&format!("op:action:{action}")).unwrap();
+            }
+            let request: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(request["action"], action, "{kind} request: {request}");
+        }
+    }
+
+    #[test]
+    fn sgi_rgb_sequence_gui_exposes_budget_controls_and_exports_standard_sgi() {
+        let _lock = crate::overrides::test_env_lock();
+        let data_dir = crate::overrides::TestDataDir::new("sgi-rgb-sequence-gui");
+        let work_root = data_dir.path.join("sgi-work");
+        std::fs::create_dir_all(&work_root).unwrap();
+        let ppm_path = work_root.join("frame.ppm");
+        // Real 2x2 binary PPM image.
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128]);
+        std::fs::write(&ppm_path, &ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:sgi_rgb_sequence").unwrap();
+        app.draw(&mut canvas);
+
+        // Collect hit targets across the non-scrolling operation field pages and verify
+        // resource_mode and memory_budget_bytes controls are rendered and interactive.
+        let mut all_hits = std::collections::BTreeSet::new();
+        let mut resource_mode_page = None;
+        for page in 0..8usize {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if hit.action.starts_with("op:choice:resource_mode:") {
+                    resource_mode_page = Some(page);
+                }
+                all_hits.insert(hit.action.clone());
+            }
+        }
+        let rm_page = resource_mode_page
+            .expect("GUI must expose interactive resource_mode control on an operation field page");
+        assert!(
+            all_hits.contains("op:field:memory_budget_bytes"),
+            "GUI must expose memory_budget_bytes control"
+        );
+        // Step through the rendered resource_mode control to prove all modes are reachable in GUI.
+        let _ = app.action(&format!("op:fields:{rm_page}"));
+        let mut seen_modes = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            app.draw(&mut canvas);
+            let next_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action.starts_with("op:choice:resource_mode:"))
+                .expect("resource_mode control visible on its page")
+                .action
+                .clone();
+            app.action(&next_hit).unwrap();
+            seen_modes.insert(app.operation.field("resource_mode").to_owned());
+        }
+        for expected_mode in ["auto", "standard", "performance", "yolo"] {
+            assert!(
+                seen_modes.contains(expected_mode),
+                "GUI resource_mode control must reach {expected_mode}, saw {seen_modes:?}"
+            );
+        }
+        let _ = app.action("op:fields:0");
+        app.draw(&mut canvas);
+
+        // Configure controls via GUI actions and verify payload carries them.
+        app.action("op:choice:resource_mode:performance").unwrap();
+        app.action("op:choice:compression:rle").unwrap();
+        app.operation
+            .fields
+            .insert("memory_budget_bytes".into(), "1048576".into());
+        let selected_out = work_root.join("out");
+        *app.operation.field_mut("source").unwrap() = ppm_path.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            selected_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "../escaped_{frame}".into());
+
+        // Scoped failure: path-escaping name_pattern fails cleanly with zero writes outside.
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && (app.operation.result.contains("name_pattern")
+                    || app.operation.result.contains("output_dir")),
+            "GUI must reject escaping name_pattern, got {:?}",
+            app.operation.result
+        );
+        assert!(!work_root.join("escaped_0001.sgi").exists());
+        assert!(!selected_out.exists());
+
+        // Recover immediately in GUI with clean pattern and export real standard SGI RLE file.
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "{name}_{frame}.sgi".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute must return response");
+        assert_eq!(resp["frames"], serde_json::json!(1));
+        assert_eq!(resp["resource_mode"], serde_json::json!("performance"));
+        assert_eq!(
+            resp["configured_memory_budget_bytes"],
+            serde_json::json!(1_048_576)
+        );
+        assert_eq!(resp["streaming"], serde_json::json!(true));
+        let written_path =
+            std::path::PathBuf::from(resp["files"][0]["path"].as_str().unwrap());
+        let raw = std::fs::read(&written_path).unwrap();
+        assert_eq!(&raw[0..2], &[0x01, 0xda]);
+        assert_eq!(raw[2], 1); // standard 1-byte RLE storage at offset 2
+        assert_eq!(raw[3], 1); // standard 1-byte BPC=1 at offset 3
+        assert_eq!(u16::from_be_bytes([raw[4], raw[5]]), 3); // dimension=3 at offsets 4..6
+        assert!(
+            app.operation.result.contains("Mode performance"),
+            "GUI result should show active resource mode: {}",
+            app.operation.result
+        );
+
+        // Verify multi-frame filename collision is rejected in the GUI without creating output_dir.
+        let folder_in = work_root.join("two-sgi");
+        std::fs::create_dir_all(&folder_in).unwrap();
+        std::fs::copy(&written_path, folder_in.join("frame_0001.sgi")).unwrap();
+        std::fs::copy(&written_path, folder_in.join("frame_0002.sgi")).unwrap();
+        let collide_out = work_root.join("gui-collision-out");
+        *app.operation.field_mut("source").unwrap() = folder_in.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            collide_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "collision.sgi".into());
+        app.operation.fields.insert("overwrite".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && (app.operation.result.contains("collides")
+                    || app.operation.result.contains("{frame}")),
+            "GUI must refuse multi-frame filename collision, got {:?}",
+            app.operation.result
+        );
+        assert!(!collide_out.exists(), "GUI collision must not create output_dir");
+
+        // Switch to the Probe action in GUI and verify resource_mode, memory_budget_bytes,
+        // yolo, and sample_limit controls are rendered and functional.
+        app.action("op:action:probe").unwrap();
+        app.draw(&mut canvas);
+        let mut probe_hits = std::collections::BTreeSet::new();
+        for page in 0..8usize {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                probe_hits.insert(hit.action.clone());
+            }
+        }
+        assert!(
+            probe_hits
+                .iter()
+                .any(|a| a.starts_with("op:choice:resource_mode:")),
+            "GUI probe must expose resource_mode control, got {probe_hits:?}"
+        );
+        assert!(
+            probe_hits.contains("op:field:memory_budget_bytes"),
+            "GUI probe must expose memory_budget_bytes control"
+        );
+        assert!(
+            probe_hits.contains("op:field:sample_limit"),
+            "GUI probe must expose sample_limit control"
+        );
+        assert!(
+            probe_hits.iter().any(|a| a.starts_with("op:toggle:yolo")),
+            "GUI probe must expose yolo control"
+        );
+        let _ = app.action("op:fields:0");
+        app.draw(&mut canvas);
+
+        // Over-budget Standard probe in GUI returns a scoped error.
+        *app.operation.field_mut("source").unwrap() = written_path.to_string_lossy().into_owned();
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.operation
+            .fields
+            .insert("memory_budget_bytes".into(), "128".into());
+        app.operation.fields.insert("sample_limit".into(), "0".into());
+        app.operation.fields.insert("yolo".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("exceeding"),
+            "GUI over-budget Standard probe must fail cleanly, got {:?}",
+            app.operation.result
+        );
+
+        // Switching probe to YOLO mode in GUI lifts the cap and probes the real SGI file.
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        execute(&mut app, &mut canvas);
+        let probe_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI YOLO probe must return response");
+        assert_eq!(probe_resp["action"], serde_json::json!("probe"));
+        assert_eq!(probe_resp["resource_mode"], serde_json::json!("yolo"));
+        assert_eq!(probe_resp["memory_budget_uncapped"], serde_json::json!(true));
+        assert_eq!(probe_resp["samples_count"], serde_json::json!(12));
+        assert!(
+            app.operation.result.contains("Mode yolo")
+                && app.operation.result.contains("budget uncapped"),
+            "GUI probe result should display mode and budget: {}",
+            app.operation.result
+        );
+
+        // Verify GUI export accepts frame_digits=13 and rejects u32-overflowing frame_digits/fps/denominator.
+        app.action("op:action:export").unwrap();
+        let gui_bad_out = work_root.join("gui-overflow-out");
+        *app.operation.field_mut("source").unwrap() = ppm_path.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            gui_bad_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "{name}_{frame}.sgi".into());
+        for bad_field in ["frame_digits", "fps", "denominator"] {
+            app.operation.fields.remove("frame_digits");
+            app.operation.fields.remove("fps");
+            app.operation.fields.remove("denominator");
+            app.operation
+                .fields
+                .insert(bad_field.into(), "4294967297".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains(bad_field),
+                "GUI must reject overflowing {bad_field}, got {:?}",
+                app.operation.result
+            );
+            assert!(!gui_bad_out.exists(), "GUI overflow on {bad_field} must not create output_dir");
+        }
+        app.operation.fields.remove("fps");
+        app.operation.fields.remove("denominator");
+        app.operation
+            .fields
+            .insert("frame_digits".into(), "13".into());
+        let gui_out13 = work_root.join("gui-out-13");
+        *app.operation.field_mut("output_dir").unwrap() =
+            gui_out13.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let resp13 = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI frame_digits=13 export must succeed");
+        assert_eq!(
+            resp13["files"][0]["name"],
+            serde_json::json!("frame_0000000000001.sgi")
+        );
+        assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
     }
 }
