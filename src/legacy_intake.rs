@@ -14074,6 +14074,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
         let dir = scratch("parallel-batch");
         let dv = put(&dir, "clip_a.dv", &build_dv(false, 2, Some((1, 2, 3, 4, false))));
@@ -14223,6 +14224,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
         let dir = scratch("concurrent-batch");
         let dv = put(&dir, "clip_a.dv", &build_dv(false, 2, Some((1, 2, 3, 4, false))));
@@ -14619,6 +14621,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
 
         let dir = scratch("shared-mem-budget");
@@ -14750,6 +14753,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
 
         let dir = scratch("dispatch-intake-coord");
@@ -14876,6 +14880,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
 
         let dir = scratch("sanitize-budget");
@@ -15075,6 +15080,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
 
         let dir = scratch("growing-source-read");
@@ -15170,6 +15176,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let _restore = PolicyRestore(crate::memory_budget::shared_config());
 
         fn push_sei_msg(rbsp: &mut Vec<u8>, payload_type: u32, payload: &[u8]) {

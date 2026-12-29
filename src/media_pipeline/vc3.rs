@@ -3,7 +3,7 @@
 //! More workers change neither the budget nor the order of the indices.
 use super::{
     compute::ComputeTopology,
-    prores::{dct_cos_table, fdct8x8, idct8x8},
+    rdd36::{dct_cos_table, fdct8x8, idct8x8},
 };
 use std::sync::OnceLock;
 
