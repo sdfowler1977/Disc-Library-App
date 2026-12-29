@@ -4,8 +4,37 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8ff85380aa68cfc8d753a1dc6cc36c47212c96258476547c75877bebd86b43e2",
+  "content_digest": "sha256:2b1e8005f8ab5d8a5e97e5a7e630e6ac85f5fcfe96f5d619ca2482dd17d1b9c9",
   "controls": {
+    "rolling_shutter": {
+      "label": "Rolling shutter",
+      "actions": [
+        "analyze",
+        "correct",
+        "preview"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "correction_strength:float",
+        "wobble_strength:float",
+        "scan_direction:choice:auto|top_down|bottom_up",
+        "readout_ms:float",
+        "exposure_ms:float",
+        "smoothing_window:uint",
+        "search_radius:uint",
+        "shear_sample_rows:uint",
+        "analysis_height:uint",
+        "refinements:uint",
+        "border:choice:reflect|clamp|crop",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "frame:uint",
+        "timestamp_ms:float"
+      ]
+    },
     "web_page": {
       "label": "Web page source",
       "actions": [

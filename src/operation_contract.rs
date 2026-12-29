@@ -334,6 +334,10 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "rolling_shutter" => {
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
+        }
         "tiff_sequence_export" => {
             // A panel choice control answers with text and the command line
             // and RPC answer with a number, so both spellings are accepted.
