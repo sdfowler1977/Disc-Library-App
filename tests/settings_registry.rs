@@ -2393,6 +2393,59 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
     );
 }
 
+#[test]
+fn psd_sequence_settings_validate_all_depths_color_modes_and_runtime_tuning() {
+    let mut reg = SettingsRegistry::new();
+    for depth in [1, 8, 16, 32] {
+        reg.set_user("psd_sequence.bit_depth", SettingValue::Int(depth))
+            .unwrap_or_else(|e| panic!("psd_sequence.bit_depth={depth} rejected: {e}"));
+    }
+    for bad_depth in [0, 4, 12, 24, 64] {
+        assert!(
+            reg.set_user("psd_sequence.bit_depth", SettingValue::Int(bad_depth))
+                .is_err(),
+            "psd_sequence.bit_depth={bad_depth} must be refused"
+        );
+    }
+    for mode in [
+        "bitmap",
+        "grayscale",
+        "indexed",
+        "rgb",
+        "cmyk",
+        "multichannel",
+        "duotone",
+        "lab",
+    ] {
+        reg.set_user("psd_sequence.color_mode", SettingValue::Text(mode.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.color_mode={mode} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.color_mode", SettingValue::Text("yuv".into()))
+            .is_err(),
+        "unknown psd_sequence.color_mode must be refused"
+    );
+    reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(0)).unwrap();
+    reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(32)).unwrap();
+    assert!(reg.set_user("psd_sequence.read_cache_frames", SettingValue::Int(-1)).is_err());
+    reg.set_user("psd_sequence.queue_depth", SettingValue::Int(0)).unwrap();
+    reg.set_user("psd_sequence.queue_depth", SettingValue::Int(16)).unwrap();
+    assert!(reg.set_user("psd_sequence.queue_depth", SettingValue::Int(-1)).is_err());
+    for codec in ["lossless", "h264"] {
+        reg.set_user("psd_sequence.codec", SettingValue::Text(codec.into()))
+            .unwrap_or_else(|e| panic!("psd_sequence.codec={codec} rejected: {e}"));
+    }
+    assert!(
+        reg.set_user("psd_sequence.codec", SettingValue::Text("vp9".into()))
+            .is_err(),
+        "unknown psd_sequence.codec must be refused"
+    );
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(150)).unwrap();
+    reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(12000)).unwrap();
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(0)).is_err());
+    assert!(reg.set_user("psd_sequence.bitrate_kbps", SettingValue::Int(-5)).is_err());
+}
+
 /// The PNG sequence reader cache is a count, and a count the user chose
 /// reaches past the signed 32-bit range without being rounded.
 #[test]

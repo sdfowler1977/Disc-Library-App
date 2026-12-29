@@ -905,6 +905,17 @@ pub fn zlib_encode(data: &[u8], level: u32) -> Vec<u8> {
     out
 }
 
+/// Unpacks a zlib stream (RFC 1950) into `size` bytes.
+///
+/// The stream is the one `zlib_encode` writes, and the number of bytes it
+/// holds is named by the caller, because a zlib stream carries no length of
+/// its own.
+pub fn zlib_inflate(data: &[u8], size: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(size);
+    crate::preview_media_io::inflate_zlib_into_public(data, &mut out, size)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

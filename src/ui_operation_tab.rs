@@ -2306,6 +2306,98 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a layered document sequence result into the lines the operations page
+/// shows.
+fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let depth = response["bit_depth"].as_u64().unwrap_or(8);
+    let compression = response["compression"].as_str().unwrap_or("rle");
+    let color_mode = response["color_mode"].as_str().unwrap_or("rgb");
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    if response["action"].as_str() == Some("status") {
+        push_wrapped(
+            &mut lines,
+            format!("Layered document sequence ready  ·  {color_mode}  ·  {compression}  ·  {depth} bit  ·  alpha {alpha}"),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Names {prefix}{:01$}.psd  ·  first number {}  ·  {digits} digits",
+                    response["start_number"].as_u64().unwrap_or(0),
+                    digits as usize
+                ),
+            );
+        }
+        if let Some(codec) = response["codec"].as_str() {
+            if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+                push_wrapped(&mut lines, format!("Import {codec}  ·  {kbps} kbps"));
+            } else {
+                push_wrapped(&mut lines, format!("Import {codec}"));
+            }
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    if response["action"].as_str() == Some("import") {
+        let codec = response["codec"].as_str().unwrap_or("b64a");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} document{} read  ·  {width} × {height}  ·  {codec}  ·  {depth} bit  ·  alpha {alpha}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+        if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+            push_wrapped(&mut lines, format!("Bit rate {kbps} kbps"));
+        }
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} frame{} written  ·  {width} × {height}  ·  {color_mode}  ·  {depth} bit  ·  {compression}  ·  alpha {alpha}",
+                if frames == 1 { "" } else { "s" }
+            ),
+        );
+    }
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    let written = response["files_written"].as_u64().unwrap_or(0);
+    let skipped = response["files_skipped"].as_u64().unwrap_or(0);
+    if written > 0 || skipped > 0 {
+        push_wrapped(
+            &mut lines,
+            format!("{written} file{} written  ·  {skipped} not written", if written == 1 { "" } else { "s" }),
+        );
+    }
+    if let Some(names) = response["skipped_files"].as_array() {
+        for name in names {
+            if let Some(name) = name.as_str() {
+                push_wrapped(&mut lines, format!("Not written {name}"));
+            }
+        }
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -9863,6 +9955,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "psd_sequence" {
+            let lines = format_psd_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Documents"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -12272,6 +12370,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "psd_sequence" {
+            if let Ok(allowed) = crate::psd_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12426,6 +12532,7 @@ impl OperationPanel {
                 | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "psd_sequence"
                 | "contact_sheet"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
@@ -12628,7 +12735,8 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if self.kind == "bmp_sequence" && key == "sources" {
+                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence") && key == "sources"
+                    {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
                         // reel of a timeline draws from.
@@ -14248,6 +14356,8 @@ impl App {
             } else if value == "render_delay" {
                 "set"
             } else if value == "bmp_sequence" {
+                "export"
+            } else if value == "psd_sequence" {
                 "export"
             } else if value == "legacy_intake" {
                 "probe"
@@ -16531,6 +16641,8 @@ impl App {
                             format_jpeg2000_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "psd_sequence" {
+                            format_psd_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -17321,6 +17433,9 @@ impl App {
                 ("captions", "report") => "Report",
                 ("bmp_sequence", "export") => "Export frames",
                 ("bmp_sequence", "export_timeline") => "Export timeline",
+                ("psd_sequence", "export") => "Export frames",
+                ("psd_sequence", "export_timeline") => "Export timeline",
+                ("psd_sequence", "import") => "Read frames",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -32939,8 +33054,8 @@ mod operation_tests {
         {
             let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
                 &source,
-                8,
-                4,
+                16,
+                16,
                 24,
                 &crate::media_pipeline::MediaTags::default(),
                 &[],
@@ -32950,8 +33065,8 @@ mod operation_tests {
             writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
             writer.set_video_sample_depth(0x0028);
             for frame in 0..3u16 {
-                let mut rgba = Vec::with_capacity(8 * 4 * 4);
-                for pixel in 0..32usize {
+                let mut rgba = Vec::with_capacity(16 * 16 * 4);
+                for pixel in 0..256usize {
                     rgba.extend_from_slice(&[
                         24_000u16 + frame * 256,
                         12_000,
@@ -32961,8 +33076,8 @@ mod operation_tests {
                 }
                 let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
                     &rgba,
-                    8,
-                    4,
+                    16,
+                    16,
                     true,
                     disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
                     1,
@@ -33073,6 +33188,220 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn psd_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_documents() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("psd-sequence-gui");
+        let source = data.path.join("psd-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                16,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u16 {
+                let mut rgba = Vec::with_capacity(16 * 16 * 4);
+                for pixel in 0..256usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16 + frame * 256,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    16,
+                    16,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:psd_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the layered document sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the layered document sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:compression:")),
+            "the panel offers the ways of storing the picture"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:color_mode:")),
+            "the panel offers the PSD colour mode selector"
+        );
+        app.action("op:choice:color_mode:cmyk").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "cmyk");
+        app.action("op:choice:color_mode:lab").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "lab");
+        app.action("op:choice:color_mode:rgb").unwrap();
+        assert_eq!(app.operation.field("color_mode"), "rgb");
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:alpha:source"),
+            "the panel offers the ways of handling the transparency"
+        );
+        let mut all_export_hits = std::collections::BTreeSet::new();
+        for page in 0..4 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for h in &app.hits {
+                all_export_hits.insert(h.action.clone());
+            }
+        }
+        assert!(
+            all_export_hits.contains("op:field:read_cache_frames"),
+            "the panel exposes runtime-configurable read_cache_frames"
+        );
+        assert!(
+            all_export_hits.contains("op:field:queue_depth"),
+            "the panel exposes runtime-configurable queue_depth"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the export action does not offer the field of the timeline export"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the export action does not offer the reel list of the timeline export"
+        );
+
+        // The timeline export offers the timeline and the reels it draws from.
+        app.action("op:action:export_timeline").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the timeline export offers the timeline field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the timeline export offers the reel list"
+        );
+
+        // The status action asks for no path at all.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the status action offers no source"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the status action offers no timeline"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bit_depth"),
+            "the status action still offers the shape of the sequence"
+        );
+
+        // Back to the export, and run it on the mezzanine master.
+        app.action("op:action:export").unwrap();
+        let output = data.path.join("gui-layered-documents");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 16);
+        assert_eq!(response["height"], 16);
+        assert_eq!(response["compression"], "rle");
+        assert_eq!(response["alpha"], "source");
+        assert!(
+            output.join("frame0001.psd").is_file(),
+            "the GUI layered document export must write the documents"
+        );
+
+        let (lines, label) =
+            operation_result_lines("psd_sequence", Some(response), "").expect("the details format");
+        assert_eq!(label, "Documents");
+        assert!(lines[0].contains("3 frames written"), "{lines:?}");
+        assert!(lines[0].contains("8 bit"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+
+        // Switch to import: codec selector and bitrate_kbps control are exposed
+        // and wired end to end into the H.264 encoder.
+        app.action("op:action:import").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:codec:lossless"),
+            "the import action offers the lossless codec option"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:codec:h264"),
+            "the import action offers the bitrate-controlled h264 codec option"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"),
+            "the import action exposes the bitrate_kbps control"
+        );
+
+        let gui_movie = data.path.join("gui-h264-import.mp4");
+        app.operation.source.clear();
+        app.operation.output.clear();
+        app.operation.bitrate.clear();
+        app.action("op:field:source").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(gui_movie.to_str().unwrap());
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("350");
+        execute(&mut app, &mut canvas);
+        let imp_response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(imp_response["action"], "import");
+        assert_eq!(imp_response["codec"], "h264");
+        assert_eq!(imp_response["bitrate_kbps"], 350);
+        assert_eq!(imp_response["bitrate_applied"], true);
+        assert_eq!(imp_response["frames"], 3);
+        assert!(gui_movie.is_file(), "the GUI H.264 import must write the movie");
+        let (imp_lines, _) = operation_result_lines("psd_sequence", Some(imp_response), "")
+            .expect("the import details format");
+        assert!(imp_lines[0].contains("h264"), "{imp_lines:?}");
+        assert!(imp_lines.iter().any(|l| l.contains("350 kbps")), "{imp_lines:?}");
     }
 
     #[test]
