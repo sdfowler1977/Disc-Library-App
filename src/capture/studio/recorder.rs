@@ -8212,7 +8212,6 @@ struct SharedDelayState {
     started_at: Instant,
     stop_requested: bool,
     transport_error: Option<String>,
-    worker_done: bool,
     first_send_offset_ms: Option<u64>,
     first_video_send_offset_ms: Option<u64>,
     first_audio_send_offset_ms: Option<u64>,
@@ -8222,6 +8221,14 @@ struct SharedDelayState {
 impl SharedDelayState {
     fn elapsed_ms(&self) -> u64 {
         self.started_at.elapsed().as_millis() as u64
+    }
+
+    fn record_transport_error(&mut self, error: String) {
+        // A failure during cleanup must preserve the original delivery error.
+        if self.transport_error.is_none() {
+            self.transport_error = Some(error.clone());
+            self.buffer.record_error(error);
+        }
     }
 }
 
@@ -8233,7 +8240,6 @@ pub(crate) struct DelayedPacketSink {
     shared: Arc<(Mutex<SharedDelayState>, std::sync::Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
     publish_global: bool,
-    finished: bool,
 }
 
 impl DelayedPacketSink {
@@ -8255,7 +8261,6 @@ impl DelayedPacketSink {
                 started_at: Instant::now(),
                 stop_requested: false,
                 transport_error: None,
-                worker_done: false,
                 first_send_offset_ms: None,
                 first_video_send_offset_ms: None,
                 first_audio_send_offset_ms: None,
@@ -8371,15 +8376,13 @@ impl DelayedPacketSink {
                         }
                         if let Some(err) = first_err {
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                            st.transport_error = Some(err.clone());
-                            st.buffer.record_error(err);
+                            st.record_transport_error(err);
                             if publish_global {
                                 let now_ms = st.elapsed_ms();
                                 update_live_status(st.buffer.status_at(now_ms));
                             }
+                            drop(st);
                             let _ = inner.finish();
-                            st.worker_done = true;
-                            cvar.notify_all();
                             return;
                         }
                     }
@@ -8387,17 +8390,12 @@ impl DelayedPacketSink {
                         let finish_res = inner.finish();
                         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                         if let Err(err) = finish_res {
-                            if st.transport_error.is_none() {
-                                st.transport_error = Some(err.clone());
-                                st.buffer.record_error(err);
-                            }
+                            st.record_transport_error(err);
                         }
                         if publish_global {
                             let now_ms = st.elapsed_ms();
                             update_live_status(st.buffer.status_at(now_ms));
                         }
-                        st.worker_done = true;
-                        cvar.notify_all();
                         return;
                     }
                 }
@@ -8407,7 +8405,6 @@ impl DelayedPacketSink {
             shared,
             worker: Some(worker),
             publish_global,
-            finished: false,
         })
     }
 
@@ -8432,6 +8429,10 @@ impl DelayedPacketSink {
 
 impl PacketSink for DelayedPacketSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
+        // A live producer must not keep queuing packets for a failed worker.
+        if self.worker.as_ref().is_some_and(|worker| worker.is_finished()) {
+            self.finish()?;
+        }
         let (lock, cvar) = &*self.shared;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = st.transport_error {
@@ -8452,25 +8453,25 @@ impl PacketSink for DelayedPacketSink {
     }
 
     fn finish(&mut self) -> R<()> {
-        if self.finished {
-            return Ok(());
-        }
-        self.finished = true;
-        {
-            let (lock, cvar) = &*self.shared;
-            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = self.worker.take() {
             st.stop_requested = true;
             cvar.notify_all();
+            // The worker needs this lock to drain the queue and report errors.
+            drop(st);
+            let joined = handle.join();
+            st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if joined.is_err() {
+                st.record_transport_error("The broadcast delay worker panicked".into());
+                if self.publish_global {
+                    disc_library::stream_broadcast_delay::update_live_status(
+                        st.buffer.status_at(st.elapsed_ms()),
+                    );
+                }
+            }
         }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-        let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref err) = st.transport_error {
-            return Err(err.clone());
-        }
-        Ok(())
+        st.transport_error.clone().map_or(Ok(()), Err)
     }
 }
 
@@ -10338,6 +10339,81 @@ mod tests {
         assert_eq!((ts, dur), (0, 10_000_000));
         let (ts, dur) = audio_timing(48_000, 24_000);
         assert_eq!((ts, dur), (10_000_000, 5_000_000));
+    }
+
+    #[test]
+    fn stream_broadcast_delay_worker_panic_fails_publication() {
+        use disc_library::stream_broadcast_delay::{
+            live_status_snapshot, update_live_status, BroadcastDelayConfig, DelayState, FlushPace,
+        };
+
+        struct InterruptedTransport;
+        impl PacketSink for InterruptedTransport {
+            fn write_packet(&mut self, _: &Packet) -> R<()> {
+                panic!("interrupted packet write");
+            }
+            fn finish(&mut self) -> R<()> {
+                Ok(())
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        let previous = live_status_snapshot();
+        let config = BroadcastDelayConfig {
+            enabled: true,
+            delay_ms: 1_000,
+            flush_pace: FlushPace::Fast,
+            ..BroadcastDelayConfig::default()
+        };
+        let mut sink = DelayedPacketSink::new(Box::new(InterruptedTransport), config, true).unwrap();
+        let packet = Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: vec![1, 2, 3],
+        };
+        sink.write_packet(&packet).unwrap();
+        let error = sink
+            .finish()
+            .expect_err("the worker did not publish the packet");
+        let live = live_status_snapshot();
+        update_live_status(previous);
+        assert!(error.contains("worker"), "{error}");
+        let status = sink.status_snapshot();
+        assert_eq!(status.state, DelayState::Error);
+        assert_eq!(status.last_error.as_ref(), Some(&error));
+        assert_eq!(live.state, DelayState::Error);
+        assert_eq!(live.last_error, status.last_error);
+        assert_eq!(sink.delivery_timings().0, None);
+        assert_eq!(sink.finish(), Err(error.clone()));
+        assert_eq!(sink.write_packet(&packet), Err(error));
+    }
+
+    #[test]
+    fn stream_broadcast_delay_worker_panic_on_close_is_scoped_to_the_stream() {
+        struct InterruptedClose;
+        impl PacketSink for InterruptedClose {
+            fn write_packet(&mut self, _: &Packet) -> R<()> {
+                Ok(())
+            }
+            fn finish(&mut self) -> R<()> {
+                panic!("interrupted transport close");
+            }
+        }
+
+        let delayed =
+            DelayedPacketSink::new(Box::new(InterruptedClose), Default::default(), false).unwrap();
+        let failure = Arc::new(Mutex::new(None));
+        let mut stream = ResilientSink {
+            inner: Box::new(delayed),
+            failure: failure.clone(),
+            first_picture: None,
+        };
+        stream.finish().expect("local recording can still finish");
+        assert!(failure
+            .lock()
+            .unwrap()
+            .as_deref()
+            .is_some_and(|e| e.contains("worker")));
     }
 
     #[test]

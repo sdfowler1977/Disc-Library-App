@@ -1092,6 +1092,96 @@ fn served_rpc_settings_scoped_failure_and_nonblocking_unrelated_sources() {
 }
 
 #[test]
+fn unwritable_history_preserves_configure_and_reset_results() {
+    let scratch = Scratch::new("settings-history");
+    let data = scratch.data();
+    // A directory blocks atomic replacement regardless of file permissions.
+    let history = data.join("stream_broadcast_delay.json");
+    fs::create_dir(&history).unwrap();
+    let status = || cli_ok(&data, &["--stream-broadcast-delay", r#"{"action":"status"}"#]);
+    let configured = cli_ok(
+        &data,
+        &[
+            "--stream-broadcast-delay",
+            r#"{"action":"configure","enabled":true,"delay_ms":425}"#,
+        ],
+    );
+    assert_eq!(configured["ok"], true);
+    assert_eq!(configured["status"]["configured_delay_ms"], 425);
+    assert_eq!(status()["config"]["delay_ms"], 425);
+    assert!(configured["history_warning"].is_string());
+
+    let server = Server::start(&data);
+    let reset = server.call_ok("stream_broadcast_delay", json!({"action": "reset"}));
+    assert_eq!(reset["ok"], true);
+    assert_eq!(reset["config"]["enabled"], false);
+    assert_eq!(status()["config"]["delay_ms"], 0);
+    assert!(reset["history_warning"].is_string());
+    assert!(history.is_dir());
+}
+
+#[test]
+fn unwritable_history_preserves_served_stream_delivery_and_scoped_errors() {
+    let scratch = Scratch::new("stream-history");
+    let data = scratch.data();
+    let video = scratch.path("input.mp4");
+    generate_playable_mp4(&video, 64, 48, 10, 4);
+    let history = data.join("stream_broadcast_delay.json");
+    fs::create_dir(&history).unwrap();
+    let server = Server::start(&data);
+    let error = server.call_err(
+        "stream_broadcast_delay",
+        json!({"action": "stream", "source": video, "endpoint": "invalid"}),
+    );
+    assert!(!error.is_empty());
+    let unrelated = server.call_ok("render_delay", json!({"action": "status"}));
+    assert!(unrelated.is_object());
+
+    let (port, receiver) = spawn_timed_rtmp_receiver();
+    let response = server.rpc(
+        "tools/call",
+        json!({
+            "name": "stream_broadcast_delay",
+            "arguments": {
+                "action": "stream", "source": video,
+                "endpoint": format!("rtmp://127.0.0.1:{port}/live/history"),
+                "enabled": true, "delay_ms": 75, "frame_count": 4, "fps": 10
+            }
+        }),
+    );
+    let capture = receiver.join().unwrap();
+    let frames = capture.video_packets.iter()
+        .filter(|p| p.payload.get(1) == Some(&1))
+        .count();
+    assert_eq!(frames, 4);
+    assert!(capture.audio_packets.iter().any(|p| p.payload.get(1) == Some(&1)));
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    let summary = &response["result"]["structuredContent"];
+    assert_eq!(summary["ok"], true);
+    assert!(summary["history_warning"].is_string());
+    assert_eq!(summary["stream_delivery"]["video_packets_sent"], frames);
+    assert!(summary["stream_delivery"]["wire_bytes_sent"].as_u64().unwrap() > 0);
+    let status = server.call_ok("stream_broadcast_delay", json!({"action": "status"}));
+    assert_eq!(status["status"]["video_packets_sent"], frames);
+    assert!(status["last_run"].is_null());
+    assert!(history.is_dir());
+}
+
+#[test]
+fn failed_settings_write_still_refuses_configure_and_reset() {
+    let scratch = Scratch::new("settings-write");
+    let data = scratch.data();
+    fs::create_dir(data.join("studio.lock")).unwrap();
+    for request in [
+        r#"{"action":"configure","delay_ms":425}"#,
+        r#"{"action":"reset"}"#,
+    ] {
+        assert!(!cli_err(&data, &["--stream-broadcast-delay", request]).is_empty());
+    }
+    assert!(!data.join("stream_broadcast_delay.json").exists());
+}
+
+#[test]
 fn configuration_keeps_temporary_overrides_and_older_settings_separate() {
     let scratch = Scratch::new("registry-precedence");
     let data = scratch.data();

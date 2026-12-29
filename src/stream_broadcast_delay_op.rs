@@ -116,13 +116,20 @@ pub(crate) fn legacy_defaults() -> R<serde_json::Map<String, Value>> {
 fn save_history(state: &BroadcastDelayHistory) -> R<()> {
     let path = state_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create state directory {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let body = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("Failed to serialize stream_broadcast_delay state: {e}"))?;
+    let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
     crate::queue::save(&path, &body)
-        .map_err(|e| format!("Failed to save stream_broadcast_delay state: {e}"))
+}
+
+// History is descriptive. Settings and stream publication have their own
+// required writes, which must succeed before returning a response.
+fn with_history_warning(mut response: Value, saved: R<()>) -> Value {
+    if let Err(reason) = saved {
+        response["history_warning"] =
+            json!(format!("Could not save broadcast delay history · {reason}"));
+    }
+    response
 }
 
 enum ConnectedTransport {
@@ -1080,17 +1087,19 @@ fn action_configure(input: &Value, request: &Value) -> R<Value> {
     crate::engine_cli::save_broadcast_delay_settings(request)?;
     let mut history = load_history();
     history.last_status = BroadcastDelayStatus::from_config(&settings.config);
-    save_history(&history)?;
     reset_live_status(&settings.config);
-    configuration_response("configure", &settings, &history.last_status)
+    let response = configuration_response("configure", &settings, &history.last_status)?;
+    Ok(with_history_warning(response, save_history(&history)))
 }
 
 fn action_reset(request: &Value) -> R<Value> {
     crate::engine_cli::save_broadcast_delay_settings(request)?;
-    save_history(&BroadcastDelayHistory::default())?;
+    let saved = save_history(&BroadcastDelayHistory::default());
     let settings = current_settings()?;
     reset_live_status(&settings.config);
-    configuration_response("reset", &settings, &BroadcastDelayStatus::from_config(&settings.config))
+    let status = BroadcastDelayStatus::from_config(&settings.config);
+    let response = configuration_response("reset", &settings, &status)?;
+    Ok(with_history_warning(response, saved))
 }
 
 fn action_stream(input: &Value) -> R<Value> {
@@ -1654,9 +1663,7 @@ fn action_stream(input: &Value) -> R<Value> {
     history.last_endpoint = Some(redacted_endpoint);
     history.last_status = final_status;
     history.last_run_summary = Some(summary.clone());
-    save_history(&history)?;
-
-    Ok(summary)
+    Ok(with_history_warning(summary, save_history(&history)))
 }
 
 #[cfg(test)]

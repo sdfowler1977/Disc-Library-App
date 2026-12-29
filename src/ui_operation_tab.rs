@@ -2512,6 +2512,9 @@ fn format_stream_broadcast_delay_lines(response: &OperationValue) -> Vec<String>
             if enabled { "Enabled" } else { "Disabled" }
         ),
     );
+    if let Some(warning) = response["history_warning"].as_str() {
+        push_wrapped(&mut lines, warning);
+    }
     let limit_label = if yolo {
         "uncapped (YOLO)".to_owned()
     } else if limit_bytes > 0 {
@@ -37589,6 +37592,35 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn stream_broadcast_delay_gui_reports_unsaved_history_alongside_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stream-delay-history");
+        let previous = disc_library::stream_broadcast_delay::live_status_snapshot();
+        fs::create_dir(data.path.join("stream_broadcast_delay.json")).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:stream_broadcast_delay").unwrap();
+        app.action("op:action:configure").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:toggle:enabled").unwrap();
+        app.action("op:field:delay_ms").unwrap();
+        app.input("425");
+        execute(&mut app, &mut canvas);
+        let result = &app.operation.result;
+        let response = app.operation.last_response.as_ref().expect(result);
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["config"]["delay_ms"], 425);
+        assert!(result.contains("Delay 425 ms"), "{result}");
+        assert!(result.contains("history"), "{result}");
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_BROADCAST_DELAY_HISTORY_PNG") {
+            app.draw(&mut canvas);
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        disc_library::stream_broadcast_delay::update_live_status(previous);
     }
 
     #[test]
