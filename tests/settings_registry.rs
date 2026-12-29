@@ -1796,6 +1796,8 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "stream.podcast_auto_sync",
         "stream.wishlist_auto_match",
         "capture.auto_skip_ads",
+        "capture.ad_skip_enter_frames",
+        "capture.ad_skip_resume_frames",
         "capture.auto_chapter_markers",
         // Optical & legacy tape preservation floor
         "disc.multi_language_audio",
@@ -1937,6 +1939,57 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+    assert_eq!(reg.get_int("capture.ad_skip_resume_frames").unwrap(), 4);
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_enter_frames"),
+        "broadcast_output"
+    );
+    assert_eq!(
+        settings_registry::setting_category("capture.ad_skip_resume_frames"),
+        "broadcast_output"
+    );
+    for key in ["capture.ad_skip_enter_frames", "capture.ad_skip_resume_frames"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err());
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err());
+        reg.set_user(key, SettingValue::Int(1)).unwrap();
+        reg.set_user(key, SettingValue::Int(1_000_000)).unwrap();
+        reg.set_user(key, SettingValue::Int(i128::from(i64::MAX))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), i64::MAX);
+    }
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn live_ad_skip_classifier_thresholds_are_registered_bounded_and_audit_clean() {
+    let mut reg = SettingsRegistry::new();
+    for &(key, _, _, default, min, max) in settings_registry::LIVE_AD_SKIP_THRESHOLDS {
+        assert_eq!(reg.get_int(key).unwrap(), default, "{key} default");
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "broadcast_output",
+            "{key} category"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(min) - 1)).is_err(),
+            "{key} must reject below min {min}"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(i128::from(max) + 1)).is_err(),
+            "{key} must reject above max {max}"
+        );
+        reg.set_user(key, SettingValue::Int(i128::from(min))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), min);
+        reg.set_user(key, SettingValue::Int(i128::from(max))).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), max);
+        reg.set_user(key, SettingValue::Int(i128::from(default))).unwrap();
+    }
+    assert!(reg.audit().is_empty());
 }
 
 #[test]
@@ -2284,6 +2337,52 @@ fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
         av1.label
     );
     assert!(reg.audit().is_empty());
+}
+
+#[test]
+fn ad_breaks_snap_ms_is_uncapped_and_capture_ad_features_remain_opt_in() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), 2000);
+    assert_eq!(reg.get_bool("capture.auto_skip_ads").unwrap(), false);
+    assert_eq!(reg.get_bool("capture.clean_copy").unwrap(), false);
+
+    let snap_desc = reg
+        .descriptors()
+        .iter()
+        .find(|d| d.key == "ad_breaks.snap_ms")
+        .expect("ad_breaks.snap_ms descriptor");
+    assert_eq!(snap_desc.rule, Rule::NonNegative);
+
+    for accepted in [0i64, 30_000, 30_001, 45_000, 1_000_000] {
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(i128::from(accepted)))
+            .unwrap_or_else(|e| panic!("ad_breaks.snap_ms must accept {accepted}: {e}"));
+        assert_eq!(reg.get_int("ad_breaks.snap_ms").unwrap(), accepted);
+    }
+    assert!(
+        reg.set_user("ad_breaks.snap_ms", SettingValue::Int(-1))
+            .is_err(),
+        "ad_breaks.snap_ms must reject negative values"
+    );
+    for key in ["ad_breaks.stream_chunk_bytes", "ad_breaks.audio_working_bytes"] {
+        assert_eq!(reg.get_int(key).unwrap(), 0, "{key} default must be 0 (auto)");
+        let desc = reg
+            .descriptors()
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("{key} descriptor missing"));
+        assert_eq!(desc.unit, Unit::Bytes);
+        assert_eq!(desc.rule, Rule::NonNegative);
+        for accepted in [0i64, 65_536, 2 * 1024 * 1024, 16 * 1024 * 1024, 256 * 1024 * 1024] {
+            reg.set_user(key, SettingValue::Int(i128::from(accepted)))
+                .unwrap_or_else(|e| panic!("{key} must accept {accepted}: {e}"));
+            assert_eq!(reg.get_int(key).unwrap(), accepted);
+        }
+        assert!(
+            reg.set_user(key, SettingValue::Int(-1)).is_err(),
+            "{key} must reject negative values"
+        );
+    }
+    assert!(reg.audit().is_empty(), "{:?}", reg.audit());
 }
 
 #[test]

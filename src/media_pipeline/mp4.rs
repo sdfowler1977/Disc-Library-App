@@ -3562,6 +3562,37 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
     Ok(read_tracks_budgeted(path, true)?.tracks)
 }
 
+/// Read the movie timescale (`mvhd`) and each track's raw `(media_start, delay)`
+/// from its `edts`/`elst` box (in track ticks and movie ticks respectively),
+/// matching the exact track order returned by [`read_tracks`].
+pub fn read_track_edits(path: &Path) -> R<(u64, Vec<(u64, u64)>)> {
+    let moov_data = top_level_box(path, b"moov")?;
+    let moov = moov_data.as_slice();
+    let movie_clock = find_box(moov, b"mvhd")
+        .and_then(|header| {
+            let at = if *header.first()? == 1 { 20 } else { 12 };
+            Some(u64::from(u32::from_be_bytes(
+                header.get(at..at + 4)?.try_into().ok()?,
+            )))
+        })
+        .filter(|&n| n > 0)
+        .ok_or("Missing movie timescale")?;
+    let mut edits = Vec::new();
+    for (code, (start, end)) in boxes(moov) {
+        if &code != b"trak" {
+            continue;
+        }
+        let trak = &moov[start..end];
+        if read_track_budgeted(trak, true)?.is_some() {
+            edits.push(edit_start(trak).unwrap_or((0, 0)));
+        }
+    }
+    if edits.is_empty() {
+        return Err("The MP4 file has no tracks".into());
+    }
+    Ok((movie_clock, edits))
+}
+
 fn edit_start(trak: &[u8]) -> Option<(u64, u64)> {
     let list = find_box(find_box(trak, b"edts")?, b"elst")?;
     let count = u32::from_be_bytes(list.get(4..8)?.try_into().ok()?) as usize;
@@ -4617,6 +4648,9 @@ pub fn read_sample_into(
         .map_err(|e| format!("Cannot read the sample: {e}"))?;
     Ok(())
 }
+
+#[path = "sample_edits.rs"]
+pub mod sample_edits;
 
 /// Read one sample of a track out of an open file.
 pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {

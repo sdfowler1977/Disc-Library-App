@@ -1504,6 +1504,16 @@ impl App {
             .studio_settings
             .get_bool("capture.auto_skip_ads")
             .unwrap_or(false);
+        let ad_enter = self
+            .studio_settings
+            .get_int("capture.ad_skip_enter_frames")
+            .unwrap_or(6)
+            .max(1);
+        let ad_resume = self
+            .studio_settings
+            .get_int("capture.ad_skip_resume_frames")
+            .unwrap_or(4)
+            .max(1);
         let live_vsr = self
             .studio_settings
             .get_bool("upscale.capture_live_vsr")
@@ -1562,8 +1572,23 @@ impl App {
             );
         }
 
-        self.btn(c, ix, r5, 210, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
-        self.btn(c, ix + 218, r5, 190, 28, "operations_page", "Open Timeline / Operations", 0);
+        let nle_w = if iw >= 680 { 186 } else { 210 };
+        let ops_w = if iw >= 680 { 130 } else { 190 };
+        self.btn(c, ix, r5, nle_w, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
+        self.btn(c, ix + nle_w + 8, r5, ops_w, 28, "operations_page", if iw >= 680 { "Operations" } else { "Open Timeline / Operations" }, 0);
+        if iw >= 680 {
+            let enter_lbl = format!("Ad In: {ad_enter}");
+            let resume_lbl = format!("Ad Out: {ad_resume}");
+            let right_end = ix + iw;
+            let resume_x = right_end - 158;
+            let enter_x = resume_x - 160;
+            self.btn(c, enter_x, r5, 26, 28, "pro:dec:capture.ad_skip_enter_frames", "−", 0);
+            self.btn(c, enter_x + 28, r5, 96, 28, "pro:ad_skip_settings", &enter_lbl, if ad_skip { 2 } else { 0 });
+            self.btn(c, enter_x + 126, r5, 26, 28, "pro:inc:capture.ad_skip_enter_frames", "+", 0);
+            self.btn(c, resume_x, r5, 26, 28, "pro:dec:capture.ad_skip_resume_frames", "−", 0);
+            self.btn(c, resume_x + 28, r5, 102, 28, "pro:ad_skip_settings", &resume_lbl, if ad_skip { 2 } else { 0 });
+            self.btn(c, resume_x + 132, r5, 26, 28, "pro:inc:capture.ad_skip_resume_frames", "+", 0);
+        }
     }
 
     fn take_program_scene(&mut self, target: usize) -> R<()> {
@@ -1644,6 +1669,20 @@ impl App {
                 return Some(res);
             }
             return Some(Err("Malformed studio setting action".into()));
+        }
+        if let Some(setting_key) = key.strip_prefix("pro:inc:") {
+            return self.handle_settings_studio_json_action(&format!("cfg:inc:{setting_key}"));
+        }
+        if let Some(setting_key) = key.strip_prefix("pro:dec:") {
+            return self.handle_settings_studio_json_action(&format!("cfg:dec:{setting_key}"));
+        }
+        if key == "pro:ad_skip_settings" {
+            let _ = self.commit_studio_json_edit();
+            self.page = Page::Settings;
+            self.settings_tab = 1;
+            self.settings_page = 0;
+            self.settings_search = "capture.ad_skip_".into();
+            return Some(Ok(()));
         }
         if let Some(idx_str) = key.strip_prefix("pro:scene:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
