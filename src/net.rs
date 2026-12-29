@@ -696,6 +696,10 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["fps"] = json!({"type":"integer","minimum":0});
                 props["frame_count"] = json!({"type":"integer","minimum":0});
                 props["pacing_ms"] = json!({"type":"integer","minimum":0});
+                props["min_pacing_ms"] = json!({"type":"integer","minimum":0});
+                props["connect_timeout_ms"] = json!({"type":"integer","minimum":1});
+                props["audio_end_behavior"] =
+                    json!({"type":"string","enum":["pad","end","loop"]});
                 props["video_bitrate_kbps"] = json!({"type":"integer","minimum":1});
                 props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1});
                 props["keyframe_interval_seconds"] = json!({"type":"integer","minimum":1});
@@ -2801,7 +2805,7 @@ fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     frame.extend_from_slice(b);
     s.write_all(&frame).s()?;
     let _ = s.flush();
-    // RFC 7230 Â§6.6 graceful teardown: send FIN first and wait briefly for the
+    // RFC 7230 §6.6 graceful teardown: send FIN first and wait briefly for the
     // peer to drain and close before closesocket(), avoiding Windows loopback
     // WSAECONNRESET (10054) races under concurrent RPC traffic.
     let _ = s.shutdown(std::net::Shutdown::Write);

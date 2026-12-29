@@ -93,7 +93,55 @@ fn the_stream_broadcast_delay_settings_are_read_and_validated() {
     let cfg = settings_registry::stream_broadcast_delay_config(&registry).unwrap();
     assert_eq!(cfg.memory_limit_bytes, 4_194_304);
 
-    // Invalid choices and negative durations are refused.
+    // Runtime-configurable connect timeout, automatic pacing floor, audio end behavior,
+    // and unclamped audio bitrate above 576 kbps.
+    registry
+        .set_user(
+            "stream_broadcast_delay.connect_timeout_ms",
+            SettingValue::Int(4_500),
+        )
+        .unwrap();
+    registry
+        .set_user("stream_broadcast_delay.min_pacing_ms", SettingValue::Int(5))
+        .unwrap();
+    registry
+        .set_user(
+            "stream_broadcast_delay.audio_end_behavior",
+            SettingValue::Text("end".into()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "stream_broadcast_delay.audio_bitrate_kbps",
+            SettingValue::Int(768),
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .get_int("stream_broadcast_delay.connect_timeout_ms")
+            .unwrap(),
+        4_500
+    );
+    assert_eq!(
+        registry
+            .get_int("stream_broadcast_delay.min_pacing_ms")
+            .unwrap(),
+        5
+    );
+    assert_eq!(
+        registry
+            .get_text("stream_broadcast_delay.audio_end_behavior")
+            .unwrap(),
+        "end"
+    );
+    assert_eq!(
+        registry
+            .get_int("stream_broadcast_delay.audio_bitrate_kbps")
+            .unwrap(),
+        768
+    );
+
+    // Invalid choices and non-positive timeouts are refused.
     assert!(registry
         .set_user(
             "stream_broadcast_delay.stop_behavior",
@@ -101,10 +149,26 @@ fn the_stream_broadcast_delay_settings_are_read_and_validated() {
         )
         .is_err());
     assert!(registry
+        .set_user(
+            "stream_broadcast_delay.audio_end_behavior",
+            SettingValue::Text("wrap".into()),
+        )
+        .is_err());
+    assert!(registry
+        .set_user(
+            "stream_broadcast_delay.connect_timeout_ms",
+            SettingValue::Int(0),
+        )
+        .is_err());
+    assert!(registry
         .set_user("stream_broadcast_delay.delay_ms", SettingValue::Int(-5))
         .is_err());
     assert_eq!(
         settings_registry::setting_category("stream_broadcast_delay.delay_ms"),
+        "broadcast_output"
+    );
+    assert_eq!(
+        settings_registry::setting_category("stream_broadcast_delay.connect_timeout_ms"),
         "broadcast_output"
     );
 }

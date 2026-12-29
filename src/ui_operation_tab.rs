@@ -36878,11 +36878,24 @@ mod operation_tests {
         assert!(!app.hits.iter().any(|h| h.action == "op:field:source"));
         assert!(!app.hits.iter().any(|h| h.action == "op:field:endpoint"));
 
-        // Configure and run via the native Operations UI.
+        // Configure and run via the native Operations UI, including newly wired
+        // connect_timeout_ms, min_pacing_ms, audio_end_behavior, and >576 kbps audio bitrate.
         app.action("op:toggle:enabled").unwrap();
         app.action("op:field:delay_ms").unwrap();
         app.input("1500");
         app.action("op:choice:stop_behavior:discard").unwrap();
+        app.operation
+            .fields
+            .insert("connect_timeout_ms".into(), "4000".into());
+        app.operation
+            .fields
+            .insert("min_pacing_ms".into(), "4".into());
+        app.operation
+            .fields
+            .insert("audio_end_behavior".into(), "end".into());
+        app.operation
+            .fields
+            .insert("audio_bitrate_kbps".into(), "768".into());
         execute(&mut app, &mut canvas);
         let resp = app
             .operation
@@ -36892,6 +36905,10 @@ mod operation_tests {
         assert_eq!(resp["action"], "configure");
         assert_eq!(resp["config"]["delay_ms"], 1500);
         assert_eq!(resp["config"]["stop_behavior"], "discard");
+        assert_eq!(resp["connect_timeout_ms"], 4000);
+        assert_eq!(resp["min_pacing_ms"], 4);
+        assert_eq!(resp["audio_end_behavior"], "end");
+        assert_eq!(resp["audio_bitrate_kbps"], 768);
 
         let (lines, label) = operation_result_lines("stream_broadcast_delay", Some(resp), "")
             .expect("formatted broadcast delay status lines");

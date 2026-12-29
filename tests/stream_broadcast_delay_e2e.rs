@@ -139,7 +139,6 @@ fn generate_playable_mp4(path: &Path, width: usize, height: usize, fps: u32, fra
         aac.audio_specific_config(),
     ));
 
-    let samples_per_frame = (48_000 / fps as usize).max(1024);
     let mut sample_cursor = 0usize;
     for idx in 0..frames {
         let mut rgb = vec![0u8; width * height * 3];
@@ -158,8 +157,11 @@ fn generate_playable_mp4(path: &Path, width: usize, height: usize, fps: u32, fra
             .write_video_sample(&encoded.avcc_sample, encoded.keyframe)
             .unwrap();
 
-        let mut pcm = Vec::with_capacity(samples_per_frame * 2);
-        for _ in 0..samples_per_frame {
+        let (sample_start, sample_end) =
+            disc_library::stream_broadcast_delay::frame_audio_sample_range(idx, fps, 48_000);
+        let frame_samples = sample_end.saturating_sub(sample_start);
+        let mut pcm = Vec::with_capacity(frame_samples * 2);
+        for _ in 0..frame_samples {
             let t = sample_cursor as f64 / 48_000.0;
             let s = (2.0 * std::f64::consts::PI * 440.0 * t).sin();
             let v = (s * 12_000.0).round() as i16;
@@ -1118,6 +1120,9 @@ fn operations_widget_declaration_and_widget_diagnostics_pass() {
         "stop_behavior:choice:flush|discard",
         "flush_pace:choice:realtime|fast",
         "preserve_sync:bool",
+        "min_pacing_ms:uint",
+        "connect_timeout_ms:uint",
+        "audio_end_behavior:choice:pad|end|loop",
         "workers:uint",
         "yolo:bool",
     ] {
@@ -1149,5 +1154,185 @@ fn operations_widget_declaration_and_widget_diagnostics_pass() {
         output.status.success(),
         "--widget-diagnostics failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn sixty_fps_stream_stays_in_av_sync_honors_high_audio_bitrate_and_streams_under_budget_lease() {
+    let scratch = Scratch::new("sixty-fps-sync-bitrate-lease");
+    let data = scratch.data();
+    let video_src = scratch.path("real-60fps.mp4");
+    generate_playable_mp4(&video_src, 64, 48, 60, 60);
+
+    let (port, receiver) = spawn_timed_rtmp_receiver();
+    let request = json!({
+        "action": "stream",
+        "source": video_src,
+        "endpoint": format!("rtmp://127.0.0.1:{port}/live/sync-60fps"),
+        "enabled": true,
+        "delay_ms": 300,
+        "stop_behavior": "flush",
+        "flush_pace": "fast",
+        "preserve_sync": true,
+        "fps": 60,
+        "frame_count": 60,
+        "pacing_ms": 0,
+        "min_pacing_ms": 0,
+        "audio_bitrate_kbps": 768,
+        "connect_timeout_ms": 5000,
+        "workers": 2
+    });
+
+    let response = cli_ok(&data, &["--stream-broadcast-delay", &request.to_string()]);
+    let capture = receiver.join().expect("RTMP receiver joined");
+
+    assert_eq!(response["ok"], json!(true));
+    assert_eq!(response["fps"], json!(60));
+    assert_eq!(response["frames_encoded"], json!(60));
+    // Exact 60 fps * 800 samples/frame = 48,000 samples (1000 ms), NOT 60 * 960 = 57,600 (1200 ms).
+    assert_eq!(response["audio_samples_encoded"], json!(48_000));
+    assert_eq!(response["video_duration_ms"], json!(1_000));
+    assert_eq!(response["audio_duration_ms"], json!(1_000));
+    // Audio bitrate above 576 kbps must NOT be clamped.
+    assert_eq!(response["audio_bitrate_kbps"], json!(768));
+    assert_eq!(response["connect_timeout_ms"], json!(5_000));
+    assert_eq!(response["min_pacing_ms"], json!(0));
+    // Streaming decode under a bounded memory-budget lease (< 60 total frames).
+    assert_eq!(response["streaming_decode"], json!(true));
+    let decode_window = response["decode_window_frames"].as_u64().unwrap_or(0);
+    assert!(
+        (1..=16).contains(&decode_window) && decode_window < 60,
+        "streaming decode window must be bounded (< 60 frames), got {decode_window}"
+    );
+    assert!(
+        response["decode_lease_bytes"].as_u64().unwrap_or(0) > 0,
+        "decode lease bytes must be recorded"
+    );
+
+    // Verify at the RTMP receiver that final 60 fps audio and video timestamps stay aligned
+    // within <= 50 ms (previously drifted by > 200 ms due to the 960-sample floor).
+    let last_video_ts = capture
+        .video_packets
+        .iter()
+        .filter(|p| p.payload.len() > 2 && p.payload[1] == 1)
+        .map(|p| p.ts_ms)
+        .max()
+        .expect("received 60 fps video packets");
+    let last_audio_ts = capture
+        .audio_packets
+        .iter()
+        .filter(|p| p.payload.len() > 2 && p.payload[1] == 1)
+        .map(|p| p.ts_ms)
+        .max()
+        .expect("received 60 fps audio packets");
+    assert!(
+        last_video_ts.abs_diff(last_audio_ts) <= 50,
+        "60 fps video ({last_video_ts} ms) and audio ({last_audio_ts} ms) timestamps drifted out of sync"
+    );
+}
+
+#[test]
+fn runtime_configurable_connect_timeout_pacing_floor_and_audio_end_behaviors() {
+    let scratch = Scratch::new("timeout-pacing-audio-end");
+    let data = scratch.data();
+    let photo_src = scratch.path("short-audio-photo.png");
+    let short_wav = scratch.path("short-200ms.wav");
+    generate_playable_png(&photo_src, 64, 48);
+    generate_playable_wav(&short_wav, 200);
+
+    // 1. Runtime-configurable connect_timeout_ms: bind a silent TCP listener that never
+    //    replies to RTMP handshake, pass connect_timeout_ms = 250, confirm prompt refusal
+    //    instead of waiting 15 seconds.
+    let stalled = TcpListener::bind("127.0.0.1:0").expect("bind stalled listener");
+    let stalled_port = stalled.local_addr().unwrap().port();
+    let stall_thread = thread::spawn(move || {
+        if let Ok((conn, _)) = stalled.accept() {
+            thread::sleep(Duration::from_millis(1_500));
+            drop(conn);
+        }
+    });
+    let t0 = Instant::now();
+    let timeout_req = json!({
+        "action": "stream",
+        "source": photo_src,
+        "endpoint": format!("rtmp://127.0.0.1:{stalled_port}/live/timeout-check"),
+        "connect_timeout_ms": 250,
+        "frame_count": 2
+    });
+    let timeout_err = cli_err(&data, &["--stream-broadcast-delay", &timeout_req.to_string()]);
+    let timeout_elapsed_ms = t0.elapsed().as_millis() as u64;
+    let _ = stall_thread.join();
+    assert!(!timeout_err.is_empty(), "stalled handshake must fail cleanly");
+    assert!(
+        timeout_elapsed_ms < 3_000,
+        "connect_timeout_ms=250 must fail promptly (< 3000 ms, not 15s), took {timeout_elapsed_ms} ms"
+    );
+
+    // 2. Audio end behavior "end": 200 ms WAV on 1000 ms video (10 frames @ 10 fps)
+    //    must stop emitting audio after 200 ms (9,600 samples) rather than wrapping.
+    let (end_port, end_rx) = spawn_timed_rtmp_receiver();
+    let end_req = json!({
+        "action": "stream",
+        "source": photo_src,
+        "audio_source": short_wav,
+        "endpoint": format!("rtmp://127.0.0.1:{end_port}/live/audio-end"),
+        "enabled": false,
+        "fps": 10,
+        "frame_count": 10,
+        "pacing_ms": 10,
+        "audio_end_behavior": "end"
+    });
+    let end_resp = cli_ok(&data, &["--stream-broadcast-delay", &end_req.to_string()]);
+    let _ = end_rx.join().expect("RTMP audio-end receiver joined");
+    assert_eq!(end_resp["audio_end_behavior"], json!("end"));
+    assert_eq!(end_resp["audio_packets_encoded"], json!(2));
+    assert_eq!(end_resp["audio_samples_encoded"], json!(9_600));
+    assert_eq!(end_resp["audio_duration_ms"], json!(200));
+
+    // 3. Audio end behavior "pad" (default): emits full 1000 ms padded with silence,
+    //    and "loop" explicitly wraps when requested.
+    let (pad_port, pad_rx) = spawn_timed_rtmp_receiver();
+    let pad_req = json!({
+        "action": "stream",
+        "source": photo_src,
+        "audio_source": short_wav,
+        "endpoint": format!("rtmp://127.0.0.1:{pad_port}/live/audio-pad"),
+        "enabled": false,
+        "fps": 10,
+        "frame_count": 10,
+        "pacing_ms": 10,
+        "audio_end_behavior": "pad"
+    });
+    let pad_resp = cli_ok(&data, &["--stream-broadcast-delay", &pad_req.to_string()]);
+    let _ = pad_rx.join().expect("RTMP audio-pad receiver joined");
+    assert_eq!(pad_resp["audio_end_behavior"], json!("pad"));
+    assert_eq!(pad_resp["audio_packets_encoded"], json!(10));
+    assert_eq!(pad_resp["audio_samples_encoded"], json!(48_000));
+
+    // 4. Runtime-configurable min_pacing_ms at 200 fps (25 frames):
+    //    min_pacing_ms=15 enforces >= 360 ms producer pacing vs natural 120 ms.
+    let (pace_port, pace_rx) = spawn_timed_rtmp_receiver();
+    let pace_req = json!({
+        "action": "stream",
+        "source": photo_src,
+        "audio_source": short_wav,
+        "endpoint": format!("rtmp://127.0.0.1:{pace_port}/live/min-pacing"),
+        "enabled": false,
+        "fps": 200,
+        "frame_count": 25,
+        "pacing_ms": 0,
+        "min_pacing_ms": 15,
+        "audio_end_behavior": "loop"
+    });
+    let pace_resp = cli_ok(&data, &["--stream-broadcast-delay", &pace_req.to_string()]);
+    let _ = pace_rx.join().expect("RTMP min-pacing receiver joined");
+    assert_eq!(pace_resp["min_pacing_ms"], json!(15));
+    assert_eq!(pace_resp["audio_end_behavior"], json!("loop"));
+    let prod_ms = pace_resp["stream_delivery"]["producer_finished_offset_ms"]
+        .as_u64()
+        .expect("producer_finished_offset_ms");
+    assert!(
+        prod_ms >= 320,
+        "min_pacing_ms=15 over 25 frames must pace >= 320 ms, got {prod_ms} ms"
     );
 }

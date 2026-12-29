@@ -6636,7 +6636,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "target_quality_encoding",
-        "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0â€“100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
+        "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0–100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
         TARGET_QUALITY_DEFAULTS_JSON,
     ),
     (
@@ -6771,8 +6771,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "stream_broadcast_delay",
-        "Buffer encoded live video and synchronized audio packets for a configurable delay before sending to streaming outputs while keeping local preview and local recording immediate (stream, configure, status, reset; source, audio_source, endpoint, stream_key, recording_output, preview_output, enabled, delay_ms, memory_limit_mb, memory_limit_bytes, stop_behavior, flush_pace, preserve_sync, fps, frame_count, pacing_ms, video_bitrate_kbps, audio_bitrate_kbps, keyframe_interval_seconds, workers, yolo)",
-        r#"{"enabled":false,"delay_ms":0,"memory_limit_mb":0,"memory_limit_bytes":0,"stop_behavior":"flush","flush_pace":"realtime","preserve_sync":true,"fps":0,"frame_count":0,"pacing_ms":0,"video_bitrate_kbps":1500,"audio_bitrate_kbps":128,"keyframe_interval_seconds":1,"workers":0,"yolo":false}"#,
+        "Buffer encoded live video and synchronized audio packets for a configurable delay before sending to streaming outputs while keeping local preview and local recording immediate (stream, configure, status, reset; source, audio_source, endpoint, stream_key, recording_output, preview_output, enabled, delay_ms, memory_limit_mb, memory_limit_bytes, stop_behavior, flush_pace, preserve_sync, fps, frame_count, pacing_ms, min_pacing_ms, connect_timeout_ms, audio_end_behavior, video_bitrate_kbps, audio_bitrate_kbps, keyframe_interval_seconds, workers, yolo)",
+        r#"{"enabled":false,"delay_ms":0,"memory_limit_mb":0,"memory_limit_bytes":0,"stop_behavior":"flush","flush_pace":"realtime","preserve_sync":true,"fps":0,"frame_count":0,"pacing_ms":0,"min_pacing_ms":0,"connect_timeout_ms":15000,"audio_end_behavior":"pad","video_bitrate_kbps":1500,"audio_bitrate_kbps":128,"keyframe_interval_seconds":1,"workers":0,"yolo":false}"#,
     ),
     (
         "stream_health",
@@ -8353,6 +8353,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "stream_broadcast_delay.min_pacing_ms", "Minimum automatic inter-frame pacing floor in milliseconds when pacing_ms is 0 (0 = no floor)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.connect_timeout_ms", "Streaming transport connection timeout in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(15_000), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "stream_broadcast_delay.audio_end_behavior", "Behavior when source audio ends before video finishes (pad with silence, end audio, or explicitly loop)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("pad".into()), Rule::Choice(&["pad", "end", "loop"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "stream_broadcast_delay.video_bitrate_kbps", "Target H.264 video bitrate in kbps for delayed live streaming", ValueType::Int, Unit::KilobitsPerSecond,
         SettingValue::Int(1500), Rule::PositiveU32, BOTH_MODES, 2,
     ));
@@ -9790,7 +9802,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0â€“100)",
+        "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",
         ValueType::Float, Unit::None, SettingValue::Float(90.0), Rule::Percentage, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
@@ -12627,12 +12639,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.sdr_white_nits", "SDR reference white level", 300, Unit::Nits, Rule::Positive),
         ("video.hdr_nominal_peak_nits", "HDR nominal peak luminance", 1000, Unit::Nits, Rule::Positive),
         ("video.transition_duration_ms", "Scene transition duration in ms (reset for automatic)", 300, Unit::Milliseconds, Rule::NonNegative),
-        ("video.transition_softness_px", "Edge softness in pixels (âˆ’1 automatic)", -1, Unit::Pixels, Rule::BoundedInt { min: -1, max: i64::from(u32::MAX) }),
-        ("video.transition_point_ms", "Stinger cut point in ms (âˆ’1 midpoint)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_softness_px", "Edge softness in pixels (−1 automatic)", -1, Unit::Pixels, Rule::BoundedInt { min: -1, max: i64::from(u32::MAX) }),
+        ("video.transition_point_ms", "Stinger cut point in ms (−1 midpoint)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
         ("video.transition_media_fade_in_ms", "Overlay fade in (ms)", 0, Unit::Milliseconds, Rule::NonNegative),
         ("video.transition_media_fade_out_ms", "Overlay fade out (ms)", 0, Unit::Milliseconds, Rule::NonNegative),
-        ("video.transition_audio_fade_out_ms", "Sound fade out in ms (âˆ’1 to cut)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
-        ("video.transition_audio_fade_in_ms", "Sound fade in in ms (âˆ’1 to end)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_audio_fade_out_ms", "Sound fade out in ms (−1 to cut)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
+        ("video.transition_audio_fade_in_ms", "Sound fade in in ms (−1 to end)", -1, Unit::Milliseconds, Rule::BoundedInt { min: -1, max: i64::MAX }),
         ("disc.optical_read_retries", "Optical sector read retries", 4, Unit::Count, Rule::NonNegative),
         ("disc.drive_speed_limit", "Optical drive speed limit (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:dfd706750acb5298ac49552e2783fae38fbdf591d477c4102835e49864a410f5",
+  "content_digest": "sha256:e7a3098aabd251c40794843756bf038412f6d1fb6cbebe1a5153d51fc4ec7714",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -736,6 +736,9 @@
         "fps:uint",
         "frame_count:uint",
         "pacing_ms:uint",
+        "min_pacing_ms:uint",
+        "connect_timeout_ms:uint",
+        "audio_end_behavior:choice:pad|end|loop",
         "video_bitrate_kbps:uint",
         "audio_bitrate_kbps:uint",
         "keyframe_interval_seconds:uint",

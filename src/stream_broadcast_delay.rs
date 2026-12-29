@@ -109,6 +109,147 @@ impl fmt::Display for FlushPace {
     }
 }
 
+/// Default transport connection timeout in milliseconds (runtime-configurable).
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 15_000;
+
+/// Default automatic pacing floor in milliseconds (`0` = follow true `1000/fps` cadence).
+pub const DEFAULT_MIN_PACING_MS: u32 = 0;
+
+/// Behavior when source audio ends before video frames finish streaming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEndBehavior {
+    /// Pad remaining frames with digital silence rather than repeating source audio.
+    Pad,
+    /// Stop emitting audio packets once source audio is exhausted.
+    End,
+    /// Explicitly wrap and repeat source audio from the beginning.
+    Loop,
+}
+
+impl Default for AudioEndBehavior {
+    fn default() -> Self {
+        Self::Pad
+    }
+}
+
+impl AudioEndBehavior {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Pad => "pad",
+            Self::End => "end",
+            Self::Loop => "loop",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pad" => Ok(Self::Pad),
+            "end" => Ok(Self::End),
+            "loop" => Ok(Self::Loop),
+            other => Err(format!(
+                "Invalid stream_broadcast_delay audio_end_behavior {other:?} (expected \"pad\", \"end\", or \"loop\")"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for AudioEndBehavior {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+/// Compute exact cumulative stereo sample range `[start, end)` for `frame_index`
+/// at `fps` and `sample_rate` (e.g., 48 kHz @ 60 fps = exact 800 samples/frame,
+/// with zero cumulative drift for non-divisor frame rates).
+pub fn frame_audio_sample_range(frame_index: usize, fps: u32, sample_rate: u32) -> (usize, usize) {
+    let denom = u128::from(fps.max(1));
+    let sr = u128::from(sample_rate.max(1));
+    let idx = frame_index as u128;
+    let start = (idx.saturating_mul(sr) / denom) as usize;
+    let end = (idx.saturating_add(1).saturating_mul(sr) / denom) as usize;
+    (start, end)
+}
+
+/// Slice interleaved stereo `i16` PCM for `[sample_start, sample_end)` according
+/// to the configured [`AudioEndBehavior`].
+///
+/// Never wraps source audio unless [`AudioEndBehavior::Loop`] is explicitly
+/// selected. Returns `None` in [`AudioEndBehavior::End`] mode once source audio
+/// has finished.
+pub fn slice_audio_pcm_i16(
+    source: &[i16],
+    sample_start: usize,
+    sample_end: usize,
+    behavior: AudioEndBehavior,
+) -> Option<Vec<i16>> {
+    let frame_samples = sample_end.saturating_sub(sample_start);
+    if frame_samples == 0 {
+        return None;
+    }
+    let total_frames = source.len() / 2;
+    match behavior {
+        AudioEndBehavior::Pad => {
+            let mut out = vec![0i16; frame_samples * 2];
+            if sample_start < total_frames {
+                let copy_frames = (total_frames - sample_start).min(frame_samples);
+                let src_start = sample_start * 2;
+                let src_end = (sample_start + copy_frames) * 2;
+                out[..copy_frames * 2].copy_from_slice(&source[src_start..src_end]);
+            }
+            Some(out)
+        }
+        AudioEndBehavior::End => {
+            if total_frames == 0 || sample_start >= total_frames {
+                return None;
+            }
+            let copy_frames = (total_frames - sample_start).min(frame_samples);
+            let src_start = sample_start * 2;
+            let src_end = (sample_start + copy_frames) * 2;
+            Some(source[src_start..src_end].to_vec())
+        }
+        AudioEndBehavior::Loop => {
+            if total_frames == 0 {
+                return Some(vec![0i16; frame_samples * 2]);
+            }
+            let start = sample_start % total_frames;
+            let mut out = Vec::with_capacity(frame_samples * 2);
+            for offset in 0..frame_samples {
+                let idx = (start + offset) % total_frames;
+                out.push(source[idx * 2]);
+                out.push(source[idx * 2 + 1]);
+            }
+            Some(out)
+        }
+    }
+}
+
+/// Compute scheduled release offset in microseconds for `frame_index`.
+///
+/// - When `pacing_ms > 0`, uses the explicit user inter-frame interval.
+/// - When `pacing_ms == 0`, derives the exact real-time interval from `fps`
+///   without an artificial 10 ms cap, applying `min_pacing_ms` only when
+///   configured by the user.
+pub fn scheduled_frame_offset_us(
+    frame_index: usize,
+    fps: u32,
+    pacing_ms: u32,
+    min_pacing_ms: u32,
+) -> u64 {
+    let idx = frame_index as u64;
+    if pacing_ms > 0 {
+        return idx
+            .saturating_mul(u64::from(pacing_ms))
+            .saturating_mul(1_000);
+    }
+    let natural_us = idx.saturating_mul(1_000_000) / u64::from(fps.max(1));
+    let floor_us = idx
+        .saturating_mul(u64::from(min_pacing_ms))
+        .saturating_mul(1_000);
+    natural_us.max(floor_us)
+}
+
 /// Observable lifecycle state of the stream broadcast delay buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1095,6 +1236,9 @@ const STREAM_FIELDS: &[&str] = &[
     "fps",
     "frame_count",
     "pacing_ms",
+    "min_pacing_ms",
+    "connect_timeout_ms",
+    "audio_end_behavior",
     "video_bitrate_kbps",
     "audio_bitrate_kbps",
     "keyframe_interval_seconds",
@@ -1114,6 +1258,9 @@ const CONFIGURE_FIELDS: &[&str] = &[
     "fps",
     "frame_count",
     "pacing_ms",
+    "min_pacing_ms",
+    "connect_timeout_ms",
+    "audio_end_behavior",
     "video_bitrate_kbps",
     "audio_bitrate_kbps",
     "keyframe_interval_seconds",
@@ -1419,5 +1566,67 @@ mod tests {
             redact_endpoint("srt://127.0.0.1:9000?passphrase=topsecret&streamid=abc"),
             "srt://127.0.0.1:9000?[redacted]"
         );
+    }
+
+    #[test]
+    fn audio_samples_per_frame_track_exact_interval_at_60_fps_and_non_divisors() {
+        // 60 fps at 48 kHz -> exact 800 samples/frame (16.67 ms), NOT forced to 960 (20 ms).
+        let mut total_60 = 0usize;
+        for idx in 0..60 {
+            let (s, e) = frame_audio_sample_range(idx, 60, 48_000);
+            assert_eq!(e - s, 800, "60 fps frame {idx} must carry exact 800 samples");
+            total_60 += e - s;
+        }
+        assert_eq!(total_60, 48_000);
+
+        // Non-divisor frame rate (29 fps): exact 48,000 samples over 29 frames with zero drift.
+        let mut total_29 = 0usize;
+        let mut prev_end = 0usize;
+        for idx in 0..29 {
+            let (s, e) = frame_audio_sample_range(idx, 29, 48_000);
+            assert_eq!(s, prev_end);
+            prev_end = e;
+            total_29 += e - s;
+        }
+        assert_eq!(total_29, 48_000);
+
+        // 120 fps -> exact 400 samples/frame.
+        let (s120, e120) = frame_audio_sample_range(0, 120, 48_000);
+        assert_eq!(e120 - s120, 400);
+    }
+
+    #[test]
+    fn audio_slicing_pads_or_ends_unless_loop_is_explicitly_selected() {
+        // 5 stereo sample frames of distinct non-zero values.
+        let src: Vec<i16> = vec![10, -10, 20, -20, 30, -30, 40, -40, 50, -50];
+
+        // Default Pad: copies remaining samples then pads with digital silence (never wraps).
+        let pad_partial = slice_audio_pcm_i16(&src, 3, 7, AudioEndBehavior::Pad).unwrap();
+        assert_eq!(pad_partial, vec![40, -40, 50, -50, 0, 0, 0, 0]);
+        let pad_after = slice_audio_pcm_i16(&src, 7, 10, AudioEndBehavior::Pad).unwrap();
+        assert_eq!(pad_after, vec![0, 0, 0, 0, 0, 0]);
+
+        // End: emits exact remaining real samples and returns None once exhausted.
+        let end_partial = slice_audio_pcm_i16(&src, 3, 7, AudioEndBehavior::End).unwrap();
+        assert_eq!(end_partial, vec![40, -40, 50, -50]);
+        assert!(slice_audio_pcm_i16(&src, 5, 8, AudioEndBehavior::End).is_none());
+
+        // Loop: wraps only when explicitly selected.
+        let looped = slice_audio_pcm_i16(&src, 3, 7, AudioEndBehavior::Loop).unwrap();
+        assert_eq!(looped, vec![40, -40, 50, -50, 10, -10, 20, -20]);
+    }
+
+    #[test]
+    fn automatic_pacing_has_no_hardcoded_10ms_floor_and_honors_min_pacing_ms() {
+        // At 120 fps with default min_pacing_ms=0, frame 120 is at exact 1_000_000 us (8.33 ms/frame).
+        assert_eq!(scheduled_frame_offset_us(1, 120, 0, 0), 8_333);
+        assert_eq!(scheduled_frame_offset_us(120, 120, 0, 0), 1_000_000);
+        // At 200 fps with min_pacing_ms=0, frame 1 is at 5_000 us (5 ms, NOT floored to 10 ms).
+        assert_eq!(scheduled_frame_offset_us(1, 200, 0, 0), 5_000);
+        // When user configures min_pacing_ms=10, automatic cadence respects that floor.
+        assert_eq!(scheduled_frame_offset_us(1, 200, 0, 10), 10_000);
+        assert_eq!(scheduled_frame_offset_us(10, 200, 0, 10), 100_000);
+        // Explicit pacing_ms overrides both.
+        assert_eq!(scheduled_frame_offset_us(4, 60, 25, 10), 100_000);
     }
 }

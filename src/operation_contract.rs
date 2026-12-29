@@ -248,6 +248,9 @@ fn properties(name: &str, props: &mut Value) {
             props["fps"] = uint.clone();
             props["frame_count"] = uint.clone();
             props["pacing_ms"] = uint.clone();
+            props["min_pacing_ms"] = uint.clone();
+            props["connect_timeout_ms"] = json!({"type":"integer","minimum":1});
+            props["audio_end_behavior"] = json!({"type":"string","enum":["pad","end","loop"]});
             props["video_bitrate_kbps"] = json!({"type":"integer","minimum":1});
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1});
             props["keyframe_interval_seconds"] = json!({"type":"integer","minimum":1});

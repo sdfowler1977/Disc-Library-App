@@ -14,17 +14,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use disc_library::memory_budget::shared_config;
+use disc_library::memory_budget::{
+    effective_config, enter_local_config, shared_system_policy, BudgetConfig, BudgetLease,
+    ResourceMode, UNBOUNDED_CEILING,
+};
 use disc_library::preview_media_io::{read_source_frame, FrameSelector};
 use disc_library::stream_broadcast_delay::{
-    live_status_snapshot, redact_endpoint, reset_live_status, BroadcastDelayConfig,
-    BroadcastDelayStatus, FlushPace, StopBehavior,
+    frame_audio_sample_range, live_status_snapshot, redact_endpoint, reset_live_status,
+    scheduled_frame_offset_us, slice_audio_pcm_i16, AudioEndBehavior, BroadcastDelayConfig,
+    BroadcastDelayStatus, FlushPace, StopBehavior, DEFAULT_CONNECT_TIMEOUT_MS,
+    DEFAULT_MIN_PACING_MS,
 };
 use disc_os_ffi::h264_annexb::LiveVideoCodec;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::audio_mastering::Soundtrack;
+use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReader};
 use crate::media_pipeline::aac::{resample_pcm_i16, AacEncoder, AacPcmStream};
 use crate::media_pipeline::color::rgb24_to_yuv420p;
 use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
@@ -41,7 +47,10 @@ use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 pub type R<T> = Result<T, String>;
 
 const STATE_FILE: &str = "stream_broadcast_delay.json";
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn default_connect_timeout_ms() -> u64 {
+    DEFAULT_CONNECT_TIMEOUT_MS
+}
 
 pub(crate) fn current_delay_config() -> BroadcastDelayConfig {
     active_studio_delay_config()
@@ -57,6 +66,12 @@ struct PersistedBroadcastDelay {
     fps: u32,
     frame_count: u32,
     pacing_ms: u32,
+    #[serde(default)]
+    min_pacing_ms: u32,
+    #[serde(default = "default_connect_timeout_ms")]
+    connect_timeout_ms: u64,
+    #[serde(default)]
+    audio_end_behavior: AudioEndBehavior,
     video_bitrate_kbps: u32,
     audio_bitrate_kbps: u32,
     keyframe_interval_seconds: u32,
@@ -75,6 +90,9 @@ impl PersistedBroadcastDelay {
             fps: 0,
             frame_count: 0,
             pacing_ms: 0,
+            min_pacing_ms: DEFAULT_MIN_PACING_MS,
+            connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+            audio_end_behavior: AudioEndBehavior::Pad,
             video_bitrate_kbps: 1500,
             audio_bitrate_kbps: 128,
             keyframe_interval_seconds: 1,
@@ -270,17 +288,38 @@ impl PacketSink for MeteredTransportSink {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust real video & photo loading and multicore frame preparation
+// Pure-Rust streaming video & photo decoding under R16 BudgetLease
 // ---------------------------------------------------------------------------
 
-struct LoadedMedia {
+const MAX_STREAM_DECODE_WINDOW_FRAMES: usize = 16;
+
+enum StreamingVideoBackend {
+    StillPhoto {
+        even_rgb: Vec<u8>,
+        even_yuv: (Vec<u8>, Vec<u8>, Vec<u8>),
+    },
+    VideoReader {
+        reader: PrecisionVideoReader,
+        source_width: usize,
+        source_height: usize,
+        source_frame_count: usize,
+        clear_cache_after_frame: bool,
+    },
+}
+
+struct StreamingMediaSource {
     source_kind: &'static str,
     width: usize,
     height: usize,
     fps: u32,
-    frames_rgb: Vec<Vec<u8>>,
+    total_frames: usize,
     audio_48k_stereo_i16: Vec<i16>,
     audio_source_kind: &'static str,
+    backend: StreamingVideoBackend,
+    decode_lease: BudgetLease,
+    _audio_lease: BudgetLease,
+    decode_window_frames: usize,
+    peak_decode_lease_bytes: u64,
 }
 
 fn soundtrack_to_48k_stereo(track: &Soundtrack) -> Vec<i16> {
@@ -323,6 +362,18 @@ fn crop_rgb24_even(rgb: &[u8], src_w: usize, src_h: usize) -> (usize, usize, Vec
     (dst_w, dst_h, out)
 }
 
+fn precision_frame_to_even_rgb24(
+    frame: PrecisionFrame,
+    src_w: usize,
+    src_h: usize,
+) -> (usize, usize, Vec<u8>) {
+    let rgb = match frame {
+        PrecisionFrame::Rgb16(picture) => picture.to_rgb24(),
+        PrecisionFrame::Yuv(picture) => picture.to_rgb24(),
+    };
+    crop_rgb24_even(&rgb, src_w, src_h)
+}
+
 fn is_likely_still_photo(path: &Path) -> bool {
     let ext = path
         .extension()
@@ -335,24 +386,49 @@ fn is_likely_still_photo(path: &Path) -> bool {
     )
 }
 
-fn load_audio_override(path: &Path) -> R<Vec<i16>> {
+fn active_system_ceiling_opt(yolo: bool) -> Option<u64> {
+    if yolo || effective_config().mode.is_yolo() {
+        return None;
+    }
+    let ceiling = shared_system_policy().system_ceiling();
+    (ceiling > 0 && ceiling != UNBOUNDED_CEILING).then_some(ceiling)
+}
+
+fn load_audio_override(path: &Path, yolo: bool) -> R<(Vec<i16>, BudgetLease)> {
     if !path.is_file() {
         return Err(format!(
             "Audio source '{}' does not exist or is not a readable file",
             path.display()
         ));
     }
+    let file_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let _preflight = BudgetLease::reserve("stream_broadcast_delay:audio_file", file_len, yolo)?;
     if let Ok(wave) = crate::audio_mastering::read_wave(path) {
         let pcm = soundtrack_to_48k_stereo(&wave);
         if !pcm.is_empty() {
-            return Ok(pcm);
+            let bytes = (pcm.len().saturating_mul(std::mem::size_of::<i16>())) as u64;
+            let lease = BudgetLease::reserve("stream_broadcast_delay:audio_pcm", bytes, yolo)?;
+            return Ok((pcm, lease));
+        }
+    }
+    if let Ok(mut reader) = PrecisionVideoReader::open(path, 2) {
+        if reader.header().audio_tracks > 0 {
+            let (track, _) = reader.read_audio_track(0, active_system_ceiling_opt(yolo))?;
+            let pcm = soundtrack_to_48k_stereo(&track);
+            if !pcm.is_empty() {
+                let bytes = (pcm.len().saturating_mul(std::mem::size_of::<i16>())) as u64;
+                let lease = BudgetLease::reserve("stream_broadcast_delay:audio_pcm", bytes, yolo)?;
+                return Ok((pcm, lease));
+            }
         }
     }
     if let Ok(clip) = crate::footage::read(path) {
         if let Some(track) = clip.audio.first() {
             let pcm = soundtrack_to_48k_stereo(track);
             if !pcm.is_empty() {
-                return Ok(pcm);
+                let bytes = (pcm.len().saturating_mul(std::mem::size_of::<i16>())) as u64;
+                let lease = BudgetLease::reserve("stream_broadcast_delay:audio_pcm", bytes, yolo)?;
+                return Ok((pcm, lease));
             }
         }
     }
@@ -362,12 +438,137 @@ fn load_audio_override(path: &Path) -> R<Vec<i16>> {
     ))
 }
 
-fn load_media_source(
+fn open_still_photo_source(
+    source_path: &Path,
+    requested_frames: u32,
+    yolo: bool,
+) -> R<(
+    usize,
+    usize,
+    u32,
+    usize,
+    StreamingVideoBackend,
+    BudgetLease,
+    u64,
+)> {
+    let file_len = fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
+    let _file_lease =
+        BudgetLease::reserve("stream_broadcast_delay:photo_file", file_len, yolo)?;
+    let frame = read_source_frame(
+        source_path,
+        &FrameSelector {
+            frame: Some(0),
+            time_ms: None,
+            timecode: None,
+        },
+        0,
+    )
+    .map_err(|e| format!("Could not decode photo '{}': {e}", source_path.display()))?;
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    if src_w < 2 || src_h < 2 {
+        return Err(format!(
+            "Photo '{}' dimensions {}x{} must be at least 2x2",
+            source_path.display(),
+            src_w,
+            src_h
+        ));
+    }
+    let rgba = frame.to_rgba8();
+    let mut rgb = Vec::with_capacity(src_w * src_h * 3);
+    for px in rgba.chunks_exact(4) {
+        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+    }
+    drop(rgba);
+    let (w, h, even_rgb) = crop_rgb24_even(&rgb, src_w, src_h);
+    drop(rgb);
+    let even_yuv = rgb24_to_yuv420p(&even_rgb, w, h)?;
+    let working_bytes = (even_rgb.len()
+        + even_yuv.0.len()
+        + even_yuv.1.len()
+        + even_yuv.2.len()) as u64;
+    let lease = BudgetLease::reserve("stream_broadcast_delay:decode_window", working_bytes, yolo)?;
+    let total_frames = if requested_frames > 0 {
+        requested_frames as usize
+    } else {
+        12usize
+    };
+    Ok((
+        w,
+        h,
+        15u32,
+        total_frames,
+        StreamingVideoBackend::StillPhoto { even_rgb, even_yuv },
+        lease,
+        working_bytes,
+    ))
+}
+
+fn plan_decode_window_lease(
+    header_w: usize,
+    header_h: usize,
+    has_alpha: bool,
+    supports_streaming: bool,
+    source_frame_count: usize,
+    total_frames: usize,
+    eff_workers: usize,
+    yolo: bool,
+) -> R<(usize, usize, bool, BudgetLease, u64)> {
+    let w = (header_w & !1).max(2);
+    let h = (header_h & !1).max(2);
+    let rgb_bytes = (w.saturating_mul(h).saturating_mul(3)) as u64;
+    let yuv_bytes = (w
+        .saturating_mul(h)
+        .saturating_add((w / 2).saturating_mul(h / 2).saturating_mul(2))) as u64;
+    let per_batch_bytes = rgb_bytes.saturating_add(yuv_bytes);
+    let raw_dec_bytes = (header_w
+        .saturating_mul(header_h)
+        .saturating_mul(if has_alpha { 8 } else { 6 })) as u64;
+
+    let max_batch = eff_workers
+        .max(1)
+        .min(total_frames.max(1))
+        .min(MAX_STREAM_DECODE_WINDOW_FRAMES);
+    let mut candidate_batch = max_batch;
+    let base_reader_frames = if supports_streaming {
+        2usize
+    } else {
+        source_frame_count.max(1)
+    };
+
+    loop {
+        let reader_bytes = (base_reader_frames as u64).saturating_mul(raw_dec_bytes);
+        let needed = reader_bytes.saturating_add((candidate_batch as u64).saturating_mul(per_batch_bytes));
+        match BudgetLease::reserve("stream_broadcast_delay:decode_window", needed, yolo) {
+            Ok(lease) => {
+                return Ok((candidate_batch, 2usize, false, lease, needed));
+            }
+            Err(_) if candidate_batch > 1 => {
+                candidate_batch = (candidate_batch / 2).max(1);
+            }
+            Err(first_err) => {
+                if supports_streaming {
+                    // Single-frame streaming fallback: clear reader cache after each frame.
+                    let minimal = raw_dec_bytes.saturating_add(per_batch_bytes);
+                    let lease =
+                        BudgetLease::reserve("stream_broadcast_delay:decode_window", minimal, yolo)?;
+                    return Ok((1usize, 2usize, true, lease, minimal));
+                }
+                return Err(first_err);
+            }
+        }
+    }
+}
+
+fn open_media_source(
     source_path: &Path,
     audio_source_path: Option<&Path>,
     requested_fps: u32,
     requested_frames: u32,
-) -> R<LoadedMedia> {
+    eff_workers: usize,
+    yolo: bool,
+) -> R<StreamingMediaSource> {
+    let _yolo_guard = yolo.then(|| enter_local_config(BudgetConfig::new(ResourceMode::Yolo)));
     if !source_path.is_file() {
         return Err(format!(
             "Media source '{}' does not exist or is not a readable file",
@@ -375,129 +576,165 @@ fn load_media_source(
         ));
     }
 
-    let (source_kind, width, height, default_fps, mut frames_rgb, mut audio_pcm, mut audio_kind) =
-        if is_likely_still_photo(source_path) {
-            let frame = read_source_frame(
-                source_path,
-                &FrameSelector {
-                    frame: Some(0),
-                    time_ms: None,
-                    timecode: None,
-                },
-                0,
-            )
-                .map_err(|e| format!("Could not decode photo '{}': {e}", source_path.display()))?;
-            let rgba = frame.to_rgba8();
-            let src_w = frame.width as usize;
-            let src_h = frame.height as usize;
-            if src_w < 2 || src_h < 2 {
-                return Err(format!(
-                    "Photo '{}' dimensions {}x{} must be at least 2x2",
-                    source_path.display(),
-                    src_w,
-                    src_h
-                ));
-            }
-            let mut rgb = Vec::with_capacity(src_w * src_h * 3);
-            for px in rgba.chunks_exact(4) {
-                rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-            }
-            let (w, h, even_rgb) = crop_rgb24_even(&rgb, src_w, src_h);
-            let count = if requested_frames > 0 {
-                requested_frames as usize
-            } else {
-                12usize
-            };
-            let frames = vec![even_rgb; count];
-            ("photo", w, h, 15u32, frames, Vec::new(), "digital_silence")
-        } else {
-            match crate::footage::read(source_path) {
-                Ok(clip) => {
-                    if clip.frames.is_empty() {
-                        return Err(format!(
-                            "Video source '{}' contains no decodable video frames",
-                            source_path.display()
-                        ));
-                    }
-                    if clip.width < 2 || clip.height < 2 {
-                        return Err(format!(
-                            "Video source '{}' has invalid dimensions {}x{}",
-                            source_path.display(),
-                            clip.width,
-                            clip.height
-                        ));
-                    }
-                    let fps = if clip.fps.0 > 0 && clip.fps.1 > 0 {
-                        ((u64::from(clip.fps.0) + u64::from(clip.fps.1) / 2)
-                            / u64::from(clip.fps.1))
-                        .max(1) as u32
-                    } else {
-                        24
-                    };
-                    let (w, h, _) = crop_rgb24_even(&clip.frames[0], clip.width, clip.height);
-                    let mut normalized = Vec::with_capacity(clip.frames.len());
-                    for raw in &clip.frames {
-                        let (_, _, even) = crop_rgb24_even(raw, clip.width, clip.height);
-                        normalized.push(even);
-                    }
-                    let (audio, kind) = if let Some(track) = clip.audio.first() {
-                        let pcm = soundtrack_to_48k_stereo(track);
-                        if pcm.is_empty() {
-                            (Vec::new(), "digital_silence")
-                        } else {
-                            (pcm, "source_video_audio")
-                        }
-                    } else {
-                        (Vec::new(), "digital_silence")
-                    };
-                    ("video", w, h, fps, normalized, audio, kind)
+    let (
+        source_kind,
+        width,
+        height,
+        default_fps,
+        total_frames,
+        backend,
+        mut decode_lease,
+        decode_window_frames,
+        mut peak_decode_lease_bytes,
+        mut audio_pcm,
+        mut audio_kind,
+        mut audio_lease,
+    ) = if is_likely_still_photo(source_path) {
+        let (w, h, fps, count, backend, lease, working_bytes) =
+            open_still_photo_source(source_path, requested_frames, yolo)?;
+        (
+            "photo",
+            w,
+            h,
+            fps,
+            count,
+            backend,
+            lease,
+            1usize,
+            working_bytes,
+            Vec::new(),
+            "digital_silence",
+            BudgetLease::empty(),
+        )
+    } else {
+        match probe_precision_header(source_path) {
+            Ok(header) => {
+                if header.frame_count == 0 {
+                    return Err(format!(
+                        "Video source '{}' contains no decodable video frames",
+                        source_path.display()
+                    ));
                 }
-                Err(video_err) => {
-                    // Fallback to still photo decoder if extension was nonstandard.
-                    let frame = read_source_frame(
-                        source_path,
-                        &FrameSelector {
-                            frame: Some(0),
-                            time_ms: None,
-                            timecode: None,
-                        },
-                        0,
-                    )
-                        .map_err(|still_err| {
+                if header.width < 2 || header.height < 2 {
+                    return Err(format!(
+                        "Video source '{}' has invalid dimensions {}x{}",
+                        source_path.display(),
+                        header.width,
+                        header.height
+                    ));
+                }
+                let fps = if header.fps.0 > 0 && header.fps.1 > 0 {
+                    ((u64::from(header.fps.0) + u64::from(header.fps.1) / 2)
+                        / u64::from(header.fps.1))
+                    .max(1) as u32
+                } else {
+                    24
+                };
+                let w = (header.width & !1).max(2);
+                let h = (header.height & !1).max(2);
+                let total_frames = if requested_frames > 0 {
+                    requested_frames as usize
+                } else {
+                    header.frame_count
+                };
+                let (batch_frames, cache_frames, clear_after, mut lease, planned_bytes) =
+                    plan_decode_window_lease(
+                        header.width,
+                        header.height,
+                        header.has_alpha,
+                        header.supports_streaming,
+                        header.frame_count,
+                        total_frames,
+                        eff_workers,
+                        yolo,
+                    )?;
+                let mut reader = PrecisionVideoReader::open(source_path, cache_frames)?;
+                let mut peak_bytes = planned_bytes;
+                if !reader.is_streaming() {
+                    let per_frame_rgb_yuv = ((w * h * 3) + (w * h) + (w / 2) * (h / 2) * 2) as u64;
+                    let actual_needed = reader
+                        .cache_resident_bytes()
+                        .saturating_add((batch_frames as u64).saturating_mul(per_frame_rgb_yuv));
+                    lease.resize("stream_broadcast_delay:decode_window", actual_needed, yolo)?;
+                    peak_bytes = peak_bytes.max(actual_needed);
+                }
+                let (audio, kind, a_lease) = if audio_source_path.is_none() && header.audio_tracks > 0 {
+                    let budget_cap = active_system_ceiling_opt(yolo);
+                    let (track, _peak) = reader.read_audio_track(0, budget_cap)?;
+                    let pcm = soundtrack_to_48k_stereo(&track);
+                    if pcm.is_empty() {
+                        (Vec::new(), "digital_silence", BudgetLease::empty())
+                    } else {
+                        let pcm_bytes =
+                            (pcm.len().saturating_mul(std::mem::size_of::<i16>())) as u64;
+                        let a_lease = BudgetLease::reserve(
+                            "stream_broadcast_delay:audio_pcm",
+                            pcm_bytes,
+                            yolo,
+                        )?;
+                        (pcm, "source_video_audio", a_lease)
+                    }
+                } else {
+                    (Vec::new(), "digital_silence", BudgetLease::empty())
+                };
+                let src_w = header.width;
+                let src_h = header.height;
+                let src_count = header.frame_count;
+                (
+                    "video",
+                    w,
+                    h,
+                    fps,
+                    total_frames,
+                    StreamingVideoBackend::VideoReader {
+                        reader,
+                        source_width: src_w,
+                        source_height: src_h,
+                        source_frame_count: src_count,
+                        clear_cache_after_frame: clear_after,
+                    },
+                    lease,
+                    batch_frames,
+                    peak_bytes,
+                    audio,
+                    kind,
+                    a_lease,
+                )
+            }
+            Err(video_err) => {
+                // Fallback to still photo decoder if extension was nonstandard.
+                let (w, h, fps, count, backend, lease, working_bytes) =
+                    open_still_photo_source(source_path, requested_frames, yolo).map_err(
+                        |still_err| {
                             format!(
                                 "Could not decode media source '{}': video error ({video_err}); photo error ({still_err})",
                                 source_path.display()
                             )
-                        })?;
-                    let rgba = frame.to_rgba8();
-                    let src_w = frame.width as usize;
-                    let src_h = frame.height as usize;
-                    let mut rgb = Vec::with_capacity(src_w * src_h * 3);
-                    for px in rgba.chunks_exact(4) {
-                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-                    }
-                    let (w, h, even_rgb) = crop_rgb24_even(&rgb, src_w, src_h);
-                    let count = if requested_frames > 0 {
-                        requested_frames as usize
-                    } else {
-                        12usize
-                    };
-                    (
-                        "photo",
-                        w,
-                        h,
-                        15u32,
-                        vec![even_rgb; count],
-                        Vec::new(),
-                        "digital_silence",
-                    )
-                }
+                        },
+                    )?;
+                (
+                    "photo",
+                    w,
+                    h,
+                    fps,
+                    count,
+                    backend,
+                    lease,
+                    1usize,
+                    working_bytes,
+                    Vec::new(),
+                    "digital_silence",
+                    BudgetLease::empty(),
+                )
             }
-        };
+        }
+    };
 
     if let Some(audio_path) = audio_source_path {
-        audio_pcm = load_audio_override(audio_path)?;
+        let (pcm, lease) = load_audio_override(audio_path, yolo)?;
+        audio_pcm = pcm;
         audio_kind = "external_audio_file";
+        audio_lease = lease;
     }
 
     let fps = if requested_fps > 0 {
@@ -505,32 +742,28 @@ fn load_media_source(
     } else {
         default_fps.max(1)
     };
-    if requested_frames > 0 {
-        let target = requested_frames as usize;
-        if frames_rgb.len() > target {
-            frames_rgb.truncate(target);
-        } else if !frames_rgb.is_empty() {
-            let base_len = frames_rgb.len();
-            while frames_rgb.len() < target {
-                let next = frames_rgb[frames_rgb.len() % base_len].clone();
-                frames_rgb.push(next);
-            }
-        }
-    }
 
-    Ok(LoadedMedia {
+    peak_decode_lease_bytes = peak_decode_lease_bytes.max(decode_lease.reserved_bytes());
+    let _ = &mut decode_lease;
+
+    Ok(StreamingMediaSource {
         source_kind,
         width,
         height,
         fps,
-        frames_rgb,
+        total_frames,
         audio_48k_stereo_i16: audio_pcm,
         audio_source_kind: audio_kind,
+        backend,
+        decode_lease,
+        _audio_lease: audio_lease,
+        decode_window_frames,
+        peak_decode_lease_bytes,
     })
 }
 
-/// Convert all RGB24 frames to YUV420p across `effective_workers` threads in
-/// deterministic frame order (R4 multicore CPU baseline + R16 worker honoring).
+/// Convert a bounded batch of RGB24 frames to YUV420p across `effective_workers`
+/// threads in deterministic frame order (R4 multicore CPU baseline + R16 worker honoring).
 fn prepare_yuv_frames_multicore(
     frames_rgb: &[Vec<u8>],
     width: usize,
@@ -601,29 +834,6 @@ fn write_preview_png(path: &Path, width: usize, height: usize, rgb: &[u8]) -> R<
         )
     })?;
     Ok(png_bytes.len() as u64)
-}
-
-fn slice_audio_pcm_i16(
-    source: &[i16],
-    frame_index: usize,
-    samples_per_frame: usize,
-) -> Vec<i16> {
-    let target_i16 = samples_per_frame * 2;
-    if source.is_empty() {
-        return vec![0i16; target_i16];
-    }
-    let total_frames = source.len() / 2;
-    if total_frames == 0 {
-        return vec![0i16; target_i16];
-    }
-    let start = (frame_index.saturating_mul(samples_per_frame)) % total_frames;
-    let mut out = Vec::with_capacity(target_i16);
-    for offset in 0..samples_per_frame {
-        let idx = (start + offset) % total_frames;
-        out.push(source[idx * 2]);
-        out.push(source[idx * 2 + 1]);
-    }
-    out
 }
 
 fn pcm_i16_to_le_bytes(samples: &[i16]) -> Vec<u8> {
@@ -717,6 +927,18 @@ fn apply_config_overrides(
     if let Some(pacing_ms) = opt_u32(input, "pacing_ms")? {
         state.pacing_ms = pacing_ms;
     }
+    if let Some(min_pacing_ms) = opt_u32(input, "min_pacing_ms")? {
+        state.min_pacing_ms = min_pacing_ms;
+    }
+    if let Some(connect_timeout_ms) = opt_u64(input, "connect_timeout_ms")? {
+        if connect_timeout_ms == 0 {
+            return Err("stream_broadcast_delay.connect_timeout_ms must be > 0".into());
+        }
+        state.connect_timeout_ms = connect_timeout_ms;
+    }
+    if let Some(audio_end_raw) = opt_text(input, "audio_end_behavior")? {
+        state.audio_end_behavior = AudioEndBehavior::parse(audio_end_raw)?;
+    }
     if let Some(video_kbps) = opt_u32(input, "video_bitrate_kbps")? {
         if video_kbps == 0 {
             return Err("stream_broadcast_delay.video_bitrate_kbps must be > 0".into());
@@ -759,10 +981,10 @@ fn effective_workers(requested: u32) -> usize {
 
 fn active_resource_mode(yolo: bool) -> &'static str {
     use disc_library::memory_budget::ResourceMode;
-    if yolo || shared_config().mode.is_yolo() {
+    if yolo || effective_config().mode.is_yolo() {
         "yolo"
     } else {
-        match shared_config().mode {
+        match effective_config().mode {
             ResourceMode::Standard => "standard",
             ResourceMode::Performance => "performance",
             ResourceMode::Yolo => "yolo",
@@ -831,6 +1053,15 @@ fn action_status() -> R<Value> {
         "action": "status",
         "config": state.config.to_json(),
         "status": status.to_json(),
+        "fps": state.fps,
+        "frame_count": state.frame_count,
+        "pacing_ms": state.pacing_ms,
+        "min_pacing_ms": state.min_pacing_ms,
+        "connect_timeout_ms": state.connect_timeout_ms,
+        "audio_end_behavior": state.audio_end_behavior.id(),
+        "video_bitrate_kbps": state.video_bitrate_kbps,
+        "audio_bitrate_kbps": state.audio_bitrate_kbps,
+        "keyframe_interval_seconds": state.keyframe_interval_seconds,
         "workers": state.workers,
         "effective_workers": workers,
         "available_cores": available_cores(),
@@ -861,6 +1092,9 @@ fn action_configure(input: &Value) -> R<Value> {
         "fps": state.fps,
         "frame_count": state.frame_count,
         "pacing_ms": state.pacing_ms,
+        "min_pacing_ms": state.min_pacing_ms,
+        "connect_timeout_ms": state.connect_timeout_ms,
+        "audio_end_behavior": state.audio_end_behavior.id(),
         "video_bitrate_kbps": state.video_bitrate_kbps,
         "audio_bitrate_kbps": state.audio_bitrate_kbps,
         "keyframe_interval_seconds": state.keyframe_interval_seconds,
@@ -877,6 +1111,9 @@ fn action_reset() -> R<Value> {
         fps: 0,
         frame_count: 0,
         pacing_ms: 0,
+        min_pacing_ms: DEFAULT_MIN_PACING_MS,
+        connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+        audio_end_behavior: AudioEndBehavior::Pad,
         video_bitrate_kbps: 1500,
         audio_bitrate_kbps: 128,
         keyframe_interval_seconds: 1,
@@ -893,6 +1130,9 @@ fn action_reset() -> R<Value> {
         "action": "reset",
         "config": state.config.to_json(),
         "status": state.last_status.to_json(),
+        "min_pacing_ms": state.min_pacing_ms,
+        "connect_timeout_ms": state.connect_timeout_ms,
+        "audio_end_behavior": state.audio_end_behavior.id(),
         "workers": 0,
         "effective_workers": available_cores(),
         "available_cores": available_cores(),
@@ -937,36 +1177,30 @@ fn action_stream(input: &Value) -> R<Value> {
     let redacted_endpoint = redact_endpoint(endpoint_raw);
 
     let eff_workers = effective_workers(run_state.workers);
-    let media = load_media_source(
+    let yolo = run_state.config.effective_yolo();
+    let _yolo_guard = yolo.then(|| enter_local_config(BudgetConfig::new(ResourceMode::Yolo)));
+    let mut media = open_media_source(
         Path::new(source_raw),
         audio_source_opt.as_deref(),
         run_state.fps,
         run_state.frame_count,
+        eff_workers,
+        yolo,
     )?;
 
     let width = media.width;
     let height = media.height;
     let fps = media.fps.max(1);
-    let total_frames = media.frames_rgb.len();
-    let pacing_ms = if run_state.pacing_ms > 0 {
-        u64::from(run_state.pacing_ms)
-    } else {
-        (1_000 / u64::from(fps)).max(10)
-    };
+    let total_frames = media.total_frames;
     let gop = fps
         .saturating_mul(run_state.keyframe_interval_seconds.max(1))
         .max(1);
-
-    // Parallel multicore RGB24 -> YUV420p preparation across effective_workers.
-    let yuv_frames = prepare_yuv_frames_multicore(&media.frames_rgb, width, height, eff_workers)?;
+    let connect_timeout = Duration::from_millis(run_state.connect_timeout_ms.max(1));
 
     // Configure multicore pure-Rust CABAC H.264 encoder.
-    let mut h264_cfg = H264EncoderConfig::new(
-        width,
-        height,
-        fps,
-        run_state.video_bitrate_kbps.max(1),
-    );
+    let video_kbps = run_state.video_bitrate_kbps.max(1);
+    let audio_kbps = run_state.audio_bitrate_kbps.max(1);
+    let mut h264_cfg = H264EncoderConfig::new(width, height, fps, video_kbps);
     h264_cfg.keyframe_interval = gop;
     h264_cfg.b_frames = 0;
     let mut h264 = RealH264Encoder::with_config(h264_cfg);
@@ -976,16 +1210,15 @@ fn action_stream(input: &Value) -> R<Value> {
     let sps_pps = (h264.sps_nal().to_vec(), h264.pps_nal().to_vec());
     let topo = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
-    // Connect real streaming transport to receiver.
+    // Connect real streaming transport to receiver using runtime-configured timeout.
     let wire_bytes = Arc::new(Mutex::new(0u64));
-    let audio_kbps = run_state.audio_bitrate_kbps.clamp(32, 576);
     let transport_sink: MeteredTransportSink = match &endpoint {
         Endpoint::Rtmp { .. } | Endpoint::Rtmps { .. } => {
             let meta = RtmpStreamMetadata {
                 width: width as u32,
                 height: height as u32,
                 fps,
-                video_bitrate_kbps: run_state.video_bitrate_kbps.max(1),
+                video_bitrate_kbps: video_kbps,
                 audio_bitrate_kbps: audio_kbps,
                 video_codec: RtmpVideoCodec::H264,
             };
@@ -995,7 +1228,7 @@ fn action_stream(input: &Value) -> R<Value> {
                 meta,
                 RtmpAudioMode::AacLc,
                 1,
-                DEFAULT_TRANSPORT_TIMEOUT,
+                connect_timeout,
             )?;
             MeteredTransportSink {
                 transport: ConnectedTransport::Rtmp(sink),
@@ -1010,7 +1243,7 @@ fn action_stream(input: &Value) -> R<Value> {
                 &endpoint,
                 StreamTracks::BOTH,
                 stream_key,
-                DEFAULT_TRANSPORT_TIMEOUT,
+                connect_timeout,
             )?;
             MeteredTransportSink {
                 transport: ConnectedTransport::Srt(sink),
@@ -1029,7 +1262,7 @@ fn action_stream(input: &Value) -> R<Value> {
                 &endpoint,
                 StreamTracks::BOTH,
                 stream_key,
-                DEFAULT_TRANSPORT_TIMEOUT,
+                connect_timeout,
             )?;
             MeteredTransportSink {
                 transport: ConnectedTransport::Rist(sink),
@@ -1050,10 +1283,10 @@ fn action_stream(input: &Value) -> R<Value> {
                 &endpoint,
                 StreamTracks::BOTH,
                 LiveVideoCodec::H264,
-                run_state.video_bitrate_kbps.max(1),
+                video_kbps,
                 bearer,
                 feedback,
-                DEFAULT_TRANSPORT_TIMEOUT,
+                connect_timeout,
             )?;
             MeteredTransportSink {
                 transport: ConnectedTransport::Whip(sink),
@@ -1110,7 +1343,6 @@ fn action_stream(input: &Value) -> R<Value> {
 
     // Start live clock for measuring immediate preview & recording vs delayed streaming.
     let session_start = Instant::now();
-    let samples_per_frame = (48_000 / fps as usize).max(960);
 
     let mut preview_frames = 0u64;
     let mut first_preview_offset_ms: Option<u64> = None;
@@ -1124,6 +1356,7 @@ fn action_stream(input: &Value) -> R<Value> {
     let mut last_record_offset_ms: Option<u64> = None;
 
     let mut audio_packets_encoded = 0u64;
+    let mut audio_samples_encoded = 0u64;
     let mut peak_live_status = delayed_sink.status_snapshot();
 
     // Send initial codec config packet into the streaming delay buffer.
@@ -1133,77 +1366,167 @@ fn action_stream(input: &Value) -> R<Value> {
         bytes: avcc_record.clone(),
     })?;
 
-    for idx in 0..total_frames {
-        let scheduled_ms = (idx as u64).saturating_mul(pacing_ms);
-        let elapsed_ms = session_start.elapsed().as_millis() as u64;
-        if scheduled_ms > elapsed_ms {
-            thread::sleep(Duration::from_millis(scheduled_ms - elapsed_ms));
-        }
+    let mut batch_start = 0usize;
+    while batch_start < total_frames {
+        let batch_end = (batch_start + media.decode_window_frames.max(1)).min(total_frames);
+        let batch_len = batch_end - batch_start;
 
-        let frame_now_ms = session_start.elapsed().as_millis() as u64;
-        let pts_ms = (idx as u64).saturating_mul(1_000) / u64::from(fps);
+        // Decode and prepare ONLY this bounded batch under `media.decode_lease`.
+        let batch_decoded: Option<(Vec<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>)> =
+            match &mut media.backend {
+                StreamingVideoBackend::StillPhoto { .. } => None,
+                StreamingVideoBackend::VideoReader {
+                    reader,
+                    source_width,
+                    source_height,
+                    source_frame_count,
+                    clear_cache_after_frame,
+                } => {
+                    let mut batch_rgb = Vec::with_capacity(batch_len);
+                    for idx in batch_start..batch_end {
+                        let frame_idx = idx % (*source_frame_count).max(1);
+                        let frame = reader.load_frame(frame_idx)?;
+                        let (_, _, even_rgb) =
+                            precision_frame_to_even_rgb24(frame, *source_width, *source_height);
+                        if *clear_cache_after_frame {
+                            reader.clear_cache();
+                        }
+                        batch_rgb.push(even_rgb);
+                    }
+                    let batch_yuv =
+                        prepare_yuv_frames_multicore(&batch_rgb, width, height, eff_workers)?;
+                    let batch_bytes: u64 = batch_rgb
+                        .iter()
+                        .map(|r| r.len() as u64)
+                        .sum::<u64>()
+                        .saturating_add(
+                            batch_yuv
+                                .iter()
+                                .map(|(y, u, v)| (y.len() + u.len() + v.len()) as u64)
+                                .sum::<u64>(),
+                        )
+                        .saturating_add(reader.cache_resident_bytes());
+                    media.decode_lease.resize(
+                        "stream_broadcast_delay:decode_window",
+                        batch_bytes,
+                        yolo,
+                    )?;
+                    media.peak_decode_lease_bytes =
+                        media.peak_decode_lease_bytes.max(batch_bytes);
+                    Some((batch_rgb, batch_yuv))
+                }
+            };
 
-        // 1. Local Preview: IMMEDIATE (never delayed).
-        if first_preview_offset_ms.is_none() {
-            first_preview_offset_ms = Some(frame_now_ms);
-            if let Some(ref preview_path) = preview_output_opt {
-                preview_bytes_written =
-                    write_preview_png(preview_path, width, height, &media.frames_rgb[idx])?;
-                preview_written_offset_ms = Some(session_start.elapsed().as_millis() as u64);
+        for local_i in 0..batch_len {
+            let idx = batch_start + local_i;
+            let scheduled_us = scheduled_frame_offset_us(
+                idx,
+                fps,
+                run_state.pacing_ms,
+                run_state.min_pacing_ms,
+            );
+            let elapsed_us = session_start.elapsed().as_micros() as u64;
+            if scheduled_us > elapsed_us {
+                thread::sleep(Duration::from_micros(scheduled_us - elapsed_us));
+            }
+
+            let frame_now_ms = session_start.elapsed().as_millis() as u64;
+            let pts_ms = (idx as u64).saturating_mul(1_000) / u64::from(fps);
+
+            let (rgb_ref, yuv_ref): (&[u8], &(Vec<u8>, Vec<u8>, Vec<u8>)) =
+                match (&batch_decoded, &media.backend) {
+                    (Some((rgbs, yuvs)), _) => (&rgbs[local_i], &yuvs[local_i]),
+                    (None, StreamingVideoBackend::StillPhoto { even_rgb, even_yuv }) => {
+                        (even_rgb.as_slice(), even_yuv)
+                    }
+                    _ => unreachable!("video reader always yields a decoded batch"),
+                };
+
+            // 1. Local Preview: IMMEDIATE (never delayed).
+            if first_preview_offset_ms.is_none() {
+                first_preview_offset_ms = Some(frame_now_ms);
+                if let Some(ref preview_path) = preview_output_opt {
+                    preview_bytes_written =
+                        write_preview_png(preview_path, width, height, rgb_ref)?;
+                    preview_written_offset_ms = Some(session_start.elapsed().as_millis() as u64);
+                }
+            }
+            last_preview_offset_ms = Some(frame_now_ms);
+            preview_frames = preview_frames.saturating_add(1);
+
+            // 2. Encode video frame + slice exact interval-derived audio block.
+            let (ref y, ref u, ref v) = *yuv_ref;
+            let force_key = idx == 0 || (idx as u32) % gop == 0;
+            let (compressed, _receipt) =
+                h264.encode_yuv420p(&topo, y, u, v, pts_ms.saturating_mul(1_000), force_key);
+            let (sample_start, sample_end) = frame_audio_sample_range(idx, fps, 48_000);
+            let audio_slice = slice_audio_pcm_i16(
+                &media.audio_48k_stereo_i16,
+                sample_start,
+                sample_end,
+                run_state.audio_end_behavior,
+            );
+
+            // 3. Local Recording: IMMEDIATE (never delayed).
+            if let Some((ref mut writer, audio_track, ref mut rec_aac, _)) = local_recorder {
+                writer.write_video_sample(&compressed.avcc_sample, compressed.keyframe)?;
+                record_video_packets = record_video_packets.saturating_add(1);
+                if let Some(ref pcm_i16) = audio_slice {
+                    for aac_frame in rec_aac.push(pcm_i16) {
+                        writer.set_audio_frame_samples(
+                            audio_track,
+                            aac_frame.samples_per_channel as u32,
+                        );
+                        writer.write_audio_sample(audio_track, &aac_frame.data)?;
+                        record_audio_packets = record_audio_packets.saturating_add(1);
+                    }
+                }
+                let rec_now = session_start.elapsed().as_millis() as u64;
+                if first_record_offset_ms.is_none() {
+                    first_record_offset_ms = Some(rec_now);
+                }
+                last_record_offset_ms = Some(rec_now);
+            }
+
+            // 4. Streaming Output: DELAYED through BroadcastDelayBuffer (non-blocking enqueue).
+            let video_kind = if compressed.keyframe {
+                PacketKind::KeyFrame
+            } else {
+                PacketKind::DeltaFrame
+            };
+            delayed_sink.write_packet(&Packet {
+                kind: video_kind,
+                pts_ms,
+                bytes: compressed.avcc_sample,
+            })?;
+            if let Some(ref pcm_i16) = audio_slice {
+                let pcm_bytes = pcm_i16_to_le_bytes(pcm_i16);
+                delayed_sink.write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms,
+                    bytes: pcm_bytes,
+                })?;
+                audio_packets_encoded = audio_packets_encoded.saturating_add(1);
+                audio_samples_encoded =
+                    audio_samples_encoded.saturating_add((pcm_i16.len() / 2) as u64);
+            }
+
+            let snap = delayed_sink.status_snapshot();
+            if snap.buffered_duration_ms > peak_live_status.buffered_duration_ms
+                || snap.buffered_bytes > peak_live_status.buffered_bytes
+            {
+                peak_live_status = snap;
             }
         }
-        last_preview_offset_ms = Some(frame_now_ms);
-        preview_frames = preview_frames.saturating_add(1);
 
-        // 2. Encode video frame + slice synchronized audio block.
-        let (ref y, ref u, ref v) = yuv_frames[idx];
-        let force_key = idx == 0 || (idx as u32) % gop == 0;
-        let (compressed, _receipt) =
-            h264.encode_yuv420p(&topo, y, u, v, pts_ms.saturating_mul(1_000), force_key);
-        let pcm_i16 = slice_audio_pcm_i16(&media.audio_48k_stereo_i16, idx, samples_per_frame);
-        let pcm_bytes = pcm_i16_to_le_bytes(&pcm_i16);
-
-        // 3. Local Recording: IMMEDIATE (never delayed).
-        if let Some((ref mut writer, audio_track, ref mut rec_aac, _)) = local_recorder {
-            writer.write_video_sample(&compressed.avcc_sample, compressed.keyframe)?;
-            record_video_packets = record_video_packets.saturating_add(1);
-            for aac_frame in rec_aac.push(&pcm_i16) {
-                writer.set_audio_frame_samples(audio_track, aac_frame.samples_per_channel as u32);
-                writer.write_audio_sample(audio_track, &aac_frame.data)?;
-                record_audio_packets = record_audio_packets.saturating_add(1);
-            }
-            let rec_now = session_start.elapsed().as_millis() as u64;
-            if first_record_offset_ms.is_none() {
-                first_record_offset_ms = Some(rec_now);
-            }
-            last_record_offset_ms = Some(rec_now);
-        }
-
-        // 4. Streaming Output: DELAYED through BroadcastDelayBuffer (non-blocking enqueue).
-        let video_kind = if compressed.keyframe {
-            PacketKind::KeyFrame
-        } else {
-            PacketKind::DeltaFrame
-        };
-        delayed_sink.write_packet(&Packet {
-            kind: video_kind,
-            pts_ms,
-            bytes: compressed.avcc_sample,
-        })?;
-        delayed_sink.write_packet(&Packet {
-            kind: PacketKind::Audio,
-            pts_ms,
-            bytes: pcm_bytes,
-        })?;
-        audio_packets_encoded = audio_packets_encoded.saturating_add(1);
-
-        let snap = delayed_sink.status_snapshot();
-        if snap.buffered_duration_ms > peak_live_status.buffered_duration_ms
-            || snap.buffered_bytes > peak_live_status.buffered_bytes
-        {
-            peak_live_status = snap;
-        }
+        drop(batch_decoded);
+        batch_start = batch_end;
     }
+
+    let video_duration_ms = (((total_frames as u128) * 1_000 + u128::from(fps) / 2)
+        / u128::from(fps)) as u64;
+    let audio_duration_ms =
+        (((audio_samples_encoded as u128) * 1_000 + 24_000) / 48_000) as u64;
 
     let producer_finished_offset_ms = session_start.elapsed().as_millis() as u64;
 
@@ -1341,7 +1664,18 @@ fn action_stream(input: &Value) -> R<Value> {
         "height": height,
         "fps": fps,
         "frames_encoded": total_frames,
+        "video_duration_ms": video_duration_ms,
         "audio_packets_encoded": audio_packets_encoded,
+        "audio_samples_encoded": audio_samples_encoded,
+        "audio_duration_ms": audio_duration_ms,
+        "audio_end_behavior": run_state.audio_end_behavior.id(),
+        "video_bitrate_kbps": video_kbps,
+        "audio_bitrate_kbps": audio_kbps,
+        "connect_timeout_ms": run_state.connect_timeout_ms,
+        "min_pacing_ms": run_state.min_pacing_ms,
+        "streaming_decode": true,
+        "decode_window_frames": media.decode_window_frames,
+        "decode_lease_bytes": media.peak_decode_lease_bytes,
         "config": run_state.config.to_json(),
         "status": final_status.to_json(),
         "workers": run_state.workers,
@@ -1362,4 +1696,66 @@ fn action_stream(input: &Value) -> R<Value> {
     save_state(&run_state)?;
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use disc_library::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+
+    #[test]
+    fn streaming_decode_enforces_memory_budget_lease_and_bounds_window() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("sbd-op-budget-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let photo_path = dir.join("sample.png");
+        let xrgb = vec![0x0022_4466u32; 64 * 48];
+        let png = disc_library::snapshot_png::encode(64, 48, &xrgb, &[]);
+        fs::write(&photo_path, png).unwrap();
+
+        // Tight Standard-mode local budget (1024 bytes) must refuse decode cleanly.
+        {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(1_024),
+                reserve: Some(0),
+            });
+            let err = open_media_source(&photo_path, None, 60, 120, 4, false)
+                .err()
+                .expect("tight memory budget must refuse decode");
+            assert!(
+                err.contains("resident memory") || err.contains("memory budget"),
+                "expected memory budget refusal, got: {err}"
+            );
+        }
+
+        // YOLO mode lifts the software budget cap and still keeps photo decode O(1) frame.
+        {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(1_024),
+                reserve: Some(0),
+            });
+            let media = open_media_source(&photo_path, None, 60, 120, 4, true)
+                .expect("YOLO lifts software budget ceiling");
+            assert_eq!(media.total_frames, 120);
+            assert_eq!(media.decode_window_frames, 1);
+            // Single RGB + YUV frame is 64*48*3 + 64*48*3/2 = 13824 bytes, not 120x.
+            assert_eq!(media.peak_decode_lease_bytes, (64 * 48 * 3 + 64 * 48 * 3 / 2) as u64);
+        }
+
+        // Plan decode window on a long 200-frame streaming video stays bounded <= MAX_STREAM_DECODE_WINDOW_FRAMES.
+        let (window, _cache, _clear, lease, planned) =
+            plan_decode_window_lease(64, 48, false, true, 200, 200, 64, false)
+                .expect("standard mode plans bounded streaming window");
+        assert!(window <= MAX_STREAM_DECODE_WINDOW_FRAMES);
+        assert!(window < 200);
+        assert!(planned > 0);
+        drop(lease);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
