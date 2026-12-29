@@ -7051,6 +7051,8 @@ pub fn help() -> String {
          --legacy-intake [probe|inspect|demux|convert|remux] JSON    Inspect packets, extract streams or write a container\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
+         --capture-ad-skip-enter-frames N | --capture-ad-skip-resume-frames N    Live ad-skip debounce frame counts (positive whole numbers; override studio.json/GUI)\n\
+         --capture-ad-skip-chroma-min|--capture-ad-skip-luma-min|--capture-ad-skip-motion-min|--capture-ad-skip-black-luma-max|--capture-ad-skip-dark-luma-max|--capture-ad-skip-bright-luma-min|--capture-ad-skip-dark-scene-luma-max|--capture-ad-skip-dark-pct-min|--capture-ad-skip-grayscale-chroma-max|--capture-ad-skip-low-sat-chroma-max|--capture-ad-skip-static-motion-max|--capture-ad-skip-audio-gate-dbfs-tenths|--capture-ad-skip-audio-loud-dbfs-tenths|--capture-ad-skip-credits-* N    Live ad-skip classifier thresholds (override studio.json/GUI)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
@@ -7063,6 +7065,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--ad-breaks auto     '{"source":"recording.mp4"}'
+--ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
+--ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
+--ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
 --conversion-profiles list
 --conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
 --convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
@@ -7225,6 +7231,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "timecode_slate"
             | "render_delay"
             | "streaming_outputs"
+            | "ad_breaks"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -7655,6 +7662,9 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "ad_breaks" {
+        crate::ad_breaks::validate_defaults(&values)?;
+    }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
         return Ok(values);
@@ -8708,6 +8718,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "legacy_intake"
                 | "parallel_disc_intake"
                 | "preview_viewport"
+                | "ad_breaks"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
@@ -8927,6 +8938,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         }
     }
     if let Some(prefix) = match name {
+        "ad_breaks" => Some("ad_breaks."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
@@ -10069,6 +10081,10 @@ fn run_operation_inner(
         }
         "library_export" => crate::library_export::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
+        "ad_breaks" => {
+            sync_memory_budget_settings()?;
+            crate::ad_breaks::operation(&x)
+        }
         "render_delay" => {
             sync_memory_budget_settings()?;
             render_delay_operation(&x)
