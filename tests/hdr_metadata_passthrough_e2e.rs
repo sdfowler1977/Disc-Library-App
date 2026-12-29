@@ -714,9 +714,119 @@ fn the_off_mode_leaves_the_signalling_out() {
     assert_eq!(answer["mode"], "off");
     assert_eq!(answer["boxes"], json!(["colr", "mdcv", "clli", "dvcC"]));
     assert_eq!(answer["carried"], json!([]));
+    assert_eq!(answer["dynamic_metadata"]["preserved"], false);
     assert!(read_signalling(&output).is_empty());
     assert!(!file_holds(&output, &COLOUR_BODY), "the colour description");
     assert!(!file_holds(&output, &MASTERING_BODY), "the colour volume");
+    assert!(
+        disc_library::hdr_metadata::dynamic_metadata_in_movie(&output)
+            .expect("the stripped copy reads")
+            .is_none(),
+        "off mode must strip dynamic ST 2094-40 HDR metadata from coded video samples"
+    );
+    assert!(
+        !file_holds(&output, &DYNAMIC_PAYLOAD),
+        "dynamic ST 2094-40 payload bytes must not remain in off-mode output"
+    );
+
+    let inspected = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({"action": "inspect", "source": output}).to_string(),
+        ],
+    );
+    assert_eq!(inspected["high_dynamic_range"], false);
+    assert_eq!(inspected["boxes"], json!([]));
+    assert!(
+        inspected["dynamic_metadata"].is_null(),
+        "inspect on off-mode output must report no dynamic metadata: {inspected}"
+    );
+}
+
+#[test]
+fn off_mode_strips_dynamic_st2094_40_metadata_from_real_encoded_movie_and_stays_playable() {
+    let scratch = Scratch::new("off-real");
+    let source = scratch.path().join("real-hdr-source.mp4");
+    let output = scratch.path().join("real-hdr-off.mp4");
+    let sheet_dir = scratch.path().join("sheets");
+    fs::create_dir_all(&sheet_dir).unwrap();
+    let payload = [0x01, 0x05, 0x19, 0x42, 0x77, 0x99];
+
+    write_real_encoded_hdr_movie(
+        &source,
+        24,
+        0,
+        0x01,
+        &payload,
+        &[("English", *b"eng", 440.0)],
+        false,
+    );
+
+    // Confirm the source carries all 24 dynamic messages before off-mode copy.
+    let before = disc_library::hdr_metadata::dynamic_metadata_in_movie(&source)
+        .unwrap()
+        .expect("real source carries dynamic metadata");
+    assert_eq!(before.messages, 24);
+
+    let answer = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({
+                "action": "preserve",
+                "source": source,
+                "output": output,
+                "mode": "off"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(answer["mode"], "off");
+    assert_eq!(answer["carried"], json!([]));
+    assert_eq!(answer["audio_tracks"], 1);
+    assert_eq!(answer["dynamic_metadata"]["messages"], 24);
+    assert_eq!(answer["dynamic_metadata"]["preserved"], false);
+
+    assert!(read_signalling(&output).is_empty());
+    assert!(
+        disc_library::hdr_metadata::dynamic_metadata_in_movie(&output)
+            .unwrap()
+            .is_none(),
+        "real-encoded off-mode output must have zero ST 2094-40 dynamic messages"
+    );
+
+    let inspected = cli_json(
+        scratch.path(),
+        &[
+            "--hdr-metadata",
+            &json!({"action": "inspect", "source": output}).to_string(),
+        ],
+    );
+    assert_eq!(inspected["high_dynamic_range"], false);
+    assert_eq!(inspected["boxes"], json!([]));
+    assert!(inspected["dynamic_metadata"].is_null());
+
+    // Confirm the stripped H.264 stream still decodes cleanly via contact_sheet.
+    let sheet = cli_json(
+        scratch.path(),
+        &[
+            "--contact-sheet",
+            &json!({
+                "action": "export",
+                "source": output,
+                "output_dir": sheet_dir,
+                "sampling": "count",
+                "frame_count": 3,
+                "rows": 1,
+                "columns": 3,
+                "format": "png"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(sheet["operation"], "contact_sheet");
+    assert_eq!(sheet["sampled_frames"], 3);
 }
 
 #[test]
@@ -774,6 +884,12 @@ fn the_setting_names_the_mode_the_product_keeps_the_signalling_in() {
     );
     assert_eq!(answer["mode"], "off");
     assert!(read_signalling(&output).is_empty());
+    assert!(
+        disc_library::hdr_metadata::dynamic_metadata_in_movie(&output)
+            .expect("the off-mode copy reads")
+            .is_none(),
+        "setting hdr_metadata.mode=off must also strip dynamic ST 2094-40 metadata"
+    );
 
     let (ok, _stdout, stderr) = cli(
         scratch.path(),

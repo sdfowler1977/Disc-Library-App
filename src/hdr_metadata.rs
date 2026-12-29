@@ -140,11 +140,45 @@ pub struct MasteringDisplay {
     pub display_primaries: [(u16, u16); 3],
     /// The chromaticity of the white point of the display.
     pub white_point: (u16, u16),
-    /// The highest light of the display, in candelas per square metre.
+    /// The highest light of the display, in units of 0.0001 cd/m²
+    /// (ten-thousandths of a candela per square metre, per ITU-T H.274 §8.9.2).
     pub max_luminance: u32,
-    /// The lowest light of the display, in hundredths of a candela per square
-    /// metre.
+    /// The lowest light of the display, in units of 0.0001 cd/m²
+    /// (ten-thousandths of a candela per square metre, per ITU-T H.274 §8.9.2).
     pub min_luminance: u32,
+}
+
+/// Mastering display luminance raw code scale: 10,000 units per 1 cd/m²
+/// (0.0001 cd/m² per unit, per ITU-T H.274 §8.9.2 / SMPTE ST 2086).
+pub const MASTERING_LUMINANCE_UNITS_PER_CD_M2: u64 = 10_000;
+
+/// Format a raw mastering display luminance value (in 0.0001 cd/m² units) as an
+/// exact decimal candela-per-square-metre string without trailing fractional
+/// zeroes.
+pub fn format_mastering_luminance_cd_m2(raw_ten_thousandths: u64) -> String {
+    let whole = raw_ten_thousandths / MASTERING_LUMINANCE_UNITS_PER_CD_M2;
+    let frac = raw_ten_thousandths % MASTERING_LUMINANCE_UNITS_PER_CD_M2;
+    if frac == 0 {
+        format!("{whole}")
+    } else {
+        let mut frac_str = format!("{frac:04}");
+        while frac_str.ends_with('0') {
+            frac_str.pop();
+        }
+        format!("{whole}.{frac_str}")
+    }
+}
+
+impl MasteringDisplay {
+    /// The highest light of the display, in candelas per square metre (cd/m²).
+    pub fn max_luminance_cd_m2(&self) -> f64 {
+        f64::from(self.max_luminance) / MASTERING_LUMINANCE_UNITS_PER_CD_M2 as f64
+    }
+
+    /// The lowest light of the display, in candelas per square metre (cd/m²).
+    pub fn min_luminance_cd_m2(&self) -> f64 {
+        f64::from(self.min_luminance) / MASTERING_LUMINANCE_UNITS_PER_CD_M2 as f64
+    }
 }
 
 /// Read the mastering display colour volume out of the body of an `mdcv` box.
@@ -528,6 +562,167 @@ pub fn dynamic_metadata_in_sample(sample: &[u8], codec: &str) -> Option<DynamicM
     } else {
         found.digest = hasher.finalize().into();
         Some(found)
+    }
+}
+
+/// Remove standard SMPTE ST 2094-40 dynamic HDR metadata from one encoded video
+/// sample while leaving all picture data and unrelated supplemental metadata
+/// intact.
+///
+/// - For AVC (`avc1`/`avc3`) and HEVC (`hvc1`/`hev1`), ST 2094-40 ITU-T T.35
+///   messages are removed from SEI NAL units. If an SEI NAL unit carries only
+///   ST 2094-40 messages, the entire SEI NAL unit is omitted; if it also
+///   carries other SEI messages (such as closed captions), only those other
+///   messages are kept in a rebuilt SEI NAL unit.
+/// - For AV1 (`av01`), `OBU_METADATA` units carrying `METADATA_TYPE_ITUT_T35`
+///   with an ST 2094-40 registration header are omitted while all other OBUs
+///   are copied byte-for-byte.
+pub fn strip_dynamic_metadata_from_sample(sample: &[u8], codec: &str) -> Vec<u8> {
+    match codec {
+        "hvc1" | "hev1" | "avc1" | "avc3" => {
+            let is_hevc = matches!(codec, "hvc1" | "hev1");
+            let header = if is_hevc { 2 } else { 1 };
+            let mut out = Vec::with_capacity(sample.len());
+            let mut offset = 0usize;
+            while offset + 4 <= sample.len() {
+                let nal_start = offset;
+                let length = u32::from_be_bytes([
+                    sample[offset],
+                    sample[offset + 1],
+                    sample[offset + 2],
+                    sample[offset + 3],
+                ]) as usize;
+                offset += 4;
+                if length == 0 || offset + length > sample.len() {
+                    out.extend_from_slice(&sample[nal_start..]);
+                    return out;
+                }
+                let nal = &sample[offset..offset + length];
+                offset += length;
+
+                let is_supplemental = nal.len() > header
+                    && if is_hevc {
+                        let unit_type = (nal[0] >> 1) & 0x3f;
+                        matches!(unit_type, 39 | 40)
+                    } else {
+                        let unit_type = nal[0] & 0x1f;
+                        unit_type == 6
+                    };
+
+                if !is_supplemental {
+                    out.extend_from_slice(&sample[nal_start..offset]);
+                    continue;
+                }
+
+                let rbsp = crate::hevc_av1::remove_emulation_prevention(&nal[header..]);
+                let messages = supplemental_messages(&rbsp);
+                let mut removed_any = false;
+                let mut kept = Vec::with_capacity(messages.len());
+                for (payload_type, payload) in messages {
+                    if payload_type == SEI_USER_DATA_REGISTERED_T35
+                        && dynamic_payload(payload).is_some()
+                    {
+                        removed_any = true;
+                    } else {
+                        kept.push((payload_type, payload));
+                    }
+                }
+
+                if !removed_any {
+                    out.extend_from_slice(&sample[nal_start..offset]);
+                    continue;
+                }
+
+                if kept.is_empty() {
+                    continue;
+                }
+
+                let mut new_rbsp = Vec::new();
+                for (payload_type, payload) in kept {
+                    let mut pt = payload_type;
+                    while pt >= 255 {
+                        new_rbsp.push(0xff);
+                        pt -= 255;
+                    }
+                    new_rbsp.push(pt as u8);
+
+                    let mut ps = payload.len();
+                    while ps >= 255 {
+                        new_rbsp.push(0xff);
+                        ps -= 255;
+                    }
+                    new_rbsp.push(ps as u8);
+                    new_rbsp.extend_from_slice(payload);
+                }
+                new_rbsp.push(0x80);
+                let ebsp = crate::hevc_av1::insert_emulation_prevention(&new_rbsp);
+                let new_len = header + ebsp.len();
+                out.extend_from_slice(&(new_len as u32).to_be_bytes());
+                out.extend_from_slice(&nal[..header]);
+                out.extend_from_slice(&ebsp);
+            }
+            if offset < sample.len() {
+                out.extend_from_slice(&sample[offset..]);
+            }
+            out
+        }
+        "av01" => {
+            let mut out = Vec::with_capacity(sample.len());
+            let mut offset = 0usize;
+            while offset < sample.len() {
+                let obu_start = offset;
+                let header = sample[offset];
+                if header & 0x80 != 0 {
+                    out.extend_from_slice(&sample[obu_start..]);
+                    return out;
+                }
+                let obu_type = (header >> 3) & 0x0f;
+                let has_extension = (header >> 2) & 1 != 0;
+                let has_size = (header >> 1) & 1 != 0;
+                offset += 1;
+                if has_extension {
+                    if offset >= sample.len() {
+                        out.extend_from_slice(&sample[obu_start..]);
+                        return out;
+                    }
+                    offset += 1;
+                }
+                let payload_len = if has_size {
+                    let Some(sz) = read_av1_leb128(sample, &mut offset) else {
+                        out.extend_from_slice(&sample[obu_start..]);
+                        return out;
+                    };
+                    let Ok(sz) = usize::try_from(sz) else {
+                        out.extend_from_slice(&sample[obu_start..]);
+                        return out;
+                    };
+                    sz
+                } else {
+                    sample.len() - offset
+                };
+                if offset + payload_len > sample.len() {
+                    out.extend_from_slice(&sample[obu_start..]);
+                    return out;
+                }
+                let obu_payload = &sample[offset..offset + payload_len];
+                offset += payload_len;
+
+                let is_st2094_40 = if obu_type == AV1_OBU_METADATA {
+                    let mut meta_off = 0usize;
+                    read_av1_leb128(obu_payload, &mut meta_off)
+                        .filter(|&meta_type| meta_type == AV1_METADATA_TYPE_ITUT_T35)
+                        .and_then(|_| dynamic_payload(&obu_payload[meta_off..]))
+                        .is_some()
+                } else {
+                    false
+                };
+                if !is_st2094_40 {
+                    out.extend_from_slice(&sample[obu_start..offset]);
+                }
+            }
+            out
+        }
+        _ => sample.to_vec(),
     }
 }
 
@@ -1050,5 +1245,93 @@ mod tests {
         malformed.extend_from_slice(&4u32.to_be_bytes());
         malformed.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
         assert!(dynamic_metadata_in_sample(&hevc_sei_sample(&malformed), "hvc1").is_none());
+    }
+
+    #[test]
+    fn stripping_dynamic_metadata_removes_st2094_40_and_preserves_video_and_other_sei() {
+        // 1. AVC sample: SEI carrying only ST 2094-40 followed by an IDR slice.
+        let reg = standard_t35_registration(0x01, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut avc_sample = avc_sei_sample(&reg);
+        let idr_nal = [0x65u8, 0x88, 0x84, 0x00];
+        let mut idr_framed = Vec::new();
+        idr_framed.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
+        idr_framed.extend_from_slice(&idr_nal);
+        avc_sample.extend_from_slice(&idr_framed);
+
+        assert!(dynamic_metadata_in_sample(&avc_sample, "avc1").is_some());
+        let stripped_avc = strip_dynamic_metadata_from_sample(&avc_sample, "avc1");
+        assert!(dynamic_metadata_in_sample(&stripped_avc, "avc1").is_none());
+        assert_eq!(stripped_avc, idr_framed);
+
+        // 2. HEVC mixed SEI NAL: ATSC A/53 closed captions + ST 2094-40 in one
+        // prefix SEI NAL, followed by a slice NAL. Only ST 2094-40 is stripped.
+        let captions = vec![0xB5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0x41];
+        let mut mixed_rbsp = Vec::new();
+        mixed_rbsp.push(4);
+        mixed_rbsp.push(captions.len() as u8);
+        mixed_rbsp.extend_from_slice(&captions);
+        mixed_rbsp.push(4);
+        mixed_rbsp.push(reg.len() as u8);
+        mixed_rbsp.extend_from_slice(&reg);
+        mixed_rbsp.push(0x80);
+        let ebsp = crate::hevc_av1::insert_emulation_prevention(&mixed_rbsp);
+        let mut mixed_nal = vec![(39u8 << 1) | 1, 0x01];
+        mixed_nal.extend_from_slice(&ebsp);
+        let mut hevc_sample = Vec::new();
+        hevc_sample.extend_from_slice(&(mixed_nal.len() as u32).to_be_bytes());
+        hevc_sample.extend_from_slice(&mixed_nal);
+        let hevc_slice = [0x26u8, 0x01, 0xAF, 0x08];
+        hevc_sample.extend_from_slice(&(hevc_slice.len() as u32).to_be_bytes());
+        hevc_sample.extend_from_slice(&hevc_slice);
+
+        assert!(dynamic_metadata_in_sample(&hevc_sample, "hvc1").is_some());
+        let stripped_hevc = strip_dynamic_metadata_from_sample(&hevc_sample, "hvc1");
+        assert!(dynamic_metadata_in_sample(&stripped_hevc, "hvc1").is_none());
+        // The closed-caption T.35 bytes and the HEVC slice must both remain.
+        assert!(stripped_hevc.windows(captions.len()).any(|w| w == captions.as_slice()));
+        assert!(stripped_hevc.windows(hevc_slice.len()).any(|w| w == hevc_slice.as_slice()));
+        assert!(!stripped_hevc.windows(4).any(|w| w == [0xAA, 0xBB, 0xCC, 0xDD]));
+
+        // 3. AV1 sample: ST 2094-40 metadata OBU + non-ST-2094-40 metadata OBU + frame OBU.
+        let mut st2094_obu_payload = vec![4u8];
+        st2094_obu_payload.extend_from_slice(&reg);
+        let mut caption_obu_payload = vec![4u8];
+        caption_obu_payload.extend_from_slice(&captions);
+        let frame_obu = [0x32u8, 0x03, 0x10, 0x20, 0x30]; // OBU_FRAME (6 << 3) | has_size
+
+        let mut av1_sample = Vec::new();
+        av1_sample.push((AV1_OBU_METADATA << 3) | 0x02);
+        av1_sample.push(st2094_obu_payload.len() as u8);
+        av1_sample.extend_from_slice(&st2094_obu_payload);
+        let kept_start = av1_sample.len();
+        av1_sample.push((AV1_OBU_METADATA << 3) | 0x02);
+        av1_sample.push(caption_obu_payload.len() as u8);
+        av1_sample.extend_from_slice(&caption_obu_payload);
+        av1_sample.extend_from_slice(&frame_obu);
+
+        assert!(dynamic_metadata_in_sample(&av1_sample, "av01").is_some());
+        let stripped_av1 = strip_dynamic_metadata_from_sample(&av1_sample, "av01");
+        assert!(dynamic_metadata_in_sample(&stripped_av1, "av01").is_none());
+        assert_eq!(stripped_av1, av1_sample[kept_start..]);
+    }
+
+    #[test]
+    fn mastering_luminance_scales_from_ten_thousandths_of_a_candela_per_square_metre() {
+        assert_eq!(format_mastering_luminance_cd_m2(10_000_000), "1000");
+        assert_eq!(format_mastering_luminance_cd_m2(40_000_000), "4000");
+        assert_eq!(format_mastering_luminance_cd_m2(50), "0.005");
+        assert_eq!(format_mastering_luminance_cd_m2(1), "0.0001");
+        assert_eq!(format_mastering_luminance_cd_m2(500), "0.05");
+        assert_eq!(format_mastering_luminance_cd_m2(12_345_678), "1234.5678");
+        assert_eq!(format_mastering_luminance_cd_m2(0), "0");
+
+        let mastering = MasteringDisplay {
+            display_primaries: [(13250, 34500), (7500, 3000), (34000, 16000)],
+            white_point: (15635, 16450),
+            max_luminance: 10_000_000,
+            min_luminance: 50,
+        };
+        assert!((mastering.max_luminance_cd_m2() - 1000.0).abs() < 1e-9);
+        assert!((mastering.min_luminance_cd_m2() - 0.005).abs() < 1e-9);
     }
 }

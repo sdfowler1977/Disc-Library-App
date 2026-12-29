@@ -3448,7 +3448,19 @@ pub fn remux_mp4(
         mp4::read_sample_into(&mut file, video, index, &mut sample)?;
         let keyframe = video.sync_samples.is_empty()
             || video.sync_samples.contains(&((index + 1) as u32));
-        writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
+        if mode.keeps_signalling() {
+            writer.write_video_sample_at(&sample, keyframe, video.composition_offset_frames(index))?;
+        } else {
+            let stripped = disc_library::hdr_metadata::strip_dynamic_metadata_from_sample(
+                &sample,
+                &video.codec,
+            );
+            writer.write_video_sample_at(
+                &stripped,
+                keyframe,
+                video.composition_offset_frames(index),
+            )?;
+        }
         if index % 32 == 0 {
             request.progress(index as f32 / total as f32)?;
         }
