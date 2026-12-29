@@ -173,6 +173,7 @@ fn properties(name: &str, props: &mut Value) {
             props["workers"] = json!({"type":"integer","minimum":0});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
             props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
+            props["accelerator_min_edge"] = json!({"type":"integer","minimum":0});
         }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
@@ -710,6 +711,11 @@ mod tests {
             "oil_paint_effect.stroke_length must not carry an artificial maximum: {}",
             props["stroke_length"]
         );
+        assert!(
+            props["accelerator_min_edge"].get("maximum").is_none(),
+            "oil_paint_effect.accelerator_min_edge must not carry an artificial maximum: {}",
+            props["accelerator_min_edge"]
+        );
         check(
             "oil_paint_effect",
             &json!({
@@ -718,10 +724,23 @@ mod tests {
                 "brush_size": 96,
                 "stroke_length": 128,
                 "workers": 96,
+                "accelerator_min_edge": 256,
             }),
             false,
         )
-        .expect("contract accepts brush_size > 64, stroke_length > 64 and workers > 64");
+        .expect(
+            "contract accepts brush_size > 64, stroke_length > 64, workers > 64 and accelerator_min_edge > 64",
+        );
+        check(
+            "oil_paint_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "accelerator_min_edge": 0,
+            }),
+            false,
+        )
+        .expect("contract accepts accelerator_min_edge == 0 to disable the small-image cutoff");
         assert!(
             check(
                 "oil_paint_effect",

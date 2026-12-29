@@ -23159,6 +23159,49 @@ mod operation_tests {
     }
 
     #[test]
+    fn oil_paint_effect_builds_typed_payload_with_accelerator_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("oil-paint-controls");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:oil_paint_effect").unwrap();
+        app.action("op:choice:accelerator:simd").unwrap();
+        app.action("op:field:accelerator_min_edge").unwrap();
+        app.input("32");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["accelerator"], "simd");
+        assert_eq!(payload["accelerator_min_edge"], 32);
+
+        let lines = format_oil_paint_lines(&serde_json::json!({
+            "output": "/tmp/painted.ppm",
+            "oil_paint": {
+                "brush_size": 8,
+                "stroke_length": 24,
+                "detail": 0.35,
+                "blend": 0.85,
+                "directions": 24,
+                "strokes": 16,
+                "painted_pixels": 768,
+                "pixels": 768,
+                "coverage": 1.0,
+                "workers": 2,
+                "elapsed_ms": 5,
+                "execution": {
+                    "selected": "cpu_avx2",
+                    "device_class": "cpu_vector",
+                    "precision": "rgba8_f64",
+                    "fallback": null
+                }
+            }
+        }));
+        assert!(
+            lines.iter().any(|l| l.contains("cpu_avx2") && l.contains("cpu_vector")),
+            "oil paint GUI summary must display vector execution backend: {lines:?}"
+        );
+    }
+
+    #[test]
     fn time_remap_panel_uses_live_defaults_and_explicit_edits() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("remap-panel");

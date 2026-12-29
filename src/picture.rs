@@ -1783,6 +1783,7 @@ fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Valu
             let mut memory = crate::oil_paint::FrameMemory::new(
                 reader.header().width as usize,
                 reader.header().height as usize,
+                &policy,
             )?;
             let mut result = precision_video_pipeline(
                 reader,
@@ -1849,7 +1850,8 @@ fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Valu
 
     // The memory carries the direction of the frame before, so the strokes
     // hold their place from one frame of the clip to the next.
-    let mut memory = crate::oil_paint::FrameMemory::new(rgba_clip.width, rgba_clip.height)?;
+    let mut memory =
+        crate::oil_paint::FrameMemory::new(rgba_clip.width, rgba_clip.height, &policy)?;
     let mut oil_paint_report: Option<crate::oil_paint::Report> = None;
     for rgba_frame in rgba_clip.frames.iter_mut() {
         let measured = crate::oil_paint::paint_bytes(

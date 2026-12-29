@@ -3100,9 +3100,1019 @@ pub fn halftone_screen_span_rgba16(
     (stats, backend)
 }
 
+// ===========================================================================
+// 6. Oil-Paint Contour Analysis Kernels (Luma, Structure Tensor, Vertical Blur)
+// ===========================================================================
+
+/// Active hardware vector backend selected at runtime for the oil-paint
+/// contour kernels. Always matches the highest ISA tier that the kernels can
+/// dispatch on the current processor.
+pub fn oil_paint_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "cpu_neon";
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.2") {
+            return "cpu_sse42";
+        }
+    }
+    "cpu_scalar"
+}
+
+#[inline]
+fn oil_paint_luma_scalar_slice(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    for (dst, colour) in out.iter_mut().zip(rgb.iter()) {
+        *dst = (0.2126f32 * colour[0] as f32
+            + 0.7152f32 * colour[1] as f32
+            + 0.0722f32 * colour[2] as f32)
+            / scale;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn oil_paint_luma_row_avx512f(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = rgb.len().min(out.len());
+    let kr = _mm512_set1_ps(0.2126);
+    let kg = _mm512_set1_ps(0.7152);
+    let kb = _mm512_set1_ps(0.0722);
+    let vscale = _mm512_set1_ps(scale);
+    let chunks = n / 16;
+    let mut r_lane = [0.0f32; 16];
+    let mut g_lane = [0.0f32; 16];
+    let mut b_lane = [0.0f32; 16];
+    for chunk in 0..chunks {
+        let base = chunk * 16;
+        for i in 0..16 {
+            let c = *rgb.get_unchecked(base + i);
+            r_lane[i] = c[0] as f32;
+            g_lane[i] = c[1] as f32;
+            b_lane[i] = c[2] as f32;
+        }
+        let vr = _mm512_loadu_ps(r_lane.as_ptr());
+        let vg = _mm512_loadu_ps(g_lane.as_ptr());
+        let vb = _mm512_loadu_ps(b_lane.as_ptr());
+        let sum = _mm512_add_ps(
+            _mm512_add_ps(_mm512_mul_ps(kr, vr), _mm512_mul_ps(kg, vg)),
+            _mm512_mul_ps(kb, vb),
+        );
+        let luma = _mm512_div_ps(sum, vscale);
+        _mm512_storeu_ps(out.as_mut_ptr().add(base), luma);
+    }
+    let tail = chunks * 16;
+    if tail < n {
+        oil_paint_luma_scalar_slice(&rgb[tail..n], scale, &mut out[tail..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn oil_paint_luma_row_avx2(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = rgb.len().min(out.len());
+    let kr = _mm256_set1_ps(0.2126);
+    let kg = _mm256_set1_ps(0.7152);
+    let kb = _mm256_set1_ps(0.0722);
+    let vscale = _mm256_set1_ps(scale);
+    let chunks = n / 8;
+    let mut r_lane = [0.0f32; 8];
+    let mut g_lane = [0.0f32; 8];
+    let mut b_lane = [0.0f32; 8];
+    for chunk in 0..chunks {
+        let base = chunk * 8;
+        for i in 0..8 {
+            let c = *rgb.get_unchecked(base + i);
+            r_lane[i] = c[0] as f32;
+            g_lane[i] = c[1] as f32;
+            b_lane[i] = c[2] as f32;
+        }
+        let vr = _mm256_loadu_ps(r_lane.as_ptr());
+        let vg = _mm256_loadu_ps(g_lane.as_ptr());
+        let vb = _mm256_loadu_ps(b_lane.as_ptr());
+        let sum = _mm256_add_ps(
+            _mm256_add_ps(_mm256_mul_ps(kr, vr), _mm256_mul_ps(kg, vg)),
+            _mm256_mul_ps(kb, vb),
+        );
+        let luma = _mm256_div_ps(sum, vscale);
+        _mm256_storeu_ps(out.as_mut_ptr().add(base), luma);
+    }
+    let tail = chunks * 8;
+    if tail < n {
+        oil_paint_luma_scalar_slice(&rgb[tail..n], scale, &mut out[tail..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn oil_paint_luma_row_sse42(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = rgb.len().min(out.len());
+    let kr = _mm_set1_ps(0.2126);
+    let kg = _mm_set1_ps(0.7152);
+    let kb = _mm_set1_ps(0.0722);
+    let vscale = _mm_set1_ps(scale);
+    let chunks = n / 4;
+    let mut r_lane = [0.0f32; 4];
+    let mut g_lane = [0.0f32; 4];
+    let mut b_lane = [0.0f32; 4];
+    for chunk in 0..chunks {
+        let base = chunk * 4;
+        for i in 0..4 {
+            let c = *rgb.get_unchecked(base + i);
+            r_lane[i] = c[0] as f32;
+            g_lane[i] = c[1] as f32;
+            b_lane[i] = c[2] as f32;
+        }
+        let vr = _mm_loadu_ps(r_lane.as_ptr());
+        let vg = _mm_loadu_ps(g_lane.as_ptr());
+        let vb = _mm_loadu_ps(b_lane.as_ptr());
+        let sum = _mm_add_ps(
+            _mm_add_ps(_mm_mul_ps(kr, vr), _mm_mul_ps(kg, vg)),
+            _mm_mul_ps(kb, vb),
+        );
+        let luma = _mm_div_ps(sum, vscale);
+        _mm_storeu_ps(out.as_mut_ptr().add(base), luma);
+    }
+    let tail = chunks * 4;
+    if tail < n {
+        oil_paint_luma_scalar_slice(&rgb[tail..n], scale, &mut out[tail..n]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn oil_paint_luma_row_neon(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+
+    let n = rgb.len().min(out.len());
+    let kr = vdupq_n_f32(0.2126);
+    let kg = vdupq_n_f32(0.7152);
+    let kb = vdupq_n_f32(0.0722);
+    let vscale = vdupq_n_f32(scale);
+    let chunks = n / 4;
+    let mut r_lane = [0.0f32; 4];
+    let mut g_lane = [0.0f32; 4];
+    let mut b_lane = [0.0f32; 4];
+    for chunk in 0..chunks {
+        let base = chunk * 4;
+        for i in 0..4 {
+            let c = *rgb.get_unchecked(base + i);
+            r_lane[i] = c[0] as f32;
+            g_lane[i] = c[1] as f32;
+            b_lane[i] = c[2] as f32;
+        }
+        let vr = vld1q_f32(r_lane.as_ptr());
+        let vg = vld1q_f32(g_lane.as_ptr());
+        let vb = vld1q_f32(b_lane.as_ptr());
+        let sum = vaddq_f32(
+            vaddq_f32(vmulq_f32(kr, vr), vmulq_f32(kg, vg)),
+            vmulq_f32(kb, vb),
+        );
+        let luma = vdivq_f32(sum, vscale);
+        vst1q_f32(out.as_mut_ptr().add(base), luma);
+    }
+    let tail = chunks * 4;
+    if tail < n {
+        oil_paint_luma_scalar_slice(&rgb[tail..n], scale, &mut out[tail..n]);
+    }
+}
+
+/// Compute Rec. 709 luma for one RGB row using runtime-dispatched SIMD vector
+/// instructions (or deterministic scalar fallback) and return the exact kernel
+/// backend that actually executed.
+pub fn oil_paint_luma_row(
+    rgb: &[[u32; 3]],
+    scale: f32,
+    out: &mut [f32],
+    allow_simd: bool,
+) -> &'static str {
+    let n = rgb.len().min(out.len());
+    if n == 0 {
+        return "cpu_scalar";
+    }
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if n >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON availability verified at runtime; `n <= rgb.len()` and `n <= out.len()`.
+                unsafe {
+                    oil_paint_luma_row_neon(&rgb[..n], scale, &mut out[..n]);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if n >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; `n <= rgb.len()` and `n <= out.len()`.
+                unsafe {
+                    oil_paint_luma_row_avx512f(&rgb[..n], scale, &mut out[..n]);
+                }
+                return "cpu_avx512f";
+            }
+            if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; `n <= rgb.len()` and `n <= out.len()`.
+                unsafe {
+                    oil_paint_luma_row_avx2(&rgb[..n], scale, &mut out[..n]);
+                }
+                return "cpu_avx2";
+            }
+            if n >= 4 && std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 detected at runtime; `n <= rgb.len()` and `n <= out.len()`.
+                unsafe {
+                    oil_paint_luma_row_sse42(&rgb[..n], scale, &mut out[..n]);
+                }
+                return "cpu_sse42";
+            }
+        }
+    }
+    oil_paint_luma_scalar_slice(&rgb[..n], scale, &mut out[..n]);
+    "cpu_scalar"
+}
+
+#[inline]
+fn oil_paint_structure_tensor_pixel_scalar(
+    x: usize,
+    width: usize,
+    upper: &[f32],
+    middle: &[f32],
+    lower: &[f32],
+    jxx: &mut [f32],
+    jxy: &mut [f32],
+    jyy: &mut [f32],
+) {
+    let left = x.saturating_sub(1);
+    let right = (x + 1).min(width - 1);
+    let horizontal = (upper[right] + 2.0 * middle[right] + lower[right])
+        - (upper[left] + 2.0 * middle[left] + lower[left]);
+    let vertical = (lower[left] + 2.0 * lower[x] + lower[right])
+        - (upper[left] + 2.0 * upper[x] + upper[right]);
+    let gx = horizontal * 0.125;
+    let gy = vertical * 0.125;
+    jxx[x] = gx * gx;
+    jxy[x] = gx * gy;
+    jyy[x] = gy * gy;
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn oil_paint_structure_tensor_interior_avx512f(
+    width: usize,
+    upper: &[f32],
+    middle: &[f32],
+    lower: &[f32],
+    jxx: &mut [f32],
+    jxy: &mut [f32],
+    jyy: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let two = _mm512_set1_ps(2.0);
+    let eighth = _mm512_set1_ps(0.125);
+    let interior = width - 2;
+    let chunks = interior / 16;
+    for chunk in 0..chunks {
+        let x = 1 + chunk * 16;
+        let u_l = _mm512_loadu_ps(upper.as_ptr().add(x - 1));
+        let u_c = _mm512_loadu_ps(upper.as_ptr().add(x));
+        let u_r = _mm512_loadu_ps(upper.as_ptr().add(x + 1));
+        let m_l = _mm512_loadu_ps(middle.as_ptr().add(x - 1));
+        let m_r = _mm512_loadu_ps(middle.as_ptr().add(x + 1));
+        let l_l = _mm512_loadu_ps(lower.as_ptr().add(x - 1));
+        let l_c = _mm512_loadu_ps(lower.as_ptr().add(x));
+        let l_r = _mm512_loadu_ps(lower.as_ptr().add(x + 1));
+
+        let h_right = _mm512_add_ps(_mm512_add_ps(u_r, _mm512_mul_ps(two, m_r)), l_r);
+        let h_left = _mm512_add_ps(_mm512_add_ps(u_l, _mm512_mul_ps(two, m_l)), l_l);
+        let gx = _mm512_mul_ps(_mm512_sub_ps(h_right, h_left), eighth);
+
+        let v_lower = _mm512_add_ps(_mm512_add_ps(l_l, _mm512_mul_ps(two, l_c)), l_r);
+        let v_upper = _mm512_add_ps(_mm512_add_ps(u_l, _mm512_mul_ps(two, u_c)), u_r);
+        let gy = _mm512_mul_ps(_mm512_sub_ps(v_lower, v_upper), eighth);
+
+        _mm512_storeu_ps(jxx.as_mut_ptr().add(x), _mm512_mul_ps(gx, gx));
+        _mm512_storeu_ps(jxy.as_mut_ptr().add(x), _mm512_mul_ps(gx, gy));
+        _mm512_storeu_ps(jyy.as_mut_ptr().add(x), _mm512_mul_ps(gy, gy));
+    }
+    let start_tail = 1 + chunks * 16;
+    for x in start_tail..(width - 1) {
+        oil_paint_structure_tensor_pixel_scalar(x, width, upper, middle, lower, jxx, jxy, jyy);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn oil_paint_structure_tensor_interior_avx2(
+    width: usize,
+    upper: &[f32],
+    middle: &[f32],
+    lower: &[f32],
+    jxx: &mut [f32],
+    jxy: &mut [f32],
+    jyy: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let two = _mm256_set1_ps(2.0);
+    let eighth = _mm256_set1_ps(0.125);
+    let interior = width - 2;
+    let chunks = interior / 8;
+    for chunk in 0..chunks {
+        let x = 1 + chunk * 8;
+        let u_l = _mm256_loadu_ps(upper.as_ptr().add(x - 1));
+        let u_c = _mm256_loadu_ps(upper.as_ptr().add(x));
+        let u_r = _mm256_loadu_ps(upper.as_ptr().add(x + 1));
+        let m_l = _mm256_loadu_ps(middle.as_ptr().add(x - 1));
+        let m_r = _mm256_loadu_ps(middle.as_ptr().add(x + 1));
+        let l_l = _mm256_loadu_ps(lower.as_ptr().add(x - 1));
+        let l_c = _mm256_loadu_ps(lower.as_ptr().add(x));
+        let l_r = _mm256_loadu_ps(lower.as_ptr().add(x + 1));
+
+        let h_right = _mm256_add_ps(_mm256_add_ps(u_r, _mm256_mul_ps(two, m_r)), l_r);
+        let h_left = _mm256_add_ps(_mm256_add_ps(u_l, _mm256_mul_ps(two, m_l)), l_l);
+        let gx = _mm256_mul_ps(_mm256_sub_ps(h_right, h_left), eighth);
+
+        let v_lower = _mm256_add_ps(_mm256_add_ps(l_l, _mm256_mul_ps(two, l_c)), l_r);
+        let v_upper = _mm256_add_ps(_mm256_add_ps(u_l, _mm256_mul_ps(two, u_c)), u_r);
+        let gy = _mm256_mul_ps(_mm256_sub_ps(v_lower, v_upper), eighth);
+
+        _mm256_storeu_ps(jxx.as_mut_ptr().add(x), _mm256_mul_ps(gx, gx));
+        _mm256_storeu_ps(jxy.as_mut_ptr().add(x), _mm256_mul_ps(gx, gy));
+        _mm256_storeu_ps(jyy.as_mut_ptr().add(x), _mm256_mul_ps(gy, gy));
+    }
+    let start_tail = 1 + chunks * 8;
+    for x in start_tail..(width - 1) {
+        oil_paint_structure_tensor_pixel_scalar(x, width, upper, middle, lower, jxx, jxy, jyy);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn oil_paint_structure_tensor_interior_sse42(
+    width: usize,
+    upper: &[f32],
+    middle: &[f32],
+    lower: &[f32],
+    jxx: &mut [f32],
+    jxy: &mut [f32],
+    jyy: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let two = _mm_set1_ps(2.0);
+    let eighth = _mm_set1_ps(0.125);
+    let interior = width - 2;
+    let chunks = interior / 4;
+    for chunk in 0..chunks {
+        let x = 1 + chunk * 4;
+        let u_l = _mm_loadu_ps(upper.as_ptr().add(x - 1));
+        let u_c = _mm_loadu_ps(upper.as_ptr().add(x));
+        let u_r = _mm_loadu_ps(upper.as_ptr().add(x + 1));
+        let m_l = _mm_loadu_ps(middle.as_ptr().add(x - 1));
+        let m_r = _mm_loadu_ps(middle.as_ptr().add(x + 1));
+        let l_l = _mm_loadu_ps(lower.as_ptr().add(x - 1));
+        let l_c = _mm_loadu_ps(lower.as_ptr().add(x));
+        let l_r = _mm_loadu_ps(lower.as_ptr().add(x + 1));
+
+        let h_right = _mm_add_ps(_mm_add_ps(u_r, _mm_mul_ps(two, m_r)), l_r);
+        let h_left = _mm_add_ps(_mm_add_ps(u_l, _mm_mul_ps(two, m_l)), l_l);
+        let gx = _mm_mul_ps(_mm_sub_ps(h_right, h_left), eighth);
+
+        let v_lower = _mm_add_ps(_mm_add_ps(l_l, _mm_mul_ps(two, l_c)), l_r);
+        let v_upper = _mm_add_ps(_mm_add_ps(u_l, _mm_mul_ps(two, u_c)), u_r);
+        let gy = _mm_mul_ps(_mm_sub_ps(v_lower, v_upper), eighth);
+
+        _mm_storeu_ps(jxx.as_mut_ptr().add(x), _mm_mul_ps(gx, gx));
+        _mm_storeu_ps(jxy.as_mut_ptr().add(x), _mm_mul_ps(gx, gy));
+        _mm_storeu_ps(jyy.as_mut_ptr().add(x), _mm_mul_ps(gy, gy));
+    }
+    let start_tail = 1 + chunks * 4;
+    for x in start_tail..(width - 1) {
+        oil_paint_structure_tensor_pixel_scalar(x, width, upper, middle, lower, jxx, jxy, jyy);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn oil_paint_structure_tensor_interior_neon(
+    width: usize,
+    upper: &[f32],
+    middle: &[f32],
+    lower: &[f32],
+    jxx: &mut [f32],
+    jxy: &mut [f32],
+    jyy: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let two = vdupq_n_f32(2.0);
+    let eighth = vdupq_n_f32(0.125);
+    let interior = width - 2;
+    let chunks = interior / 4;
+    for chunk in 0..chunks {
+        let x = 1 + chunk * 4;
+        let u_l = vld1q_f32(upper.as_ptr().add(x - 1));
+        let u_c = vld1q_f32(upper.as_ptr().add(x));
+        let u_r = vld1q_f32(upper.as_ptr().add(x + 1));
+        let m_l = vld1q_f32(middle.as_ptr().add(x - 1));
+        let m_r = vld1q_f32(middle.as_ptr().add(x + 1));
+        let l_l = vld1q_f32(lower.as_ptr().add(x - 1));
+        let l_c = vld1q_f32(lower.as_ptr().add(x));
+        let l_r = vld1q_f32(lower.as_ptr().add(x + 1));
+
+        let h_right = vaddq_f32(vaddq_f32(u_r, vmulq_f32(two, m_r)), l_r);
+        let h_left = vaddq_f32(vaddq_f32(u_l, vmulq_f32(two, m_l)), l_l);
+        let gx = vmulq_f32(vsubq_f32(h_right, h_left), eighth);
+
+        let v_lower = vaddq_f32(vaddq_f32(l_l, vmulq_f32(two, l_c)), l_r);
+        let v_upper = vaddq_f32(vaddq_f32(u_l, vmulq_f32(two, u_c)), u_r);
+        let gy = vmulq_f32(vsubq_f32(v_lower, v_upper), eighth);
+
+        vst1q_f32(jxx.as_mut_ptr().add(x), vmulq_f32(gx, gx));
+        vst1q_f32(jxy.as_mut_ptr().add(x), vmulq_f32(gx, gy));
+        vst1q_f32(jyy.as_mut_ptr().add(x), vmulq_f32(gy, gy));
+    }
+    let start_tail = 1 + chunks * 4;
+    for x in start_tail..(width - 1) {
+        oil_paint_structure_tensor_pixel_scalar(x, width, upper, middle, lower, jxx, jxy, jyy);
+    }
+}
+
+/// Compute Sobel structure-tensor components (`jxx`, `jxy`, `jyy`) for one
+/// luma row using runtime-dispatched SIMD vector instructions (or deterministic
+/// scalar fallback) and return the exact kernel backend that actually executed.
+pub fn oil_paint_structure_tensor_row(
+    upper: &[f32],
+    middle: &[f32],
+    lower: &[f32],
+    jxx: &mut [f32],
+    jxy: &mut [f32],
+    jyy: &mut [f32],
+    allow_simd: bool,
+) -> &'static str {
+    let width = upper
+        .len()
+        .min(middle.len())
+        .min(lower.len())
+        .min(jxx.len())
+        .min(jxy.len())
+        .min(jyy.len());
+    if width == 0 {
+        return "cpu_scalar";
+    }
+    oil_paint_structure_tensor_pixel_scalar(0, width, upper, middle, lower, jxx, jxy, jyy);
+    if width == 1 {
+        return "cpu_scalar";
+    }
+    oil_paint_structure_tensor_pixel_scalar(width - 1, width, upper, middle, lower, jxx, jxy, jyy);
+    let interior = width - 2;
+    if interior == 0 {
+        return "cpu_scalar";
+    }
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if interior >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON detected at runtime; all 6 slices have length >= `width` and `width >= 6`.
+                unsafe {
+                    oil_paint_structure_tensor_interior_neon(
+                        width, upper, middle, lower, jxx, jxy, jyy,
+                    );
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if interior >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; all 6 slices have length >= `width` and `width >= 18`.
+                unsafe {
+                    oil_paint_structure_tensor_interior_avx512f(
+                        width, upper, middle, lower, jxx, jxy, jyy,
+                    );
+                }
+                return "cpu_avx512f";
+            }
+            if interior >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; all 6 slices have length >= `width` and `width >= 10`.
+                unsafe {
+                    oil_paint_structure_tensor_interior_avx2(
+                        width, upper, middle, lower, jxx, jxy, jyy,
+                    );
+                }
+                return "cpu_avx2";
+            }
+            if interior >= 4 && std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 detected at runtime; all 6 slices have length >= `width` and `width >= 6`.
+                unsafe {
+                    oil_paint_structure_tensor_interior_sse42(
+                        width, upper, middle, lower, jxx, jxy, jyy,
+                    );
+                }
+                return "cpu_sse42";
+            }
+        }
+    }
+    for x in 1..(width - 1) {
+        oil_paint_structure_tensor_pixel_scalar(x, width, upper, middle, lower, jxx, jxy, jyy);
+    }
+    "cpu_scalar"
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn oil_paint_row_add_avx512f(above: &[f32], source: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = above.len().min(source.len()).min(dst.len());
+    let chunks = n / 16;
+    for chunk in 0..chunks {
+        let base = chunk * 16;
+        let a = _mm512_loadu_ps(above.as_ptr().add(base));
+        let b = _mm512_loadu_ps(source.as_ptr().add(base));
+        _mm512_storeu_ps(dst.as_mut_ptr().add(base), _mm512_add_ps(a, b));
+    }
+    for x in (chunks * 16)..n {
+        dst[x] = above[x] + source[x];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn oil_paint_row_add_avx2(above: &[f32], source: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = above.len().min(source.len()).min(dst.len());
+    let chunks = n / 8;
+    for chunk in 0..chunks {
+        let base = chunk * 8;
+        let a = _mm256_loadu_ps(above.as_ptr().add(base));
+        let b = _mm256_loadu_ps(source.as_ptr().add(base));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(base), _mm256_add_ps(a, b));
+    }
+    for x in (chunks * 8)..n {
+        dst[x] = above[x] + source[x];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn oil_paint_row_add_sse42(above: &[f32], source: &[f32], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = above.len().min(source.len()).min(dst.len());
+    let chunks = n / 4;
+    for chunk in 0..chunks {
+        let base = chunk * 4;
+        let a = _mm_loadu_ps(above.as_ptr().add(base));
+        let b = _mm_loadu_ps(source.as_ptr().add(base));
+        _mm_storeu_ps(dst.as_mut_ptr().add(base), _mm_add_ps(a, b));
+    }
+    for x in (chunks * 4)..n {
+        dst[x] = above[x] + source[x];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn oil_paint_row_add_neon(above: &[f32], source: &[f32], dst: &mut [f32]) {
+    use std::arch::aarch64::*;
+
+    let n = above.len().min(source.len()).min(dst.len());
+    let chunks = n / 4;
+    for chunk in 0..chunks {
+        let base = chunk * 4;
+        let a = vld1q_f32(above.as_ptr().add(base));
+        let b = vld1q_f32(source.as_ptr().add(base));
+        vst1q_f32(dst.as_mut_ptr().add(base), vaddq_f32(a, b));
+    }
+    for x in (chunks * 4)..n {
+        dst[x] = above[x] + source[x];
+    }
+}
+
+/// Vectorized prefix-sum row addition (`dst[x] = above[x] + source[x]`) for
+/// vertical structure-tensor smoothing. Returns the exact kernel backend that
+/// actually executed.
+pub fn oil_paint_row_add_f32(
+    above: &[f32],
+    source: &[f32],
+    dst: &mut [f32],
+    allow_simd: bool,
+) -> &'static str {
+    let n = above.len().min(source.len()).min(dst.len());
+    if n == 0 {
+        return "cpu_scalar";
+    }
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if n >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON detected at runtime; slice lengths verified >= `n`.
+                unsafe {
+                    oil_paint_row_add_neon(&above[..n], &source[..n], &mut dst[..n]);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if n >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; slice lengths verified >= `n`.
+                unsafe {
+                    oil_paint_row_add_avx512f(&above[..n], &source[..n], &mut dst[..n]);
+                }
+                return "cpu_avx512f";
+            }
+            if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; slice lengths verified >= `n`.
+                unsafe {
+                    oil_paint_row_add_avx2(&above[..n], &source[..n], &mut dst[..n]);
+                }
+                return "cpu_avx2";
+            }
+            if n >= 4 && std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 detected at runtime; slice lengths verified >= `n`.
+                unsafe {
+                    oil_paint_row_add_sse42(&above[..n], &source[..n], &mut dst[..n]);
+                }
+                return "cpu_sse42";
+            }
+        }
+    }
+    for x in 0..n {
+        dst[x] = above[x] + source[x];
+    }
+    "cpu_scalar"
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn oil_paint_box_blur_row_avx512f(
+    bottom: &[f32],
+    top_prev: Option<&[f32]>,
+    count: f32,
+    dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    let vcount = _mm512_set1_ps(count);
+    let chunks = n / 16;
+    if let Some(top) = top_prev {
+        for chunk in 0..chunks {
+            let base = chunk * 16;
+            let b = _mm512_loadu_ps(bottom.as_ptr().add(base));
+            let t = _mm512_loadu_ps(top.as_ptr().add(base));
+            _mm512_storeu_ps(
+                dst.as_mut_ptr().add(base),
+                _mm512_div_ps(_mm512_sub_ps(b, t), vcount),
+            );
+        }
+        for x in (chunks * 16)..n {
+            dst[x] = (bottom[x] - top[x]) / count;
+        }
+    } else {
+        for chunk in 0..chunks {
+            let base = chunk * 16;
+            let b = _mm512_loadu_ps(bottom.as_ptr().add(base));
+            _mm512_storeu_ps(dst.as_mut_ptr().add(base), _mm512_div_ps(b, vcount));
+        }
+        for x in (chunks * 16)..n {
+            dst[x] = bottom[x] / count;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn oil_paint_box_blur_row_avx2(
+    bottom: &[f32],
+    top_prev: Option<&[f32]>,
+    count: f32,
+    dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    let vcount = _mm256_set1_ps(count);
+    let chunks = n / 8;
+    if let Some(top) = top_prev {
+        for chunk in 0..chunks {
+            let base = chunk * 8;
+            let b = _mm256_loadu_ps(bottom.as_ptr().add(base));
+            let t = _mm256_loadu_ps(top.as_ptr().add(base));
+            _mm256_storeu_ps(
+                dst.as_mut_ptr().add(base),
+                _mm256_div_ps(_mm256_sub_ps(b, t), vcount),
+            );
+        }
+        for x in (chunks * 8)..n {
+            dst[x] = (bottom[x] - top[x]) / count;
+        }
+    } else {
+        for chunk in 0..chunks {
+            let base = chunk * 8;
+            let b = _mm256_loadu_ps(bottom.as_ptr().add(base));
+            _mm256_storeu_ps(dst.as_mut_ptr().add(base), _mm256_div_ps(b, vcount));
+        }
+        for x in (chunks * 8)..n {
+            dst[x] = bottom[x] / count;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn oil_paint_box_blur_row_sse42(
+    bottom: &[f32],
+    top_prev: Option<&[f32]>,
+    count: f32,
+    dst: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst.len();
+    let vcount = _mm_set1_ps(count);
+    let chunks = n / 4;
+    if let Some(top) = top_prev {
+        for chunk in 0..chunks {
+            let base = chunk * 4;
+            let b = _mm_loadu_ps(bottom.as_ptr().add(base));
+            let t = _mm_loadu_ps(top.as_ptr().add(base));
+            _mm_storeu_ps(
+                dst.as_mut_ptr().add(base),
+                _mm_div_ps(_mm_sub_ps(b, t), vcount),
+            );
+        }
+        for x in (chunks * 4)..n {
+            dst[x] = (bottom[x] - top[x]) / count;
+        }
+    } else {
+        for chunk in 0..chunks {
+            let base = chunk * 4;
+            let b = _mm_loadu_ps(bottom.as_ptr().add(base));
+            _mm_storeu_ps(dst.as_mut_ptr().add(base), _mm_div_ps(b, vcount));
+        }
+        for x in (chunks * 4)..n {
+            dst[x] = bottom[x] / count;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn oil_paint_box_blur_row_neon(
+    bottom: &[f32],
+    top_prev: Option<&[f32]>,
+    count: f32,
+    dst: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+
+    let n = dst.len();
+    let vcount = vdupq_n_f32(count);
+    let chunks = n / 4;
+    if let Some(top) = top_prev {
+        for chunk in 0..chunks {
+            let base = chunk * 4;
+            let b = vld1q_f32(bottom.as_ptr().add(base));
+            let t = vld1q_f32(top.as_ptr().add(base));
+            vst1q_f32(
+                dst.as_mut_ptr().add(base),
+                vdivq_f32(vsubq_f32(b, t), vcount),
+            );
+        }
+        for x in (chunks * 4)..n {
+            dst[x] = (bottom[x] - top[x]) / count;
+        }
+    } else {
+        for chunk in 0..chunks {
+            let base = chunk * 4;
+            let b = vld1q_f32(bottom.as_ptr().add(base));
+            vst1q_f32(dst.as_mut_ptr().add(base), vdivq_f32(b, vcount));
+        }
+        for x in (chunks * 4)..n {
+            dst[x] = bottom[x] / count;
+        }
+    }
+}
+
+/// Vectorized vertical box-blur row normalization
+/// (`dst[x] = (bottom[x] - top_prev[x]) / count`). Returns the exact kernel
+/// backend that actually executed.
+pub fn oil_paint_box_blur_row_f32(
+    bottom: &[f32],
+    top_prev: Option<&[f32]>,
+    count: f32,
+    dst: &mut [f32],
+    allow_simd: bool,
+) -> &'static str {
+    let n = match top_prev {
+        Some(top) => bottom.len().min(top.len()).min(dst.len()),
+        None => bottom.len().min(dst.len()),
+    };
+    if n == 0 {
+        return "cpu_scalar";
+    }
+    let bottom = &bottom[..n];
+    let top_prev = top_prev.map(|top| &top[..n]);
+    let dst = &mut dst[..n];
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if n >= 4 && std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON detected at runtime; all slices truncated to equal length `n`.
+                unsafe {
+                    oil_paint_box_blur_row_neon(bottom, top_prev, count, dst);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if n >= 16 && std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F detected at runtime; all slices truncated to equal length `n`.
+                unsafe {
+                    oil_paint_box_blur_row_avx512f(bottom, top_prev, count, dst);
+                }
+                return "cpu_avx512f";
+            }
+            if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 detected at runtime; all slices truncated to equal length `n`.
+                unsafe {
+                    oil_paint_box_blur_row_avx2(bottom, top_prev, count, dst);
+                }
+                return "cpu_avx2";
+            }
+            if n >= 4 && std::arch::is_x86_feature_detected!("sse4.2") {
+                // SAFETY: SSE4.2 detected at runtime; all slices truncated to equal length `n`.
+                unsafe {
+                    oil_paint_box_blur_row_sse42(bottom, top_prev, count, dst);
+                }
+                return "cpu_sse42";
+            }
+        }
+    }
+    if let Some(top) = top_prev {
+        for x in 0..n {
+            dst[x] = (bottom[x] - top[x]) / count;
+        }
+    } else {
+        for x in 0..n {
+            dst[x] = bottom[x] / count;
+        }
+    }
+    "cpu_scalar"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oil_paint_simd_and_scalar_kernels_are_bit_exact_across_widths() {
+        assert_eq!(oil_paint_vector_backend(false), "cpu_scalar");
+        let active = oil_paint_vector_backend(true);
+        assert!(!active.is_empty());
+
+        for width in [0usize, 1, 2, 3, 4, 7, 8, 10, 15, 16, 18, 33, 65] {
+            let rgb: Vec<[u32; 3]> = (0..width)
+                .map(|i| {
+                    [
+                        ((i * 1021 + 17) % 65_536) as u32,
+                        ((i * 2039 + 41) % 65_536) as u32,
+                        ((i * 3067 + 73) % 65_536) as u32,
+                    ]
+                })
+                .collect();
+            let mut luma_simd = vec![0.0f32; width];
+            let mut luma_scalar = vec![0.0f32; width];
+            let b_simd = oil_paint_luma_row(&rgb, 65535.0, &mut luma_simd, true);
+            let b_scalar = oil_paint_luma_row(&rgb, 65535.0, &mut luma_scalar, false);
+            assert_eq!(b_scalar, "cpu_scalar");
+            if width >= 16 {
+                assert_eq!(b_simd, active);
+            }
+            assert_eq!(luma_simd, luma_scalar, "luma mismatch at width {width}");
+
+            let upper: Vec<f32> = (0..width).map(|i| ((i * 13 + 3) % 97) as f32 / 97.0).collect();
+            let middle: Vec<f32> = (0..width).map(|i| ((i * 29 + 7) % 89) as f32 / 89.0).collect();
+            let lower: Vec<f32> = (0..width).map(|i| ((i * 43 + 11) % 83) as f32 / 83.0).collect();
+            let mut jxx_simd = vec![0.0f32; width];
+            let mut jxy_simd = vec![0.0f32; width];
+            let mut jyy_simd = vec![0.0f32; width];
+            let mut jxx_scalar = vec![0.0f32; width];
+            let mut jxy_scalar = vec![0.0f32; width];
+            let mut jyy_scalar = vec![0.0f32; width];
+            let st_simd = oil_paint_structure_tensor_row(
+                &upper,
+                &middle,
+                &lower,
+                &mut jxx_simd,
+                &mut jxy_simd,
+                &mut jyy_simd,
+                true,
+            );
+            let st_scalar = oil_paint_structure_tensor_row(
+                &upper,
+                &middle,
+                &lower,
+                &mut jxx_scalar,
+                &mut jxy_scalar,
+                &mut jyy_scalar,
+                false,
+            );
+            assert_eq!(st_scalar, "cpu_scalar");
+            if width >= 18 {
+                assert_eq!(st_simd, active);
+            }
+            assert_eq!(jxx_simd, jxx_scalar, "jxx mismatch at width {width}");
+            assert_eq!(jxy_simd, jxy_scalar, "jxy mismatch at width {width}");
+            assert_eq!(jyy_simd, jyy_scalar, "jyy mismatch at width {width}");
+
+            let mut add_simd = vec![0.0f32; width];
+            let mut add_scalar = vec![0.0f32; width];
+            let ab_simd = oil_paint_row_add_f32(&upper, &lower, &mut add_simd, true);
+            let ab_scalar = oil_paint_row_add_f32(&upper, &lower, &mut add_scalar, false);
+            assert_eq!(ab_scalar, "cpu_scalar");
+            if width >= 16 {
+                assert_eq!(ab_simd, active);
+            }
+            assert_eq!(add_simd, add_scalar, "row_add mismatch at width {width}");
+
+            for top_prev in [None, Some(upper.as_slice())] {
+                let mut blur_simd = vec![0.0f32; width];
+                let mut blur_scalar = vec![0.0f32; width];
+                let bb_simd =
+                    oil_paint_box_blur_row_f32(&lower, top_prev, 5.0, &mut blur_simd, true);
+                let bb_scalar =
+                    oil_paint_box_blur_row_f32(&lower, top_prev, 5.0, &mut blur_scalar, false);
+                assert_eq!(bb_scalar, "cpu_scalar");
+                if width >= 16 {
+                    assert_eq!(bb_simd, active);
+                }
+                assert_eq!(
+                    blur_simd, blur_scalar,
+                    "box_blur mismatch at width {width} top_prev={}",
+                    top_prev.is_some()
+                );
+            }
+        }
+    }
 
     #[test]
     fn halftone_simd_and_scalar_are_bit_exact_across_shapes_modes_and_depths() {

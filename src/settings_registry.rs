@@ -6126,7 +6126,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "oil_paint_effect",
-        "Oil painting with directional brush strokes (source, output, brush_size, stroke_length, detail, canvas_texture, canvas_grain, blend, directions, anisotropy, temporal_smoothing, spacing, seed, workers, accelerator, bitrate_kbps)",
+        "Oil painting with directional brush strokes (source, output, brush_size, stroke_length, detail, canvas_texture, canvas_grain, blend, directions, anisotropy, temporal_smoothing, spacing, seed, workers, accelerator, accelerator_min_edge, bitrate_kbps)",
         "{}",
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),

@@ -1330,6 +1330,7 @@ fn the_served_surface_paints_the_same_picture() {
         "seed",
         "workers",
         "accelerator",
+        "accelerator_min_edge",
         "bitrate_kbps",
     ] {
         assert!(
@@ -1341,6 +1342,11 @@ fn the_served_surface_paints_the_same_picture() {
         properties["workers"].get("maximum").is_none(),
         "the served schema must not cap the worker count: {}",
         properties["workers"]
+    );
+    assert!(
+        properties["accelerator_min_edge"].get("maximum").is_none(),
+        "the served schema must not cap accelerator_min_edge: {}",
+        properties["accelerator_min_edge"]
     );
 
     let served_output = home.join("served.ppm");
@@ -1560,6 +1566,7 @@ fn the_operations_widget_declares_the_oil_painting_controls() {
         "seed:uint",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "accelerator_min_edge:uint",
         "bitrate_kbps:uint",
     ] {
         assert!(
@@ -1567,4 +1574,287 @@ fn the_operations_widget_declares_the_oil_painting_controls() {
             "the operations widget does not declare {field}: {fields:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for SIMD dispatch, FrameMemory accounting, neutral platform
+// masking, and runtime-configurable accelerator_min_edge threshold
+// ---------------------------------------------------------------------------
+
+#[test]
+fn simd_and_auto_modes_execute_vector_kernels_and_match_scalar_bytes_cli_and_rpc() {
+    let home = ScratchDir::new("simd-dispatch");
+    let source = home.join("still.ppm");
+    let width = 32usize;
+    let height = 24usize;
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+
+    let expected_vector = disc_os_ffi::simd_kernels::oil_paint_vector_backend(true);
+    let out_cpu = home.join("cpu.ppm");
+    let out_simd = home.join("simd.ppm");
+    let out_auto = home.join("auto.ppm");
+
+    let cpu_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_cpu,
+            "accelerator": "cpu",
+            "workers": 2,
+        }),
+    );
+    let simd_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_simd,
+            "accelerator": "simd",
+            "workers": 2,
+        }),
+    );
+    let auto_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": out_auto,
+            "accelerator": "auto",
+            "workers": 2,
+        }),
+    );
+
+    let cpu_bytes = fs::read(&out_cpu).unwrap();
+    let simd_bytes = fs::read(&out_simd).unwrap();
+    let auto_bytes = fs::read(&out_auto).unwrap();
+    assert_eq!(simd_bytes, cpu_bytes, "SIMD output must match scalar bytes");
+    assert_eq!(auto_bytes, cpu_bytes, "Auto output must match scalar bytes");
+
+    assert_eq!(cpu_res["oil_paint"]["execution"]["requested"], json!("cpu"));
+    assert_eq!(cpu_res["oil_paint"]["execution"]["selected"], json!("cpu_scalar"));
+    assert_eq!(cpu_res["oil_paint"]["execution"]["device_class"], json!("cpu"));
+    assert!(cpu_res["oil_paint"]["execution"]["fallback"].is_null());
+
+    assert_eq!(simd_res["oil_paint"]["execution"]["requested"], json!("simd"));
+    assert_eq!(
+        simd_res["oil_paint"]["execution"]["selected"],
+        json!(expected_vector)
+    );
+    if expected_vector != "cpu_scalar" {
+        assert_eq!(
+            simd_res["oil_paint"]["execution"]["device_class"],
+            json!("cpu_vector")
+        );
+        assert!(simd_res["oil_paint"]["execution"]["fallback"].is_null());
+        if auto_res["oil_paint"]["execution"]["device_class"] != json!("gpu")
+            && auto_res["oil_paint"]["execution"]["device_class"] != json!("npu")
+        {
+            assert_eq!(
+                auto_res["oil_paint"]["execution"]["selected"],
+                json!(expected_vector),
+                "auto CPU fallback must execute SIMD vector kernels: {auto_res}"
+            );
+            assert_eq!(
+                auto_res["oil_paint"]["execution"]["device_class"],
+                json!("cpu_vector")
+            );
+        }
+    }
+
+    // Verify the same SIMD selection over the served MCP surface.
+    let harness = ServeHarness::start(&home);
+    let rpc_out = home.join("rpc-simd.ppm");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_out,
+        "accelerator": "simd",
+        "workers": 2,
+    }));
+    assert_eq!(fs::read(&rpc_out).unwrap(), simd_bytes);
+    assert_eq!(
+        rpc_res["oil_paint"]["execution"]["selected"],
+        json!(expected_vector)
+    );
+    if expected_vector != "cpu_scalar" {
+        assert_eq!(
+            rpc_res["oil_paint"]["execution"]["device_class"],
+            json!("cpu_vector")
+        );
+        assert!(rpc_res["oil_paint"]["execution"]["fallback"].is_null());
+    }
+}
+
+#[test]
+fn narrow_image_simd_request_reports_truthful_scalar_fallback() {
+    let home = ScratchDir::new("simd-narrow-fallback");
+    let source = home.join("tiny.ppm");
+    let output = home.join("tiny-out.ppm");
+    write_ppm(&source, 2, 4, &vertical_edge(2, 4));
+    let res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "accelerator": "simd",
+            "workers": 1,
+        }),
+    );
+    assert!(output.is_file());
+    assert_eq!(res["oil_paint"]["execution"]["requested"], json!("simd"));
+    assert_eq!(
+        res["oil_paint"]["execution"]["selected"],
+        json!("cpu_scalar")
+    );
+    assert_eq!(
+        res["oil_paint"]["execution"]["fallback"]["from"],
+        json!("simd")
+    );
+    assert!(
+        res["oil_paint"]["execution"]["fallback"]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty()),
+        "narrow-image SIMD fallback must include a non-empty reason: {res}"
+    );
+}
+
+#[test]
+fn video_execution_receipt_includes_frame_memory_in_resident_bytes() {
+    let home = ScratchDir::new("video-frame-memory");
+    let width = 64usize;
+    let height = 48usize;
+    let still_src = home.join("still.ppm");
+    let still_out = home.join("still-out.ppm");
+    write_ppm(&still_src, width, height, &vertical_edge(width, height));
+    let still_res = cli_ok(
+        &home,
+        &json!({
+            "source": still_src,
+            "output": still_out,
+            "brush_size": 6,
+            "stroke_length": 18,
+            "accelerator": "simd",
+            "workers": 2,
+        }),
+    );
+
+    let clip_src = home.join("clip.mp4");
+    let clip_out = home.join("clip-out.mov");
+    let encoded = build_encoded_clip(width, height, 2, |mb_x, _, _| {
+        if mb_x == 0 {
+            [16, 18, 28]
+        } else {
+            [230, 224, 206]
+        }
+    });
+    fs::write(&clip_src, &encoded).unwrap();
+    let clip_res = cli_ok(
+        &home,
+        &json!({
+            "source": clip_src,
+            "output": clip_out,
+            "brush_size": 6,
+            "stroke_length": 18,
+            "accelerator": "simd",
+            "workers": 2,
+        }),
+    );
+
+    let still_resident = still_res["oil_paint"]["execution"]["resident_bytes"]
+        .as_u64()
+        .expect("still resident_bytes");
+    let clip_resident = clip_res["oil_paint"]["execution"]["resident_bytes"]
+        .as_u64()
+        .expect("clip resident_bytes");
+    let expected_frame_memory = (width * height * 9) as u64;
+    assert_eq!(
+        clip_resident,
+        still_resident + expected_frame_memory,
+        "video resident_bytes ({clip_resident}) must include FrameMemory ({expected_frame_memory}) above still ({still_resident})"
+    );
+}
+
+#[test]
+fn accelerator_min_edge_threshold_is_runtime_configurable_across_cli_rpc_and_settings() {
+    let home = ScratchDir::new("accel-min-edge");
+    let src32 = home.join("still32.ppm");
+    write_ppm(&src32, 32, 24, &vertical_edge(32, 24));
+    let out_high = home.join("out-high.ppm");
+    let res_high = cli_ok(
+        &home,
+        &json!({
+            "source": src32,
+            "output": out_high,
+            "accelerator": "auto",
+            "accelerator_min_edge": 64,
+        }),
+    );
+    assert_eq!(res_high["oil_paint"]["accelerator_min_edge"], json!(64));
+    let reason_high = res_high["oil_paint"]["execution"]["fallback"]["reason"]
+        .as_str()
+        .expect("fallback reason when below configured 64 px threshold");
+    assert!(
+        reason_high.contains("accelerator_min_edge") && reason_high.contains("64 px"),
+        "expected configured threshold reason, got: {reason_high}"
+    );
+
+    let src12 = home.join("still12.ppm");
+    write_ppm(&src12, 12, 12, &vertical_edge(12, 12));
+    let out_zero = home.join("out-zero.ppm");
+    let res_zero = cli_ok(
+        &home,
+        &json!({
+            "source": src12,
+            "output": out_zero,
+            "accelerator": "auto",
+            "accelerator_min_edge": 0,
+        }),
+    );
+    assert_eq!(res_zero["oil_paint"]["accelerator_min_edge"], json!(0));
+    if let Some(reason_zero) = res_zero["oil_paint"]["execution"]["fallback"]["reason"].as_str() {
+        assert!(
+            !reason_zero.contains("accelerator_min_edge"),
+            "accelerator_min_edge=0 must bypass the small-image cutoff: {reason_zero}"
+        );
+        assert!(
+            reason_zero.contains("hardware accelerators")
+                || reason_zero.contains("no verified compatible accelerator"),
+            "expected neutral platform fallback reason: {reason_zero}"
+        );
+    }
+
+    // Served MCP accepts accelerator_min_edge and applies it identically.
+    let harness = ServeHarness::start(&home);
+    let rpc_out = home.join("rpc-high.ppm");
+    let rpc_res = harness.call_ok(json!({
+        "source": src32,
+        "output": rpc_out,
+        "accelerator": "auto",
+        "accelerator_min_edge": 64,
+    }));
+    assert_eq!(rpc_res["oil_paint"]["accelerator_min_edge"], json!(64));
+    assert!(
+        rpc_res["oil_paint"]["execution"]["fallback"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("accelerator_min_edge") && r.contains("64 px")),
+        "served RPC must honor accelerator_min_edge: {rpc_res}"
+    );
+
+    // Settings registry persists and validates accelerator_min_edge.
+    let set = bin_cmd(&home)
+        .args([
+            "--settings-set",
+            "oil_paint_effect={\"accelerator_min_edge\":32}",
+        ])
+        .output()
+        .expect("run disc-library --settings-set");
+    assert!(
+        set.status.success(),
+        "settings registry refused accelerator_min_edge: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let got = bin_cmd(&home)
+        .args(["--settings-get", "oil_paint_effect"])
+        .output()
+        .expect("run disc-library --settings-get");
+    assert!(got.status.success());
+    let row: Value = serde_json::from_slice(&got.stdout).unwrap();
+    assert_eq!(row["value"], json!("{\"accelerator_min_edge\":32}"));
 }

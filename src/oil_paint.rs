@@ -15,12 +15,18 @@
 
 use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
 type R<T> = Result<T, String>;
 
 /// The name the operation surface uses.
 pub const OPERATION: &str = "oil_paint_effect";
+
+/// Default minimum image edge (in pixels) eligible for GPU/NPU accelerator
+/// dispatch. Runtime-configurable via `accelerator_min_edge`; `0` disables the
+/// cutoff.
+pub const DEFAULT_ACCELERATOR_MIN_EDGE: u32 = 16;
 
 /// The compute accelerator preferences a painting carries.
 pub const ACCELERATOR_MODES: &[&str] = &["auto", "gpu", "npu", "simd", "cpu"];
@@ -42,6 +48,7 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "seed",
     "workers",
     "accelerator",
+    "accelerator_min_edge",
     "bitrate_kbps",
 ];
 
@@ -136,6 +143,9 @@ pub struct Settings {
     pub workers: usize,
     /// The compute accelerator preference (`auto`, `gpu`, `npu`, `simd`, `cpu`).
     pub accelerator: AcceleratorMode,
+    /// Minimum picture width and height (in pixels) eligible for GPU/NPU
+    /// accelerator dispatch. `0` disables the small-image cutoff.
+    pub accelerator_min_edge: u32,
 }
 
 impl Default for Settings {
@@ -154,6 +164,7 @@ impl Default for Settings {
             seed: 1,
             workers: 0,
             accelerator: AcceleratorMode::Auto,
+            accelerator_min_edge: DEFAULT_ACCELERATOR_MIN_EDGE,
         }
     }
 }
@@ -172,6 +183,7 @@ impl Settings {
             "canvas_grain",
             "directions",
             "seed",
+            "accelerator_min_edge",
         ] {
             let Some(value) = request.get(key) else {
                 continue;
@@ -186,6 +198,7 @@ impl Settings {
                 "stroke_length" => settings.stroke_length = number,
                 "canvas_grain" => settings.canvas_grain = number,
                 "directions" => settings.directions = number,
+                "accelerator_min_edge" => settings.accelerator_min_edge = number,
                 _ => settings.seed = number,
             }
         }
@@ -435,14 +448,27 @@ pub struct FrameMemory {
     bins: Vec<u32>,
     /// How firmly the picture shows a contour, per pixel, in parts of 256.
     strength: Vec<u8>,
+    /// Resident bytes reserved for this persistent contour history.
+    resident_bytes: u64,
+    /// Keeps the resident memory budget reservation alive until dropped.
+    _lease: DispatchLease,
 }
 
 impl FrameMemory {
-    /// An empty memory for a picture of the given size.
-    pub fn new(width: usize, height: usize) -> R<Self> {
+    /// Allocate and budget an empty contour memory for a picture of the given size.
+    pub fn new(width: usize, height: usize, policy: &BudgetPolicy) -> R<Self> {
         let count = width
             .checked_mul(height)
             .ok_or("Picture dimensions overflow")?;
+        let bytes_per_pixel = std::mem::size_of::<f32>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u8>();
+        let bytes = count
+            .checked_mul(bytes_per_pixel)
+            .and_then(|size| u64::try_from(size).ok())
+            .ok_or("Oil paint contour history byte count overflows")?;
+        let mut lease = reserve_dispatch(policy, bytes, None)
+            .map_err(|err| format!("Oil paint contour history ({bytes} bytes): {err}"))?;
         let mut angles = Vec::new();
         angles
             .try_reserve_exact(count)
@@ -457,13 +483,23 @@ impl FrameMemory {
             .try_reserve_exact(count)
             .map_err(|err| format!("Oil paint could not reserve the contour strength: {err}"))?;
         strength.resize(count, 0);
+        lease
+            .resize(policy, bytes)
+            .map_err(|err| format!("Oil paint contour history: {err}"))?;
         Ok(FrameMemory {
             width,
             height,
             angles,
             bins,
             strength,
+            resident_bytes: bytes,
+            _lease: lease,
         })
+    }
+
+    /// Resident bytes held by this persistent contour history.
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident_bytes
     }
 
     /// Whether the memory holds the direction of a frame already.
@@ -621,6 +657,7 @@ impl Report {
             "temporal_smoothing": settings.temporal_smoothing,
             "spacing": settings.spacing,
             "seed": settings.seed,
+            "accelerator_min_edge": settings.accelerator_min_edge,
             "strokes": self.strokes,
             "pixels": self.pixels,
             "painted_pixels": self.painted_pixels,
@@ -808,40 +845,99 @@ fn blur_horizontal(plane: &mut [f32], scratch: &mut [f32], width: usize, radius:
     }
 }
 
+/// Reason why hardware GPU/NPU accelerators are disabled by the host
+/// environment or active runtime policy, or `None` when accelerators may be
+/// probed and dispatched.
+fn hardware_accelerators_disabled_reason() -> Option<&'static str> {
+    if !crate::overrides::accelerators_enabled() {
+        return Some("hardware accelerators are disabled by active policy");
+    }
+    if std::env::var("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+    {
+        return Some("hardware accelerators are disabled by active policy");
+    }
+    if disc_os_ffi::compute::accelerators_masked() {
+        return Some("hardware accelerators are disabled by the host environment");
+    }
+    None
+}
+
+fn simd_backend_rank(backend: &str) -> u8 {
+    match backend {
+        "cpu_avx512f" => 4,
+        "cpu_avx2" => 3,
+        "cpu_neon" => 2,
+        "cpu_sse42" => 1,
+        _ => 0,
+    }
+}
+
+fn simd_rank_to_backend(rank: u8) -> &'static str {
+    match rank {
+        4 => "cpu_avx512f",
+        3 => "cpu_avx2",
+        2 => "cpu_neon",
+        1 => "cpu_sse42",
+        _ => "cpu_scalar",
+    }
+}
+
+fn record_simd_backend(slot: &AtomicU8, backend: &str) {
+    slot.fetch_max(simd_backend_rank(backend), Ordering::Relaxed);
+}
+
 /// Blur a plane down a column. The running total of every column is carried
 /// down the picture, so every pixel costs the same no matter how tall the
 /// window is.
-fn blur_vertical(plane: &mut [f32], width: usize, height: usize, radius: usize, prefix: &mut [f32]) {
+fn blur_vertical(
+    plane: &mut [f32],
+    width: usize,
+    height: usize,
+    radius: usize,
+    prefix: &mut [f32],
+    allow_simd: bool,
+    executed_simd: &AtomicU8,
+) {
     if radius == 0 || width == 0 || height == 0 {
         return;
     }
-    for x in 0..width {
-        prefix[x] = plane[x];
-    }
+    prefix[..width].copy_from_slice(&plane[..width]);
     for y in 1..height {
         let base = y * width;
         let (head, tail) = prefix.split_at_mut(base);
         let above = &head[(y - 1) * width..];
         let here = &mut tail[..width];
         let source = &plane[base..base + width];
-        for x in 0..width {
-            here[x] = above[x] + source[x];
-        }
+        let backend =
+            disc_os_ffi::simd_kernels::oil_paint_row_add_f32(above, source, here, allow_simd);
+        record_simd_backend(executed_simd, backend);
     }
     for y in 0..height {
         let base = y * width;
         let top = y.saturating_sub(radius);
         let bottom = (y + radius).min(height - 1);
         let count = (bottom - top + 1) as f32;
-        for x in 0..width {
-            let total = prefix[bottom * width + x]
-                - if top > 0 {
-                    prefix[(top - 1) * width + x]
-                } else {
-                    0.0
-                };
-            plane[base + x] = total / count;
-        }
+        let bottom_row = &prefix[bottom * width..bottom * width + width];
+        let top_prev = if top > 0 {
+            Some(&prefix[(top - 1) * width..(top - 1) * width + width])
+        } else {
+            None
+        };
+        let backend = disc_os_ffi::simd_kernels::oil_paint_box_blur_row_f32(
+            bottom_row,
+            top_prev,
+            count,
+            &mut plane[base..base + width],
+            allow_simd,
+        );
+        record_simd_backend(executed_simd, backend);
     }
 }
 
@@ -891,13 +987,15 @@ enum LumaSource {
 }
 
 /// The luma of a picture, measured on every band of the picture on a worker
-/// of its own.
+/// of its own using runtime-dispatched SIMD or scalar kernels.
 fn cpu_luma_plane<P: Picture + ?Sized>(
     picture: &P,
     width: usize,
     height: usize,
     policy: &BudgetPolicy,
     plan: &[(usize, usize)],
+    allow_simd: bool,
+    executed_simd: &AtomicU8,
 ) -> R<PaintBuffer<f32>> {
     let count = width
         .checked_mul(height)
@@ -916,9 +1014,13 @@ fn cpu_luma_plane<P: Picture + ?Sized>(
         for y in top..bottom {
             picture.read_row(y, &mut row);
             let base = (y - top) * width;
-            for x in 0..width {
-                part[base + x] = luma_of(row[x], scale);
-            }
+            let backend = disc_os_ffi::simd_kernels::oil_paint_luma_row(
+                &row,
+                scale,
+                &mut part[base..base + width],
+                allow_simd,
+            );
+            record_simd_backend(executed_simd, backend);
         }
         Ok(())
     })?;
@@ -945,13 +1047,14 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
     ) {
         return Err("the host processor was selected".into());
     }
-    if std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|value| value.is_empty() || value == "-1")
-    {
-        return Err("accelerator dispatch is disabled by CUDA_VISIBLE_DEVICES".into());
+    let min_edge = settings.accelerator_min_edge as usize;
+    if min_edge > 0 && (width < min_edge || height < min_edge) {
+        return Err(format!(
+            "the picture ({width}x{height}) is below the configured accelerator_min_edge threshold ({min_edge} px)"
+        ));
     }
-    if width < 16 || height < 16 {
-        return Err("the picture is below the accelerator tile threshold".into());
+    if let Some(reason) = hardware_accelerators_disabled_reason() {
+        return Err(reason.into());
     }
     let report = match settings.accelerator {
         AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
@@ -1062,14 +1165,16 @@ fn contours<P: Picture + ?Sized>(
     memory: Option<&mut FrameMemory>,
     policy: &BudgetPolicy,
     plan: &[(usize, usize)],
-) -> R<(Contours, Option<DeviceLuma>, Option<(String, String)>)> {
+) -> R<(Contours, Option<DeviceLuma>, &'static str, Option<(String, String)>, u64)> {
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
     let scale = picture.scale() as f32;
+    let allow_simd = !matches!(settings.accelerator, AcceleratorMode::Cpu);
+    let executed_simd = AtomicU8::new(0);
     // The luma of the picture, measured on an accelerator when one is
     // available and checked against the reference, and on the host processor
-    // otherwise.
+    // (SIMD or scalar) otherwise.
     let reference = |index: usize| -> f32 { luma_of(picture.colour(index), scale) };
     let mut fallback = None;
     let source = match try_accelerator_luma(settings, picture, width, height, policy, &reference) {
@@ -1081,7 +1186,15 @@ fn contours<P: Picture + ?Sized>(
             ) {
                 fallback = Some((settings.accelerator.key().to_owned(), reason));
             }
-            LumaSource::Cpu(cpu_luma_plane(picture, width, height, policy, plan)?)
+            LumaSource::Cpu(cpu_luma_plane(
+                picture,
+                width,
+                height,
+                policy,
+                plan,
+                allow_simd,
+                &executed_simd,
+            )?)
         }
     };
     let mut jxx = PaintBuffer::<f32>::allocate(count, policy, "contour plane")?;
@@ -1091,6 +1204,13 @@ fn contours<P: Picture + ?Sized>(
     let mut angles = PaintBuffer::<f32>::allocate(count, policy, "contour angles")?;
     let mut bins = PaintBuffer::<u32>::allocate(count, policy, "contour directions")?;
     let mut strength = PaintBuffer::<u8>::allocate(count, policy, "contour strength")?;
+    // Peak host bytes simultaneously resident during contour analysis:
+    // luma (f32) + jxx/jxy/jyy/scratch/angles (5 * f32) + bins (u32) + strength (u8).
+    let contours_peak_bytes = (count as u64).saturating_mul(
+        (6 * std::mem::size_of::<f32>()
+            + std::mem::size_of::<u32>()
+            + std::mem::size_of::<u8>()) as u64,
+    );
 
     let previous = memory
         .as_deref()
@@ -1113,7 +1233,7 @@ fn contours<P: Picture + ?Sized>(
             LumaSource::Device(device) => device.luma.as_slice(),
         };
         // The gradient of the luma, measured on every band of the picture on
-        // a worker of its own.
+        // a worker of its own using runtime-dispatched SIMD or scalar kernels.
         {
             let a_parts = split_plane(&mut jxx.data, width, plan);
             let b_parts = split_plane(&mut jxy.data, width, plan);
@@ -1125,6 +1245,7 @@ fn contours<P: Picture + ?Sized>(
                 .zip(parts)
                 .map(|((top, bottom), ((a, b), c))| (top, bottom, (a, b, c)))
                 .collect();
+            let simd_slot = &executed_simd;
             run_bands(items, |top, bottom, (a, b, c)| {
                 for y in top..bottom {
                     let base = y * width;
@@ -1139,20 +1260,17 @@ fn contours<P: Picture + ?Sized>(
                     } else {
                         &luma[base + width..base + 2 * width]
                     };
-                    for x in 0..width {
-                        let left = x.saturating_sub(1);
-                        let right = (x + 1).min(width - 1);
-                        let horizontal = (upper[right] + 2.0 * middle[right] + lower[right])
-                            - (upper[left] + 2.0 * middle[left] + lower[left]);
-                        let vertical = (lower[left] + 2.0 * lower[x] + lower[right])
-                            - (upper[left] + 2.0 * upper[x] + upper[right]);
-                        let gx = horizontal / 8.0;
-                        let gy = vertical / 8.0;
-                        let slot = (y - top) * width + x;
-                        a[slot] = gx * gx;
-                        b[slot] = gx * gy;
-                        c[slot] = gy * gy;
-                    }
+                    let row_off = (y - top) * width;
+                    let backend = disc_os_ffi::simd_kernels::oil_paint_structure_tensor_row(
+                        upper,
+                        middle,
+                        lower,
+                        &mut a[row_off..row_off + width],
+                        &mut b[row_off..row_off + width],
+                        &mut c[row_off..row_off + width],
+                        allow_simd,
+                    );
+                    record_simd_backend(simd_slot, backend);
                 }
                 Ok(())
             })?;
@@ -1186,7 +1304,15 @@ fn contours<P: Picture + ?Sized>(
         // The vertical blur carries a running total down every column, so it
         // runs over the whole picture.
         for plane in [&mut jxx.data, &mut jxy.data, &mut jyy.data] {
-            blur_vertical(plane, width, height, radius, &mut scratch.data);
+            blur_vertical(
+                plane,
+                width,
+                height,
+                radius,
+                &mut scratch.data,
+                allow_simd,
+                &executed_simd,
+            );
         }
 
         // The mean of the gradient tells the reading how much of the picture
@@ -1272,6 +1398,17 @@ fn contours<P: Picture + ?Sized>(
         memory.bins.copy_from_slice(&bins.data);
         memory.strength.copy_from_slice(&strength.data);
     }
+    let cpu_backend = simd_rank_to_backend(executed_simd.load(Ordering::Relaxed));
+    if settings.accelerator == AcceleratorMode::Simd && cpu_backend == "cpu_scalar" {
+        let reason = if disc_os_ffi::simd_kernels::oil_paint_vector_backend(true) == "cpu_scalar" {
+            "no supported CPU SIMD vector ISA is available on this host".to_owned()
+        } else {
+            format!(
+                "picture width ({width} px) is narrower than the minimum SIMD vector width (4 px)"
+            )
+        };
+        fallback = Some(("simd".to_owned(), reason));
+    }
     let device = match source {
         LumaSource::Cpu(_) => None,
         LumaSource::Device(device) => Some(device),
@@ -1282,7 +1419,9 @@ fn contours<P: Picture + ?Sized>(
             strength: strength.data,
         },
         device,
+        cpu_backend,
         fallback,
+        contours_peak_bytes,
     ))
 }
 
@@ -1664,17 +1803,39 @@ pub fn paint<P: Picture + ?Sized>(
     let started = Instant::now();
     let width = picture.width();
     let height = picture.height();
+    let frame_memory_bytes = memory.as_deref().map_or(0, FrameMemory::resident_bytes);
     let mut report = Report::default();
     if width == 0 || height == 0 {
+        let fallback = if settings.accelerator == AcceleratorMode::Simd {
+            Some((
+                "simd".to_owned(),
+                "empty picture has no pixels for SIMD execution".to_owned(),
+            ))
+        } else {
+            None
+        };
         report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_receipt(settings, 0, 0, "rgba8_f64", 0, None, None, policy);
+        report.execution = build_receipt(
+            settings,
+            0,
+            frame_memory_bytes,
+            precision_of(picture),
+            0,
+            None,
+            "cpu_scalar",
+            fallback,
+            policy,
+        );
         return Ok(report);
     }
     let workers = effective_workers(settings.workers, policy);
     let plan = band_plan(height, workers);
-    let (contours, device, fallback) =
+    let (contours, device, cpu_backend, fallback, contours_peak_bytes) =
         contours(picture, width, height, settings, memory, policy, &plan)?;
+    let contours_out_bytes = (width * height) as u64
+        * (std::mem::size_of::<u32>() + std::mem::size_of::<u8>()) as u64;
     let strokes = strokes(picture, width, height, settings, &contours, policy, workers)?;
+    let strokes_bytes = (strokes.dabs.len() * std::mem::size_of::<Dab>()) as u64;
     drop(contours);
     report.strokes = strokes.dabs.len() as u64;
     report.pixels = (width * height) as u64;
@@ -1683,6 +1844,7 @@ pub fn paint<P: Picture + ?Sized>(
     // another, so the paint a pixel carries does not depend on how the rows
     // were shared out.
     let mut paint = PaintBuffer::<Paint>::allocate(width * height, policy, "paint accumulator")?;
+    let paint_bytes = ((width * height) * std::mem::size_of::<Paint>()) as u64;
     {
         let chunks = split_plane(&mut paint.data, width, &plan);
         let items: Vec<(usize, usize, &mut [Paint])> = plan
@@ -1697,6 +1859,10 @@ pub fn paint<P: Picture + ?Sized>(
         })?;
     }
     let (pixels, covered) = compose(picture, &paint.data, settings, width, height);
+    let peak_working_bytes = contours_peak_bytes
+        .max(contours_out_bytes.saturating_add(strokes_bytes))
+        .max(strokes_bytes.saturating_add(paint_bytes));
+    let resident_bytes = peak_working_bytes.saturating_add(frame_memory_bytes);
     report.pixels = pixels;
     report.painted_pixels = covered;
     report.workers = workers.max(1);
@@ -1704,10 +1870,11 @@ pub fn paint<P: Picture + ?Sized>(
     report.execution = build_receipt(
         settings,
         report.workers,
-        ((width * height) * std::mem::size_of::<Paint>()) as u64,
+        resident_bytes,
         precision_of(picture),
         started.elapsed().as_micros().min(u64::MAX as u128) as u64,
         device.as_ref(),
+        cpu_backend,
         fallback,
         policy,
     );
@@ -1787,11 +1954,9 @@ fn memory_mode_label(policy: &BudgetPolicy) -> String {
     }
 }
 
-/// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
+/// Snapshot of discovered non-CPU accelerators without probing disabled devices.
 fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
-    if std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|value| value.is_empty() || value == "-1")
-    {
+    if hardware_accelerators_disabled_reason().is_some() {
         return (Vec::new(), Vec::new());
     }
     let mut found = disc_os_ffi::accel::accelerators();
@@ -1819,6 +1984,7 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
 /// Build a truthful execution receipt for the painting, naming the backend
 /// that measured the picture and saying so when a requested backend was
 /// refused.
+#[allow(clippy::too_many_arguments)]
 fn build_receipt(
     settings: &Settings,
     workers: usize,
@@ -1826,6 +1992,7 @@ fn build_receipt(
     precision: &str,
     elapsed_us: u64,
     device: Option<&DeviceLuma>,
+    cpu_backend: &str,
     fallback: Option<(String, String)>,
     policy: &BudgetPolicy,
 ) -> ExecutionReceipt {
@@ -1854,22 +2021,29 @@ fn build_receipt(
             fallback,
             discovered_accelerators: discovered,
         },
-        None => ExecutionReceipt {
-            requested: settings.accelerator.key().to_owned(),
-            selected: "cpu_scalar".to_owned(),
-            device_name: format!("Host CPU ({workers} threads, cpu_scalar)"),
-            device_class: "cpu".to_owned(),
-            cpu_isa,
-            workers,
-            unified_memory: unified,
-            resident_bytes,
-            transfer_bytes: 0,
-            memory_mode: memory_mode_label(policy),
-            precision: precision.to_owned(),
-            elapsed_us,
-            fallback,
-            discovered_accelerators: discovered,
-        },
+        None => {
+            let device_class = if cpu_backend == "cpu_scalar" {
+                "cpu"
+            } else {
+                "cpu_vector"
+            };
+            ExecutionReceipt {
+                requested: settings.accelerator.key().to_owned(),
+                selected: cpu_backend.to_owned(),
+                device_name: format!("Host CPU ({workers} threads, {cpu_backend})"),
+                device_class: device_class.to_owned(),
+                cpu_isa,
+                workers,
+                unified_memory: unified,
+                resident_bytes,
+                transfer_bytes: 0,
+                memory_mode: memory_mode_label(policy),
+                precision: precision.to_owned(),
+                elapsed_us,
+                fallback,
+                discovered_accelerators: discovered,
+            }
+        }
     }
 }
 
@@ -2018,7 +2192,7 @@ mod tests {
         };
         let settings = settings_for(1);
         let plan = band_plan(height, 1);
-        let (read, _device, _fallback) =
+        let (read, _device, _cpu_backend, _fallback, _peak) =
             contours(&picture, width, height, &settings, None, &policy(), &plan).unwrap();
         let middle = read.strength[(height / 2) * width + width / 2];
         let away = read.strength[(height / 2) * width + 4];
@@ -2033,7 +2207,7 @@ mod tests {
         let width = 48;
         let height = 32;
         let source = fixture(width, height);
-        let mut memory = FrameMemory::new(width, height).unwrap();
+        let mut memory = FrameMemory::new(width, height, &policy()).unwrap();
         let mut first = source.clone();
         let mut second = source.clone();
         paint_bytes(
@@ -2081,5 +2255,210 @@ mod tests {
         let mut settings = Settings::default();
         settings.directions = 0;
         assert!(settings.validate().is_err());
+    }
+
+    #[test]
+    fn simd_mode_dispatches_real_vector_kernels_and_matches_scalar_output() {
+        let width = 32;
+        let height = 24;
+        let source = fixture(width, height);
+        let mut cpu_buf = source.clone();
+        let mut simd_buf = source.clone();
+        let mut auto_buf = source.clone();
+
+        let mut cpu_settings = settings_for(2);
+        cpu_settings.accelerator = AcceleratorMode::Cpu;
+        let mut simd_settings = settings_for(2);
+        simd_settings.accelerator = AcceleratorMode::Simd;
+        let mut auto_settings = settings_for(2);
+        auto_settings.accelerator = AcceleratorMode::Auto;
+
+        let cpu_report =
+            paint_bytes(&mut cpu_buf, width, height, &cpu_settings, None, &policy()).unwrap();
+        let simd_report =
+            paint_bytes(&mut simd_buf, width, height, &simd_settings, None, &policy()).unwrap();
+        let auto_report =
+            paint_bytes(&mut auto_buf, width, height, &auto_settings, None, &policy()).unwrap();
+
+        assert_eq!(simd_buf, cpu_buf, "SIMD output must match scalar output");
+        assert_eq!(auto_buf, cpu_buf, "Auto output must match scalar output");
+
+        assert_eq!(cpu_report.execution.requested, "cpu");
+        assert_eq!(cpu_report.execution.selected, "cpu_scalar");
+        assert_eq!(cpu_report.execution.device_class, "cpu");
+        assert!(cpu_report.execution.fallback.is_none());
+
+        let expected_vector = disc_os_ffi::simd_kernels::oil_paint_vector_backend(true);
+        assert_eq!(simd_report.execution.requested, "simd");
+        assert_eq!(simd_report.execution.selected, expected_vector);
+        if expected_vector == "cpu_scalar" {
+            assert_eq!(simd_report.execution.device_class, "cpu");
+            assert!(simd_report.execution.fallback.is_some());
+        } else {
+            assert_eq!(simd_report.execution.device_class, "cpu_vector");
+            assert!(
+                simd_report.execution.fallback.is_none(),
+                "successful SIMD dispatch must not report fallback: {:?}",
+                simd_report.execution.fallback
+            );
+            if auto_report.execution.device_class != "gpu"
+                && auto_report.execution.device_class != "npu"
+            {
+                assert_eq!(
+                    auto_report.execution.selected, expected_vector,
+                    "auto CPU fallback must dispatch real SIMD kernels"
+                );
+                assert_eq!(auto_report.execution.device_class, "cpu_vector");
+            }
+        }
+    }
+
+    #[test]
+    fn simd_mode_reports_truthful_fallback_when_width_is_narrower_than_vector_lanes() {
+        let width = 2;
+        let height = 4;
+        let mut rgba = fixture(width, height);
+        let mut settings = settings_for(1);
+        settings.accelerator = AcceleratorMode::Simd;
+        let report = paint_bytes(&mut rgba, width, height, &settings, None, &policy()).unwrap();
+        assert_eq!(report.execution.requested, "simd");
+        assert_eq!(report.execution.selected, "cpu_scalar");
+        assert_eq!(report.execution.device_class, "cpu");
+        let (from, reason) = report
+            .execution
+            .fallback
+            .as_ref()
+            .expect("narrow-image SIMD fallback must be reported");
+        assert_eq!(from, "simd");
+        assert!(!reason.is_empty());
+    }
+
+    #[test]
+    fn frame_memory_reserves_budget_and_is_included_in_resident_bytes() {
+        let width = 32;
+        let height = 24;
+        let expected_frame_mem = (width
+            * height
+            * (std::mem::size_of::<f32>()
+                + std::mem::size_of::<u32>()
+                + std::mem::size_of::<u8>())) as u64;
+
+        // A tight Standard ceiling smaller than FrameMemory must refuse the allocation.
+        let tight_cfg = crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(expected_frame_mem / 2),
+            reserve: None,
+        };
+        let _local_tight = crate::memory_budget::enter_local_config(tight_cfg);
+        let tight_policy = tight_cfg.to_policy(crate::memory_budget::measure_cached());
+        let refused = FrameMemory::new(width, height, &tight_policy);
+        assert!(
+            refused.is_err(),
+            "FrameMemory::new must refuse allocations exceeding the active Standard budget"
+        );
+        drop(_local_tight);
+
+        // YOLO mode lifts software budget caps so FrameMemory succeeds.
+        let yolo_cfg = crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        );
+        let _local_yolo = crate::memory_budget::enter_local_config(yolo_cfg);
+        let yolo_policy = yolo_cfg.to_policy(crate::memory_budget::measure_cached());
+        let mut memory = FrameMemory::new(width, height, &yolo_policy).unwrap();
+        assert_eq!(memory.resident_bytes(), expected_frame_mem);
+
+        let source = fixture(width, height);
+        let mut without_buf = source.clone();
+        let mut with_buf = source.clone();
+        let without = paint_bytes(
+            &mut without_buf,
+            width,
+            height,
+            &settings_for(2),
+            None,
+            &yolo_policy,
+        )
+        .unwrap();
+        let with = paint_bytes(
+            &mut with_buf,
+            width,
+            height,
+            &settings_for(2),
+            Some(&mut memory),
+            &yolo_policy,
+        )
+        .unwrap();
+        assert_eq!(
+            with.execution.resident_bytes,
+            without.execution.resident_bytes + expected_frame_mem,
+            "execution receipt resident_bytes must include persistent FrameMemory"
+        );
+    }
+
+    #[test]
+    fn accelerator_min_edge_is_runtime_configurable_and_controls_dispatch_cutoff() {
+        let parsed_default = Settings::from_json(&json!({})).unwrap();
+        assert_eq!(
+            parsed_default.accelerator_min_edge,
+            DEFAULT_ACCELERATOR_MIN_EDGE
+        );
+        let parsed_zero = Settings::from_json(&json!({"accelerator_min_edge": 0})).unwrap();
+        assert_eq!(parsed_zero.accelerator_min_edge, 0);
+        let parsed_large = Settings::from_json(&json!({"accelerator_min_edge": 256})).unwrap();
+        assert_eq!(parsed_large.accelerator_min_edge, 256);
+        assert!(Settings::from_json(&json!({"accelerator_min_edge": -1})).is_err());
+
+        let width = 24;
+        let height = 24;
+        let mut buf = fixture(width, height);
+        let mut raised = settings_for(1);
+        raised.accelerator = AcceleratorMode::Auto;
+        raised.accelerator_min_edge = 64;
+        let report_raised =
+            paint_bytes(&mut buf, width, height, &raised, None, &policy()).unwrap();
+        let (from, reason) = report_raised
+            .execution
+            .fallback
+            .as_ref()
+            .expect("24x24 below 64 px threshold must report threshold fallback");
+        assert_eq!(from, "auto");
+        assert!(
+            reason.contains("accelerator_min_edge") && reason.contains("64 px"),
+            "unexpected fallback reason: {reason}"
+        );
+
+        let mut small_buf = fixture(12, 12);
+        let mut lowered = settings_for(1);
+        lowered.accelerator = AcceleratorMode::Auto;
+        lowered.accelerator_min_edge = 0;
+        let report_lowered =
+            paint_bytes(&mut small_buf, 12, 12, &lowered, None, &policy()).unwrap();
+        if let Some((_, reason)) = &report_lowered.execution.fallback {
+            assert!(
+                !reason.contains("accelerator_min_edge"),
+                "accelerator_min_edge == 0 must disable the small-image cutoff: {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_policy_override_disables_hardware_accelerators_without_vendor_names() {
+        let _lock = crate::overrides::test_env_lock();
+        let prev = crate::overrides::get_cli_override("accelerator");
+        crate::overrides::set_cli_override("accelerator", "--accelerator", "cpu");
+        let reason = hardware_accelerators_disabled_reason();
+        let (found, json_list) = discover_accelerators_snapshot();
+        match prev {
+            Some((flag, value)) => crate::overrides::set_cli_override("accelerator", &flag, &value),
+            None => crate::overrides::remove_cli_override("accelerator"),
+        }
+        let reason = reason.expect("policy --accelerator cpu must disable hardware accelerators");
+        assert_eq!(
+            reason,
+            "hardware accelerators are disabled by active policy",
+            "expected neutral policy disable reason"
+        );
+        assert!(found.is_empty());
+        assert!(json_list.is_empty());
     }
 }
