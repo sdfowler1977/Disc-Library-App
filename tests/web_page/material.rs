@@ -2,6 +2,8 @@
 pub fn overlay(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("overlay.html");
     std::fs::write(&path, include_str!("overlay.html")).unwrap();
+    std::fs::write(dir.join("solid.woff"), include_bytes!("solid.woff")).unwrap();
+    std::fs::write(dir.join("solid.woff2"), include_bytes!("solid.woff2")).unwrap();
     std::fs::write(dir.join("worker.js"), include_str!("worker.js")).unwrap();
     std::fs::write(
         dir.join("panel.html"),
@@ -22,7 +24,17 @@ pub fn verify(report: &serde_json::Value, output: &std::path::Path) {
         );
     }
     let ppm = std::fs::read(output).unwrap();
-    let pixels = ppm.strip_prefix(b"P6\n128 32\n255\n").unwrap();
+    let pixels = ppm.strip_prefix(b"P6\n128 64\n255\n").unwrap();
+    for origin in [0, 64] {
+        let white = (32..64)
+            .flat_map(|y| (origin..origin + 64).map(move |x| (y * 128 + x) * 3))
+            .filter(|&off| pixels[off..off + 3].iter().all(|v| *v > 220))
+            .count();
+        assert!(
+            white > 300,
+            "missing solid glyph at {origin}, white pixels {white}"
+        );
+    }
     for (x, expected) in [
         (16, [0, 128, 64]),
         (48, [255, 0, 255]),

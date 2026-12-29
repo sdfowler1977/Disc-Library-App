@@ -9,7 +9,7 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
     let cli = dir.join("cli.ppm");
-    let mut input = json!({"action":"render","url":page,"width":128,"height":32,"output":cli,
+    let mut input = json!({"action":"render","url":page,"width":128,"height":64,"output":cli,
  "required_capabilities":["webgl","webgpu","webrtc","object_embed","indexeddb","service_workers","woff","woff2"]});
     let result = run_cli(&home, &["--web-page", &input.to_string()]);
     assert!(
@@ -187,6 +187,23 @@ fn compressed_font_outlines_match_sfnt_and_recover_after_corruption() {
         assert!(p.warnings.is_empty(), "{:?}", p.warnings);
         assert!(p.bgra == plain.bgra, "outline changed, second={second}");
         assert!(p.bgra != bad.bgra);
+        if second {
+            // Two faces sharing the same seven directory entries.
+            let mut collection = bytes.clone();
+            collection[4..8].copy_from_slice(b"ttcf");
+            let compressed = u32::from_be_bytes(collection[20..24].try_into().unwrap());
+            let start = collection.len() - compressed as usize;
+            let mut directory = vec![0, 1, 0, 0, 2];
+            for _ in 0..2 {
+                directory.extend([7, 0, 1, 0, 0, 0, 1, 2, 3, 4, 5, 6]);
+            }
+            collection.splice(start..start, directory);
+            let size = collection.len() as u32;
+            collection[8..12].copy_from_slice(&size.to_be_bytes());
+            let face = render(&collection);
+            assert!(face.warnings.is_empty(), "{:?}", face.warnings);
+            assert!(face.bgra == plain.bgra);
+        }
     }
 }
 
@@ -264,5 +281,117 @@ fn disabled_scripts_and_invalid_workers_remain_local() {
             .any(|line| line.contains("traversal")),
         "{:?}",
         p.document.console_logs
+    );
+}
+
+#[test]
+fn storage_abort_and_origin_isolation_across_renders() {
+    let root = scratch_dir("transaction");
+    let home = root.join("profile");
+    let other = root.join("another");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let run = |parent: &Path, code: &str| {
+        let path = parent.join("store.html");
+        std::fs::write(
+            &path,
+            format!(
+                "<html><head><title>idle</title></head><body><script>{code}</script></body></html>"
+            ),
+        )
+        .unwrap();
+        let output = run_cli(
+            &home,
+            &[
+                "--web-page",
+                &json!({"action":"inspect","url":path,"width":32,"height":32}).to_string(),
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["script_errors"], json!([]), "{result}");
+        result["title"].as_str().unwrap().to_owned()
+    };
+    let setup = r#"
+        const req=indexedDB.open('songs',1);
+        req.onupgradeneeded=function(){req.result.createObjectStore('store');};
+        req.onsuccess=function(){
+            const tx=req.result.transaction('store','readwrite');
+            tx.objectStore('store').put('first',1);
+            tx.oncomplete=function(){document.title='stored';};
+        };
+    "#;
+    assert_eq!(run(&root, setup), "stored");
+    let cancel = r#"
+        const req=indexedDB.open('songs');
+        req.onsuccess=function(){
+            const tx=req.result.transaction('store','readwrite');
+            tx.onabort=function(){document.title='aborted';};
+            tx.objectStore('store').put('second',1);
+            tx.abort();
+        };
+    "#;
+    assert_eq!(run(&root, cancel), "aborted");
+    let read = r#"
+        const req=indexedDB.open('songs');
+        req.onupgradeneeded=function(){req.result.createObjectStore('store');};
+        req.onsuccess=function(){
+            const q=req.result.transaction('store').objectStore('store').get(1);
+            q.onsuccess=function(){document.title=q.result || 'absent';};
+        };
+    "#;
+    assert_eq!(run(&root, read), "first");
+    assert_eq!(run(&other, read), "absent");
+}
+
+#[test]
+fn worker_forwards_requests_and_can_release_control() {
+    let dir = scratch_dir("worker-forward");
+    std::fs::write(
+        dir.join("worker.js"),
+        r#"
+        self.addEventListener('fetch',function(event){
+            if(event.request.url.endsWith('/virtual')){
+                event.respondWith(new Response('intercepted'));
+            }else{
+                event.respondWith(fetch(event.request));
+            }
+        });
+    "#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("plain"), "forwarded").unwrap();
+    std::fs::write(dir.join("virtual"), "released").unwrap();
+    let path = dir.join("fetch.html");
+    std::fs::write(
+        &path,
+        r#"<html><script>
+        const reg=await navigator.serviceWorker.register('worker.js');
+        const reply=await fetch('plain');
+        const a=await reply.text();
+        const response=await fetch('virtual');
+        const b=await response.text();
+        await reg.unregister();
+        const local=await fetch('virtual');
+        const c=await local.text();
+        document.title=a+' '+b+' '+c;
+    </script></html>"#,
+    )
+    .unwrap();
+    let p = web_page::render(&WebPageRequest {
+        url: path.to_string_lossy().into_owned(),
+        width: 32,
+        height: 32,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        p.document.title, "forwarded intercepted released",
+        "{:?}",
+        p.warnings
     );
 }

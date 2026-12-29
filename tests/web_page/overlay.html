@@ -1,4 +1,7 @@
 <!doctype html><html><head><title>Overlay</title><style>
+@font-face {font-family:First;src:url('solid.woff')}
+@font-face {font-family:Second;src:url('solid.woff2')}
+div.glyph {position:absolute;top:32px;width:64px;height:32px;font-size:26px;line-height:32px;color:white}
 body { margin:0; background:#101010; }
 canvas, object, embed { position:absolute; top:0; width:32px; height:32px; }
 </style></head><body>
@@ -6,6 +9,8 @@ canvas, object, embed { position:absolute; top:0; width:32px; height:32px; }
 <embed src="badge.svg" style="left:32px">
 <canvas width="32" height="32" id="left" style="left:64px"></canvas>
 <canvas width="32" height="32" id="right" style="left:96px"></canvas>
+<div class="glyph" style="left:0;font-family:First">A</div>
+<div class="glyph" style="left:64px;font-family:Second">A</div>
 <script>
 const gl=document.getElementById('left').getContext('webgl2');
 gl.clearColor(0,0,1,1);

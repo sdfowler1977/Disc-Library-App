@@ -5109,7 +5109,7 @@ mod ui_tests {
         for (key, value) in [
             ("url", page.to_str().unwrap()),
             ("width", "128"),
-            ("height", "32"),
+            ("height", "64"),
             ("output", output.to_str().unwrap()),
         ] {
             app.action(&format!("op:field:{key}")).unwrap();
