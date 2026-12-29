@@ -375,6 +375,17 @@ fn the_saved_order_reaches_a_request_that_does_not_repeat_it() {
         json!({"action": "play", "name": "Saved order", "mode": "repeat_all"}),
     );
     assert_eq!(own["mode"], json!("repeat_all"));
+
+    // A step walks inside the session it belongs to: a saved order does not
+    // rewrite a repeat-one session that is already holding its item.
+    cli_ok(&data, json!({"action": "stop"}));
+    let held = cli_ok(
+        &data,
+        json!({"action": "play", "name": "Saved order", "mode": "repeat_one", "index": 0}),
+    );
+    assert_eq!(held["mode"], json!("repeat_one"));
+    let stepped = cli_ok(&data, json!({"action": "next"}));
+    assert_eq!(stepped["item"]["path"], json!(one.to_string_lossy()));
 }
 
 #[test]
