@@ -38,7 +38,10 @@ fn response(app: &dyn App, bytes: &[u8]) -> Value {
         match method {
             "studio_status" | "studio_events" | "studio_hotkey" | "studio_camera"
             | "capture_start" | "capture_stop" | "capture_pause" | "capture_resume"
-            | "stream_start" | "stream_stop" | "scene_switch" | "studio_transition" => {}
+            | "stream_start" | "stream_stop" | "scene_switch" | "studio_transition"
+            | "audio_mute" | "audio_solo" | "audio_gain"
+            | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset"
+            | "audio_source_mix" => {}
             "scene_collections"
                 if matches!(
                     params["action"].as_str(),
