@@ -4,7 +4,7 @@ use crate::{
     overrides,
     settings_registry::{Origin, SettingsRegistry},
 };
-use disc_os_ffi::notifications::{self, LocalTime};
+use disc_os_ffi::notifications::{self, LocalTime, ShortcutPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -27,10 +27,14 @@ pub struct Preferences {
     pub quiet_start: String,
     pub quiet_end: String,
     pub bus_timeout_ms: u64,
+    pub shortcut_path_units: u64,
+    pub shortcut_retries: u64,
+    pub shortcut_retry_delay_ms: u64,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
+        let shortcut = ShortcutPolicy::default();
         Self {
             success: true,
             failure: true,
@@ -40,6 +44,9 @@ impl Default for Preferences {
             quiet_start: "22:00".into(),
             quiet_end: "07:00".into(),
             bus_timeout_ms: 5000,
+            shortcut_path_units: shortcut.path_units,
+            shortcut_retries: shortcut.retries,
+            shortcut_retry_delay_ms: shortcut.retry_delay_ms,
         }
     }
 }
@@ -61,6 +68,14 @@ pub fn minute_of_day(value: &str) -> Result<u16> {
 }
 
 impl Preferences {
+    fn shortcut_policy(&self) -> ShortcutPolicy {
+        ShortcutPolicy {
+            path_units: self.shortcut_path_units,
+            retries: self.shortcut_retries,
+            retry_delay_ms: self.shortcut_retry_delay_ms,
+        }
+    }
+
     pub fn parse(value: Value) -> Result<Self> {
         if !value.is_object() {
             return Err("Expected notification settings".into());
@@ -246,11 +261,12 @@ fn notice(
                 (Kind::Conversion, Event::Failure) => "Conversion failed",
             };
             sound_requested = p.sound;
-            match notifications::submit(
+            match notifications::submit_with_policy(
                 title,
                 &name,
                 p.sound,
                 Duration::from_millis(p.bus_timeout_ms),
+                p.shortcut_policy(),
             ) {
                 Ok(()) => Delivery::Submitted,
                 Err(_) => Delivery::Unavailable,
@@ -429,6 +445,59 @@ pub fn clear(dir: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_policy_resolves_older_settings_and_individual_overrides() {
+        use crate::settings_registry::SettingValue;
+        let old = Preferences::parse(json!({"sound": true})).unwrap();
+        assert_eq!(old.shortcut_policy(), ShortcutPolicy::default());
+        let mut settings = SettingsRegistry::new();
+        settings
+            .set_user(
+                "job_notifications",
+                SettingValue::Text(
+                    json!({
+                        "shortcut_path_units": 32769,
+                        "shortcut_retries": 8,
+                        "shortcut_retry_delay_ms": 19
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        for key in [
+            "shortcut_path_units",
+            "shortcut_retries",
+            "shortcut_retry_delay_ms",
+        ] {
+            let name = format!("job_notifications.{key}");
+            assert!(settings.set_user(&name, SettingValue::Int(-1)).is_err());
+            assert!(settings
+                .set_user(&name, SettingValue::Int(i128::from(u64::MAX) + 1))
+                .is_err());
+        }
+        settings
+            .set_user(
+                "job_notifications.shortcut_retries",
+                SettingValue::Int(u64::MAX.into()),
+            )
+            .unwrap();
+        settings
+            .set_user(
+                "job_notifications.shortcut_retry_delay_ms",
+                SettingValue::Int(0),
+            )
+            .unwrap();
+        let restored = SettingsRegistry::from_json(&settings.to_json_string()).unwrap();
+        assert_eq!(
+            Preferences::resolve(&restored).unwrap().shortcut_policy(),
+            ShortcutPolicy {
+                path_units: 32769,
+                retries: u64::MAX,
+                retry_delay_ms: 0,
+            }
+        );
+    }
 
     #[test]
     fn partial_disc_results_and_failed_verification_are_failures() {

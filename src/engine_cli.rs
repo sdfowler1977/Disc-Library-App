@@ -7314,6 +7314,7 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --dvd-remote keymap     '{"keymap":"apply","alias":"ok","button":"enter"}'
 --job-notifications history '{"offset":0,"limit":0}'
 --job-notifications configure '{"desktop":true,"sound":false,"success":true,"failure":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+--job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
 --job-notifications clear '{"confirm_clear":true}'
 --disc-mastering list_burners
 --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'

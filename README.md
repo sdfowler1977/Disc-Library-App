@@ -40,6 +40,18 @@ The `job_notifications` RPC/MCP operation accepts the same fields with
 changes only the supplied fields. On Linux, `bus_timeout_ms` sets the local
 desktop bus timeout in milliseconds. Its default is 5000.
 
+On Windows, open **Notifications → Settings → Shortcut** to adjust Start menu
+shortcut repair. The shell supplies the full target where available. For a
+path-only shortcut, `shortcut_path_units` sets the initial UTF-16 buffer size.
+Zero selects automatic sizing, and the buffer grows as needed. The initial
+write can be followed by `shortcut_retries` more attempts (default 2) spaced
+`shortcut_retry_delay_ms` milliseconds apart (default 25). Zero retries means
+one write. A delay of zero retries immediately.
+
+```sh
+disc-library --job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
+```
+
 History is newest first. A limit of zero returns all remaining entries.
 Each entry records the job name, local time, outcome and delivery status.
 `submitted` means the desktop service accepted the request. `unavailable`

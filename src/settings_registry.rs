@@ -7866,6 +7866,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
     entries.push(descriptor("job_notifications.bus_timeout_ms", "Local notification bus timeout in milliseconds (Linux)",
         ValueType::Int, Unit::Milliseconds, SettingValue::Int(notices.bus_timeout_ms.into()), Rule::Positive, BOTH_MODES, 2));
+    for (key, label, unit, value) in [
+        ("job_notifications.shortcut_path_units", "Shortcut path initial UTF-16 units (0 for automatic growth)", Unit::Count, notices.shortcut_path_units),
+        ("job_notifications.shortcut_retries", "Shortcut write retries after the first attempt (0 for none)", Unit::Count, notices.shortcut_retries),
+        ("job_notifications.shortcut_retry_delay_ms", "Delay between shortcut write attempts (0 for immediate retry)", Unit::Milliseconds, notices.shortcut_retry_delay_ms),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(value.into()), Rule::NonNegativeU64, BOTH_MODES, 2));
+    }
     entries.push(descriptor(
         "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
         SettingValue::Text("interval".into()),

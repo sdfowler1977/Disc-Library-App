@@ -11882,14 +11882,35 @@ impl Default for OperationPanel {
     }
 }
 impl OperationPanel {
+    fn notification_settings(
+        &mut self,
+        preferences: &disc_library::job_notifications::Preferences,
+        platform: &str,
+    ) {
+        let mut values = serde_json::json!(preferences);
+        if let Some(fields) = values.as_object_mut() {
+            fields.retain(|name, _| match name.as_str() {
+                "bus_timeout_ms" => platform == "linux",
+                key if key.starts_with("shortcut_") => platform == "windows",
+                _ => true,
+            });
+            for (name, value) in fields {
+                self.fields.remove(name);
+                if let Some(on) = value.as_bool() {
+                    self.bool_defaults.insert(name.clone(), on);
+                }
+            }
+        }
+        self.notice_defaults = values;
+    }
+
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
         if self.kind == "job_notifications" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
                 "confirm_clear" => self.action == "clear",
                 "offset" | "limit" => self.action == "history",
-                "bus_timeout_ms" => self.action == "configure" && cfg!(target_os = "linux"),
-                _ => self.action == "configure",
+                key => self.action == "configure" && self.notice_defaults.get(key).is_some(),
             });
             return fields;
         }
@@ -16187,7 +16208,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "job_notifications") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -16297,14 +16318,7 @@ impl App {
                 if value == "configure" {
                     let settings = crate::engine_cli::runtime_settings()?;
                     let defaults = disc_library::job_notifications::Preferences::resolve(&settings)?;
-                    let values = serde_json::json!(defaults);
-                    for (name, value) in values.as_object().into_iter().flatten() {
-                        self.operation.fields.remove(name);
-                        if let Some(on) = value.as_bool() {
-                            self.operation.bool_defaults.insert(name.clone(), on);
-                        }
-                    }
-                    self.operation.notice_defaults = values;
+                    self.operation.notification_settings(&defaults, std::env::consts::OS);
                 }
             }
             if self.operation.kind == "ad_breaks" {
@@ -18177,6 +18191,8 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("job_notifications", "configure") if self.operation.field_page > 0 =>
+                "The Start menu shortcut identifies desktop alerts. Path storage grows as needed. Zero retries means one write.",
             ("job_notifications", "configure") => "Quiet hours use local time. Matching times mute the whole day. History stays available.",
             ("job_notifications", "clear") => "Only notification history will be cleared. Queue entries and media files stay in place.",
             ("job_notifications", _) => "Local disc and conversion results. Refresh to see recent jobs or choose Settings to change alerts.",
@@ -18628,8 +18644,13 @@ impl App {
             });
         }
         self.refresh_ab_compare_bool_defaults();
-        let start = self.operation.field_page * 9;
-        let visible = fields.len().saturating_sub(start).min(9);
+        // Keep all shortcut preferences together on the second settings page.
+        let shortcut_start = (self.operation.kind == "job_notifications")
+            .then(|| fields.iter().position(|field| field.starts_with("shortcut_")))
+            .flatten();
+        let per_page = shortcut_start.unwrap_or(9);
+        let start = self.operation.field_page * per_page;
+        let visible = fields.len().saturating_sub(start).min(per_page);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
             let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
@@ -19134,6 +19155,9 @@ impl App {
                         "quiet_start" => "Quiet from (HH:MM)",
                         "quiet_end" => "Quiet until (HH:MM)",
                         "bus_timeout_ms" => "Desktop bus timeout (ms)",
+                        "shortcut_path_units" => "Initial UTF-16 units (0 for auto)",
+                        "shortcut_retries" => "Shortcut write retries",
+                        "shortcut_retry_delay_ms" => "Retry delay (ms)",
                         "offset" => "Skip newest entries",
                         "limit" => "Entries to show (0 for all)",
                         other => other,
@@ -19392,8 +19416,15 @@ impl App {
                 self.operation_field(c, fx, fy, col, key, &label);
             }
         }
-        if fields.len() > 9 {
-            let pages = fields.len().div_ceil(9);
+        if shortcut_start.is_some() {
+            let (action, label) = if self.operation.field_page == 0 {
+                ("op:fields:1", "Shortcut ›")
+            } else {
+                ("op:fields:0", "‹ Alerts")
+            };
+            self.btn(c, x + width - 178, top - 42, 148, 32, action, label, 0);
+        } else if fields.len() > per_page {
+            let pages = fields.len().div_ceil(per_page);
             let quality = self.operation.kind == "target_quality_encoding";
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
@@ -21267,12 +21298,18 @@ mod operation_tests {
             }
         };
         app.page = Page::Main;
-        app.draw(&mut canvas);
-        let button = app.hits.iter().find(|hit| hit.action == "op:notifications").unwrap();
-        let tabs = app.hits.iter().find(|hit| hit.action == "tab0").unwrap();
-        assert!(button.x + button.w < tabs.x);
-        assert_eq!(disc_library::ui_font::fit_text("Notifications", button.w - 8, 13, true), "Notifications");
-        snapshot(&mut canvas, "queue.png");
+        app.jobs.push(Job { phase: "Attention".into(), ..Default::default() });
+        for (next, image) in [("clear_finished", "queue-finished.png"), ("tab0", "queue.png")] {
+            app.draw(&mut canvas);
+            let hit = |key: &str| app.hits.iter().find(|h| h.action == key).unwrap();
+            let button = hit("op:notifications");
+            let recover = hit("mm:open");
+            assert!(recover.x + recover.w < button.x);
+            assert!(button.x + button.w < hit(next).x);
+            assert_eq!(disc_library::ui_font::fit_text("Notifications", button.w - 8, 13, true), "Notifications");
+            snapshot(&mut canvas, image);
+            app.jobs.clear();
+        }
         app.action("op:notifications").unwrap();
         wait_for_operation(&mut app, &mut canvas);
         assert!(app.page == Page::Operations);
@@ -21351,6 +21388,38 @@ mod operation_tests {
         app.action("op:action:configure").unwrap();
         assert!(app.operation.effective_bool("desktop"));
         assert_eq!(app.operation.notice_defaults["quiet_start"], "21:45");
+        assert_eq!(app.operation.notice_defaults.get("shortcut_retries").is_some(), cfg!(windows));
+
+        // Exercise the shortcut layout and persisted settings on every host.
+        // Only the Windows delivery test submits to the shell.
+        app.operation.notification_settings(&prefs, "windows");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:1"));
+        assert!(!app.hits.iter().any(|hit| hit.action == "op:field:bus_timeout_ms"));
+        snapshot(&mut canvas, "alerts.png");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for (field, value) in [
+            ("shortcut_path_units", "8193"),
+            ("shortcut_retries", "7"),
+            ("shortcut_retry_delay_ms", "0"),
+        ] {
+            let key = format!("op:field:{field}");
+            assert!(app.hits.iter().any(|hit| hit.action == key));
+            app.action(&key).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "shortcut.png");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let saved = disc_library::job_notifications::Preferences::load(&data.path).unwrap();
+        assert_eq!(saved.shortcut_path_units, 8193);
+        assert_eq!(saved.shortcut_retries, 7);
+        assert_eq!(saved.shortcut_retry_delay_ms, 0);
+        assert_eq!(saved.bus_timeout_ms, prefs.bus_timeout_ms);
+        app.operation.notification_settings(&saved, "windows");
+        assert_eq!(app.operation.notice_defaults["shortcut_retries"], 7);
     }
 
     #[test]

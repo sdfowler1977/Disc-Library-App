@@ -70,6 +70,47 @@ fn path(p: &Path) -> &str {
 }
 
 #[test]
+fn shortcut_policy_round_trips_through_cli_and_resists_invalid_patches() {
+    let lib = Library::new("shortcut-policy");
+    let patch = json!({
+        "shortcut_path_units": u64::MAX,
+        "shortcut_retries": u64::MAX,
+        "shortcut_retry_delay_ms": u64::MAX,
+    });
+    let changed = lib.json(&["--job-notifications", "configure", &patch.to_string()]);
+    for key in patch.as_object().unwrap().keys() {
+        assert_eq!(changed["settings"][key], patch[key]);
+        let invalid = json!({key: -1, "sound": true});
+        lib.cli(
+            &["--job-notifications", "configure", &invalid.to_string()],
+            false,
+        );
+    }
+    assert_eq!(lib.history()["settings"], changed["settings"]);
+    lib.cli(
+        &["--settings-set", "job_notifications.shortcut_path_units=0"],
+        true,
+    );
+    lib.cli(
+        &[
+            "--job-notifications",
+            "configure",
+            r#"{"shortcut_retries":0,"shortcut_retry_delay_ms":0}"#,
+        ],
+        true,
+    );
+    let settings = lib.history();
+    for key in patch.as_object().unwrap().keys() {
+        assert_eq!(settings["settings"][key], 0);
+    }
+    let sample = lib.sample("Music.flac");
+    let output = lib.0.join("Music.wav");
+    lib.cli(&["--convert", path(&sample), path(&output)], true);
+    assert_eq!(&fs::read(output).unwrap()[..4], b"RIFF");
+    assert_eq!(lib.history()["entries"][0]["delivery"], "history_only");
+}
+
+#[test]
 fn conversions_survive_desktop_and_history_failures_and_respect_quiet_hours() {
     let lib = Library::new("conversion");
     let source = lib.sample("Track & mix.flac");
@@ -218,13 +259,23 @@ fn served_disc_jobs_emit_once_and_refusals_stay_scoped() {
         tool["inputSchema"]["properties"]["desktop"]["type"],
         "boolean"
     );
-    let settings = tool_call(
-        port,
-        &key,
-        "job_notifications",
-        json!({"input":{"action":"configure","desktop":false,"failure":true}}),
-    );
+    let policy = json!({
+        "shortcut_path_units": 131073,
+        "shortcut_retries": 12,
+        "shortcut_retry_delay_ms": 0
+    });
+    for key in policy.as_object().unwrap().keys() {
+        assert_eq!(tool["inputSchema"]["properties"][key]["type"], "integer");
+    }
+    let mut configure = policy.clone();
+    configure["action"] = json!("configure");
+    configure["desktop"] = json!(false);
+    configure["failure"] = json!(true);
+    let settings = tool_call(port, &key, "job_notifications", json!({"input":configure}));
     assert_eq!(settings["settings"]["failure"], true);
+    for key in policy.as_object().unwrap().keys() {
+        assert_eq!(settings["settings"][key], policy[key]);
+    }
     let master = json!({"action":"master_iso","source":source,"output":iso,"volume_label":"SOUND"});
     let ok = tool_call(port, &key, "disc_mastering", master.clone());
     assert_eq!(ok["verified"], true);
@@ -242,6 +293,7 @@ fn served_disc_jobs_emit_once_and_refusals_stay_scoped() {
     refused("disc_mastering", master);
     assert_eq!(fs::read(&iso).unwrap(), image);
     let history = tool_call(port, &key, "job_notifications", json!({"action":"history"}));
+    assert_eq!(history["settings"], settings["settings"]);
     assert_eq!(history["total"], 2, "{history}");
     assert_eq!(history["entries"][0]["event"], "failure");
     assert_eq!(history["entries"][1]["event"], "success");
@@ -250,6 +302,10 @@ fn served_disc_jobs_emit_once_and_refusals_stay_scoped() {
     refused(
         "job_notifications",
         json!({"action":"configure","quiet_start":"24:01"}),
+    );
+    refused(
+        "job_notifications",
+        json!({"action":"configure","shortcut_retries":-1,"desktop":true}),
     );
     refused(
         "job_notifications",
@@ -514,10 +570,13 @@ fn windows_desktop_toast_creates_verifies_shortcut_and_delivers() {
     let cfg = lib.json(&[
         "--job-notifications",
         "configure",
-        r#"{"desktop":true,"sound":false,"quiet_enabled":false}"#,
+        r#"{"desktop":true,"sound":false,"quiet_enabled":false,"shortcut_path_units":8,"shortcut_retries":6,"shortcut_retry_delay_ms":1}"#,
     ]);
     assert_eq!(cfg["settings"]["desktop"], true);
     assert_eq!(cfg["settings"]["quiet_enabled"], false);
+    assert_eq!(cfg["settings"]["shortcut_path_units"], 8);
+    assert_eq!(cfg["settings"]["shortcut_retries"], 6);
+    assert_eq!(cfg["settings"]["shortcut_retry_delay_ms"], 1);
 
     // 1. Ordinary successful conversion creates and verifies the Start menu shortcut
     // carrying System.AppUserModel.ID, then submits a real Windows toast.

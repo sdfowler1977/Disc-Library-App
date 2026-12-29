@@ -81,15 +81,240 @@ fn escaped(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutPolicy {
+    /// Initial UTF-16 capacity for path-only links. Zero selects automatic sizing.
+    pub path_units: u64,
+    /// Additional writes after a failed first attempt.
+    pub retries: u64,
+    pub retry_delay_ms: u64,
+}
+
+impl Default for ShortcutPolicy {
+    fn default() -> Self {
+        Self {
+            path_units: 0,
+            retries: 2,
+            retry_delay_ms: 25,
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+impl ShortcutPolicy {
+    fn read_path(
+        self,
+        automatic_units: usize,
+        mut get_path: impl FnMut(&mut [u16], i32) -> i32,
+    ) -> Result<String, String> {
+        // GetPath takes a signed character count including the terminator.
+        // A hint outside that ABI cannot be passed to the shell. Size from
+        // the current path instead, and grow whenever the result may be cut.
+        let mut units = match i32::try_from(self.path_units) {
+            Ok(n) if n > 0 => n,
+            _ => i32::try_from(automatic_units).map_err(|_| "Shortcut path length overflow")?,
+        }
+        .max(2);
+        let mut buffer = Vec::new();
+        loop {
+            let size = units as usize;
+            buffer.clear();
+            buffer
+                .try_reserve_exact(size)
+                .map_err(|e| format!("Shortcut path allocation failed: {e}"))?;
+            buffer.resize(size, u16::MAX);
+            let hr = get_path(&mut buffer, units);
+            match hr {
+                0 => match buffer.iter().position(|&unit| unit == 0) {
+                    Some(0) => return Err("Start menu shortcut target is empty".into()),
+                    Some(end) if end + 1 < size => {
+                        return String::from_utf16(&buffer[..end])
+                            .map_err(|_| "Invalid shortcut target text".into());
+                    }
+                    // A full buffer can be an exact fit or a truncated path.
+                    _ => {}
+                },
+                // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER / ERROR_MORE_DATA)
+                h if matches!(h as u32, 0x8007007a | 0x800700ea) => {}
+                _ => {
+                    return Err(format!(
+                        "Start menu shortcut target missing (HRESULT 0x{:08x})",
+                        hr as u32
+                    ))
+                }
+            }
+            let next = units.saturating_mul(2);
+            if next == units {
+                return Err("Shortcut target exceeds the shell character count".into());
+            }
+            units = next;
+        }
+    }
+
+    fn write<T>(
+        self,
+        mut attempt: impl FnMut() -> Result<T, String>,
+        mut wait: impl FnMut(Duration),
+    ) -> Result<T, String> {
+        let mut remaining = self.retries;
+        loop {
+            match attempt() {
+                Err(_) if remaining > 0 => {
+                    remaining -= 1;
+                    if self.retry_delay_ms != 0 {
+                        wait(Duration::from_millis(self.retry_delay_ms));
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn full_and_unterminated_paths_grow_past_the_initial_hint() {
+        let path = format!(r"C:\{}\Library.exe", "映像🎞".repeat(1600));
+        let mut encoded: Vec<_> = path.encode_utf16().collect();
+        encoded.push(0);
+        for (hint, first) in [
+            (0, 41),
+            (5, 5),
+            (encoded.len() as u64, encoded.len()),
+            (u64::MAX, 41),
+        ] {
+            let policy = ShortcutPolicy {
+                path_units: hint,
+                ..Default::default()
+            };
+            let mut calls = Vec::new();
+            let actual = policy
+                .read_path(41, |buf, count| {
+                    assert_eq!(buf.len(), count as usize);
+                    calls.push(buf.len());
+                    let copied = buf.len().min(encoded.len());
+                    buf[..copied].copy_from_slice(&encoded[..copied]);
+                    if calls.len() % 2 == 0 {
+                        buf[copied - 1] = 0;
+                    }
+                    0
+                })
+                .unwrap();
+            assert_eq!(actual, path);
+            assert_eq!(calls[0], first);
+            assert!(calls.last().unwrap() > &encoded.len());
+        }
+    }
+
+    #[test]
+    fn only_buffer_shortages_retry_path_errors() {
+        let policy = ShortcutPolicy::default();
+        let mut calls = 0;
+        let path = policy
+            .read_path(8, |buf, _| {
+                calls += 1;
+                match calls {
+                    1 => 0x8007007au32 as i32,
+                    2 => 0x800700eau32 as i32,
+                    _ => {
+                        buf[..2].copy_from_slice(&[b'X' as u16, 0]);
+                        0
+                    }
+                }
+            })
+            .unwrap();
+        assert_eq!(path, "X");
+        for hr in [1, 0x80070005u32 as i32, 0] {
+            let mut calls = 0;
+            assert!(policy
+                .read_path(8, |buf, _| {
+                    calls += 1;
+                    buf[0] = 0;
+                    hr
+                })
+                .is_err());
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn retries_wait_only_between_attempts_and_stop_at_success() {
+        let policy = ShortcutPolicy {
+            retries: u64::MAX,
+            retry_delay_ms: 173,
+            ..Default::default()
+        };
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let result = policy.write(
+            || {
+                calls += 1;
+                if calls < 7 {
+                    Err("busy".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| waits.push(delay),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(calls, 7);
+        assert_eq!(waits, vec![Duration::from_millis(173); 6]);
+    }
+
+    #[test]
+    fn write_exhaustion_reports_the_last_error_without_a_final_delay() {
+        for (retries, retry_delay_ms) in [(0, 100), (5, 0), (4, u64::MAX)] {
+            let policy = ShortcutPolicy {
+                retries,
+                retry_delay_ms,
+                ..Default::default()
+            };
+            let mut calls = 0;
+            let mut waits = Vec::new();
+            let result = policy.write::<()>(
+                || {
+                    calls += 1;
+                    Err(format!("failure {calls}"))
+                },
+                |delay| waits.push(delay),
+            );
+            assert_eq!(calls, retries + 1);
+            assert_eq!(result, Err(format!("failure {calls}")));
+            let count = if retry_delay_ms == 0 {
+                0
+            } else {
+                retries as usize
+            };
+            assert_eq!(waits, vec![Duration::from_millis(retry_delay_ms); count]);
+        }
+    }
+}
+
 /// Success means accepted by the local service. Display and playback remain
 /// subject to the desktop's focus, accessibility and audio preferences.
 pub fn submit(title: &str, body: &str, sound: bool, bus_timeout: Duration) -> Result<(), String> {
+    submit_with_policy(title, body, sound, bus_timeout, ShortcutPolicy::default())
+}
+
+pub fn submit_with_policy(
+    title: &str,
+    body: &str,
+    sound: bool,
+    bus_timeout: Duration,
+    shortcut: ShortcutPolicy,
+) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = shortcut;
     #[cfg(target_os = "linux")]
     return crate::fs::desktop_notification(title, &escaped(body), sound, bus_timeout);
     #[cfg(windows)]
     {
         let _ = bus_timeout;
-        toast::submit(title, body, sound)
+        toast::submit(title, body, sound, shortcut)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Err("Desktop notifications are unavailable".into())
@@ -126,12 +351,12 @@ pub fn windows_shortcut_path() -> Result<std::path::PathBuf, String> {
 
 #[cfg(windows)]
 pub fn ensure_windows_shortcut() -> Result<std::path::PathBuf, String> {
-    toast::ensure_runtime_shortcut()
+    toast::ensure_runtime_shortcut(ShortcutPolicy::default())
 }
 
 #[cfg(windows)]
 pub fn verify_windows_shortcut(path: &std::path::Path) -> Result<WindowsShortcutInfo, String> {
-    toast::verify_shortcut(path)
+    toast::verify_shortcut(path, ShortcutPolicy::default())
 }
 
 #[cfg(windows)]
@@ -152,8 +377,8 @@ pub fn clear_windows_toast_history() -> Result<(), String> {
 #[cfg(windows)]
 mod toast {
     use super::{
-        WindowsNotificationSetting, WindowsShortcutInfo, WINDOWS_APP_USER_MODEL_ID as ID,
-        WINDOWS_SHORTCUT_FILE_NAME as SHORTCUT_FILE_NAME,
+        ShortcutPolicy, WindowsNotificationSetting, WindowsShortcutInfo,
+        WINDOWS_APP_USER_MODEL_ID as ID, WINDOWS_SHORTCUT_FILE_NAME as SHORTCUT_FILE_NAME,
     };
     use crate::capture_win::{
         ck, g, vcall, winrt_factory, CoTaskMemFree, Com, WindowsCreateString, WindowsDeleteString,
@@ -226,6 +451,7 @@ mod toast {
             token: P,
             out: *mut *mut u16,
         ) -> i32;
+        fn SHGetNameFromIDList(item: P, form: u32, name: *mut *mut u16) -> i32;
         fn SHChangeNotify(
             event_id: i32,
             flags: u32,
@@ -417,7 +643,43 @@ mod toast {
         Ok(programs_dir()?.join(SHORTCUT_FILE_NAME))
     }
 
-    fn read_shortcut_in_apartment(path: &Path) -> Result<WindowsShortcutInfo, String> {
+    fn shell_target(link: &Com) -> Option<String> {
+        // IShellLinkW::GetIDList (slot 4) and SHGetNameFromIDList return
+        // shell-allocated objects, so the full path needs no caller-sized buffer.
+        const SIGDN_FILESYSPATH: u32 = 0x80058000;
+        let mut item = null_mut();
+        let hr = vcall!(link, 4, *mut P => &mut item);
+        let mut name = null_mut();
+        // SAFETY: the shell owns the format of the returned item list. Both
+        // outputs use the task allocator, including on early failure.
+        unsafe {
+            let found = hr == 0
+                && !item.is_null()
+                && SHGetNameFromIDList(item, SIGDN_FILESYSPATH, &mut name) == 0
+                && !name.is_null();
+            let path = found.then(|| read_wide_z(name));
+            CoTaskMemFree(name);
+            CoTaskMemFree(item.cast());
+            path.filter(|s| !s.is_empty())
+        }
+    }
+
+    fn path_only_target(
+        link: &Com,
+        automatic_units: usize,
+        policy: ShortcutPolicy,
+    ) -> Result<String, String> {
+        // IShellLinkW::GetPath (slot 3) writes up to count UTF-16 units.
+        policy.read_path(automatic_units, |buf, count| {
+            vcall!(link, 3, *mut u16 => buf.as_mut_ptr(), i32 => count,
+                P => null_mut(), u32 => 0)
+        })
+    }
+
+    fn read_shortcut_in_apartment(
+        path: &Path,
+        policy: ShortcutPolicy,
+    ) -> Result<WindowsShortcutInfo, String> {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("Start menu shortcut missing: {e}"))?;
         if !meta.is_file() {
@@ -432,27 +694,10 @@ mod toast {
             "Load start menu shortcut",
         )?;
 
-        let mut target_buf = vec![0u16; 4096];
-        // IShellLinkW::GetPath is vtable slot 3. S_FALSE (1) means no file target.
-        let hr = vcall!(
-            link,
-            3,
-            *mut u16 => target_buf.as_mut_ptr(),
-            i32 => target_buf.len() as i32,
-            P => null_mut(),
-            u32 => 0
-        );
-        if hr != 0 {
-            return Err(format!(
-                "Start menu shortcut target missing (HRESULT 0x{:08x})",
-                hr as u32
-            ));
-        }
-        let target_len = target_buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(target_buf.len());
-        let target = String::from_utf16_lossy(&target_buf[..target_len]);
+        let target = match shell_target(&link) {
+            Some(target) => target,
+            None => path_only_target(&link, wide_path.len(), policy)?,
+        };
 
         let store = interface(&link, &IID_IPROPERTY_STORE)?;
         let mut prop = OwnedPropVariant::default();
@@ -552,33 +797,18 @@ mod toast {
             && same_windows_path(&info.target, target_exe)
     }
 
-    pub(crate) fn ensure_shortcut_in_dir(
+    fn ensure_shortcut_in_dir(
         dir: &Path,
         target_exe: &Path,
         notify_shell: bool,
+        policy: ShortcutPolicy,
     ) -> Result<PathBuf, String> {
         let normalized_target = PathBuf::from(normalize_win_path(target_exe));
         if !normalized_target.is_file() {
             return Err("Notification executable path does not exist".into());
         }
-        let _guard = SHORTCUT_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _apartment = Apartment::enter()?;
-        ensure_shortcut_in_apartment(dir, &normalized_target, notify_shell)
-    }
-
-    fn ensure_shortcut_in_apartment(
-        dir: &Path,
-        target_exe: &Path,
-        notify_shell: bool,
-    ) -> Result<PathBuf, String> {
+        let target_exe = normalized_target.as_path();
         let shortcut = dir.join(SHORTCUT_FILE_NAME);
-        if let Ok(existing) = read_shortcut_in_apartment(&shortcut) {
-            if shortcut_matches(&existing, target_exe, ID) {
-                return Ok(shortcut);
-            }
-        }
 
         if let Ok(meta) = std::fs::symlink_metadata(dir) {
             if !meta.is_dir() {
@@ -589,39 +819,43 @@ mod toast {
                 .map_err(|e| format!("Create start menu folder: {e}"))?;
         }
 
-        if let Ok(meta) = std::fs::symlink_metadata(&shortcut) {
-            if !meta.is_file() {
-                return Err("Start menu shortcut path is not a regular file".into());
-            }
+        enum Update {
+            Blocked,
+            Current,
+            Written(i32),
         }
-
-        let existed = shortcut.exists();
-        let mut last_err = None;
-        for attempt in 0..3 {
-            match write_shortcut_in_apartment(&shortcut, target_exe, ID) {
-                Ok(()) => {
-                    last_err = None;
-                    break;
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                    if attempt < 2 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
+        // A failed write drops the lock before any wait. Another job may have
+        // repaired the link in the meantime. Keep successful writes locked
+        // through verification and never retry a non-file destination.
+        let (_guard, update) = policy.write(
+            || {
+                let guard = SHORTCUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let event = if let Ok(meta) = std::fs::symlink_metadata(&shortcut) {
+                    if !meta.is_file() {
+                        return Ok((guard, Update::Blocked));
                     }
-                }
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
+                    if read_shortcut_in_apartment(&shortcut, policy)
+                        .is_ok_and(|info| shortcut_matches(&info, target_exe, ID))
+                    {
+                        return Ok((guard, Update::Current));
+                    }
+                    SHCNE_UPDATEITEM
+                } else {
+                    SHCNE_CREATE
+                };
+                write_shortcut_in_apartment(&shortcut, target_exe, ID)?;
+                Ok((guard, Update::Written(event)))
+            },
+            std::thread::sleep,
+        )?;
+        let event = match update {
+            Update::Blocked => return Err("Start menu shortcut path is not a regular file".into()),
+            Update::Current => return Ok(shortcut),
+            Update::Written(event) => event,
+        };
 
         if notify_shell {
             let wide_shortcut = wide_os(&shortcut);
-            let event = if existed {
-                SHCNE_UPDATEITEM
-            } else {
-                SHCNE_CREATE
-            };
             // SAFETY: wide_shortcut is a NUL-terminated UTF-16 path.
             unsafe {
                 SHChangeNotify(event, SHCNF_PATHW | SHCNF_FLUSH, wide_shortcut.as_ptr(), null());
@@ -630,7 +864,7 @@ mod toast {
 
         // Re-open the saved shortcut from disk with a fresh COM object and verify
         // both its System.AppUserModel.ID property and target executable path.
-        let verified = read_shortcut_in_apartment(&shortcut)?;
+        let verified = read_shortcut_in_apartment(&shortcut, policy)?;
         if !shortcut_matches(&verified, target_exe, ID) {
             return Err(format!(
                 "Start menu shortcut verification failed (aumid={:?}, target={:?})",
@@ -640,16 +874,24 @@ mod toast {
         Ok(shortcut)
     }
 
-    pub(super) fn ensure_runtime_shortcut() -> Result<PathBuf, String> {
+    pub(super) fn ensure_runtime_shortcut(policy: ShortcutPolicy) -> Result<PathBuf, String> {
+        let _apartment = Apartment::enter()?;
+        runtime_shortcut_in_apartment(policy)
+    }
+
+    fn runtime_shortcut_in_apartment(policy: ShortcutPolicy) -> Result<PathBuf, String> {
         let dir = programs_dir()?;
         let exe = std::env::current_exe()
             .map_err(|e| format!("Current executable path unavailable: {e}"))?;
-        ensure_shortcut_in_dir(&dir, &exe, true)
+        ensure_shortcut_in_dir(&dir, &exe, true, policy)
     }
 
-    pub(super) fn verify_shortcut(path: &Path) -> Result<WindowsShortcutInfo, String> {
+    pub(super) fn verify_shortcut(
+        path: &Path,
+        policy: ShortcutPolicy,
+    ) -> Result<WindowsShortcutInfo, String> {
         let _apartment = Apartment::enter()?;
-        read_shortcut_in_apartment(path)
+        read_shortcut_in_apartment(path, policy)
     }
 
     fn read_notifier_setting(notifier: &Com) -> Result<WindowsNotificationSetting, String> {
@@ -750,24 +992,16 @@ mod toast {
         )
     }
 
-    pub(super) fn submit(title: &str, body: &str, sound: bool) -> Result<(), String> {
-        let _apartment = Apartment::enter()?;
-
+    pub(super) fn submit(
+        title: &str,
+        body: &str,
+        sound: bool,
+        policy: ShortcutPolicy,
+    ) -> Result<(), String> {
         // Create and verify our per-user Start Menu shortcut carrying
         // System.AppUserModel.ID before attempting desktop toast delivery.
-        let dir = programs_dir()?;
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Current executable path unavailable: {e}"))?;
-        let normalized_exe = PathBuf::from(normalize_win_path(&exe));
-        if !normalized_exe.is_file() {
-            return Err("Notification executable path does not exist".into());
-        }
-        {
-            let _guard = SHORTCUT_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ensure_shortcut_in_apartment(&dir, &normalized_exe, true)?;
-        }
+        let _apartment = Apartment::enter()?;
+        runtime_shortcut_in_apartment(policy)?;
 
         // Bind the current process to our AUMID (best-effort; may return E_FAIL
         // if the process taskbar identity was already locked earlier).
@@ -874,19 +1108,25 @@ mod toast {
 
         #[test]
         fn windows_shortcut_creates_verifies_and_repairs_aumid_and_target() {
+            let _apartment = Apartment::enter().unwrap();
             let root = TempDir::new("repair");
+            let policy = ShortcutPolicy {
+                path_units: 8,
+                retries: 6,
+                retry_delay_ms: 0,
+            };
             let programs = root.0.join("Start Menu").join("Programs");
             let exe = std::env::current_exe().unwrap();
 
             // 1. Fresh creation inside a not-yet-existing Programs directory.
-            let shortcut = ensure_shortcut_in_dir(&programs, &exe, false).unwrap();
+            let shortcut = ensure_shortcut_in_dir(&programs, &exe, false, policy).unwrap();
             assert_eq!(shortcut, programs.join(SHORTCUT_FILE_NAME));
-            let info = verify_shortcut(&shortcut).unwrap();
+            let info = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(info.app_user_model_id.as_deref(), Some(ID));
             assert!(same_windows_path(&info.target, &exe));
 
             // 2. Idempotent second check does not fail and preserves properties.
-            let again = ensure_shortcut_in_dir(&programs, &exe, false).unwrap();
+            let again = ensure_shortcut_in_dir(&programs, &exe, false, policy).unwrap();
             assert_eq!(again, shortcut);
 
             // 2b. Repair a shortcut that points to the right executable but lacks
@@ -896,15 +1136,19 @@ mod toast {
                 let link = create_shell_link().unwrap();
                 let wide_target = wide(&normalize_win_path(&exe));
                 ck(vcall!(link, 20, *const u16 => wide_target.as_ptr()), "SetPath").unwrap();
+                // Exercise the path-only reader even when the shell also
+                // supplies an item list for this executable.
+                let path = path_only_target(&link, wide_target.len(), policy).unwrap();
+                assert!(same_windows_path(&path, &exe));
                 let persist = interface(&link, &IID_IPERSIST_FILE).unwrap();
                 let wide_sc = wide_os(&shortcut);
                 ck(vcall!(persist, 6, *const u16 => wide_sc.as_ptr(), i32 => 1), "Save").unwrap();
             }
-            let legacy = verify_shortcut(&shortcut).unwrap();
+            let legacy = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(legacy.app_user_model_id, None);
             assert!(same_windows_path(&legacy.target, &exe));
-            ensure_shortcut_in_dir(&programs, &exe, false).unwrap();
-            let upgraded = verify_shortcut(&shortcut).unwrap();
+            ensure_shortcut_in_dir(&programs, &exe, false, policy).unwrap();
+            let upgraded = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(upgraded.app_user_model_id.as_deref(), Some(ID));
             assert!(same_windows_path(&upgraded.target, &exe));
 
@@ -913,10 +1157,10 @@ mod toast {
                 let _apt = Apartment::enter().unwrap();
                 write_shortcut_in_apartment(&shortcut, &exe, "Wrong.AppId").unwrap();
             }
-            let wrong = verify_shortcut(&shortcut).unwrap();
+            let wrong = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(wrong.app_user_model_id.as_deref(), Some("Wrong.AppId"));
-            ensure_shortcut_in_dir(&programs, &exe, false).unwrap();
-            let fixed = verify_shortcut(&shortcut).unwrap();
+            ensure_shortcut_in_dir(&programs, &exe, false, policy).unwrap();
+            let fixed = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(fixed.app_user_model_id.as_deref(), Some(ID));
 
             // 4. Repair a shortcut whose target points to a different file.
@@ -926,25 +1170,27 @@ mod toast {
                 let _apt = Apartment::enter().unwrap();
                 write_shortcut_in_apartment(&shortcut, &other_exe, ID).unwrap();
             }
-            let stale = verify_shortcut(&shortcut).unwrap();
+            let stale = verify_shortcut(&shortcut, policy).unwrap();
             assert!(same_windows_path(&stale.target, &other_exe));
-            ensure_shortcut_in_dir(&programs, &exe, false).unwrap();
-            let updated = verify_shortcut(&shortcut).unwrap();
+            ensure_shortcut_in_dir(&programs, &exe, false, policy).unwrap();
+            let updated = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(updated.app_user_model_id.as_deref(), Some(ID));
             assert!(same_windows_path(&updated.target, &exe));
 
             // 5. Repair a corrupted shortcut file on disk.
             std::fs::write(&shortcut, b"not-a-valid-lnk").unwrap();
-            assert!(verify_shortcut(&shortcut).is_err());
-            ensure_shortcut_in_dir(&programs, &exe, false).unwrap();
-            let rebuilt = verify_shortcut(&shortcut).unwrap();
+            assert!(verify_shortcut(&shortcut, policy).is_err());
+            ensure_shortcut_in_dir(&programs, &exe, false, policy).unwrap();
+            let rebuilt = verify_shortcut(&shortcut, policy).unwrap();
             assert_eq!(rebuilt.app_user_model_id.as_deref(), Some(ID));
             assert!(same_windows_path(&rebuilt.target, &exe));
         }
 
         #[test]
         fn windows_shortcut_works_on_sta_and_mta_threads_and_rejects_blocked_paths() {
+            let _apartment = Apartment::enter().unwrap();
             let root = TempDir::new("apartments");
+            let policy = ShortcutPolicy::default();
             let exe = std::env::current_exe().unwrap();
 
             // STA thread verification.
@@ -956,8 +1202,9 @@ mod toast {
                 let hr = unsafe { RoInitialize(0) };
                 ck(hr, "STA init").unwrap();
                 let _sta_guard = Apartment;
-                let shortcut = ensure_shortcut_in_dir(&sta_dir, &sta_exe, false).unwrap();
-                let info = verify_shortcut(&shortcut).unwrap();
+                let _apartment = Apartment::enter().unwrap();
+                let shortcut = ensure_shortcut_in_dir(&sta_dir, &sta_exe, false, policy).unwrap();
+                let info = verify_shortcut(&shortcut, policy).unwrap();
                 assert_eq!(info.app_user_model_id.as_deref(), Some(ID));
                 assert!(same_windows_path(&info.target, &sta_exe));
             })
@@ -967,16 +1214,18 @@ mod toast {
             // Scoped failure when the Programs folder path is blocked by a regular file.
             let blocked_dir = root.0.join("blocked-programs");
             std::fs::write(&blocked_dir, b"file-not-dir").unwrap();
-            assert!(ensure_shortcut_in_dir(&blocked_dir, &exe, false).is_err());
+            assert!(ensure_shortcut_in_dir(&blocked_dir, &exe, false, policy).is_err());
 
             // Scoped failure when the shortcut path itself is a directory.
             let bad_dir = root.0.join("dir-at-lnk");
             std::fs::create_dir_all(bad_dir.join(SHORTCUT_FILE_NAME)).unwrap();
-            assert!(ensure_shortcut_in_dir(&bad_dir, &exe, false).is_err());
+            assert!(ensure_shortcut_in_dir(&bad_dir, &exe, false, policy).is_err());
 
             // Scoped failure when target executable does not exist.
             let missing_exe = root.0.join("nonexistent.exe");
-            assert!(ensure_shortcut_in_dir(&root.0.join("ok"), &missing_exe, false).is_err());
+            assert!(
+                ensure_shortcut_in_dir(&root.0.join("ok"), &missing_exe, false, policy).is_err()
+            );
         }
     }
 }
