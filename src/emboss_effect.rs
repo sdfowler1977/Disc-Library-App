@@ -645,6 +645,20 @@ pub fn parse_options(x: &Value, require_paths: bool) -> R<Options> {
     })
 }
 
+/// Check that a request names only the fields the emboss reads.
+///
+/// A field the operation reads but this list refuses would be unreachable
+/// from the command line, and one listed here but not read would pass the
+/// gate and then be refused deeper in.
+pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()> {
+    for key in fields.keys() {
+        if !FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown emboss_effect field '{key}'"));
+        }
+    }
+    Ok(())
+}
+
 /// Check the saved defaults of the operation.
 ///
 /// A saved default holds the choices the user made and never a file. The

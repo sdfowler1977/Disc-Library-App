@@ -6261,7 +6261,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "emboss_effect",
-        "Directional relief cast over a picture or a clip (source, output, angle, strength, depth, contrast, blend, grayscale, keyframes, time_range, workers, bitrate_kbps)",
+        "Directional relief cast over a picture or a clip (source, output, angle, strength, depth, contrast, blend, grayscale, keyframes, time_range_start, time_range_end, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
+        "watercolor_effect",
+        "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
     ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
