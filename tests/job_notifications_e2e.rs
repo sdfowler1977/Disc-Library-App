@@ -175,6 +175,21 @@ fn damaged_preferences_keep_jobs_and_local_history_available() {
     assert_eq!(item["event"], "success");
     assert_eq!(item["delivery"], "settings_unavailable");
     assert_eq!(item["sound_requested"], false);
+    let iso = lib.0.join("Disc.iso");
+    let request = json!({"source":source,"output":iso,"volume_label":"AUDIO"});
+    let image = lib.json(&["--disc-mastering", "master_iso", &request.to_string()]);
+    assert_eq!(image["verified"], true);
+    assert_eq!(
+        lib.history()["entries"][0]["delivery"],
+        "settings_unavailable"
+    );
+    let repaired = lib.json(&[
+        "--job-notifications",
+        "configure",
+        r#"{"quiet_start":"23:15"}"#,
+    ]);
+    assert_eq!(repaired["settings"]["desktop"], false);
+    assert_eq!(repaired["settings"]["quiet_start"], "23:15");
     fs::write(
         &path,
         r#"{"overrides":{"job_notifications.success":false,"compute.parallel_encodes":"invalid"}}"#,
@@ -182,7 +197,7 @@ fn damaged_preferences_keep_jobs_and_local_history_available() {
     .unwrap();
     let history = lib.history();
     assert_eq!(history["settings"]["success"], false);
-    assert_eq!(history["total"], 1);
+    assert_eq!(history["total"], 2);
 }
 
 #[test]

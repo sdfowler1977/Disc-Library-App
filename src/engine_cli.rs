@@ -7485,6 +7485,37 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
             remove_unified_overrides(&mut document);
             let persisted = persisted_encode_devices(&document);
             let mut registry = SettingsRegistry::from_json_value_with_devices(&document, persisted)
+                .or_else(|error| {
+                    // A hand-edited notification preference must not prevent
+                    // the engine from loading its compute and media settings.
+                    // Retry only after isolating a damaged notification field.
+                    let known = SettingsRegistry::new();
+                    let mut damaged = false;
+                    for layer in ["profile", "overrides"] {
+                        if let Some(fields) = document.get_mut(layer).and_then(Value::as_object_mut) {
+                            fields.retain(|key, value| {
+                                if key != "job_notifications" && !key.starts_with("job_notifications.") {
+                                    return true;
+                                }
+                                let valid = known.descriptor(key).is_some_and(|d| {
+                                    SettingValue::from_json(value, d.kind).is_ok_and(|v| {
+                                        crate::settings_registry::validate_descriptor_value(d, &v).is_ok()
+                                    })
+                                });
+                                damaged |= !valid;
+                                valid
+                            });
+                        }
+                    }
+                    if !damaged {
+                        return Err(error);
+                    }
+                    let devices = persisted_encode_devices(&document);
+                    let mut recovered = SettingsRegistry::from_json_value_with_devices(&document, devices)?;
+                    // Never expose an alert if a quiet period could not be read.
+                    recovered.set_user("job_notifications.desktop", SettingValue::Bool(false))?;
+                    Ok(recovered)
+                })
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             registry.clear_compute_devices();
             registry
@@ -9692,6 +9723,10 @@ fn run_operation_inner(
     caption_runtime: crate::caption_burn_in::LiveRuntimeMode,
 ) -> R<Value> {
     use crate::*;
+    // Local history and its settings don't require a media resource policy.
+    if name == "job_notifications" {
+        return notification_operation(&x);
+    }
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -9711,7 +9746,6 @@ fn run_operation_inner(
             }
         }
         "render_queue" => render::operation(&x),
-        "job_notifications" => notification_operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "iso_archive" => iso_archive::operation(&x),
