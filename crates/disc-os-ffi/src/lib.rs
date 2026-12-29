@@ -27,5 +27,6 @@ pub mod media_mf;
 #[cfg(target_os = "linux")]
 pub mod media_linux;
 pub mod vulkan_video;
+pub mod hw_decode;
 #[cfg(windows)]
 pub mod capture_win;

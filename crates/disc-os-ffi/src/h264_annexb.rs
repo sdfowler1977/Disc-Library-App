@@ -1062,7 +1062,7 @@ fn finish_av1_obu_bits(mut w: RbspWriter) -> Vec<u8> {
     w.bytes
 }
 
-fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
+pub(crate) fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width) * u64::from(height) * u64::from(fps.max(1));
     if pixels_per_sec > 267_386_880 {
         13 // Level 5.1 (4K60)
@@ -1075,9 +1075,12 @@ fn av1_level_idx(width: u32, height: u32, fps: u32) -> u32 {
     }
 }
 
-/// Build an AOMedia AV1 `OBU_SEQUENCE_HEADER` (`0x0A` + LEB128 size + payload)
-/// matching our Linux VA-API `VAProfileAV1Profile0` low-latency IPPP encoder.
-pub fn build_vaapi_av1_seq_header_obu(
+/// Build an AOMedia AV1 `OBU_SEQUENCE_HEADER` (`0x0A` + LEB128 size + payload).
+///
+/// The header carries the same profile, level, size and colour description
+/// every driver path in this product uses, so a stream started by one driver
+/// reads the same as a stream started by another.
+pub fn build_av1_seq_header_obu(
     main10: bool,
     width: u32,
     height: u32,
@@ -1144,7 +1147,7 @@ pub fn build_vaapi_av1_seq_header_obu(
 
 /// Build an uncompressed AOMedia AV1 `OBU_FRAME_HEADER` (`0x1A` + LEB128 size)
 /// paired with `VAEncPictureParameterBufferAV1` for VA-API live IPPP encoding.
-pub fn build_vaapi_av1_frame_header_obu(
+pub fn build_av1_frame_header_obu(
     keyframe: bool,
     order_hint: u8,
     refresh_frame_flags: u8,
@@ -1216,6 +1219,46 @@ pub fn build_vaapi_av1_frame_header_obu(
     write_obu_leb128(&mut out, payload.len());
     out.extend_from_slice(&payload);
     out
+}
+
+/// True when an AV1 OBU stream already carries an `OBU_SEQUENCE_HEADER`.
+///
+/// A driver that writes the sequence header into its own bitstream must not
+/// have a second one prepended ahead of it.
+pub fn obu_stream_has_sequence_header(data: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < data.len() {
+        let hdr = data[off];
+        off += 1;
+        let obu_type = (hdr >> 3) & 0x0F;
+        let has_ext = (hdr & 0x04) != 0;
+        let has_size = (hdr & 0x02) != 0;
+        if has_ext {
+            if off >= data.len() {
+                return false;
+            }
+            off += 1;
+        }
+        let payload_len = if has_size {
+            match read_leb128(&data[off..]) {
+                Some((val, consumed)) => {
+                    off += consumed;
+                    val
+                }
+                None => return false,
+            }
+        } else {
+            data.len().saturating_sub(off)
+        };
+        if off + payload_len > data.len() {
+            return false;
+        }
+        if obu_type == 1 {
+            return true;
+        }
+        off += payload_len;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1332,8 +1375,8 @@ mod tests {
 
     #[test]
     fn vaapi_packed_av1_seq_and_frame_header_roundtrip_into_av1c() {
-        let seq_8 = build_vaapi_av1_seq_header_obu(false, 1920, 1080, 60);
-        let fh_key = build_vaapi_av1_frame_header_obu(true, 0, 0xFF, 100);
+        let seq_8 = build_av1_seq_header_obu(false, 1920, 1080, 60);
+        let fh_key = build_av1_frame_header_obu(true, 0, 0xFF, 100);
         let mut bs = seq_8.clone();
         bs.extend_from_slice(&fh_key);
         let mut packer = Av1ObuPacker::new();
@@ -1344,7 +1387,7 @@ mod tests {
         assert_eq!(av1c8[1], 9, "Profile 0, Level 4.1 (9) for 1080p60");
         assert_eq!(av1c8[2] & 0x40, 0, "8-bit high_bitdepth=0");
 
-        let seq_10 = build_vaapi_av1_seq_header_obu(true, 3840, 2160, 60);
+        let seq_10 = build_av1_seq_header_obu(true, 3840, 2160, 60);
         let mut bs10 = seq_10;
         bs10.extend_from_slice(&fh_key);
         let mut packer10 = Av1ObuPacker::new();

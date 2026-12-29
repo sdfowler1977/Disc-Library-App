@@ -254,6 +254,14 @@ fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_hardware_decode_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in crate::hardware_decode::format_operation_lines(response) {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response
@@ -1928,6 +1936,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "hardware_decode" {
+            let lines = format_hardware_decode_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -2107,6 +2121,8 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "hardware_decode" {
+            fields.retain(|_| self.action == "decode");
         }
         fields
     }
@@ -2162,7 +2178,7 @@ impl OperationPanel {
         let mut values = serde_json::Map::new();
         if matches!(
             self.kind,
-            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+            "transport_srt" | "render_queue" | "dvd_nav" | "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "hardware_decode"
         ) {
             values.insert("action".into(), self.action.into());
         }
@@ -2654,6 +2670,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget" || value == "library_catalog" {
                 "status"
+            } else if value == "hardware_decode" {
+                "probe"
             } else {
                 "render"
             };
@@ -2858,6 +2876,8 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "probe" => "probe",
+                "decode" => "decode",
                 _ => return Err("Unknown action".into()),
             };
             return Ok(());
@@ -3396,6 +3416,8 @@ impl App {
                     "resume" => "Resume",
                     "toggle" => "Toggle",
                     "status" => "Status",
+                    "probe" => "Probe interfaces",
+                    "decode" => "Decode pictures",
                     _ => a,
                 },
                 if self.operation.action == *a { 2 } else { 0 },
@@ -3847,6 +3869,7 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "hardware_decode"
                             )
                         {
                             CYAN

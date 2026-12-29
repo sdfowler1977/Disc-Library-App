@@ -3226,6 +3226,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "hardware_decode",
+        "Decode video through the machine's media engine (action, codec, backend, source, frames)",
+        r#"{}"#,
+    ),
+    (
         "audio_restoration",
         "Per-track audio restoration for video and WAV",
         r#"{}"#,

@@ -1285,6 +1285,31 @@ fn validate_strict_operation_fields(
                 allowed,
             )?;
         }
+        "hardware_decode" => {
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "probe".to_string(),
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The hardware decode action must be text")?
+                    .to_ascii_lowercase(),
+            };
+            let allowed: &[&str] = match action.as_str() {
+                "probe" => &["action"],
+                "decode" => &["action", "codec", "backend", "source", "frames"],
+                other => {
+                    return Err(format!(
+                        "The hardware decode operation has no {other} action."
+                    ))
+                }
+            };
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "hardware_decode",
+                allowed,
+            )?;
+        }
         "recording_pause" => {
             for key in fields.keys() {
                 if !matches!(key.as_str(), "action" | "connection") {
@@ -4388,7 +4413,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     };
     if !matches!(
         name,
-        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause"
+        "transport_srt" | "render_queue" | "network_delivery" | "memory_budget" | "recording_pause" | "hardware_decode"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -4663,6 +4688,13 @@ pub(crate) fn operation_defaults(name: &str, text: &str) -> R<serde_json::Map<St
     if name == "memory_budget" {
         validate_memory_budget_defaults(&values)?;
     }
+    if name == "hardware_decode" {
+        for key in values.keys() {
+            if !matches!(key.as_str(), "codec" | "backend" | "frames") {
+                return Err(format!("Unknown hardware_decode field {key:?}"));
+            }
+        }
+    }
     if name == "workload_scheduler" {
         crate::npu_scheduler::validate_defaults(&values)?;
     }
@@ -4857,7 +4889,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     let mut explicit = object(input)?;
     if matches!(
         name,
-        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause"
+        "network_delivery" | "memory_budget" | "library_catalog" | "recording_pause" | "hardware_decode"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5314,6 +5346,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "hardware_decode" => crate::hardware_decode::operation(&x),
         _ => Err("Unknown operation".into()),
     };
     // The widget operation leaves the two widgets holding state. Persist the

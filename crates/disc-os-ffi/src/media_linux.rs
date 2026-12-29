@@ -2685,7 +2685,7 @@ impl VaapiLiveVideoEncoder {
                     8
                 };
                 if is_idr {
-                    let seq_obu = crate::h264_annexb::build_vaapi_av1_seq_header_obu(
+                    let seq_obu = crate::h264_annexb::build_av1_seq_header_obu(
                         main10,
                         self.width,
                         self.height,
@@ -2704,7 +2704,7 @@ impl VaapiLiveVideoEncoder {
                     seq.order_hint_bits_minus_1 = 6;
                     bufs.push(self.create_param_buf(VA_BUF_ENC_SEQ, &seq)?);
                 }
-                let fh_obu = crate::h264_annexb::build_vaapi_av1_frame_header_obu(
+                let fh_obu = crate::h264_annexb::build_av1_frame_header_obu(
                     is_idr,
                     order_hint,
                     refresh_flags,

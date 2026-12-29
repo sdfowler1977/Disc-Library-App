@@ -31,6 +31,7 @@ mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
 mod recording_pause;
+mod hardware_decode;
 mod dazzle_queue_widgets;
 #[allow(dead_code)] mod dazzle_restore_widgets;
 #[allow(dead_code)] mod disc_optical;

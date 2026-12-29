@@ -5046,6 +5046,26 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "hardware_decode" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["probe", "decode"]},
+                    "codec": {"type": "string", "enum": ["h264", "hevc", "av1"]},
+                    "backend": {
+                        "type": "string",
+                        "enum": [
+                            "auto",
+                            "va-api",
+                            "nvdec",
+                            "vulkan-video-decode",
+                            "d3d11-video",
+                            "cpu"
+                        ]
+                    },
+                    "source": {"type": "string"},
+                    "frames": {"type": "integer", "minimum": 1}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5193,6 +5213,7 @@ impl App for Desktop {
                     | "legacy_intake"
                     | "restore_presets"
                     | "recording_pause"
+                    | "hardware_decode"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
