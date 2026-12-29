@@ -2039,6 +2039,18 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "psd_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The layered document sequence action must be text")?,
+            };
+            let allowed = crate::psd_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown psd_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -7032,6 +7044,8 @@ pub fn help() -> String {
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --radio-catalog ACTION [JSON]    discover, import, list, search, add, resolve, favorite, subscribe, refresh, schedule, record, jobs, run_due, cancel, retry (supports --timeout-ms MS and radio.transport_timeout_ms)\n\
+         --radio-catalog discover '{\"source\":\"stations\"}'    Uses configured radio.station_directory_url / radio.podcast_directory_url, URLs, or local files\n\
          --studio-remote [PORT] [--max-command-bytes BYTES] [--max-connections COUNT]    Loopback WebSocket JSON-RPC at /studio (0 or --yolo = uncapped)\n\
          --vcam-status    Inspect the program camera API and provider registration\n\
          --vcam-register-machine | --vcam-unregister-machine    Install or remove the adjacent camera provider for the system service\n\
@@ -8491,6 +8505,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "psd_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8597,6 +8612,25 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         Some(allowed)
     } else {
         None
+    };
+    // The layered document sequence reads a different set of fields for each
+    // action, so a saved setting that the action does not read is left out
+    // rather than carried into a request the action would refuse.
+    let (psd_sequence_allowed, psd_sequence_is_import) = if name == "psd_sequence" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let is_import = action == "import";
+        let allowed = crate::psd_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        if is_import {
+            fields.remove("codec");
+            fields.remove("bitrate_kbps");
+        }
+        (Some(allowed), is_import)
+    } else {
+        (None, false)
     };
     // A Targa sequence reads one picture source or one timeline edit, so a
     // saved path of the kind the request does not name is dropped rather than
@@ -8731,6 +8765,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
+                | "psd_sequence"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -8870,6 +8905,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(ref allowed) = timecode_slate_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(ref allowed) = psd_sequence_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -8934,6 +8972,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
+        "psd_sequence" => Some("psd_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9105,6 +9144,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(allowed) = &psd_sequence_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             if let Some(excluded) = &tga_sequence_excluded {
                 if excluded.iter().any(|key| key == field) {
                     continue;
@@ -9147,6 +9191,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     // built-in defaults of those settings are where the panel
                     // or the operation starts, not a choice the caller made,
                     // so they do not ride into a request.
+                    continue
+                }
+                None if name == "psd_sequence"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
+                    && ((field == "bit_depth" && explicit.contains_key("color_mode"))
+                        || (field == "color_mode" && explicit.contains_key("bit_depth"))
+                        || (psd_sequence_is_import
+                            && matches!(field, "codec" | "bitrate_kbps"))) =>
+                {
+                    // Allow explicit color_mode/bit_depth auto-pairing, and on
+                    // import let built-in codec/bitrate defaults stay implicit
+                    // so explicit bitrate_kbps selects H.264 while default
+                    // imports preserve the lossless b64a path.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -9825,6 +9882,7 @@ fn run_operation_inner(
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
+        "psd_sequence" => crate::psd_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
