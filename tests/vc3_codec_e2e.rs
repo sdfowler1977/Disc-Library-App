@@ -236,19 +236,25 @@ impl ServedServer {
             data: data.clone(),
             _scratch: scratch,
         };
-        server.wait_for_key();
+        server.wait_for_service();
         server
     }
 
-    fn wait_for_key(&mut self) {
+    fn wait_for_service(&mut self) {
         let key = self.data.join("server.key");
+        // Key publication can precede binding the loopback listener.
         for _ in 0..200 {
-            if key.exists() {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("served product exited during startup: {status}");
+            }
+            if fs::read_to_string(&key).is_ok_and(|s| !s.trim().is_empty())
+                && TcpStream::connect(("127.0.0.1", self.port)).is_ok()
+            {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        panic!("the served product never wrote its server key");
+        panic!("served product did not start listening with a usable key");
     }
 
     fn key(&self) -> String {
