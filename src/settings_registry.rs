@@ -6664,6 +6664,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "watch_state",
+        "Local anonymous Continue Watching and resume state. Continue lists unfinished items. Resume decodes the saved position. Clear removes one item or all saved entries. For a disc, specify a one-based title.",
+        "{}",
+    ),
+    (
         "dvd_remote",
         "DVD or Blu-ray virtual remote and live playback engine. Accepts directories, ISO/IMG images, or optical drives; supports inspect, status, press, jump, keymap, frame export, and native remote window control.",
         r#"{"contract_version":2}"#,
@@ -8728,6 +8733,18 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::ZeroOrAtLeast(6),
         BOTH_MODES,
         1,
+    ));
+    entries.push(descriptor(
+        "watch_state.threshold_percent", "Watched threshold (%)", ValueType::Float, Unit::None,
+        SettingValue::Float(crate::watch_state::DEFAULT_THRESHOLD), Rule::Percentage, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "watch_state.auto_resume", "Resume unfinished files when playback opens", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "watch_state.checkpoint_ms", "Save playback progress every (ms, zero saves each frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(crate::watch_state::DEFAULT_CHECKPOINT_MS.into()), Rule::NonNegative, BOTH_MODES, 1,
     ));
     for (key, label, value) in [
         (
@@ -13244,6 +13261,8 @@ pub fn setting_category(key: &str) -> &'static str {
     } else if key == "autopilot"
         || key.starts_with("disc.")
         || key == "dvd_remote"
+        || key == "watch_state"
+        || key.starts_with("watch_state.")
         || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
