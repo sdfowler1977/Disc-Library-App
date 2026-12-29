@@ -315,6 +315,79 @@ fn a_clean_copy_verifies_passed_and_the_media_is_never_touched() {
     assert_eq!(fs::read(&saved).expect("the saved file re-reads"), saved_before);
 }
 
+#[test]
+fn an_unreadable_source_is_a_reviewable_error_and_can_be_restored() {
+    let scratch = Scratch::new("missing-source");
+    let source = scratch.0.join("missing.mp4");
+    let saved = scratch.0.join("saved.mp4");
+    movie(&saved, 3, true, 8);
+    let before = fs::read(&saved).unwrap();
+
+    let record = scratch.verify(json!({
+        "source": source, "output": saved,
+        "expected_chapters": 3, "audio_languages": "eng", "check_quality": false,
+    }));
+    assert_eq!(record["status"], "error", "{record}");
+    assert_eq!(record["probe"]["source"]["readable"], false);
+    assert_eq!(record["probe"]["output"]["readable"], true);
+    assert!(record["quality"].is_null());
+    let probe = find_check(&record, "probe");
+    assert_eq!(probe["status"], "failed");
+    assert!(probe["issue"].as_str().unwrap().contains("source"));
+    let listing = scratch.verify(json!({"action": "list"}));
+    assert_eq!(listing["open"], 1, "{listing}");
+    assert_eq!(listing["records"][0]["first_issue"], probe["issue"]);
+    assert_eq!(scratch.cli(&["--settings-get", "post_save_verification.auto_verify"])["value"], true);
+
+    fs::write(&source, &before[..128]).unwrap();
+    let recheck = json!({"action": "reverify", "id": record["id"]});
+    let truncated = scratch.verify(recheck.clone());
+    assert_eq!(truncated["status"], "error", "{truncated}");
+    fs::copy(&saved, &source).unwrap();
+    let restored = scratch.verify(recheck);
+    assert_eq!(restored["status"], "passed", "{restored}");
+    assert_eq!(restored["id"], record["id"]);
+    assert_eq!(scratch.verify(json!({"action": "list"}))["open"], 0);
+    assert_eq!(fs::read(&saved).unwrap(), before);
+}
+
+#[test]
+fn undecodable_pictures_cannot_pass_an_enabled_quality_check() {
+    let scratch = Scratch::new("unmeasured-quality");
+    let source = scratch.0.join("movie.mp4");
+    let output = scratch.0.join("damaged.mp4");
+    movie(&source, 3, true, 8);
+    // Keep the container, timing and track metadata intact. Only the video
+    // samples are lost, so the probe succeeds but picture comparison cannot.
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&source).unwrap();
+    let video = tracks.iter().find(|t| &t.handler == b"vide").unwrap();
+    let mut bytes = fs::read(&source).unwrap();
+    for (&offset, &size) in video.offsets.iter().zip(&video.sizes) {
+        bytes[offset as usize..offset as usize + size as usize].fill(0);
+    }
+    fs::write(&output, &bytes).unwrap();
+    let request = json!({"source": source, "output": output});
+    let record = scratch.verify(request.clone());
+    assert_eq!(record["probe"]["output"]["readable"], true);
+    assert_eq!(find_check(&record, "runtime")["status"], "passed");
+    let quality = find_check(&record, "quality");
+    assert_eq!(quality["status"], "unmeasured", "{record}");
+    assert_eq!(record["status"], "issues", "{record}");
+    let listing = scratch.verify(json!({"action": "list"}));
+    assert_eq!(listing["open"], 1);
+    assert_eq!(listing["records"][0]["open_issues"], 1);
+    assert!(listing["records"][0]["first_issue"].as_str().unwrap().contains("quality"));
+
+    scratch.settings_set("post_save_verification.measure_quality=false");
+    let disabled = scratch.verify(request.clone());
+    assert_eq!(find_check(&disabled, "quality")["status"], "disabled");
+    assert_eq!(disabled["status"], "passed", "{disabled}");
+    let mut explicit = request;
+    explicit["measure_quality"] = json!(true);
+    assert_eq!(scratch.verify(explicit)["status"], "issues");
+    assert_eq!(fs::read(&output).unwrap(), bytes);
+}
+
 /// A saved file that lost chapters and its commentary track fails exactly the
 /// checks that caught the loss, each with an issue and a suggested fix, and
 /// the review queue walks verify → list → review → reverify.
@@ -483,6 +556,37 @@ fn auto_verify_fires_after_a_conversion_save() {
     assert_eq!(fs::read(&source).expect("the source re-reads"), source_before);
 }
 
+#[test]
+fn saved_verification_settings_control_the_conversion_hook_and_queue() {
+    let scratch = Scratch::new("auto-settings");
+    let source = scratch.0.join("movie.mp4");
+    let queue = scratch.0.join("reviews");
+    movie(&source, 3, true, 8);
+    scratch.settings_set(&format!("post_save_verification.queue_dir={}", queue.display()));
+    scratch.settings_set("post_save_verification.auto_verify=false");
+    for (enabled, name) in [(false, "first.mp4"), (true, "second.mp4")] {
+        if enabled {
+            scratch.settings_set("post_save_verification.auto_verify=true");
+        }
+        let output = scratch.0.join(name);
+        let run = scratch.cli_raw(&["--convert", source.to_str().unwrap(), output.to_str().unwrap()]);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert!(output.is_file());
+        let listing = scratch.verify(json!({"action": "list"}));
+        assert_eq!(listing["queue"], json!(queue));
+        assert_eq!(listing["count"], u64::from(enabled), "{listing}");
+        if enabled {
+            assert_eq!(listing["records"][0]["output"], json!(output));
+            let rechecked = scratch.verify(json!({
+                "action": "reverify", "id": listing["records"][0]["id"],
+            }));
+            assert_eq!(rechecked["probe"]["output"]["readable"], true, "{rechecked}");
+            assert_eq!(rechecked["status"], listing["records"][0]["status"]);
+        }
+    }
+    assert!(!scratch.verification_queue().exists());
+}
+
 /// The served RPC surface advertises the operation with its full contract and
 /// runs the same verification as the CLI, in both argument shapes.
 #[test]
@@ -545,6 +649,22 @@ fn the_served_rpc_exposes_and_runs_verification() {
     let result = server.call("post_save_verification", json!({"action": "list"}));
     assert_eq!(result["isError"], Value::Bool(false), "{result}");
     assert_eq!(result["structuredContent"]["count"], 2);
+
+    let missing = server.call(
+        "post_save_verification",
+        json!({"input": {"source": data.join("missing.mp4"), "output": saved}}),
+    );
+    let error = &missing["structuredContent"];
+    assert_eq!(error["status"], "error", "{missing}");
+    assert_eq!(find_check(error, "probe")["status"], "failed");
+    assert_eq!(error["probe"]["source"]["readable"], false);
+    assert_eq!(error["probe"]["output"]["readable"], true);
+    assert!(server.tools().as_array().unwrap().len() > 1);
+    let retried = server.call(
+        "post_save_verification",
+        json!({"action": "reverify", "id": error["id"], "source": source}),
+    );
+    assert_eq!(retried["structuredContent"]["status"], "passed", "{retried}");
 
     let result = server.call(
         "post_save_verification",

@@ -26,7 +26,21 @@ type R<T> = Result<T, String>;
 pub(crate) const OPERATION: &str = "post_save_verification";
 
 /// The settings-registry key prefix the runtime knobs live under.
-const SETTINGS_PREFIX: &str = "post_save_verification.";
+pub(crate) const SETTINGS_PREFIX: &str = "post_save_verification.";
+
+/// Facts from the capture loop before the container is finalized. A recording
+/// has no source file against which to measure picture similarity.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CaptureExpectation {
+    pub frames: u64,
+    pub duration_ms: u64,
+    pub audio_tracks: usize,
+}
+
+pub(crate) enum Reference<'a> {
+    Media(&'a Path),
+    Capture(CaptureExpectation),
+}
 
 /// The actions the operation dispatches on.
 const ACTIONS: [&str; 4] = ["verify", "list", "review", "reverify"];
@@ -288,6 +302,7 @@ struct MediaProbe {
     readable: bool,
     note: Option<String>,
     duration_ms: Option<u64>,
+    video_frames: Option<u64>,
     chapters: Vec<ChapterInfo>,
     streams: Vec<StreamInfo>,
 }
@@ -299,6 +314,7 @@ impl MediaProbe {
             readable: false,
             note: Some(note),
             duration_ms: None,
+            video_frames: None,
             chapters: Vec::new(),
             streams: Vec::new(),
         }
@@ -310,6 +326,7 @@ impl MediaProbe {
             "readable": self.readable,
             "note": self.note,
             "duration_ms": self.duration_ms,
+            "video_frames": self.video_frames,
             "chapters": self.chapters.iter().map(|chapter| json!({
                 "start_ms": chapter.start_ms,
                 "end_ms": chapter.end_ms,
@@ -369,6 +386,7 @@ fn probe_mp4(path: &Path) -> MediaProbe {
         readable: true,
         note: None,
         duration_ms: None,
+        video_frames: None,
         chapters: Vec::new(),
         streams: Vec::new(),
     };
@@ -385,6 +403,9 @@ fn probe_mp4(path: &Path) -> MediaProbe {
         let Some(kind) = handler_kind(&track.handler) else {
             continue;
         };
+        if kind == "video" && probe.video_frames.is_none() {
+            probe.video_frames = Some(track.sizes.len() as u64);
+        }
         let duration_ms = if track.timescale > 0 {
             Some(track.duration_ticks.saturating_mul(1000) / u64::from(track.timescale))
         } else {
@@ -425,6 +446,7 @@ fn probe_mkv(path: &Path) -> MediaProbe {
         readable: true,
         note: None,
         duration_ms: None,
+        video_frames: None,
         chapters: Vec::new(),
         streams: Vec::new(),
     };
@@ -485,6 +507,7 @@ fn probe_generic(path: &Path, kind: SourceKind) -> MediaProbe {
         readable: true,
         note: None,
         duration_ms: None,
+        video_frames: None,
         chapters: Vec::new(),
         streams: Vec::new(),
     };
@@ -544,6 +567,15 @@ fn outcome(
     fix: Option<String>,
     detail: Value,
 ) -> Value {
+    let (issue, fix) = if status == "unmeasured" {
+        let reason = detail["reason"].as_str().unwrap_or("measurement unavailable");
+        (
+            Some(format!("{name} could not be measured: {reason}")),
+            Some(format!("check the media and the {name} expectation, then verify again")),
+        )
+    } else {
+        (issue, fix)
+    };
     json!({
         "name": name,
         "status": status,
@@ -629,14 +661,17 @@ fn check_chapters(request: &Map<String, Value>, src: &MediaProbe, out: &MediaPro
 }
 
 fn check_runtime(request: &Map<String, Value>, src: &MediaProbe, out: &MediaProbe, checks: &Checks) -> Value {
-    if !checks.check_runtime {
-        return disabled_outcome("runtime");
-    }
     let expected = match opt_u64(request, "expected_runtime_ms") {
         Ok(Some(value)) => Some(value),
         _ => src.duration_ms,
     };
-    let measured = out.duration_ms;
+    runtime_outcome(expected, out.duration_ms, checks)
+}
+
+fn runtime_outcome(expected: Option<u64>, measured: Option<u64>, checks: &Checks) -> Value {
+    if !checks.check_runtime {
+        return disabled_outcome("runtime");
+    }
     let Some(expected) = expected else {
         return outcome(
             "runtime",
@@ -722,6 +757,7 @@ fn check_tracks(request: &Map<String, Value>, src: &MediaProbe, out: &MediaProbe
         }
     }
     if let Ok(Some(count)) = opt_u64(request, "expected_audio_tracks") {
+        expected.push(json!({"kind": "audio", "minimum": count}));
         if (out.streams_of("audio").len() as u64) < count {
             issues.push(format!(
                 "the output carries {} audio tracks but {count} were expected",
@@ -730,6 +766,7 @@ fn check_tracks(request: &Map<String, Value>, src: &MediaProbe, out: &MediaProbe
         }
     }
     if let Ok(Some(count)) = opt_u64(request, "expected_subtitle_tracks") {
+        expected.push(json!({"kind": "subtitle", "minimum": count}));
         if (out.streams_of("subtitle").len() as u64) < count {
             issues.push(format!(
                 "the output carries {} subtitle tracks but {count} were expected",
@@ -804,6 +841,11 @@ fn check_timing(src: &MediaProbe, out: &MediaProbe, checks: &Checks) -> Value {
         };
         used.push(match_index);
         let other = &src.streams[match_index];
+        if stream.start_ms.zip(other.start_ms).is_none()
+            && stream.duration_ms.zip(other.duration_ms).is_none()
+        {
+            continue;
+        }
         let mut row = json!({
             "kind": stream.kind,
             "language": stream.language,
@@ -1012,9 +1054,29 @@ fn check_quality(
         }
     };
     let psnr = report["mean_psnr_db"].as_f64();
-    let ssim = report["mean_ssim"].as_f64().unwrap_or(0.0);
+    let ssim = report["mean_ssim"].as_f64();
     let compared = report["frames_compared"].as_u64().unwrap_or(0);
     let identical = compared > 0 && report["finite_psnr_frames"].as_u64() == Some(0);
+    let sample_error = report["samples_detail"]
+        .as_array()
+        .and_then(|samples| samples.iter().find_map(|sample| sample["error"].as_str()));
+    let Some(ssim) = ssim.filter(|_| {
+        compared > 0 && (psnr.is_some() || identical) && sample_error.is_none()
+    }) else {
+        return Ok((
+            outcome(
+                "quality",
+                "unmeasured",
+                json!({"psnr_floor_db": checks.psnr_floor_db, "ssim_floor": checks.ssim_floor}),
+                Value::Null,
+                Value::Null,
+                None,
+                None,
+                json!({"reason": sample_error.unwrap_or("incomplete picture quality measurements")}),
+            ),
+            Some(report),
+        ));
+    };
     let mut issues: Vec<String> = Vec::new();
     if let Some(psnr) = psnr {
         if psnr < checks.psnr_floor_db {
@@ -1188,13 +1250,16 @@ fn list_records(root: &Path) -> R<Vec<Value>> {
     Ok(records)
 }
 
-fn summarize(record: &Value) -> Value {
-    let open_issues: Vec<&Value> = record["checks"]
+pub(crate) fn findings(record: &Value) -> impl Iterator<Item = &Value> {
+    record["checks"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|check| check["status"] == "failed")
-        .collect();
+        .filter(|check| matches!(check["status"].as_str(), Some("failed" | "unmeasured")))
+}
+
+fn summarize(record: &Value) -> Value {
+    let open_issues: Vec<&Value> = findings(record).collect();
     json!({
         "id": record["id"],
         "job": record["job"],
@@ -1246,12 +1311,78 @@ fn job_of(request: &Map<String, Value>, output: &Path) -> String {
         })
 }
 
+fn probe_failure(role: &str, probe: &MediaProbe) -> Value {
+    let reason = probe.note.as_deref().unwrap_or("unreadable media");
+    outcome(
+        "probe",
+        "failed",
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Some(format!("the {role} cannot be read: {reason}")),
+        Some(format!("check that the {role} file exists and is not truncated, then verify again")),
+        json!({"input": role}),
+    )
+}
+
+/// A capture can verify its submitted pictures, elapsed time and track plan.
+/// Source-relative checks such as PSNR require a separate reference recording.
+fn capture_outcomes(
+    expected: CaptureExpectation,
+    output: &Path,
+    out: &mut MediaProbe,
+    checks: &Checks,
+) -> Vec<Value> {
+    let mut reason = "the container does not expose a video sample count".to_owned();
+    if out.streams_of("video").is_empty() {
+        out.video_frames = Some(0);
+    } else if out.container == "matroska" {
+        let yolo = disc_library::memory_budget::effective_config().mode.is_yolo();
+        match disc_library::media_pipeline::mkv::index_mkv_video_streaming_budgeted(output, yolo) {
+            Ok(Some(index)) => out.video_frames = Some(index.track().packets.len() as u64),
+            Ok(None) => reason = "no video stream could be indexed".into(),
+            Err(error) => reason = error,
+        }
+    }
+    let frames = match out.video_frames {
+        Some(count) if count == expected.frames && count > 0 => outcome(
+            "frames", "passed", json!(expected.frames), json!(count), json!(0),
+            None, None, json!({}),
+        ),
+        Some(count) => outcome(
+            "frames", "failed", json!(expected.frames), json!(count), json!(0),
+            Some(format!("the recording contains {count} video frames for {} submitted", expected.frames)),
+            Some("check the capture encoder and the finalized recording for dropped frames".into()),
+            json!({}),
+        ),
+        None => outcome(
+            "frames", "unmeasured", json!(expected.frames), Value::Null, json!(0),
+            None, None, json!({"reason": reason}),
+        ),
+    };
+    let audio = out.streams_of("audio").len();
+    let tracks = if !checks.check_tracks {
+        disabled_outcome("tracks")
+    } else {
+        let mismatch = audio != expected.audio_tracks;
+        outcome(
+            "tracks", if mismatch { "failed" } else { "passed" },
+            json!({"audio": expected.audio_tracks}), json!({"audio": audio}), Value::Null,
+            mismatch.then(|| format!("the recording contains {audio} audio tracks for {} configured", expected.audio_tracks)),
+            mismatch.then(|| "check the recording audio sources and track routing".into()),
+            json!({}),
+        )
+    };
+    let runtime = runtime_outcome(Some(expected.duration_ms), out.duration_ms, checks);
+    vec![frames, runtime, tracks]
+}
+
 /// Run one verification and persist its record. Shared by `verify` and
 /// `reverify`; `id` and `created_at_ms` carry the existing identity on a
 /// re-run.
 fn run_verification(
     request: &Map<String, Value>,
-    source: &Path,
+    reference: Reference<'_>,
     output: &Path,
     job: &str,
     id: String,
@@ -1259,67 +1390,77 @@ fn run_verification(
 ) -> R<Value> {
     let checks = Checks::from_fields(request)?;
     let root = resolve_queue_dir(&checks)?;
-    let src = probe_media(source);
-    let out = probe_media(output);
-    let now = ms_now();
-
+    let mut out = probe_media(output);
+    let mut outcomes = Vec::new();
+    let mut quality = None;
+    let mut source = None;
+    let mut source_probe = None;
+    let mut capture = None;
     if !out.readable {
-        let record = json!({
-            "schema": 1,
-            "id": id,
-            "created_at_ms": created_at_ms,
-            "updated_at_ms": now,
-            "job": job,
-            "source": source.display().to_string(),
-            "output": output.display().to_string(),
-            "status": "error",
-            "reviewed": false,
-            "review_note": Value::Null,
-            "checks": [outcome(
-                "probe",
-                "failed",
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Some(out.note.clone().unwrap_or_else(|| "the output cannot be read".into())),
-                Some("the saved output cannot be read; check the file exists and is not truncated".into()),
-                json!({}),
-            )],
-            "quality": Value::Null,
-            "probe": {"source": src.json(), "output": out.json()},
-            "settings": checks.json(),
-        });
-        save_record(&root, &record)?;
-        return Ok(record);
+        outcomes.push(probe_failure("output", &out));
     }
-
-    let mut outcomes = vec![
-        check_chapters(request, &src, &out, &checks),
-        check_runtime(request, &src, &out, &checks),
-        check_tracks(request, &src, &out, &checks),
-        check_timing(&src, &out, &checks),
-        check_languages(request, &src, &out, &checks),
-    ];
-    let (quality_outcome, quality) = check_quality(source, output, &checks)?;
-    outcomes.push(quality_outcome);
-
-    let failed = outcomes
-        .iter()
-        .any(|outcome| outcome["status"] == "failed");
+    match reference {
+        Reference::Media(path) => {
+            let src = probe_media(path);
+            source = Some(path.display().to_string());
+            source_probe = Some(src.json());
+            if !src.readable {
+                outcomes.push(probe_failure("source", &src));
+            } else if out.readable && crate::comparison::same_file_target(path, output) {
+                outcomes.push(outcome(
+                    "probe", "failed", Value::Null, Value::Null, Value::Null,
+                    Some("the source and output refer to the same file".into()),
+                    Some("select an independent source for comparison".into()),
+                    json!({"input": "source"}),
+                ));
+            } else if out.readable {
+                let (pictures, report) = check_quality(path, output, &checks)?;
+                quality = report;
+                outcomes = vec![
+                    check_chapters(request, &src, &out, &checks),
+                    check_runtime(request, &src, &out, &checks),
+                    check_tracks(request, &src, &out, &checks),
+                    check_timing(&src, &out, &checks),
+                    check_languages(request, &src, &out, &checks),
+                    pictures,
+                ];
+            }
+        }
+        Reference::Capture(expected) => {
+            capture = Some(expected);
+            if out.readable {
+                outcomes = capture_outcomes(expected, output, &mut out, &checks);
+            }
+        }
+    }
+    if outcomes.iter().all(|check| check["status"] == "disabled") {
+        outcomes.push(outcome(
+            "verification", "unmeasured", Value::Null, Value::Null, Value::Null,
+            None, None, json!({"reason": "all checks are disabled"}),
+        ));
+    }
+    let status = if outcomes.iter().any(|check| check["name"] == "probe") {
+        "error"
+    } else if outcomes.iter().all(|check| matches!(check["status"].as_str(), Some("passed" | "disabled"))) {
+        "passed"
+    } else {
+        "issues"
+    };
     let record = json!({
         "schema": 1,
         "id": id,
         "created_at_ms": created_at_ms,
-        "updated_at_ms": now,
+        "updated_at_ms": ms_now(),
         "job": job,
-        "source": source.display().to_string(),
+        "source": source,
+        "capture": capture,
         "output": output.display().to_string(),
-        "status": if failed { "issues" } else { "passed" },
+        "status": status,
         "reviewed": false,
         "review_note": Value::Null,
         "checks": outcomes,
         "quality": quality,
-        "probe": {"source": src.json(), "output": out.json()},
+        "probe": {"source": source_probe, "output": out.json()},
         "settings": checks.json(),
     });
     save_record(&root, &record)?;
@@ -1335,7 +1476,7 @@ fn verify_operation(request: &Map<String, Value>) -> R<Value> {
         Some(text) if !text.trim().is_empty() => sanitize_id(text),
         _ => new_id(&output, &root),
     };
-    run_verification(request, &source, &output, &job_of(request, &output), id, ms_now())
+    run_verification(request, Reference::Media(&source), &output, &job_of(request, &output), id, ms_now())
 }
 
 fn reverify_operation(request: &Map<String, Value>) -> R<Value> {
@@ -1343,13 +1484,15 @@ fn reverify_operation(request: &Map<String, Value>) -> R<Value> {
     let root = resolve_queue_dir(&checks)?;
     let id = required_id(request)?;
     let previous = load_record(&root, &id)?;
-    let source = match request.get("source").and_then(Value::as_str) {
-        Some(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
-        _ => PathBuf::from(
-            previous["source"]
-                .as_str()
-                .ok_or("The stored record carries no source path")?,
+    let reference = match request.get("source").and_then(Value::as_str).map(str::trim) {
+        Some(path) if !path.is_empty() => Reference::Media(Path::new(path)),
+        _ if !previous["capture"].is_null() => Reference::Capture(
+            serde_json::from_value(previous["capture"].clone())
+                .map_err(|e| format!("Cannot read the capture expectations: {e}"))?,
         ),
+        _ => Reference::Media(Path::new(
+            previous["source"].as_str().ok_or("The stored record carries no source path")?,
+        )),
     };
     let output = match request.get("output").and_then(Value::as_str) {
         Some(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
@@ -1364,7 +1507,7 @@ fn reverify_operation(request: &Map<String, Value>) -> R<Value> {
         _ => previous["job"].as_str().unwrap_or("post-save").to_owned(),
     };
     let created_at_ms = previous["created_at_ms"].as_u64().unwrap_or_else(ms_now);
-    run_verification(request, &source, &output, &job, id, created_at_ms)
+    run_verification(request, reference, &output, &job, id, created_at_ms)
 }
 
 fn review_operation(request: &Map<String, Value>) -> R<Value> {
@@ -1397,7 +1540,10 @@ fn list_operation(request: &Map<String, Value>) -> R<Value> {
     let records = list_records(&root)?;
     let open = records
         .iter()
-        .filter(|record| record["status"] == "issues" && record["reviewed"] != json!(true))
+        .filter(|record| {
+            matches!(record["status"].as_str(), Some("issues" | "error"))
+                && record["reviewed"] != json!(true)
+        })
         .count();
     Ok(json!({
         "operation": OPERATION,
@@ -1567,30 +1713,20 @@ pub(crate) fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     Ok(())
 }
 
-/// Verify a freshly saved file against its source, best-effort. The queue and
-/// conversion call sites use this after a save; it never fails the save and
-/// honours the `auto_verify` knob.
-pub(crate) fn verify_after_save(output: &Path, source: Option<&Path>, job: &str) -> Option<Value> {
-    // A recording has no separate source file on disk: the saved file is
-    // verified against itself so a truncated or unprobeable recording still
-    // lands in the review queue as an error record.
-    let source_path = source.unwrap_or(output);
-    if !output.is_file() || !source_path.is_file() {
+/// The save has already succeeded. Verification findings go to the review
+/// queue and never undo publication.
+pub(crate) fn verify_after_save(output: &Path, reference: Reference<'_>, job: &str) -> Option<Value> {
+    if !output.is_file() {
         return None;
     }
-    let request = json!({
-        "action": "verify",
-        "source": source_path.to_str()?,
-        "output": output.to_str()?,
-        "job": job,
-    });
-    let merged = crate::engine_cli::operation_input(OPERATION, &request.to_string(), false).ok()?;
+    let merged = crate::engine_cli::operation_input(OPERATION, "{}", false).ok()?;
     let fields = merged.as_object()?;
     let checks = Checks::from_fields(fields).ok()?;
     if !checks.auto_verify {
         return None;
     }
-    operation(&merged).ok()
+    let root = resolve_queue_dir(&checks).ok()?;
+    run_verification(fields, reference, output, job, new_id(output, &root), ms_now()).ok()
 }
 
 #[cfg(test)]
@@ -1862,12 +1998,28 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_prefix_matches_the_registry_convention() {
-        assert!(SETTINGS_PREFIX.starts_with(OPERATION));
+    fn verification_defaults_merge_saved_settings_and_explicit_values() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("verification-settings");
+        std::fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"post_save_verification.auto_verify":false,"post_save_verification.quality_samples":9}}"#,
+        ).unwrap();
+        let merged = crate::engine_cli::operation_input(OPERATION, r#"{"quality_samples":4}"#, false)
+            .expect("settings merge");
+        assert_eq!(merged["auto_verify"], false);
+        assert_eq!(merged["quality_samples"], 4);
+        let saved = crate::engine_cli::operation_input(OPERATION, "{}", false).unwrap();
+        assert_eq!(saved["quality_samples"], 9);
+        let output = data.path.join("recording.mp4");
+        fixture(&output, 1, true);
+        let capture = CaptureExpectation { frames: 8, duration_ms: 266, audio_tracks: 1 };
+        assert!(verify_after_save(&output, Reference::Capture(capture), "recording").is_none());
+        assert!(!data.path.join("verification").exists());
     }
 
     #[test]
-    fn verify_after_save_writes_a_record_and_self_checks_recordings() {
+    fn verify_after_save_requires_a_readable_independent_source() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("auto-verify");
         let queue = data.path.join("verification");
@@ -1879,29 +2031,88 @@ mod tests {
         // The queue and conversion call sites save, then verify: the record
         // lands in the default review queue under the data directory.
         let report =
-            verify_after_save(&copy, Some(&source), "the job").expect("the save verifies");
+            verify_after_save(&copy, Reference::Media(&source), "the job").expect("the save verifies");
         assert_eq!(report["status"], "passed", "{report}");
         assert_eq!(report["job"], "the job");
         let id = report["id"].as_str().expect("the record carries an id");
         assert!(queue.join(format!("{id}.json")).is_file(), "the record persists");
 
-        // A recording has no separate source file: it is verified against
-        // itself, so a readable recording still produces a record.
+        let missing = data.path.join("absent.mp4");
+        let error = verify_after_save(&copy, Reference::Media(&missing), "the job").unwrap();
+        assert_eq!(error["status"], "error", "{error}");
+        assert_eq!(error["checks"][0]["detail"]["input"], "source");
+        assert_eq!(error["probe"]["output"]["readable"], true);
+        assert!(error["quality"].is_null());
+        assert!(verify_after_save(&missing, Reference::Media(&source), "job").is_none());
+
+        // Older capture records can contain the output path in both fields.
+        let same = operation(&verify_request(&copy, &copy, &queue)).unwrap();
+        assert_eq!(same["status"], "error", "{same}");
+        let retry = operation(&json!({"action":"reverify", "id":same["id"], "queue_dir":queue})).unwrap();
+        assert_eq!(retry["status"], "error");
+        assert!(retry["quality"].is_null());
+    }
+
+    #[test]
+    fn required_unmeasured_checks_and_an_empty_selection_cannot_pass() {
+        let dir = scratch("unmeasured");
+        let source = dir.join("source.mp4");
+        let copy = dir.join("copy.mp4");
+        fixture(&source, 0, true);
+        std::fs::copy(&source, &copy).unwrap();
+        let mut request = verify_request(&source, &copy, &dir.join("queue"));
+        let record = operation(&request).unwrap();
+        assert_eq!(record["status"], "issues", "{record}");
+        assert_eq!(record["checks"][0]["status"], "unmeasured");
+        assert_eq!(findings(&record).count(), 1);
+        request["expected_chapters"] = json!(0);
+        assert_eq!(operation(&request).unwrap()["status"], "passed");
+        for name in ["chapters", "runtime", "tracks", "timing", "languages", "quality"] {
+            request[format!("check_{name}")] = json!(false);
+        }
+        let empty = operation(&request).unwrap();
+        assert_eq!(empty["status"], "issues", "{empty}");
+        assert_eq!(findings(&empty).count(), 1);
+    }
+
+    #[test]
+    fn capture_verification_measures_the_recording_against_the_session_on_every_run() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("recording-verification");
         let recording = data.path.join("recording.mp4");
-        std::fs::copy(&source, &recording).expect("the recording is saved");
-        let report = verify_after_save(&recording, None, "capture").expect("the recording verifies");
-        assert_eq!(report["status"], "passed", "{report}");
+        fixture(&recording, 0, true);
+        let bytes = std::fs::read(&recording).unwrap();
+        let expected = CaptureExpectation { frames: 8, duration_ms: 266, audio_tracks: 1 };
+        let record = verify_after_save(&recording, Reference::Capture(expected), "capture").unwrap();
+        assert_eq!(record["status"], "passed", "{record}");
+        assert!(record["source"].is_null());
+        assert!(record["probe"]["source"].is_null());
+        assert!(record["quality"].is_null());
+        assert_eq!(record["probe"]["output"]["video_frames"], 8);
+        assert_eq!(record["capture"]["duration_ms"], 266);
+        assert_eq!(std::fs::read(&recording).unwrap(), bytes);
 
-        // A truncated recording fails the probe and lands in the queue as an
-        // error record instead of silently passing.
-        let truncated = data.path.join("truncated.mp4");
-        let bytes = std::fs::read(&source).expect("the source reads");
-        std::fs::write(&truncated, &bytes[..bytes.len().min(200)]).unwrap();
-        let report = verify_after_save(&truncated, None, "capture").expect("the error record");
-        assert_eq!(report["status"], "error", "{report}");
+        let wrong = CaptureExpectation { frames: 9, duration_ms: 2100, audio_tracks: 2 };
+        let mismatch = verify_after_save(&recording, Reference::Capture(wrong), "capture").unwrap();
+        assert_eq!(mismatch["status"], "issues", "{mismatch}");
+        assert_eq!(findings(&mismatch).count(), 3);
+        assert_eq!(mismatch["checks"][0]["expected"], 9);
+        assert_eq!(mismatch["checks"][0]["measured"], 8);
 
-        // Missing files never fabricate a record.
-        assert!(verify_after_save(&data.path.join("absent.mp4"), Some(&source), "job").is_none());
+        let retry = json!({"action":"reverify", "id": record["id"]});
+        fixture(&recording, 0, false);
+        let lost_audio = operation(&retry).unwrap();
+        assert_eq!(lost_audio["status"], "issues", "{lost_audio}");
+        assert_eq!(findings(&lost_audio).next().unwrap()["name"], "tracks");
+        std::fs::write(&recording, &bytes[..128]).unwrap();
+        let truncated = operation(&retry).unwrap();
+        assert_eq!(truncated["status"], "error", "{truncated}");
+        assert_eq!(truncated["capture"], record["capture"]);
+        std::fs::write(&recording, bytes).unwrap();
+        let restored = operation(&retry).unwrap();
+        assert_eq!(restored["status"], "passed", "{restored}");
+        assert_eq!(restored["capture"], record["capture"]);
+        assert!(restored["quality"].is_null());
     }
 
     #[test]

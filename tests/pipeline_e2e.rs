@@ -4081,7 +4081,7 @@ mod engine_cli {
         let mut parsed: serde_json::Value =
             serde_json::from_str(input).map_err(|e| e.to_string())?;
         let prefix = match name {
-            "post_save_verification" => Some("post_save_verification."),
+            crate::post_save_verification::OPERATION => Some(crate::post_save_verification::SETTINGS_PREFIX),
             "ad_breaks" => Some("ad_breaks."),
             _ => None,
         };

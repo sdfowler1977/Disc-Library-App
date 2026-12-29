@@ -663,6 +663,20 @@ fn convert_scheduled(
         let _ = fs::remove_dir(&dir);
         result
     })?;
+    // Keep the published path in the review queue. The temporary conversion
+    // directory no longer exists when the user requests another measurement.
+    if !streaming {
+        let job_name = if req.tags.title.trim().is_empty() {
+            req.source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("conversion")
+        } else {
+            req.tags.title.trim()
+        };
+        crate::post_save_verification::verify_after_save(
+            &req.output,
+            crate::post_save_verification::Reference::Media(&req.source),
+            job_name,
+        );
+    }
     Ok((receipt, job.receipt()))
 }
 
@@ -704,27 +718,6 @@ fn stream_wave(
 }
 
 fn convert_inner(
-    req: &ConvertRequest,
-    job: &conversion_resources::Job,
-    progress: impl FnMut(f32) -> R<()>,
-) -> R<ConvertExecutionReceipt> {
-    let receipt = convert_file_with_receipt_inner(req, job, progress)?;
-    // Post-save verification is read-only and best-effort: it measures the
-    // saved file against the source and never rewrites or deletes either.
-    let job_name = if req.tags.title.trim().is_empty() {
-        req.source
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("conversion")
-            .to_owned()
-    } else {
-        req.tags.title.trim().to_owned()
-    };
-    crate::post_save_verification::verify_after_save(&req.output, Some(&req.source), &job_name);
-    Ok(receipt)
-}
-
-fn convert_file_with_receipt_inner(
     req: &ConvertRequest,
     job: &conversion_resources::Job,
     mut progress: impl FnMut(f32) -> R<()>,

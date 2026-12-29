@@ -140,7 +140,7 @@ fn resolve_target_path(path: &Path) -> Option<PathBuf> {
     Some(canonical_parent.join(name))
 }
 
-fn same_file_target(candidate: &Path, input: &Path) -> bool {
+pub(crate) fn same_file_target(candidate: &Path, input: &Path) -> bool {
     if candidate == input {
         return true;
     }

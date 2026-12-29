@@ -21657,20 +21657,29 @@ mod operation_tests {
     /// A flat-luma movie for the post-save verification panel. Two sinks with
     /// different luma levels give the quality check a real measured difference.
     fn write_panel_movie(path: &std::path::Path, frames: usize, level: u8) {
-        let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+        use crate::media_pipeline::types::{MarkerKind, MarkerSpan};
+        let mut options = crate::container_recording::ContainerEncodeOptions::basic_default(
             crate::container_recording::RecordingContainer::Mp4,
             64,
             48,
             (10, 1),
             256,
-            None,
+            Some((48_000, 2)),
         );
+        options.chapters.push(MarkerSpan {
+            start_ms: 0,
+            end_ms: frames as u64 * 100,
+            kind: MarkerKind::Chapter,
+            label: "Opening".into(),
+        });
         let mut sink =
             crate::container_recording::ContainerMediaSink::create(path, options).unwrap();
         let pixel = [level, level, level, 255u8];
         let frame: Vec<u8> = pixel.iter().copied().cycle().take(64 * 48 * 4).collect();
+        let audio = vec![0.0; 4_800 * 2];
         for _ in 0..frames {
             sink.push_bgra(&frame).unwrap();
+            sink.push_audio(&audio).unwrap();
         }
         sink.finish().unwrap();
     }
@@ -21824,6 +21833,28 @@ mod operation_tests {
             .find(|check| check["name"] == "quality")
             .expect("the quality check is reported");
         assert_eq!(quality["status"], "disabled", "{quality}");
+
+        // Even with picture comparison disabled a missing reference must be
+        // visible in the panel, and must leave the review queue accessible.
+        *app.operation.field_mut("source").unwrap() =
+            data.path.join("missing.mp4").to_string_lossy().into_owned();
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let missing: OperationValue = serde_json::from_str(&app.operation.result).unwrap();
+        assert_eq!(missing["status"], "error", "{missing}");
+        let lines = format_post_save_verification_lines(&missing);
+        assert!(lines.iter().any(|line| line.contains("Verification error")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("source cannot be read")), "{lines:?}");
+        if let Some(path) = std::env::var_os("DISC_VERIFICATION_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let listing: OperationValue = serde_json::from_str(&app.operation.result).unwrap();
+        assert!(listing["records"].as_array().unwrap().iter().any(|row|
+            row["id"] == missing["id"] && row["status"] == "error" && row["open_issues"] == 1
+        ));
     }
 
     #[test]

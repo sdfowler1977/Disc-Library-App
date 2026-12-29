@@ -9330,7 +9330,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     if let Some(prefix) = match name {
         "ad_breaks" => Some("ad_breaks."),
-        "post_save_verification" => Some("post_save_verification."),
+        crate::post_save_verification::OPERATION => Some(crate::post_save_verification::SETTINGS_PREFIX),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "audio_visualization" => Some("audio_visualization."),

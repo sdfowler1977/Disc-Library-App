@@ -1011,6 +1011,27 @@ where
     Ok((count, duration_ms))
 }
 
+/// Snapshot the capture loop's timeline and track plan before closing the
+/// writer. Verification reads the finalized file without affecting the save.
+fn finish_capture(
+    sink: crate::container_recording::ContainerMediaSink,
+    output: &std::path::Path,
+    job: &str,
+    frames: u64,
+    duration_ms: u64,
+    primary_audio: bool,
+) -> R<()> {
+    use crate::post_save_verification::{verify_after_save, CaptureExpectation, Reference};
+    let expected = CaptureExpectation {
+        frames,
+        duration_ms,
+        audio_tracks: usize::from(primary_audio) + sink.extra_audio_tracks_carried(),
+    };
+    sink.finish()?;
+    verify_after_save(output, Reference::Capture(expected), job);
+    Ok(())
+}
+
 #[cfg(not(windows))]
 pub fn start_capture_with_container(
     source: &CaptureSource,
@@ -1152,6 +1173,7 @@ pub fn start_capture_with_container(
         .collect();
 
     let out_c = crate::container_recording::with_container_extension(&out, container);
+    let primary_audio = opts.audio_format.is_some();
     let mut sink = crate::recording_recovery_prompt::open_container(&out_c, opts)?;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -1302,11 +1324,7 @@ pub fn start_capture_with_container(
                 }
             }
         }
-        sink.finish()?;
-        // A recording has no separate source file on disk: the saved file is
-        // verified against itself so a truncated or unprobeable recording
-        // still lands in the verification review queue.
-        crate::post_save_verification::verify_after_save(&out_worker, None, "capture");
+        finish_capture(sink, &out_worker, "capture", count, duration_ms, primary_audio)?;
         #[cfg(target_os = "linux")]
         let display_backend = {
             let method_label = match active_method {
@@ -1496,6 +1514,7 @@ pub fn start_capture_with_framing_and_container(
             .map(|t| t.source.clone())
             .collect();
         let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
+        let primary_audio = opts.audio_format.is_some();
         let mut sink = crate::recording_recovery_prompt::open_container(&out, opts)?;
         let stop = Arc::new(AtomicBool::new(false));
         let frames = Arc::new(AtomicU64::new(0));
@@ -1824,15 +1843,11 @@ pub fn start_capture_with_framing_and_container(
                     frames_c.store(v_idx, Ordering::Relaxed);
                 }
             }
-            sink.finish()?;
-            // A recording has no separate source file on disk: the saved file
-            // is verified against itself so a truncated or unprobeable
-            // recording still lands in the verification review queue.
-            crate::post_save_verification::verify_after_save(&out_c, None, "recording");
             let duration_ms = pause_c
                 .lock()
                 .map(|controller| controller.recorded_duration().as_millis() as u64)
                 .unwrap_or_else(|_| start_time.elapsed().as_millis() as u64);
+            finish_capture(sink, &out_c, "recording", v_idx, duration_ms, primary_audio)?;
             let fallback_suffix = active_fallback
                 .as_deref()
                 .map(|r| format!(" [fallback: {r}]"))
@@ -2264,6 +2279,44 @@ pub fn start_capture_with_framing_and_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn post_save_verification_checks_finalized_capture_frames_without_blocking_the_save() {
+        use crate::container_recording::{ContainerEncodeOptions, ContainerMediaSink, RecordingContainer};
+        use crate::post_save_verification::operation;
+        use serde_json::json;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-verification");
+        for (container, file, submitted) in [
+            (RecordingContainer::Mp4, "full.mp4", 5),
+            (RecordingContainer::Matroska, "full.mkv", 5),
+            (RecordingContainer::Mp4, "short.mp4", 6),
+        ] {
+            let output = data.path.join(file);
+            let options = ContainerEncodeOptions::basic_default(container, 64, 48, (10, 1), 256, None);
+            let mut sink = ContainerMediaSink::create(&output, options).unwrap();
+            let picture = vec![128; 64 * 48 * 4];
+            for _ in 0..5 {
+                sink.push_bgra(&picture).unwrap();
+            }
+            // A missing frame is shorter than the default runtime tolerance.
+            // The exact submission count must still expose the short save.
+            finish_capture(sink, &output, "capture", submitted, submitted * 100, false).unwrap();
+            assert!(output.is_file());
+            let listing = operation(&json!({"action": "list"})).unwrap();
+            let record = listing["records"].as_array().unwrap().iter()
+                .find(|r| r["output"] == json!(output)).unwrap();
+            assert!(record["source"].is_null());
+            let expected_status = if submitted == 5 { "passed" } else { "issues" };
+            let full = operation(&json!({"action": "reverify", "id": record["id"]})).unwrap();
+            assert_eq!(record["status"], expected_status, "{full}");
+            assert_eq!(full["status"], expected_status, "{full}");
+            assert_eq!(full["capture"]["frames"], submitted);
+            assert_eq!(full["checks"][0]["measured"], 5);
+            assert!(full["quality"].is_null());
+        }
+    }
 
     #[test]
     fn bgra_to_nv12_converts_pure_colors() {
