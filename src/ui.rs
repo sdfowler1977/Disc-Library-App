@@ -1779,15 +1779,24 @@ impl App {
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
-                        self.preview_view.transport.pause();
+                        let frame = self.preview_view.transport.cadence.time_at(1).max(1);
+                        let frame_end = (self.ms.max(0) as u64).saturating_add(frame + 1);
                         if let Some(viewing) = &mut self.viewing {
                             let duration = viewing.playback.item.duration_ms;
-                            let frame = self.preview_view.transport.cadence.time_at(1).max(1);
-                            if viewing.presented && (self.ms as u64).saturating_add(frame + 1) >= duration {
+                            if viewing.presented && frame_end >= duration {
                                 viewing.pending = Some(duration);
                             }
                         }
                         self.flush_watch();
+                        // There is no next frame timestamp at EOF. The final
+                        // displayed frame can itself contain the loop boundary.
+                        if let Some((_, end, _)) = self.preview_view.transport.loop_spec()
+                            .filter(|&(_, end, _)| frame_end >= end)
+                        {
+                            self.advance_preview_loop(end);
+                        } else {
+                            self.preview_view.transport.pause();
+                        }
                         change = true
                     }
                     _ => {}
@@ -1854,15 +1863,10 @@ impl App {
             Some(ref prof) => {
                 let (fn_, fd_) = prof.frame_rate.unwrap_or((24, 1));
                 let par = prof.pixel_aspect.unwrap_or((1, 1));
-                let dur_ms = prof
-                    .duration
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .map(|d| (d * 1000.0).round() as u64)
-                    .unwrap_or(0);
                 crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(prof.width, prof.height),
                     pixel_aspect: par,
-                    duration_ms: dur_ms,
+                    duration_ms: 0,
                     cadence: crate::preview_viewport::Cadence::from_parts(fn_, fd_),
                 }
             }
@@ -1870,9 +1874,9 @@ impl App {
         };
         let dir = crate::queue::home();
         let mut start_ms = start.unwrap_or_default();
-        if picture.duration_ms == 0 {
-            picture.duration_ms = crate::watch_state::file_duration(&path).unwrap_or(0);
-        }
+        picture.duration_ms = crate::playback_loops::media_duration_ms(
+            &path, probed.and_then(|profile| profile.duration),
+        ).unwrap_or(0);
         if picture.duration_ms > 0 {
             match Viewing::open(&dir, &path, picture.duration_ms) {
                 Ok(viewing) => {
@@ -1918,7 +1922,7 @@ impl App {
             Some(crate::playback_loops::LoopAdvance::Finished { at_ms }) => {
                 self.ms = at_ms as i64;
                 self.paused = true;
-                self.preview_view.message = "Loop finished.".into();
+                self.preview_view.loop_message = "Loop finished.".into();
                 self.stream = None;
                 self.flush_watch();
             }
@@ -1945,6 +1949,8 @@ impl App {
         self.preview_audio = stats.clone();
         let audio_path = path.clone();
         let end_ms = self.preview_view.transport.loop_spec().map_or(u64::MAX, |(_, end, _)| end);
+        let duration_ms = self.preview_view.transport.duration_ms;
+        let frame_ms = self.preview_view.transport.cadence.time_at(1).max(1);
         thread::spawn(move || {
             if let Err(e) = media::preview_audio_range(&audio_path, &stats, start_ms, end_ms) {
                 eprintln!("Preview audio: {e}");
@@ -1981,6 +1987,13 @@ impl App {
             });
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
+            } else {
+                // Let the final picture run to the end of its presentation
+                // interval before the receiver observes EOF and wraps.
+                let remaining = duration_ms.saturating_sub(prev.max(0) as u64);
+                if remaining <= frame_ms + 1 {
+                    thread::sleep(Duration::from_millis(remaining).saturating_sub(last.elapsed()));
+                }
             }
         });
     }
@@ -2726,20 +2739,18 @@ impl App {
             .studio_settings
             .get_u64(crate::playback_loops::REPEATS_SETTING)
             .unwrap_or(0);
-        let mark = if on_operations {
-            let transport = &mut self.operation.preview_view.transport;
-            if start {
-                transport.mark_start(snap, repeats)
-            } else {
-                transport.mark_end(snap, repeats)
-            }
+        let view = if on_operations && self.operation.ab_open {
+            let Some(view) = self.operation.ab_view.as_mut() else { return };
+            view
+        } else if on_operations {
+            &mut self.operation.preview_view
         } else {
-            let transport = &mut self.preview_view.transport;
-            if start {
-                transport.mark_start(snap, repeats)
-            } else {
-                transport.mark_end(snap, repeats)
-            }
+            &mut self.preview_view
+        };
+        let mark = if start {
+            view.transport.mark_start(snap, repeats)
+        } else {
+            view.transport.mark_end(snap, repeats)
         };
         let seconds = |ms: u64| format!("{:.1}s", ms as f64 / 1000.0);
         let budget = match repeats {
@@ -2747,7 +2758,10 @@ impl App {
             1 => "repeating once".to_string(),
             count => format!("repeating {count} times"),
         };
-        let message = match &mark {
+        view.loop_message = match &mark {
+            crate::playback_loops::LoopMark::OutsideMedia { at_ms, duration_ms } => {
+                format!("Mark at {at_ms} ms is past the end ({duration_ms} ms).")
+            }
             crate::playback_loops::LoopMark::Held { at_ms } => format!(
                 "Loop {} held at {}. Mark the other end to set the loop.",
                 if start { "start" } else { "end" },
@@ -2760,11 +2774,6 @@ impl App {
                 format!("Loop moved: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
             }
         };
-        if on_operations {
-            self.operation.preview_view.message = message;
-        } else {
-            self.preview_view.message = message;
-        }
     }
     /// The displays the desktop is made of.
     ///

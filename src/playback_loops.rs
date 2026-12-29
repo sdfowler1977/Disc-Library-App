@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,6 @@ pub const FIELDS: [&str; 7] = [
     "output",
 ];
 
-/// The largest repeat budget a loop may carry.
-pub const MAX_REPEATS: u64 = 1_000_000;
-
 /// The setting that carries the repeat budget of a loop saved without an
 /// explicit count.
 pub const REPEATS_SETTING: &str = "playback_loops.default_repeats";
@@ -57,7 +54,7 @@ pub struct Loop {
     pub start_ms: u64,
     /// Where the loop ends, in milliseconds.
     pub end_ms: u64,
-    /// How many times the span repeats. Zero repeats without end.
+    /// Extra passes after the first. Zero repeats without end.
     pub repeats: u64,
 }
 
@@ -93,7 +90,8 @@ pub struct LoopClock {
     start_ms: u64,
     end_ms: u64,
     repeats: u64,
-    completed: u64,
+    // The initial pass plus u64::MAX repeats needs one more bit.
+    completed: u128,
 }
 
 impl LoopClock {
@@ -113,9 +111,13 @@ impl LoopClock {
         (self.start_ms, self.end_ms, self.repeats)
     }
 
-    /// How many passes completed so far.
+    /// How many passes completed so far, saturating at the public counter's limit.
     pub fn completed(&self) -> u64 {
-        self.completed
+        u64::try_from(self.completed).unwrap_or(u64::MAX)
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        self.repeats != 0 && self.completed > u128::from(self.repeats)
     }
 
     /// Count the passes anew, for a loop played from its beginning.
@@ -126,8 +128,8 @@ impl LoopClock {
     /// The playhead reached or passed the loop end. Counts the completed
     /// pass and returns where playback goes next.
     pub fn advance(&mut self, position_ms: u64) -> LoopAdvance {
-        self.completed += 1;
-        if self.repeats != 0 && self.completed >= self.repeats {
+        self.completed = self.completed.saturating_add(1);
+        if self.finished() {
             return LoopAdvance::Finished {
                 at_ms: self.end_ms,
             };
@@ -147,15 +149,22 @@ impl LoopClock {
 /// timestamp as it is.
 pub fn snap(ms: u64, snap_ms: u64) -> u64 {
     if snap_ms == 0 {
-        ms
+        return ms;
+    }
+    let remainder = ms % snap_ms;
+    let next = snap_ms - remainder;
+    if remainder >= next {
+        ms.saturating_add(next)
     } else {
-        ((ms + snap_ms / 2) / snap_ms) * snap_ms
+        ms - remainder
     }
 }
 
 /// What a loop mark did, for the surface to announce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoopMark {
+    /// The grid placed this mark past the media. Existing marks are unchanged.
+    OutsideMedia { at_ms: u64, duration_ms: u64 },
     /// The mark is held; the loop completes when the other end is marked.
     Held { at_ms: u64 },
     /// Both ends are marked and the loop is set.
@@ -352,6 +361,36 @@ fn setting_u64(key: &str, fallback: u64) -> u64 {
 // The operation
 // ---------------------------------------------------------------------------
 
+/// Resolve a duration on the same millisecond clock for the player and saved
+/// loops. A source without a container duration may still have timed frames.
+pub fn media_duration_ms(path: &Path, seconds: Option<f64>) -> Option<u64> {
+    seconds
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| (s * 1000.0).round() as u64)
+        .or_else(|| {
+            let wave = wav_layout(File::open(path).ok()?).ok()?;
+            Some(wave.duration_ms())
+        })
+        .or_else(|| crate::watch_state::file_duration(path).ok())
+}
+
+pub(crate) fn validate_span(start_ms: u64, end_ms: u64, duration_ms: Option<u64>) -> R<()> {
+    if start_ms >= end_ms {
+        return Err("The loop start must sit before the loop end".into());
+    }
+    if let Some(duration) = duration_ms.filter(|&duration| end_ms > duration) {
+        return Err(format!(
+            "The loop end sits past the end of the media ({duration} ms)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_source_span(path: &Path, start_ms: u64, end_ms: u64) -> R<()> {
+    let seconds = crate::media_pipeline::profile::profile(path).ok().and_then(|p| p.duration);
+    validate_span(start_ms, end_ms, media_duration_ms(path, seconds))
+}
+
 /// Validate a saved defaults document for the loops operation.
 pub fn validate_defaults(x: &serde_json::Map<String, Value>) -> R<()> {
     for key in x.keys() {
@@ -360,14 +399,9 @@ pub fn validate_defaults(x: &serde_json::Map<String, Value>) -> R<()> {
         }
     }
     if let Some(value) = x.get("repeats") {
-        let n = value
+        value
             .as_u64()
             .ok_or("playback_loops: repeats must be a whole number")?;
-        if n > MAX_REPEATS {
-            return Err(format!(
-                "playback_loops: repeats must not exceed {MAX_REPEATS}"
-            ));
-        }
     }
     for key in ["start_ms", "end_ms"] {
         if let Some(value) = x.get(key) {
@@ -424,32 +458,9 @@ pub fn operation_at(x: &Value, store_file: &Path) -> R<Value> {
             let source = LoopStore::normalize_source(&source_path);
             let start_ms = whole("start_ms")?;
             let end_ms = whole("end_ms")?;
-            if start_ms >= end_ms {
-                return Err("The loop start must sit before the loop end".into());
-            }
-            // Refuse a span the media cannot hold, when its length is known.
-            if let Ok(profile) = crate::media_pipeline::profile::profile(&source_path) {
-                if let Some(duration) = profile.duration.filter(|d| d.is_finite() && *d > 0.0) {
-                    let duration_ms = (duration * 1000.0).round() as u64;
-                    if end_ms > duration_ms + 50 {
-                        return Err(format!(
-                            "The loop end sits past the end of the media ({duration_ms} ms)"
-                        ));
-                    }
-                }
-            }
+            validate_source_span(&source_path, start_ms, end_ms)?;
             let repeats = match obj.get("repeats") {
-                Some(value) if !value.is_null() => {
-                    let n = value
-                        .as_u64()
-                        .ok_or("playback_loops: repeats must be a whole number")?;
-                    if n > MAX_REPEATS {
-                        return Err(format!(
-                            "playback_loops: repeats must not exceed {MAX_REPEATS}"
-                        ));
-                    }
-                    n
-                }
+                Some(value) if !value.is_null() => whole("repeats")?,
                 _ => default_repeats(),
             };
             let mut store = load_store_at(store_file)?;
@@ -459,12 +470,7 @@ pub fn operation_at(x: &Value, store_file: &Path) -> R<Value> {
                 .flatten()
                 .map(str::trim)
             {
-                Some(name) if !name.is_empty() => {
-                    if name.chars().count() > 128 {
-                        return Err("The loop name is too long".into());
-                    }
-                    name.to_owned()
-                }
+                Some(name) if !name.is_empty() => name.to_owned(),
                 _ => store.auto_name(&source),
             };
             store.set(Loop {
@@ -548,6 +554,10 @@ pub fn operation_at(x: &Value, store_file: &Path) -> R<Value> {
             let source = LoopStore::normalize_source(Path::new(&text("source")?));
             let name = text("name")?;
             let mut store = load_store_at(store_file)?;
+            // A saved loop may predate a change to the media's length.
+            if let Some(saved) = store.find(&source, &name) {
+                validate_source_span(Path::new(&source), saved.start_ms, saved.end_ms)?;
+            }
             store.activate(&source, &name)?;
             save_store_at(&store, store_file)?;
             Ok(json!({
@@ -744,23 +754,45 @@ fn export_mp4(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exp
     })
 }
 
-/// Slice one span of a WAV source into a file of its own, leaving the source
-/// untouched. The slice starts and ends on whole sample frames of the clip.
-fn export_wav(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exported> {
-    let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+struct WavLayout {
+    fmt_off: usize,
+    fmt_size: usize,
+    data_off: usize,
+    frame_bytes: usize,
+    total_frames: usize,
+    rate: u32,
+}
+
+impl WavLayout {
+    fn duration_ms(&self) -> u64 {
+        self.total_frames as u64 * 1000 / u64::from(self.rate)
+    }
+}
+
+/// Read the same PCM frame boundaries for marking and export. Seeking over
+/// the sample data keeps a duration check independent of the recording size.
+fn wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
+    let len = source.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let mut read_at = |pos: usize, buf: &mut [u8]| {
+        source.seek(SeekFrom::Start(pos as u64))
+            .and_then(|_| source.read_exact(buf))
+            .map_err(|e| e.to_string())
+    };
+    let mut header = [0; 12];
+    read_at(0, &mut header)?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
         return Err("The loop source is not a WAV file".into());
     }
     let mut pos = 12usize;
     let mut fmt: Option<(usize, usize)> = None;
     let mut data: Option<(usize, usize)> = None;
-    while pos + 8 <= bytes.len() {
-        let id = &bytes[pos..pos + 4];
-        let size =
-            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("four bytes"))
-                as usize;
+    while pos as u64 + 8 <= len {
+        let mut chunk = [0; 8];
+        read_at(pos, &mut chunk)?;
+        let id = &chunk[..4];
+        let size = u32::from_le_bytes(chunk[4..].try_into().expect("four bytes")) as usize;
         let body = pos + 8;
-        if body + size > bytes.len() {
+        if (body + size) as u64 > len {
             return Err("The WAV file is truncated".into());
         }
         if id == b"fmt " {
@@ -775,28 +807,32 @@ fn export_wav(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exp
     if fmt_size < 16 {
         return Err("The WAV format chunk is too short".into());
     }
-    let word = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().expect("two bytes"));
-    let dword = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+    let mut format = [0; 26];
+    read_at(fmt_off, &mut format[..fmt_size.min(26)])?;
+    let word = |at: usize| u16::from_le_bytes(format[at..at + 2].try_into().expect("two bytes"));
     // Plain PCM, or an extensible format that stands for plain PCM.
-    let pcm = fmt_size >= 26 && word(fmt_off) == 0xfffe && word(fmt_off + 24) == 1
-        || word(fmt_off) == 1;
+    let pcm = fmt_size >= 26 && word(0) == 0xfffe && word(24) == 1 || word(0) == 1;
     if !pcm {
         return Err("Loop export slices PCM WAV sources only".into());
     }
-    let channels = u32::from(word(fmt_off + 2));
-    let rate = u32::from(dword(fmt_off + 4));
-    let bits = u32::from(word(fmt_off + 14));
+    let channels = u32::from(word(2));
+    let rate = u32::from_le_bytes(format[4..8].try_into().expect("four bytes"));
+    let bits = u32::from(word(14));
     if channels == 0 || rate == 0 || bits == 0 || bits % 8 != 0 {
         return Err("The WAV format chunk is empty".into());
     }
     let frame_bytes = (channels * bits / 8) as usize;
     let total_frames = data_size / frame_bytes;
-    let total_ms = (total_frames as u64) * 1000 / u64::from(rate);
-    let start_ms = start_ms.min(total_ms);
-    let end_ms = end_ms.min(total_ms);
-    if start_ms >= end_ms {
-        return Err("The loop span holds no audio".into());
-    }
+    Ok(WavLayout { fmt_off, fmt_size, data_off, frame_bytes, total_frames, rate })
+}
+
+/// Slice one span of a WAV source into a file of its own, leaving the source
+/// untouched. The slice starts and ends on whole sample frames of the clip.
+fn export_wav(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exported> {
+    let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let layout = wav_layout(Cursor::new(&bytes))?;
+    validate_span(start_ms, end_ms, Some(layout.duration_ms()))?;
+    let WavLayout { fmt_off, fmt_size, data_off, frame_bytes, total_frames, rate } = layout;
     let first = start_ms * u64::from(rate) / 1000;
     let last = (end_ms * u64::from(rate) / 1000).min(total_frames as u64);
     let from = (first * frame_bytes as u64) as usize;
@@ -1090,10 +1126,21 @@ mod tests {
     fn the_loop_clock_stops_when_the_budget_is_spent() {
         let mut clock = LoopClock::new(0, 100, 2);
         assert_eq!(clock.advance(100), LoopAdvance::Continue { at_ms: 0 });
+        assert_eq!(clock.advance(110), LoopAdvance::Continue { at_ms: 10 });
         assert_eq!(clock.advance(100), LoopAdvance::Finished { at_ms: 100 });
-        assert_eq!(clock.completed(), 2);
+        assert_eq!(clock.completed(), 3);
         clock.reset();
         assert_eq!(clock.completed(), 0);
+    }
+
+    #[test]
+    fn largest_repeat_count_still_has_a_final_pass() {
+        let mut clock = LoopClock::new(10, 20, u64::MAX);
+        clock.completed = u128::from(u64::MAX - 1);
+        assert_eq!(clock.advance(20), LoopAdvance::Continue { at_ms: 10 });
+        assert_eq!(clock.advance(20), LoopAdvance::Finished { at_ms: 20 });
+        clock.reset();
+        assert!(!clock.finished());
     }
 
     #[test]
@@ -1108,6 +1155,8 @@ mod tests {
         assert_eq!(snap(1249, 250), 1250);
         assert_eq!(snap(124, 250), 0);
         assert_eq!(snap(1234, 0), 1234);
+        assert_eq!(snap(u64::MAX, u64::MAX), u64::MAX);
+        assert_eq!(snap(u64::MAX - 1, 10), u64::MAX - 5);
     }
 
     #[test]
@@ -1224,7 +1273,9 @@ mod tests {
         x.insert("colour".into(), json!("red"));
         assert!(validate_defaults(&x).is_err());
         let mut y = serde_json::Map::new();
-        y.insert("repeats".into(), json!(MAX_REPEATS + 1));
+        y.insert("repeats".into(), json!(u64::MAX));
+        assert!(validate_defaults(&y).is_ok());
+        y.insert("repeats".into(), json!(-1));
         assert!(validate_defaults(&y).is_err());
         let mut z = serde_json::Map::new();
         z.insert("start_ms".into(), json!("soon"));

@@ -4017,7 +4017,15 @@ impl App {
                     self.preview_view.transport.pause();
                     self.flush_watch();
                 } else {
-                    self.preview_view.transport.play();
+                    let transport = &mut self.preview_view.transport;
+                    let previous = transport.position;
+                    let resumed = transport.play();
+                    // When play restarts a loop, seek the decoder to the exact
+                    // mark, even if the paused stream still has frames queued.
+                    if let Some((start, _, _)) = transport.loop_spec().filter(|_| resumed != previous) {
+                        self.ms = start as i64;
+                        self.preview_seek = true;
+                    }
                     if self.preview_seek {
                         if let Some(path) = self.preview_source.clone() {
                             self.preview_stream(path, self.ms.max(0) as u64);

@@ -11925,6 +11925,15 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "playback_loops" {
+            fields.retain(|field| match *field {
+                "source:path" => true,
+                "name:text" => !matches!(self.action, "list" | "clear"),
+                "output:path" => self.action == "export",
+                _ => self.action == "set",
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13162,6 +13171,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "playback_loops"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -14344,13 +14354,20 @@ impl App {
         match crate::comparison::preview(&input, index) {
             Ok(pair) => {
                 let view = self.operation.ab_view.as_mut().expect("open inspection view");
-                view.set_picture(crate::preview_viewport::Picture {
+                let picture = crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(pair.width as u32, pair.height as u32),
                     pixel_aspect: (1, 1),
                     duration_ms: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1)
                         .time_at(pair.frames as u64),
                     cadence: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1),
-                });
+                };
+                // Moving within this pair must preserve its validated loop marks.
+                if view.viewport.size != picture.size
+                    || view.transport.duration_ms != picture.duration_ms
+                    || view.transport.cadence != picture.cadence
+                {
+                    view.set_picture(picture);
+                }
                 view.transport.seek_frame(pair.index as u64);
                 self.operation.ab_pair = Some(pair);
                 self.operation.result.clear();
@@ -14528,11 +14545,10 @@ impl App {
                     self.operation.fields.insert("split_ratio".into(), ratio.to_string());
                 }
                 "op:ab:compare" => { view.comparison.toggle(); }
-                "op:ab:mark_a" => { view.transport.mark_start(0, 0); }
-                "op:ab:mark_b" => { view.transport.mark_end(0, 0); }
+                "op:ab:mark_a" | "op:ab:mark_b" => self.run_loop_mark(true, key == "op:ab:mark_a"),
                 _ => return Ok(()),
             }
-            if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub" | "op:ab:mark_a" | "op:ab:mark_b") {
+            if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
                 return self.ab_preview_refresh();
             }
             return Ok(());
@@ -15111,7 +15127,7 @@ impl App {
                 "export"
             } else if value == "captions" {
                 "report"
-            } else if value == "render_delay" {
+            } else if matches!(value, "render_delay" | "playback_loops") {
                 "set"
             } else if value == "bmp_sequence" {
                 "export"
@@ -17478,6 +17494,13 @@ impl App {
                                 .or_else(|| job["output"].as_str())
                                 .or_else(|| job["saved"].as_str())
                                 .or_else(|| {
+                                    if self.operation.kind == "playback_loops" && v["action"] == "activate" {
+                                        v["source"].as_str()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .or_else(|| {
                                     v["files"].as_array().and_then(|files| {
                                         files
                                             .iter()
@@ -19536,7 +19559,11 @@ impl App {
                 160,
                 40,
                 "op:preview",
-                "Preview output",
+                if self.operation.kind == "playback_loops" && self.operation.action == "activate" {
+                    "Preview loop"
+                } else {
+                    "Preview output"
+                },
                 0,
             );
         }
@@ -23317,6 +23344,99 @@ mod operation_tests {
         assert!(app.preview_pointer_press(&canvas, ops_row.compare.x + 4, ops_row.compare.y + 4));
         assert!(app.preview_pointer_release());
         assert!(app.operation.preview_view.comparison.enabled);
+    }
+
+    #[test]
+    fn playback_loop_at_media_end_replays_once_and_rejects_marks_beyond_it() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-loop");
+        let path = crate::guided::tests::playback(&data.path, true);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        assert_eq!(app.operation.action, "set");
+        let name = "Chorus ".repeat(24);
+        for (field, value) in [
+            ("source", path.to_str().unwrap()),
+            ("name", name.trim()),
+            ("start_ms", "500"),
+            ("end_ms", "1000"),
+            ("repeats", "1"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(saved["name"], name.trim());
+        assert!(format_playback_loops_lines(saved)[0].contains("repeating once"));
+        app.action("op:action:activate").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["active"], true);
+
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
+        app.action("op:preview").unwrap();
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 1_000, 1)));
+        let play_twice = |app: &mut App, end_ms| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut starts = 0;
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                let published = app.viewport.stats().published;
+                let completed = app.preview_view.transport.loop_completed();
+                app.poll();
+                // Count decoded pictures at A, excluding a clock wrap on B.
+                if app.viewport.stats().published > published
+                    && app.preview_view.transport.loop_completed() == completed
+                    && app.ms == 500
+                {
+                    starts += 1;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(starts, 2);
+            assert_eq!(app.preview_view.transport.loop_completed(), 2);
+            assert!(app.paused);
+            assert_eq!(app.ms, end_ms);
+        };
+        play_twice(&mut app, 1_000);
+
+        app.studio_settings.set_user(
+            crate::playback_loops::SNAP_SETTING,
+            crate::settings_registry::SettingValue::Int(600),
+        ).unwrap();
+        app.draw(&mut canvas);
+        let row = app.preview_view.row(&canvas);
+        assert!(app.preview_pointer_press(&canvas, row.mark_b.x + 4, row.mark_b.y + 4));
+        assert!(app.preview_pointer_release());
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 1_000, 1)));
+        app.draw(&mut canvas);
+        assert!(app.preview_view.loop_message.contains("past the end"));
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            fs::write(PathBuf::from(dir).join("playback-loop.png"), image).unwrap();
+        }
+
+        // A new B marked while paused must resume the decoder at A. Starting
+        // at B would spend one pass before displaying any of the span.
+        for (key, value) in [
+            (crate::playback_loops::SNAP_SETTING, 0),
+            (crate::playback_loops::REPEATS_SETTING, 1),
+        ] {
+            app.studio_settings
+                .set_user(key, crate::settings_registry::SettingValue::Int(value))
+                .unwrap();
+        }
+        app.action("pv:step_back").unwrap();
+        app.action("pv:step_back").unwrap();
+        app.action("pv:mark_b").unwrap();
+        assert_eq!(app.preview_view.transport.loop_spec(), Some((500, 750, 1)));
+        app.action("pause").unwrap();
+        play_twice(&mut app, 750);
+        app.action("close").unwrap();
     }
 
     fn write_solid_prores_quicktime_mkv(

@@ -429,17 +429,24 @@ fn the_default_repeat_budget_comes_from_the_settings() {
     let source = work.join("sound.wav");
     wave_at(&source, 48_000 * 2);
 
-    let (ok, _, err) = run(
-        &work,
-        &["--settings-set".into(), "playback_loops.default_repeats=3".into()],
-    );
-    assert!(ok, "the setting writes: {err}");
+    for key in ["playback_loops.default_repeats", "playback_loops.mark_snap_ms"] {
+        let (ok, _, err) = run(
+            &work,
+            &["--settings-set".into(), format!("{key}={}", u64::MAX)],
+        );
+        assert!(ok, "the setting writes: {err}");
+    }
+    let document: Value =
+        serde_json::from_slice(&fs::read(work.join("studio.json")).unwrap()).unwrap();
+    let saved =
+        disc_library::settings_registry::SettingsRegistry::from_json_value(&document).unwrap();
+    assert_eq!(saved.get_u64("playback_loops.mark_snap_ms").unwrap(), u64::MAX);
 
     let receipt = loops_call(
         &work,
         json!({"action":"set","source":source,"start_ms":100,"end_ms":800}),
     );
-    assert_eq!(receipt["repeats"], 3, "the saved budget carries to a new loop");
+    assert_eq!(receipt["repeats"], u64::MAX, "the saved budget carries to a new loop");
 
     let explicit = loops_call(
         &work,
@@ -463,6 +470,36 @@ fn the_default_repeat_budget_comes_from_the_settings() {
 }
 
 #[test]
+fn long_names_and_large_repeat_counts_round_trip() {
+    let work = work_dir("large-values");
+    let source = work.join("sound.wav");
+    wave_at(&source, 48_000);
+    let name = "段落 ".repeat(100);
+    let saved = loops_call(
+        &work,
+        json!({"action":"set","source":source,"name":name,
+        "start_ms":0,"end_ms":1_000,"repeats":u64::MAX}),
+    );
+    assert_eq!(saved["name"], name.trim());
+    let listed = loops_call(&work, json!({"action":"list","source":source}));
+    assert_eq!(listed["loops"][0]["name"], name.trim());
+    assert_eq!(listed["loops"][0]["repeats"], u64::MAX);
+    let err = refuse(
+        &work,
+        json!({"action":"set","source":source,"name":name,"start_ms":0,"end_ms":1_001}),
+    );
+    assert!(err.contains("past the end of the media"), "{err}");
+
+    // Replacing the source with a shorter recording invalidates the old end.
+    wave_at(&source, 24_000);
+    let err = refuse(&work, json!({"action":"activate","source":source,"name":name}));
+    assert!(err.contains("past the end of the media"), "{err}");
+    let listed = loops_call(&work, json!({"action":"list"}));
+    assert_eq!(listed["loops"][0]["active"], false);
+    assert_eq!(listed["loops"][0]["end_ms"], 1_000);
+}
+
+#[test]
 fn span_refusals_name_what_is_wrong() {
     let work = work_dir("span-refusals");
     let source = work.join("sound.wav");
@@ -482,9 +519,9 @@ fn span_refusals_name_what_is_wrong() {
 
     let err = refuse(
         &work,
-        json!({"action":"set","source":source,"start_ms":100,"end_ms":500,"repeats":1000001}),
+        json!({"action":"set","source":source,"start_ms":100,"end_ms":500,"repeats":-1}),
     );
-    assert!(err.contains("must not exceed"), "{err}");
+    assert!(err.contains("repeats"), "{err}");
 
     let err = refuse(&work, json!({"action":"set","start_ms":100,"end_ms":500}));
     assert!(err.contains("source is required"), "{err}");
@@ -501,12 +538,20 @@ fn span_refusals_name_what_is_wrong() {
     // A span the media cannot hold is turned away by the length the probe
     // reads, on a movie whose length is known.
     let fixture = movie(&work);
+    let saved = loops_call(
+        &work,
+        json!({"action":"set","source":fixture.source,"name":"to end",
+        "start_ms":fixture.start_ms,"end_ms":fixture.duration_ms}),
+    );
+    assert_eq!(saved["end_ms"], fixture.duration_ms);
     let err = refuse(
         &work,
-        json!({"action":"set","source":fixture.source,
-        "start_ms":fixture.start_ms,"end_ms":fixture.duration_ms + 500}),
+        json!({"action":"set","source":fixture.source,"name":"to end",
+        "start_ms":fixture.start_ms,"end_ms":fixture.duration_ms + 1}),
     );
     assert!(err.contains("past the end of the media"), "{err}");
+    let listed = loops_call(&work, json!({"action":"list"}));
+    assert_eq!(listed["loops"][0]["end_ms"], fixture.duration_ms);
 }
 
 #[test]
@@ -615,11 +660,11 @@ fn the_loop_operations_answer_over_rpc() {
         &key,
         "playback_loops",
         json!({"action":"set","source":fixture.source,"name":"rpc",
-        "start_ms":fixture.start_ms,"end_ms":fixture.end_ms,"repeats":4}),
+        "start_ms":fixture.start_ms,"end_ms":fixture.duration_ms,"repeats":1_000_001}),
     );
     assert_eq!(receipt["action"], "set");
     assert_eq!(receipt["name"], "rpc");
-    assert_eq!(receipt["repeats"], 4);
+    assert_eq!(receipt["repeats"], 1_000_001);
 
     let listed = tool_call(port, &key, "playback_loops", json!({"action":"list"}));
     assert_eq!(listed["count"], 1);
@@ -638,7 +683,26 @@ fn the_loop_operations_answer_over_rpc() {
         text.contains("before the loop end"),
         "the refusal names the flat span: {text}"
     );
+    let reply = rpc_reply(
+        port,
+        &key,
+        "tools/call",
+        json!({"name":"playback_loops","arguments":{"action":"set",
+        "source":fixture.source,"name":"rpc",
+        "start_ms":fixture.start_ms,"end_ms":fixture.duration_ms + 1}}),
+    );
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply.to_string().contains("past the end of the media"), "{reply}");
 
     let still = tool_call(port, &key, "playback_loops", json!({"action":"list"}));
     assert_eq!(still["count"], 1, "the server survives the refusal");
+    assert_eq!(still["loops"][0]["end_ms"], fixture.duration_ms);
+    assert_eq!(still["loops"][0]["repeats"], 1_000_001);
+    let status = tool_call(
+        port,
+        &key,
+        "watch_state",
+        json!({"action":"status","source":fixture.source}),
+    );
+    assert_eq!(status["item"]["duration_ms"], fixture.duration_ms);
 }
