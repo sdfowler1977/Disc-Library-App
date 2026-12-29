@@ -368,12 +368,6 @@ fn config_of(input: &Value) -> R<Config> {
             .map_err(|_| format!("workers carries {value}, which exceeds host addressable range"))?,
         None => 0,
     };
-    if config.workers > 4_096 {
-        return Err(format!(
-            "workers carries {}, which is outside 0..=4096",
-            config.workers
-        ));
-    }
     if let Some(raw) = text_of(input, "resource_mode")? {
         config.resource_mode = Some(match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => {
@@ -1865,7 +1859,6 @@ mod tests {
         assert!(config_of(&json!({ "min_gap_ms": 0 })).is_err());
         assert!(config_of(&json!({ "min_gap_ms": 20_000 })).is_err());
         assert!(config_of(&json!({ "frame_ms": 4 })).is_err());
-        assert!(config_of(&json!({ "workers": 5_000 })).is_err());
         assert!(config_of(&json!({ "segment_gap_ms": 0.5 })).is_err());
         assert!(config_of(&json!({ "speech_margin_db": 61.0 })).is_err());
         assert!(config_of(&json!({ "source_fps": 0.0 })).is_err());

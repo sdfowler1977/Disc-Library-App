@@ -16,6 +16,11 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "watch_state" => {
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -145,6 +150,83 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "jpeg_xl_sequence_export" => {
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            // Zero follows the source depth.
+            props["name"]["description"] =
+                json!("Filename pattern inside the output directory without path separators or traversal");
+            props["bit_depth"] = json!({
+                "type": ["integer", "string"],
+                "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
+            });
+            props["color_profile"] = json!({
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "srgb",
+                    "bt709",
+                    "display_p3",
+                    "p3_pq",
+                    "bt2020_sdr",
+                    "bt2020_pq",
+                    "bt2020_hlg",
+                    "linear_srgb",
+                    "linear_bt2020"
+                ]
+            });
+            props["icc_profile"] = json!({
+                "type": "string",
+                "description": "Optional path to an ICC profile file (.icc/.icm) to embed into each exported JPEG XL frame"
+            });
+            props["intensity_target"] = json!({
+                "type": "number",
+                "minimum": 0,
+                "maximum": 65504,
+                "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
+            });
+            props["encoding_mode"] = json!({
+                "type": "string",
+                "enum": ["auto", "modular", "vardct"],
+                "description": "JPEG XL coding mode (auto selects modular for lossless and vardct for lossy quality)"
+            });
+            props["progressive"] = json!({
+                "type": "boolean",
+                "description": "Enable progressive coding (multi-pass spectral in VarDCT, Haar Squeeze pyramid in Modular)"
+            });
+            props["passes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 11,
+                "description": "Progressive pass count (0 = automatic, 1..=11 per ISO/IEC 18181-1)"
+            });
+            props["max_icc_profile_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum ICC profile size in bytes (default 67108864; 0 = uncapped; automatically uncapped in YOLO mode)"
+            });
+            props["memory_budget_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional resident memory budget override in bytes (0 = follow active Standard/Performance/YOLO budget policy)"
+            });
+            props["accelerator"] = json!({
+                "type": "string",
+                "enum": ["auto", "gpu", "simd", "cpu"],
+                "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
+            });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["read_cache_frames"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"
+            });
+            props["overwrite"] = json!({
+                "type": "boolean",
+                "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
+            });
+            props["yolo"] = json!({"type":"boolean"});
+        }
         "halftone_print" => {
             props["cell_size"] = json!({"type":"integer","minimum":1});
             props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
@@ -157,6 +239,21 @@ fn properties(name: &str, props: &mut Value) {
             for key in ["ink", "paper"] {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
+        }
+        "watercolor_effect" => {
+            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["palette_detail"] = json!({
+                "type":"integer",
+                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+            });
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
         }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
@@ -206,6 +303,20 @@ fn properties(name: &str, props: &mut Value) {
             props["read_cache_frames"] = uint.clone();
             props["memory_budget_mb"] = uint.clone();
             props["folder"] = text.clone();
+        }
+        "sgi_rgb_sequence" => {
+            props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+            props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+            props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+            props["resource_mode"] =
+                json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+            props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+            props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["frame_step"] = json!({"type":"integer","minimum":1});
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
@@ -293,6 +404,10 @@ fn properties(name: &str, props: &mut Value) {
             );
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
+        }
+        "rolling_shutter" => {
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
         }
         "tiff_sequence_export" => {
             // A panel choice control answers with text and the command line
@@ -383,7 +498,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "motion_graphics" {
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
         let defs = props["template"]
             .as_object_mut()
             .unwrap()
