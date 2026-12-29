@@ -624,13 +624,6 @@ fn text_field<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str, 
         .ok_or_else(|| format!("The {key} field is required"))
 }
 
-fn mode_field(fields: &Map<String, Value>) -> Result<Mode, String> {
-    match fields.get("mode").and_then(Value::as_str) {
-        Some(text) => Mode::parse(text),
-        None => Ok(Mode::Sequential),
-    }
-}
-
 fn seed_field(fields: &Map<String, Value>) -> Result<Option<u64>, String> {
     match fields.get("seed") {
         None => Ok(None),
