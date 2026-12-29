@@ -1813,6 +1813,7 @@ mod tests {
 
     #[test]
     fn per_frame_metadata_and_writer_durations_are_accounted_and_released() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let count = 1024usize;
         let scope_dur = "timecode_slate:test_durations";
         let scope_ord = "timecode_slate:test_order";
