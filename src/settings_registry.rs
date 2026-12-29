@@ -6108,6 +6108,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
+    (
+        "face_recovery",
+        "Local facial detail recovery for photos and video (action, source, output, strength, denoise, deblock, deblur, skin_preserve, blend_feather, detection_threshold, min_face_size, max_faces, temporal_smoothing, selected_regions, preview_mode, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (

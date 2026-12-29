@@ -158,6 +158,30 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "face_recovery" => {
+            for key in [
+                "strength",
+                "denoise",
+                "deblock",
+                "deblur",
+                "skin_preserve",
+                "temporal_smoothing",
+            ] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            props["blend_feather"] = json!({"type":"number","minimum":0,"maximum":0.5});
+            props["detection_threshold"] = json!({"type":"number","minimum":0.05,"maximum":0.95});
+            props["min_face_size"] = json!({"type":"integer","minimum":8});
+            props["max_faces"] = json!({"type":"integer","minimum":0});
+            props["selected_regions"] = json!({
+                "anyOf": [
+                    {"type":"string","minLength":0},
+                    {"type":"array","items":{"type":"integer","minimum":1}}
+                ]
+            });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
@@ -650,6 +674,52 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn face_recovery_contract_has_no_artificial_caps_and_accepts_inspect_and_regions() {
+        let entry = direct("face_recovery", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for uncapped in ["workers", "min_face_size", "max_faces"] {
+            assert!(
+                props[uncapped].get("maximum").is_none(),
+                "face_recovery.{uncapped} must not carry an artificial maximum: {}",
+                props[uncapped]
+            );
+        }
+        check(
+            "face_recovery",
+            &json!({
+                "action": "inspect",
+                "source": "in.png",
+                "min_face_size": 128,
+                "max_faces": 100,
+                "workers": 96,
+                "selected_regions": [1, 2],
+            }),
+            false,
+        )
+        .expect("contract accepts inspect without output, array selected_regions, and workers > 64");
+        check(
+            "face_recovery",
+            &json!({
+                "action": "recover",
+                "source": "in.png",
+                "output": "out.png",
+                "selected_regions": "1,box:10,20,64,76",
+            }),
+            false,
+        )
+        .expect("contract accepts text selected_regions");
+        assert!(
+            check(
+                "face_recovery",
+                &json!({"source": "in.png", "min_face_size": 4}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse min_face_size < 8"
         );
     }
 }

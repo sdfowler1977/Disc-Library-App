@@ -1873,6 +1873,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "face_recovery" => {
+            crate::face_recovery::validate_request_object(fields)?;
+        }
         "audials_autotag" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -7901,6 +7904,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "face_recovery" {
+        crate::face_recovery::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -8460,6 +8466,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "premiere_ingest"
             | "bmp_sequence"
             | "halftone_print"
+            | "face_recovery"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -9776,6 +9783,10 @@ fn run_operation_inner(
         | "chroma_key" | "halftone_print" => {
             picture::operation(name, &x)
         }
+        "face_recovery" => {
+            register_scope_codecs();
+            picture::operation(name, &x)
+        }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
@@ -10105,6 +10116,14 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Render the first frame and detected face regions for the live preview of the
+/// face recovery operation panel.
+pub(crate) fn face_recovery_preview(input: &Value) -> R<crate::face_recovery::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::face_recovery::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {

@@ -77,6 +77,7 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type HalftoneFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type FaceRecoveryFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -113,6 +114,27 @@ fn halftone_frame_for_canvas(
         rgba: preview.rgba,
         _preview_lease: Some(preview._lease),
     })
+}
+fn face_recovery_frame_for_canvas(
+    preview: crate::face_recovery::Preview,
+) -> Result<(FaceRecoveryFrame, Vec<crate::face_recovery::DetectedFace>), String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok((
+        MenuFrame {
+            width: preview.width,
+            height: preview.height,
+            rgba: preview.rgba,
+            _preview_lease: Some(preview._lease),
+        },
+        preview.regions,
+    ))
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
     if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
@@ -6440,6 +6462,94 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Format a face recovery operation receipt as readable summary lines.
+fn format_face_recovery_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("face_recovery") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let action = report["action"].as_str().unwrap_or("recover");
+    let strength = report["strength"].as_f64().unwrap_or(0.0);
+    let frames = report["frames_processed"].as_u64().unwrap_or(0);
+    let frames_with_faces = report["frames_with_faces"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Face recovery  ·  {action}  ·  strength {:.0}%  ·  {frames} frame(s)",
+            strength * 100.0
+        ),
+    );
+    let faces_detected = report["faces_detected"].as_u64().unwrap_or(0);
+    let faces_recovered = report["faces_recovered_total"].as_u64().unwrap_or(0);
+    let tracks = report["unique_tracks"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Regions  ·  {faces_detected} detected  ·  {faces_recovered} recovered  ·  {tracks} track(s)  ·  {frames_with_faces}/{frames} frames"
+        ),
+    );
+    let selected = report["selected_regions"].as_str().unwrap_or("");
+    let sel_label = if selected.is_empty() { "all detected" } else { selected };
+    push_wrapped(&mut lines, format!("Selection  ·  {sel_label}  ·  identity stored: no"));
+    if let Some(regions) = report["regions"].as_array() {
+        for r in regions.iter().take(4) {
+            let rid = r["region_id"].as_u64().unwrap_or(0);
+            let tid = r["track_id"].as_u64().unwrap_or(0);
+            let b = &r["bounds"];
+            let x = b["x"].as_u64().unwrap_or(0);
+            let y = b["y"].as_u64().unwrap_or(0);
+            let bw = b["width"].as_u64().unwrap_or(0);
+            let bh = b["height"].as_u64().unwrap_or(0);
+            let conf = r["confidence"].as_f64().unwrap_or(0.0);
+            let active = if r["selected"].as_bool().unwrap_or(false) { "selected" } else { "skipped" };
+            push_wrapped(
+                &mut lines,
+                format!("Region {rid} (track {tid})  ·  {x},{y} {bw}x{bh}  ·  {:.0}%  ·  {active}", conf * 100.0),
+            );
+        }
+    }
+    if let Some(m) = report.get("metrics").filter(|v| v.is_object()) {
+        let nb = m["noise_before"].as_f64().unwrap_or(0.0);
+        let na = m["noise_after"].as_f64().unwrap_or(0.0);
+        let bb = m["blockiness_before"].as_f64().unwrap_or(0.0);
+        let ba = m["blockiness_after"].as_f64().unwrap_or(0.0);
+        let sb = m["sharpness_before"].as_f64().unwrap_or(0.0);
+        let sa = m["sharpness_after"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Quality  ·  noise {nb:.4}->{na:.4}  ·  blockiness {bb:.4}->{ba:.4}  ·  sharpness {sb:.4}->{sa:.4}"
+            ),
+        );
+    }
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected_backend = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let class = exec["device_class"].as_str().unwrap_or("cpu");
+        let precision = exec["precision"].as_str().unwrap_or("");
+        if let Some(reason) = exec["fallback"]["reason"].as_str() {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected_backend} ({class}, {precision})  ·  fallback: {reason}"),
+            );
+        } else {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected_backend} ({class}, {precision})"),
+            );
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10202,6 +10312,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "face_recovery" {
+            let lines = format_face_recovery_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Faces"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -10509,6 +10625,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "face_recovery"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11063,6 +11180,14 @@ struct OperationPanel {
     halftone_preview_key: String,
     halftone_preview_pending: String,
     halftone_preview_error: String,
+    face_recovery_frame: Option<FaceRecoveryFrame>,
+    face_recovery_regions: Vec<crate::face_recovery::DetectedFace>,
+    face_recovery_view: bool,
+    face_recovery_preview_rx:
+        Option<Receiver<Result<(FaceRecoveryFrame, Vec<crate::face_recovery::DetectedFace>), String>>>,
+    face_recovery_preview_key: String,
+    face_recovery_preview_pending: String,
+    face_recovery_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11164,6 +11289,13 @@ impl Default for OperationPanel {
             halftone_preview_key: String::new(),
             halftone_preview_pending: String::new(),
             halftone_preview_error: String::new(),
+            face_recovery_frame: None,
+            face_recovery_regions: Vec::new(),
+            face_recovery_view: false,
+            face_recovery_preview_rx: None,
+            face_recovery_preview_key: String::new(),
+            face_recovery_preview_pending: String::new(),
+            face_recovery_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -13761,6 +13893,40 @@ impl App {
         if key == "op:halftone-close" || key == "op:halftone-view" {
             self.operation.halftone_view =
                 key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:face-recovery-close" || key == "op:face-recovery-view" {
+            self.operation.face_recovery_view =
+                key == "op:face-recovery-view" && self.operation.face_recovery_frame.is_some();
+            return Ok(());
+        }
+        if let Some(mode) = key.strip_prefix("op:face-recovery-mode:") {
+            crate::face_recovery::PreviewMode::parse(mode)?;
+            self.operation
+                .fields
+                .insert("preview_mode".into(), mode.to_owned());
+            return Ok(());
+        }
+        if key == "op:face-recovery-region:all" {
+            self.operation.fields.insert("selected_regions".into(), String::new());
+            return Ok(());
+        }
+        if let Some(id_str) = key.strip_prefix("op:face-recovery-region:") {
+            let id: u32 = id_str.parse().map_err(|_| "Invalid face region ID")?;
+            let current = self.operation.field("selected_regions");
+            let mut sel = crate::face_recovery::RegionSelection::parse_str(current)
+                .unwrap_or_default();
+            if sel.is_all() {
+                sel.ids.push(id);
+            } else if sel.ids.contains(&id) {
+                sel.ids.retain(|&x| x != id);
+            } else {
+                sel.ids.push(id);
+                sel.ids.sort_unstable();
+            }
+            self.operation
+                .fields
+                .insert("selected_regions".into(), sel.format_text());
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -16428,6 +16594,72 @@ impl App {
             self.operation.halftone_frame = None;
             self.operation.halftone_view = false;
         }
+        if let Some(rx) = &self.operation.face_recovery_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.face_recovery_preview_rx = None;
+                if self.operation.face_recovery_preview_key
+                    == self.operation.face_recovery_preview_pending
+                {
+                    match result {
+                        Ok((frame, regions)) => {
+                            self.operation.face_recovery_frame = Some(frame);
+                            self.operation.face_recovery_regions = regions;
+                            self.operation.face_recovery_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.face_recovery_frame = None;
+                            self.operation.face_recovery_regions.clear();
+                            self.operation.face_recovery_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.face_recovery_preview_key.clear();
+                }
+            }
+        }
+        let face_request = (self.operation.kind == "face_recovery")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = face_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.face_recovery_preview_pending {
+                self.operation.face_recovery_preview_error.clear();
+                self.operation.face_recovery_preview_pending = key.clone();
+            }
+            if self.operation.face_recovery_preview_rx.is_none()
+                && key != self.operation.face_recovery_preview_key
+            {
+                self.operation.face_recovery_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::face_recovery_preview(&value)
+                        .and_then(face_recovery_frame_for_canvas);
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.face_recovery_preview_rx = Some(rx),
+                    Err(e) => self.operation.face_recovery_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.face_recovery_preview_pending.clear();
+            self.operation.face_recovery_preview_key.clear();
+            self.operation.face_recovery_preview_error.clear();
+            self.operation.face_recovery_frame = None;
+            self.operation.face_recovery_regions.clear();
+            self.operation.face_recovery_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -16823,6 +17055,84 @@ impl App {
                 c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.face_recovery_view && self.operation.kind == "face_recovery" {
+            if self.operation.face_recovery_frame.is_some() {
+                let count = self.operation.face_recovery_regions.len();
+                let title = format!("Face recovery preview · {count} region(s) detected");
+                c.txt(x + 24, 107, width - 200, &title, 22, true, WHITE);
+                if let Some(frame) = &self.operation.face_recovery_frame {
+                    draw_color_frame(c, frame, x + 24, 192, width - 48, h - 296);
+                }
+                let cur_mode = {
+                    let m = self.operation.field("preview_mode");
+                    if m.is_empty() { "recovered".to_owned() } else { m.to_owned() }
+                };
+                let sel = crate::face_recovery::RegionSelection::parse_str(
+                    self.operation.field("selected_regions"),
+                )
+                .unwrap_or_default();
+                let region_buttons: Vec<(u32, u32)> = self
+                    .operation
+                    .face_recovery_regions
+                    .iter()
+                    .take(6)
+                    .map(|r| (r.region_id, r.track_id))
+                    .collect();
+
+                self.btn(c, x + width - 140, 102, 116, 38, "op:face-recovery-close", "Back", 0);
+                // Preview mode segmented controls
+                for (idx, (m_key, m_label)) in [
+                    ("recovered", "Recovered"),
+                    ("regions", "Regions"),
+                    ("split", "Split"),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let action = format!("op:face-recovery-mode:{m_key}");
+                    self.btn(
+                        c,
+                        x + 24 + idx as i32 * 116,
+                        148,
+                        108,
+                        32,
+                        &action,
+                        m_label,
+                        if cur_mode == *m_key { 1 } else { 0 },
+                    );
+                }
+                // Interactive detected region selection pills
+                let mut rx_btn = x + 392;
+                self.btn(
+                    c,
+                    rx_btn,
+                    148,
+                    72,
+                    32,
+                    "op:face-recovery-region:all",
+                    "All",
+                    if sel.is_all() { 1 } else { 0 },
+                );
+                rx_btn += 80;
+                for (region_id, track_id) in region_buttons {
+                    let action = format!("op:face-recovery-region:{region_id}");
+                    let label = format!("Face {region_id}");
+                    let active = !sel.is_all() && sel.selects_detected(region_id, track_id);
+                    self.btn(
+                        c,
+                        rx_btn,
+                        148,
+                        86,
+                        32,
+                        &action,
+                        &label,
+                        if active { 1 } else { 0 },
+                    );
+                    rx_btn += 94;
+                }
                 return;
             }
         }
@@ -18296,6 +18606,20 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "face_recovery" {
+            let label = if self.operation.face_recovery_preview_rx.is_some() { "Detecting faces…" }
+                else if self.operation.face_recovery_frame.is_some() { "Inspect faces" }
+                else { "Preview unavailable" };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.face_recovery_frame.is_some() { "op:face-recovery-view" } else { "" },
+                label,
+                0,
+            );
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -18573,6 +18897,9 @@ impl App {
             }
             if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "face_recovery" && !self.operation.face_recovery_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.face_recovery_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -30062,6 +30389,182 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn the_face_recovery_panel_previews_selects_regions_and_reads_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("face-recovery-panel");
+        let source = data.path.join("portrait.ppm");
+        let output = data.path.join("recovered.ppm");
+
+        // Build a real 160x160 P6 PPM containing a synthetic human face on a blue studio backdrop.
+        let (w, h) = (160usize, 160usize);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                let mut r = 46u8;
+                let mut g = 72u8;
+                let mut b = 116u8;
+                let nx = (x as f64 + 0.5 - 80.0) / 36.0;
+                let ny = (y as f64 + 0.5 - 80.0) / 43.0;
+                let r2 = nx * nx + ny * ny;
+                if nx * nx + ((ny + 0.35) / 0.85).powi(2) < 1.02 && ny < -0.15 {
+                    r = 34; g = 26; b = 22;
+                }
+                if r2 <= 1.0 {
+                    let shade = 0.68 + 0.32 * (1.0 - r2).sqrt();
+                    let mut col = [0.82 * shade, 0.62 * shade, 0.50 * shade];
+                    for brow_x in [-0.40, 0.40] {
+                        let d2 = ((nx - brow_x) / 0.23).powi(2) + ((ny + 0.36) / 0.065).powi(2);
+                        if d2 < 1.0 {
+                            let k = 1.0 - d2;
+                            col = [col[0] * (1.0 - 0.7 * k) + 0.1 * k, col[1] * (1.0 - 0.7 * k) + 0.08 * k, col[2] * (1.0 - 0.7 * k) + 0.06 * k];
+                        }
+                    }
+                    for eye_x in [-0.38, 0.38] {
+                        let socket = ((nx - eye_x) / 0.21).powi(2) + ((ny + 0.18) / 0.12).powi(2);
+                        if socket < 1.0 {
+                            let s = 1.0 - (1.0 - socket) * 0.45;
+                            col = [col[0] * s, col[1] * s, col[2] * s];
+                        }
+                        let sclera = ((nx - eye_x) / 0.16).powi(2) + ((ny + 0.17) / 0.075).powi(2);
+                        if sclera < 1.0 {
+                            col = [0.88, 0.87, 0.86];
+                            if ((nx - eye_x) / 0.085).powi(2) + ((ny + 0.17) / 0.068).powi(2) < 1.0 {
+                                col = [0.15, 0.12, 0.10];
+                            }
+                        }
+                    }
+                    let lips = (nx / 0.34).powi(2) + ((ny - 0.46) / 0.105).powi(2);
+                    if lips < 1.0 {
+                        let k = 1.0 - lips;
+                        col = [col[0] * (1.0 - 0.55 * k) + 0.52 * k, col[1] * (1.0 - 0.65 * k) + 0.20 * k, col[2] * (1.0 - 0.65 * k) + 0.20 * k];
+                    }
+                    // Add deterministic noise so recovery modifies face pixels measurably.
+                    let noise = (((x * 37 + y * 17) % 29) as f64 - 14.0) / 255.0;
+                    r = ((col[0] + noise) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    g = ((col[1] + noise) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    b = ((col[2] + noise) * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                ppm.extend_from_slice(&[r, g, b]);
+            }
+        }
+        fs::write(&source, &ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:face_recovery").unwrap();
+        app.draw(&mut canvas);
+
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:action:recover",
+            "op:action:inspect",
+            "op:field:source",
+            "op:field:output",
+            "op:field:strength",
+            "op:field:denoise",
+            "op:field:deblock",
+            "op:field:deblur",
+            "op:field:skin_preserve",
+            "op:field:blend_feather",
+            "op:field:detection_threshold",
+            "op:field:min_face_size",
+            "op:field:max_faces",
+            "op:field:temporal_smoothing",
+            "op:field:selected_regions",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+            "op:choice:preview_mode:recovered",
+            "op:choice:preview_mode:regions",
+            "op:choice:preview_mode:split",
+            "op:choice:accelerator:auto",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the face_recovery panel does not expose {action}"
+            );
+        }
+
+        // Settings defaults validation accepts valid defaults and refuses bad ones.
+        app.action(r##"cfg:set:face_recovery:{"strength":0.75,"denoise":0.6,"workers":2}"##)
+            .expect("valid face_recovery defaults must save");
+        for bad in [
+            r##"cfg:set:face_recovery:{"strength":1.5}"##,
+            r##"cfg:set:face_recovery:{"source":"x.ppm"}"##,
+            r##"cfg:set:face_recovery:{"unknown":true}"##,
+        ] {
+            assert!(
+                app.action(bad).is_err(),
+                "settings tab must refuse invalid face_recovery default: {bad}"
+            );
+        }
+
+        // Source triggers live preview with detected face region.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.face_recovery_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            app.operation.face_recovery_frame.is_some(),
+            "live face preview failed: {}",
+            app.operation.face_recovery_preview_error
+        );
+        assert!(
+            !app.operation.face_recovery_regions.is_empty(),
+            "live face preview must detect the face region"
+        );
+
+        // Open interactive inspector overlay, switch modes, toggle region 1 and All, and close.
+        app.action("op:face-recovery-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:face-recovery-close"));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:face-recovery-region:1"));
+        app.action("op:face-recovery-mode:regions").unwrap();
+        assert_eq!(app.operation.field("preview_mode"), "regions");
+        app.action("op:face-recovery-region:1").unwrap();
+        assert_eq!(app.operation.field("selected_regions"), "1");
+        app.action("op:face-recovery-region:all").unwrap();
+        assert_eq!(app.operation.field("selected_regions"), "");
+        app.action("op:face-recovery-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.face_recovery_view);
+
+        // Execute recovery and verify output file + readable receipt lines.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "face_recovery did not finish");
+        assert!(output.is_file(), "face_recovery wrote no output picture");
+        let (lines, title) = operation_result_lines(
+            "face_recovery",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("face_recovery receipt formats readable lines");
+        assert_eq!(title, "Faces");
+        assert!(lines[0].starts_with("Face recovery"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Regions")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("identity stored: no")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");
     }
 
     #[test]

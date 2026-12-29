@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4ac8818b979691af262d5d35a24c51fd74d0a2f979ce13f52e32d7bb34663857",
+  "content_digest": "sha256:86d2817228f7a40aca4956d9009a961baf2ff6ff08dac22324466bcbd413bc76",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -194,6 +194,32 @@
         "ink:text",
         "paper:text",
         "black_generation:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "face_recovery": {
+      "label": "Face recovery",
+      "actions": [
+        "recover",
+        "inspect"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "strength:float",
+        "denoise:float",
+        "deblock:float",
+        "deblur:float",
+        "skin_preserve:float",
+        "blend_feather:float",
+        "detection_threshold:float",
+        "min_face_size:uint",
+        "max_faces:uint",
+        "temporal_smoothing:float",
+        "selected_regions:text",
+        "preview_mode:choice:recovered|regions|split",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
