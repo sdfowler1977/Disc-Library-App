@@ -5455,6 +5455,14 @@ mod ui_tests {
             app.action(&format!("capmode:{mode}")).unwrap();
             let mut canvas = Canvas::new(1920, 1080);
             app.draw(&mut canvas);
+            if mode == "standard" {
+                let mut bottom = 0;
+                for action in ["capautorec", "auto", "eject", "cap_src_mgr_open"] {
+                    let hit = app.hits.iter().find(|hit| hit.action == action).unwrap();
+                    assert!(hit.y >= bottom, "{action} overlaps the previous row during capture");
+                    bottom = hit.y + hit.h;
+                }
+            }
             if let Ok(dir) = std::env::var("DISC_TEST_CAPTURE_PERFORMANCE_IMAGES") {
                 canvas.save_snapshot(&format!("{dir}/capture-{mode}.png"), "Capture performance");
             }
