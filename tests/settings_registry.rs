@@ -2715,3 +2715,91 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
         }
     }
 }
+
+#[test]
+fn custom_capture_profiles_settings_and_operation_register_and_validate() {
+    let mut registry = SettingsRegistry::new();
+
+    // Operation descriptor is registered in both Standard and Professional modes.
+    let op_desc = registry
+        .descriptor("custom_capture_profiles")
+        .expect("custom_capture_profiles operation is registered");
+    assert!(op_desc.visible_modes.contains(&Mode::Standard));
+    assert!(op_desc.visible_modes.contains(&Mode::Professional));
+
+    // Active profile keys and builder defaults exist with expected defaults and categories.
+    for key in [
+        "capture.active_profile",
+        "capture.basic_profile",
+        "capture.studio_profile",
+        "capture.stream_profile",
+        "custom_capture_profiles.directory",
+    ] {
+        assert_eq!(registry.get_text(key).unwrap(), "");
+        assert_eq!(settings_registry::setting_category(key), "broadcast_output");
+    }
+    assert_eq!(
+        registry.get_text("custom_capture_profiles.default_target").unwrap(),
+        "studio"
+    );
+    assert_eq!(
+        registry.get_text("custom_capture_profiles.default_container").unwrap(),
+        "mp4"
+    );
+    assert_eq!(
+        registry.get_text("custom_capture_profiles.default_video_codec").unwrap(),
+        "h264"
+    );
+    assert_eq!(
+        registry.get_text("custom_capture_profiles.default_audio_codec").unwrap(),
+        "aac"
+    );
+    assert_eq!(
+        registry.get_text("custom_capture_profiles.default_scaling_filter").unwrap(),
+        "lanczos"
+    );
+
+    // Valid overrides persist and round-trip through JSON.
+    registry
+        .set_user("capture.studio_profile", SettingValue::Text("Broadcast-HD".into()))
+        .unwrap();
+    registry
+        .set_user("custom_capture_profiles.default_target", SettingValue::Text("streaming".into()))
+        .unwrap();
+    registry
+        .set_user("custom_capture_profiles.default_container", SettingValue::Text("mkv".into()))
+        .unwrap();
+    registry
+        .set_user("custom_capture_profiles.default_video_codec", SettingValue::Text("hevc".into()))
+        .unwrap();
+    registry
+        .set_user("custom_capture_profiles.default_audio_codec", SettingValue::Text("flac".into()))
+        .unwrap();
+    registry
+        .set_user("custom_capture_profiles.default_scaling_filter", SettingValue::Text("bicubic".into()))
+        .unwrap();
+
+    // Invalid choices are refused without disturbing stored values.
+    assert!(registry
+        .set_user("custom_capture_profiles.default_target", SettingValue::Text("invalid".into()))
+        .is_err());
+    assert!(registry
+        .set_user("custom_capture_profiles.default_container", SettingValue::Text("avi".into()))
+        .is_err());
+    assert!(registry
+        .set_user("custom_capture_profiles.default_audio_codec", SettingValue::Text("wma".into()))
+        .is_err());
+    assert!(registry
+        .set_user("custom_capture_profiles.default_scaling_filter", SettingValue::Text("nearest".into()))
+        .is_err());
+
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(loaded.get_text("capture.studio_profile").unwrap(), "Broadcast-HD");
+    assert_eq!(loaded.get_text("custom_capture_profiles.default_target").unwrap(), "streaming");
+    assert_eq!(loaded.get_text("custom_capture_profiles.default_container").unwrap(), "mkv");
+    assert_eq!(loaded.get_text("custom_capture_profiles.default_video_codec").unwrap(), "hevc");
+    assert_eq!(loaded.get_text("custom_capture_profiles.default_audio_codec").unwrap(), "flac");
+    assert_eq!(loaded.get_text("custom_capture_profiles.default_scaling_filter").unwrap(), "bicubic");
+    assert!(registry.audit().is_empty());
+}

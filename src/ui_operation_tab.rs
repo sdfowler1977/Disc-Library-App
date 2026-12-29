@@ -5102,6 +5102,105 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the custom capture profiles panel shows after a run.
+fn format_custom_capture_profiles_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("list");
+    match action {
+        "list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            let builtins = response["delivery_profiles_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Custom capture profiles: {count} saved  ·  {builtins} built-in delivery profiles preserved"),
+            );
+            for prof in response["profiles"].as_array().into_iter().flatten() {
+                let name = prof["name"].as_str().unwrap_or("");
+                let container = prof["container"].as_str().unwrap_or("");
+                let vc = prof["video"]["codec"].as_str().unwrap_or("");
+                let ac = prof["audio"]["codec"].as_str().unwrap_or("");
+                let fps = prof["fps_text"].as_str().unwrap_or("");
+                let w = prof["video"]["width"].as_u64().unwrap_or(0);
+                let h = prof["video"]["height"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{name}  ·  {container} ({vc} + {ac})  ·  {w}x{h} @ {fps} fps"),
+                );
+            }
+        }
+        "show" | "create" | "update" | "duplicate" | "import" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let prof = &response["profile"];
+            let container = prof["container"].as_str().unwrap_or("");
+            let vc = prof["video"]["codec"].as_str().unwrap_or("");
+            let ac = prof["audio"]["codec"].as_str().unwrap_or("");
+            let fps = prof["fps_text"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Capture profile {name}: {action}  ·  {container} ({vc} + {ac})  ·  {fps} fps"),
+            );
+            if let Some(path) = response["path"].as_str().or_else(|| response["saved"].as_str()) {
+                push_wrapped(&mut lines, format!("File: {path}"));
+            }
+        }
+        "rename" => {
+            let from = response["from"].as_str().unwrap_or("");
+            let to = response["name"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Renamed capture profile {from} -> {to}"));
+        }
+        "delete" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let archived = response["archived"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Removed capture profile {name} (archived: {archived})"));
+        }
+        "export" => {
+            let name = response["name"].as_str().unwrap_or("");
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Exported capture profile {name} to {path} ({bytes} bytes)"));
+        }
+        "validate" => {
+            let target = response["target"].as_str().unwrap_or("all");
+            let name = response["profile"]["name"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Validated capture profile {name} for target {target}: compatible"));
+        }
+        "apply" => {
+            let name = response["profile"].as_str().unwrap_or("");
+            let target = response["target"].as_str().unwrap_or("studio");
+            let count = response["applied_settings"].as_object().map_or(0, |m| m.len());
+            push_wrapped(
+                &mut lines,
+                format!("Applied capture profile {name} to {target} ({count} settings updated)"),
+            );
+            if let Some(exec) = response["execution"].as_object() {
+                let out = exec.get("output").and_then(OperationValue::as_str).unwrap_or("");
+                let frames = exec.get("frames_encoded").and_then(OperationValue::as_u64).unwrap_or(0);
+                let bytes = exec.get("bytes").and_then(OperationValue::as_u64).unwrap_or(0);
+                push_wrapped(&mut lines, format!("Recorded {frames} frames to {out} ({bytes} bytes)"));
+            }
+        }
+        "record" => {
+            let name = response["profile"].as_str().unwrap_or("");
+            let target = response["target"].as_str().unwrap_or("studio");
+            let out = response["output"].as_str().unwrap_or("");
+            let frames = response["frames_encoded"].as_u64().unwrap_or(0);
+            let w = response["width"].as_u64().unwrap_or(0);
+            let h = response["height"].as_u64().unwrap_or(0);
+            let vc = response["video_codec"].as_str().unwrap_or("");
+            let ac = response["audio_codec"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Recorded {frames} frames with {name} ({target}): {w}x{h} {vc}+{ac} -> {out} ({bytes} bytes)"),
+            );
+        }
+        _ => {
+            push_wrapped(&mut lines, format!("Capture profiles action {action} completed"));
+        }
+    }
+    lines
+}
+
 /// The lines the surround upmix panel shows after a run.
 fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10717,6 +10816,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "custom_capture_profiles" {
+            let lines = format_custom_capture_profiles_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Profiles"));
+            }
+        }
         if kind == "target_quality_encoding" {
             return Some((format_target_quality_lines(resp), "QP"));
         }
@@ -10933,6 +11038,7 @@ fn operation_result_lines(
                 | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
+                | "custom_capture_profiles"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
@@ -12748,6 +12854,32 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "custom_capture_profiles" {
+            if let Ok(allowed) =
+                crate::custom_capture_profiles::allowed_fields_for_action(self.action)
+            {
+                let action = self.action;
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    if !allowed.contains(&key) {
+                        return false;
+                    }
+                    // Show a single unambiguous profile selector in the GUI:
+                    // `create` uses `name`; existing-profile actions use `profile`.
+                    if action == "create" && key == "profile" {
+                        return false;
+                    }
+                    if matches!(
+                        action,
+                        "show" | "update" | "duplicate" | "rename" | "delete" | "export" | "validate" | "apply" | "record"
+                    ) && key == "name"
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12888,6 +13020,7 @@ impl OperationPanel {
                 | "live_chapter_markers"
                 | "ad_breaks"
                 | "scene_collections"
+                | "custom_capture_profiles"
                 | "disc_mastering"
                 | "whep_studio"
                 | "universal_auto_capture"
@@ -14797,6 +14930,7 @@ impl App {
                 "streaming_outputs"
                     | "restore_presets"
                     | "scene_collections"
+                    | "custom_capture_profiles"
                     | "conversion_profiles"
                     | "desktop_audio_loopback"
             ) {
@@ -17131,6 +17265,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dds_sequence" {
                             format_dds_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "custom_capture_profiles" {
+                            format_custom_capture_profiles_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -17157,6 +17293,9 @@ impl App {
                     let _ = self.mcp.studio_reload_scenes();
                     let _ = self.reload_studio_settings_from_disk();
                     self.pro_collections_synced = None;
+                }
+                if self.operation.kind == "custom_capture_profiles" {
+                    let _ = self.reload_studio_settings_from_disk();
                 }
                 self.operation.progress_rx = None;
                 if let Some(rx_spec) = self.operation.spectral_rx.take() {
@@ -18064,6 +18203,18 @@ impl App {
                 ("scene_collections", "profiles_import") => "Imp prof",
                 ("scene_collections", "profiles_apply") => "Apply prof",
                 ("scene_collections", "profiles_switch") => "Switch prof",
+                ("custom_capture_profiles", "list") => "List",
+                ("custom_capture_profiles", "show") => "Show",
+                ("custom_capture_profiles", "create") => "Create",
+                ("custom_capture_profiles", "update") => "Update",
+                ("custom_capture_profiles", "duplicate") => "Duplicate",
+                ("custom_capture_profiles", "rename") => "Rename",
+                ("custom_capture_profiles", "delete") => "Delete",
+                ("custom_capture_profiles", "import") => "Import",
+                ("custom_capture_profiles", "export") => "Export",
+                ("custom_capture_profiles", "validate") => "Validate",
+                ("custom_capture_profiles", "apply") => "Apply",
+                ("custom_capture_profiles", "record") => "Record",
                 ("disc_mastering", "master_iso") => "ISO / UDF",
                 ("disc_mastering", "append_session") => "Add session",
                 ("disc_mastering", "author_dvd") => "DVD-Video",
@@ -35829,6 +35980,138 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn custom_capture_profiles_gui_scopes_fields_applies_and_records_real_media() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("custom-capture-profiles-gui");
+        let source = data.path.join("gui-source.mp4");
+        let output = data.path.join("gui-recorded.mp4");
+
+        // Author a real H.264 MP4 fixture with in-house encoders.
+        let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let mut cfg = crate::media_pipeline::h264::H264EncoderConfig::new(64, 48, 30, 1_500);
+        cfg.use_cabac = false;
+        let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+        let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+            &source,
+            64,
+            48,
+            30,
+            &crate::media_pipeline::types::MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for i in 0..4u64 {
+            let y = vec![(60 + i * 35) as u8; 64 * 48];
+            let uv = vec![128u8; 32 * 24];
+            let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, i * 33_333, i == 0);
+            writer
+                .write_video_sample(&frame.avcc_sample, frame.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        // Verify the operations widget declaration digest and custom_capture_profiles controls.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+        assert!(widget_doc["controls"]["custom_capture_profiles"].is_object());
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:custom_capture_profiles").unwrap();
+        app.draw(&mut canvas);
+
+        // 1. Create a custom capture profile via the GUI panel.
+        app.action("op:action:create").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:name"));
+        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:container:")));
+        app.action("op:choice:container:mp4").unwrap();
+        for (k, v) in [
+            ("name", "Studio-Test"),
+            ("video_codec", "h264"),
+            ("audio_codec", "aac"),
+            ("width", "96"),
+            ("height", "64"),
+            ("scaling_mode", "stretch"),
+            ("scaling_filter", "lanczos"),
+            ("fps_num", "30000"),
+            ("fps_den", "1001"),
+            ("bitrate_kbps", "2400"),
+        ] {
+            *app.operation.field_mut(k).unwrap() = v.to_owned();
+        }
+        execute(&mut app, &mut canvas);
+        let created = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(created["action"], "create");
+        assert_eq!(created["name"], "Studio-Test");
+
+        // 2. Scoped failure via GUI: incompatible VP8 in MP4 surfaces an error without breaking the panel.
+        for (k, v) in [
+            ("name", "Bad-VP8-MP4"),
+            ("container", "mp4"),
+            ("video_codec", "vp8"),
+        ] {
+            *app.operation.field_mut(k).unwrap() = v.to_owned();
+        }
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "expected scoped failure in GUI, got: {}",
+            app.operation.result
+        );
+
+        // 3. Apply & record on real media via the GUI panel.
+        app.action("op:action:apply").unwrap();
+        for (k, v) in [
+            ("profile", "Studio-Test"),
+            ("target", "basic"),
+            ("source", source.to_string_lossy().as_ref()),
+            ("output", output.to_string_lossy().as_ref()),
+        ] {
+            *app.operation.field_mut(k).unwrap() = v.to_owned();
+        }
+        execute(&mut app, &mut canvas);
+        let applied = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(applied["action"], "apply");
+        assert_eq!(applied["target"], "basic");
+        assert_eq!(applied["execution"]["frames_encoded"], 4);
+        assert_eq!(applied["execution"]["width"], 96);
+        assert_eq!(applied["execution"]["height"], 64);
+        assert!(output.is_file());
+
+        let (lines, label) = operation_result_lines("custom_capture_profiles", Some(applied), "")
+            .expect("custom_capture_profiles details format");
+        assert_eq!(label, "Profiles");
+        assert!(lines[0].contains("Studio-Test"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the panel must never render raw JSON: {lines:?}"
         );
     }
 }

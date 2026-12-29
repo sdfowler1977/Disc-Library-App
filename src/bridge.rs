@@ -9168,6 +9168,100 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "relink_search_folder": {"type": "string", "minLength": 1},
                     "replacements": {"type": "object"}
                 });
+            } else if name == "custom_capture_profiles" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::ALL_ACTIONS}),
+                );
+                for text_key in ["profile", "name", "new_name", "source", "output", "path", "directory"] {
+                    props.insert(text_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                for opt_text in ["from_builtin", "description", "endpoint"] {
+                    props.insert(opt_text.into(), json!({"type": "string"}));
+                }
+                props.insert(
+                    "target".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::TARGET_CHOICES}),
+                );
+                props.insert(
+                    "targets".into(),
+                    json!({
+                        "type": ["array", "string"],
+                        "items": {"type": "string", "enum": ["basic", "studio", "streaming"]}
+                    }),
+                );
+                props.insert(
+                    "container".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::CONTAINERS}),
+                );
+                props.insert(
+                    "video_codec".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::VIDEO_CODECS}),
+                );
+                props.insert(
+                    "audio_codec".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::AUDIO_CODECS}),
+                );
+                props.insert(
+                    "rate_control".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::RATE_CONTROLS}),
+                );
+                props.insert(
+                    "preset".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::ENCODER_PRESETS}),
+                );
+                props.insert(
+                    "bitstream_profile".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::BITSTREAM_PROFILES}),
+                );
+                props.insert(
+                    "scaling_mode".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::SCALING_MODES}),
+                );
+                props.insert(
+                    "scaling_filter".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::SCALING_FILTERS}),
+                );
+                props.insert(
+                    "fps_mode".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::FPS_MODES}),
+                );
+                props.insert(
+                    "frame_timing".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::FRAME_TIMINGS}),
+                );
+                props.insert(
+                    "stream_protocol".into(),
+                    json!({"type": "string", "enum": crate::custom_capture_profiles::STREAM_PROTOCOLS}),
+                );
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                for nonneg_key in [
+                    "bitrate_kbps",
+                    "max_bitrate_kbps",
+                    "keyframe_interval_sec",
+                    "width",
+                    "height",
+                    "audio_bitrate_kbps",
+                    "workers",
+                ] {
+                    props.insert(nonneg_key.into(), json!({"type": "integer", "minimum": 0}));
+                }
+                props.insert("quality".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+                props.insert("bframes".into(), json!({"type": "integer", "minimum": 0, "maximum": 8}));
+                props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("audio_sample_rate_hz".into(), json!({"type": "integer", "minimum": 8000}));
+                props.insert("audio_channels".into(), json!({"type": ["string", "integer"]}));
+                props.insert("audio_bit_depth".into(), json!({"type": "integer", "enum": [16, 24]}));
+                props.insert("overwrite".into(), json!({"type": "boolean"}));
+                props.insert("force".into(), json!({"type": "boolean"}));
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "scene_cut" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

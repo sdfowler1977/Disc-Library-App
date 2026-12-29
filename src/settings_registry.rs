@@ -6310,6 +6310,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "custom_capture_profiles",
+        "Custom capture profiles: create, update, duplicate, rename, delete, import, export, validate, apply, and record named local capture profiles for basic capture, studio recording, and streaming while preserving built-in delivery profiles (action, profile, name, new_name, from_builtin, description, target, targets, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, quality, preset, bitstream_profile, keyframe_interval_sec, bframes, width, height, scaling_mode, scaling_filter, fps_num, fps_den, fps_mode, frame_timing, audio_bitrate_kbps, audio_sample_rate_hz, audio_channels, audio_bit_depth, stream_protocol, endpoint, source, output, path, directory, overwrite, force, workers, resource_mode)",
+        r#"{}"#,
+    ),
+    (
         "mixer_widgets",
         "WAV gain, EQ and loudness measurement",
         r#"{}"#,
@@ -10520,6 +10525,111 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for (key, label, unit) in [
+        ("capture.active_profile", "Active custom capture profile", Unit::None),
+        (
+            "capture.basic_profile",
+            "Active custom capture profile for basic capture",
+            Unit::None,
+        ),
+        (
+            "capture.studio_profile",
+            "Active custom capture profile for studio recording",
+            Unit::None,
+        ),
+        (
+            "capture.stream_profile",
+            "Active custom capture profile for live streaming",
+            Unit::None,
+        ),
+        (
+            "custom_capture_profiles.directory",
+            "Custom capture profiles folder (empty for default)",
+            Unit::Folder,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            unit,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "custom_capture_profiles.default_target",
+        "Default target for applying custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("studio".into()),
+        Rule::Choice(&["studio", "basic", "streaming", "all"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "custom_capture_profiles.default_container",
+        "Default container for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("mp4".into()),
+        Rule::Choice(&["mp4", "hybrid_mp4", "fmp4", "mkv", "webm", "mov", "ts", "flv"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "custom_capture_profiles.default_video_codec",
+        "Default video codec for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("h264".into()),
+        Rule::Choice(&[
+            "h264",
+            "h264_intra",
+            "avc_intra",
+            "hevc",
+            "av1",
+            "vp8",
+            "prores_proxy",
+            "prores_lt",
+            "prores_422",
+            "prores_422_hq",
+            "prores_4444",
+            "prores_4444_xq",
+            "dnxhr_lb",
+            "dnxhr_sq",
+            "dnxhr_hq",
+            "dnxhr_hqx",
+            "dnxhr_444",
+            "dnxhd",
+            "ffv1",
+            "mjpeg",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "custom_capture_profiles.default_audio_codec",
+        "Default audio codec for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("aac".into()),
+        Rule::Choice(&["aac", "pcm", "flac", "ac3", "vorbis"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "custom_capture_profiles.default_scaling_filter",
+        "Default scaling filter for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("lanczos".into()),
+        Rule::Choice(&["lanczos", "bicubic", "bilinear", "area"]),
+        BOTH_MODES,
+        1,
+    ));
     entries.push(descriptor(
         "legacy_intake.default_output_container",
         "Default output container for legacy intake conversion",
@@ -12858,6 +12968,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("capture.")
+        || key.starts_with("custom_capture_profiles.")
+        || key == "custom_capture_profiles"
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")

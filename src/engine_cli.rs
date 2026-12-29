@@ -2027,6 +2027,9 @@ fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "custom_capture_profiles" => {
+            crate::custom_capture_profiles::validate_request_object(fields)?;
+        }
         "bmp_sequence" => {
             let action = match fields.get("action") {
                 None => "export",
@@ -7271,6 +7274,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "scene_cut"
             | "target_quality_encoding"
             | "beat_analysis"
@@ -7945,6 +7949,9 @@ fn operation_defaults_inner(
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "custom_capture_profiles" {
+        crate::custom_capture_profiles::validate_defaults(&values)?;
+    }
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
@@ -7969,7 +7976,7 @@ fn operation_defaults_inner(
     if name == "radiance_hdr_export" {
         crate::radiance_hdr::validate_defaults(&values)?;
     }
-    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
+    if !matches!(name, "restore_presets" | "scene_collections" | "custom_capture_profiles" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
         | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
         | "premiere_ingest")
@@ -8498,6 +8505,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "custom_capture_profiles"
             | "scene_cut"
             | "beat_analysis"
             | "whep_studio"
@@ -8570,6 +8578,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("export");
         let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else if name == "custom_capture_profiles" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("list");
+        let allowed = crate::custom_capture_profiles::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8801,6 +8817,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         } else if matches!(
             name,
             "scene_collections"
+                | "custom_capture_profiles"
                 | "ab_compare"
                 | "audio_track_splitter"
                 | "music_video_rip"
@@ -8858,6 +8875,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "custom_capture_profiles"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
@@ -8885,6 +8903,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
+                "custom_capture_profiles" => crate::custom_capture_profiles::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -8915,6 +8934,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "surround_upmix" {
                 crate::surround_upmix::validate_defaults(&saved_map)?;
+            }
+            if name == "custom_capture_profiles" {
+                crate::custom_capture_profiles::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -9967,6 +9989,7 @@ fn run_operation_inner(
         | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
+        "custom_capture_profiles" => crate::custom_capture_profiles::operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
