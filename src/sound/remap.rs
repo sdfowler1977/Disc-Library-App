@@ -6537,6 +6537,7 @@ mod tests {
                 let spooled_track = Soundtrack {
                     sample_rate: sr,
                     channels: ch,
+                    channel_mask: input.channel_mask,
                     samples: streamed,
                     source_pcm_bits: input.source_pcm_bits,
                     language: input.language,

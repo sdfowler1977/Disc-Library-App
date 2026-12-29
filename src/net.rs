@@ -156,6 +156,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
             "n" => json!({"type":"integer","minimum":0}),
             "f" => json!({"type":"number","exclusiveMinimum":0}),
             "b" => json!({"type":"boolean"}),
+            "o" => json!({"type":"object"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
             }
@@ -481,6 +482,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
+                | "ad_breaks"
                 | "scene_collections"
                 | "scene_cut"
                 | "beat_analysis"
@@ -505,6 +507,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"
@@ -636,6 +639,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["output"] = json!({"type":"string"});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
+            "farbfeld_sequence" => {
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
             }
             "cineon_sequence_export" => {
@@ -939,10 +947,16 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 Some(min) => v.as_i64().is_some_and(|n| n >= min) || v.as_u64().is_some(),
                 None => v.is_i64() || v.is_u64(),
             };
-            let max_ok = match d.get("maximum").and_then(V::as_u64) {
+            let max_ok = match d.get("maximum") {
                 Some(max) => {
-                    v.as_u64().is_some_and(|n| n <= max)
-                        || v.as_i64().is_some_and(|n| (n as i128) <= max as i128)
+                    if let Some(max) = max.as_u64() {
+                        v.as_u64().is_some_and(|n| n <= max)
+                            || v.as_i64().is_some_and(|n| (n as i128) <= i128::from(max))
+                    } else if let Some(max) = max.as_i64() {
+                        v.as_i64().is_some_and(|n| n <= max)
+                    } else {
+                        true
+                    }
                 }
                 None => true,
             };
@@ -1319,7 +1333,7 @@ fn command_checked_with_cancel(
     };
     exec.map_err(|message| (-32603, message))
 }
-fn rpc(a: &dyn App, b: &V) -> Option<V> {
+pub(crate) fn rpc(a: &dyn App, b: &V) -> Option<V> {
     rpc_with_state(a, None, b)
 }
 fn rpc_with_state(a: &dyn App, state: Option<&ServerState>, b: &V) -> Option<V> {

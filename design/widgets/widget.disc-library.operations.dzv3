@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:80faeb4f0aa9e4ec15b8fb11f5d47492d0a55b2376d7a28024754ece80b3abf3",
+  "content_digest": "sha256:f2f7bc8e903aa6828d25d648793249087a25ab7928d1e22bdb36f9a25605fdf3",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -645,6 +645,38 @@
         "yolo:bool",
         "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
+      ]
+    },
+    "farbfeld_sequence": {
+      "label": "Farbfeld sequence",
+      "actions": [
+        "export",
+        "export_timeline",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "encoding:choice:raw|gzip|zlib",
+        "compression:uint",
+        "alpha:choice:source|opaque|unpremultiply",
+        "bit_depth:choice:8|16",
+        "conversion:choice:scale|shift",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "queue_depth:uint",
+        "memory_budget_mb:uint",
+        "yolo:bool"
       ]
     },
     "keyframe_motion": {
@@ -1349,6 +1381,69 @@
         "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
+    "surround_upmix": {
+      "label": "Surround upmix",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "layout:choice:5.1|7.1|2.0|3.0|4.0|5.0|6.0|6.1|7.0|2.1|4.1|5.1.2|5.1.4|5.1.6|7.1.2|7.1.4|7.1.6",
+        "mode:choice:dpl|matrix|passthrough",
+        "center_extract:float",
+        "center_gain_db:float",
+        "correlation_window_ms:float",
+        "correlation_smooth_ms:float",
+        "surround_level:float",
+        "surround_width:float",
+        "surround_delay_ms:float",
+        "surround_side_gain:float",
+        "surround_crossfeed:float",
+        "ambience:float",
+        "modulation_depth_ms:float",
+        "modulation_hz:float",
+        "surround_side_offset_ms:float",
+        "back_delay_ms:float",
+        "back_share:float",
+        "height_delay_ms:float",
+        "height_corner_hz:float",
+        "height_front_share:float",
+        "height_middle_share:float",
+        "height_rear_share:float",
+        "lfe_source:choice:extract|off|synthesize",
+        "crossover_hz:float",
+        "lfe_gain_db:float",
+        "sub_amount:float",
+        "sub_fundamental_min_hz:float",
+        "sub_fundamental_max_hz:float",
+        "sub_envelope_ms:float",
+        "bass_management:bool",
+        "bass_rolloff_hz:float",
+        "front_left_gain_db:float",
+        "front_right_gain_db:float",
+        "front_center_gain_db:float",
+        "surround_left_gain_db:float",
+        "surround_right_gain_db:float",
+        "back_gain_db:float",
+        "height_gain_db:float",
+        "binaural:bool",
+        "binaural_distance:float",
+        "binaural_notch_depth:float",
+        "peak_ceiling_db:float",
+        "limiter:bool",
+        "limiter_lookahead_ms:float",
+        "limiter_release_ms:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "live_voice_chain": {
       "label": "Live voice chain",
       "fields": [
@@ -1475,7 +1570,9 @@
       "label": "Recording start",
       "fields": [
         "name:text",
-        "scene:text"
+        "scene:text",
+        "ad_skip_enter_frames:uint",
+        "ad_skip_resume_frames:uint"
       ]
     },
     "capture_stop": {
@@ -2056,6 +2153,39 @@
         "max_lines:uint",
         "cea_channel:choice:cc1|cc2|cc3|cc4|708",
         "overwrite:bool"
+      ]
+    },
+    "ad_breaks": {
+      "label": "Ad breaks & chapters",
+      "actions": [
+        "auto",
+        "analyze",
+        "export",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "cuts:list:start_ms.uint|end_ms.uint",
+        "markers:list:at_ms.uint|label.text",
+        "silence_db:int",
+        "silence_ms:uint",
+        "black_luma:uint",
+        "black_spread:uint",
+        "black_chroma:uint",
+        "black_ms:uint",
+        "chapter_ms:uint",
+        "scene_percent:uint",
+        "logo_percent:uint",
+        "level_db:uint",
+        "spectrum_percent:uint",
+        "repeat_ms:uint",
+        "min_ad_ms:uint",
+        "max_ad_ms:uint",
+        "score:uint",
+        "snap_ms:uint",
+        "stream_chunk_bytes:uint",
+        "audio_working_bytes:uint"
       ]
     },
     "render_delay": {
