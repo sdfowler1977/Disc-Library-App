@@ -10565,6 +10565,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             SettingValue::Int(0),
             Rule::NonNegativeU32,
         ),
+        (
+            "tga_sequence_export.yolo",
+            "Lift software memory and worker budget caps for this export",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
     ] {
         entries.push(descriptor(
             key,
