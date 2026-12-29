@@ -28,6 +28,250 @@ use crate::media_pipeline::{
     types::MediaTags,
 };
 
+/// The indexed picture reader also supports raw timed streams and tape
+/// recordings outside the general container reader. Only tape carries PCM.
+pub(crate) fn indexed_sound(source: &Path) -> Result<Option<Vec<Soundtrack>>, String> {
+    use std::io::Read;
+    let mut signature = [0; 9];
+    let mut file = fs::File::open(source).map_err(|e| e.to_string())?;
+    if file.read_exact(&mut signature).is_err() {
+        return Ok(None);
+    }
+    if &signature == b"DISCTAPE1" {
+        let tape = crate::vhs_restore::read_container(source)?;
+        let mut tracks = Vec::new();
+        if !tape.samples.is_empty() {
+            tracks.push(Soundtrack::new(tape.sample_rate, tape.channels, tape.samples));
+        }
+        return Ok(Some(tracks));
+    }
+    Ok((&signature == b"YUV4MPEG2" || &signature[..4] == b"DKIF").then(Vec::new))
+}
+
+fn picture_range(
+    start: u64,
+    end: u64,
+    fps: (u32, u32),
+    count: usize,
+) -> Result<std::ops::Range<usize>, String> {
+    let (num, den) = fps;
+    if num == 0 || den == 0 {
+        return Err("The loop source has no picture cadence".into());
+    }
+    let ticks = u128::from(den) * 1000;
+    let frame = |ms: u64| u128::from(ms) * u128::from(num);
+    let first = usize::try_from(frame(start) / ticks).map_err(|_| "Loop start exceeds the picture clock")?;
+    let last = usize::try_from(frame(end).div_ceil(ticks))
+        .map_err(|_| "Loop end exceeds the picture clock")?
+        .min(count);
+    if first >= last {
+        return Err("The loop span holds no pictures".into());
+    }
+    Ok(first..last)
+}
+
+/// Render a loop when packet copying cannot represent the requested format.
+/// This also covers sources with no audio and elementary or legacy video.
+pub(crate) fn render_loop(
+    source: &Path,
+    start: u64,
+    end: u64,
+    output: &Path,
+) -> Result<crate::playback_loops::Exported, String> {
+    use crate::media_pipeline::source::{detect, SourceKind};
+    use crate::playback_loops::{frame_at, Exported};
+    let avi = output.extension().is_some_and(|e| e.eq_ignore_ascii_case("avi"));
+    let format = if avi {
+        None
+    } else {
+        Some(AudioFormat::resolve_output(output, None)?)
+    };
+    let movie = avi
+        || format.is_some_and(AudioFormat::supports_video)
+            && !output.extension().is_some_and(|e| e.eq_ignore_ascii_case("mka"));
+    let mut video = None;
+    let mut _picture_memory = None;
+    let mut audio = match detect(source) {
+        Ok(SourceKind::Mp4) if !movie || !mp4::read_tracks(source)?.iter().any(|t| t.is_video()) => {
+            crate::footage::read_mp4_audio_only(source)?
+        }
+        Ok(SourceKind::Matroska)
+            if !movie
+                || !mkv::read_mkv_metadata(source)?
+                    .tracks
+                    .iter()
+                    .any(|t| t.track_type == 1) =>
+        {
+            crate::legacy_footage::read_matroska_audio_only(source)?
+        }
+        Ok(SourceKind::Avi) if !movie => crate::legacy_footage::read_avi_audio_only(source)?,
+        Ok(SourceKind::Mp4 | SourceKind::Avi | SourceKind::Matroska) => {
+            // Read the selected pictures only, even for a short loop near
+            // the end of a long recording.
+            use crate::footage::{PrecisionFrame, PrecisionVideoReader};
+            let mut reader = PrecisionVideoReader::open(source, 2)?;
+            let header = reader.header();
+            let range = picture_range(start, end, header.fps, header.frame_count)?;
+            let bytes = header
+                .width
+                .checked_mul(header.height)
+                .and_then(|n| n.checked_mul(3))
+                .and_then(|n| n.checked_mul(range.len()))
+                .ok_or("Loop picture size overflow")?;
+            _picture_memory = Some(disc_library::preview_media_io::reserve_preview_memory(bytes, 0)?);
+            let mut pictures = DecodedVideo {
+                width: header.width,
+                height: header.height,
+                fps: header.fps,
+                frames: Vec::new(),
+            };
+            for index in range {
+                pictures.frames.push(match reader.load_frame(index)? {
+                    PrecisionFrame::Yuv(frame) => frame.to_rgb24(),
+                    PrecisionFrame::Rgb16(frame) => frame.to_rgb24(),
+                });
+            }
+            video = Some(pictures);
+            reader.read_audio_tracks()?
+        }
+        Ok(kind) if kind != SourceKind::Ac3Elementary => {
+            let mut clip = crate::footage::read(source)?;
+            if movie && !clip.frames.is_empty() {
+                let range = picture_range(start, end, clip.fps, clip.frames.len())?;
+                clip.frames.truncate(range.end);
+                clip.frames.drain(..range.start);
+                video = Some(DecodedVideo {
+                    width: clip.width,
+                    height: clip.height,
+                    frames: clip.frames,
+                    fps: clip.fps,
+                });
+            }
+            clip.audio
+        }
+        _ => {
+            if let Some(sound) = indexed_sound(source)? {
+                use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+                if movie {
+                    let mut frame = read_source_frame(source, &FrameSelector::default(), 0)?;
+                    let range = picture_range(start, end, frame.media.fps, frame.media.frame_count as usize)?;
+                    let bytes = frame
+                        .rgb
+                        .len()
+                        .checked_mul(range.len())
+                        .ok_or("Loop picture size overflow")?;
+                    _picture_memory = Some(disc_library::preview_media_io::reserve_preview_memory(bytes, 0)?);
+                    let mut pictures = DecodedVideo {
+                        width: frame.width as usize,
+                        height: frame.height as usize,
+                        fps: frame.media.fps,
+                        frames: Vec::new(),
+                    };
+                    for i in range {
+                        if i != 0 {
+                            frame = read_source_frame(
+                                source,
+                                &FrameSelector {
+                                    frame: Some(i as u64),
+                                    ..Default::default()
+                                },
+                                0,
+                            )?;
+                        }
+                        pictures.frames.push(std::mem::take(&mut frame.rgb));
+                    }
+                    video = Some(pictures);
+                }
+                sound
+            } else {
+                read_media(source)
+                    .map_err(|e| format!("Cannot decode loop source: {e}"))?
+                    .audio
+            }
+        }
+    };
+    let mut duration_ms = 0;
+    for track in &mut audio {
+        let first = frame_at(start, track.sample_rate);
+        if video.is_none() && frame_at(end, track.sample_rate) > track.frames() {
+            return Err("The loop end sits past the end of the audio track".into());
+        }
+        let last = frame_at(end, track.sample_rate).min(track.frames());
+        if first >= last {
+            return Err("The loop span holds no samples on a sound track".into());
+        }
+        let range = first * track.channels..last * track.channels;
+        track.samples.truncate(range.end);
+        track.samples.drain(..range.start);
+        if let Some(precise) = &mut track.source_f64_samples {
+            precise.truncate(range.end);
+            precise.drain(..range.start);
+        }
+        duration_ms = duration_ms.max((last - first) as u64 * 1000 / u64::from(track.sample_rate));
+    }
+    let Some(mut pictures) = video else {
+        if avi || audio.is_empty() {
+            return Err("The requested loop span or output needs more media than the source contains".into());
+        }
+        let result = write_media(output, &MediaProgram::audio_only(audio), None, 0)?;
+        return Ok(Exported {
+            duration_ms,
+            tracks: result.audio_tracks,
+        });
+    };
+    let (num, den) = pictures.fps;
+    let ticks = u128::from(den) * 1000;
+    let frame_count = pictures.frames.len();
+    if avi {
+        // The uncompressed writer expects top-down, four-byte aligned BGR rows.
+        let row = pictures.width * 3;
+        let stride = row.next_multiple_of(4);
+        for frame in &mut pictures.frames {
+            let mut bytes = vec![0; stride * pictures.height];
+            for (rgb, bgr) in frame.chunks_exact(row).zip(bytes.chunks_exact_mut(stride)) {
+                for (from, to) in rgb.chunks_exact(3).zip(bgr.chunks_exact_mut(3)) {
+                    to.copy_from_slice(&[from[2], from[1], from[0]]);
+                }
+            }
+            *frame = bytes;
+        }
+        let tracks = audio.iter().map(|t| (t, 24)).collect::<Vec<_>>();
+        crate::legacy_footage::write_avi(
+            output,
+            pictures.width,
+            pictures.height,
+            pictures.fps,
+            crate::legacy_footage::AviVideoCodec::Rgb24,
+            &pictures.frames,
+            &tracks,
+        )?;
+    } else {
+        let mut encoded = encode_decoded_video(&pictures)?;
+        encoded.fps = pictures.fps;
+        encoded.timescale = num;
+        encoded.durations.fill(den);
+        match format {
+            Some(AudioFormat::Mp4) => {
+                write_isobmff(output, Mp4Brand::Isom, false, Some(&encoded), &audio, None, 0)?
+            }
+            Some(AudioFormat::Mov) => {
+                write_isobmff(output, Mp4Brand::QuickTime, true, Some(&encoded), &audio, None, 0)?
+            }
+            Some(AudioFormat::Mkv) => write_matroska(output, Some(&encoded), &audio, None)?,
+            _ => return Err("Select a movie container for the clip".into()),
+        }
+    }
+    let checked = crate::footage::probe_precision_header(output)?;
+    if checked.frame_count != frame_count || checked.audio_tracks != audio.len() {
+        return Err("The exported clip has incomplete picture or sound tracks".into());
+    }
+    let picture_ms = (frame_count as u128 * ticks).div_ceil(u128::from(num)) as u64;
+    Ok(Exported {
+        duration_ms: duration_ms.max(picture_ms),
+        tracks: 1 + checked.audio_tracks,
+    })
+}
+
 /// Compressed H.264 / HEVC video stream extracted from an MP4, MOV, or MKV
 /// source so video can be carried through without re-encoding.
 #[derive(Debug, Clone)]

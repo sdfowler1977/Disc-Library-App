@@ -6985,7 +6985,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "playback_loops",
-        "A-B repeat loops for the player (set, list, delete, clear, activate, export). Save a named span of a media item, repeat it a whole number of times or without end, activate the loop an item plays, and export the span as a clip of its own",
+        "A-B playback loops (set, list, delete, clear, activate, export). Save and repeat a named span. Export to a new movie or audio file, or set overwrite to replace an existing clip. The source is always protected.",
         r#"{}"#,
     ),
 ];

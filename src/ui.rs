@@ -34,7 +34,13 @@ struct Hit {
     h: i32,
     action: String,
 }
-type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
+enum PreviewPacket {
+    Picture(Vec<u32>, (u32, u32), i64),
+    Sound(crate::preview_audio::Block),
+    AudioError(String),
+    Boundary(u64),
+}
+type Video = Receiver<Result<PreviewPacket, String>>;
 /// How often the shared `studio.json` document is checked for a write made
 /// outside this process. The check reads one small file, so a one second
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
@@ -103,8 +109,8 @@ struct App {
     paused: bool,
     ms: i64,
     prev_error: String,
-    /// Levels of the audio decoded for the current preview.
-    preview_audio: std::sync::Arc<media::PreviewAudio>,
+    /// PCM output and live levels shared by all passes of this preview.
+    preview_audio: crate::preview_audio::PreviewAudio,
     watch_live: Arc<AtomicBool>,
     inbox: Option<Receiver<PathBuf>>,
     mcp: bridge::State,
@@ -1706,9 +1712,23 @@ impl App {
             self.mcp.update(&self.jobs)
         }
         if self.page == Page::Preview && !self.paused {
-            if let Some(rx) = &self.stream {
+            while let Some(rx) = &self.stream {
                 match rx.try_recv() {
-                    Ok(Ok((buf, size, ms))) => {
+                    Ok(Ok(PreviewPacket::Sound(block))) => {
+                        self.preview_audio.play(block);
+                        // Meter updates ride the picture redraw. Drain audio
+                        // without spending one display refresh per packet.
+                        continue;
+                    }
+                    Ok(Ok(PreviewPacket::AudioError(error))) => {
+                        self.preview_audio.error = Some(error);
+                        change = true;
+                    }
+                    Ok(Ok(PreviewPacket::Boundary(end))) => {
+                        self.advance_preview_loop(end);
+                        change = true;
+                    }
+                    Ok(Ok(PreviewPacket::Picture(buf, size, ms))) => {
                         let mut xrgb_buf = loop {
                             let unreserved = self
                                 .preview_frames
@@ -1772,6 +1792,7 @@ impl App {
                     }
                     Ok(Err(e)) => {
                         self.flush_watch();
+                        self.preview_audio.pause();
                         self.prev_error = e;
                         self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
@@ -1801,6 +1822,7 @@ impl App {
                     }
                     _ => {}
                 }
+                break;
             }
         }
         // A peer that tightened the crop of the picture hands its proposal
@@ -1853,6 +1875,14 @@ impl App {
         self.preview_frames.clear();
         self.preview_current = None;
         self.preview_source = Some(path.clone());
+        self.preview_audio = crate::preview_audio::PreviewAudio {
+            enabled: !matches!(
+                self.studio_settings.get_text("audio.monitoring_device")
+                    .unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+                "disabled" | "none" | "off"
+            ),
+            ..Default::default()
+        };
         self.preview_dragging = None;
         self.paused = false;
         self.ms = 0;
@@ -1877,6 +1907,13 @@ impl App {
         picture.duration_ms = crate::playback_loops::media_duration_ms(
             &path, probed.and_then(|profile| profile.duration),
         ).unwrap_or(0);
+        if picture.duration_ms == 0 && picture.size.is_empty() {
+            if let Ok(Some(audio)) = crate::preview_audio::Reader::open(&path, 0) {
+                if audio.audio_only {
+                    picture.duration_ms = audio.duration_ms;
+                }
+            }
+        }
         if picture.duration_ms > 0 {
             match Viewing::open(&dir, &path, picture.duration_ms) {
                 Ok(viewing) => {
@@ -1901,7 +1938,7 @@ impl App {
                 }
             }
         }
-        self.preview_view.message = "Opening video…".into();
+        self.preview_view.message = "Opening media…".into();
         self.preview_view.transport.play();
         self.preview_view.transport.seek_ms(start_ms);
         // The picture carries the colour of the source it was made with and
@@ -1922,6 +1959,7 @@ impl App {
             Some(crate::playback_loops::LoopAdvance::Finished { at_ms }) => {
                 self.ms = at_ms as i64;
                 self.paused = true;
+                self.preview_seek = true;
                 self.preview_view.loop_message = "Loop finished.".into();
                 self.stream = None;
                 self.flush_watch();
@@ -1945,25 +1983,73 @@ impl App {
         let (crop_tx, crop_rx) = mpsc::channel();
         self.crop = Some(crop_rx);
         self.page = Page::Preview;
-        let stats = std::sync::Arc::new(media::PreviewAudio::default());
-        self.preview_audio = stats.clone();
-        let audio_path = path.clone();
         let end_ms = self.preview_view.transport.loop_spec().map_or(u64::MAX, |(_, end, _)| end);
         let duration_ms = self.preview_view.transport.duration_ms;
         let frame_ms = self.preview_view.transport.cadence.time_at(1).max(1);
         thread::spawn(move || {
-            if let Err(e) = media::preview_audio_range(&audio_path, &stats, start_ms, end_ms) {
-                eprintln!("Preview audio: {e}");
+            let mut audio = match crate::preview_audio::Reader::open(&path, start_ms) {
+                Ok(audio) => audio,
+                Err(e) => {
+                    let _ = tx.send(Ok(PreviewPacket::AudioError(e)));
+                    None
+                }
+            };
+            let audio_only = audio.as_ref().is_some_and(|a| a.audio_only);
+            let mut prev = start_ms;
+            let mut origin = None;
+            // Use a single presentation clock and queue. No audio can outlive
+            // a dropped receiver, including a pass interrupted by a new mark.
+            let mut present_to = |until: u64| {
+                let clock = *origin.get_or_insert_with(Instant::now);
+                while prev < until {
+                    let next = prev.saturating_add(if audio_only { frame_ms } else { 20 }).min(until);
+                    if let Some(reader) = &mut audio {
+                        match reader.through(next) {
+                            Ok(block) => {
+                                if audio_only && tx.send(Ok(PreviewPacket::Picture(
+                                    block.waveform(), (640, 360), prev as i64,
+                                ))).is_err() {
+                                    return false;
+                                }
+                                if !block.samples.is_empty() && tx.send(Ok(PreviewPacket::Sound(block))).is_err() {
+                                    return false;
+                                }
+                            }
+                            Err(e) => {
+                                audio = None;
+                                if tx.send(Ok(PreviewPacket::AudioError(e))).is_err() || audio_only {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    prev = next;
+                    let target = Duration::from_millis(next - start_ms);
+                    thread::sleep(target.saturating_sub(clock.elapsed()));
+                }
+                true
+            };
+            if audio_only {
+                if present_to(end_ms.min(duration_ms)) && end_ms <= duration_ms {
+                    let _ = tx.send(Ok(PreviewPacket::Boundary(end_ms)));
+                }
+                return;
             }
-        });
-        thread::spawn(move || {
-            let mut prev = start_ms as i64;
-            let mut last = Instant::now();
             let mut asked = !probe;
+            let mut last_picture = start_ms;
+            let mut stopped = false;
             let result = playback_frames(&path, start_ms, |p, size, ms| {
-                let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
-                thread::sleep(target.saturating_sub(last.elapsed()));
-                prev = ms;
+                let at = (ms.max(0) as u64).max(start_ms);
+                if !present_to(at.min(end_ms)) {
+                    stopped = true;
+                    return false;
+                }
+                if at >= end_ms {
+                    stopped = true;
+                    let _ = tx.send(Ok(PreviewPacket::Boundary(end_ms)));
+                    return false;
+                }
+                last_picture = at;
                 if !asked {
                     asked = true;
                     let luma = crate::studio_viewport::luma_plane(&p);
@@ -1981,18 +2067,17 @@ impl App {
                         }
                     });
                 }
-                let ok = tx.send(Ok((p, size, ms))).is_ok();
-                last = Instant::now();
-                ok
+                stopped = tx.send(Ok(PreviewPacket::Picture(p, size, at as i64))).is_err();
+                !stopped
             });
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
-            } else {
+            } else if !stopped {
                 // Let the final picture run to the end of its presentation
                 // interval before the receiver observes EOF and wraps.
-                let remaining = duration_ms.saturating_sub(prev.max(0) as u64);
-                if remaining <= frame_ms + 1 {
-                    thread::sleep(Duration::from_millis(remaining).saturating_sub(last.elapsed()));
+                let finish = duration_ms.min(end_ms);
+                if finish.saturating_sub(last_picture) <= frame_ms + 1 {
+                    present_to(finish);
                 }
             }
         });
@@ -2152,6 +2237,7 @@ impl App {
     /// preview cache and transient conversion buffers against the active R16
     /// memory budget, evicting older frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
+        self.preview_audio.pause();
         self.preview_seek = true;
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
@@ -2256,6 +2342,29 @@ impl App {
                     }
                 }
                 Err(err) => {
+                    // A waveform has no encoded video frame to seek to.
+                    // Read only this presentation interval, without playing it.
+                    let at = target_ms.max(0) as u64;
+                    if let Ok(Some(mut reader)) = crate::preview_audio::Reader::open(&path, at) {
+                        let next = at.saturating_add(self.preview_view.transport.cadence.time_at(1).max(1));
+                        if reader.audio_only {
+                            if let Ok(block) = reader.through(next) {
+                                let mut pixels = block.waveform();
+                                for p in &mut pixels {
+                                    *p = (*p >> 16) | (*p & 0xff00) | ((*p & 0xff) << 16);
+                                }
+                                let size = crate::preview_viewport::Size::new(640, 360);
+                                self.preview_view.viewport.size = size;
+                                self.prev_error.clear();
+                                self.preview_view.message.clear();
+                                self.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
+                                    Some(target_frame), target_ms, size, checkerboard, pixels, None,
+                                ));
+                                self.watch_frame(true);
+                                return;
+                            }
+                        }
+                    }
                     self.prev_error = err.clone();
                     self.preview_view.message = err;
                 }
@@ -2774,6 +2883,21 @@ impl App {
                 format!("Loop moved: {} to {}, {}.", seconds(*start_ms), seconds(*end_ms), budget)
             }
         };
+        if !on_operations && !matches!(mark, crate::playback_loops::LoopMark::OutsideMedia { .. }) {
+            self.preview_audio.pause();
+            self.preview_seek = true;
+            if !self.paused {
+                if let Some(path) = self.preview_source.clone() {
+                    if let Some((a, b, _)) = self.preview_view.transport.loop_spec() {
+                        if self.ms.max(0) as u64 >= b {
+                            self.preview_view.transport.seek_ms(a);
+                            self.ms = a as i64;
+                        }
+                    }
+                    self.spawn_preview_stream(path, self.ms.max(0) as u64, false);
+                }
+            }
+        }
     }
     /// The displays the desktop is made of.
     ///

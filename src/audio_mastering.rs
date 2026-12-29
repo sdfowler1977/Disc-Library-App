@@ -2068,7 +2068,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     Ok((track, bytes_read))
 }
 
-fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
+pub(crate) fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     match (code, bits) {
         (1, 8) => Ok(1),
         (1, 16) => Ok(2),
@@ -2082,7 +2082,7 @@ fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     }
 }
 
-fn decode_samples_into(
+pub(crate) fn decode_samples_into(
     body: &[u8],
     channels: usize,
     bits: u16,

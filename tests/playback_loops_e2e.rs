@@ -424,6 +424,200 @@ fn a_wav_source_exports_a_slice_of_its_own() {
 }
 
 #[test]
+fn export_never_replaces_the_source_and_requires_consent_for_existing_files() {
+    let work = work_dir("publication");
+    let movie = movie(&work);
+    for source in [movie.source, work.join("sound.wav")] {
+        let original = fs::read(&source).unwrap();
+        loops_call(
+            &work,
+            json!({"action":"set","source":source,"name":"part",
+            "start_ms":200,"end_ms":600}),
+        );
+        let mut request = json!({"action":"export","source":source,"name":"part","output":source});
+        for overwrite in [false, true] {
+            request["overwrite"] = json!(overwrite);
+            assert!(refuse(&work, request.clone()).contains("loop source"));
+        }
+        let alias = work.join("alias").with_extension(source.extension().unwrap());
+        fs::hard_link(&source, &alias).unwrap();
+        request["output"] = json!(alias);
+        assert!(refuse(&work, request.clone()).contains("loop source"));
+        let output = work.join("existing").with_extension(source.extension().unwrap());
+        fs::write(&output, b"another recording").unwrap();
+        #[cfg(unix)]
+        {
+            let link = work.join("link").with_extension(source.extension().unwrap());
+            std::os::unix::fs::symlink(&output, &link).unwrap();
+            request["output"] = json!(link);
+            assert!(refuse(&work, request.clone()).contains("regular file"));
+        }
+        request["output"] = json!(output);
+        request.as_object_mut().unwrap().remove("overwrite");
+        assert!(refuse(&work, request.clone()).contains("already exists"));
+        request["overwrite"] = json!("true");
+        assert!(refuse(&work, request.clone()).contains("overwrite"));
+        assert_eq!(fs::read(&output).unwrap(), b"another recording");
+        request["overwrite"] = json!(true);
+        let result = loops_call(&work, request);
+        assert!(result["tracks"].as_u64().unwrap() > 0);
+        assert!(fs::metadata(&output).unwrap().len() > 44);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(fs::read(&alias).unwrap(), original);
+    }
+}
+
+#[test]
+fn audio_exports_follow_the_source_bytes_and_selected_output_format() {
+    use disc_library::audio_codecs::{aiff, flac};
+    let work = work_dir("audio-formats");
+    let source = work.join("sound.wav");
+    wave_at(&source, 48_000);
+    let flac = work.join("sound.flac");
+    loops_call(
+        &work,
+        json!({"action":"set","source":source,"name":"first",
+        "start_ms":50,"end_ms":950}),
+    );
+    loops_call(
+        &work,
+        json!({"action":"export","source":source,"name":"first","output":flac}),
+    );
+    let recorded = flac::decode_flac(&fs::read(&flac).unwrap()).unwrap();
+    assert_eq!(recorded.frames(), 900 * 48);
+    let renamed = work.join("recording.data");
+    fs::rename(&flac, &renamed).unwrap();
+    let out = work.join("excerpt.aiff");
+    loops_call(
+        &work,
+        json!({"action":"set","source":renamed,"name":"middle",
+        "start_ms":113,"end_ms":613}),
+    );
+    let clip = loops_call(
+        &work,
+        json!({"action":"export","source":renamed,"name":"middle","output":out}),
+    );
+    assert_eq!(clip["duration_ms"], 500);
+    let decoded = aiff::decode_aiff(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(
+        (decoded.channels, decoded.sample_rate, decoded.frames()),
+        (2, 48_000, 24_000)
+    );
+    let expected = &recorded.samples[113 * 96..613 * 96];
+    assert!(decoded
+        .samples
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| (a - b).abs() < 0.00001));
+    let wav = work.join("excerpt.wav");
+    loops_call(
+        &work,
+        json!({"action":"set","source":out,"name":"last",
+        "start_ms":300,"end_ms":500}),
+    );
+    loops_call(
+        &work,
+        json!({"action":"export","source":out,"name":"last","output":wav}),
+    );
+    let layout = disc_library::playback_loops::wav_layout(fs::File::open(&wav).unwrap()).unwrap();
+    assert_eq!(layout.total_frames, 200 * 48);
+}
+
+#[test]
+fn indexed_yuv_stream_exports_only_the_selected_pictures() {
+    let work = work_dir("indexed");
+    let source = work.join("raw.y4m");
+    let mut bytes = b"YUV4MPEG2 W64 H48 F25:1 Ip A1:1 C420jpeg\n".to_vec();
+    for i in 0..25 {
+        bytes.extend_from_slice(b"FRAME\n");
+        bytes.extend([50 + i * 5; 64 * 48]);
+        bytes.extend([128; 64 * 24]);
+    }
+    fs::write(&source, &bytes).unwrap();
+    loops_call(
+        &work,
+        json!({"action":"set","source":source,"name":"section",
+        "start_ms":200,"end_ms":600}),
+    );
+    let output = work.join("segment.mp4");
+    loops_call(
+        &work,
+        json!({"action":"export","source":source,"name":"section","output":output}),
+    );
+    let tracks = mp4::read_tracks(&output).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert!(tracks[0].is_video());
+    assert_eq!(tracks[0].sizes.len(), 10);
+    assert_eq!(movie_duration_ms(&output), 400);
+    assert_eq!(fs::read(source).unwrap(), bytes);
+}
+
+#[test]
+fn movie_exports_include_picture_and_sound_across_containers() {
+    use disc_library::media_pipeline::mkv;
+    let work = work_dir("movie-formats");
+    let fixture = movie(&work);
+    let source = &fixture.source;
+    loops_call(
+        &work,
+        json!({"action":"set","source":source,"name":"movie",
+        "start_ms":0,"end_ms":1000}),
+    );
+    for ext in ["mkv", "mov", "avi"] {
+        let container = work.join("span").with_extension(ext);
+        let result = loops_call(
+            &work,
+            json!({"action":"export","source":source,"name":"movie",
+            "output":container}),
+        );
+        assert_eq!(result["tracks"], 2, "{ext}");
+        if ext == "mkv" {
+            let media = mkv::read_mkv_media(&container).unwrap();
+            assert_eq!(media.tracks.len(), 2);
+            assert!(media.blocks.len() > 2);
+        } else if ext == "mov" {
+            assert_eq!(&fs::read(&container).unwrap()[8..12], b"qt  ");
+        } else {
+            assert_eq!(&fs::read(&container).unwrap()[8..12], b"AVI ");
+        }
+        let target = work.join(format!("from-{ext}.mp4"));
+        loops_call(
+            &work,
+            json!({"action":"set","source":container,"name":"clip",
+            "start_ms":100,"end_ms":500}),
+        );
+        loops_call(
+            &work,
+            json!({"action":"export","source":container,"name":"clip","output":target}),
+        );
+        let tracks = mp4::read_tracks(&target).unwrap();
+        assert!(
+            tracks.iter().any(|t| t.is_video() && !t.sizes.is_empty()),
+            "{ext}"
+        );
+        assert!(
+            tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()),
+            "{ext}"
+        );
+        assert!(movie_duration_ms(&target) < 1000, "{ext}");
+    }
+    let picture = work.join("picture.m2v");
+    let output = work.join("silent.mp4");
+    loops_call(
+        &work,
+        json!({"action":"set","source":picture,"name":"silent",
+        "start_ms":0,"end_ms":400}),
+    );
+    loops_call(
+        &work,
+        json!({"action":"export","source":picture,"name":"silent","output":output}),
+    );
+    let tracks = mp4::read_tracks(&output).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert!(tracks[0].is_video() && (1..60).contains(&tracks[0].sizes.len()));
+}
+
+#[test]
 fn the_default_repeat_budget_comes_from_the_settings() {
     let work = work_dir("settings");
     let source = work.join("sound.wav");
@@ -596,15 +790,15 @@ fn store_refusals_name_what_is_missing() {
         &work,
         json!({"action":"set","source":notes,"name":"span","start_ms":0,"end_ms":100}),
     );
+    let existing = work.join("notes.wav");
+    fs::write(&existing, b"saved clip").unwrap();
     let err = refuse(
         &work,
         json!({"action":"export","source":notes,"name":"span",
-        "output":work.join("notes.clip")}),
+        "output":existing,"overwrite":true}),
     );
-    assert!(
-        err.contains("Loop export supports MP4 and WAV sources"),
-        "{err}"
-    );
+    assert!(err.contains("Cannot decode loop source"), "{err}");
+    assert_eq!(fs::read(&existing).unwrap(), b"saved clip");
 }
 
 #[test]
@@ -651,7 +845,7 @@ fn the_loop_operations_answer_over_rpc() {
         .map(|t| t["inputSchema"].to_string())
         .unwrap_or_default();
     assert!(
-        schema.contains("start_ms"),
+        schema.contains("start_ms") && schema.contains("overwrite"),
         "the declaration drives the request table: {schema}"
     );
 
@@ -668,6 +862,18 @@ fn the_loop_operations_answer_over_rpc() {
 
     let listed = tool_call(port, &key, "playback_loops", json!({"action":"list"}));
     assert_eq!(listed["count"], 1);
+
+    let output = work.join("served.mp4");
+    let args = json!({"action":"export","source":fixture.source,"name":"rpc","output":output});
+    let exported = tool_call(port, &key, "playback_loops", args.clone());
+    assert_eq!(exported["tracks"], 2);
+    assert!(mp4::read_tracks(&output).unwrap().iter().any(|t| t.is_audio()));
+    let original = fs::read(&output).unwrap();
+    let duplicate = rpc_reply(port, &key, "tools/call",
+        json!({"name":"playback_loops","arguments":args}));
+    assert_eq!(duplicate["result"]["isError"], true, "{duplicate}");
+    assert!(duplicate.to_string().contains("already exists"));
+    assert_eq!(original, fs::read(&output).unwrap());
 
     // A scoped refusal comes back as an error, and the server survives it.
     let reply = rpc_reply(

@@ -48,7 +48,7 @@ impl App {
             if self.page == Page::Preview && self.viewing.is_some() { 222 } else { s - 66 },
             match self.page {
                 Page::Details => "Movie details",
-                Page::Preview => "Video preview",
+                Page::Preview => "Media preview",
                 Page::Quality => "Video quality",
                 _ => "Connections",
             },
@@ -283,7 +283,7 @@ impl App {
             self.preview_view.viewport.area =
                 crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
             self.preview_view.message = if self.prev_error.is_empty() {
-                "Opening video…".into()
+                "Opening media…".into()
             } else {
                 self.prev_error.clone()
             };
@@ -324,14 +324,9 @@ impl App {
                 t + 516,
                 260,
                 &format!(
-                    "{:.1} s  ·  Frame {}  ·  Audio {:.1} dBFS",
-                    self.ms as f32 / 1000.,
+                    "{:.3} s · Frame {}",
+                    self.ms as f64 / 1000.,
                     self.preview_view.transport.position.frame,
-                    media::PreviewAudio::db(
-                        self.preview_audio
-                            .peak
-                            .load(std::sync::atomic::Ordering::Relaxed)
-                    )
                 ),
                 13,
                 false,
@@ -361,7 +356,7 @@ impl App {
                 t + 538,
                 260,
                 &format!(
-                    "Frames {}  ·  Dropped {}  ·  {}",
+                    "{} frames · {} dropped · {}",
                     stats.published,
                     stats.dropped,
                     self.viewport.tone().label()
@@ -370,6 +365,7 @@ impl App {
                 false,
                 MUTED,
             );
+            c.txt(x, t + 564, 260, &self.preview_audio.label(), 13, false, SOFT);
             c.txt(x + 274, t + 564, 366, &display, 12, false, MUTED);
             self.btn(
                 c,
@@ -704,6 +700,7 @@ impl App {
     fn close(&mut self) {
         if self.page == Page::Preview {
             self.flush_watch();
+            self.preview_audio = Default::default();
             self.viewing = None;
         }
         self.stream = None;
@@ -4084,6 +4081,8 @@ impl App {
             "pause" => {
                 self.paused = !self.paused;
                 if self.paused {
+                    self.preview_audio.pause();
+                    self.preview_seek = true;
                     self.preview_view.transport.pause();
                     self.flush_watch();
                 } else {
@@ -4092,7 +4091,9 @@ impl App {
                     let resumed = transport.play();
                     // When play restarts a loop, seek the decoder to the exact
                     // mark, even if the paused stream still has frames queued.
-                    if let Some((start, _, _)) = transport.loop_spec().filter(|_| resumed != previous) {
+                    if let Some((start, _, _)) = transport.loop_spec()
+                        .filter(|&(_, end, _)| resumed != previous || self.ms.max(0) as u64 >= end)
+                    {
                         self.ms = start as i64;
                         self.preview_seek = true;
                     }

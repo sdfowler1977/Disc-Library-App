@@ -41,6 +41,8 @@ impl App {
             "watched"
         };
         self.paused = true;
+        self.preview_audio.pause();
+        self.preview_seek = true;
         self.preview_view.transport.pause();
         self.flush_watch();
         let viewing = self.viewing.as_mut().ok_or("Open a timed video first")?;

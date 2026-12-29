@@ -139,13 +139,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             }
             if screen == "preview" {
                 a.preview();
+                a.preview_audio.enabled = false;
                 // Films often open on black frames, so keep frames until the preview
                 // clock passes 5 s and capture that picture instead of the first frame.
                 if let Some(rx) = a.stream.as_ref() {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
                         match rx.recv_timeout(left) {
-                            Ok(Ok((buf, size, ms))) => {
+                            Ok(Ok(PreviewPacket::Sound(block))) => a.preview_audio.play(block),
+                            Ok(Ok(PreviewPacket::AudioError(e))) => a.preview_audio.error = Some(e),
+                            Ok(Ok(PreviewPacket::Picture(buf, size, ms))) => {
                                 a.viewport.publish_program(
                                     buf,
                                     crate::preview_viewport::Size::new(size.0, size.1),
@@ -161,15 +164,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     }
                 }
                 if let Some(out) = std::env::var_os("DISC_SNAPSHOT_AUDIO_LOG") {
-                    use std::sync::atomic::Ordering::Relaxed;
+                    use crate::preview_audio::PreviewAudio;
                     let s = &a.preview_audio;
                     let line = format!(
                         "preview audio: decoded_samples={} peak={} ({:.1} dBFS) recent_peak={} ({:.1} dBFS) frame_ms={}\n",
-                        s.samples.load(Relaxed),
-                        s.peak.load(Relaxed),
-                        media::PreviewAudio::db(s.peak.load(Relaxed)),
-                        s.recent_peak.load(Relaxed),
-                        media::PreviewAudio::db(s.recent_peak.load(Relaxed)),
+                        s.samples,
+                        s.peak,
+                        PreviewAudio::db(s.peak),
+                        s.recent_peak,
+                        PreviewAudio::db(s.recent_peak),
                         a.ms
                     );
                     let _ = std::fs::write(out, line);

@@ -12001,7 +12001,7 @@ impl OperationPanel {
             fields.retain(|field| match *field {
                 "source:path" => true,
                 "name:text" => !matches!(self.action, "list" | "clear"),
-                "output:path" => self.action == "export",
+                "output:path" | "overwrite:bool" => self.action == "export",
                 _ => self.action == "set",
             });
             return fields;
@@ -23420,6 +23420,148 @@ mod operation_tests {
         assert!(app.preview_pointer_press(&canvas, ops_row.compare.x + 4, ops_row.compare.y + 4));
         assert!(app.preview_pointer_release());
         assert!(app.operation.preview_view.comparison.enabled);
+    }
+
+    #[test]
+    fn playback_loop_repeats_decoded_sound_at_both_marks_with_the_picture() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        use serde_json::json;
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-sound");
+        let mut clip = crate::footage::read(&crate::guided::tests::playback(&data.path, true)).unwrap();
+        let samples = (0..48_000)
+            .flat_map(|frame| {
+                let v = ((frame % 283) as f32 - 141.0) / 256.0;
+                [v, -v]
+            })
+            .collect();
+        let sound = Soundtrack::new(48_000, 2, samples);
+        let wave = data.path.join("audio.wav");
+        write_wave(&wave, &sound, WaveFormat::Float32).unwrap();
+        clip.audio.push(sound);
+        let movie = data.path.join("movie.mp4");
+        crate::footage::write(&movie, &clip, 1600).unwrap();
+
+        for path in [&movie, &wave] {
+            // Both marks fall within audio packets and between picture times.
+            crate::playback_loops::operation(&json!({"action":"set","source":path,"name":"sample",
+                "start_ms":251,"end_ms":342,"repeats":1}))
+            .unwrap();
+            crate::playback_loops::operation(&json!({"action":"activate","source":path,"name":"sample"}))
+                .unwrap();
+            let mut app = App::new(start(true));
+            app.studio_settings
+                .set_user(
+                    "audio.monitoring_device",
+                    crate::settings_registry::SettingValue::Text("Disabled".into()),
+                )
+                .unwrap();
+            app.action("operations_page").unwrap();
+            app.action("op:kind:playback_loops").unwrap();
+            app.operation.preview = Some(path.clone());
+            app.action("op:preview").unwrap();
+            assert_eq!(app.preview_view.transport.loop_spec(), Some((251, 342, 1)));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.stream.is_some() {
+                assert!(Instant::now() < deadline, "{}", app.prev_error);
+                app.poll();
+                thread::sleep(Duration::from_millis(3));
+            }
+            assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+            assert_eq!(app.preview_audio.error, None);
+            assert!(app.paused && app.ms == 342);
+            assert_eq!(app.preview_view.transport.loop_completed(), 2);
+            assert!(app.viewport.stats().published >= 2);
+            let sink = app.preview_audio.sink.as_ref().unwrap();
+            assert_eq!(sink.stats().samples_written, 2 * 91 * 48);
+            let pcm = sink.recent_pcm_i16();
+            let (first, second) = pcm.split_at(91 * 48 * 2);
+            assert!(first.iter().any(|x| x.unsigned_abs() > 1000));
+            assert!(first == second, "the repeat must emit the same PCM span");
+            if path == &wave {
+                let expected = clip.audio[0].samples[251 * 96..342 * 96]
+                    .iter()
+                    .map(|v| (v * 32768.0) as i16);
+                assert!(first.iter().copied().eq(expected));
+                let mut canvas = Canvas::new(1200, 750);
+                app.draw(&mut canvas);
+                if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+                    let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+                    fs::write(PathBuf::from(dir).join("loop-sound.png"), image).unwrap();
+                }
+                assert!(app.hits.iter().any(|hit| hit.action == "pause"));
+                app.action("pause").unwrap();
+                while app.preview_audio.samples == pcm.len() as u64 {
+                    assert!(Instant::now() < deadline && app.stream.is_some());
+                    app.poll();
+                    thread::sleep(Duration::from_millis(3));
+                }
+                app.action("pause").unwrap();
+                let paused_at = app.preview_audio.samples;
+                assert!(app.preview_audio.sink.as_ref().unwrap().stats().paused);
+                app.action("pv:step_forward").unwrap();
+                assert!(app.prev_error.is_empty(), "{}", app.prev_error);
+                app.poll();
+                assert_eq!(app.preview_audio.samples, paused_at);
+            }
+            app.action("close").unwrap();
+            assert!(app.preview_audio.sink.is_none());
+        }
+    }
+
+    #[test]
+    fn playback_loop_export_only_replaces_a_clip_after_the_toggle_is_selected() {
+        use crate::audio_mastering::{write_wave, Soundtrack, WaveFormat};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("loop-export");
+        let source = data.path.join("recording.wav");
+        let output = data.path.join("excerpt.flac");
+        write_wave(
+            &source,
+            &Soundtrack::new(48_000, 1, vec![0.25; 48_000]),
+            WaveFormat::Pcm16,
+        )
+        .unwrap();
+        crate::playback_loops::operation(&serde_json::json!({"action":"set","source":source,
+            "name":"part","start_ms":100,"end_ms":500}))
+        .unwrap();
+        fs::write(&output, b"earlier clip").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:playback_loops").unwrap();
+        assert!(!app.operation.visible_fields().contains(&"overwrite:bool"));
+        app.action("op:action:export").unwrap();
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("name", "part"),
+            ("output", output.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:overwrite"));
+        assert!(!app.operation.effective_bool("overwrite"));
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
+            fs::write(PathBuf::from(dir).join("loop-export.png"), image).unwrap();
+        }
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("already exists"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"earlier clip");
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect(&app.operation.result)["duration_ms"],
+            400
+        );
+        let audio = disc_library::audio_codecs::flac::decode_flac(&fs::read(output).unwrap()).unwrap();
+        assert_eq!(audio.frames(), 19_200);
     }
 
     #[test]

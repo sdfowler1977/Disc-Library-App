@@ -1,5 +1,5 @@
 //! A-B repeat loops for the player: loop points, repeat budgets, saved named
-//! loops and lossless clip export.
+//! loops and clip export.
 //!
 //! A loop is a named span of one media item. Loops are saved on this machine
 //! and are anonymous — a loop carries no account, no user and no network
@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use crate::media_pipeline::mp4::{
 type R<T> = Result<T, String>;
 
 /// The request fields the loops operation accepts.
-pub const FIELDS: [&str; 7] = [
+pub const FIELDS: [&str; 8] = [
     "action",
     "source",
     "name",
@@ -34,6 +34,7 @@ pub const FIELDS: [&str; 7] = [
     "end_ms",
     "repeats",
     "output",
+    "overwrite",
 ];
 
 /// The setting that carries the repeat budget of a loop saved without an
@@ -398,6 +399,9 @@ pub fn validate_defaults(x: &serde_json::Map<String, Value>) -> R<()> {
             return Err(format!("playback_loops: unknown field {key:?}"));
         }
     }
+    if x.get("overwrite").is_some_and(|v| !v.is_boolean()) {
+        return Err("playback_loops: overwrite must be a boolean".into());
+    }
     if let Some(value) = x.get("repeats") {
         value
             .as_u64()
@@ -422,6 +426,16 @@ pub fn operation(x: &Value) -> R<Value> {
 /// The operation against an explicit store file, so a test never depends on
 /// the machine's data directory.
 pub fn operation_at(x: &Value, store_file: &Path) -> R<Value> {
+    operation_with_renderer(x, store_file, render_audio)
+}
+
+/// The application also supplies its full decoded footage and audio writer.
+/// All callers share the same store, stream-copy paths and publication rules.
+pub fn operation_with_renderer(
+    x: &Value,
+    store_file: &Path,
+    render: fn(&Path, u64, u64, &Path) -> R<Exported>,
+) -> R<Value> {
     let obj = x
         .as_object()
         .ok_or("playback_loops: the request must be an object")?;
@@ -593,20 +607,19 @@ pub fn operation_at(x: &Value, store_file: &Path) -> R<Value> {
                     parent.display()
                 ));
             }
-            let ext = source_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let exported = match ext.as_str() {
-                "mp4" => export_mp4(&source_path, found.start_ms, found.end_ms, &output)?,
-                "wav" => export_wav(&source_path, found.start_ms, found.end_ms, &output)?,
-                other => {
-                    return Err(format!(
-                        "Loop export supports MP4 and WAV sources, not {other:?}"
-                    ))
-                }
-            };
+            let overwrite = obj.get("overwrite").map_or(Ok(false), |v| {
+                v.as_bool().ok_or("playback_loops: overwrite must be a boolean")
+            })?;
+            let source_path = Path::new(&source);
+            let target = parent.canonicalize().map_err(|e| e.to_string())?
+                .join(output.file_name().ok_or("The export needs a file name")?);
+            check_destination(source_path, store_file, &target, overwrite)?;
+            validate_source_span(source_path, found.start_ms, found.end_ms)?;
+            let stage = ClipStage::new(&target)?;
+            let exported = write_clip(
+                source_path, found.start_ms, found.end_ms, &stage.path, render,
+            )?;
+            stage.publish(source_path, store_file, &target, overwrite)?;
             Ok(json!({
                 "action": "export",
                 "source": source,
@@ -623,9 +636,197 @@ pub fn operation_at(x: &Value, store_file: &Path) -> R<Value> {
 }
 
 /// What an export produced: the length of the clip and the tracks it holds.
-struct Exported {
-    duration_ms: u64,
-    tracks: usize,
+pub struct Exported {
+    pub duration_ms: u64,
+    pub tracks: usize,
+}
+
+fn check_destination(source: &Path, store: &Path, output: &Path, overwrite: bool) -> R<()> {
+    use disc_os_ffi::fs::same_file_identity;
+    match output.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", output.display())),
+        Ok(_) if output == source || same_file_identity(source, output) => {
+            Err("The export destination refers to the loop source".into())
+        }
+        Ok(_) if same_file_identity(store, output) => {
+            Err("The export destination refers to the saved loops".into())
+        }
+        Ok(meta) if !meta.is_file() => Err("The export destination must be a regular file".into()),
+        Ok(_) if !overwrite => Err(format!(
+            "The export destination already exists: {}",
+            output.display()
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Container writers may open their own files. Give them a private, exclusive
+/// directory on the destination volume, never the user's file name in place.
+struct ClipStage {
+    path: PathBuf,
+}
+
+impl ClipStage {
+    fn new(target: &Path) -> R<Self> {
+        let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+        let dir = target.with_file_name(format!(".loop-{nonce:016x}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+            .create(&dir)
+            .map_err(|e| format!("Cannot stage loop export: {e}"))?;
+        Ok(Self {
+            path: dir.join(target.file_name().unwrap()),
+        })
+    }
+
+    fn publish(&self, source: &Path, store: &Path, output: &Path, overwrite: bool) -> R<()> {
+        let file = File::options()
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| e.to_string())?;
+        if file.metadata().map_err(|e| e.to_string())?.len() == 0 {
+            return Err("The loop export produced an empty file".into());
+        }
+        file.sync_all().map_err(|e| e.to_string())?;
+        drop(file);
+        if overwrite {
+            check_destination(source, store, output, true)?;
+            fs::rename(&self.path, output)
+        } else {
+            // The initial check cannot protect against another export racing us.
+            match disc_os_ffi::fs::atomic_move_no_replace(&self.path, output) {
+                Err(e) if e.kind() == std::io::ErrorKind::Unsupported => fs::hard_link(&self.path, output),
+                result => result,
+            }
+        }
+        .map_err(|e| format!("Cannot publish {}: {e}", output.display()))
+    }
+}
+
+impl Drop for ClipStage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir(self.path.parent().unwrap());
+    }
+}
+
+fn write_clip(
+    source: &Path,
+    start: u64,
+    end: u64,
+    output: &Path,
+    render: fn(&Path, u64, u64, &Path) -> R<Exported>,
+) -> R<Exported> {
+    use crate::audio_codecs::AudioFormat;
+    use crate::media_pipeline::source::{detect, SourceKind};
+    use crate::music_video_rip::cut::{cut, Container};
+
+    // Choose readers by file contents. Only the requested output name selects
+    // the delivery format, including when a source has been renamed.
+    let format = AudioFormat::from_path(output);
+    let kind = detect(source).ok();
+    let no_extension = output.extension().is_none();
+    let audio_only = output
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mka"));
+    if no_extension || format == Some(AudioFormat::Wav) {
+        if let Ok(layout) = wav_layout(File::open(source).map_err(|e| e.to_string())?) {
+            return export_wav(source, start, end, output, layout);
+        }
+    }
+    if kind == Some(SourceKind::Mp4) {
+        let mut head = [0; 12];
+        File::open(source)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .map_err(|e| e.to_string())?;
+        let brand = match &head[8..12] {
+            b"qt  " => AudioFormat::Mov,
+            b"M4A " | b"M4B " => AudioFormat::M4a,
+            _ => AudioFormat::Mp4,
+        };
+        if no_extension
+            || format == Some(brand)
+            || brand == AudioFormat::M4a
+                && format == Some(AudioFormat::Alac)
+                && mp4::read_tracks(source)?.iter().all(|t| t.codec == "alac")
+        {
+            return export_mp4(source, start, end, output);
+        }
+    }
+    let remux = match (kind, format) {
+        (Some(SourceKind::Matroska), Some(AudioFormat::Mkv | AudioFormat::Mp4)) => {
+            !audio_only
+                && crate::media_pipeline::mkv::read_mkv_metadata(source)?
+                    .tracks
+                    .iter()
+                    .any(|t| {
+                        t.track_type == 1
+                            && (format == Some(AudioFormat::Mkv) || t.codec_id == "V_MPEG4/ISO/AVC")
+                    })
+        }
+        (Some(SourceKind::Mp4), Some(AudioFormat::Mkv)) => {
+            !audio_only
+                && mp4::read_tracks(source)?
+                    .iter()
+                    .any(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
+        }
+        _ => false,
+    };
+    if remux {
+        let container = if format == Some(AudioFormat::Mkv) {
+            Container::Mkv
+        } else {
+            Container::Mp4
+        };
+        let clip = cut(
+            source,
+            output,
+            start,
+            end,
+            container,
+            &Default::default(),
+            &Default::default(),
+        )?;
+        return Ok(Exported {
+            duration_ms: clip.end_ms.saturating_sub(clip.start_ms),
+            tracks: 1 + clip.audio_tracks + clip.subtitle_tracks,
+        });
+    }
+    render(source, start, end, output)
+}
+
+/// Sample bounds are half-open. Use the same rounding on both sides so two
+/// adjacent spans never duplicate or drop a frame.
+pub fn frame_at(ms: u64, rate: u32) -> usize {
+    usize::try_from(u128::from(ms) * u128::from(rate) / 1000).unwrap_or(usize::MAX)
+}
+
+fn render_audio(source: &Path, start: u64, end: u64, output: &Path) -> R<Exported> {
+    use crate::audio_track_splitter::stream::{self, OutputFormat};
+    let bytes = crate::preview_media_io::read_file_within_budget(source, 0)?;
+    let input = stream::detect_format(&bytes).ok_or("Unrecognized loop source")?;
+    let mut track = stream::decode_input(input, &bytes, source)?;
+    drop(bytes);
+    let first = frame_at(start, track.sample_rate);
+    let last = frame_at(end, track.sample_rate);
+    if first >= last || last > track.frames() {
+        return Err("The loop span is outside the audio track".into());
+    }
+    track.samples.truncate(last * track.channels);
+    track.samples.drain(..first * track.channels);
+    let ext = output.extension().and_then(|e| e.to_str()).unwrap_or("source");
+    let format = stream::resolve_output_format(OutputFormat::from_option(ext)?, input, None)?;
+    let clip = stream::render_output(format, &track, &Default::default(), 0)?;
+    File::create_new(output)
+        .and_then(|mut file| file.write_all(&clip))
+        .map_err(|e| e.to_string())?;
+    Ok(Exported {
+        duration_ms: track.frames() as u64 * 1000 / u64::from(track.sample_rate),
+        tracks: 1,
+    })
 }
 
 /// Copy one span of an MP4 source into a file of its own without touching
@@ -686,7 +887,6 @@ fn export_mp4(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exp
                 media_start: orig_media_start,
                 delay_movie: orig_delay_movie,
             });
-            counts.push(0);
             continue;
         }
         if first >= t.sizes.len() || last <= first {
@@ -736,7 +936,7 @@ fn export_mp4(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exp
         })
         .collect();
     let file =
-        File::create(output).map_err(|e| format!("{}: {e}", output.display()))?;
+        File::create_new(output).map_err(|e| format!("{}: {e}", output.display()))?;
     copy_selection(source, file, &tracks, &track_edits, &chapters)?;
     verify_copied_movie(output, &counts)?;
     let duration_ms = crate::media_pipeline::profile::profile(output)
@@ -754,13 +954,16 @@ fn export_mp4(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exp
     })
 }
 
-struct WavLayout {
+pub struct WavLayout {
     fmt_off: usize,
     fmt_size: usize,
-    data_off: usize,
-    frame_bytes: usize,
-    total_frames: usize,
-    rate: u32,
+    pub data_off: usize,
+    pub frame_bytes: usize,
+    pub total_frames: usize,
+    pub rate: u32,
+    pub channels: u16,
+    pub code: u16,
+    pub bits: u16,
 }
 
 impl WavLayout {
@@ -771,7 +974,7 @@ impl WavLayout {
 
 /// Read the same PCM frame boundaries for marking and export. Seeking over
 /// the sample data keeps a duration check independent of the recording size.
-fn wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
+pub fn wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
     let len = source.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let mut read_at = |pos: usize, buf: &mut [u8]| {
         source.seek(SeekFrom::Start(pos as u64))
@@ -810,9 +1013,9 @@ fn wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
     let mut format = [0; 26];
     read_at(fmt_off, &mut format[..fmt_size.min(26)])?;
     let word = |at: usize| u16::from_le_bytes(format[at..at + 2].try_into().expect("two bytes"));
-    // Plain PCM, or an extensible format that stands for plain PCM.
-    let pcm = fmt_size >= 26 && word(0) == 0xfffe && word(24) == 1 || word(0) == 1;
-    if !pcm {
+    // Both integer and floating-point PCM can be copied without quantizing.
+    let code = if fmt_size >= 26 && word(0) == 0xfffe { word(24) } else { word(0) };
+    if !matches!(code, 1 | 3) {
         return Err("Loop export slices PCM WAV sources only".into());
     }
     let channels = u32::from(word(2));
@@ -822,38 +1025,58 @@ fn wav_layout(mut source: impl Read + Seek) -> R<WavLayout> {
         return Err("The WAV format chunk is empty".into());
     }
     let frame_bytes = (channels * bits / 8) as usize;
+    if frame_bytes != usize::from(word(12)) || data_size % frame_bytes != 0 {
+        return Err("The WAV samples are not aligned to whole frames".into());
+    }
     let total_frames = data_size / frame_bytes;
-    Ok(WavLayout { fmt_off, fmt_size, data_off, frame_bytes, total_frames, rate })
+    Ok(WavLayout {
+        fmt_off, fmt_size, data_off, frame_bytes, total_frames, rate,
+        channels: word(2), code, bits: word(14),
+    })
 }
 
 /// Slice one span of a WAV source into a file of its own, leaving the source
 /// untouched. The slice starts and ends on whole sample frames of the clip.
-fn export_wav(source: &Path, start_ms: u64, end_ms: u64, output: &Path) -> R<Exported> {
-    let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    let layout = wav_layout(Cursor::new(&bytes))?;
+fn export_wav(source: &Path, start_ms: u64, end_ms: u64, output: &Path, layout: WavLayout) -> R<Exported> {
     validate_span(start_ms, end_ms, Some(layout.duration_ms()))?;
-    let WavLayout { fmt_off, fmt_size, data_off, frame_bytes, total_frames, rate } = layout;
-    let first = start_ms * u64::from(rate) / 1000;
-    let last = (end_ms * u64::from(rate) / 1000).min(total_frames as u64);
-    let from = (first * frame_bytes as u64) as usize;
-    let to = (last * frame_bytes as u64) as usize;
-    let slice_len = to - from;
-    if slice_len + fmt_size + 20 > u32::MAX as usize {
-        return Err("The loop clip is too large for a WAV file".into());
+    let WavLayout { fmt_off, fmt_size, data_off, frame_bytes, rate, .. } = layout;
+    let first = frame_at(start_ms, rate);
+    let last = frame_at(end_ms, rate);
+    if first == last {
+        return Err("The loop span holds no audio samples".into());
     }
-    let mut out: Vec<u8> = Vec::with_capacity(12 + 8 + fmt_size + 8 + slice_len);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&((4 + 8 + fmt_size + 8 + slice_len) as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVE");
-    out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&(fmt_size as u32).to_le_bytes());
-    out.extend_from_slice(&bytes[fmt_off..fmt_off + fmt_size]);
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(slice_len as u32).to_le_bytes());
-    out.extend_from_slice(&bytes[data_off + from..data_off + to]);
-    fs::write(output, &out).map_err(|e| format!("{}: {e}", output.display()))?;
+    let slice_len = (last - first) * frame_bytes;
+    let size = u32::try_from(20 + fmt_size.next_multiple_of(2) + slice_len.next_multiple_of(2))
+        .map_err(|_| "The loop clip is too large for a WAV file")?;
+    let write = || -> std::io::Result<()> {
+        let mut input = File::open(source)?;
+        let mut out = File::create_new(output)?;
+        out.write_all(b"RIFF")?;
+        out.write_all(&size.to_le_bytes())?;
+        out.write_all(b"WAVE")?;
+        for (tag, offset, len) in [
+            (b"fmt ", fmt_off, fmt_size),
+            (b"data", data_off + first * frame_bytes, slice_len),
+        ] {
+            out.write_all(tag)?;
+            out.write_all(&(len as u32).to_le_bytes())?;
+            input.seek(SeekFrom::Start(offset as u64))?;
+            if std::io::copy(&mut (&mut input).take(len as u64), &mut out)? != len as u64 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if len % 2 == 1 {
+                out.write_all(&[0])?;
+            }
+        }
+        Ok(())
+    };
+    write().map_err(|e| format!("{}: {e}", output.display()))?;
+    let checked = wav_layout(File::open(output).map_err(|e| e.to_string())?)?;
+    if checked.total_frames != last - first {
+        return Err("The exported WAV has an incomplete sample range".into());
+    }
     Ok(Exported {
-        duration_ms: (last - first) * 1000 / u64::from(rate),
+        duration_ms: checked.duration_ms(),
         tracks: 1,
     })
 }
@@ -1110,6 +1333,80 @@ mod tests {
             out.push((i % 251) as u8);
         }
         fs::write(path, &out).expect("the WAV file is written");
+    }
+
+    #[test]
+    fn publication_protects_aliases_and_racing_writers_and_cleans_up_failed_clips() {
+        let dir = scratch("publication");
+        let store = dir.join("loops.json");
+        let source = dir.join("tone.wav");
+        write_wav(&source, 500);
+        let original = fs::read(&source).unwrap();
+        operation_at(
+            &json!({"source":source,"name":"slice","start_ms":100,"end_ms":400}),
+            &store,
+        )
+        .unwrap();
+        let alias = dir.join("alias.wav");
+        fs::hard_link(&source, &alias).unwrap();
+        let request = |out: &Path| {
+            json!({"action":"export","source":source,"name":"slice",
+                                         "output":out,"overwrite":true})
+        };
+        for out in [&source, &alias, &store] {
+            assert!(operation_at(&request(out), &store).is_err());
+        }
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_eq!(load_store_at(&store).unwrap().loops.len(), 1);
+
+        let target = dir.join("clip.wav");
+        let stage = ClipStage::new(&target).unwrap();
+        fs::write(&stage.path, b"pending").unwrap();
+        fs::write(&target, b"racing output").unwrap();
+        assert!(stage.publish(&source, &store, &target, false).is_err());
+        let folder = stage.path.parent().unwrap().to_owned();
+        drop(stage);
+        assert!(!folder.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"racing output");
+        operation_at(&request(&target), &store).unwrap();
+        assert_eq!(
+            &fs::read(&target).unwrap()[44..],
+            &original[44 + 19_200..44 + 76_800]
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
+    fn renamed_audio_is_decoded_and_sliced_at_sample_boundaries() {
+        use crate::audio_codecs::{flac, PcmTrack};
+        let dir = scratch("flac");
+        let store = dir.join("loops.json");
+        let source = dir.join("recording.data");
+        let pcm = PcmTrack::new(
+            44_100,
+            1,
+            (0..44_100).map(|i| ((i % 256) as f32 - 128.0) / 128.0).collect(),
+        );
+        fs::write(&source, flac::encode_flac(&pcm).unwrap()).unwrap();
+        operation_at(
+            &json!({"source":source,"name":"slice","start_ms":121,"end_ms":621}),
+            &store,
+        )
+        .unwrap();
+        let output = dir.join("selection.flac");
+        operation_at(
+            &json!({"action":"export","source":source,"name":"slice","output":output}),
+            &store,
+        )
+        .unwrap();
+        let decoded = flac::decode_flac(&fs::read(&output).unwrap()).unwrap();
+        let recorded = flac::decode_flac(&fs::read(&source).unwrap()).unwrap();
+        assert_eq!(decoded.frames(), 22_050);
+        assert!(decoded
+            .samples
+            .iter()
+            .zip(&recorded.samples[5336..27386])
+            .all(|(a, b)| (a - b).abs() <= 1.0 / 8_388_608.0));
     }
 
     #[test]
@@ -1420,11 +1717,11 @@ mod tests {
         .expect("the loop is saved");
         let err = operation_at(
             &json!({"action": "export", "source": txt_source.to_string_lossy(),
-                    "name": "span", "output": out.to_string_lossy()}),
+                    "name": "span", "output": dir.join("invalid.wav")}),
             &store_file,
         )
         .expect_err("an unsupported source is refused");
-        assert!(err.contains("MP4 and WAV"), "{err}");
+        assert!(err.contains("Unrecognized loop source"), "{err}");
         fs::remove_dir_all(&dir).ok();
     }
 }

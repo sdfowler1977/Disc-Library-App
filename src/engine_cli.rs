@@ -7314,6 +7314,7 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --playback-loops delete   '{"source":"movie.mp4","name":"chorus"}'
 --playback-loops clear    '{"source":"movie.mp4"}'
 --playback-loops export   '{"source":"movie.mp4","name":"chorus","output":"chorus.mp4"}'
+--playback-loops export   '{"source":"song.flac","name":"solo","output":"solo.wav","overwrite":false}'
 --dvd-remote inspect    '{"source":"disc"}'
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
@@ -10535,7 +10536,9 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::auto_reframe::operation(&x)
         }
-        "playback_loops" => crate::playback_loops::operation(&x),
+        "playback_loops" => crate::playback_loops::operation_with_renderer(
+            &x, &crate::playback_loops::store_path(), crate::audio_io::render_loop,
+        ),
         "legacy_intake" => {
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
