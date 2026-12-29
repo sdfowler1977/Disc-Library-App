@@ -6,7 +6,8 @@ use crate::per_app_audio::AppStream;
 use crate::screen_capture::analysis::AudioChunk;
 use crate::screen_capture::frame::R;
 use disc_library::studio_audio_mixer::{
-    ApplicationInput, Block, BusSettings, Mixer, Route, TrackSettings,
+    compute_group_sync_delays, ApplicationInput, Block, BusSettings, Mixer, Route,
+    SourceBalanceSyncConfig, TrackSettings,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -80,6 +81,17 @@ impl ApplicationSources {
         faders: &BTreeMap<u64, (bool, f64)>,
         solo: &BTreeSet<u64>,
     ) -> R<Option<ApplicationFrame>> {
+        self.read_with_balance(pts_ms, mic, faders, solo, &BTreeMap::new())
+    }
+
+    pub fn read_with_balance(
+        &mut self,
+        pts_ms: u64,
+        mic: Option<AudioChunk>,
+        faders: &BTreeMap<u64, (bool, f64)>,
+        solo: &BTreeSet<u64>,
+        balance: &BTreeMap<u64, SourceBalanceSyncConfig>,
+    ) -> R<Option<ApplicationFrame>> {
         let previous = self.last_ms.replace(pts_ms);
         let elapsed = pts_ms.saturating_sub(previous.unwrap_or(pts_ms));
         let len = usize::try_from(elapsed)
@@ -120,7 +132,9 @@ impl ApplicationSources {
         if len == 0 {
             return Ok(None);
         }
-        self.desk.mix(&blocks, faders, solo).map(Some)
+        self.desk
+            .mix_with_balance(&blocks, faders, solo, balance)
+            .map(Some)
     }
 }
 
@@ -129,6 +143,7 @@ struct Channel {
     label: String,
     isolated: bool,
     stream: bool,
+    default_balance: SourceBalanceSyncConfig,
 }
 
 pub(crate) struct ApplicationDesk {
@@ -146,6 +161,7 @@ pub(crate) struct ApplicationFrame {
     /// Monitor each post-fader channel independently, including muted ones.
     pub channels: Vec<(u64, Block)>,
     pub app_count: usize,
+    pub base_sync_offset_ms: f64,
 }
 
 impl ApplicationDesk {
@@ -173,7 +189,8 @@ impl ApplicationDesk {
                        program: bool,
                        stream: bool,
                        archive: bool,
-                       isolated: bool|
+                       isolated: bool,
+                       default_balance: SourceBalanceSyncConfig|
          -> R<()> {
             let stream = stream && (stream_track == 1 || stream_track == id);
             let mut routes = Vec::new();
@@ -196,6 +213,10 @@ impl ApplicationDesk {
             mixer
                 .add_track(TrackSettings {
                     name: name.to_owned(),
+                    pan: default_balance.balance,
+                    pan_law: default_balance.pan_law,
+                    mono_downmix: default_balance.mono_downmix,
+                    smoothing_ms: default_balance.smoothing_ms,
                     routes,
                     ..Default::default()
                 })
@@ -205,11 +226,12 @@ impl ApplicationDesk {
                 label: name.to_owned(),
                 isolated,
                 stream,
+                default_balance,
             });
             Ok(())
         };
         if mic {
-            add(2, "Microphone", true, true, true, true)?;
+            add(2, "Microphone", true, true, true, true, SourceBalanceSyncConfig::default())?;
         }
         for (index, input) in inputs.iter().enumerate() {
             add(
@@ -219,6 +241,13 @@ impl ApplicationDesk {
                 input.stream,
                 input.vod,
                 input.isolated,
+                SourceBalanceSyncConfig {
+                    balance: input.balance,
+                    pan_law: input.pan_law,
+                    mono_downmix: input.mono_downmix,
+                    sync_offset_ms: input.sync_offset_ms,
+                    smoothing_ms: 10.0,
+                },
             )?;
         }
         Ok(Self {
@@ -272,8 +301,31 @@ impl ApplicationDesk {
         faders: &BTreeMap<u64, (bool, f64)>,
         solo: &BTreeSet<u64>,
     ) -> R<ApplicationFrame> {
+        self.mix_with_balance(blocks, faders, solo, &BTreeMap::new())
+    }
+
+    pub fn mix_with_balance(
+        &mut self,
+        blocks: &[Block],
+        faders: &BTreeMap<u64, (bool, f64)>,
+        solo: &BTreeSet<u64>,
+        balance: &BTreeMap<u64, SourceBalanceSyncConfig>,
+    ) -> R<ApplicationFrame> {
+        let configs: Vec<SourceBalanceSyncConfig> = self
+            .channels
+            .iter()
+            .map(|ch| {
+                balance
+                    .get(&ch.id)
+                    .copied()
+                    .unwrap_or(ch.default_balance)
+            })
+            .collect();
+        let offsets: Vec<f64> = configs.iter().map(|c| c.sync_offset_ms).collect();
+        let (base_sync_offset_ms, causal_delays) = compute_group_sync_delays(&offsets, 0.0);
         for (i, channel) in self.channels.iter().enumerate() {
             let (muted, gain_db) = faders.get(&channel.id).copied().unwrap_or_default();
+            let cfg = configs[i];
             let mut settings = self
                 .mixer
                 .track_settings(i)
@@ -281,6 +333,11 @@ impl ApplicationDesk {
                 .clone();
             settings.mute = muted || (!solo.is_empty() && !solo.contains(&channel.id));
             settings.gain_db = gain_db;
+            settings.pan = cfg.balance;
+            settings.pan_law = cfg.pan_law;
+            settings.mono_downmix = cfg.mono_downmix;
+            settings.sync_offset_ms = causal_delays[i];
+            settings.smoothing_ms = cfg.smoothing_ms;
             self.mixer
                 .set_track_settings(i, settings)
                 .map_err(|e| e.to_string())?;
@@ -305,6 +362,7 @@ impl ApplicationDesk {
             vod,
             channels,
             app_count: self.app_count,
+            base_sync_offset_ms,
         })
     }
 }
