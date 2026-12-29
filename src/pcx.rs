@@ -764,23 +764,184 @@ pub fn encode_peak_bytes(
         .checked_add(max_payload)
         .and_then(|v| v.checked_add(palette_trailer))
         .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let palette_entries = if format == PixelFormat::Palette8 {
+        PALETTE_COLOURS * std::mem::size_of::<[u8; 3]>()
+    } else {
+        0
+    };
     let scanline_and_output = raw_len
         .checked_add(max_output)
+        .and_then(|v| v.checked_add(palette_entries))
         .ok_or_else(|| "the picture data size overflows".to_owned())?;
     let peak = if format == PixelFormat::Palette8 {
-        // Worst-case quantisation holds pixel_colour (4 B/px), groups (4 B/px),
-        // group_of (4 B/px), and indices (1 B/px) simultaneously.
-        let quantise_peak = pixels
-            .checked_mul(13)
-            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        let quantise_peak = quantise_peak_bytes(pixels)?;
         let copy_peak = pixels
             .checked_add(raw_len)
+            .and_then(|v| v.checked_add(palette_entries))
             .ok_or_else(|| "the picture data size overflows".to_owned())?;
         scanline_and_output.max(quantise_peak).max(copy_peak)
     } else {
         scanline_and_output
     };
     u64::try_from(peak).map_err(|_| "the picture data size overflows".to_owned())
+}
+
+/// Maximum number of distinct 24-bit RGB colours a picture with `pixels`
+/// pixels can hold.
+const MAX_RGB24_COLOURS: usize = 1 << 24;
+
+/// Initial capacity step used when growing Palette8 quantisation tables.
+const QUANTISE_INITIAL_CAPACITY: usize = PALETTE_COLOURS;
+
+/// Bucket count allocated by `std::collections::HashMap` (hashbrown, 7/8 load
+/// factor) for a given logical `capacity`.
+fn hash_map_buckets(capacity: usize) -> Result<usize, String> {
+    if capacity == 0 {
+        return Ok(0);
+    }
+    if capacity < 4 {
+        return Ok(4);
+    }
+    if capacity < 8 {
+        return Ok(8);
+    }
+    let min_buckets = capacity
+        .checked_mul(8)
+        .map(|v| v.div_ceil(7))
+        .ok_or_else(|| "the picture colour table size overflows".to_owned())?;
+    min_buckets
+        .checked_next_power_of_two()
+        .ok_or_else(|| "the picture colour table size overflows".to_owned())
+}
+
+/// Conservative backing allocation in bytes for a `HashMap<u32, u32>` with
+/// logical `capacity` (bucket key-value pairs plus control bytes and SIMD
+/// group padding).
+fn hash_map_bytes(capacity: usize) -> Result<usize, String> {
+    let buckets = hash_map_buckets(capacity)?;
+    if buckets == 0 {
+        return Ok(0);
+    }
+    let per_bucket = std::mem::size_of::<(u32, u32)>() + 1;
+    buckets
+        .checked_mul(per_bucket)
+        .and_then(|v| v.checked_add(32))
+        .ok_or_else(|| "the picture colour table size overflows".to_owned())
+}
+
+/// Maximum logical capacity `HashMap` exposes for `buckets` buckets.
+fn hash_map_usable_capacity(buckets: usize) -> usize {
+    if buckets < 8 {
+        buckets.saturating_sub(1)
+    } else {
+        buckets - buckets / 8
+    }
+}
+
+/// Worst-case heap peak (in bytes) during `quantise_with_resident` for a
+/// picture with `pixels` pixels, including `pixel_colour`, `colours`, the
+/// growing `HashMap<u32, u32>` (and transient old+new tables during growth),
+/// and the median-cut / palette-index stages.
+fn quantise_peak_bytes(pixels: usize) -> Result<usize, String> {
+    let max_unique = pixels.min(MAX_RGB24_COLOURS);
+    let pixel_colour_bytes = pixels
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+
+    // Simulate the controlled growth of `colours: Vec<u32>` up to `max_unique`
+    // to capture both steady-state and transient old+new reallocation peak.
+    let mut colours_cap = 0usize;
+    let mut colours_transient_peak = 0usize;
+    while colours_cap < max_unique {
+        let next_cap = if colours_cap == 0 {
+            QUANTISE_INITIAL_CAPACITY.min(max_unique)
+        } else {
+            colours_cap.saturating_mul(2).min(max_unique)
+        };
+        let old_bytes = colours_cap
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        let new_bytes = next_cap
+            .checked_mul(std::mem::size_of::<u32>())
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        let peak = old_bytes
+            .checked_add(new_bytes)
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        colours_transient_peak = colours_transient_peak.max(peak);
+        colours_cap = next_cap;
+    }
+    let colours_final_bytes = colours_cap
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+
+    // Simulate the controlled growth of `seen: HashMap<u32, u32>` up to
+    // `max_unique` to capture both steady-state and transient rehash peak.
+    let mut seen_cap = 0usize;
+    let mut seen_transient_peak = 0usize;
+    while seen_cap < max_unique {
+        let next_req = if seen_cap == 0 {
+            QUANTISE_INITIAL_CAPACITY.min(max_unique)
+        } else {
+            seen_cap.saturating_mul(2).min(max_unique)
+        };
+        let old_bytes = hash_map_bytes(seen_cap)?;
+        let new_buckets = hash_map_buckets(next_req)?;
+        let new_cap = hash_map_usable_capacity(new_buckets);
+        let new_bytes = hash_map_bytes(new_cap)?;
+        let peak = old_bytes
+            .checked_add(new_bytes)
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        seen_transient_peak = seen_transient_peak.max(peak);
+        seen_cap = new_cap.max(next_req);
+    }
+    let seen_final_bytes = hash_map_bytes(seen_cap)?;
+
+    // During deduplication, `colours` and `seen` grow sequentially (never
+    // overlapping their transient realloc/rehash copies), while both coexist
+    // with `pixel_colour`.
+    let dedup_colours_grow = pixel_colour_bytes
+        .checked_add(colours_transient_peak)
+        .and_then(|v| v.checked_add(seen_final_bytes))
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let dedup_seen_grow = pixel_colour_bytes
+        .checked_add(colours_final_bytes)
+        .and_then(|v| v.checked_add(seen_transient_peak))
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let dedup_peak = dedup_colours_grow.max(dedup_seen_grow);
+
+    let entries_bytes = PALETTE_COLOURS * std::mem::size_of::<[u8; 3]>();
+    let exact_colours_bytes = max_unique
+        .min(PALETTE_COLOURS)
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+    let exact_peak = pixel_colour_bytes
+        .checked_add(exact_colours_bytes)
+        .and_then(|v| v.checked_add(entries_bytes))
+        .and_then(|v| v.checked_add(pixels))
+        .ok_or_else(|| "the picture data size overflows".to_owned())?;
+
+    let median_cut_peak = if max_unique > PALETTE_COLOURS {
+        let groups_bytes = PALETTE_COLOURS * std::mem::size_of::<std::ops::Range<usize>>();
+        let order_and_map = max_unique
+            .checked_mul(std::mem::size_of::<u32>() + std::mem::size_of::<u8>())
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        let split_stage = pixel_colour_bytes
+            .checked_add(colours_final_bytes)
+            .and_then(|v| v.checked_add(order_and_map))
+            .and_then(|v| v.checked_add(groups_bytes))
+            .and_then(|v| v.checked_add(entries_bytes))
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        let index_stage = pixel_colour_bytes
+            .checked_add(max_unique)
+            .and_then(|v| v.checked_add(entries_bytes))
+            .and_then(|v| v.checked_add(pixels))
+            .ok_or_else(|| "the picture data size overflows".to_owned())?;
+        split_stage.max(index_stage)
+    } else {
+        0
+    };
+
+    Ok(dedup_peak.max(exact_peak).max(median_cut_peak))
 }
 
 /// Write a picture as a PCX file.
@@ -886,6 +1047,7 @@ pub fn encode_with_resident(
         )?;
     }
 
+    let mut palette_lease = crate::memory_budget::HostMemoryLease::empty();
     let mut palette = None;
     let exact = match format {
         PixelFormat::Palette8 => {
@@ -901,6 +1063,7 @@ pub fn encode_with_resident(
             }
             let exact = quantised.exact && !alpha_dropped;
             palette = Some(quantised.entries);
+            palette_lease = quantised.palette_lease;
             // Release quantised indices and their lease before reserving the
             // encoded output buffer.
             drop(quantised.indices);
@@ -972,6 +1135,8 @@ pub fn encode_with_resident(
             let colour = entries.get(index).copied().unwrap_or([0, 0, 0]);
             bytes.extend_from_slice(&colour);
         }
+        drop(entries);
+        drop(palette_lease);
     }
     if bytes.capacity() as u64 > output_lease.bytes() {
         output_lease.expand(
@@ -1333,14 +1498,33 @@ fn run_length_decode(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
 /// The palette of a picture and the index of every one of its pixels.
 struct Quantised {
     /// The colours of the palette, in the order the indices name them.
+    /// Declared before `palette_lease` so the buffer drops before its
+    /// reservation is released.
     entries: Vec<[u8; 3]>,
     /// The palette index of every pixel. Declared before `memory_lease` so the
     /// buffer drops before the reservation is released.
     indices: Vec<u8>,
     /// The palette holds every colour of the picture.
     exact: bool,
+    /// The reservation covering the retained palette-entry buffer.
+    palette_lease: crate::memory_budget::HostMemoryLease,
     /// The reservation covering the retained palette-index buffer.
     memory_lease: crate::memory_budget::HostMemoryLease,
+}
+
+/// Sync a live [`HostMemoryLease`] to `target_bytes`, expanding against the
+/// active budget if larger or shrinking immediately if smaller.
+fn sync_lease(
+    lease: &mut crate::memory_budget::HostMemoryLease,
+    target_bytes: u64,
+    resident: u64,
+) -> Result<(), String> {
+    if target_bytes > lease.bytes() {
+        lease.expand(target_bytes - lease.bytes(), resident)?;
+    } else if target_bytes < lease.bytes() {
+        lease.shrink(target_bytes);
+    }
+    Ok(())
 }
 
 /// Build the palette of a picture and the index of every one of its pixels
@@ -1352,34 +1536,119 @@ struct Quantised {
 /// brings the colours closer together.
 fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, String> {
     let pixels = rgb.len() / 3;
+    let max_unique = pixels.min(MAX_RGB24_COLOURS);
+    let resident_u64 = resident as u64;
+
     let pixel_colour_bytes = pixels
         .checked_mul(std::mem::size_of::<u32>())
         .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
     let mut work_lease =
-        crate::memory_budget::reserve_host_memory(pixel_colour_bytes as u64, resident as u64)?;
+        crate::memory_budget::reserve_host_memory(pixel_colour_bytes as u64, resident_u64)?;
     let mut pixel_colour: Vec<u32> = Vec::new();
     pixel_colour
         .try_reserve_exact(pixels)
         .map_err(|e| format!("cannot allocate PCX quantisation buffer: {e}"))?;
+    let pixel_colour_cap_bytes = pixel_colour
+        .capacity()
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())? as u64;
+    sync_lease(&mut work_lease, pixel_colour_cap_bytes, resident_u64)?;
+
+    // Leases are declared before their paired containers so each heap buffer
+    // drops before its reservation is released even on early error return.
+    let mut colours_lease = crate::memory_budget::HostMemoryLease::empty();
     let mut colours: Vec<u32> = Vec::new();
+    let mut seen_lease = crate::memory_budget::HostMemoryLease::empty();
     let mut seen: HashMap<u32, u32> = HashMap::new();
+
     for pixel in 0..pixels {
         let colour = (u32::from(rgb[pixel * 3]) << 16)
             | (u32::from(rgb[pixel * 3 + 1]) << 8)
             | u32::from(rgb[pixel * 3 + 2]);
-        let next = seen.len() as u32;
-        let index = *seen.entry(colour).or_insert_with(|| {
-            colours.push(colour);
-            next
-        });
-        pixel_colour.push(index);
+        if let Some(&index) = seen.get(&colour) {
+            pixel_colour.push(index);
+            continue;
+        }
+        let next = colours.len() as u32;
+
+        // Grow `colours` with a leased transient peak (old + new backing array)
+        // and fallible reservation before pushing the new unique colour.
+        if colours.len() == colours.capacity() {
+            let old_cap = colours.capacity();
+            let next_cap = if old_cap == 0 {
+                QUANTISE_INITIAL_CAPACITY.min(max_unique)
+            } else {
+                old_cap
+                    .saturating_mul(2)
+                    .min(max_unique)
+                    .max(colours.len() + 1)
+            };
+            let new_bytes = next_cap
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or_else(|| "the picture colour buffer overflows".to_owned())?
+                as u64;
+            colours_lease.expand(new_bytes, resident_u64)?;
+            colours
+                .try_reserve_exact(next_cap - colours.len())
+                .map_err(|e| format!("cannot allocate PCX colour table: {e}"))?;
+            let live_bytes = colours
+                .capacity()
+                .checked_mul(std::mem::size_of::<u32>())
+                .ok_or_else(|| "the picture colour buffer overflows".to_owned())?
+                as u64;
+            sync_lease(&mut colours_lease, live_bytes, resident_u64)?;
+        }
+
+        // Grow `seen` with a leased transient rehash peak (old + new hash table)
+        // and fallible reservation before inserting the new unique colour.
+        if seen.len() == seen.capacity() {
+            let old_cap = seen.capacity();
+            let next_req = if old_cap == 0 {
+                QUANTISE_INITIAL_CAPACITY.min(max_unique)
+            } else {
+                old_cap
+                    .saturating_mul(2)
+                    .min(max_unique)
+                    .max(seen.len() + 1)
+            };
+            let new_buckets = hash_map_buckets(next_req)?;
+            let new_bytes = hash_map_bytes(hash_map_usable_capacity(new_buckets))? as u64;
+            seen_lease.expand(new_bytes, resident_u64)?;
+            seen.try_reserve(next_req - seen.len())
+                .map_err(|e| format!("cannot allocate PCX colour map: {e}"))?;
+            let live_bytes = hash_map_bytes(seen.capacity())? as u64;
+            sync_lease(&mut seen_lease, live_bytes, resident_u64)?;
+        }
+
+        colours.push(colour);
+        seen.insert(colour, next);
+        pixel_colour.push(next);
     }
     drop(seen);
+    drop(seen_lease);
 
     if colours.len() <= PALETTE_COLOURS {
-        let entries = colours.iter().map(|colour| colour_bytes(*colour)).collect();
+        let entries_bytes = colours
+            .len()
+            .checked_mul(std::mem::size_of::<[u8; 3]>())
+            .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+        let mut palette_lease =
+            crate::memory_budget::reserve_host_memory(entries_bytes, resident_u64)?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(colours.len())
+            .map_err(|e| format!("cannot allocate PCX palette entries: {e}"))?;
+        for &colour in &colours {
+            entries.push(colour_bytes(colour));
+        }
+        let live_entries_bytes = entries
+            .capacity()
+            .checked_mul(std::mem::size_of::<[u8; 3]>())
+            .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+        sync_lease(&mut palette_lease, live_entries_bytes, resident_u64)?;
+
         let mut indices_lease =
-            crate::memory_budget::reserve_host_memory(pixels as u64, resident as u64)?;
+            crate::memory_budget::reserve_host_memory(pixels as u64, resident_u64)?;
         let mut indices = Vec::new();
         indices
             .try_reserve_exact(pixels)
@@ -1387,112 +1656,142 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
         for &index in &pixel_colour {
             indices.push(index as u8);
         }
-        if indices.capacity() as u64 > indices_lease.bytes() {
-            indices_lease.expand(
-                indices.capacity() as u64 - indices_lease.bytes(),
-                resident as u64,
-            )?;
-        }
+        sync_lease(&mut indices_lease, indices.capacity() as u64, resident_u64)?;
         drop(pixel_colour);
         drop(colours);
+        drop(colours_lease);
         drop(work_lease);
         return Ok(Quantised {
             entries,
             indices,
             exact: true,
+            palette_lease,
             memory_lease: indices_lease,
         });
     }
 
-    // Reserve working memory for median-cut groups and reverse lookup table.
-    let median_cut_bytes = colours
+    // Reserve working memory for the flat median-cut order buffer, fixed-size
+    // range list (<= 256 groups), and compact reverse lookup table (`u8`).
+    let order_bytes = colours
         .len()
-        .checked_mul(2 * std::mem::size_of::<u32>())
+        .checked_mul(std::mem::size_of::<u32>())
         .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
-    work_lease.expand(median_cut_bytes as u64, resident as u64)?;
+    let groups_bytes = PALETTE_COLOURS * std::mem::size_of::<std::ops::Range<usize>>();
+    let group_of_bytes = colours.len();
+    let median_cut_bytes = order_bytes
+        .checked_add(groups_bytes)
+        .and_then(|v| v.checked_add(group_of_bytes))
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+    work_lease.expand(median_cut_bytes as u64, resident_u64)?;
 
-    // Split the colours into groups: the group with the widest colour range
-    // is split again, at its median, until the palette holds every group.
-    let mut initial_group = Vec::new();
-    initial_group
+    // Split the colours into groups in place over one flat `colour_order`
+    // buffer: the group with the widest colour range is sorted in place with
+    // zero auxiliary heap allocation (every colour in `colours` is distinct, so
+    // unstable sort preserves the exact total order) and split at its median.
+    let mut colour_order: Vec<u32> = Vec::new();
+    colour_order
         .try_reserve_exact(colours.len())
         .map_err(|e| format!("cannot allocate PCX quantisation group: {e}"))?;
-    initial_group.extend(0..colours.len() as u32);
-    let mut groups: Vec<Vec<u32>> = vec![initial_group];
+    colour_order.extend(0..colours.len() as u32);
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    groups
+        .try_reserve_exact(PALETTE_COLOURS)
+        .map_err(|e| format!("cannot allocate PCX quantisation group list: {e}"))?;
+    groups.push(0..colours.len());
+
     while groups.len() < PALETTE_COLOURS {
         let mut chosen = None;
         let mut widest = 0u32;
         let mut largest = 0usize;
-        for (index, group) in groups.iter().enumerate() {
-            if group.len() < 2 {
+        for (index, range) in groups.iter().enumerate() {
+            let len = range.len();
+            if len < 2 {
                 continue;
             }
-            let range = colour_range(group, &colours);
-            if chosen.is_none() || range > widest || (range == widest && group.len() > largest) {
+            let range_span = colour_range(&colour_order[range.clone()], &colours);
+            if chosen.is_none() || range_span > widest || (range_span == widest && len > largest) {
                 chosen = Some(index);
-                widest = range;
-                largest = group.len();
+                widest = range_span;
+                largest = len;
             }
         }
         let Some(index) = chosen else { break };
-        let channel = widest_channel(&groups[index], &colours);
-        let mut group = std::mem::take(&mut groups[index]);
-        group.sort_by_key(|colour| {
+        let range = groups[index].clone();
+        let channel = widest_channel(&colour_order[range.clone()], &colours);
+        colour_order[range.clone()].sort_unstable_by_key(|colour| {
             let value = colours[*colour as usize];
             (channel_value(value, channel), value)
         });
-        let middle = group.len() / 2;
-        let rest = group.split_off(middle);
-        groups[index] = group;
-        groups.push(rest);
+        let middle = range.start + range.len() / 2;
+        groups[index] = range.start..middle;
+        groups.push(middle..range.end);
     }
 
-    let mut group_of = Vec::new();
+    let mut group_of: Vec<u8> = Vec::new();
     group_of
         .try_reserve_exact(colours.len())
         .map_err(|e| format!("cannot allocate PCX quantisation map: {e}"))?;
-    group_of.resize(colours.len(), 0u32);
-    for (index, group) in groups.iter().enumerate() {
-        for colour in group {
-            group_of[*colour as usize] = index as u32;
+    group_of.resize(colours.len(), 0u8);
+    for (index, range) in groups.iter().enumerate() {
+        let group_index = index as u8;
+        for &colour in &colour_order[range.clone()] {
+            group_of[colour as usize] = group_index;
         }
     }
-    let entries = groups
-        .iter()
-        .map(|group| {
-            let mut sum = [0u64; 3];
-            for colour in group {
-                let value = colours[*colour as usize];
-                sum[0] += u64::from((value >> 16) as u8);
-                sum[1] += u64::from((value >> 8) as u8);
-                sum[2] += u64::from(value as u8);
-            }
-            let count = group.len() as u64;
-            [
-                ((sum[0] + count / 2) / count) as u8,
-                ((sum[1] + count / 2) / count) as u8,
-                ((sum[2] + count / 2) / count) as u8,
-            ]
-        })
-        .collect();
+
+    let entries_bytes = groups
+        .len()
+        .checked_mul(std::mem::size_of::<[u8; 3]>())
+        .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+    let mut palette_lease =
+        crate::memory_budget::reserve_host_memory(entries_bytes, resident_u64)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(groups.len())
+        .map_err(|e| format!("cannot allocate PCX palette entries: {e}"))?;
+    for range in &groups {
+        let slice = &colour_order[range.clone()];
+        let mut sum = [0u64; 3];
+        for &colour in slice {
+            let value = colours[colour as usize];
+            sum[0] += u64::from((value >> 16) as u8);
+            sum[1] += u64::from((value >> 8) as u8);
+            sum[2] += u64::from(value as u8);
+        }
+        let count = slice.len() as u64;
+        entries.push([
+            ((sum[0] + count / 2) / count) as u8,
+            ((sum[1] + count / 2) / count) as u8,
+            ((sum[2] + count / 2) / count) as u8,
+        ]);
+    }
+    let live_entries_bytes = entries
+        .capacity()
+        .checked_mul(std::mem::size_of::<[u8; 3]>())
+        .ok_or_else(|| "the picture palette overflows".to_owned())? as u64;
+    sync_lease(&mut palette_lease, live_entries_bytes, resident_u64)?;
+
+    // Drop median-cut temporaries and shrink `work_lease` before reserving
+    // the output palette index buffer.
     drop(groups);
+    drop(colour_order);
     drop(colours);
+    drop(colours_lease);
+    let remaining_work_bytes = pixel_colour_cap_bytes
+        .checked_add(group_of.capacity() as u64)
+        .ok_or_else(|| "the picture colour buffer overflows".to_owned())?;
+    sync_lease(&mut work_lease, remaining_work_bytes, resident_u64)?;
 
     let mut indices_lease =
-        crate::memory_budget::reserve_host_memory(pixels as u64, resident as u64)?;
+        crate::memory_budget::reserve_host_memory(pixels as u64, resident_u64)?;
     let mut indices = Vec::new();
     indices
         .try_reserve_exact(pixels)
         .map_err(|e| format!("cannot allocate PCX palette index buffer: {e}"))?;
     for &colour in &pixel_colour {
-        indices.push(group_of[colour as usize] as u8);
+        indices.push(group_of[colour as usize]);
     }
-    if indices.capacity() as u64 > indices_lease.bytes() {
-        indices_lease.expand(
-            indices.capacity() as u64 - indices_lease.bytes(),
-            resident as u64,
-        )?;
-    }
+    sync_lease(&mut indices_lease, indices.capacity() as u64, resident_u64)?;
     drop(pixel_colour);
     drop(group_of);
     drop(work_lease);
@@ -1500,6 +1799,7 @@ fn quantise_with_resident(rgb: &[u8], resident: usize) -> Result<Quantised, Stri
         entries,
         indices,
         exact: false,
+        palette_lease,
         memory_lease: indices_lease,
     })
 }
@@ -1939,5 +2239,62 @@ mod tests {
         assert_eq!(copy.bytes(), encoded.bytes());
         assert_eq!(copy.leased_bytes(), copy.retained_bytes());
         assert_eq!(copy.unreserved_resident_bytes(), 0);
+    }
+
+    #[test]
+    fn hash_map_buckets_and_bytes_match_std_hashmap() {
+        for req in [0usize, 1, 3, 4, 7, 8, 14, 15, 256, 448, 1000, 28_672, 28_673, 65_536] {
+            let mut map: HashMap<u32, u32> = HashMap::new();
+            if req > 0 {
+                map.try_reserve(req).expect("try_reserve succeeds");
+            }
+            let cap = map.capacity();
+            let buckets = hash_map_buckets(cap).expect("buckets compute");
+            let req_buckets = hash_map_buckets(req).expect("req buckets compute");
+            assert!(
+                buckets >= req_buckets,
+                "req={req}, cap={cap}, buckets={buckets}, req_buckets={req_buckets}"
+            );
+            assert!(
+                hash_map_usable_capacity(buckets) >= cap,
+                "req={req}, cap={cap}, buckets={buckets}"
+            );
+            let bytes = hash_map_bytes(cap).expect("bytes compute");
+            if cap == 0 {
+                assert_eq!(bytes, 0);
+            } else {
+                assert!(bytes >= buckets * (std::mem::size_of::<(u32, u32)>() + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn palette8_high_cardinality_peak_and_in_place_median_cut() {
+        let width = 64u32;
+        let height = 32u32;
+        let pixels = (width * height) as usize;
+        // Every pixel is a distinct 24-bit colour (2048 unique colours > 256).
+        let rgb: Vec<u8> = (0..pixels)
+            .flat_map(|p| {
+                let c = (p as u32) * 4099;
+                [((c >> 16) & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, (c & 0xFF) as u8]
+            })
+            .collect();
+        let image = Image::new(width, height, rgb, None).expect("high-cardinality image builds");
+        let peak = encode_peak_bytes(width, height, PixelFormat::Palette8, Compression::Rle)
+            .expect("peak computes");
+        let old_underestimate = (pixels as u64) * 13;
+        assert!(
+            peak > old_underestimate,
+            "Palette8 peak ({peak}) must include colours + HashMap above old 13 B/px ({old_underestimate})"
+        );
+
+        let encoded =
+            encode(&image, PixelFormat::Palette8, Compression::Rle).expect("Palette8 encodes");
+        assert!(!encoded.exact, "2048 unique colours must trigger median cut");
+        let decoded = decode(encoded.bytes()).expect("Palette8 decodes");
+        assert_eq!(decoded.format, PixelFormat::Palette8);
+        assert_eq!(decoded.width(), width);
+        assert_eq!(decoded.height(), height);
     }
 }

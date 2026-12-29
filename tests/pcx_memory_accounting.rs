@@ -1554,3 +1554,136 @@ fn encode_leases_scanline_and_output_buffers_simultaneously() {
     drop(pal_encoded);
     assert_eq!(shared_reserved_host_bytes(), base);
 }
+
+/// High-cardinality Palette8 encoding (every pixel a distinct 24-bit colour)
+/// leases `pixel_colour`, `colours`, and the growing `HashMap` against the
+/// active R16 memory budget, includes their true peak in `encode_peak_bytes`,
+/// refuses underestimated ceilings without leaking leases, isolates refusals
+/// from low-cardinality images, and runs uncapped in YOLO mode.
+#[test]
+fn palette8_high_cardinality_accounts_for_colours_and_hashmap_peak() {
+    const W: u32 = 256;
+    const H: u32 = 256;
+    let pixels = (W * H) as usize; // 65,536 distinct RGB colours
+
+    let mut high_rgb = Vec::with_capacity(pixels * 3);
+    for p in 0..pixels {
+        let r = (p & 0xFF) as u8;
+        let g = ((p >> 8) & 0xFF) as u8;
+        let b = ((p.wrapping_mul(37) >> 4) & 0xFF) as u8;
+        high_rgb.extend_from_slice(&[r, g, b]);
+    }
+    let high_card = Image::new(W, H, high_rgb, None).expect("high-cardinality image builds");
+
+    // Low-cardinality image of the same dimensions (16 distinct colours).
+    let low_rgb: Vec<u8> = (0..pixels)
+        .flat_map(|p| {
+            let v = ((p % 16) * 16) as u8;
+            [v, 255 - v, 0x40]
+        })
+        .collect();
+    let low_card = Image::new(W, H, low_rgb, None).expect("low-cardinality image builds");
+
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let base = shared_reserved_host_bytes();
+
+    let declared_peak =
+        pcx::encode_peak_bytes(W, H, PixelFormat::Palette8, Compression::Rle)
+            .expect("encode_peak_bytes computes");
+    let old_underestimate = (pixels as u64) * 13; // 851,968 B (missed colours + HashMap)
+    assert!(
+        declared_peak > old_underestimate * 2,
+        "declared Palette8 peak ({declared_peak}) must account for colours + HashMap well beyond old 13 B/px ({old_underestimate})"
+    );
+
+    // 1. Under the old 13 B/px ceiling, high-cardinality Palette8 MUST refuse
+    //    because pixel_colour + colours + growing HashMap exceeds it.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(old_underestimate));
+    let err = pcx::encode(&high_card, PixelFormat::Palette8, Compression::Rle)
+        .expect_err("high-cardinality Palette8 must refuse old underestimated 13 B/px ceiling");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name memory budget: {err}"
+    );
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base,
+        "refused high-cardinality Palette8 encode must release all temporary leases"
+    );
+
+    // 2. Scoped failure isolation: under the exact same 13 B/px ceiling, a
+    //    low-cardinality 256x256 image (16 colours) still encodes cleanly
+    //    because its colours/HashMap tables stay tiny.
+    let low_encoded = pcx::encode(&low_card, PixelFormat::Palette8, Compression::Rle)
+        .expect("low-cardinality image succeeds under the same ceiling");
+    assert!(low_encoded.exact, "16 colours fit exactly in Palette8");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + low_encoded.retained_bytes() as u64
+    );
+    drop(low_encoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 3. Even above pixel_colour + colours (~512 KiB) and steady-state map
+    //    growth (~1.5 MiB), a ceiling below the actual HashMap rehash peak
+    //    must still refuse cleanly.
+    let mid_ceiling = declared_peak - 256 * 1024;
+    assert!(mid_ceiling > old_underestimate);
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(mid_ceiling));
+    assert!(
+        pcx::encode(&high_card, PixelFormat::Palette8, Compression::Rle).is_err(),
+        "high-cardinality Palette8 must refuse ceiling below real HashMap rehash peak"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 4. Exact declared_peak admits the high-cardinality image, produces a
+    //    valid decodable PCX, releases all working leases, and retains only
+    //    the output buffer lease.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(declared_peak));
+    let encoded = pcx::encode(&high_card, PixelFormat::Palette8, Compression::Rle)
+        .expect("high-cardinality Palette8 succeeds at declared encode_peak_bytes");
+    assert!(!encoded.exact, "65,536 distinct colours require median cut");
+    assert_eq!(encoded.leased_bytes(), encoded.retained_bytes());
+    assert_eq!(encoded.unreserved_resident_bytes(), 0);
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + encoded.retained_bytes() as u64
+    );
+    let decoded = pcx::decode(encoded.bytes()).expect("quantised PCX decodes");
+    assert_eq!(decoded.width(), W);
+    assert_eq!(decoded.height(), H);
+    assert_eq!(decoded.format, PixelFormat::Palette8);
+    drop(decoded);
+    drop(encoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 5. encode_with_resident accounts for caller resident bytes alongside
+    //    Palette8 quantisation growth.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(declared_peak));
+    assert!(
+        pcx::encode_with_resident(&high_card, PixelFormat::Palette8, Compression::Rle, 1).is_err(),
+        "caller resident byte must tip exact high-cardinality Palette8 peak over ceiling"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(declared_peak + 1));
+    let with_res = pcx::encode_with_resident(&high_card, PixelFormat::Palette8, Compression::Rle, 1)
+        .expect("encode_with_resident succeeds with 1 extra byte of ceiling");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + with_res.retained_bytes() as u64
+    );
+    drop(with_res);
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 6. YOLO mode lifts the finite ceiling while keeping Encoded truthfully leased.
+    let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(TIGHT));
+    let yolo = pcx::encode(&high_card, PixelFormat::Palette8, Compression::Rle)
+        .expect("YOLO mode encodes high-cardinality Palette8 uncapped");
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + yolo.retained_bytes() as u64
+    );
+    drop(yolo);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}

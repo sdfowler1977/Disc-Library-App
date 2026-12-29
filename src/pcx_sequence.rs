@@ -10,11 +10,15 @@
 //! The pictures are written by the product's own codec in
 //! [`disc_library::pcx`]; no third-party library takes part in it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -213,11 +217,540 @@ impl Report {
     }
 }
 
+/// Maximum streaming write buffer size used when saving a manifest.
+const MANIFEST_WRITE_BUFFER_MAX: usize = 64 * 1024;
+
+/// Failure classification for [`Manifest::load`] so [`Manifest::load_lenient`]
+/// ignores missing or malformed sidecar files without swallowing memory-budget
+/// or allocation refusals.
+enum ManifestLoadError {
+    Budget(String),
+    Allocation(String),
+    IoOrParse(String),
+}
+
+impl ManifestLoadError {
+    fn into_message(self) -> String {
+        match self {
+            ManifestLoadError::Budget(msg)
+            | ManifestLoadError::Allocation(msg)
+            | ManifestLoadError::IoOrParse(msg) => msg,
+        }
+    }
+}
+
+/// Conservative resident memory (in bytes) for one `(name, digest)` entry in
+/// `Manifest::files`, including both `String` heap buffers and `BTreeMap` node
+/// overhead (up to 2x slot occupancy plus node metadata).
+fn manifest_entry_bytes(name_bytes: usize, digest_bytes: usize) -> Result<u64, String> {
+    let overhead = std::mem::size_of::<(String, String)>() * 2 + 32;
+    let total = overhead
+        .checked_add(name_bytes)
+        .and_then(|v| v.checked_add(digest_bytes))
+        .ok_or_else(|| format!("{OPERATION_NAME}: manifest size overflow"))?;
+    u64::try_from(total).map_err(|_| format!("{OPERATION_NAME}: manifest size overflow"))
+}
+
+/// Allocate an owned `String` copy of `text` with fallible exact reservation.
+fn try_clone_str(text: &str, what: &str) -> Result<String, String> {
+    let mut out = String::new();
+    out.try_reserve_exact(text.len())
+        .map_err(|e| format!("{OPERATION_NAME}: cannot allocate {what}: {e}"))?;
+    out.push_str(text);
+    Ok(out)
+}
+
+/// Sync a live [`HostMemoryLease`] to `target_bytes`.
+fn sync_host_lease(
+    lease: &mut HostMemoryLease,
+    target_bytes: u64,
+    context: &str,
+) -> Result<(), String> {
+    if target_bytes > lease.bytes() {
+        lease
+            .expand(target_bytes - lease.bytes(), 0)
+            .map_err(|e| format!("{OPERATION_NAME}: {context}: {e}"))?;
+    } else if target_bytes < lease.bytes() {
+        lease.shrink(target_bytes);
+    }
+    Ok(())
+}
+
+/// Zero-allocation byte counter for measuring serialized manifest output.
+struct ByteCounter(usize);
+
+impl Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(buf.len())
+            .ok_or_else(|| std::io::Error::other("manifest size overflow"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Buffered file writer backed by an R16 [`HostMemoryLease`] and fallible
+/// `try_reserve_exact` buffer. `buf` is declared before `_lease` so the buffer
+/// drops before its reservation is released.
+struct BudgetedFileWriter {
+    file: fs::File,
+    buf: Vec<u8>,
+    _lease: HostMemoryLease,
+}
+
+impl BudgetedFileWriter {
+    fn new(file: fs::File, capacity: usize) -> Result<Self, String> {
+        let mut lease = reserve_host_memory(capacity as u64, 0)
+            .map_err(|e| format!("{OPERATION_NAME}: cannot write the manifest: {e}"))?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity)
+            .map_err(|e| format!("{OPERATION_NAME}: cannot allocate manifest write buffer: {e}"))?;
+        sync_host_lease(&mut lease, buf.capacity() as u64, "cannot write the manifest")?;
+        Ok(Self {
+            file,
+            buf,
+            _lease: lease,
+        })
+    }
+}
+
+impl Write for BudgetedFileWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.buf.capacity() == 0 {
+            return self.file.write(data);
+        }
+        if data.len() >= self.buf.capacity() {
+            self.flush()?;
+            self.file.write_all(data)?;
+            return Ok(data.len());
+        }
+        if self.buf.len() + data.len() > self.buf.capacity() {
+            self.flush()?;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Wire layout serialized directly from `&Manifest` without cloning into a
+/// `serde_json::Value` DOM or temporary map.
+#[derive(Serialize)]
+struct ManifestWire<'a> {
+    files: &'a BTreeMap<String, String>,
+    rate: Option<[u32; 2]>,
+}
+
+/// Deserializes a JSON string as `Some(Cow::Borrowed/Owned)` and ignores any
+/// non-string JSON value without allocating.
+struct OptionalStringSeed;
+
+impl<'de> DeserializeSeed<'de> for OptionalStringSeed {
+    type Value = Option<Cow<'de, str>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptionalStringVisitor;
+
+        impl<'de> Visitor<'de> for OptionalStringVisitor {
+            type Value = Option<Cow<'de, str>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(OptionalStringVisitor)
+    }
+}
+
+/// Streams a `"files"` JSON object directly into `Manifest`, charging every
+/// inserted entry against the R16 memory budget before allocating strings.
+struct ManifestFilesSeed<'a> {
+    manifest: &'a mut Manifest,
+    fatal: &'a mut Option<ManifestLoadError>,
+}
+
+impl<'de> DeserializeSeed<'de> for ManifestFilesSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct FilesVisitor<'a> {
+            manifest: &'a mut Manifest,
+            fatal: &'a mut Option<ManifestLoadError>,
+        }
+
+        impl<'de> Visitor<'de> for FilesVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a files object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while let Some(name) = map.next_key::<Cow<'de, str>>()? {
+                    if let Some(digest) = map.next_value_seed(OptionalStringSeed)? {
+                        if let Err(err) = self.manifest.record_classified(&name, &digest) {
+                            *self.fatal = Some(err);
+                            return Err(serde::de::Error::custom(
+                                "manifest entry exceeded budget or allocation failed",
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(FilesVisitor {
+            manifest: self.manifest,
+            fatal: self.fatal,
+        })
+    }
+}
+
+/// Parses an optional two-element positive `u32` `[numerator, denominator]`
+/// rate without allocating a DOM.
+struct OptionalRateSeed;
+
+impl<'de> DeserializeSeed<'de> for OptionalRateSeed {
+    type Value = Option<(u32, u32)>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct OptionalU64Seed;
+
+        impl<'de> DeserializeSeed<'de> for OptionalU64Seed {
+            type Value = Option<u64>;
+
+            fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct U64Visitor;
+                impl<'de> Visitor<'de> for U64Visitor {
+                    type Value = Option<u64>;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("an integer")
+                    }
+                    fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                        Ok(Some(v))
+                    }
+                    fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                        Ok(u64::try_from(v).ok())
+                    }
+                    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                    fn visit_none<E>(self) -> Result<Self::Value, E> {
+                        Ok(None)
+                    }
+                    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: SeqAccess<'de>,
+                    {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(None)
+                    }
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: MapAccess<'de>,
+                    {
+                        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                        Ok(None)
+                    }
+                }
+                deserializer.deserialize_any(U64Visitor)
+            }
+        }
+
+        struct RateVisitor;
+
+        impl<'de> Visitor<'de> for RateVisitor {
+            type Value = Option<(u32, u32)>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a rate pair")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let Some(first) = seq.next_element_seed(OptionalU64Seed)? else {
+                    return Ok(None);
+                };
+                let Some(second) = seq.next_element_seed(OptionalU64Seed)? else {
+                    return Ok(None);
+                };
+                let mut extra = false;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    extra = true;
+                }
+                if extra {
+                    return Ok(None);
+                }
+                if let (Some(numerator), Some(denominator)) = (first, second) {
+                    if let (Ok(numerator), Ok(denominator)) =
+                        (u32::try_from(numerator), u32::try_from(denominator))
+                    {
+                        if numerator > 0 && denominator > 0 {
+                            return Ok(Some((numerator, denominator)));
+                        }
+                    }
+                }
+                Ok(None)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+
+        deserializer.deserialize_any(RateVisitor)
+    }
+}
+
+/// Streams a manifest JSON document directly into `Manifest` without building
+/// a `serde_json::Value` DOM.
+struct ManifestSeed<'a> {
+    manifest: &'a mut Manifest,
+    fatal: &'a mut Option<ManifestLoadError>,
+}
+
+impl<'de> DeserializeSeed<'de> for ManifestSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RootVisitor<'a> {
+            manifest: &'a mut Manifest,
+            fatal: &'a mut Option<ManifestLoadError>,
+        }
+
+        impl<'de> Visitor<'de> for RootVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a manifest JSON document")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "files" => {
+                            map.next_value_seed(ManifestFilesSeed {
+                                manifest: self.manifest,
+                                fatal: self.fatal,
+                            })?;
+                        }
+                        "rate" => {
+                            if let Some(rate) = map.next_value_seed(OptionalRateSeed)? {
+                                self.manifest.rate = Some(rate);
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(())
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_any(RootVisitor {
+            manifest: self.manifest,
+            fatal: self.fatal,
+        })
+    }
+}
+
 /// The manifest that names the files the operation wrote.
 ///
 /// The manifest is what makes the overwrite policy safe: a file may only be
 /// replaced when the manifest still names it and the file on disk still
-/// holds what the operation wrote.
+/// holds what the operation wrote. `files` is declared before `memory_lease`
+/// so all owned entry strings drop before their ledger reservation is released.
 struct Manifest {
     /// Where the manifest lives.
     path: PathBuf,
@@ -225,6 +758,8 @@ struct Manifest {
     files: BTreeMap<String, String>,
     /// The rate the written sequence runs at.
     rate: Option<(u32, u32)>,
+    /// Active R16 host-memory reservation covering every entry in `files`.
+    memory_lease: HostMemoryLease,
 }
 
 impl Manifest {
@@ -234,6 +769,7 @@ impl Manifest {
             path: folder.join(MANIFEST_NAME),
             files: BTreeMap::new(),
             rate: None,
+            memory_lease: HostMemoryLease::empty(),
         }
     }
 
@@ -248,48 +784,89 @@ impl Manifest {
             path: folder.join(format!(".{name}.pcx-sequence.json")),
             files: BTreeMap::new(),
             rate: None,
+            memory_lease: HostMemoryLease::empty(),
         }
     }
 
-    /// Read the manifest, which may not be there yet.
-    fn load(mut manifest: Manifest) -> Result<Manifest, String> {
-        let text = match fs::read_to_string(&manifest.path) {
-            Ok(text) => text,
+    /// Read the manifest, charging both the raw file buffer and every loaded
+    /// entry against the active R16 memory budget.
+    fn load(mut manifest: Manifest) -> Result<Manifest, ManifestLoadError> {
+        let mut file = match fs::File::open(&manifest.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(manifest),
             Err(error) => {
-                return Err(format!(
+                return Err(ManifestLoadError::IoOrParse(format!(
                     "{OPERATION_NAME}: cannot read {}: {error}",
                     manifest.path.display()
-                ))
+                )));
             }
         };
-        let value: Value = serde_json::from_str(&text).map_err(|error| {
-            format!(
+        let metadata = file.metadata().map_err(|error| {
+            ManifestLoadError::IoOrParse(format!(
                 "{OPERATION_NAME}: cannot read {}: {error}",
                 manifest.path.display()
-            )
+            ))
         })?;
-        if let Some(files) = value.get("files").and_then(Value::as_object) {
-            for (name, digest) in files {
-                if let Some(digest) = digest.as_str() {
-                    manifest.files.insert(name.clone(), digest.to_owned());
-                }
-            }
+        let file_len = metadata.len();
+        let len = usize::try_from(file_len).map_err(|_| {
+            ManifestLoadError::Budget(format!(
+                "{OPERATION_NAME}: manifest {} is too large for memory",
+                manifest.path.display()
+            ))
+        })?;
+
+        // Declare `raw_lease` before `raw` so the file buffer always drops
+        // before its ledger reservation is released.
+        let mut raw_lease = reserve_host_memory(file_len, 0).map_err(|error| {
+            ManifestLoadError::Budget(format!(
+                "{OPERATION_NAME}: manifest {}: {error}",
+                manifest.path.display()
+            ))
+        })?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(len).map_err(|error| {
+            ManifestLoadError::Allocation(format!(
+                "{OPERATION_NAME}: cannot allocate manifest buffer for {}: {error}",
+                manifest.path.display()
+            ))
+        })?;
+        raw.resize(len, 0);
+        if raw.capacity() as u64 > raw_lease.bytes() {
+            raw_lease
+                .expand(raw.capacity() as u64 - raw_lease.bytes(), 0)
+                .map_err(|error| {
+                    ManifestLoadError::Budget(format!(
+                        "{OPERATION_NAME}: manifest {}: {error}",
+                        manifest.path.display()
+                    ))
+                })?;
         }
-        if let Some(rate) = value.get("rate").and_then(Value::as_array) {
-            if rate.len() == 2 {
-                if let (Some(numerator), Some(denominator)) =
-                    (rate[0].as_u64(), rate[1].as_u64())
-                {
-                    if let (Ok(numerator), Ok(denominator)) =
-                        (u32::try_from(numerator), u32::try_from(denominator))
-                    {
-                        if numerator > 0 && denominator > 0 {
-                            manifest.rate = Some((numerator, denominator));
-                        }
-                    }
-                }
-            }
+        file.read_exact(&mut raw).map_err(|error| {
+            ManifestLoadError::IoOrParse(format!(
+                "{OPERATION_NAME}: cannot read {}: {error}",
+                manifest.path.display()
+            ))
+        })?;
+
+        let mut fatal = None;
+        let mut deserializer = serde_json::Deserializer::from_slice(&raw);
+        let parse_result = ManifestSeed {
+            manifest: &mut manifest,
+            fatal: &mut fatal,
+        }
+        .deserialize(&mut deserializer)
+        .and_then(|()| deserializer.end());
+        drop(raw);
+        drop(raw_lease);
+
+        if let Some(err) = fatal {
+            return Err(err);
+        }
+        if let Err(error) = parse_result {
+            return Err(ManifestLoadError::IoOrParse(format!(
+                "{OPERATION_NAME}: cannot read {}: {error}",
+                manifest.path.display()
+            )));
         }
         Ok(manifest)
     }
@@ -297,16 +874,20 @@ impl Manifest {
     /// Read the manifest when present and valid; return an empty manifest if
     /// missing or malformed so stale/corrupt bookkeeping never blocks creating
     /// an absent output while still refusing to overwrite unverified existing
-    /// files.
-    fn load_lenient(manifest: Manifest) -> Manifest {
+    /// files. Memory-budget and allocation refusals are propagated truthfully.
+    fn load_lenient(manifest: Manifest) -> Result<Manifest, String> {
         let path = manifest.path.clone();
         match Manifest::load(manifest) {
-            Ok(loaded) => loaded,
-            Err(_) => Manifest {
+            Ok(loaded) => Ok(loaded),
+            Err(ManifestLoadError::Budget(error)) | Err(ManifestLoadError::Allocation(error)) => {
+                Err(error)
+            }
+            Err(ManifestLoadError::IoOrParse(_)) => Ok(Manifest {
                 path,
                 files: BTreeMap::new(),
                 rate: None,
-            },
+                memory_lease: HostMemoryLease::empty(),
+            }),
         }
     }
 
@@ -316,36 +897,160 @@ impl Manifest {
         self.files.get(name).is_some_and(|written| written == digest)
     }
 
-    /// Name a file the operation wrote.
-    fn record(&mut self, name: &str, digest: &str) {
-        self.files.insert(name.to_owned(), digest.to_owned());
+    /// Record a written file entry while accounting for its heap and BTree
+    /// memory against the active R16 ledger.
+    fn record_classified(&mut self, name: &str, digest: &str) -> Result<(), ManifestLoadError> {
+        let prev_lease = self.memory_lease.bytes();
+        if let Some((existing_key, existing_digest)) = self.files.get_key_value(name) {
+            let key_cap = existing_key.capacity();
+            let old_bytes = manifest_entry_bytes(key_cap, existing_digest.capacity())
+                .map_err(ManifestLoadError::Budget)?;
+            let est_new = manifest_entry_bytes(key_cap, digest.len())
+                .map_err(ManifestLoadError::Budget)?;
+            if est_new > old_bytes {
+                self.memory_lease
+                    .expand(est_new - old_bytes, 0)
+                    .map_err(|error| {
+                        ManifestLoadError::Budget(format!(
+                            "{OPERATION_NAME}: manifest {}: {error}",
+                            self.path.display()
+                        ))
+                    })?;
+            }
+            let new_digest = match try_clone_str(digest, "manifest digest") {
+                Ok(value) => value,
+                Err(error) => {
+                    self.memory_lease.shrink(prev_lease);
+                    return Err(ManifestLoadError::Allocation(error));
+                }
+            };
+            let actual_new = manifest_entry_bytes(key_cap, new_digest.capacity())
+                .map_err(ManifestLoadError::Budget)?;
+            let target_lease = prev_lease.saturating_sub(old_bytes).saturating_add(actual_new);
+            if target_lease > self.memory_lease.bytes() {
+                if let Err(error) = self
+                    .memory_lease
+                    .expand(target_lease - self.memory_lease.bytes(), 0)
+                {
+                    self.memory_lease.shrink(prev_lease);
+                    return Err(ManifestLoadError::Budget(format!(
+                        "{OPERATION_NAME}: manifest {}: {error}",
+                        self.path.display()
+                    )));
+                }
+            } else if target_lease < self.memory_lease.bytes() {
+                self.memory_lease.shrink(target_lease);
+            }
+            if let Some(slot) = self.files.get_mut(name) {
+                *slot = new_digest;
+            }
+            return Ok(());
+        }
+
+        let est_bytes =
+            manifest_entry_bytes(name.len(), digest.len()).map_err(ManifestLoadError::Budget)?;
+        self.memory_lease.expand(est_bytes, 0).map_err(|error| {
+            ManifestLoadError::Budget(format!(
+                "{OPERATION_NAME}: manifest {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        let name_owned = match try_clone_str(name, "manifest key") {
+            Ok(value) => value,
+            Err(error) => {
+                self.memory_lease.shrink(prev_lease);
+                return Err(ManifestLoadError::Allocation(error));
+            }
+        };
+        let digest_owned = match try_clone_str(digest, "manifest digest") {
+            Ok(value) => value,
+            Err(error) => {
+                self.memory_lease.shrink(prev_lease);
+                return Err(ManifestLoadError::Allocation(error));
+            }
+        };
+        let actual_bytes = manifest_entry_bytes(name_owned.capacity(), digest_owned.capacity())
+            .map_err(ManifestLoadError::Budget)?;
+        let target_lease = prev_lease.saturating_add(actual_bytes);
+        if target_lease > self.memory_lease.bytes() {
+            if let Err(error) = self
+                .memory_lease
+                .expand(target_lease - self.memory_lease.bytes(), 0)
+            {
+                self.memory_lease.shrink(prev_lease);
+                return Err(ManifestLoadError::Budget(format!(
+                    "{OPERATION_NAME}: manifest {}: {error}",
+                    self.path.display()
+                )));
+            }
+        }
+        self.files.insert(name_owned, digest_owned);
+        Ok(())
     }
 
-    /// Write the manifest.
-    fn save(&self) -> Result<(), String> {
-        let files: BTreeMap<&String, &String> = self.files.iter().collect();
-        let value = json!({
-            "files": files,
-            "rate": self.rate.map(|(numerator, denominator)| json!([numerator, denominator])),
-        });
-        let text = serde_json::to_string_pretty(&value)
-            .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
-        let nonce = getrandom::u64().map_err(|error| {
-            format!("{OPERATION_NAME}: cannot write the manifest: {error}")
-        })?;
-        let staging = self.path.with_file_name(format!(
-            ".{MANIFEST_NAME}-{nonce:016x}.tmp"
-        ));
-        let result = fs::write(&staging, text.as_bytes()).and_then(|()| fs::rename(&staging, &self.path));
-        if result.is_err() {
-            let _ = fs::remove_file(&staging);
+    /// Name a file the operation wrote.
+    fn record(&mut self, name: &str, digest: &str) -> Result<(), String> {
+        self.record_classified(name, digest)
+            .map_err(ManifestLoadError::into_message)
+    }
+
+    /// Remove a tracked entry and release its reserved bytes immediately.
+    fn remove(&mut self, name: &str) {
+        if let Some((key, value)) = self.files.remove_entry(name) {
+            if let Ok(entry_bytes) = manifest_entry_bytes(key.capacity(), value.capacity()) {
+                let remaining = self.memory_lease.bytes().saturating_sub(entry_bytes);
+                self.memory_lease.shrink(remaining);
+            }
         }
-        result.map_err(|error| {
+    }
+
+    /// Stream-write the manifest to disk through a bounded, R16-leased write
+    /// buffer without building an intermediate map, JSON DOM, or full string.
+    fn save(&self) -> Result<(), String> {
+        let wire = ManifestWire {
+            files: &self.files,
+            rate: self.rate.map(|(numerator, denominator)| [numerator, denominator]),
+        };
+        let mut counter = ByteCounter(0);
+        serde_json::to_writer_pretty(&mut counter, &wire)
+            .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
+        let buf_len = counter.0.min(MANIFEST_WRITE_BUFFER_MAX).max(1);
+
+        let nonce = getrandom::u64()
+            .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
+        let staging = self
+            .path
+            .with_file_name(format!(".{MANIFEST_NAME}-{nonce:016x}.tmp"));
+        let file = fs::File::create_new(&staging).map_err(|error| {
             format!(
                 "{OPERATION_NAME}: cannot write {}: {error}",
                 self.path.display()
             )
-        })
+        })?;
+        let write_result: Result<(), String> = (|| {
+            let mut writer = BudgetedFileWriter::new(file, buf_len)?;
+            serde_json::to_writer_pretty(&mut writer, &wire)
+                .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
+            writer.flush().map_err(|error| {
+                format!(
+                    "{OPERATION_NAME}: cannot write {}: {error}",
+                    self.path.display()
+                )
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&staging);
+            return Err(error);
+        }
+        if let Err(error) = fs::rename(&staging, &self.path) {
+            let _ = fs::remove_file(&staging);
+            return Err(format!(
+                "{OPERATION_NAME}: cannot write {}: {error}",
+                self.path.display()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -443,7 +1148,7 @@ fn write_file(
     }
     publish(path, bytes)
         .map_err(|error| format!("{OPERATION_NAME}: cannot write {}: {error}", path.display()))?;
-    manifest.record(&name, &digest(bytes));
+    manifest.record(&name, &digest(bytes))?;
     Ok(())
 }
 
@@ -816,7 +1521,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
             options.output.display()
         )
     })?;
-    let mut manifest = Manifest::load_lenient(Manifest::folder(&options.output));
+    let mut manifest = Manifest::load_lenient(Manifest::folder(&options.output))?;
 
     let mut reader = reader.with_cache_capacity(workers);
     let mut files = Vec::new();
@@ -899,12 +1604,40 @@ pub fn export(options: &Options) -> Result<Report, String> {
     // previously owned trailing `.pcx` files that are still unmodified on disk
     // so folder import does not treat stale frames as current.
     if options.overwrite {
-        let stale_names: Vec<String> = manifest
+        let mut stale_lease = HostMemoryLease::empty();
+        let mut stale_names: Vec<String> = Vec::new();
+        let stale_count = manifest
             .files
             .keys()
             .filter(|name| !written_names.contains(*name))
-            .cloned()
-            .collect();
+            .count();
+        if stale_count > 0 {
+            let vec_bytes = bytes(stale_count as u128 * std::mem::size_of::<String>() as u128)?;
+            stale_lease
+                .expand(vec_bytes, 0)
+                .map_err(|e| format!("{OPERATION_NAME}: stale manifest entries: {e}"))?;
+            stale_names
+                .try_reserve_exact(stale_count)
+                .map_err(|e| format!("{OPERATION_NAME}: cannot allocate stale file list: {e}"))?;
+            let mut live_bytes =
+                bytes(stale_names.capacity() as u128 * std::mem::size_of::<String>() as u128)?;
+            sync_host_lease(&mut stale_lease, live_bytes, "stale manifest entries")?;
+            for name in manifest
+                .files
+                .keys()
+                .filter(|name| !written_names.contains(*name))
+            {
+                let name_bytes = u64::try_from(name.len())
+                    .map_err(|_| format!("{OPERATION_NAME}: working size overflow"))?;
+                stale_lease
+                    .expand(name_bytes, 0)
+                    .map_err(|e| format!("{OPERATION_NAME}: stale manifest entries: {e}"))?;
+                let owned = try_clone_str(name, "stale manifest entry")?;
+                live_bytes = live_bytes.saturating_add(owned.capacity() as u64);
+                sync_host_lease(&mut stale_lease, live_bytes, "stale manifest entries")?;
+                stale_names.push(owned);
+            }
+        }
         for name in stale_names {
             let is_plain_pcx = !name.contains('/')
                 && !name.contains('\\')
@@ -918,7 +1651,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
             let stale_path = options.output.join(&name);
             match fs::symlink_metadata(&stale_path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    manifest.files.remove(&name);
+                    manifest.remove(&name);
                 }
                 Ok(meta) if meta.is_file() => {
                     if let Ok(existing_digest) = digest_file(&stale_path) {
@@ -931,17 +1664,19 @@ pub fn export(options: &Options) -> Result<Report, String> {
                             })?;
                         }
                     }
-                    manifest.files.remove(&name);
+                    manifest.remove(&name);
                 }
                 _ => {
-                    manifest.files.remove(&name);
+                    manifest.remove(&name);
                 }
             }
         }
+        drop(stale_lease);
     }
 
     manifest.rate = Some(fps);
     manifest.save()?;
+    drop(manifest);
     drop(batch);
     drop(reader);
     drop(batch_lease);
@@ -965,30 +1700,112 @@ pub fn export(options: &Options) -> Result<Report, String> {
     })
 }
 
-/// The PCX files of a folder, or the one file that was named.
-fn collect_pcx_files(source: &Path) -> Result<Vec<PathBuf>, String> {
+/// Collected PCX paths for an import together with an active R16 host-memory
+/// reservation covering the `Vec<PathBuf>` backing array, every path buffer,
+/// and its JSON report representation. `paths` is declared before
+/// `memory_lease` so the paths drop before their reservation is released.
+struct CollectedFiles {
+    paths: Vec<PathBuf>,
+    memory_lease: HostMemoryLease,
+}
+
+/// Memory (in bytes) attributed to one collected path outside the `Vec<PathBuf>`
+/// slot array: the `PathBuf` heap buffer plus the JSON report `Value` and
+/// serialized path copies (matching `reserve_files` on export).
+fn collected_path_entry_bytes(path: &PathBuf) -> Result<u64, String> {
+    let path_len = path.as_os_str().len() as u128;
+    let path_cap = (path.capacity() as u128).max(path_len);
+    let value_bytes = std::mem::size_of::<Value>() as u128;
+    bytes(value_bytes + path_cap + 2 * path_len)
+}
+
+/// The PCX files of a folder, or the one file that was named, enumerated and
+/// retained within the active R16 memory budget.
+fn collect_pcx_files(source: &Path) -> Result<CollectedFiles, String> {
     let metadata = fs::symlink_metadata(source)
         .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
+    let mut memory_lease = HostMemoryLease::empty();
+    let mut paths: Vec<PathBuf> = Vec::new();
     if !metadata.is_dir() {
-        return Ok(vec![source.to_path_buf()]);
+        let single = source.to_path_buf();
+        let entry_bytes = collected_path_entry_bytes(&single)?;
+        let vec_bytes = bytes(std::mem::size_of::<PathBuf>() as u128)?;
+        let total = entry_bytes
+            .checked_add(vec_bytes)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        memory_lease
+            .expand(total, 0)
+            .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+        paths
+            .try_reserve_exact(1)
+            .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+        paths.push(single);
+        let live_vec_bytes = bytes(paths.capacity() as u128 * std::mem::size_of::<PathBuf>() as u128)?;
+        let live_total = entry_bytes
+            .checked_add(live_vec_bytes)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        sync_host_lease(&mut memory_lease, live_total, "the file list")?;
+        return Ok(CollectedFiles {
+            paths,
+            memory_lease,
+        });
     }
-    let mut paths = Vec::new();
+
     let entries = fs::read_dir(source)
         .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
+    let mut live_entry_bytes = 0u64;
     for entry in entries {
         let entry = entry
             .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
         let path = entry.path();
-        if path
+        if !path
             .extension()
             .and_then(|extension| extension.to_str())
             .is_some_and(|extension| extension.eq_ignore_ascii_case("pcx"))
         {
-            paths.push(path);
+            continue;
         }
+        if paths.len() == paths.capacity() {
+            let old_cap = paths.capacity();
+            let next_cap = if old_cap == 0 {
+                16
+            } else {
+                old_cap
+                    .checked_mul(2)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: the file list overflows"))?
+            };
+            let new_vec_bytes = bytes(next_cap as u128 * std::mem::size_of::<PathBuf>() as u128)?;
+            // Reserve the new backing array while the old array is still live
+            // so transient reallocation peak stays inside the budget.
+            memory_lease
+                .expand(new_vec_bytes, 0)
+                .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+            paths
+                .try_reserve_exact(next_cap - paths.len())
+                .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+            let live_vec_bytes =
+                bytes(paths.capacity() as u128 * std::mem::size_of::<PathBuf>() as u128)?;
+            let live_total = live_entry_bytes
+                .checked_add(live_vec_bytes)
+                .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+            sync_host_lease(&mut memory_lease, live_total, "the file list")?;
+        }
+        let entry_bytes = collected_path_entry_bytes(&path)?;
+        memory_lease
+            .expand(entry_bytes, 0)
+            .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+        live_entry_bytes = live_entry_bytes
+            .checked_add(entry_bytes)
+            .ok_or_else(|| format!("{OPERATION_NAME}: working size overflow"))?;
+        paths.push(path);
     }
-    paths.sort();
-    Ok(paths)
+    // Directory entry paths are unique, so unstable sort matches stable sort
+    // identically without auxiliary heap allocation.
+    paths.sort_unstable();
+    Ok(CollectedFiles {
+        paths,
+        memory_lease,
+    })
 }
 
 /// The pictures of one PCX file, bounded by the configured memory budget.
@@ -1039,7 +1856,8 @@ impl Drop for StagingGuard {
 
 /// Read a PCX sequence back as a source the product can use.
 pub fn import(options: &Options) -> Result<Report, String> {
-    let paths = collect_pcx_files(&options.source)?;
+    let collected = collect_pcx_files(&options.source)?;
+    let paths = &collected.paths;
     if paths.is_empty() {
         return Err(format!(
             "{OPERATION_NAME}: {} holds no PCX pictures",
@@ -1048,7 +1866,8 @@ pub fn import(options: &Options) -> Result<Report, String> {
     }
     // Load bookkeeping manifests leniently so a malformed sidecar never blocks
     // creating a new absent destination or reading valid PCX files, while still
-    // refusing to overwrite any unverified pre-existing destination file.
+    // refusing to overwrite any unverified pre-existing destination file and
+    // enforcing the active R16 memory budget on manifest reads.
     let output_exists = match fs::symlink_metadata(&options.output) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -1060,20 +1879,24 @@ pub fn import(options: &Options) -> Result<Report, String> {
         }
     };
     let mut manifest = if output_exists {
-        Manifest::load_lenient(Manifest::file(&options.output))
+        Manifest::load_lenient(Manifest::file(&options.output))?
     } else {
         Manifest::file(&options.output)
     };
     // A folder of written pictures carries the rate the sequence runs at in
-    // its own manifest; a caller who names another rate still wins.
-    let written = if options.source.is_dir() {
-        Some(Manifest::load_lenient(Manifest::folder(&options.source)))
+    // its own manifest; a caller who names another rate still wins. Release
+    // the source manifest reservation immediately after reading its rate.
+    let written_rate = if options.frame_rate.is_none() && options.source.is_dir() {
+        let written = Manifest::load_lenient(Manifest::folder(&options.source))?;
+        let rate = written.rate;
+        drop(written);
+        rate
     } else {
         None
     };
     let fps = options
         .frame_rate
-        .or_else(|| written.as_ref().and_then(|manifest| manifest.rate))
+        .or(written_rate)
         .or(manifest.rate)
         .map(reduce_rate)
         .unwrap_or(DEFAULT_RATE);
@@ -1107,7 +1930,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
 
     let mut bytes_written = 0u64;
-    for path in &paths {
+    for path in paths {
         let decoded = read_pcx(path)?;
         let image = decoded.image();
         if image.width != width || image.height != height {
@@ -1196,11 +2019,17 @@ pub fn import(options: &Options) -> Result<Report, String> {
             options.output.display()
         )
     })?;
-    manifest.record(&name, &written_digest);
+    manifest.record(&name, &written_digest)?;
     manifest.rate = Some(fps);
     manifest.save()?;
+    drop(manifest);
 
-    let frames = paths.len();
+    let frames = collected.paths.len();
+    let CollectedFiles {
+        paths,
+        memory_lease,
+    } = collected;
+    drop(memory_lease);
     Ok(Report {
         action: Action::Import,
         output: options.output.clone(),
@@ -1487,5 +2316,237 @@ mod tests {
 
         // Multi-worker reservation scales linearly with worker count.
         assert_eq!(total * 4, (non_encode + encode) * 4);
+    }
+
+    #[test]
+    fn manifest_load_record_and_save_are_accounted_against_memory_budget() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Mutex, OnceLock};
+
+        static BUDGET_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = BUDGET_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let previous = shared_config();
+        let _restore = RestoreBudget(previous);
+
+        let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("pcx-manifest-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch_dir);
+        fs::create_dir_all(&scratch_dir).expect("scratch dir created");
+        let _cleanup = CleanupDir(scratch_dir.clone());
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+            reserve: None,
+        });
+        let base = shared_reserved_host_bytes();
+
+        // Build and save a 400-entry manifest under roomy budget.
+        let mut manifest = Manifest::folder(&scratch_dir);
+        let dummy_digest = "a".repeat(64);
+        for i in 0..400u32 {
+            manifest
+                .record(&format!("frame{i:06}.pcx"), &dummy_digest)
+                .expect("record succeeds in roomy budget");
+        }
+        manifest.rate = Some((24, 1));
+        let manifest_leased = manifest.memory_lease.bytes();
+        assert!(manifest_leased > 400 * 100);
+        assert_eq!(shared_reserved_host_bytes(), base + manifest_leased);
+        manifest.save().expect("save succeeds in roomy budget");
+        let on_disk_len = fs::metadata(&manifest.path).expect("manifest exists").len();
+        assert!(on_disk_len > 30_000, "manifest file size is {on_disk_len}");
+
+        // Tightening the ceiling to exact manifest_leased refuses save's write buffer.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + manifest_leased),
+            reserve: None,
+        });
+        let save_err = manifest
+            .save()
+            .expect_err("Manifest::save must refuse when write buffer exceeds headroom");
+        assert!(
+            save_err.contains("memory budget"),
+            "save refusal names memory budget: {save_err}"
+        );
+        // Dropping manifest releases its entire lease cleanly.
+        drop(manifest);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Manifest::load refuses when ceiling < on_disk_len and propagates via load_lenient.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + on_disk_len / 2),
+            reserve: None,
+        });
+        let load_err = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .err()
+            .expect("load_lenient must propagate memory-budget refusal");
+        assert!(
+            load_err.contains("memory budget"),
+            "load refusal names memory budget: {load_err}"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Ceiling covering file size alone but not file + entries also refuses cleanly.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + on_disk_len + 1024),
+            reserve: None,
+        });
+        let entries_err = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .err()
+            .expect("load_lenient must refuse when file + parsed entries exceed ceiling");
+        assert!(
+            entries_err.contains("memory budget"),
+            "entry refusal names memory budget: {entries_err}"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Roomy Standard ceiling loads cleanly, preserves entries & rate, and releases on drop.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+            reserve: None,
+        });
+        let mut loaded = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .expect("roomy load succeeds");
+        assert_eq!(loaded.files.len(), 400);
+        assert_eq!(loaded.rate, Some((24, 1)));
+        assert_eq!(shared_reserved_host_bytes(), base + loaded.memory_lease.bytes());
+        loaded.remove("frame000000.pcx");
+        assert_eq!(loaded.files.len(), 399);
+        drop(loaded);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Small corrupt JSON sidecar still falls back leniently when within budget.
+        let corrupt_dir = scratch_dir.join("corrupt");
+        fs::create_dir_all(&corrupt_dir).expect("corrupt dir created");
+        fs::write(corrupt_dir.join(MANIFEST_NAME), "{not-valid-json").expect("corrupt written");
+        let empty = Manifest::load_lenient(Manifest::folder(&corrupt_dir))
+            .expect("small corrupt manifest still falls back leniently");
+        assert!(empty.files.is_empty());
+        drop(empty);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // YOLO mode loads and saves uncapped even with a 1-byte ceiling.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        let yolo_loaded = Manifest::load_lenient(Manifest::folder(&scratch_dir))
+            .expect("YOLO loads large manifest uncapped");
+        assert_eq!(yolo_loaded.files.len(), 400);
+        yolo_loaded.save().expect("YOLO saves manifest uncapped");
+        drop(yolo_loaded);
+        assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    #[test]
+    fn collect_pcx_files_accounts_for_large_folder_against_memory_budget() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, shared_reserved_host_bytes, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::{Mutex, OnceLock};
+
+        static COLLECT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = COLLECT_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        struct CleanupDir(PathBuf);
+        impl Drop for CleanupDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let previous = shared_config();
+        let _restore = RestoreBudget(previous);
+
+        let scratch_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join(format!("pcx-collect-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch_dir);
+        fs::create_dir_all(&scratch_dir).expect("scratch dir created");
+        let _cleanup = CleanupDir(scratch_dir.clone());
+
+        for i in 0..400u32 {
+            fs::write(scratch_dir.join(format!("frame{i:06}.pcx")), b"pcx")
+                .expect("fixture file created");
+        }
+
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+            reserve: None,
+        });
+        let base = shared_reserved_host_bytes();
+
+        let roomy = collect_pcx_files(&scratch_dir).expect("roomy collection succeeds");
+        assert_eq!(roomy.paths.len(), 400);
+        let leased = roomy.memory_lease.bytes();
+        assert!(leased > 400 * 100, "leased bytes ({leased}) must cover all 400 paths");
+        assert_eq!(shared_reserved_host_bytes(), base + leased);
+        drop(roomy);
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // Tight Standard ceiling refuses mid-enumeration and releases all leases.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(base + leased / 4),
+            reserve: None,
+        });
+        let err = collect_pcx_files(&scratch_dir)
+            .err()
+            .expect("tight ceiling must refuse large folder collection");
+        assert!(
+            err.contains("the file list") && err.contains("memory budget"),
+            "refusal must name file list and memory budget: {err}"
+        );
+        assert_eq!(shared_reserved_host_bytes(), base);
+
+        // YOLO mode lifts finite cap while truthfully recording and releasing the lease.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        let yolo = collect_pcx_files(&scratch_dir).expect("YOLO collects uncapped");
+        assert_eq!(yolo.paths.len(), 400);
+        assert_eq!(shared_reserved_host_bytes(), base + yolo.memory_lease.bytes());
+        drop(yolo);
+        assert_eq!(shared_reserved_host_bytes(), base);
     }
 }

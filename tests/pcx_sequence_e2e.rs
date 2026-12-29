@@ -2205,11 +2205,21 @@ fn the_import_charges_a_large_pcx_file_against_the_memory_budget() {
             .to_string(),
         ],
     );
+    // Remaining headroom during decode reflects both the encoded file lease and
+    // the live collected file-list lease, so reported headroom is slightly
+    // below `headroom_after_file` (by the single PathBuf entry lease).
+    let reported_headroom = peak_refusal
+        .split('(')
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|num| num.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
     assert!(
         peak_refusal.contains("memory budget")
             && peak_refusal.contains(&working_bytes.to_string())
-            && peak_refusal.contains(&headroom_after_file.to_string()),
-        "decode refusal must reflect remaining headroom after file lease: {peak_refusal}"
+            && reported_headroom <= headroom_after_file
+            && reported_headroom >= headroom_after_file.saturating_sub(4096),
+        "decode refusal must reflect remaining headroom after file + path leases ({reported_headroom} vs {headroom_after_file}): {peak_refusal}"
     );
     assert!(
         !refused_peak_out.exists(),
@@ -2496,4 +2506,417 @@ fn the_export_accounts_for_encode_buffers_and_worker_count_in_memory_budget() {
     let yolo_last = read_pcx(&yolo_out.join("frame0004.pcx"));
     assert_eq!(yolo_last.colour(0), [0xC0 ^ 3, 0xC0 ^ 0x08, 0xC0 ^ 0x10]);
     assert_eq!(yolo_last.alpha().expect("yolo alpha")[0], 0xC0 ^ 0x18);
+}
+
+/// Exporting a high-cardinality movie (every pixel a unique 24-bit colour) in
+/// `palette8` mode through the public CLI operation accounts for the real
+/// Palette8 quantisation peak (`pixel_colour` + `colours` + `HashMap` growth):
+/// - refuses a Standard ceiling that would have fit the old 13 B/px formula
+///   but cannot hold the true Palette8 quantisation peak;
+/// - isolates that refusal so a smaller movie still exports cleanly under the
+///   same Standard ceiling;
+/// - succeeds when the Standard ceiling covers reader + 1 true Palette8 worker
+///   slot, writing valid decodable `Palette8` PCX frames;
+/// - succeeds uncapped in YOLO mode.
+#[test]
+fn the_export_accounts_for_high_cardinality_palette8_peak_in_memory_budget() {
+    const W: u32 = 256;
+    const H: u32 = 256;
+    const EXP_FRAMES: usize = 3;
+    let scratch = Scratch::new("palette8-high-cardinality-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a real 3-frame 256x256 movie where every frame has 65,536 distinct
+    // 24-bit RGB colours (maximum cardinality for 256x256).
+    let pixels = (W * H) as usize;
+    let mut pictures = Vec::with_capacity(EXP_FRAMES);
+    for frame in 0..EXP_FRAMES {
+        let mut colours = Vec::with_capacity(pixels);
+        let shift = (frame as u8).wrapping_mul(53);
+        for p in 0..pixels {
+            let r = ((p & 0xFF) as u8).wrapping_add(shift);
+            let g = (((p >> 8) & 0xFF) as u8).wrapping_add(shift);
+            let b = (((p.wrapping_mul(37) >> 4) & 0xFF) as u8) ^ shift;
+            colours.push(Colour::new(
+                u16::from(r) * 257,
+                u16::from(g) * 257,
+                u16::from(b) * 257,
+            ));
+        }
+        pictures.push(
+            Picture::with_alpha(W, H, colours, Some(vec![65_535; pixels]))
+                .expect("high-cardinality fixture picture builds"),
+        );
+    }
+    let high_card_movie = root.join("high-cardinality.mov");
+    write_uncompressed_rgba(&high_card_movie, &pictures);
+
+    let small_pic = Picture::with_alpha(
+        16,
+        16,
+        vec![Colour::new(0x20 * 257, 0x60 * 257, 0xA0 * 257); 256],
+        Some(vec![65_535; 256]),
+    )
+    .expect("small picture builds");
+    let small_movie = root.join("small.mov");
+    write_uncompressed_rgba(&small_movie, &[small_pic]);
+
+    // Streaming reader base peak (~3.0 MiB) + non_encode_slot (~1.25 MiB):
+    // - Old 13 B/px Palette8 peak was ~0.81 MiB -> old 1-worker total ~5.06 MiB.
+    // - True Palette8 peak (pixel_colour + colours + HashMap rehash) is ~2.19 MiB
+    //   -> true 1-worker total ~6.44 MiB.
+    // A 5.5 MiB Standard ceiling sits strictly above the old underestimated
+    // single-worker peak yet below the true high-cardinality peak.
+    let pal_peak =
+        pcx::encode_peak_bytes(W, H, PixelFormat::Palette8, Compression::Rle).expect("peak");
+    assert!(pal_peak > (pixels as u64) * 30, "true Palette8 peak is {pal_peak}");
+    let underestimated_ceiling = 5_767_168u64; // 5.5 MiB
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": underestimated_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_dir = root.join("refused-pal8");
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "export",
+                "source": high_card_movie.to_string_lossy(),
+                "output": refused_dir.to_string_lossy(),
+                "pixel_format": "palette8",
+                "compression": "rle",
+                "alpha": "discard",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget") && refusal.contains("encoding"),
+        "high-cardinality Palette8 export must refuse underestimated Standard ceiling: {refusal}"
+    );
+    assert!(
+        !refused_dir.exists(),
+        "refused Palette8 export must not create the output folder"
+    );
+
+    // Scoped failure isolation: a smaller movie exports cleanly in palette8
+    // under the exact same 5.5 MiB Standard ceiling.
+    let small_out = root.join("small-pal8");
+    let small_answer = export(
+        &data,
+        &small_movie,
+        &small_out,
+        json!({
+            "pixel_format": "palette8",
+            "compression": "rle",
+            "alpha": "discard",
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(1), "{small_answer}");
+    assert_eq!(small_answer["exact"], json!(true));
+
+    // A 7.5 MiB Standard ceiling covers reader (~3.0 MiB) + 1 true Palette8
+    // worker (~3.5 MiB), while scaling down concurrency below 3 workers.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 7_864_320u64
+            })
+            .to_string(),
+        ],
+    );
+    let standard_out = root.join("standard-pal8");
+    let standard_answer = export(
+        &data,
+        &high_card_movie,
+        &standard_out,
+        json!({
+            "pixel_format": "palette8",
+            "compression": "rle",
+            "alpha": "discard",
+        }),
+    );
+    assert_eq!(standard_answer["frames"], json!(EXP_FRAMES), "{standard_answer}");
+    assert_eq!(standard_answer["pixel_format"], json!("palette8"));
+    assert_eq!(
+        standard_answer["exact"],
+        json!(false),
+        "65,536 distinct colours require lossy median cut"
+    );
+    for frame in 0..EXP_FRAMES {
+        let decoded = read_pcx(&standard_out.join(format!("frame{:04}.pcx", frame + 1)));
+        assert_eq!(decoded.format, PixelFormat::Palette8);
+        assert_eq!(decoded.width(), W);
+        assert_eq!(decoded.height(), H);
+    }
+
+    // YOLO mode exports the same high-cardinality movie uncapped even under a
+    // 1-byte configured ceiling.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("yolo-pal8");
+    let yolo_answer = export(
+        &data,
+        &high_card_movie,
+        &yolo_out,
+        json!({
+            "pixel_format": "palette8",
+            "compression": "rle",
+            "alpha": "discard",
+        }),
+    );
+    assert_eq!(yolo_answer["frames"], json!(EXP_FRAMES), "{yolo_answer}");
+    let decoded = read_pcx(&yolo_out.join("frame0003.pcx"));
+    assert_eq!(decoded.format, PixelFormat::Palette8);
+    assert_eq!(decoded.width(), W);
+    assert_eq!(decoded.height(), H);
+}
+
+/// Importing a large folder of real PCX files and/or a large manifest sidecar
+/// through the public CLI operation charges `collect_pcx_files`,
+/// `Manifest::load`, and `Manifest::save` against the active R16 memory
+/// budget, isolates refusals so smaller folders still succeed under the same
+/// ceiling, and runs uncapped in YOLO mode.
+#[test]
+fn the_import_accounts_for_large_folder_and_manifest_in_memory_budget() {
+    const LARGE_COUNT: usize = 1_500;
+    let scratch = Scratch::new("large-folder-manifest-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Encode one real 8x8 RGB24 PCX picture once and copy it into a 1,500-file
+    // folder so each individual picture is tiny (~200 B) while the folder's
+    // collected path list + JSON report exceeds 500 KiB.
+    let tiny_encoded = pcx::encode(
+        &flat_picture(8, 8, [30, 90, 150]),
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    )
+    .expect("tiny PCX encodes");
+    let tiny_bytes = tiny_encoded.bytes().to_vec();
+    drop(tiny_encoded);
+
+    let large_dir = root.join("large-folder");
+    fs::create_dir_all(&large_dir).expect("large folder created");
+    for i in 1..=LARGE_COUNT {
+        fs::write(large_dir.join(format!("frame{i:06}.pcx")), &tiny_bytes)
+            .expect("frame written");
+    }
+
+    // Small 2-frame folder for scoped-failure isolation.
+    let small_dir = root.join("small-folder");
+    fs::create_dir_all(&small_dir).expect("small folder created");
+    for i in 1..=2usize {
+        fs::write(small_dir.join(format!("frame{i:04}.pcx")), &tiny_bytes)
+            .expect("small frame written");
+    }
+
+    // Small 2-frame folder accompanied by a large (~400 KiB) valid manifest
+    // sidecar recording rate [24, 1] and 4,000 entries.
+    let large_manifest_dir = root.join("large-manifest-folder");
+    fs::create_dir_all(&large_manifest_dir).expect("large manifest folder created");
+    for i in 1..=2usize {
+        fs::write(
+            large_manifest_dir.join(format!("frame{i:04}.pcx")),
+            &tiny_bytes,
+        )
+        .expect("manifest test frame written");
+    }
+    let dummy_hash = "b".repeat(64);
+    let mut manifest_json = String::from("{\n  \"files\": {\n");
+    for i in 0..4_000usize {
+        if i > 0 {
+            manifest_json.push_str(",\n");
+        }
+        manifest_json.push_str(&format!("    \"frame{i:06}.pcx\": \"{dummy_hash}\""));
+    }
+    manifest_json.push_str("\n  },\n  \"rate\": [24, 1]\n}\n");
+    let large_manifest_len = manifest_json.len() as u64;
+    assert!(
+        large_manifest_len > 300 * 1024,
+        "large manifest fixture must exceed 300 KiB ({large_manifest_len})"
+    );
+    fs::write(
+        large_manifest_dir.join(".pcx-sequence.json"),
+        &manifest_json,
+    )
+    .expect("large manifest written");
+
+    // 1. Finite Standard ceiling = 128 KiB: plenty for individual 8x8 PCX
+    //    files (~2 KiB peak), yet smaller than the 1,500-file collected path
+    //    list (~600+ KiB) and smaller than the 400 KiB manifest sidecar.
+    let tight_ceiling = 128 * 1024u64;
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": tight_ceiling
+            })
+            .to_string(),
+        ],
+    );
+
+    // 1a. Large folder import is refused during collect_pcx_files.
+    let refused_folder_out = root.join("refused-large-folder.mov");
+    let folder_refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_dir.to_string_lossy(),
+                "output": refused_folder_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        folder_refusal.contains("the file list") && folder_refusal.contains("memory budget"),
+        "large folder import must refuse collect_pcx_files against memory budget: {folder_refusal}"
+    );
+    assert!(
+        !refused_folder_out.exists(),
+        "refused large-folder import must not write an output movie"
+    );
+
+    // 1b. Large manifest sidecar import is refused during Manifest::load
+    //     (never silently bypassed by load_lenient).
+    let refused_manifest_out = root.join("refused-large-manifest.mov");
+    let manifest_refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_manifest_dir.to_string_lossy(),
+                "output": refused_manifest_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        manifest_refusal.contains("manifest") && manifest_refusal.contains("memory budget"),
+        "large manifest import must refuse Manifest::load against memory budget: {manifest_refusal}"
+    );
+    assert!(
+        !refused_manifest_out.exists(),
+        "refused large-manifest import must not write an output movie"
+    );
+
+    // 1c. Scoped failure isolation: the small 2-frame folder imports cleanly
+    //     under the exact same 128 KiB Standard ceiling.
+    let small_out = root.join("small-folder.mov");
+    let small_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": small_dir.to_string_lossy(),
+            "output": small_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(2), "{small_answer}");
+    assert_eq!(small_answer["width"], json!(8));
+    assert_eq!(small_answer["height"], json!(8));
+    assert!(small_out.is_file());
+
+    // 2. Roomy Standard ceiling (16 MiB) admits both the large manifest folder
+    //    (preserving its 24/1 rate) and the 1,500-file large folder.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 16 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let manifest_ok_out = root.join("large-manifest-ok.mov");
+    let manifest_ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_manifest_dir.to_string_lossy(),
+            "output": manifest_ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(manifest_ok["frames"], json!(2), "{manifest_ok}");
+    assert_eq!(manifest_ok["fps"], json!(24));
+    assert_eq!(manifest_ok["fps_denominator"], json!(1));
+    assert!(manifest_ok_out.is_file());
+
+    let large_ok_out = root.join("large-folder-ok.mov");
+    let large_ok = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_dir.to_string_lossy(),
+            "output": large_ok_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(large_ok["frames"], json!(LARGE_COUNT), "{large_ok}");
+    assert_eq!(large_ok["width"], json!(8));
+    assert_eq!(large_ok["height"], json!(8));
+    assert!(large_ok_out.is_file() && fs::metadata(&large_ok_out).unwrap().len() > 0);
+    // Verify the destination sidecar manifest written by Manifest::save is valid JSON.
+    let saved_sidecar =
+        fs::read_to_string(root.join(".large-folder-ok.mov.pcx-sequence.json"))
+            .expect("destination sidecar manifest written");
+    let parsed_sidecar: Value =
+        serde_json::from_str(&saved_sidecar).expect("saved sidecar is valid JSON");
+    assert!(parsed_sidecar["files"]["large-folder-ok.mov"].is_string());
+
+    // 3. YOLO mode with a 1-byte ceiling imports the 1,500-file folder uncapped.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": 1
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_large_out = root.join("yolo-large-folder.mov");
+    let yolo_large = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_dir.to_string_lossy(),
+            "output": yolo_large_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo_large["frames"], json!(LARGE_COUNT), "{yolo_large}");
+    assert!(yolo_large_out.is_file() && fs::metadata(&yolo_large_out).unwrap().len() > 0);
 }
