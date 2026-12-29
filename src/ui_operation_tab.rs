@@ -33632,5 +33632,60 @@ mod operation_tests {
         assert_eq!(saved.episode_title.as_deref(), Some("GUI Episode S01E02"));
         assert_eq!(saved.split_metrics_queue_capacity, Some(0));
         assert!(!saved.yolo);
+
+        // 3. Disarm and status actions execute through the GUI and surface
+        //    final parts and errors in the Operations tab formatter.
+        app.action("op:action:arm").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["armed"],
+            serde_json::json!(true)
+        );
+        app.action("op:action:disarm").unwrap();
+        execute(&mut app, &mut canvas);
+        let disarm_resp = app.operation.last_response.as_ref().unwrap().clone();
+        assert_eq!(disarm_resp["action"], serde_json::json!("disarm"));
+        assert_eq!(disarm_resp["armed"], serde_json::json!(false));
+        assert!(disarm_resp.get("last_parts").is_some());
+        assert!(disarm_resp.get("last_error").is_some());
+
+        let formatted_disarm = crate::capture_scheduler::format_operation_lines(&serde_json::json!({
+            "action": "disarm",
+            "armed": false,
+            "stopped": 1,
+            "parts": ["/recordings/Disarm-1.mp4"],
+            "last_parts": ["/recordings/Disarm-1.mp4"],
+            "last_error": "Split part 2 missing",
+        }));
+        assert!(
+            formatted_disarm.iter().any(|l| l.contains("Recordings stopped: 1")),
+            "disarm UI output must report stopped count: {formatted_disarm:?}"
+        );
+        assert!(
+            formatted_disarm.iter().any(|l| l.contains("Disarm-1.mp4")),
+            "disarm UI output must report finalized parts: {formatted_disarm:?}"
+        );
+        assert!(
+            formatted_disarm.iter().any(|l| l.contains("Last error: Split part 2 missing")),
+            "disarm UI output must report last_error: {formatted_disarm:?}"
+        );
+
+        let formatted_status = crate::capture_scheduler::format_operation_lines(&serde_json::json!({
+            "action": "status",
+            "armed": true,
+            "count": 1,
+            "enabled": 1,
+            "running": [],
+            "last_parts": ["/recordings/Expired-1.mp4"],
+            "last_error": null,
+        }));
+        assert!(
+            formatted_status.iter().any(|l| l.contains("Last parts: 1")),
+            "status UI output must report last_parts count: {formatted_status:?}"
+        );
+        assert!(
+            formatted_status.iter().any(|l| l.contains("Expired-1.mp4")),
+            "status UI output must report finalized part paths: {formatted_status:?}"
+        );
     }
 }

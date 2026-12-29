@@ -613,9 +613,111 @@ fn signal_text(signal: &StartSignal) -> String {
     }
 }
 
+/// Monotonically increasing capture instance identifier so concurrent
+/// stop/tick/disarm paths never confuse two captures for the same schedule.
+static NEXT_CAPTURE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Shared join synchronization for a capture worker thread.
+///
+/// Multiple threads (for example `run_scheduler` on duration expiry and a
+/// concurrent `disarm` or `stop` request) may wait on the same worker safely:
+/// the first caller takes and joins the `JoinHandle`, and any other caller
+/// waits on the condvar until the worker has fully exited and finalized its
+/// state, parts, and boundaries.
+struct WorkerSlot {
+    handle: Mutex<Option<JoinHandle<()>>>,
+    done: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl WorkerSlot {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            handle: Mutex::new(None),
+            done: Mutex::new(true),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn from_handle(handle: JoinHandle<()>) -> Self {
+        Self {
+            handle: Mutex::new(Some(handle)),
+            done: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn join(&self, state: &Arc<Mutex<CaptureState>>) {
+        let handle = self.handle.lock().ok().and_then(|mut held| held.take());
+        if let Some(handle) = handle {
+            if handle.join().is_err() {
+                if let Ok(mut held) = state.lock() {
+                    if !matches!(*held, CaptureState::Finished | CaptureState::Failed(_)) {
+                        *held = CaptureState::Failed(
+                            "The capture worker exited unexpectedly".to_owned(),
+                        );
+                    }
+                }
+            }
+            if let Ok(mut done) = self.done.lock() {
+                *done = true;
+                self.wake.notify_all();
+            }
+        } else if let Ok(mut done) = self.done.lock() {
+            while !*done {
+                done = match self.wake.wait(done) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+    }
+}
+
+/// Summary of finalized captures collected after their worker threads exited.
+#[derive(Clone, Debug, Default)]
+struct FinalizedCaptures {
+    stopped: usize,
+    parts: Vec<PathBuf>,
+    boundaries: Vec<auto_split::Boundary>,
+    errors: Vec<String>,
+}
+
+/// Collect finalized parts, boundaries, and errors from captures whose worker
+/// threads have already been joined.
+fn collect_capture_results(captures: &[RunningCapture]) -> FinalizedCaptures {
+    let mut summary = FinalizedCaptures {
+        stopped: captures.len(),
+        ..FinalizedCaptures::default()
+    };
+    for capture in captures {
+        match capture.state() {
+            CaptureState::Failed(reason) => {
+                summary.errors.push(reason);
+                summary.parts.extend(capture.parts());
+                summary.boundaries.extend(capture.boundaries());
+            }
+            CaptureState::Finished => {
+                summary.parts.extend(capture.parts());
+                summary.boundaries.extend(capture.boundaries());
+            }
+            other => {
+                summary.errors.push(format!(
+                    "Recording {} ended in unexpected state {:?}",
+                    capture.name, other
+                ));
+            }
+        }
+    }
+    summary
+}
+
 /// A recording the scheduler is running.
 #[derive(Clone)]
 pub struct RunningCapture {
+    /// Unique identifier for this launched capture instance.
+    instance_id: u64,
     /// The schedule the recording belongs to.
     pub schedule_id: String,
     /// The name the operator gave the schedule.
@@ -643,8 +745,8 @@ pub struct RunningCapture {
     pub boundaries: Arc<Mutex<Vec<auto_split::Boundary>>>,
     /// Output part paths written once the capture finishes.
     pub parts: Arc<Mutex<Vec<PathBuf>>>,
-    /// Worker handle joined on stop so finalization and split errors surface.
-    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// Worker join synchronization so every stop path waits for finalization.
+    worker: Arc<WorkerSlot>,
 }
 
 impl std::fmt::Debug for RunningCapture {
@@ -685,12 +787,9 @@ impl RunningCapture {
             .unwrap_or_default()
     }
 
-    /// Join the capture worker thread once (outside the scheduler mutex).
+    /// Wait for the capture worker thread to finish (outside the scheduler mutex).
     fn join_worker(&self) {
-        let handle = self.worker.lock().ok().and_then(|mut held| held.take());
-        if let Some(handle) = handle {
-            let _ = handle.join();
-        }
+        self.worker.join(&self.state);
     }
 }
 
@@ -842,25 +941,37 @@ impl Scheduler {
     }
 
     /// Transition the scheduler to disarmed, signal its clock thread and
-    /// running captures to stop, and return the worker handle so the caller
-    /// can `join()` AFTER releasing any mutex guarding `self`.
-    fn begin_disarm(&mut self) -> Option<JoinHandle<()>> {
+    /// running captures to stop, and return the clock worker plus running
+    /// captures so the caller can join them AFTER releasing any mutex guarding
+    /// `self` and then record their finalized results via `complete_captures`.
+    fn begin_disarm(&mut self) -> (Option<JoinHandle<()>>, Vec<RunningCapture>) {
         self.armed = false;
         self.stop.signal();
-        for capture in self.running.drain(..) {
+        let captures = self.running.clone();
+        for capture in &captures {
             capture.stop.store(true, Ordering::Release);
         }
-        self.worker.take()
+        (self.worker.take(), captures)
     }
 
-    /// Disarm the scheduler, so it stops looking at the clock.
+    /// Disarm the scheduler, so it stops looking at the clock, joins any
+    /// active capture workers, and preserves their final parts, boundaries,
+    /// and errors.
     ///
     /// Callers holding the process-global `scheduler()` mutex must use
-    /// `begin_disarm()` and join the returned handle after releasing the lock.
+    /// `begin_disarm()`, join the returned handles after releasing the lock,
+    /// and call `complete_captures()` after re-acquiring the lock.
     #[allow(dead_code)]
     pub fn disarm(&mut self) {
-        if let Some(worker) = self.begin_disarm() {
+        let (worker, captures) = self.begin_disarm();
+        if let Some(worker) = worker {
             let _ = worker.join();
+        }
+        for capture in &captures {
+            capture.join_worker();
+        }
+        if !captures.is_empty() {
+            self.complete_captures(&captures);
         }
     }
 
@@ -884,21 +995,60 @@ impl Scheduler {
         }
     }
 
-    /// Signal every running capture to stop and return the drained captures so
-    /// the caller can join their worker threads AFTER releasing the scheduler
-    /// mutex and propagate any scoped failure.
+    /// Signal every running capture to stop and return cloned capture handles
+    /// so the caller can join their worker threads AFTER releasing the
+    /// scheduler mutex and then atomically remove and publish their results
+    /// via `complete_captures`.
     fn begin_stop_all(&mut self) -> Vec<RunningCapture> {
-        let captures: Vec<RunningCapture> = self.running.drain(..).collect();
+        let captures = self.running.clone();
         for capture in &captures {
             capture.stop.store(true, Ordering::Release);
         }
         captures
     }
 
-    /// Stop every recording the scheduler is running.
+    /// Atomically remove finalized captures from `self.running` and publish
+    /// their `last_parts`, `last_boundaries`, and `last_error`.
+    ///
+    /// Captures already removed and published by a concurrent tick/disarm/stop
+    /// call are skipped so an earlier published result is never overwritten
+    /// with an empty summary.
+    fn complete_captures(&mut self, captures: &[RunningCapture]) -> FinalizedCaptures {
+        let mut newly_completed = Vec::new();
+        for capture in captures {
+            if let Some(pos) = self
+                .running
+                .iter()
+                .position(|active| active.instance_id == capture.instance_id)
+            {
+                newly_completed.push(self.running.remove(pos));
+            }
+        }
+        let summary = collect_capture_results(&newly_completed);
+        if !newly_completed.is_empty() {
+            if summary.errors.is_empty() {
+                self.last_error = None;
+            } else {
+                self.last_error = Some(summary.errors.join("; "));
+            }
+            self.last_parts = summary.parts.clone();
+            self.last_boundaries = summary.boundaries.clone();
+        }
+        summary
+    }
+
+    /// Stop every recording the scheduler is running, join its workers, and
+    /// record final parts, boundaries, and errors.
     #[allow(dead_code)]
     pub fn stop_all(&mut self) -> usize {
-        self.begin_stop_all().len()
+        let captures = self.begin_stop_all();
+        for capture in &captures {
+            capture.join_worker();
+        }
+        if !captures.is_empty() {
+            self.complete_captures(&captures);
+        }
+        captures.len()
     }
 
     /// Update the live episode title of a currently running schedule, if any,
@@ -1042,10 +1192,15 @@ impl Scheduler {
         fired
     }
 
-    /// Look at the clock and start what is due.
-    pub fn tick(&mut self, now: SystemTime) {
+    /// Phase 1 of a scheduler tick: prune fired markers and identify running
+    /// captures that have reached their scheduled duration or already ended.
+    ///
+    /// Captures remain in `self.running` while their workers finalize outside
+    /// the scheduler mutex so `status()` never reports empty results mid-flush
+    /// and a second recording cannot contend for the display recorder early.
+    fn begin_tick_finish(&mut self, now: SystemTime) -> Vec<RunningCapture> {
         if !self.armed {
-            return;
+            return Vec::new();
         }
         let epoch_secs = now
             .duration_since(UNIX_EPOCH)
@@ -1056,11 +1211,10 @@ impl Scheduler {
         // recording is running.
         self.fired.retain(|_, fired_at| *fired_at == epoch_minute);
         self.fired_signal.retain(|_, fired_at| {
-            epoch_secs >= *fired_at && epoch_secs.saturating_sub(*fired_at) < SIGNAL_COOLDOWN_SECONDS
+            epoch_secs >= *fired_at
+                && epoch_secs.saturating_sub(*fired_at) < SIGNAL_COOLDOWN_SECONDS
         });
-        // A recording that has run its length stops itself, and one that
-        // failed on its own gives the recorder back.
-        let finished: Vec<String> = self
+        let finishing: Vec<RunningCapture> = self
             .running
             .iter()
             .filter(|capture| {
@@ -1077,30 +1231,18 @@ impl Scheduler {
                         CaptureState::Finished | CaptureState::Failed(_)
                     )
             })
-            .map(|capture| capture.schedule_id.clone())
+            .cloned()
             .collect();
-        for id in finished {
-            if let Some(position) = self
-                .running
-                .iter()
-                .position(|capture| capture.schedule_id == id)
-            {
-                let capture = self.running.remove(position);
-                capture.stop.store(true, Ordering::Release);
-                match capture.state() {
-                    CaptureState::Failed(reason) => {
-                        self.last_error = Some(reason);
-                    }
-                    CaptureState::Finished => {
-                        self.last_error = None;
-                        self.last_parts = capture.parts();
-                        self.last_boundaries = capture.boundaries();
-                    }
-                    _ => {}
-                }
-            }
+        for capture in &finishing {
+            capture.stop.store(true, Ordering::Release);
         }
-        if !self.running.is_empty() {
+        finishing
+    }
+
+    /// Phase 2 of a scheduler tick: start any schedule due at `now` when the
+    /// recorder is free.
+    fn tick_start_due(&mut self, now: SystemTime) {
+        if !self.armed || !self.running.is_empty() {
             // The recorder is one resource: nothing else starts until this
             // recording is done.
             return;
@@ -1125,6 +1267,22 @@ impl Scheduler {
             self.last_error = Some(start_errors.join("; "));
         }
     }
+
+    /// Look at the clock, finalize expired or ended recordings with their
+    /// worker results preserved, and start what is due.
+    pub fn tick(&mut self, now: SystemTime) {
+        if !self.armed {
+            return;
+        }
+        let finishing = self.begin_tick_finish(now);
+        for capture in &finishing {
+            capture.join_worker();
+        }
+        if !finishing.is_empty() {
+            self.complete_captures(&finishing);
+        }
+        self.tick_start_due(now);
+    }
 }
 
 /// The scheduler that runs in this process.
@@ -1145,14 +1303,38 @@ pub(crate) fn sync_runtime_settings(
 }
 
 /// The loop the armed scheduler runs.
+///
+/// Any capture reaching duration expiry or natural completion is joined
+/// OUTSIDE the global `scheduler()` mutex, then atomically removed from
+/// `running` together with publishing its `last_parts`, `last_boundaries`,
+/// and `last_error`.
 fn run_scheduler(stop: Arc<StopSignal>, interval: Duration) {
     while !stop.is_stopped() {
-        {
-            if let Ok(mut held) = scheduler().lock() {
-                if stop.is_stopped() {
-                    break;
+        let now = SystemTime::now();
+        let finishing = {
+            match scheduler().lock() {
+                Ok(mut held) => {
+                    if stop.is_stopped() {
+                        break;
+                    }
+                    let finishing = held.begin_tick_finish(now);
+                    if finishing.is_empty() {
+                        held.tick_start_due(now);
+                    }
+                    finishing
                 }
-                held.tick(SystemTime::now());
+                Err(_) => Vec::new(),
+            }
+        };
+        if !finishing.is_empty() {
+            for capture in &finishing {
+                capture.join_worker();
+            }
+            if let Ok(mut held) = scheduler().lock() {
+                held.complete_captures(&finishing);
+                if !stop.is_stopped() {
+                    held.tick_start_due(SystemTime::now());
+                }
             }
         }
         stop.wait_timeout(interval);
@@ -1533,6 +1715,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         }
     });
     Ok(RunningCapture {
+        instance_id: NEXT_CAPTURE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         schedule_id: schedule.id.clone(),
         name: schedule.name.clone(),
         folder,
@@ -1548,7 +1731,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         split_queue_override,
         boundaries,
         parts,
-        worker: Arc::new(Mutex::new(Some(handle))),
+        worker: Arc::new(WorkerSlot::from_handle(handle)),
     })
 }
 
@@ -1903,13 +2086,16 @@ fn arm() -> R<Value> {
     Ok(json!({ "action": "arm", "armed": true }))
 }
 
-/// Disarm the scheduler.
+/// Disarm the scheduler, join its clock worker and any running capture
+/// workers outside the mutex, and preserve and deliver the final capture
+/// results (`parts`, `boundaries`, `last_parts`, `last_boundaries`, and
+/// `last_error`).
 ///
-/// The mutex guard is released BEFORE joining the clock worker thread so a
-/// worker blocked on `scheduler().lock()` can acquire the lock, observe its
-/// stop signal, and exit cleanly without deadlocking.
+/// The mutex guard is released BEFORE joining threads so a clock worker
+/// blocked on `scheduler().lock()` can acquire the lock, observe its stop
+/// signal, and exit cleanly without deadlocking.
 fn disarm() -> R<Value> {
-    let worker = {
+    let (worker, captures) = {
         let mut held = scheduler()
             .lock()
             .map_err(|_| "The scheduler is busy".to_owned())?;
@@ -1918,7 +2104,49 @@ fn disarm() -> R<Value> {
     if let Some(worker) = worker {
         let _ = worker.join();
     }
-    Ok(json!({ "action": "disarm", "armed": false }))
+    for capture in &captures {
+        capture.join_worker();
+    }
+    let summary = collect_capture_results(&captures);
+    let (last_parts, last_boundaries, last_error) = {
+        let mut held = scheduler()
+            .lock()
+            .map_err(|_| "The scheduler is busy".to_owned())?;
+        if !captures.is_empty() {
+            held.complete_captures(&captures);
+        }
+        (
+            held.last_parts
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<String>>(),
+            held.last_boundaries
+                .iter()
+                .map(auto_split::Boundary::to_value)
+                .collect::<Vec<Value>>(),
+            held.last_error.clone(),
+        )
+    };
+    let parts_json: Vec<String> = summary
+        .parts
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let boundaries_json: Vec<Value> = summary
+        .boundaries
+        .iter()
+        .map(auto_split::Boundary::to_value)
+        .collect();
+    Ok(json!({
+        "action": "disarm",
+        "armed": false,
+        "stopped": summary.stopped,
+        "parts": parts_json,
+        "boundaries": boundaries_json,
+        "last_parts": last_parts,
+        "last_boundaries": last_boundaries,
+        "last_error": last_error,
+    }))
 }
 
 /// What the scheduler is doing.
@@ -2041,46 +2269,31 @@ fn stop() -> R<Value> {
             .map_err(|_| "The scheduler is busy".to_owned())?;
         held.begin_stop_all()
     };
-    let stopped = captures.len();
-    let mut errors = Vec::new();
-    let mut all_parts = Vec::new();
-    let mut all_boundaries = Vec::new();
     for capture in &captures {
         capture.join_worker();
-        match capture.state() {
-            CaptureState::Failed(reason) => errors.push(reason),
-            CaptureState::Finished => {
-                all_parts.extend(capture.parts());
-                all_boundaries.extend(capture.boundaries());
-            }
-            _ => {}
+    }
+    let summary = collect_capture_results(&captures);
+    if !captures.is_empty() {
+        if let Ok(mut held) = scheduler().lock() {
+            held.complete_captures(&captures);
         }
     }
-    if let Ok(mut held) = scheduler().lock() {
-        if errors.is_empty() {
-            held.last_error = None;
-            held.last_parts = all_parts.clone();
-            held.last_boundaries = all_boundaries.clone();
-        } else {
-            held.last_error = Some(errors.join("; "));
-            held.last_parts.clear();
-            held.last_boundaries.clear();
-        }
+    if !summary.errors.is_empty() {
+        return Err(summary.errors.join("; "));
     }
-    if !errors.is_empty() {
-        return Err(errors.join("; "));
-    }
-    let parts_json: Vec<String> = all_parts
+    let parts_json: Vec<String> = summary
+        .parts
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let boundaries_json: Vec<Value> = all_boundaries
+    let boundaries_json: Vec<Value> = summary
+        .boundaries
         .iter()
         .map(auto_split::Boundary::to_value)
         .collect();
     Ok(json!({
         "action": "stop",
-        "stopped": stopped,
+        "stopped": summary.stopped,
         "parts": parts_json,
         "boundaries": boundaries_json,
     }))
@@ -2335,7 +2548,32 @@ pub fn format_operation_lines(response: &Value) -> Vec<String> {
             ));
         }
         "arm" => lines.push("The scheduler is armed".to_owned()),
-        "disarm" => lines.push("The scheduler is disarmed".to_owned()),
+        "disarm" => {
+            lines.push("The scheduler is disarmed".to_owned());
+            let stopped = response["stopped"].as_u64().unwrap_or(0);
+            if stopped > 0 {
+                lines.push(format!("Recordings stopped: {stopped}"));
+            }
+            if let Some(parts) = response["parts"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+                .or_else(|| {
+                    response["last_parts"]
+                        .as_array()
+                        .filter(|arr| !arr.is_empty())
+                })
+            {
+                lines.push(format!("Last parts: {}", parts.len()));
+                for part in parts {
+                    if let Some(path) = part.as_str().filter(|s| !s.is_empty()) {
+                        lines.push(format!("Part: {path}"));
+                    }
+                }
+            }
+            if let Some(error) = response["last_error"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(format!("Last error: {error}"));
+            }
+        }
         "status" => {
             lines.push(format!(
                 "Scheduler armed: {}",
@@ -2354,6 +2592,17 @@ pub fn format_operation_lines(response: &Value) -> Vec<String> {
                     ));
                 }
             }
+            if let Some(parts) = response["last_parts"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+            {
+                lines.push(format!("Last parts: {}", parts.len()));
+                for part in parts {
+                    if let Some(path) = part.as_str().filter(|s| !s.is_empty()) {
+                        lines.push(format!("Part: {path}"));
+                    }
+                }
+            }
             if let Some(error) = response["last_error"].as_str().filter(|s| !s.is_empty()) {
                 lines.push(format!("Last error: {error}"));
             }
@@ -2369,6 +2618,17 @@ pub fn format_operation_lines(response: &Value) -> Vec<String> {
                 "Recordings stopped: {}",
                 response["stopped"].as_u64().unwrap_or(0)
             ));
+            if let Some(parts) = response["parts"]
+                .as_array()
+                .filter(|arr| !arr.is_empty())
+            {
+                lines.push(format!("Parts written: {}", parts.len()));
+                for part in parts {
+                    if let Some(path) = part.as_str().filter(|s| !s.is_empty()) {
+                        lines.push(format!("Part: {path}"));
+                    }
+                }
+            }
         }
         "rules" => {
             let rules = &response["rules"];
@@ -3314,6 +3574,7 @@ mod tests {
 
         let mut sched = Scheduler::new();
         sched.running.push(RunningCapture {
+            instance_id: NEXT_CAPTURE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             schedule_id: "live-settings-test".to_owned(),
             name: "Live Settings".to_owned(),
             folder: PathBuf::new(),
@@ -3326,7 +3587,7 @@ mod tests {
             split_queue_override: Arc::new(Mutex::new((None, false))),
             boundaries: Arc::new(Mutex::new(Vec::new())),
             parts: Arc::new(Mutex::new(Vec::new())),
-            worker: Arc::new(Mutex::new(None)),
+            worker: Arc::new(WorkerSlot::empty()),
         });
 
         let push_frame = |control: &Arc<Mutex<LiveCaptureControl>>, pts_ms: u64| {
@@ -3451,5 +3712,310 @@ mod tests {
         assert_eq!(boundaries[0].kind, auto_split::BoundaryKind::Episode);
         assert_eq!(boundaries[0].at_ms, 1_800);
         assert_eq!(boundaries[0].title.as_deref(), Some("Seeded Ep 2"));
+    }
+
+    fn spawn_async_test_capture(
+        schedule_id: &str,
+        name: &str,
+        started_epoch_secs: u64,
+        duration_minutes: Option<u32>,
+        finalize_delay: Duration,
+        written_parts: Vec<PathBuf>,
+        written_boundaries: Vec<auto_split::Boundary>,
+        final_state: CaptureState,
+    ) -> RunningCapture {
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(CaptureState::Recording));
+        let boundaries = Arc::new(Mutex::new(Vec::<auto_split::Boundary>::new()));
+        let parts = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+        let worker_stop = stop.clone();
+        let worker_state = state.clone();
+        let worker_boundaries = boundaries.clone();
+        let worker_parts = parts.clone();
+        let handle = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // Simulate real asynchronous recorder stop + auto-split finalization.
+            std::thread::sleep(finalize_delay);
+            if let Ok(mut held) = worker_parts.lock() {
+                *held = written_parts;
+            }
+            if let Ok(mut held) = worker_boundaries.lock() {
+                *held = written_boundaries;
+            }
+            if let Ok(mut held) = worker_state.lock() {
+                *held = final_state;
+            }
+        });
+
+        RunningCapture {
+            instance_id: NEXT_CAPTURE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            schedule_id: schedule_id.to_owned(),
+            name: name.to_owned(),
+            folder: PathBuf::from("/tmp/test-capture"),
+            started_epoch_secs,
+            duration_minutes,
+            stop,
+            state,
+            control: Arc::new(Mutex::new(LiveCaptureControl::default())),
+            episode_title: Arc::new(Mutex::new(None)),
+            split_queue_override: Arc::new(Mutex::new((None, false))),
+            boundaries,
+            parts,
+            worker: Arc::new(WorkerSlot::from_handle(handle)),
+        }
+    }
+
+    #[test]
+    fn duration_expiry_joins_worker_and_preserves_last_parts_and_boundaries() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-expiry-parts");
+        let part1 = PathBuf::from("/tmp/test-capture/Show-1.mp4");
+        let part2 = PathBuf::from("/tmp/test-capture/Show-2.mp4");
+        let boundary = auto_split::Boundary {
+            at_ms: 30_000,
+            kind: auto_split::BoundaryKind::Episode,
+            title: Some("Show Ep 2".to_owned()),
+            pre_roll_ms: 250,
+            post_roll_ms: 250,
+        };
+        let started_epoch_secs = 1_700_000_000u64;
+        let capture = spawn_async_test_capture(
+            "expiry-parts",
+            "Expiry Parts",
+            started_epoch_secs,
+            Some(1),
+            Duration::from_millis(60),
+            vec![part1.clone(), part2.clone()],
+            vec![boundary.clone()],
+            CaptureState::Finished,
+        );
+
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        sched.running.push(capture);
+
+        let expired_now = UNIX_EPOCH + Duration::from_secs(started_epoch_secs + 60);
+        sched.tick(expired_now);
+
+        assert!(sched.armed(), "duration expiry keeps scheduler armed");
+        assert!(sched.running().is_empty(), "expired capture removed after join");
+        assert_eq!(sched.last_error, None);
+        assert_eq!(sched.last_parts, vec![part1.clone(), part2.clone()]);
+        assert_eq!(sched.last_boundaries, vec![boundary]);
+
+        let lines = format_operation_lines(&json!({
+            "action": "status",
+            "armed": true,
+            "count": 1,
+            "enabled": 1,
+            "running": [],
+            "last_parts": [part1.to_string_lossy(), part2.to_string_lossy()],
+            "last_error": null,
+        }));
+        assert!(
+            lines.iter().any(|l| l.contains("Last parts: 2")),
+            "status UI formatting must display last_parts count: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Show-1.mp4")),
+            "status UI formatting must display part paths: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn duration_expiry_joins_worker_and_preserves_last_error_on_split_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-expiry-error");
+        let started_epoch_secs = 1_700_000_000u64;
+        let err_msg = "Expected split part 2 missing on disk".to_owned();
+        let capture = spawn_async_test_capture(
+            "expiry-error",
+            "Expiry Error",
+            started_epoch_secs,
+            Some(1),
+            Duration::from_millis(60),
+            Vec::new(),
+            Vec::new(),
+            CaptureState::Failed(err_msg.clone()),
+        );
+
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        sched.running.push(capture);
+
+        let expired_now = UNIX_EPOCH + Duration::from_secs(started_epoch_secs + 60);
+        sched.tick(expired_now);
+
+        assert!(sched.armed(), "scoped split failure on expiry must not disarm scheduler");
+        assert!(sched.running().is_empty());
+        assert_eq!(sched.last_error.as_deref(), Some(err_msg.as_str()));
+        assert!(sched.last_parts.is_empty());
+    }
+
+    #[test]
+    fn disarm_joins_running_capture_worker_and_preserves_parts_and_error() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-disarm-results");
+        let _ = disarm();
+
+        // 1. Disarm while a capture is running and finalizes cleanly with parts.
+        let part1 = PathBuf::from("/tmp/test-capture/Disarm-1.mp4");
+        let boundary = auto_split::Boundary {
+            at_ms: 12_000,
+            kind: auto_split::BoundaryKind::Silence,
+            title: None,
+            pre_roll_ms: 100,
+            post_roll_ms: 100,
+        };
+        {
+            let mut held = scheduler().lock().expect("scheduler lock");
+            held.arm_with_interval(Duration::from_millis(50));
+            held.running.push(spawn_async_test_capture(
+                "disarm-parts",
+                "Disarm Parts",
+                1_700_000_000,
+                Some(30),
+                Duration::from_millis(60),
+                vec![part1.clone()],
+                vec![boundary.clone()],
+                CaptureState::Finished,
+            ));
+        }
+
+        let disarmed = disarm().expect("disarm succeeds");
+        assert_eq!(disarmed["armed"], json!(false));
+        assert_eq!(disarmed["stopped"], json!(1));
+        assert_eq!(disarmed["parts"], json!([part1.to_string_lossy()]));
+        assert_eq!(disarmed["last_parts"], json!([part1.to_string_lossy()]));
+        assert_eq!(disarmed["last_error"], Value::Null);
+        assert_eq!(disarmed["last_boundaries"].as_array().unwrap().len(), 1);
+
+        let st = status().expect("status after disarm");
+        assert_eq!(st["armed"], json!(false));
+        assert_eq!(st["running"], json!([]));
+        assert_eq!(st["last_parts"], json!([part1.to_string_lossy()]));
+        assert_eq!(st["last_error"], Value::Null);
+        assert_eq!(st["last_boundaries"].as_array().unwrap().len(), 1);
+
+        let disarm_lines = format_operation_lines(&disarmed);
+        assert!(
+            disarm_lines.iter().any(|l| l.contains("Disarm-1.mp4")),
+            "disarm UI formatting must display materialized parts: {disarm_lines:?}"
+        );
+
+        // 2. Idle disarm after completion must preserve prior last_parts.
+        let idle_disarm = disarm().expect("idle disarm succeeds");
+        assert_eq!(idle_disarm["stopped"], json!(0));
+        assert_eq!(idle_disarm["last_parts"], json!([part1.to_string_lossy()]));
+        let st_after_idle = status().expect("status after idle disarm");
+        assert_eq!(st_after_idle["last_parts"], json!([part1.to_string_lossy()]));
+
+        // 3. Disarm while a capture fails during finalization preserves last_error.
+        let err_msg = "Failed to name split part 2 on disarm".to_owned();
+        {
+            let mut held = scheduler().lock().expect("scheduler lock");
+            held.arm_with_interval(Duration::from_millis(50));
+            held.running.push(spawn_async_test_capture(
+                "disarm-err",
+                "Disarm Error",
+                1_700_000_000,
+                Some(30),
+                Duration::from_millis(60),
+                Vec::new(),
+                Vec::new(),
+                CaptureState::Failed(err_msg.clone()),
+            ));
+        }
+
+        let disarmed_err = disarm().expect("disarm succeeds even when stopped capture failed");
+        assert_eq!(disarmed_err["armed"], json!(false));
+        assert_eq!(disarmed_err["stopped"], json!(1));
+        assert_eq!(disarmed_err["last_error"], json!(err_msg));
+        assert_eq!(disarmed_err["last_parts"], json!([]));
+
+        let st_err = status().expect("status after failing disarm");
+        assert_eq!(st_err["armed"], json!(false));
+        assert_eq!(st_err["running"], json!([]));
+        assert_eq!(st_err["last_error"], json!(err_msg));
+
+        let err_lines = format_operation_lines(&disarmed_err);
+        assert!(
+            err_lines.iter().any(|l| l.contains("Last error:") && l.contains(&err_msg)),
+            "disarm UI formatting must surface last_error: {err_lines:?}"
+        );
+    }
+
+    #[test]
+    fn run_scheduler_duration_expiry_publishes_final_results_atomically_via_status() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-atomic-expiry");
+        let _ = disarm();
+
+        let part = PathBuf::from("/tmp/test-capture/Atomic-Expiry-1.mp4");
+        let boundary = auto_split::Boundary {
+            at_ms: 5_000,
+            kind: auto_split::BoundaryKind::SceneChange,
+            title: None,
+            pre_roll_ms: 200,
+            post_roll_ms: 200,
+        };
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        {
+            let mut held = scheduler().lock().expect("scheduler lock");
+            held.last_error = None;
+            held.last_parts.clear();
+            held.last_boundaries.clear();
+            held.running.push(spawn_async_test_capture(
+                "atomic-expiry",
+                "Atomic Expiry",
+                now_secs.saturating_sub(61),
+                Some(1),
+                Duration::from_millis(80),
+                vec![part.clone()],
+                vec![boundary],
+                CaptureState::Finished,
+            ));
+            held.arm_with_interval(Duration::from_millis(10));
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let final_status = loop {
+            let st = status().expect("status succeeds while worker finalizes");
+            if st["running"].as_array().unwrap().is_empty() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background scheduler did not finalize expired capture in time: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        // Atomicity invariant: the very first status observation with running=[]
+        // MUST already carry last_parts and last_boundaries (zero empty window).
+        assert_eq!(final_status["armed"], json!(true));
+        assert_eq!(final_status["last_error"], Value::Null);
+        assert_eq!(
+            final_status["last_parts"],
+            json!([part.to_string_lossy()])
+        );
+        assert_eq!(
+            final_status["last_boundaries"].as_array().unwrap().len(),
+            1
+        );
+
+        let disarmed = disarm().expect("disarm cleans up armed thread");
+        assert_eq!(disarmed["armed"], json!(false));
+        assert_eq!(
+            disarmed["last_parts"],
+            json!([part.to_string_lossy()]),
+            "idle disarm preserves finalized duration-expiry parts"
+        );
     }
 }

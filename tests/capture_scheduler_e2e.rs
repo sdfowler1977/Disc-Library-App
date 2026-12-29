@@ -1434,6 +1434,13 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
             part_path.display()
         );
     }
+
+    // Confirm status also preserves and reports the finalized parts and boundaries.
+    let status_after_stop = server.call("capture_scheduler", json!({"action": "status"}));
+    assert_eq!(status_after_stop["running"], json!([]));
+    assert_eq!(status_after_stop["last_error"], Value::Null);
+    assert_eq!(status_after_stop["last_parts"], stopped["parts"]);
+    assert_eq!(status_after_stop["last_boundaries"], stopped["boundaries"]);
 }
 
 #[test]
@@ -1662,6 +1669,243 @@ fn the_split_rules_read_the_settings_the_product_saved() {
     );
     let template = naming_template(&registry).expect("the template reads");
     assert_eq!(template.as_str(), "{scene}-{index}");
+}
+
+#[test]
+fn the_served_product_preserves_parts_when_disarmed_during_live_recording() {
+    let scratch = Scratch::new("live-disarm-results");
+    let data = scratch.data();
+    let recordings = scratch.0.join("recordings");
+    fs::create_dir_all(&recordings).expect("recordings dir");
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+
+    set_setting(&data, "capture_scheduler.auto_split", "false");
+
+    let server = server(&data);
+    let added = server.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Disarm Live Capture",
+            "trigger": {"kind": "at", "minute": 940},
+            "duration_minutes": 5,
+            "folder": recordings.to_string_lossy(),
+            "mode": "studio",
+            "split": false
+        }),
+    );
+    let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+
+    let armed = server.call("capture_scheduler", json!({"action": "arm"}));
+    assert_eq!(armed["armed"], json!(true));
+
+    let start_resp = server.rpc(
+        "tools/call",
+        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
+    );
+    if start_resp["isError"] == json!(true) {
+        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
+        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
+            return;
+        }
+        panic!("live capture start failed unexpectedly: {msg}");
+    }
+
+    // Wait until the real Studio capture is actively recording frames.
+    let wait_start = std::time::Instant::now();
+    loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let state = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|r| r["state"].clone())
+            .unwrap_or(Value::Null);
+        if state == json!("recording") {
+            break;
+        }
+        if state.is_object() {
+            panic!("live capture failed during startup: {st}");
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(30),
+            "live capture did not reach recording state in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_millis(1_500));
+
+    // Disarm while recording is live: must join worker and deliver final parts.
+    let disarmed = server.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], json!(false));
+    assert_eq!(disarmed["stopped"], json!(1));
+    assert_eq!(disarmed["last_error"], Value::Null);
+    let disarm_parts = disarmed["parts"]
+        .as_array()
+        .expect("disarm returns finalized parts array");
+    assert!(
+        !disarm_parts.is_empty(),
+        "disarm during live recording must preserve final parts: {disarmed}"
+    );
+    assert_eq!(disarmed["last_parts"], disarmed["parts"]);
+
+    // Subsequent status must also preserve the finalized parts with running=[].
+    let st = server.call("capture_scheduler", json!({"action": "status"}));
+    assert_eq!(st["armed"], json!(false));
+    assert_eq!(st["running"], json!([]));
+    assert_eq!(st["last_error"], Value::Null);
+    assert_eq!(st["last_parts"], disarmed["parts"]);
+
+    for part_val in disarm_parts {
+        let part_path = PathBuf::from(part_val.as_str().expect("part path string"));
+        assert!(
+            part_path.is_file(),
+            "disarm output part must exist on disk: {}",
+            part_path.display()
+        );
+        let probe = command(&data)
+            .args(["--probe", part_path.to_str().unwrap()])
+            .output()
+            .expect("probe runs");
+        assert!(
+            probe.status.success(),
+            "disc-library --probe failed on disarm output {}: {}",
+            part_path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&part_path)
+            .expect("disarm output is valid MP4");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert!(!video.sizes.is_empty(), "disarm output has real video frames");
+    }
+}
+
+#[test]
+fn the_served_product_preserves_parts_on_scheduled_duration_expiry() {
+    let scratch = Scratch::new("live-duration-expiry");
+    let data = scratch.data();
+    let recordings = scratch.0.join("recordings");
+    fs::create_dir_all(&recordings).expect("recordings dir");
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+
+    set_setting(&data, "capture_scheduler.auto_split", "false");
+
+    let server = server(&data);
+    let added = server.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "One Minute Expiry Capture",
+            "trigger": {"kind": "at", "minute": 950},
+            "duration_minutes": 1,
+            "folder": recordings.to_string_lossy(),
+            "mode": "studio",
+            "split": false
+        }),
+    );
+    let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+
+    let armed = server.call("capture_scheduler", json!({"action": "arm"}));
+    assert_eq!(armed["armed"], json!(true));
+
+    let start_resp = server.rpc(
+        "tools/call",
+        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
+    );
+    if start_resp["isError"] == json!(true) {
+        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
+        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
+            return;
+        }
+        panic!("live capture start failed unexpectedly: {msg}");
+    }
+
+    // Confirm recording starts cleanly.
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        let state = st["running"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .map(|r| r["state"].clone())
+            .unwrap_or(Value::Null);
+        if state == json!("recording") {
+            break;
+        }
+        if state.is_object() {
+            panic!("live capture failed during startup: {st}");
+        }
+        assert!(
+            std::time::Instant::now() < start_deadline,
+            "live capture did not reach recording state in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Wait for the armed scheduler clock to expire the 1-minute recording and
+    // join its worker atomically.
+    let expiry_deadline = std::time::Instant::now() + Duration::from_secs(95);
+    let expired_status = loop {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        if st["running"].as_array().is_some_and(|arr| arr.is_empty()) {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < expiry_deadline,
+            "1-minute scheduled capture did not expire and finalize in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+
+    // On the very first status poll after running becomes empty, last_parts
+    // must already be populated and last_error must be null.
+    assert_eq!(expired_status["armed"], json!(true));
+    assert_eq!(expired_status["last_error"], Value::Null);
+    let parts = expired_status["last_parts"]
+        .as_array()
+        .expect("status reports last_parts array after duration expiry");
+    assert!(
+        !parts.is_empty(),
+        "duration expiry must preserve finalized output parts in status: {expired_status}"
+    );
+    for part_val in parts {
+        let part_path = PathBuf::from(part_val.as_str().expect("part path string"));
+        assert!(
+            part_path.is_file(),
+            "duration-expiry part must exist on disk: {}",
+            part_path.display()
+        );
+        let probe = command(&data)
+            .args(["--probe", part_path.to_str().unwrap()])
+            .output()
+            .expect("probe runs");
+        assert!(
+            probe.status.success(),
+            "disc-library --probe failed on duration-expiry output {}: {}",
+            part_path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&part_path)
+            .expect("duration-expiry output is valid MP4");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert!(
+            !video.sizes.is_empty(),
+            "duration-expiry output has real video frames"
+        );
+    }
+
+    // Disarming cleanly afterward preserves the finalized parts.
+    let disarmed = server.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], json!(false));
+    assert_eq!(disarmed["stopped"], json!(0));
+    assert_eq!(disarmed["last_parts"], expired_status["last_parts"]);
 }
 
 // ---------------------------------------------------------------------------
