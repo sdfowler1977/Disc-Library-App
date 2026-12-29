@@ -9351,6 +9351,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "hdr_metadata" => Some("hdr_metadata."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -10335,6 +10336,7 @@ fn run_operation_inner(
                 catalog.entries().values().map(|entry| entry.path.as_str()))
         }
         "watch_state" => crate::watch_state::operation_in(&x, &queue::home()),
+        "hdr_metadata" => crate::hdr_passthrough::operation(&x),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),

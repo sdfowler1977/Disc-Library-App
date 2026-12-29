@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c48a8cfe555f789954fa5f67fec497f05f2035580c350e945f661d7939fab00f",
+  "content_digest": "sha256:9b0c7406bdac98083cd2f4b949085b4b5ddb1e3e583d668e869599366d7acb6d",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -598,6 +598,20 @@
         "start_ms:uint",
         "end_ms:uint",
         "workers:uint"
+      ]
+    },
+    "hdr_metadata": {
+      "label": "HDR metadata",
+      "actions": [
+        "inspect",
+        "preserve"
+      ],
+      "fields": [
+        "action:choice:inspect|preserve",
+        "source:path",
+        "output:path",
+        "mode:choice:off|preserve|strict",
+        "overwrite:bool"
       ]
     },
     "adaptive_stream_export": {

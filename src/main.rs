@@ -117,6 +117,7 @@ mod hevc_av1;
 use disc_library::hdr_color;
 mod hdr_dynamic_meta;
 mod hdr_gainmap;
+mod hdr_passthrough;
 mod hw_encoder_tuning;
 mod hw_matrix;
 mod reliability;

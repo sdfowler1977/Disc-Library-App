@@ -6468,6 +6468,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "hdr_metadata",
+        "High dynamic range signalling of a movie (action inspect or preserve, source, output, mode off/preserve/strict, overwrite)",
+        "{}",
+    ),
+    (
         "adaptive_stream_export",
         "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
         "{}",
@@ -7960,6 +7965,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "hdr_metadata.mode", "High dynamic range signalling kept when a movie is copied", ValueType::Text, Unit::Choice,
+        SettingValue::Text("preserve".into()),
+        Rule::Choice(&["off", "preserve", "strict"]),
+        BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
@@ -13625,6 +13636,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("tga_sequence_export.")
         || key == "animated_gif"
         || key.starts_with("animated_gif.")
+        || key == "hdr_metadata"
+        || key.starts_with("hdr_metadata.")
     {
         "nle_color"
     } else if key == "autopilot"
