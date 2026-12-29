@@ -758,7 +758,8 @@ mod wayland_input_tests {
     fn wayland_wire_transmits_set_surrounding_text_and_applies_combined_delete_insert() {
         use disc_library::text_input::{apply_surrounding_text_edit, SurroundingText, TextInputOp};
         use std::io::{Read, Write};
-        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
         use std::sync::{Arc, Mutex};
 
         fn push_u32(buf: &mut Vec<u8>, v: u32) {
@@ -830,7 +831,13 @@ mod wayland_input_tests {
                 .unwrap_or(0)
         )));
         std::fs::create_dir_all(&dir.0).expect("create mock wayland socket dir");
-        let sock_path = dir.0.join("wayland-text-input-test.sock");
+        // Keep the socket in the test directory even when TMPDIR exceeds sun_path.
+        let mut sock_path = dir.0.join("input.sock");
+        let socket_dir;
+        if SocketAddr::from_pathname(&sock_path).is_err() {
+            socket_dir = std::fs::File::open(&dir.0).unwrap();
+            sock_path = format!("/proc/self/fd/{}/input.sock", socket_dir.as_raw_fd()).into();
+        }
         let listener = UnixListener::bind(&sock_path).expect("bind mock wayland socket");
 
         let received: Arc<Mutex<Vec<TextInputOp>>> = Arc::new(Mutex::new(Vec::new()));
