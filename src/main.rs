@@ -64,6 +64,7 @@ mod dvd_reader;
 pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
+mod library_search;
 pub use disc_library::library_export;
 mod per_app_audio;
 mod game_capture;

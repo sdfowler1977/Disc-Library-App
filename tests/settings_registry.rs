@@ -2715,3 +2715,118 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
         }
     }
 }
+
+fn library_search_settings_validate_the_default_sort_and_saved_path() {
+    let mut reg = SettingsRegistry::new();
+
+    // The built-in defaults hold the catalog's own order and the product data
+    // folder, so a fresh install searches by title and stores saved searches
+    // beside the rest of the library state.
+    assert_eq!(reg.get_text("library.search.default_sort").unwrap(), "title");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+
+    // The default sort is a closed choice over the indexable fields; every
+    // field the search engine knows is accepted and anything else is refused.
+    for field in [
+        "title",
+        "year",
+        "size",
+        "duration",
+        "path",
+        "modified",
+        "format",
+        "resolution",
+        "genre",
+        "collection",
+    ] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into()))
+            .unwrap_or_else(|e| panic!("library.search.default_sort={field} must be accepted: {e}"));
+        assert_eq!(reg.get_text("library.search.default_sort").unwrap(), field);
+    }
+    for bad in ["bogus", "sideways", "TITLE", "year asc", ""] {
+        assert!(
+            reg.set_user(
+                "library.search.default_sort",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "library.search.default_sort must reject {bad:?}"
+        );
+    }
+    // A non-text value never reaches the choice rule.
+    assert!(
+        reg.set_user("library.search.default_sort", SettingValue::Int(7))
+            .is_err(),
+        "library.search.default_sort must reject a whole number"
+    );
+
+    // The saved path is free text: a folder, a full .json file, or empty to
+    // fall back to the product data folder.
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved-searches".into()),
+    )
+    .expect("a folder path is accepted");
+    assert_eq!(
+        reg.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved-searches"
+    );
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/tmp/custom.json".into()),
+    )
+    .expect("a .json file path is accepted");
+    reg.set_user("library.search.saved_path", SettingValue::Text(String::new()))
+        .expect("empty falls back to the default folder");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+    assert!(
+        reg.set_user("library.search.saved_path", SettingValue::Bool(true))
+            .is_err(),
+        "library.search.saved_path must reject a boolean"
+    );
+
+    // Both custom values survive a save and reload untouched, and a persisted
+    // document carrying an unknown sort field is refused on load.
+    reg.set_user("library.search.default_sort", SettingValue::Text("year".into()))
+        .unwrap();
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved".into()),
+    )
+    .unwrap();
+    assert!(reg.audit().is_empty(), "valid library search values audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("library.search.default_sort").unwrap(), "year");
+    assert_eq!(
+        reloaded.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved"
+    );
+    assert!(
+        SettingsRegistry::from_json(
+            r#"{"overrides":{"library.search.default_sort":"sideways"}}"#
+        )
+        .is_err(),
+        "a persisted document must refuse an unknown default sort"
+    );
+
+    // The parallel container-probe worker setting defaults to 0 (automatic
+    // multicore topology), accepts any non-negative worker count without an
+    // artificial upper cap, and refuses negative or non-integer values.
+    assert_eq!(reg.get_int("library.search.workers").unwrap(), 0);
+    for count in [0i64, 1, 8, 64, 1024] {
+        reg.set_user("library.search.workers", SettingValue::Int(i128::from(count)))
+            .unwrap_or_else(|e| panic!("library.search.workers={count} must be accepted: {e}"));
+        assert_eq!(reg.get_int("library.search.workers").unwrap(), count);
+    }
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Text("4".into()))
+        .is_err());
+    let reloaded_workers = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded_workers.get_int("library.search.workers").unwrap(),
+        1024
+    );
+}

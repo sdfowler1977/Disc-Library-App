@@ -2220,6 +2220,39 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "library_search" => {
+            let configured = match fields.get("action") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("The library search action must be text")?
+                        .to_ascii_lowercase(),
+                ),
+            };
+            let action = configured.as_deref().unwrap_or("search");
+            let allowed = crate::library_search::allowed_fields_for_action(action)?;
+            reject_unknown_fields(
+                &Value::Object(fields.clone()),
+                "library_search",
+                allowed,
+            )?;
+            if let Some(digest) = fields.get("digest") {
+                if !digest.is_boolean() && !digest.is_null() {
+                    return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+            if let Some(workers) = fields.get("workers") {
+                if !workers.is_null()
+                    && !workers.as_i64().is_some_and(|n| n >= 0)
+                {
+                    return Err(
+                        "Invalid workers: expected a whole number of 0 or more.".into(),
+                    );
+                }
+            }
+        }
         "output_projector" => {
             crate::output_projector::validate_request_fields(fields)?;
         }
@@ -7226,6 +7259,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "library_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -8275,6 +8309,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
+        "library_search" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -8452,6 +8487,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "library_search"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -8559,6 +8595,22 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("scan");
         let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The library search reads a different field set per action, so a saved
+    // default is dropped for the fields the action does not read.
+    let library_search_allowed = if name == "library_search" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "search".to_owned());
+        let allowed = crate::library_search::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8701,7 +8753,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
@@ -8865,7 +8917,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             crate::png_sequence::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = action_allowed.or(library_export_allowed) {
+        if let Some(allowed) = action_allowed
+            .or(library_export_allowed)
+            .or(library_search_allowed)
+        {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {
@@ -9869,6 +9924,7 @@ fn run_operation_inner(
         }
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
