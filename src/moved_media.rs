@@ -47,14 +47,6 @@ pub const DEFAULT_MAX_MATCHES: usize = 16;
 /// (donor) source rather than its primary source.
 pub const DONOR_SUFFIX: &str = "@donor";
 
-/// The file extensions a recovery search recognises as media. A source
-/// path that is missing but carries one of these extensions is still
-/// tracked; a missing source with any other extension is not.
-const MEDIA_EXTENSIONS: &[&str] = &[
-    "mp4", "mkv", "avi", "mov", "m2ts", "mts", "ts", "vob", "mpg", "mpeg", "wmv", "flv", "webm",
-    "mp3", "wav", "flac", "m4a", "aac", "ogg", "wma", "opus", "m4v", "mpv", "ogv", "3gp",
-];
-
 /// The current time in unix milliseconds.
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -72,15 +64,18 @@ fn mtime_ms(meta: &fs::Metadata) -> Option<u64> {
     })
 }
 
-/// True when `path` carries a recognised media extension.
+/// True when `path` carries a recognised media extension according to the
+/// product's authoritative supported-format lists: watch-folder video, audio,
+/// and disc-image inputs plus the organizer's default and runtime-configured
+/// media extensions.
 pub fn has_media_ext(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            MEDIA_EXTENSIONS
-                .iter()
-                .any(|known| ext.eq_ignore_ascii_case(known))
-        })
+    if disc_library::watch_folder_convert::classify_file(path).is_some()
+        || disc_library::media_organizer::is_media(path)
+    {
+        return true;
+    }
+    let configured = crate::library::configured_extensions();
+    disc_library::media_organizer::is_media_with(path, &configured)
 }
 
 /// Make `path` absolute against the current directory when it is relative.
@@ -741,22 +736,58 @@ impl RecoveryStore {
     }
 }
 
+/// Result of enumerating live queues for a recovery scan.
+struct EnumeratedTargets {
+    targets: Vec<Target>,
+    notes: Vec<String>,
+    /// Every non-terminal queue item ID currently present in a queue so a
+    /// still-queued job is never marked as removed.
+    still_queued_ids: BTreeSet<String>,
+    /// True when the batch queue was opened and enumerated successfully.
+    batch_queue_available: bool,
+}
+
+/// True when a non-terminal movie-queue job tracks a file-backed source rather
+/// than an optical disc drive or directory.
+fn is_file_backed_movie_job(job: &queue::Job, existing: Option<&RecoveryRecord>) -> bool {
+    if job.source.as_os_str().is_empty() || job.source.is_dir() {
+        return false;
+    }
+    if job.source.is_file() {
+        return true;
+    }
+    // Physical optical drives (job.drive.is_some()) represent removable media
+    // mounts rather than moved local files.
+    if job.drive.is_some() {
+        return false;
+    }
+    // Keep tracking any still-queued job previously observed as a file
+    // regardless of extension, as well as any missing source matching the
+    // authoritative supported media-format lists.
+    existing.is_some_and(|rec| !rec.expects_folder()) || has_media_ext(&job.source)
+}
+
 /// Enumerate the items to track: batch-queue items that read from a file
 /// and have not completed, movie-queue jobs that have not finished, and the
 /// repair donor source of any job that carries one. A failure to open one
 /// queue is a scoped note, never a scan failure.
-fn enumerate_targets() -> (Vec<Target>, Vec<String>) {
+fn enumerate_targets(existing: &BTreeMap<String, RecoveryRecord>) -> EnumeratedTargets {
     let mut targets = Vec::new();
     let mut notes = Vec::new();
+    let mut still_queued_ids = BTreeSet::new();
+    let mut batch_queue_available = false;
     match BatchQueue::open(&BatchQueue::default_path()) {
         Ok(queue) => {
+            batch_queue_available = true;
             for item in queue.list() {
                 if item.phase == Phase::Done {
                     continue;
                 }
+                let id = format!("batch:{}", item.id);
+                still_queued_ids.insert(id.clone());
                 if let Origin::File { path } = &item.origin {
                     targets.push(Target {
-                        id: format!("batch:{}", item.id),
+                        id,
                         kind: JobKind::Batch,
                         title: item.title.clone(),
                         source: path.clone(),
@@ -769,21 +800,25 @@ fn enumerate_targets() -> (Vec<Target>, Vec<String>) {
     }
     for job in queue::history() {
         let terminal = matches!(job.phase.as_str(), "Saved" | "Archived" | "Bonus disc");
-        if !terminal
-            && (job.source.is_file() || (!job.source.exists() && has_media_ext(&job.source)))
-        {
-            targets.push(Target {
-                id: format!("movie:{}", job.id),
-                kind: JobKind::MovieQueue,
-                title: job.title(),
-                source: job.source.clone(),
-                folder: false,
-            });
+        let movie_id = format!("movie:{}", job.id);
+        if !terminal {
+            still_queued_ids.insert(movie_id.clone());
+            if is_file_backed_movie_job(&job, existing.get(&movie_id)) {
+                targets.push(Target {
+                    id: movie_id,
+                    kind: JobKind::MovieQueue,
+                    title: job.title(),
+                    source: job.source.clone(),
+                    folder: false,
+                });
+            }
         }
         if let Some(donor) = &job.donor {
+            let donor_id = format!("movie:{}{DONOR_SUFFIX}", job.id);
+            still_queued_ids.insert(donor_id.clone());
             let folder = donor.is_dir() || !donor.exists();
             targets.push(Target {
-                id: format!("movie:{}{DONOR_SUFFIX}", job.id),
+                id: donor_id,
                 kind: JobKind::MovieQueue,
                 title: format!("{} (repair source)", job.title()),
                 source: donor.clone(),
@@ -791,7 +826,12 @@ fn enumerate_targets() -> (Vec<Target>, Vec<String>) {
             });
         }
     }
-    (targets, notes)
+    EnumeratedTargets {
+        targets,
+        notes,
+        still_queued_ids,
+        batch_queue_available,
+    }
 }
 
 /// Refresh one record against the current state of its source. This never
@@ -839,7 +879,11 @@ fn process_target(
                     RecoveryState::Present
                 }
             }
-            RecoveryState::Skipped | RecoveryState::Removed => record.state,
+            RecoveryState::Skipped => RecoveryState::Skipped,
+            RecoveryState::Removed => {
+                record.resolution = None;
+                RecoveryState::Present
+            }
             _ => RecoveryState::Present,
         };
         record.matches = Vec::new();
@@ -851,7 +895,11 @@ fn process_target(
             record.identity.is_folder = true;
         }
         record.state = match record.state {
-            RecoveryState::Skipped | RecoveryState::Removed => record.state,
+            RecoveryState::Skipped => RecoveryState::Skipped,
+            RecoveryState::Removed => {
+                record.resolution = None;
+                RecoveryState::Missing
+            }
             _ => RecoveryState::Missing,
         };
         record.matches = search_candidates(&record.source, &record.identity, target.folder, policy);
@@ -1124,7 +1172,12 @@ pub fn scan(store: &mut RecoveryStore, policy: &RecoveryPolicy) -> R<ScanReport>
     if let Some(mut hook) = scan_test_hook().lock().unwrap_or_else(|e| e.into_inner()).take() {
         hook();
     }
-    let (targets, mut notes) = enumerate_targets();
+    let EnumeratedTargets {
+        targets,
+        mut notes,
+        still_queued_ids,
+        batch_queue_available,
+    } = enumerate_targets(store.records());
     let existing = std::sync::Arc::new(store.records().clone());
 
     let workers = resolve_workers(policy).max(1);
@@ -1177,12 +1230,17 @@ pub fn scan(store: &mut RecoveryStore, policy: &RecoveryPolicy) -> R<ScanReport>
     }
 
     // Items that left every queue keep an audit record, never a stale
-    // actionable state.
+    // actionable state. Still-queued jobs are never marked removed, and batch
+    // items are not marked removed when the batch queue could not be opened.
     let live: BTreeSet<String> = targets.iter().map(|target| target.id.clone()).collect();
     let vanished: Vec<String> = store
         .records()
         .keys()
-        .filter(|id| !live.contains(*id))
+        .filter(|id| {
+            !live.contains(*id)
+                && !still_queued_ids.contains(*id)
+                && (batch_queue_available || !id.starts_with("batch:"))
+        })
         .cloned()
         .collect();
     for id in vanished {
@@ -1615,9 +1673,112 @@ mod tests {
         assert!(has_media_ext(Path::new("a/movie.MKV")));
         assert!(has_media_ext(Path::new("a/song.flac")));
         assert!(has_media_ext(Path::new("a/title.vob")));
+        assert!(has_media_ext(Path::new("a/scene.m2v")));
+        assert!(has_media_ext(Path::new("a/scene.M2V")));
+        assert!(has_media_ext(Path::new("a/disc.iso")));
         assert!(!has_media_ext(Path::new("a/notes.txt")));
         assert!(!has_media_ext(Path::new("a/movie")));
         assert!(!has_media_ext(Path::new("a/tool.exe")));
+    }
+
+    #[test]
+    fn still_queued_m2v_and_custom_file_movie_jobs_never_marked_removed() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-m2v-queued");
+        let incoming = data.path.join("incoming");
+        let library = data.path.join("library");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&library).unwrap();
+
+        let m2v_orig = incoming.join("scene.m2v");
+        let custom_orig = incoming.join("capture.rawclip");
+        fs::write(&m2v_orig, sample_mpeg2_bytes(6, 110)).unwrap();
+        fs::write(&custom_orig, sample_mpeg2_bytes(8, 150)).unwrap();
+
+        let write_job = |id: &str, name: &str, source: &Path| {
+            let dir = data.path.join("cache").join(id);
+            fs::create_dir_all(&dir).unwrap();
+            let lines = [
+                name.to_owned(),
+                String::new(),
+                source.display().to_string(),
+                String::new(),
+                String::new(),
+                "Queued".to_owned(),
+                String::new(),
+                "0".to_owned(),
+                String::new(),
+                "0".to_owned(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            fs::write(dir.join("job"), lines.join("\n")).unwrap();
+        };
+        write_job("1700000000020-1", "Elementary Scene", &m2v_orig);
+        write_job("1700000000020-2", "Custom Raw Capture", &custom_orig);
+
+        let mut p = policy(4, 16);
+        p.folders.push(library.clone());
+        let ledger_path = RecoveryStore::default_path();
+        let mut store = RecoveryStore::open(&ledger_path).unwrap();
+
+        let initial = scan(&mut store, &p).unwrap();
+        assert_eq!(initial.scanned, 2);
+        assert_eq!(initial.present, 2);
+        assert_eq!(initial.missing, 0);
+        assert_eq!(initial.removed, 0);
+
+        let m2v_moved = library.join("scene.m2v");
+        let custom_moved = library.join("capture.rawclip");
+        fs::rename(&m2v_orig, &m2v_moved).unwrap();
+        fs::rename(&custom_orig, &custom_moved).unwrap();
+
+        let after_move = scan(&mut store, &p).unwrap();
+        assert_eq!(after_move.scanned, 2);
+        assert_eq!(after_move.missing, 2);
+        assert_eq!(after_move.removed, 0);
+
+        for (id, expected_path) in [
+            ("movie:1700000000020-1", &m2v_moved),
+            ("movie:1700000000020-2", &custom_moved),
+        ] {
+            let rec = store.record(id).expect("record exists");
+            assert_eq!(rec.state, RecoveryState::Missing, "record {id} must be missing");
+            assert!(
+                rec.resolution.is_none(),
+                "still-queued record {id} must not carry a removed resolution: {:?}",
+                rec.resolution
+            );
+            let want = expected_path.canonicalize().unwrap();
+            assert!(
+                rec.matches.iter().any(|m| {
+                    m.path.canonicalize().ok().as_ref() == Some(&want)
+                        && m.grade == MatchGrade::Identical
+                }),
+                "record {id} must find its moved copy: {:?}",
+                rec.matches
+            );
+        }
+
+        // Even if an older ledger had erroneously marked a still-queued job as
+        // Removed / no_longer_queued, scanning heals it back to Missing.
+        if let Some(rec) = store.records_mut().get_mut("movie:1700000000020-1") {
+            rec.state = RecoveryState::Removed;
+            rec.resolution = Some(super::Resolution {
+                action: "no_longer_queued".into(),
+                path: None,
+                at_ms: 1_700_000_000_000,
+            });
+        }
+        store.save().unwrap();
+
+        let healed = scan(&mut store, &p).unwrap();
+        assert_eq!(healed.missing, 2);
+        assert_eq!(healed.removed, 0);
+        let rec = store.record("movie:1700000000020-1").unwrap();
+        assert_eq!(rec.state, RecoveryState::Missing);
+        assert!(rec.resolution.is_none());
     }
 
     #[test]

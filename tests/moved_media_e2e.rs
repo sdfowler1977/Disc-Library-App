@@ -355,6 +355,96 @@ fn movie_job_moved_source_recovers_end_to_end() {
     );
 }
 
+/// A queued movie job backed by a real MPEG-2 elementary stream (`.m2v`) is
+/// tracked across moves, never falsely marked `removed` / `no_longer_queued`,
+/// discovers the moved `.m2v` candidate as identical, and relinks cleanly.
+#[test]
+fn movie_job_moved_m2v_source_recovers_end_to_end() {
+    let env = Env::new("movie-m2v");
+    let incoming = env.work.join("incoming");
+    fs::create_dir_all(&incoming).unwrap();
+    let original = incoming.join("scene.m2v");
+    clip(&original, 10);
+
+    write_movie_job(&env, "1700000000010-1", "Elementary Scene", &original);
+
+    // Initial scan: the .m2v source is present and its identity is recorded.
+    let initial = env.scan();
+    assert_eq!(initial["scanned"], 1, "initial scan: {initial}");
+    assert_eq!(initial["present"], 1, "initial scan: {initial}");
+    assert_eq!(initial["missing"], 0, "initial scan: {initial}");
+    assert_eq!(initial["removed"], 0, "initial scan: {initial}");
+    assert_eq!(env.record("movie:1700000000010-1")["state"], "present");
+
+    // Move the .m2v file into the configured recovery folder.
+    let moved_dir = env.library.join("elementary");
+    fs::create_dir_all(&moved_dir).unwrap();
+    let moved = moved_dir.join("scene.m2v");
+    fs::rename(&original, &moved).unwrap();
+    assert!(!original.exists());
+
+    // Second scan: the still-queued job must be reported as Missing with the
+    // moved .m2v copy as an Identical candidate, never Removed.
+    let after_move = env.scan();
+    assert_eq!(after_move["scanned"], 1, "after move scan: {after_move}");
+    assert_eq!(after_move["missing"], 1, "after move scan: {after_move}");
+    assert_eq!(after_move["removed"], 0, "after move scan: {after_move}");
+
+    let record = env.record("movie:1700000000010-1");
+    assert_eq!(record["state"], "missing", "m2v record: {record}");
+    assert!(
+        record.get("resolution").is_none() || record["resolution"].is_null(),
+        "still-queued m2v job must not carry a no_longer_queued resolution: {record}"
+    );
+    let moved_canon = moved.canonicalize().unwrap();
+    let matches = record["matches"].as_array().expect("matches array");
+    assert!(
+        matches.iter().any(|m| {
+            m["path"]
+                .as_str()
+                .is_some_and(|p| Path::new(p).canonicalize().ok().as_ref() == Some(&moved_canon))
+                && m["grade"] == "identical"
+        }),
+        "moved .m2v copy must be found as an identical candidate: {record}"
+    );
+
+    let status = env.status();
+    assert_eq!(status["counts"]["missing"], 1, "status: {status}");
+    assert_eq!(status["counts"]["removed"], 0, "status: {status}");
+
+    // Relink to the moved .m2v copy and verify the cache job and follow-up scan.
+    let linked = env.ok(&[
+        "--moved-media-relink",
+        "movie:1700000000010-1",
+        moved.to_str().unwrap(),
+    ]);
+    assert_eq!(linked["state"], "linked", "m2v relink: {linked}");
+
+    let job = env.job_file("1700000000010-1");
+    let source_row = job.lines().nth(2).unwrap();
+    assert_eq!(
+        Path::new(source_row).canonicalize().ok(),
+        Some(moved_canon),
+        "movie job source row must point at moved .m2v copy: {job}"
+    );
+
+    let after_relink = env.scan();
+    assert_eq!(after_relink["linked"], 1, "after relink scan: {after_relink}");
+    assert_eq!(after_relink["missing"], 0, "after relink scan: {after_relink}");
+    assert_eq!(after_relink["removed"], 0, "after relink scan: {after_relink}");
+
+    // A queued .m2v movie job whose source is already missing before any scan
+    // is still enumerated as Missing rather than ignored.
+    let already_missing = incoming.join("pre_missing.m2v");
+    write_movie_job(&env, "1700000000010-2", "Pre-Missing Elementary", &already_missing);
+    let with_pre_missing = env.scan();
+    assert_eq!(with_pre_missing["scanned"], 2, "pre-missing scan: {with_pre_missing}");
+    assert_eq!(with_pre_missing["linked"], 1, "pre-missing scan: {with_pre_missing}");
+    assert_eq!(with_pre_missing["missing"], 1, "pre-missing scan: {with_pre_missing}");
+    assert_eq!(with_pre_missing["removed"], 0, "pre-missing scan: {with_pre_missing}");
+    assert_eq!(env.record("movie:1700000000010-2")["state"], "missing");
+}
+
 /// A relink that cannot be honoured fails on its own item and leaves every
 /// other item untouched. Forcing relinks different content anyway.
 #[test]
