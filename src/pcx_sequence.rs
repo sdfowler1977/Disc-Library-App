@@ -2806,6 +2806,8 @@ mod tests {
             chroma: disc_library::time_remap::ChromaSubsampling::Yuv444,
             has_alpha: true,
             color: disc_library::time_remap::ColorMetadata::default(),
+            color_explicit: false,
+            icc_profile: None,
             is_native_yuv: false,
             audio_tracks: 0,
             audio_track_estimated_bytes: Vec::new(),
