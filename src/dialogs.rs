@@ -1537,7 +1537,15 @@ impl App {
             return;
         }
         if self.page == Page::Library && self.lib.stream_view && !self.lib.field.is_empty() {
+            let edited_timeout = self.lib.field == "radio-timeout";
             let target = match self.lib.field.as_str() {
+                "radio-source" => Some(&mut self.lib.radio.source),
+                "radio-query" => Some(&mut self.lib.radio.query),
+                "radio-delay" => Some(&mut self.lib.radio.delay),
+                "radio-duration" => Some(&mut self.lib.radio.duration),
+                "radio-repeat" => Some(&mut self.lib.radio.repeat),
+                "radio-timeout" => Some(&mut self.lib.radio.timeout_ms),
+                "radio-folder" => Some(&mut self.lib.radio.folder),
                 "stream-url" => Some(&mut self.lib.stream_url),
                 "stream-title" => Some(&mut self.lib.stream_title),
                 "stream-out" => Some(&mut self.lib.stream_out),
@@ -1558,6 +1566,9 @@ impl App {
                     _ => {
                         buf.push_str(s);
                     }
+                }
+                if edited_timeout {
+                    self.lib.radio.timeout_edited = true;
                 }
             }
             return;
@@ -4270,6 +4281,35 @@ impl App {
                     summary.duration_ms as f64 / 1000.0,
                     warning_note
                 );
+                if self.studio_settings.get_bool("capture.clean_copy").unwrap_or(false) {
+                    self.status.push_str("  ·  Checking for ad breaks");
+                    let tx = self.tx.clone();
+                    let mut saved = self.jobs[0].clone();
+                    let output = summary.output.clone();
+                    std::thread::spawn(move || {
+                        match crate::ad_breaks::capture_copy(&output) {
+                            Ok(copy) => {
+                                let path = PathBuf::from(copy["output"].as_str().unwrap_or_default());
+                                let mut clean = Job::new(path.clone(), None);
+                                clean.name = format!("{} (clean copy)", saved.name);
+                                clean.phase = "Saved".into();
+                                clean.saved = path;
+                                clean.pct = 1.0;
+                                clean.note = format!(
+                                    "Ad breaks removed  ·  {}",
+                                    copy["cuts"].as_array().map_or(0, Vec::len)
+                                );
+                                let _ = clean.persist();
+                                let _ = tx.send(clean);
+                            }
+                            Err(error) => {
+                                saved.note.push_str(&format!("  ·  Clean copy failed: {error}"));
+                                let _ = saved.persist();
+                                let _ = tx.send(saved);
+                            }
+                        }
+                    });
+                }
                 true
             }
             Err(e) => {
