@@ -477,6 +477,10 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
         work.set_setting("output.video_encoder", v_enc);
         work.set_setting("output.audio_encoder", a_enc);
         work.set_setting("audio.bit_depth", &bit_depth.to_string());
+        // This scene supplies its own stereo program. Keep unrelated host
+        // microphone and desktop sounds out of the encoded reference mix.
+        work.set_setting("audio.desktop_device_1", "Disabled");
+        work.set_setting("audio.mic_device_1", "Disabled");
         work.set_setting("output.keyframe_interval_sec", "1");
 
         let media_src = work.media_fixture_with_sound("src", 110, 330.0, 550.0);
@@ -493,6 +497,10 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             let st = server.call("studio_status", json!({}));
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
                 break;
+            }
+            if st["capture"]["state"] == "finished" {
+                let summary = server.call("capture_stop", json!({}));
+                panic!("{container} recording ended before twelve frames: {summary}");
             }
             assert!(Instant::now() < deadline, "timeout waiting for frames in {container}: {st}");
             std::thread::sleep(Duration::from_millis(60));
