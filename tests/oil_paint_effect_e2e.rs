@@ -1858,3 +1858,96 @@ fn accelerator_min_edge_threshold_is_runtime_configurable_across_cli_rpc_and_set
     let row: Value = serde_json::from_slice(&got.stdout).unwrap();
     assert_eq!(row["value"], json!("{\"accelerator_min_edge\":32}"));
 }
+
+#[test]
+fn extreme_worker_count_returns_scoped_error_without_panicking_and_preserves_server_readiness() {
+    let home = ScratchDir::new("extreme-workers");
+    let source = home.join("still.ppm");
+    let width = 48usize;
+    let height = 36usize;
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+
+    // CLI rejects u64::MAX and physically impossible worker counts with a
+    // clean non-panic exit code and writes no output.
+    for bad_workers in [u64::MAX, 10_000_000_000u64] {
+        let out_path = home.join(format!("bad-{bad_workers}.ppm"));
+        let out = bin_cmd(&home)
+            .args([
+                "--oil-paint-effect",
+                &json!({
+                    "source": source,
+                    "output": out_path,
+                    "workers": bad_workers,
+                })
+                .to_string(),
+            ])
+            .output()
+            .expect("run disc-library --oil-paint-effect with extreme workers");
+        assert!(
+            !out.status.success(),
+            "extreme workers={bad_workers} must be refused"
+        );
+        assert_ne!(
+            out.status.code(),
+            Some(101),
+            "extreme workers={bad_workers} must not panic (exit 101): stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("workers"),
+            "scoped error for workers={bad_workers} must name workers: {stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked") && !stderr.contains("capacity overflow"),
+            "stderr must not report a panic for workers={bad_workers}: {stderr}"
+        );
+        assert!(
+            !out_path.exists(),
+            "refused workers={bad_workers} must not create an output file"
+        );
+    }
+
+    // Served MCP returns a scoped isError:true refusal for u64::MAX workers
+    // while keeping the server healthy for subsequent oil_paint_effect and
+    // unrelated halftone_print operations.
+    let harness = ServeHarness::start(&home);
+    let rpc_bad = home.join("rpc-bad.ppm");
+    let err = harness.call_err(json!({
+        "source": source,
+        "output": rpc_bad,
+        "workers": u64::MAX,
+    }));
+    assert!(
+        err.contains("workers"),
+        "RPC error must name workers: {err}"
+    );
+    assert!(
+        !rpc_bad.exists(),
+        "refused RPC request must not write output"
+    );
+
+    let rpc_good = home.join("rpc-good.ppm");
+    let good = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_good,
+        "workers": 2,
+    }));
+    assert_eq!(good["oil_paint"]["pixels"], json!((width * height) as u64));
+    assert!(rpc_good.is_file());
+
+    let halftone_out = home.join("rpc-halftone.ppm");
+    let halftone = harness.call_tool(
+        "halftone_print",
+        json!({
+            "source": source,
+            "output": halftone_out,
+        }),
+    );
+    assert_eq!(
+        halftone["isError"],
+        json!(false),
+        "unrelated halftone_print must remain healthy after scoped workers refusal: {halftone}"
+    );
+    assert!(halftone_out.is_file());
+}

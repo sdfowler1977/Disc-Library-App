@@ -259,6 +259,7 @@ impl Settings {
                 self.spacing
             ));
         }
+        validate_worker_capacity(self.workers)?;
         Ok(())
     }
 
@@ -669,6 +670,67 @@ impl Report {
     }
 }
 
+/// Minimum virtual/resident stack footprint per additional worker thread
+/// (64 KiB), used to reject physically impossible worker counts with a scoped
+/// error without imposing an arbitrary fixed cap on valid explicit requests.
+const MIN_WORKER_STACK_BYTES: u64 = 64 * 1024;
+
+/// Stride of one band plan descriptor, used to guard against capacity overflow
+/// before allocating execution plans.
+const BAND_PLAN_ENTRY_BYTES: usize = std::mem::size_of::<(usize, usize)>();
+
+/// Reject worker magnitudes that would overflow allocation or stack capacity
+/// arithmetic before any execution plan is constructed.
+fn validate_worker_capacity(workers: usize) -> R<()> {
+    let plan_bytes = workers
+        .checked_mul(BAND_PLAN_ENTRY_BYTES)
+        .filter(|&bytes| bytes <= isize::MAX as usize)
+        .ok_or_else(|| {
+            format!("workers carries {workers}, which overflows execution plan capacity")
+        })?;
+    let _ = plan_bytes;
+    let stack_bytes = u64::try_from(workers)
+        .ok()
+        .and_then(|count| count.checked_mul(MIN_WORKER_STACK_BYTES))
+        .filter(|&bytes| bytes <= isize::MAX as u64)
+        .ok_or_else(|| {
+            format!("workers carries {workers}, which overflows worker stack capacity")
+        })?;
+    let _ = stack_bytes;
+    Ok(())
+}
+
+/// Validate that the resolved worker count fits within overflow limits,
+/// measured system memory, and the active memory budget before planning bands.
+fn validate_worker_budget(workers: usize, policy: &BudgetPolicy) -> R<()> {
+    validate_worker_capacity(workers)?;
+    if workers > 1 {
+        let extra_workers = (workers - 1) as u64;
+        let min_stack_bytes = extra_workers
+            .checked_mul(MIN_WORKER_STACK_BYTES)
+            .ok_or_else(|| {
+                format!("workers carries {workers}, which overflows worker stack capacity")
+            })?;
+        if policy.capacity.system_total > 0 && min_stack_bytes > policy.capacity.system_total {
+            return Err(format!(
+                "workers carries {workers}, which requires at least {min_stack_bytes} bytes of worker stack and exceeds measured system memory ({} bytes)",
+                policy.capacity.system_total
+            ));
+        }
+        let plan_bytes = (workers as u64)
+            .checked_mul(BAND_PLAN_ENTRY_BYTES as u64)
+            .ok_or_else(|| {
+                format!("workers carries {workers}, which overflows execution plan capacity")
+            })?;
+        if !policy.mode.is_yolo() {
+            let _ = reserve_dispatch(policy, plan_bytes, None).map_err(|err| {
+                format!("workers carries {workers}, which exceeds the active memory budget: {err}")
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// The number of workers a painting runs on.
 ///
 /// A worker count the user asked for is honoured as it stands. A request that
@@ -680,64 +742,127 @@ pub fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
     crate::memory_budget::auto_parallel_encodes(policy.mode, policy.runtime_limits().cpu_cores)
 }
 
-/// The rows of every band a picture is painted in, distributed evenly across
-/// every effective worker so the requested worker count is honoured.
-fn band_plan(height: usize, workers: usize) -> Vec<(usize, usize)> {
-    let bands = workers.max(1);
+/// Build the compute topology matching the active [`BudgetPolicy`] for the
+/// shared bounded compute scheduler.
+fn compute_topology(policy: &BudgetPolicy) -> crate::media_pipeline::compute::ComputeTopology {
+    let mem_policy = match policy.mode {
+        crate::memory_budget::ResourceMode::Standard => {
+            crate::media_pipeline::types::MemoryPolicy::Standard
+        }
+        crate::memory_budget::ResourceMode::Performance => {
+            crate::media_pipeline::types::MemoryPolicy::Performance
+        }
+        crate::memory_budget::ResourceMode::Yolo => {
+            crate::media_pipeline::types::MemoryPolicy::Yolo
+        }
+    };
+    let ceiling_override = if mem_policy == crate::media_pipeline::types::MemoryPolicy::Yolo {
+        None
+    } else {
+        Some(policy.system_ceiling())
+    };
+    crate::media_pipeline::compute::ComputeTopology::discover_with_memory(
+        policy.capacity.system_total,
+        ceiling_override,
+        mem_policy,
+        hardware_accelerators_disabled_reason().is_none(),
+    )
+}
+
+/// Scheduler context passed to band-parallel stages so default requests share
+/// the process-wide bounded compute scheduler while explicit user worker
+/// requests and YOLO runs honor R16.
+struct BandExecution {
+    topology: crate::media_pipeline::compute::ComputeTopology,
+    workers: usize,
+    explicit: bool,
+}
+
+impl BandExecution {
+    fn new(settings: &Settings, workers: usize, policy: &BudgetPolicy) -> Self {
+        Self {
+            topology: compute_topology(policy),
+            workers: workers.max(1),
+            explicit: settings.workers != 0,
+        }
+    }
+}
+
+/// The rows of every band a picture is painted in, validated against overflow
+/// and budget limits and bounded to at most one non-empty band per row.
+fn band_plan(height: usize, workers: usize, policy: &BudgetPolicy) -> R<Vec<(usize, usize)>> {
+    validate_worker_budget(workers, policy)?;
+    let bands = workers.max(1).min(height.max(1));
     let base = height / bands;
     let extra = height % bands;
-    let mut plan = Vec::with_capacity(bands);
+    let mut plan = Vec::new();
+    plan.try_reserve_exact(bands).map_err(|err| {
+        format!("Oil paint could not allocate band execution plan for {bands} bands: {err}")
+    })?;
     let mut top = 0usize;
     for index in 0..bands {
         let count = base + usize::from(index < extra);
         plan.push((top, top + count));
         top += count;
     }
-    plan
+    Ok(plan)
 }
 
-/// Run one piece of work over every band of a picture on a worker of its own,
-/// and report the first failure. Every worker is joined before the failure is
+/// Run one piece of work over every band of a picture through the shared
+/// bounded compute scheduler, returning the measured worker thread count or
+/// the first scoped failure. Every scheduled band finishes before a failure is
 /// reported, so a partly painted picture is never returned as success.
-fn run_bands<F, T>(items: Vec<(usize, usize, T)>, work: F) -> R<()>
+fn run_bands<F, T>(exec: &BandExecution, items: Vec<(usize, usize, T)>, work: F) -> R<usize>
 where
     F: Fn(usize, usize, T) -> R<()> + Sync,
     T: Send,
 {
-    let mut error: Option<String> = None;
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut wrapped = Vec::new();
+    wrapped
+        .try_reserve_exact(items.len())
+        .map_err(|err| format!("Oil paint could not allocate band dispatch slots: {err}"))?;
+    for (top, bottom, item) in items {
+        wrapped.push((top, bottom, std::sync::Mutex::new(Some(item))));
+    }
     let work = &work;
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(items.len());
-        for (top, bottom, item) in items {
-            match std::thread::Builder::new()
-                .spawn_scoped(scope, move || work(top, bottom, item))
-            {
-                Ok(handle) => handles.push(handle),
-                Err(err) => {
-                    if error.is_none() {
-                        error = Some(format!("Oil paint worker could not start: {err}"));
+    let (outcomes, receipt) = crate::media_pipeline::compute::parallel_map_workers(
+        &exec.topology,
+        OPERATION,
+        exec.workers,
+        exec.explicit,
+        &wrapped,
+        |(top, bottom, slot)| {
+            let item = match slot.lock() {
+                Ok(mut guard) => match guard.take() {
+                    Some(item) => item,
+                    None => {
+                        return Err("Oil paint band was dispatched more than once".to_owned());
                     }
-                    break;
-                }
-            }
-        }
-        for handle in handles {
-            if let Err(payload) = handle.join() {
-                if error.is_none() {
+                },
+                Err(_) => return Err("Oil paint worker slot was poisoned".to_owned()),
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(*top, *bottom, item)
+            })) {
+                Ok(result) => result,
+                Err(payload) => {
                     let message = payload
                         .downcast_ref::<&str>()
                         .map(|text| (*text).to_owned())
                         .or_else(|| payload.downcast_ref::<String>().cloned())
                         .unwrap_or_else(|| "worker thread aborted unexpectedly".to_owned());
-                    error = Some(format!("Oil paint worker failed: {message}"));
+                    Err(format!("Oil paint worker failed: {message}"))
                 }
             }
-        }
-    });
-    match error {
-        Some(err) => Err(err),
-        None => Ok(()),
+        },
+    );
+    for outcome in outcomes {
+        outcome?;
     }
+    Ok(receipt.threads.max(1))
 }
 
 /// Split a plane of rows into the rows of every band, so each band owns the
@@ -746,16 +871,19 @@ fn split_plane<'a, T>(
     plane: &'a mut [T],
     width: usize,
     plan: &[(usize, usize)],
-) -> Vec<&'a mut [T]> {
+) -> R<Vec<&'a mut [T]>> {
     let mut rest = plane;
-    let mut chunks = Vec::with_capacity(plan.len());
+    let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact(plan.len())
+        .map_err(|err| format!("Oil paint could not allocate mutable plane bands: {err}"))?;
     for &(top, bottom) in plan {
         let rows = bottom - top;
         let (head, tail) = rest.split_at_mut(rows * width);
         rest = tail;
         chunks.push(head);
     }
-    chunks
+    Ok(chunks)
 }
 
 /// A buffer the engine fills, kept against the resident memory budget.
@@ -871,8 +999,16 @@ fn hardware_accelerators_disabled_reason() -> Option<&'static str> {
 
 fn simd_backend_rank(backend: &str) -> u8 {
     match backend {
-        "cpu_avx512f" => 4,
-        "cpu_avx2" => 3,
+        "cpu_avx512f" => 14,
+        "cpu_avx2" => 13,
+        "cpu_sme2_sve2" => 10,
+        "cpu_sme2_sve" => 9,
+        "cpu_sme2_neon" => 8,
+        "cpu_sme_sve2" => 7,
+        "cpu_sme_sve" => 6,
+        "cpu_sme_neon" => 5,
+        "cpu_sve2" => 4,
+        "cpu_sve" => 3,
         "cpu_neon" => 2,
         "cpu_sse42" => 1,
         _ => 0,
@@ -881,8 +1017,16 @@ fn simd_backend_rank(backend: &str) -> u8 {
 
 fn simd_rank_to_backend(rank: u8) -> &'static str {
     match rank {
-        4 => "cpu_avx512f",
-        3 => "cpu_avx2",
+        14 => "cpu_avx512f",
+        13 => "cpu_avx2",
+        10 => "cpu_sme2_sve2",
+        9 => "cpu_sme2_sve",
+        8 => "cpu_sme2_neon",
+        7 => "cpu_sme_sve2",
+        6 => "cpu_sme_sve",
+        5 => "cpu_sme_neon",
+        4 => "cpu_sve2",
+        3 => "cpu_sve",
         2 => "cpu_neon",
         1 => "cpu_sse42",
         _ => "cpu_scalar",
@@ -948,16 +1092,23 @@ fn luma_of(colour: [u32; 3], scale: f32) -> f32 {
 
 /// Split a plane of rows into the rows of every band, for a plane that is
 /// only read.
-fn plane_chunks<'a, T>(plane: &'a [T], width: usize, plan: &[(usize, usize)]) -> Vec<&'a [T]> {
+fn plane_chunks<'a, T>(
+    plane: &'a [T],
+    width: usize,
+    plan: &[(usize, usize)],
+) -> R<Vec<&'a [T]>> {
     let mut rest = plane;
-    let mut chunks = Vec::with_capacity(plan.len());
+    let mut chunks = Vec::new();
+    chunks
+        .try_reserve_exact(plan.len())
+        .map_err(|err| format!("Oil paint could not allocate read-only plane bands: {err}"))?;
     for &(_top, bottom) in plan {
         let len = (bottom - _top) * width;
         let (head, tail) = rest.split_at(len);
         rest = tail;
         chunks.push(head);
     }
-    chunks
+    Ok(chunks)
 }
 
 /// The luma of a picture read back from an accelerator.
@@ -986,30 +1137,32 @@ enum LumaSource {
     Device(DeviceLuma),
 }
 
-/// The luma of a picture, measured on every band of the picture on a worker
-/// of its own using runtime-dispatched SIMD or scalar kernels.
+/// The luma of a picture, measured across bands on the shared bounded compute
+/// scheduler using runtime-dispatched SIMD or scalar kernels.
 fn cpu_luma_plane<P: Picture + ?Sized>(
     picture: &P,
     width: usize,
     height: usize,
     policy: &BudgetPolicy,
+    exec: &BandExecution,
     plan: &[(usize, usize)],
     allow_simd: bool,
     executed_simd: &AtomicU8,
-) -> R<PaintBuffer<f32>> {
+) -> R<(PaintBuffer<f32>, usize)> {
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
     let scale = picture.scale() as f32;
     let mut plane = PaintBuffer::<f32>::allocate(count, policy, "luma plane")?;
-    let parts = split_plane(&mut plane.data, width, plan);
-    let items: Vec<(usize, usize, &mut [f32])> = plan
-        .iter()
-        .copied()
-        .zip(parts)
-        .map(|((top, bottom), part)| (top, bottom, part))
-        .collect();
-    run_bands(items, |top, bottom, part| {
+    let parts = split_plane(&mut plane.data, width, plan)?;
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(plan.len())
+        .map_err(|err| format!("Oil paint could not allocate luma band queue: {err}"))?;
+    for ((top, bottom), part) in plan.iter().copied().zip(parts) {
+        items.push((top, bottom, part));
+    }
+    let used_workers = run_bands(exec, items, |top, bottom, part| {
         let mut row = Vec::new();
         for y in top..bottom {
             picture.read_row(y, &mut row);
@@ -1024,7 +1177,7 @@ fn cpu_luma_plane<P: Picture + ?Sized>(
         }
         Ok(())
     })?;
-    Ok(plane)
+    Ok((plane, used_workers))
 }
 
 /// Measure the luma of a picture on a graphics processor or a neural
@@ -1157,6 +1310,7 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
 /// a pixel sits on is read from the neighbourhood around it and not from the
 /// pixel alone. The strength of the contour tells the brush how firmly to
 /// follow it.
+#[allow(clippy::type_complexity)]
 fn contours<P: Picture + ?Sized>(
     picture: &P,
     width: usize,
@@ -1164,14 +1318,23 @@ fn contours<P: Picture + ?Sized>(
     settings: &Settings,
     memory: Option<&mut FrameMemory>,
     policy: &BudgetPolicy,
+    exec: &BandExecution,
     plan: &[(usize, usize)],
-) -> R<(Contours, Option<DeviceLuma>, &'static str, Option<(String, String)>, u64)> {
+) -> R<(
+    Contours,
+    Option<DeviceLuma>,
+    &'static str,
+    Option<(String, String)>,
+    u64,
+    usize,
+)> {
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
     let scale = picture.scale() as f32;
     let allow_simd = !matches!(settings.accelerator, AcceleratorMode::Cpu);
     let executed_simd = AtomicU8::new(0);
+    let mut peak_workers = 1usize;
     // The luma of the picture, measured on an accelerator when one is
     // available and checked against the reference, and on the host processor
     // (SIMD or scalar) otherwise.
@@ -1186,15 +1349,18 @@ fn contours<P: Picture + ?Sized>(
             ) {
                 fallback = Some((settings.accelerator.key().to_owned(), reason));
             }
-            LumaSource::Cpu(cpu_luma_plane(
+            let (plane, used) = cpu_luma_plane(
                 picture,
                 width,
                 height,
                 policy,
+                exec,
                 plan,
                 allow_simd,
                 &executed_simd,
-            )?)
+            )?;
+            peak_workers = peak_workers.max(used);
+            LumaSource::Cpu(plane)
         }
     };
     let mut jxx = PaintBuffer::<f32>::allocate(count, policy, "contour plane")?;
@@ -1232,21 +1398,22 @@ fn contours<P: Picture + ?Sized>(
             LumaSource::Cpu(plane) => plane.data.as_slice(),
             LumaSource::Device(device) => device.luma.as_slice(),
         };
-        // The gradient of the luma, measured on every band of the picture on
-        // a worker of its own using runtime-dispatched SIMD or scalar kernels.
+        // The gradient of the luma, measured across bands on the shared
+        // bounded compute scheduler using runtime-dispatched SIMD or scalar kernels.
         {
-            let a_parts = split_plane(&mut jxx.data, width, plan);
-            let b_parts = split_plane(&mut jxy.data, width, plan);
-            let c_parts = split_plane(&mut jyy.data, width, plan);
+            let a_parts = split_plane(&mut jxx.data, width, plan)?;
+            let b_parts = split_plane(&mut jxy.data, width, plan)?;
+            let c_parts = split_plane(&mut jyy.data, width, plan)?;
             let parts = a_parts.into_iter().zip(b_parts).zip(c_parts);
-            let items: Vec<(usize, usize, (&mut [f32], &mut [f32], &mut [f32]))> = plan
-                .iter()
-                .copied()
-                .zip(parts)
-                .map(|((top, bottom), ((a, b), c))| (top, bottom, (a, b, c)))
-                .collect();
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(plan.len())
+                .map_err(|err| format!("Oil paint could not allocate tensor band queue: {err}"))?;
+            for ((top, bottom), ((a, b), c)) in plan.iter().copied().zip(parts) {
+                items.push((top, bottom, (a, b, c)));
+            }
             let simd_slot = &executed_simd;
-            run_bands(items, |top, bottom, (a, b, c)| {
+            let used = run_bands(exec, items, |top, bottom, (a, b, c)| {
                 for y in top..bottom {
                     let base = y * width;
                     let upper = if y == 0 {
@@ -1274,32 +1441,35 @@ fn contours<P: Picture + ?Sized>(
                 }
                 Ok(())
             })?;
+            peak_workers = peak_workers.max(used);
         }
 
-        // The horizontal blur of every plane, measured on every band of the
-        // picture on a worker of its own.
+        // The horizontal blur of every plane, scheduled across bands on the
+        // shared bounded compute scheduler.
         {
-            let a_parts = split_plane(&mut jxx.data, width, plan);
-            let b_parts = split_plane(&mut jxy.data, width, plan);
-            let c_parts = split_plane(&mut jyy.data, width, plan);
-            let scratch_parts = split_plane(&mut scratch.data, width, plan);
+            let a_parts = split_plane(&mut jxx.data, width, plan)?;
+            let b_parts = split_plane(&mut jxy.data, width, plan)?;
+            let c_parts = split_plane(&mut jyy.data, width, plan)?;
+            let scratch_parts = split_plane(&mut scratch.data, width, plan)?;
             let parts = a_parts
                 .into_iter()
                 .zip(b_parts)
                 .zip(c_parts)
                 .zip(scratch_parts);
-            let items: Vec<(usize, usize, (&mut [f32], &mut [f32], &mut [f32], &mut [f32]))> = plan
-                .iter()
-                .copied()
-                .zip(parts)
-                .map(|((top, bottom), (((a, b), c), d))| (top, bottom, (a, b, c, d)))
-                .collect();
-            run_bands(items, |_top, _bottom, (a, b, c, d)| {
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(plan.len())
+                .map_err(|err| format!("Oil paint could not allocate blur band queue: {err}"))?;
+            for ((top, bottom), (((a, b), c), d)) in plan.iter().copied().zip(parts) {
+                items.push((top, bottom, (a, b, c, d)));
+            }
+            let used = run_bands(exec, items, |_top, _bottom, (a, b, c, d)| {
                 blur_horizontal(a, d, width, radius);
                 blur_horizontal(b, d, width, radius);
                 blur_horizontal(c, d, width, radius);
                 Ok(())
             })?;
+            peak_workers = peak_workers.max(used);
         }
         // The vertical blur carries a running total down every column, so it
         // runs over the whole picture.
@@ -1331,12 +1501,12 @@ fn contours<P: Picture + ?Sized>(
         let floor = (0.25 * mean_gradient).max(0.002) as f32;
         let ceiling = (2.0 * floor as f64).max(0.02) as f32;
         {
-            let a_parts = plane_chunks(&jxx.data, width, plan);
-            let b_parts = plane_chunks(&jxy.data, width, plan);
-            let c_parts = plane_chunks(&jyy.data, width, plan);
-            let angle_parts = split_plane(&mut angles.data, width, plan);
-            let bin_parts = split_plane(&mut bins.data, width, plan);
-            let strength_parts = split_plane(&mut strength.data, width, plan);
+            let a_parts = plane_chunks(&jxx.data, width, plan)?;
+            let b_parts = plane_chunks(&jxy.data, width, plan)?;
+            let c_parts = plane_chunks(&jyy.data, width, plan)?;
+            let angle_parts = split_plane(&mut angles.data, width, plan)?;
+            let bin_parts = split_plane(&mut bins.data, width, plan)?;
+            let strength_parts = split_plane(&mut strength.data, width, plan)?;
             let parts = a_parts
                 .into_iter()
                 .zip(b_parts)
@@ -1344,26 +1514,14 @@ fn contours<P: Picture + ?Sized>(
                 .zip(angle_parts)
                 .zip(bin_parts)
                 .zip(strength_parts);
-            let items: Vec<(
-                usize,
-                usize,
-                (
-                    &[f32],
-                    &[f32],
-                    &[f32],
-                    &mut [f32],
-                    &mut [u32],
-                    &mut [u8],
-                ),
-            )> = plan
-                .iter()
-                .copied()
-                .zip(parts)
-                .map(|((top, bottom), (((((a, b), c), d), e), f))| {
-                    (top, bottom, (a, b, c, d, e, f))
-                })
-                .collect();
-            run_bands(items, |top, bottom, (a, b, c, d, e, f)| {
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(plan.len())
+                .map_err(|err| format!("Oil paint could not allocate contour band queue: {err}"))?;
+            for ((top, bottom), (((((a, b), c), d), e), f)) in plan.iter().copied().zip(parts) {
+                items.push((top, bottom, (a, b, c, d, e, f)));
+            }
+            let used = run_bands(exec, items, |top, bottom, (a, b, c, d, e, f)| {
                 for y in top..bottom {
                     for x in 0..width {
                         let index = y * width + x;
@@ -1387,6 +1545,7 @@ fn contours<P: Picture + ?Sized>(
                 }
                 Ok(())
             })?;
+            peak_workers = peak_workers.max(used);
         }
     }
     drop(jxx);
@@ -1422,6 +1581,7 @@ fn contours<P: Picture + ?Sized>(
         cpu_backend,
         fallback,
         contours_peak_bytes,
+        peak_workers,
     ))
 }
 
@@ -1581,6 +1741,7 @@ fn dab_colour<P: Picture + ?Sized>(
 }
 
 /// The brush marks one frame lays down.
+#[allow(clippy::too_many_arguments)]
 fn strokes<P: Picture + ?Sized>(
     picture: &P,
     width: usize,
@@ -1588,8 +1749,9 @@ fn strokes<P: Picture + ?Sized>(
     settings: &Settings,
     contours: &Contours,
     policy: &BudgetPolicy,
+    exec: &BandExecution,
     workers: usize,
-) -> R<Strokes> {
+) -> R<(Strokes, usize)> {
     let spacing = settings.stroke_spacing();
     let cells_x = ((width as f64) / spacing).ceil().max(1.0) as usize;
     let cells_y = ((height as f64) / spacing).ceil().max(1.0) as usize;
@@ -1598,17 +1760,19 @@ fn strokes<P: Picture + ?Sized>(
         .ok_or("The stroke lattice size overflows")?;
     let mut dabs = PaintBuffer::<Dab>::allocate(count, policy, "brush marks")?;
     let width_of_direction = settings.direction_width();
-    // The lattice is shared out over the workers in whole rows of cells, so
-    // every worker marks its own rows and no two workers mark the same one.
-    let lattice_plan = band_plan(cells_y, workers);
-    let parts = split_plane(&mut dabs.data, cells_x, &lattice_plan);
-    let items: Vec<(usize, usize, &mut [Dab])> = lattice_plan
-        .iter()
-        .copied()
-        .zip(parts)
-        .map(|((top, bottom), part)| (top, bottom, part))
-        .collect();
-    run_bands(items, |top, bottom, part| {
+    // The lattice is shared out over the bounded compute scheduler in whole
+    // rows of cells, so every band marks its own rows and no two bands mark
+    // the same one.
+    let lattice_plan = band_plan(cells_y, workers, policy)?;
+    let parts = split_plane(&mut dabs.data, cells_x, &lattice_plan)?;
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(lattice_plan.len())
+        .map_err(|err| format!("Oil paint could not allocate stroke band queue: {err}"))?;
+    for ((top, bottom), part) in lattice_plan.iter().copied().zip(parts) {
+        items.push((top, bottom, part));
+    }
+    let used_workers = run_bands(exec, items, |top, bottom, part| {
         for gy in top..bottom {
             for gx in 0..cells_x {
                 let offset_x = cell_hash(settings.seed, gx as u64, gy as u64, 1);
@@ -1648,12 +1812,15 @@ fn strokes<P: Picture + ?Sized>(
         }
         Ok(())
     })?;
-    Ok(Strokes {
-        dabs: dabs.data,
-        cells_x,
-        cells_y,
-        spacing,
-    })
+    Ok((
+        Strokes {
+            dabs: dabs.data,
+            cells_x,
+            cells_y,
+            spacing,
+        },
+        used_workers,
+    ))
 }
 
 /// The paint the brush marks of one band leave on the picture.
@@ -1801,11 +1968,14 @@ pub fn paint<P: Picture + ?Sized>(
     policy: &BudgetPolicy,
 ) -> R<Report> {
     let started = Instant::now();
+    settings.validate()?;
     let width = picture.width();
     let height = picture.height();
     let frame_memory_bytes = memory.as_deref().map_or(0, FrameMemory::resident_bytes);
     let mut report = Report::default();
     if width == 0 || height == 0 {
+        let workers = effective_workers(settings.workers, policy);
+        validate_worker_budget(workers, policy)?;
         let fallback = if settings.accelerator == AcceleratorMode::Simd {
             Some((
                 "simd".to_owned(),
@@ -1829,12 +1999,14 @@ pub fn paint<P: Picture + ?Sized>(
         return Ok(report);
     }
     let workers = effective_workers(settings.workers, policy);
-    let plan = band_plan(height, workers);
-    let (contours, device, cpu_backend, fallback, contours_peak_bytes) =
-        contours(picture, width, height, settings, memory, policy, &plan)?;
+    let plan = band_plan(height, workers, policy)?;
+    let exec = BandExecution::new(settings, workers, policy);
+    let (contours, device, cpu_backend, fallback, contours_peak_bytes, contour_workers) =
+        contours(picture, width, height, settings, memory, policy, &exec, &plan)?;
     let contours_out_bytes = (width * height) as u64
         * (std::mem::size_of::<u32>() + std::mem::size_of::<u8>()) as u64;
-    let strokes = strokes(picture, width, height, settings, &contours, policy, workers)?;
+    let (strokes, stroke_workers) =
+        strokes(picture, width, height, settings, &contours, policy, &exec, workers)?;
     let strokes_bytes = (strokes.dabs.len() * std::mem::size_of::<Dab>()) as u64;
     drop(contours);
     report.strokes = strokes.dabs.len() as u64;
@@ -1845,19 +2017,24 @@ pub fn paint<P: Picture + ?Sized>(
     // were shared out.
     let mut paint = PaintBuffer::<Paint>::allocate(width * height, policy, "paint accumulator")?;
     let paint_bytes = ((width * height) * std::mem::size_of::<Paint>()) as u64;
-    {
-        let chunks = split_plane(&mut paint.data, width, &plan);
-        let items: Vec<(usize, usize, &mut [Paint])> = plan
-            .iter()
-            .copied()
-            .zip(chunks)
-            .map(|((top, bottom), chunk)| (top, bottom, chunk))
-            .collect();
-        run_bands(items, |top, bottom, chunk| {
+    let accumulate_workers = {
+        let chunks = split_plane(&mut paint.data, width, &plan)?;
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(plan.len())
+            .map_err(|err| format!("Oil paint could not allocate paint band queue: {err}"))?;
+        for ((top, bottom), chunk) in plan.iter().copied().zip(chunks) {
+            items.push((top, bottom, chunk));
+        }
+        run_bands(&exec, items, |top, bottom, chunk| {
             accumulate(&strokes, settings, width, top, bottom, chunk);
             Ok(())
-        })?;
-    }
+        })?
+    };
+    let measured_workers = contour_workers
+        .max(stroke_workers)
+        .max(accumulate_workers)
+        .max(1);
     let (pixels, covered) = compose(picture, &paint.data, settings, width, height);
     let peak_working_bytes = contours_peak_bytes
         .max(contours_out_bytes.saturating_add(strokes_bytes))
@@ -1869,7 +2046,7 @@ pub fn paint<P: Picture + ?Sized>(
     report.elapsed_ms = started.elapsed().as_millis();
     report.execution = build_receipt(
         settings,
-        report.workers,
+        measured_workers,
         resident_bytes,
         precision_of(picture),
         started.elapsed().as_micros().min(u64::MAX as u128) as u64,
@@ -2191,9 +2368,11 @@ mod tests {
             height,
         };
         let settings = settings_for(1);
-        let plan = band_plan(height, 1);
-        let (read, _device, _cpu_backend, _fallback, _peak) =
-            contours(&picture, width, height, &settings, None, &policy(), &plan).unwrap();
+        let budget = policy();
+        let plan = band_plan(height, 1, &budget).unwrap();
+        let exec = BandExecution::new(&settings, 1, &budget);
+        let (read, _device, _cpu_backend, _fallback, _peak, _used_workers) =
+            contours(&picture, width, height, &settings, None, &budget, &exec, &plan).unwrap();
         let middle = read.strength[(height / 2) * width + width / 2];
         let away = read.strength[(height / 2) * width + 4];
         assert!(
@@ -2460,5 +2639,155 @@ mod tests {
         );
         assert!(found.is_empty());
         assert!(json_list.is_empty());
+    }
+
+    #[test]
+    fn extreme_worker_counts_return_scoped_errors_without_panicking() {
+        let budget = policy();
+
+        // JSON request parsing rejects u64::MAX without panicking.
+        let json_err = Settings::from_json(&json!({"workers": u64::MAX}))
+            .expect_err("workers = u64::MAX must return a scoped error");
+        assert!(
+            json_err.contains("workers"),
+            "error must name workers: {json_err}"
+        );
+
+        // Direct Rust API rejects overflowing and physically impossible worker counts.
+        for bad_workers in [usize::MAX, isize::MAX as usize, 10_000_000_000usize] {
+            let plan_err = band_plan(48, bad_workers, &budget)
+                .expect_err("impossible worker count must fail band_plan");
+            assert!(
+                plan_err.contains("workers"),
+                "band_plan error for {bad_workers} must name workers: {plan_err}"
+            );
+
+            let mut rgba = fixture(16, 16);
+            let mut settings = settings_for(bad_workers);
+            settings.accelerator = AcceleratorMode::Cpu;
+            let paint_err = paint_bytes(&mut rgba, 16, 16, &settings, None, &budget)
+                .expect_err("impossible worker count must fail paint_bytes");
+            assert!(
+                paint_err.contains("workers"),
+                "paint_bytes error for {bad_workers} must name workers: {paint_err}"
+            );
+        }
+
+        // Valid explicit worker count above height succeeds and allocates only
+        // non-empty row bands.
+        let plan = band_plan(48, 96, &budget).expect("96 explicit workers must plan cleanly");
+        assert_eq!(plan.len(), 48);
+        assert_eq!(plan.first().copied(), Some((0, 1)));
+        assert_eq!(plan.last().copied(), Some((47, 48)));
+    }
+
+    #[test]
+    fn band_execution_uses_shared_bounded_scheduler_without_oversubscribing_host_cores() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering as AtomicOrdering},
+            Arc, Barrier,
+        };
+
+        let host_cores = crate::memory_budget::host_cpu_cores();
+        let std_cfg = crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        );
+        let std_policy = std_cfg.to_policy(crate::memory_budget::measure_cached());
+        let default_workers = effective_workers(0, &std_policy);
+        let height = (host_cores * 4).max(8);
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(4));
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let in_flight = Arc::clone(&in_flight);
+                let peak_in_flight = Arc::clone(&peak_in_flight);
+                let start_barrier = Arc::clone(&start_barrier);
+                let p = std_policy.clone();
+                handles.push(scope.spawn(move || {
+                    let settings = Settings::default();
+                    let plan = band_plan(height, default_workers, &p).unwrap();
+                    let exec = BandExecution::new(&settings, default_workers, &p);
+                    let items: Vec<(usize, usize, usize)> = plan
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(idx, (top, bottom))| (top, bottom, idx))
+                        .collect();
+                    start_barrier.wait();
+                    let threads = run_bands(&exec, items, |_top, _bottom, _idx| {
+                        let active = in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                        peak_in_flight.fetch_max(active, AtomicOrdering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert!(threads >= 1 && threads <= host_cores);
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("concurrent default oil paint band job completes");
+            }
+        });
+
+        assert_eq!(in_flight.load(AtomicOrdering::SeqCst), 0);
+        let peak = peak_in_flight.load(AtomicOrdering::SeqCst);
+        assert!(
+            peak <= host_cores,
+            "concurrent default oil paint requests oversubscribed host cores: peak={peak}, host_cores={host_cores}"
+        );
+        if host_cores > 1 {
+            assert!(
+                peak >= 2,
+                "expected bounded multicore execution on multicore host, got peak={peak}"
+            );
+        }
+
+        // YOLO without an explicit worker count uses all available cores.
+        let yolo_cfg = crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        );
+        let yolo_policy = yolo_cfg.to_policy(crate::memory_budget::measure_cached());
+        assert_eq!(effective_workers(0, &yolo_policy), host_cores);
+    }
+
+    #[test]
+    fn simd_backend_rank_round_trips_all_arm_sve_sme_and_x86_tiers() {
+        let arm_tiers = [
+            "cpu_scalar",
+            "cpu_neon",
+            "cpu_sve",
+            "cpu_sve2",
+            "cpu_sme_neon",
+            "cpu_sme_sve",
+            "cpu_sme_sve2",
+            "cpu_sme2_neon",
+            "cpu_sme2_sve",
+            "cpu_sme2_sve2",
+        ];
+        let mut prev_rank = None;
+        for backend in arm_tiers {
+            let rank = simd_backend_rank(backend);
+            assert_eq!(
+                simd_rank_to_backend(rank),
+                backend,
+                "backend {backend} must round-trip through simd_backend_rank"
+            );
+            if let Some(prev) = prev_rank {
+                assert!(
+                    rank > prev,
+                    "expected Arm backend {backend} (rank {rank}) > previous rank {prev}"
+                );
+            }
+            prev_rank = Some(rank);
+        }
+        for backend in ["cpu_sse42", "cpu_avx2", "cpu_avx512f"] {
+            let rank = simd_backend_rank(backend);
+            assert_eq!(simd_rank_to_backend(rank), backend);
+        }
     }
 }
