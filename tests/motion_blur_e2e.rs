@@ -56,7 +56,7 @@ impl Drop for ScratchDir {
 
 fn bin_cmd(data_dir: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-    cmd.env("DISC_LIBRARY_DATA", data_dir);
+    cmd.current_dir(data_dir).env("DISC_LIBRARY_DATA", data_dir);
     cmd
 }
 
@@ -769,6 +769,7 @@ fn video_mp4_preserves_audio_timing_resolution_and_animates_keyframes_and_tempor
     assert_eq!(kf_res["audio_preserved"], true);
     assert_eq!(kf_res["motion_blur"]["keyframes"], 2);
     assert_eq!(kf_res["motion_blur"]["temporal_applied"], false);
+    assert_eq!(kf_res["motion_blur"]["workers"], 2);
 
     // Inspect output MP4 tracks directly: video resolution, frame count, timing (fps), audio track preserved,
     // and no creator/tool/author metadata atoms written.
@@ -831,6 +832,7 @@ fn video_mp4_preserves_audio_timing_resolution_and_animates_keyframes_and_tempor
     assert_eq!(temp_res["frames"], 3);
     assert_eq!(temp_res["motion_blur"]["temporal_applied"], true);
     assert_eq!(temp_res["motion_blur"]["temporal_window"], 3);
+    assert_eq!(temp_res["motion_blur"]["workers"], 4);
 
     // Decode middle PNG sample from output MOV directly and verify exact temporal mix & alpha!
     let mov_tracks = mp4::read_tracks(&temp_mov).expect("read temporal MOV tracks");
@@ -872,6 +874,50 @@ fn video_mp4_preserves_audio_timing_resolution_and_animates_keyframes_and_tempor
     assert_eq!(mkv_res["frames"], 3);
     let mkv_bytes = fs::read(&mkv_out).unwrap();
     assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+}
+
+#[test]
+fn identity_skips_workers_and_trajectory_overflow_stays_local_to_one_rpc() {
+    let home = ScratchDir::new("trajectory");
+    let source = home.join("bar.ppm");
+    write_ppm(&source, 8, 4, |x, _| if x == 4 { [255; 3] } else { [0; 3] });
+    let identity = home.join("copy.ppm");
+    let copy = cli_ok(
+        &home,
+        &json!({
+            "source": source, "output": identity, "strength": 0,
+            "samples": usize::MAX, "workers": 4
+        }),
+    );
+    assert_eq!(read_ppm_rgb(&identity), read_ppm_rgb(&source));
+    assert_eq!(copy["motion_blur"]["requested_workers"], 4);
+    assert_eq!(copy["motion_blur"]["workers"], 0);
+    assert_eq!(copy["motion_blur"]["resident_bytes"], 0);
+
+    let server = ServeHarness::start(&home);
+    let blurred = home.join("blur.ppm");
+    let result = server.call_ok(json!({
+        "source": source, "output": blurred, "strength": 4, "shutter_angle": 360,
+        "samples": 5, "workers": 2
+    }));
+    assert_eq!(result["motion_blur"]["workers"], 2);
+    assert_eq!(result["motion_blur"]["resident_bytes"], 5 * 16);
+    assert_eq!(&read_ppm_rgb(&blurred).2[9..12], &[51; 3]);
+
+    let refused = home.join("refused.ppm");
+    let err = server.call_err(json!({
+        "source": source, "output": refused, "mode": "radial", "samples": usize::MAX
+    }));
+    assert!(err.contains("trajectory") && err.contains("overflow"), "{err}");
+    assert!(!refused.exists());
+
+    let cropped = home.join("crop.ppm");
+    let other = server.call_tool("video_filters", json!({
+        "source": source, "output": cropped,
+        "effects": [{"effect": "crop_pad", "crop_x": 4, "crop_width": 2, "crop_height": 1}]
+    }));
+    assert_eq!(other["isError"], false, "{other}");
+    assert_eq!(read_ppm_rgb(&cropped), (2, 1, vec![255, 255, 255, 0, 0, 0]));
 }
 
 #[test]

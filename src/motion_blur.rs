@@ -608,7 +608,7 @@ pub struct Report {
     pub temporal_window: usize,
     /// Number of keyframes configured.
     pub keyframe_count: usize,
-    /// Active worker threads used.
+    /// Peak number of worker threads used by a pass, zero for a direct copy.
     pub workers: usize,
     /// Explicitly requested worker count (`0` means auto).
     pub requested_workers: usize,
@@ -798,66 +798,80 @@ pub fn preview(request: &Value) -> R<Preview> {
 enum Trajectory {
     Identity,
     Directional {
-        offsets: Vec<(f64, f64)>,
+        offsets: BlurBuffer<(f64, f64)>,
     },
     Radial {
         cx: f64,
         cy: f64,
-        rotations: Vec<(f64, f64)>, // (sin, cos)
+        rotations: BlurBuffer<(f64, f64)>, // (sin, cos)
     },
     Zoom {
         cx: f64,
         cy: f64,
-        scales: Vec<f64>,
+        scales: BlurBuffer<f64>,
     },
 }
 
 impl Trajectory {
-    fn build(settings: &Settings, frame: u64, width: usize, height: usize) -> Self {
+    fn table<T>(n: usize, policy: &BudgetPolicy, sample: impl Fn(f64) -> T) -> R<BlurBuffer<T>> {
+        let mut table = BlurBuffer::allocate(n, policy, "trajectory")?;
+        let denom = (n - 1) as f64;
+        for i in 0..n {
+            table.data.push(sample(i as f64 / denom - 0.5));
+        }
+        Ok(table)
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        match self {
+            Self::Identity => 0,
+            Self::Directional { offsets } => offsets.lease.host_bytes(),
+            Self::Radial { rotations, .. } => rotations.lease.host_bytes(),
+            Self::Zoom { scales, .. } => scales.lease.host_bytes(),
+        }
+    }
+
+    fn build(
+        settings: &Settings,
+        frame: u64,
+        width: usize,
+        height: usize,
+        policy: &BudgetPolicy,
+    ) -> R<Self> {
         let params = settings.evaluate_frame(frame);
         let n = settings.effective_samples();
         let shutter_scale = settings.shutter_angle / 360.0;
-        if n <= 1 || params.strength <= 0.0 || shutter_scale <= 0.0 || settings.blend <= 0.0 {
-            return Trajectory::Identity;
+        if width == 0
+            || height == 0
+            || n <= 1
+            || params.strength <= 0.0
+            || shutter_scale <= 0.0
+            || settings.blend <= 0.0
+        {
+            return Ok(Self::Identity);
         }
         let cx = params.center_x * width.saturating_sub(1) as f64;
         let cy = params.center_y * height.saturating_sub(1) as f64;
-        let denom = (n - 1) as f64;
-        match settings.mode {
+        Ok(match settings.mode {
             BlurMode::Directional => {
                 let span = params.strength * shutter_scale;
                 let (sin_a, cos_a) = params.angle.to_radians().sin_cos();
                 let dx = cos_a * span;
                 let dy = sin_a * span;
-                let offsets = (0..n)
-                    .map(|i| {
-                        let t = i as f64 / denom - 0.5;
-                        (t * dx, t * dy)
-                    })
-                    .collect();
-                Trajectory::Directional { offsets }
+                let offsets = Self::table(n, policy, |t| (t * dx, t * dy))?;
+                Self::Directional { offsets }
             }
             BlurMode::Radial => {
                 let sweep_rad = (params.strength * shutter_scale).to_radians();
-                let rotations = (0..n)
-                    .map(|i| {
-                        let t = i as f64 / denom - 0.5;
-                        (t * sweep_rad).sin_cos()
-                    })
-                    .collect();
-                Trajectory::Radial { cx, cy, rotations }
+                let rotations = Self::table(n, policy, |t| (t * sweep_rad).sin_cos())?;
+                Self::Radial { cx, cy, rotations }
             }
             BlurMode::Zoom => {
                 let zoom_span = (params.strength / 100.0) * shutter_scale;
-                let scales = (0..n)
-                    .map(|i| {
-                        let t = i as f64 / denom - 0.5;
-                        (1.0 + t * zoom_span).max(0.0)
-                    })
-                    .collect();
-                Trajectory::Zoom { cx, cy, scales }
+                let scales = Self::table(n, policy, |t| (1.0 + t * zoom_span).max(0.0))?;
+                Self::Zoom { cx, cy, scales }
             }
-        }
+        })
     }
 }
 
@@ -992,13 +1006,13 @@ fn eval_spatial_pixel(
             let xf = x as f64;
             let yf = y as f64;
             let mut acc = [0.0f64; 4];
-            for &(ox, oy) in offsets {
+            for &(ox, oy) in &offsets.data {
                 let p = sample_bilinear_premul(width, height, xf + ox, yf + oy, &read_src);
                 for c in 0..4 {
                     acc[c] += p[c];
                 }
             }
-            let inv = 1.0 / offsets.len() as f64;
+            let inv = 1.0 / offsets.data.len() as f64;
             [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
         }
         Trajectory::Radial { cx, cy, rotations } => {
@@ -1009,7 +1023,7 @@ fn eval_spatial_pixel(
                 return premul(q[0], q[1], q[2], q[3]);
             }
             let mut acc = [0.0f64; 4];
-            for &(st, ct) in rotations {
+            for &(st, ct) in &rotations.data {
                 let sx = *cx + rx * ct - ry * st;
                 let sy = *cy + rx * st + ry * ct;
                 let p = sample_bilinear_premul(width, height, sx, sy, &read_src);
@@ -1017,7 +1031,7 @@ fn eval_spatial_pixel(
                     acc[c] += p[c];
                 }
             }
-            let inv = 1.0 / rotations.len() as f64;
+            let inv = 1.0 / rotations.data.len() as f64;
             [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
         }
         Trajectory::Zoom { cx, cy, scales } => {
@@ -1028,7 +1042,7 @@ fn eval_spatial_pixel(
                 return premul(q[0], q[1], q[2], q[3]);
             }
             let mut acc = [0.0f64; 4];
-            for &scale in scales {
+            for &scale in &scales.data {
                 let sx = *cx + rx * scale;
                 let sy = *cy + ry * scale;
                 let p = sample_bilinear_premul(width, height, sx, sy, &read_src);
@@ -1036,7 +1050,7 @@ fn eval_spatial_pixel(
                     acc[c] += p[c];
                 }
             }
-            let inv = 1.0 / scales.len() as f64;
+            let inv = 1.0 / scales.data.len() as f64;
             [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv]
         }
     }
@@ -1129,12 +1143,10 @@ pub fn blur_rgba8_temporal_frame(
     }
 
     let original = neighbors[center_index].0;
-    let plan = band_plan(height, settings.workers, policy);
-    let active_workers = plan.len().max(1);
-    let trajectory = Trajectory::build(settings, frame, width, height);
+    let trajectory = Trajectory::build(settings, frame, width, height, policy)?;
     let temporal_active = neighbors.len() > 1 && settings.blend > 0.0 && settings.shutter_angle > 0.0;
 
-    if count == 0 || settings.blend <= 0.0 || (matches!(trajectory, Trajectory::Identity) && !temporal_active) {
+    if count == 0 || (matches!(trajectory, Trajectory::Identity) && !temporal_active) {
         dst.copy_from_slice(original);
         return Ok(Report {
             pixels: count as u64,
@@ -1143,7 +1155,7 @@ pub fn blur_rgba8_temporal_frame(
             temporal_applied: false,
             temporal_window: 1,
             keyframe_count: settings.keyframes.len(),
-            workers: active_workers,
+            workers: 0,
             requested_workers: settings.workers,
             max_cached_frames: 0,
             delta_sum: 0.0,
@@ -1155,14 +1167,15 @@ pub fn blur_rgba8_temporal_frame(
         });
     }
 
+    let plan = band_plan(height, settings.workers, policy);
     // If temporal accumulation spans multiple frames, pre-blend the neighbor
     // stack in premultiplied RGBA8 space using a memory-budgeted scratch frame.
     let mut temp_buf: Option<BlurBuffer<u8>> = None;
-    let mut resident_bytes = 0u64;
+    let mut resident_bytes = trajectory.resident_bytes();
     let spatial_src: &[u8] = if temporal_active {
         let mut scratch = BlurBuffer::<u8>::allocate(expected_bytes, policy, "temporal RGBA8 buffer")?;
         scratch.data.resize(expected_bytes, 0);
-        resident_bytes = expected_bytes as u64;
+        resident_bytes += scratch.lease.host_bytes();
         temporal_blend_rgba8(neighbors, &mut scratch.data, width, &plan)?;
         temp_buf = Some(scratch);
         &temp_buf.as_ref().unwrap().data
@@ -1189,7 +1202,7 @@ pub fn blur_rgba8_temporal_frame(
         temporal_applied: temporal_active,
         temporal_window: if temporal_active { neighbors.len() } else { 1 },
         keyframe_count: settings.keyframes.len(),
-        workers: spawned.max(1),
+        workers: spawned,
         requested_workers: settings.workers,
         max_cached_frames: 0,
         delta_sum,
@@ -1415,12 +1428,10 @@ pub fn blur_samples16_temporal_frame(
     }
 
     let original = neighbors[center_index].0;
-    let plan = band_plan(height, settings.workers, policy);
-    let active_workers = plan.len().max(1);
-    let trajectory = Trajectory::build(settings, frame, width, height);
+    let trajectory = Trajectory::build(settings, frame, width, height, policy)?;
     let temporal_active = neighbors.len() > 1 && settings.blend > 0.0 && settings.shutter_angle > 0.0;
 
-    if count == 0 || settings.blend <= 0.0 || (matches!(trajectory, Trajectory::Identity) && !temporal_active) {
+    if count == 0 || (matches!(trajectory, Trajectory::Identity) && !temporal_active) {
         dst.copy_from_slice(original);
         return Ok(Report {
             pixels: count as u64,
@@ -1429,7 +1440,7 @@ pub fn blur_samples16_temporal_frame(
             temporal_applied: false,
             temporal_window: 1,
             keyframe_count: settings.keyframes.len(),
-            workers: active_workers,
+            workers: 0,
             requested_workers: settings.workers,
             max_cached_frames: 0,
             delta_sum: 0.0,
@@ -1441,8 +1452,9 @@ pub fn blur_samples16_temporal_frame(
         });
     }
 
+    let plan = band_plan(height, settings.workers, policy);
     let mut temp_buf: Option<BlurBuffer<Sample16>> = None;
-    let mut resident_bytes = 0u64;
+    let mut resident_bytes = trajectory.resident_bytes();
     let spatial_src: &[Sample16] = if temporal_active {
         let mut scratch =
             BlurBuffer::<Sample16>::allocate(count, policy, "temporal 16-bit sample buffer")?;
@@ -1455,7 +1467,7 @@ pub fn blur_samples16_temporal_frame(
                 a: 0,
             },
         );
-        resident_bytes = (count * std::mem::size_of::<Sample16>()) as u64;
+        resident_bytes += scratch.lease.host_bytes();
         temporal_blend_samples16(neighbors, &mut scratch.data, width, &plan)?;
         temp_buf = Some(scratch);
         &temp_buf.as_ref().unwrap().data
@@ -1482,7 +1494,7 @@ pub fn blur_samples16_temporal_frame(
         temporal_applied: temporal_active,
         temporal_window: if temporal_active { neighbors.len() } else { 1 },
         keyframe_count: settings.keyframes.len(),
-        workers: spawned.max(1),
+        workers: spawned,
         requested_workers: settings.workers,
         max_cached_frames: 0,
         delta_sum,
@@ -1993,6 +2005,117 @@ mod tests {
         assert_eq!(report.temporal_window, 3);
         // Weights [0.5, 1.0, 0.5] normalized -> [0.25, 0.5, 0.25] => [60, 120, 60, 255].
         assert_eq!(&dst[0..4], &[60, 120, 60, 255]);
+    }
+
+    #[test]
+    fn trajectory_budget_refusal_leaves_both_destinations_untouched() {
+        let mut policy = test_policy(ResourceMode::Standard);
+        policy.ceiling = crate::memory_budget::Ceiling::Bytes(64);
+        for mode in [BlurMode::Directional, BlurMode::Radial, BlurMode::Zoom] {
+            let settings = Settings {
+                mode,
+                samples: 17,
+                ..Settings::default()
+            };
+            let mut dst8 = [17; 8];
+            let mut dst16 = [Sample16::default(); 2];
+            let src16 = [Sample16 {
+                r: 65535,
+                a: 65535,
+                ..Sample16::default()
+            }; 2];
+            let err8 = blur_rgba8_frame(&[255; 8], &mut dst8, 2, 1, &settings, 0, &policy)
+                .unwrap_err();
+            let err16 = blur_samples16_frame(&src16, &mut dst16, 2, 1, &settings, 0, &policy)
+                .unwrap_err();
+            for err in [err8, err16] {
+                assert!(
+                    err.contains("trajectory") && err.contains("ceiling"),
+                    "{mode:?}: {err}"
+                );
+            }
+            assert_eq!(dst8, [17; 8]);
+            assert_eq!(dst16, [Sample16::default(); 2]);
+        }
+    }
+
+    #[test]
+    fn trajectory_size_overflow_is_a_scoped_error_even_in_yolo() {
+        let policy = test_policy(ResourceMode::Yolo);
+        for mode in [BlurMode::Directional, BlurMode::Radial, BlurMode::Zoom] {
+            let settings = Settings {
+                mode,
+                samples: usize::MAX,
+                ..Settings::default()
+            };
+            let err = blur_rgba8_frame(&[255; 4], &mut [0; 4], 1, 1, &settings, 0, &policy)
+                .unwrap_err();
+            assert!(
+                err.contains("trajectory") && err.contains("overflow"),
+                "{mode:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn trajectory_and_temporal_scratch_share_the_reported_peak() {
+        let policy = test_policy(ResourceMode::Performance);
+        let settings = Settings {
+            mode: BlurMode::Zoom,
+            samples: 257,
+            temporal: true,
+            workers: 2,
+            ..Settings::default()
+        };
+        let src8 = make_vertical_bar_rgba8(2, 2, 0);
+        let mut dst8 = [0; 16];
+        let src16 = [Sample16::default(); 4];
+        let mut dst16 = src16;
+        let report8 = blur_rgba8_temporal_frame(
+            &[(&src8, 1.0), (&[255; 16], 0.5)], 0, &mut dst8, 2, 2, &settings, 0, &policy,
+        )
+        .unwrap();
+        let report16 = blur_samples16_temporal_frame(
+            &[(&src16, 1.0), (&src16, 0.5)], 0, &mut dst16, 2, 2, &settings, 0, &policy,
+        )
+        .unwrap();
+        let table_bytes = settings.samples * std::mem::size_of::<f64>();
+        for (report, scratch) in [
+            (report8, std::mem::size_of_val(&dst8)),
+            (report16, std::mem::size_of_val(&dst16)),
+        ] {
+            assert_eq!(report.resident_bytes, (table_bytes + scratch) as u64);
+            assert_eq!(report.workers, 2);
+        }
+    }
+
+    #[test]
+    fn identity_frames_copy_both_precisions_without_workers_or_trajectory() {
+        let policy = test_policy(ResourceMode::Standard);
+        let settings = Settings {
+            strength: 0.0,
+            samples: usize::MAX,
+            workers: 4,
+            ..Settings::default()
+        };
+        let src8 = make_vertical_bar_rgba8(2, 4, 1);
+        let mut dst8 = [0; 32];
+        let src16 = [Sample16 {
+            r: 12345,
+            g: 151,
+            b: 60001,
+            a: 32767,
+        }; 8];
+        let mut dst16 = [Sample16::default(); 8];
+        let report8 = blur_rgba8_frame(&src8, &mut dst8, 2, 4, &settings, 0, &policy).unwrap();
+        let report16 = blur_samples16_frame(&src16, &mut dst16, 2, 4, &settings, 0, &policy).unwrap();
+        assert_eq!(dst8.as_slice(), src8);
+        assert_eq!(dst16, src16);
+        for report in [report8, report16] {
+            assert_eq!(report.workers, 0);
+            assert_eq!(report.requested_workers, 4);
+            assert_eq!(report.resident_bytes, 0);
+        }
     }
 
     #[test]
