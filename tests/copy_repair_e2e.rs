@@ -1,4 +1,4 @@
-//! The verified copy repair operation, end to end.
+//! The copy repair operation, end to end.
 //!
 //! The fixtures are real MPEG-2 clips written by the product's own encoder,
 //! and the damage is made by zeroing byte ranges the way worn sectors read.
@@ -43,7 +43,7 @@ impl Scratch {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("bloat")
-            .join("verified-copy-repair-scratch")
+            .join("copy-repair-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("the scratch folder is created");
@@ -117,11 +117,11 @@ fn command(data: &Path, args: &[&str]) -> Command {
     command.env("XDG_CONFIG_HOME", data.join("xdg-config"));
     command.env("XDG_CACHE_HOME", data.join("xdg-cache"));
     for name in [
-        "DISC_LIBRARY_VERIFIED_COPY_REPAIR_BLOCK_SIZE",
-        "DISC_LIBRARY_VERIFIED_COPY_REPAIR_MIN_MATCH_PERCENT",
-        "DISC_LIBRARY_VERIFIED_COPY_REPAIR_WORKERS",
-        "DISC_LIBRARY_VERIFIED_COPY_REPAIR_OVERWRITE",
-        "DISC_LIBRARY_VERIFIED_COPY_REPAIR_RESOURCE_MODE",
+        "DISC_LIBRARY_COPY_REPAIR_BLOCK_SIZE",
+        "DISC_LIBRARY_COPY_REPAIR_MIN_MATCH_PERCENT",
+        "DISC_LIBRARY_COPY_REPAIR_WORKERS",
+        "DISC_LIBRARY_COPY_REPAIR_OVERWRITE",
+        "DISC_LIBRARY_COPY_REPAIR_RESOURCE_MODE",
     ] {
         command.env_remove(name);
     }
@@ -161,7 +161,7 @@ fn cli_fails(data: &Path, args: &[&str]) -> String {
 /// Run the operation through the command line.
 fn repair_cli(data: &Path, request: Value) -> Value {
     let payload = request.to_string();
-    cli_ok(data, &["--verified-copy-repair", &payload])
+    cli_ok(data, &["--copy-repair", &payload])
 }
 
 /// The files a folder holds, sorted by name.
@@ -328,7 +328,7 @@ fn the_command_line_previews_a_repair_and_writes_nothing() {
         }),
     );
 
-    assert_eq!(answer["operation"], json!("verified_copy_repair"));
+    assert_eq!(answer["operation"], json!("copy_repair"));
     assert_eq!(answer["action"], json!("preview"));
     assert_eq!(answer["kind"], json!("file"));
     assert_eq!(answer["written"], json!(false), "a preview writes nothing");
@@ -446,7 +446,7 @@ fn the_command_line_repairs_a_damaged_clip_and_preserves_the_original() {
     write(&clash, b"an unrelated file");
     let refused = cli_fails(
         &data,
-        &["--verified-copy-repair", &json!({
+        &["--copy-repair", &json!({
             "source": source.to_string_lossy(),
             "copies": [copy.to_string_lossy()],
             "action": "repair",
@@ -476,7 +476,7 @@ fn the_command_line_repairs_a_damaged_clip_and_preserves_the_original() {
 
     let refused = cli_fails(
         &data,
-        &["--verified-copy-repair", &json!({
+        &["--copy-repair", &json!({
             "source": source.to_string_lossy(),
             "copies": [copy.to_string_lossy()],
             "action": "repair",
@@ -554,7 +554,7 @@ fn a_truncated_copy_leaves_the_uncovered_tail_unrecoverable() {
         unrecoverable.iter().all(|region| region["reason"]
             .as_str()
             .unwrap()
-            .contains("no verified copy covers")),
+            .contains("no matching copy covers")),
         "the reason names the honest cause"
     );
 
@@ -597,7 +597,7 @@ fn a_different_copy_is_refused_before_anything_is_written() {
 
     let refused = cli_fails(
         &data,
-        &["--verified-copy-repair", &json!({
+        &["--copy-repair", &json!({
             "source": source.to_string_lossy(),
             "copies": [other.to_string_lossy()],
             "action": "repair",
@@ -653,7 +653,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
         .as_array()
         .expect("the tool list is an array")
         .iter()
-        .find(|tool| tool["name"] == json!("verified_copy_repair"))
+        .find(|tool| tool["name"] == json!("copy_repair"))
         .cloned()
         .expect("the operation is published");
     let schema = &tool["inputSchema"];
@@ -699,7 +699,10 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
     assert_eq!(properties["workers"]["type"], json!("integer"));
     assert_eq!(properties["workers"]["minimum"], json!(0));
     assert_eq!(properties["block_size"]["minimum"], json!(512));
-    assert_eq!(properties["block_size"]["maximum"], json!(67108864));
+    assert!(
+        properties["block_size"].get("maximum").is_none(),
+        "block_size must not have an artificial 64 MiB cap"
+    );
     assert_eq!(properties["min_match_percent"]["minimum"], json!(1));
     assert_eq!(properties["min_match_percent"]["maximum"], json!(100));
 
@@ -716,7 +719,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
 
     // The wrapped request form, with the GUI list rows, previews the repair.
     let preview = server.call(
-        "verified_copy_repair",
+        "copy_repair",
         json!({
             "input": json!({
                 "source": source.to_string_lossy(),
@@ -735,7 +738,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
 
     // The direct request form repairs, and the served answer proves it.
     let repair = server.call(
-        "verified_copy_repair",
+        "copy_repair",
         json!({
             "source": source.to_string_lossy(),
             "copies": [copy.to_string_lossy()],
@@ -758,7 +761,7 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
 
     // A different source is refused over RPC too, and nothing is written.
     let refused = server.call(
-        "verified_copy_repair",
+        "copy_repair",
         json!({
             "source": source.to_string_lossy(),
             "copies": [other.to_string_lossy()],
@@ -809,7 +812,7 @@ fn a_disc_folder_is_repaired_file_by_file() {
         }),
     );
 
-    assert_eq!(answer["operation"], json!("verified_copy_repair"));
+    assert_eq!(answer["operation"], json!("copy_repair"));
     assert_eq!(answer["kind"], json!("folder"));
     assert_eq!(answer["written"], json!(true));
     assert_eq!(answer["preserved_original"], json!(true));
@@ -862,4 +865,163 @@ fn a_disc_folder_is_repaired_file_by_file() {
     let frames = decode_mpeg2(&intact_one).expect("the intact clip decodes").len();
     assert_eq!(answer["media"]["repaired_playable"], json!(true));
     assert_eq!(answer["media"]["repaired_frames"], json!(frames as u64));
+}
+
+#[test]
+fn a_mismatched_donor_folder_is_refused_without_writing_over_cli_and_rpc() {
+    let scratch = Scratch::new("folder-mismatch");
+    let root = scratch.path();
+    let data = scratch.data();
+    let intact = clip(100);
+    let damaged = zeroed(&intact, &[(intact.len() / 4, intact.len() / 2)]);
+    let different = clip(200);
+
+    let disc = root.join("disc");
+    fs::create_dir_all(&disc).expect("the source folder is created");
+    write(&disc.join("VTS_01_1.VOB"), &damaged);
+
+    let donor = root.join("donor");
+    fs::create_dir_all(&donor).expect("the donor folder is created");
+    write(&donor.join("VTS_01_1.VOB"), &different);
+
+    let cli_output = root.join("cli-never-written");
+    let refused = cli_fails(
+        &data,
+        &[
+            "--copy-repair",
+            &json!({
+                "source": disc.to_string_lossy(),
+                "copies": [donor.to_string_lossy()],
+                "action": "repair",
+                "output": cli_output.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refused.contains("same source content"),
+        "mismatched folder donor must fail honestly: {refused}"
+    );
+    assert!(
+        !cli_output.exists(),
+        "no output folder may be created when a folder repair fixes nothing"
+    );
+
+    // Preview on the same mismatched folder succeeds and reports honestly.
+    let preview = repair_cli(
+        &data,
+        json!({
+            "source": disc.to_string_lossy(),
+            "copies": [donor.to_string_lossy()],
+            "action": "preview",
+            "output": cli_output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(preview["operation"], json!("copy_repair"));
+    assert_eq!(preview["kind"], json!("folder"));
+    assert_eq!(preview["written"], json!(false));
+    assert_eq!(preview["files_repaired"], json!(0));
+    assert_eq!(preview["blocks"]["repaired"], json!(0));
+    assert!(preview["blocks"]["unrecoverable"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(preview["files"][0]["copies"][0]["same_content"], json!(false));
+    assert!(!cli_output.exists());
+
+    // Over live RPC, the mismatched folder repair returns a scoped error and
+    // leaves the server healthy for subsequent unrelated operations.
+    let server = Server::start(&data);
+    let rpc_output = root.join("rpc-never-written");
+    let rpc_refused = server.call(
+        "copy_repair",
+        json!({
+            "source": disc.to_string_lossy(),
+            "copies": [donor.to_string_lossy()],
+            "action": "repair",
+            "output": rpc_output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(
+        rpc_refused["isError"],
+        json!(true),
+        "mismatched folder repair over RPC must fail: {rpc_refused}"
+    );
+    let refusal_text = rpc_refused["content"]
+        .as_array()
+        .expect("the refusal carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    assert!(
+        refusal_text.contains("same source content"),
+        "the RPC refusal names the honest cause: {refusal_text}"
+    );
+    assert!(!rpc_output.exists());
+
+    // An unrelated operation on the same live server still succeeds.
+    let unrelated = server.call("layout_scaling", json!({ "action": "profile" }));
+    assert_ne!(
+        unrelated["isError"],
+        json!(true),
+        "scoped folder refusal must not impair unrelated RPC operations: {unrelated}"
+    );
+}
+
+#[test]
+fn repeated_identical_repair_is_truthful_and_block_size_above_64_mib_works() {
+    let scratch = Scratch::new("repeat-and-large-block");
+    let root = scratch.path();
+    let data = scratch.data();
+    let intact = clip(100);
+    let damaged = zeroed(&intact, &[(intact.len() / 4, intact.len() / 2)]);
+    let source = write(&root.join("source.mpg"), &damaged);
+    let copy = write(&root.join("copy.mpg"), &intact);
+    let output = root.join("repaired.mpg");
+
+    let first = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "repair",
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(first["written"], json!(true));
+    assert_eq!(first["media"]["written"], json!(true));
+
+    // A second identical repair to the already-repaired output writes nothing.
+    let second = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "repair",
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(second["written"], json!(false));
+    assert_eq!(second["media"]["written"], json!(false));
+
+    // Settings and CLI both accept block_size above the old 64 MiB cap.
+    let large_block: u64 = 128 * 1024 * 1024;
+    let set_out = command(
+        &data,
+        &["--settings-set", &format!("copy_repair.block_size={large_block}")],
+    )
+    .output()
+    .expect("setting copy_repair.block_size succeeds");
+    assert!(
+        set_out.status.success(),
+        "copy_repair.block_size must accept > 64 MiB: {}",
+        combined(&set_out)
+    );
+
+    let preview = repair_cli(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "copies": [copy.to_string_lossy()],
+            "action": "preview",
+        }),
+    );
+    assert_eq!(preview["block_size"], json!(large_block));
 }

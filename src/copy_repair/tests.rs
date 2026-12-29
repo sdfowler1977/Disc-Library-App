@@ -1,36 +1,65 @@
-//! The verified copy repair engine, exercised on synthetic sectors and on a
+//! The copy repair engine, exercised on synthetic sectors and on a
 //! real MPEG-2 clip written by the product's own encoder.
 
 use super::*;
 use crate::media_pipeline::mpeg2::{
     decode_mpeg2, generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
 };
+use crate::memory_budget::{self, BudgetConfig, Ceiling, host_cpu_cores};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static BUDGET_TEST_GATE: RwLock<()> = RwLock::new(());
+
+enum GateGuard {
+    Read(#[allow(dead_code)] RwLockReadGuard<'static, ()>),
+    Write(#[allow(dead_code)] RwLockWriteGuard<'static, ()>),
+}
 
 /// A fresh folder under the system temporary directory, removed when it drops.
-struct Scratch(PathBuf);
+struct Scratch {
+    path: PathBuf,
+    _gate: GateGuard,
+}
 
 impl Scratch {
     fn new(label: &str) -> Self {
+        let gate = GateGuard::Read(
+            BUDGET_TEST_GATE
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        Self::with_gate(label, gate)
+    }
+
+    fn new_exclusive(label: &str) -> Self {
+        let gate = GateGuard::Write(
+            BUDGET_TEST_GATE
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        Self::with_gate(label, gate)
+    }
+
+    fn with_gate(label: &str, gate: GateGuard) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!(
-            "disc-library-verified-copy-repair-{label}-{}-{seq}",
+            "disc-library-copy-repair-{label}-{}-{seq}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("the scratch folder is created");
-        Scratch(path)
+        Scratch { path, _gate: gate }
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.0.join(name);
+        let path = self.path.join(name);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("the parent folder exists");
         }
@@ -45,7 +74,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -257,7 +286,7 @@ fn a_matching_copy_is_verified_and_repairs_damaged_regions() {
     assert_eq!(repaired[0]["from"], json!(copy.to_string_lossy()));
 
     // The preview writes nothing.
-    assert!(!scratch.0.join("source-repaired.mpg").exists());
+    assert!(!scratch.path().join("source-repaired.mpg").exists());
 
     let mut repair = options.clone();
     repair.action = Action::Repair;
@@ -269,7 +298,7 @@ fn a_matching_copy_is_verified_and_repairs_damaged_regions() {
     // The original is preserved and the repaired copy restores every region.
     assert_eq!(scratch.read(&source), damaged);
     assert_eq!(
-        scratch.read(&scratch.0.join("source-repaired.mpg")),
+        scratch.read(&scratch.path().join("source-repaired.mpg")),
         intact
     );
 }
@@ -300,7 +329,7 @@ fn a_different_copy_is_refused() {
     repair.action = Action::Repair;
     let error = run(&repair).unwrap_err();
     assert!(error.contains("no candidate copy carries the same source content"));
-    assert!(!scratch.0.join("source-repaired.mpg").exists());
+    assert!(!scratch.path().join("source-repaired.mpg").exists());
 }
 
 #[test]
@@ -338,12 +367,12 @@ fn a_truncated_copy_leaves_the_tail_unrecoverable() {
         .all(|region| region["reason"]
             .as_str()
             .unwrap()
-            .contains("no verified copy covers")));
+            .contains("no matching copy covers")));
 
     let mut repair = options.clone();
     repair.action = Action::Repair;
     let answer = run(&repair).unwrap();
-    let repaired = scratch.read(&scratch.0.join("source-repaired.mpg"));
+    let repaired = scratch.read(&scratch.path().join("source-repaired.mpg"));
     // The covered damaged sectors are restored; the uncovered tail keeps the
     // original bytes and is reported honestly.
     assert_eq!(&repaired[2048..4096], &intact[2048..4096]);
@@ -527,7 +556,7 @@ fn a_disc_folder_is_repaired_file_by_file() {
     assert_eq!(answer["media"]["kind"], json!("mpeg2"));
     assert_eq!(answer["media"]["file"], json!("VTS_01_1.VOB"));
 
-    let output = scratch.0.join("VIDEO_TS-repaired");
+    let output = scratch.path().join("VIDEO_TS-repaired");
     assert_eq!(scratch.read(&output.join("VTS_01_1.VOB")), first);
     assert_eq!(scratch.read(&output.join("VTS_01_2.VOB")), second);
     assert_eq!(scratch.read(&output.join("AUDIO_TS/AUDIO_01.dat")), audio);
@@ -689,7 +718,7 @@ fn a_real_mpeg2_clip_is_repaired_and_still_plays() {
     assert_eq!(media["concealed_macroblocks"], json!(0));
     assert_eq!(media["skipped_packets"], json!(0));
 
-    let repaired = scratch.read(&scratch.0.join("source-repaired.mpg"));
+    let repaired = scratch.read(&scratch.path().join("source-repaired.mpg"));
     assert_eq!(&repaired[start..end], &intact[start..end]);
     assert_eq!(scratch.read(&source), damaged);
 }
@@ -736,7 +765,7 @@ fn operation_answers_preview_and_repair() {
     assert_eq!(repair["operation"], json!(OPERATION));
     assert_eq!(repair["action"], json!("repair"));
     assert_eq!(repair["written"], json!(true));
-    assert_eq!(scratch.read(&scratch.0.join("source-repaired.mpg")), intact);
+    assert_eq!(scratch.read(&scratch.path().join("source-repaired.mpg")), intact);
 
     // The GUI list-row shape is accepted too.
     let rows = json!({
@@ -750,4 +779,306 @@ fn operation_answers_preview_and_repair() {
     // A bad request is refused before any I/O.
     assert!(operation(&json!({"copies": [copy.to_string_lossy()]})).is_err());
     assert!(operation(&json!({"source": source.to_string_lossy()})).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for folder refusal, truthful written, block-parallel scan,
+// uncapped block_size, and R16 shared memory budget enforcement.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn repeated_identical_file_and_folder_repairs_report_written_false() {
+    let scratch = Scratch::new("repeat-written");
+    let intact = pattern(8 * 2048, 73);
+    let mut damaged = intact.clone();
+    damaged[2 * 2048..3 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    let source = scratch.write("source.mpg", &damaged);
+    let copy = scratch.write("copy.mpg", &intact);
+    let output = scratch.path().join("repaired.mpg");
+
+    let options = Options {
+        source: source.clone(),
+        copies: vec![copy.clone()],
+        output: Some(output.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    };
+    let first = run(&options).unwrap();
+    assert_eq!(first["written"], json!(true));
+    assert_eq!(first["media"]["written"], json!(true));
+
+    // A second identical repair finds the output already exact and writes nothing.
+    let second = run(&options).unwrap();
+    assert_eq!(second["written"], json!(false));
+    assert_eq!(second["media"]["written"], json!(false));
+    assert_eq!(scratch.read(&output), intact);
+
+    // Same truthful written behavior for folder repair.
+    let disc = scratch.path().join("disc");
+    let donor = scratch.path().join("donor");
+    let out_dir = scratch.path().join("disc-out");
+    scratch.write("disc/VTS_01_1.VOB", &damaged);
+    scratch.write("donor/VTS_01_1.VOB", &intact);
+    let folder_opts = Options {
+        source: disc,
+        copies: vec![donor],
+        output: Some(out_dir.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    };
+    let first_folder = run(&folder_opts).unwrap();
+    assert_eq!(first_folder["written"], json!(true));
+    let second_folder = run(&folder_opts).unwrap();
+    assert_eq!(second_folder["written"], json!(false));
+    assert_eq!(scratch.read(&out_dir.join("VTS_01_1.VOB")), intact);
+}
+
+#[test]
+fn folder_repair_that_fixes_nothing_fails_and_writes_nothing() {
+    let scratch = Scratch::new("folder-nothing");
+    let intact = pattern(6 * 2048, 79);
+    let mut damaged = intact.clone();
+    damaged[1 * 2048..2 * 2048].iter_mut().for_each(|byte| *byte = 0);
+    let different = pattern(6 * 2048, 83);
+
+    // 1. Mismatched donor folder with the same filename must fail and write nothing.
+    let disc = scratch.path().join("disc-mismatch");
+    let wrong_donor = scratch.path().join("wrong-donor");
+    let out_mismatch = scratch.path().join("out-mismatch");
+    scratch.write("disc-mismatch/VTS_01_1.VOB", &damaged);
+    scratch.write("wrong-donor/VTS_01_1.VOB", &different);
+    let err = run(&Options {
+        source: disc.clone(),
+        copies: vec![wrong_donor.clone()],
+        output: Some(out_mismatch.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("same source content"), "unexpected error: {err}");
+    assert!(!out_mismatch.exists(), "output folder must not be created on refusal");
+
+    // Preview on the mismatched folder still reports honestly without failing.
+    let preview = run(&Options {
+        source: disc,
+        copies: vec![wrong_donor],
+        output: Some(out_mismatch),
+        action: Action::Preview,
+        ..Options::default()
+    })
+    .unwrap();
+    assert_eq!(preview["written"], json!(false));
+    assert_eq!(preview["files_repaired"], json!(0));
+    assert_eq!(preview["blocks"]["repaired"], json!(0));
+    assert_eq!(preview["blocks"]["unrecoverable"], json!(6));
+
+    // 2. Folder with disagreeing donors that cannot repair any damaged block must fail.
+    let disc_disagree = scratch.path().join("disc-disagree");
+    let donor_a = scratch.path().join("donor-a");
+    let donor_b = scratch.path().join("donor-b");
+    let out_disagree = scratch.path().join("out-disagree");
+    let mut alt_a = intact.clone();
+    let mut alt_b = intact.clone();
+    alt_a[1 * 2048..2 * 2048].fill(1);
+    alt_b[1 * 2048..2 * 2048].fill(2);
+    scratch.write("disc-disagree/VTS_01_1.VOB", &damaged);
+    scratch.write("donor-a/VTS_01_1.VOB", &alt_a);
+    scratch.write("donor-b/VTS_01_1.VOB", &alt_b);
+    let err = run(&Options {
+        source: disc_disagree,
+        copies: vec![donor_a, donor_b],
+        output: Some(out_disagree.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("no damaged region"),
+        "unexpected error for unrecoverable folder: {err}"
+    );
+    assert!(!out_disagree.exists());
+
+    // 3. Already-intact folder with zero blocks repaired must fail and write nothing.
+    let disc_clean = scratch.path().join("disc-clean");
+    let donor_clean = scratch.path().join("donor-clean");
+    let out_clean = scratch.path().join("out-clean");
+    scratch.write("disc-clean/VTS_01_1.VOB", &intact);
+    scratch.write("donor-clean/VTS_01_1.VOB", &intact);
+    let err = run(&Options {
+        source: disc_clean,
+        copies: vec![donor_clean],
+        output: Some(out_clean.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("needed repair"), "unexpected error: {err}");
+    assert!(!out_clean.exists());
+
+    // 4. Empty source folder must fail on repair.
+    let empty_dir = scratch.path().join("empty-disc");
+    let out_empty = scratch.path().join("out-empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let err = run(&Options {
+        source: empty_dir,
+        copies: vec![scratch.path().join("donor-clean")],
+        output: Some(out_empty.clone()),
+        action: Action::Repair,
+        ..Options::default()
+    })
+    .unwrap_err();
+    assert!(err.contains("no files"), "unexpected error: {err}");
+    assert!(!out_empty.exists());
+}
+
+#[test]
+fn single_donor_uses_block_parallel_scan_across_workers() {
+    let scratch = Scratch::new("parallel-single");
+    let data = pattern(64 * 2048 + 777, 89);
+    let path = scratch.write("donor.bin", &data);
+    let policy = memory_budget::system_policy_for(ResourceMode::Standard);
+
+    let serial = scan_file_parallel(&path, 2048, 1, true, &policy).unwrap();
+    let parallel = scan_file_parallel(&path, 2048, 4, true, &policy).unwrap();
+
+    assert_eq!(serial.workers_used, 1);
+    assert_eq!(parallel.workers_used, 4, "single donor must fan out across block workers");
+    assert_eq!(parallel.size, data.len() as u64);
+    assert_eq!(parallel.hashes, serial.hashes);
+    assert_eq!(parallel.whole, serial.whole);
+    assert_eq!(parallel.whole, Some(sha256(&data)));
+
+    // Worker budgeting gives all workers to a single copy and avoids oversubscription.
+    assert_eq!(block_workers_for_task(1, 16, 0), 16);
+    let sum_two: usize = (0..2).map(|i| block_workers_for_task(2, 16, i)).sum();
+    assert_eq!(sum_two, 16);
+    let sum_three: usize = (0..3).map(|i| block_workers_for_task(3, 8, i)).sum();
+    assert_eq!(sum_three, 8);
+    assert_eq!(block_workers_for_task(20, 16, 0), 1);
+}
+
+#[test]
+fn block_size_above_64_mib_is_accepted_and_streams_under_budget() {
+    let above_cap: u64 = 128 * 1024 * 1024;
+    let parsed = Options::parse(&json!({
+        "source": "/tmp/source.bin",
+        "copies": ["/tmp/copy.bin"],
+        "block_size": above_cap,
+        "resource_mode": "standard",
+    }))
+    .unwrap();
+    assert_eq!(parsed.block_size, above_cap);
+
+    let scratch = Scratch::new_exclusive("large-block");
+    let intact = pattern(32 * 1024, 97);
+    let mut damaged = intact.clone();
+    damaged[1024..2048].fill(0);
+    let source = scratch.write("source.bin", &damaged);
+    let copy = scratch.write("copy.bin", &intact);
+    let output = scratch.path().join("repaired.bin");
+
+    // With block_size = 128 MiB on a 32 KiB file, there is 1 block; use a
+    // tight 16 KiB headroom ceiling to prove we stream rather than allocating
+    // a 128 MiB buffer or reading the whole 32 KiB file into memory.
+    let _lock = memory_budget::shared_budget_test_lock();
+    let baseline = memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resident_system();
+    let _guard = memory_budget::enter_local_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(baseline.saturating_add(16 * 1024)),
+        reserve: None,
+    });
+    let answer = run(&Options {
+        source: source.clone(),
+        copies: vec![copy],
+        output: Some(output.clone()),
+        action: Action::Preview,
+        block_size: above_cap,
+        workers: 2,
+        resource_mode: ResourceMode::Standard,
+        ..Options::default()
+    })
+    .unwrap();
+    assert_eq!(answer["block_size"], json!(above_cap));
+    assert_eq!(answer["blocks"]["total"], json!(1));
+}
+
+#[test]
+fn shared_memory_budget_bounds_standard_mode_and_yolo_lifts_cap() {
+    let scratch = Scratch::new_exclusive("budget-modes");
+    let intact = pattern(32 * 1024, 101);
+    let mut damaged = intact.clone();
+    damaged[2048..4096].fill(0);
+    let source = scratch.write("source.bin", &damaged);
+    let copy = scratch.write("copy.bin", &intact);
+    let output = scratch.path().join("out.bin");
+
+    let _lock = memory_budget::shared_budget_test_lock();
+    let baseline = memory_budget::shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resident_system();
+
+    // 1. A 4 KiB headroom ceiling in Standard mode is much smaller than the
+    // 32 KiB file, yet streaming repair succeeds because only hashes + bounded
+    // I/O chunks are resident at once.
+    {
+        let _guard = memory_budget::enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline.saturating_add(4096)),
+            reserve: None,
+        });
+        let answer = run(&Options {
+            source: source.clone(),
+            copies: vec![copy.clone()],
+            output: Some(output.clone()),
+            action: Action::Repair,
+            workers: 2,
+            resource_mode: ResourceMode::Standard,
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(answer["written"], json!(true));
+        assert_eq!(scratch.read(&output), intact);
+    }
+
+    // 2. A 256-byte headroom ceiling cannot fit even the minimum 512-byte
+    // streaming buffer in Standard mode, so Standard mode refuses truthfully
+    // while YOLO lifts software budget caps and succeeds.
+    let output_yolo = scratch.path().join("out-yolo.bin");
+    {
+        let _guard = memory_budget::enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(baseline.saturating_add(256)),
+            reserve: None,
+        });
+        let err = run(&Options {
+            source: source.clone(),
+            copies: vec![copy.clone()],
+            output: Some(output_yolo.clone()),
+            action: Action::Repair,
+            resource_mode: ResourceMode::Standard,
+            ..Options::default()
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("memory budget"),
+            "Standard mode must report budget refusal honestly: {err}"
+        );
+        assert!(!output_yolo.exists());
+
+        let yolo = run(&Options {
+            source,
+            copies: vec![copy],
+            output: Some(output_yolo.clone()),
+            action: Action::Repair,
+            resource_mode: ResourceMode::Yolo,
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(yolo["written"], json!(true));
+        assert_eq!(scratch.read(&output_yolo), intact);
+    }
 }

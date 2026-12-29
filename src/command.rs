@@ -160,6 +160,12 @@ pub fn cli(a: &[String]) -> R<String> {
     // Development declarations and their digests are diagnostics. Ordinary
     // calls use embedded controls and validate their actual operation inputs.
     if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
+        let operations = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let document: serde_json::Value = serde_json::from_str(operations)
+            .map_err(|e| format!("Operations declaration: {e}"))?;
+        if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
+            return Err("Operations declaration digest mismatch".into());
+        }
         crate::capture_studio_widgets::diagnose_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         disc_library::studio_shell::validate_shipped_studio_shell()
@@ -292,7 +298,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-            | "preview_viewport" | "autopilot"
+            | "preview_viewport" | "autopilot" | "watch_state"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
             | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
@@ -517,6 +523,7 @@ pub fn cli(a: &[String]) -> R<String> {
  },
  "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
  "--convert"=>{
+     crate::engine_cli::sync_memory_budget_settings()?;
      let src=std::path::absolute(arg(2)?).msg()?;
      let dst=std::path::absolute(arg(3)?).msg()?;
      const PROFILE_FLAGS: [&str; 27] = [
@@ -677,15 +684,19 @@ pub fn cli(a: &[String]) -> R<String> {
          })?;
          Ok(serde_json::json!({
              "converted": report.converted,
+             "parallel_files": report.parallel_files,
+             "resource_mode": req.resources.mode.key(),
              "failed": report.failed,
              "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
              "errors": report.errors,
          }).to_string())
      } else {
-         crate::file_convert::convert_file(&req,|f|{
+         let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
              eprintln!("Converting {:.0}%",f*100.0);
              Ok(())
-         })
+         })?;
+         eprintln!("Conversion resources {resources}");
+         Ok(summary)
      }
  },
  "--import"=>{
