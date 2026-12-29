@@ -6239,6 +6239,72 @@ fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_hdr_metadata_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let high = response["high_dynamic_range"].as_bool().unwrap_or(false);
+    let mode = response["mode"].as_str().unwrap_or("preserve");
+    lines.push(if high {
+        format!("High dynamic range signalling · {mode} mode")
+    } else {
+        format!("Standard dynamic range · {mode} mode")
+    });
+    let signalling = &response["signalling"];
+    let mut details = Vec::new();
+    if let Some(transfer) = signalling["colour"]["transfer_name"].as_str() {
+        details.push(format!("transfer {transfer}"));
+    }
+    if let Some(primaries) = signalling["colour"]["primaries_name"].as_str() {
+        details.push(format!("primaries {primaries}"));
+    }
+    if let Some(max) = signalling["content_light"]["max_content_light_level"].as_u64() {
+        details.push(format!("peak {max} cd/m²"));
+    }
+    match (
+        signalling["mastering_display"]["min_luminance"].as_u64(),
+        signalling["mastering_display"]["max_luminance"].as_u64(),
+    ) {
+        (Some(min), Some(max)) => {
+            details.push(format!(
+                "mastered {}–{} cd/m²",
+                disc_library::hdr_metadata::format_mastering_luminance_cd_m2(min),
+                disc_library::hdr_metadata::format_mastering_luminance_cd_m2(max),
+            ));
+        }
+        (None, Some(max)) => {
+            details.push(format!(
+                "mastered to {} cd/m²",
+                disc_library::hdr_metadata::format_mastering_luminance_cd_m2(max),
+            ));
+        }
+        (Some(min), None) => {
+            details.push(format!(
+                "mastered from {} cd/m²",
+                disc_library::hdr_metadata::format_mastering_luminance_cd_m2(min),
+            ));
+        }
+        (None, None) => {}
+    }
+    if let Some(bytes) = response["dynamic_metadata"]["bytes"].as_u64() {
+        details.push(format!("dynamic metadata {bytes} bytes"));
+    }
+    if !details.is_empty() {
+        lines.push(details.join(" · "));
+    }
+    let box_list = response["carried"]
+        .as_array()
+        .or_else(|| response["boxes"].as_array());
+    if let Some(boxes) = box_list {
+        let names: Vec<&str> = boxes.iter().filter_map(|box_| box_.as_str()).collect();
+        if !names.is_empty() {
+            lines.push(format!("Carried: {}", names.join(", ")));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("File: {output}"));
+    }
+    lines
+}
+
 fn format_adaptive_stream_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("export");
@@ -10534,6 +10600,12 @@ fn operation_result_lines(
                 return Some((lines, "Contact sheet"));
             }
         }
+        if kind == "hdr_metadata" {
+            let lines = format_hdr_metadata_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "HDR metadata"));
+            }
+        }
         if kind == "adaptive_stream_export" {
             let lines = format_adaptive_stream_export_lines(resp);
             if !lines.is_empty() {
@@ -13148,6 +13220,7 @@ impl OperationPanel {
                 | "dds_sequence"
                 | "sgi_rgb_sequence"
                 | "contact_sheet"
+                | "hdr_metadata"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
@@ -13340,7 +13413,9 @@ impl OperationPanel {
                             options.split('|').collect::<Vec<_>>().join(", ")
                         ));
                     }
-                    if self.kind == "per_app_audio" && key == "bit_depth" {
+                    if matches!(self.kind, "per_app_audio" | "jpeg_xl_sequence_export")
+                        && key == "bit_depth"
+                    {
                         OperationValue::from(raw.parse::<u32>().map_err(|_| "Invalid bit depth")?)
                     } else {
                         OperationValue::String(raw.to_owned())
@@ -15072,6 +15147,8 @@ impl App {
                 "encode"
             } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
+            } else if value == "hdr_metadata" {
+                "preserve"
             } else if value == "midi_control" {
                 "devices"
             } else {
@@ -15111,6 +15188,28 @@ impl App {
                     let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(name == "write_metadata");
                     self.operation.bool_defaults.insert(name.into(), enabled);
                 }
+            }
+            if value == "jpeg_xl_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                self.operation.workers.clear();
+                self.operation.bool_defaults.insert(
+                    "progressive".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.progressive")
+                        .unwrap_or(false),
+                );
+                self.operation.bool_defaults.insert(
+                    "overwrite".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.overwrite")
+                        .unwrap_or(false),
+                );
+                self.operation.bool_defaults.insert(
+                    "yolo".into(),
+                    settings
+                        .get_bool("jpeg_xl_sequence_export.yolo")
+                        .unwrap_or(false),
+                );
             }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
@@ -21821,6 +21920,7 @@ mod operation_tests {
         }
     }
     use super::*;
+    use serde_json::json;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
     fn execute(app: &mut App, canvas: &mut Canvas) {
         app.action("op:execute").unwrap();
@@ -35716,6 +35816,321 @@ mod operation_tests {
     }
 
     #[test]
+    fn jpeg_xl_sequence_export_gui_wires_workers_yolo_and_rejects_path_traversal() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpegxl-sequence-export-gui");
+        let source = data.path.join("jxl-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                12,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..4u16 {
+                let mut sample = Vec::with_capacity(16 * 12 * 8);
+                for idx in 0..(16 * 12) {
+                    let v = (idx as u16).wrapping_mul(257).wrapping_add(frame * 1000);
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&v.to_be_bytes());
+                    sample.extend_from_slice(&(v ^ 0x5555).to_be_bytes());
+                    sample.extend_from_slice(&(v.wrapping_add(77)).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the JPEG XL sequence export panel exposes source"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:bit_depth:")),
+            "the JPEG XL sequence export panel exposes bit_depth choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:encoding_mode:")),
+            "the JPEG XL sequence export panel exposes encoding_mode choice on page 1"
+        );
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:progressive"),
+            "the JPEG XL sequence export panel exposes progressive toggle on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:max_icc_profile_bytes"),
+            "the JPEG XL sequence export panel exposes max_icc_profile_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:memory_budget_bytes"),
+            "the JPEG XL sequence export panel exposes memory_budget_bytes on page 2"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:accelerator:")),
+            "the JPEG XL sequence export panel exposes accelerator choice on page 2"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        let escaped_parent = data.path.join("escape-check");
+        std::fs::create_dir_all(&escaped_parent).unwrap();
+        let output = escaped_parent.join("out");
+
+        // Reject path traversal through the GUI without writing outside output.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:name").unwrap();
+        app.input("../escaped_%04d");
+        let bad_payload = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &bad_payload)
+            .expect_err("GUI must reject path traversal in name");
+        assert!(
+            err.contains("jpeg_xl_sequence_export"),
+            "refusal must be scoped to jpeg_xl_sequence_export: {err}"
+        );
+        assert!(
+            !escaped_parent.join("escaped_0000.jxl").exists(),
+            "refused path traversal must not write outside the output directory"
+        );
+        assert!(
+            !output.exists(),
+            "refused path traversal must not create the output directory"
+        );
+
+        // Configure valid Unicode name, color_profile, workers, and YOLO toggle through GUI actions and execute.
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("café_%04d");
+        app.action("op:choice:color_profile:bt2020_pq").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:toggle:yolo").unwrap();
+        assert!(app.operation.effective_bool("yolo"));
+        assert_eq!(app.operation.field("workers"), "3");
+        let good_payload = app.operation.payload().unwrap();
+        let good_json: serde_json::Value = serde_json::from_str(&good_payload).unwrap();
+        assert_eq!(good_json["name"], serde_json::json!("café_%04d"));
+        assert_eq!(good_json["color_profile"], serde_json::json!("bt2020_pq"));
+        assert_eq!(good_json["workers"], serde_json::json!(3));
+        assert_eq!(good_json["yolo"], serde_json::json!(true));
+        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &good_payload)
+            .expect("GUI JPEG XL export succeeds with valid fields");
+        assert_eq!(receipt["frame_count"], 4);
+        assert_eq!(receipt["requested_workers"], 3);
+        assert_eq!(receipt["workers"], 3);
+        assert_eq!(receipt["yolo"], true);
+        assert_eq!(receipt["color_profile"], "bt2020_pq");
+        assert_eq!(receipt["hdr"], true);
+        assert_eq!(receipt["intensity_target"], 10000.0);
+        for idx in 0..4 {
+            assert!(
+                output.join(format!("café_{idx:04}.jxl")).is_file(),
+                "GUI export must write café_{idx:04}.jxl inside output without mojibake"
+            );
+        }
+
+        // Verify VarDCT, progressive, runtime-configurable max_icc_profile_bytes,
+        // read_cache_frames, and accelerator controls wire end to end through the GUI.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:read_cache_frames"),
+            "the JPEG XL sequence export panel exposes read_cache_frames on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        let vardct_output = escaped_parent.join("out-vardct");
+        app.operation.field_mut("output").unwrap().clear();
+        app.action("op:field:output").unwrap();
+        app.input(vardct_output.to_str().unwrap());
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("prog_%04d");
+        app.action("op:choice:encoding_mode:vardct").unwrap();
+        app.action("op:toggle:progressive").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("90");
+        app.action("op:field:max_icc_profile_bytes").unwrap();
+        app.input("0");
+        app.action("op:field:read_cache_frames").unwrap();
+        app.input("6");
+        app.action("op:choice:accelerator:simd").unwrap();
+        let vardct_payload = app.operation.payload().unwrap();
+        let vardct_json: serde_json::Value = serde_json::from_str(&vardct_payload).unwrap();
+        assert_eq!(vardct_json["encoding_mode"], serde_json::json!("vardct"));
+        assert_eq!(vardct_json["progressive"], serde_json::json!(true));
+        assert_eq!(vardct_json["max_icc_profile_bytes"], serde_json::json!(0));
+        assert_eq!(vardct_json["read_cache_frames"], serde_json::json!(6));
+        assert_eq!(vardct_json["accelerator"], serde_json::json!("simd"));
+        let vardct_receipt =
+            crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &vardct_payload)
+                .expect("GUI progressive VarDCT export succeeds");
+        assert_eq!(vardct_receipt["encoding_mode"], "vardct");
+        assert_eq!(vardct_receipt["progressive"], true);
+        assert_eq!(vardct_receipt["passes"], 3);
+        assert_eq!(vardct_receipt["read_cache_frames"], 6);
+        assert_eq!(vardct_receipt["requested_read_cache_frames"], 6);
+        let rc_bytes = vardct_receipt["reader_cache_memory_bytes"]
+            .as_u64()
+            .expect("reader_cache_memory_bytes reported");
+        let ret_bytes = vardct_receipt["returned_frame_memory_bytes"]
+            .as_u64()
+            .expect("returned_frame_memory_bytes reported");
+        let pw_bytes = vardct_receipt["per_worker_memory_bytes"]
+            .as_u64()
+            .expect("per_worker_memory_bytes reported");
+        assert!(rc_bytes > 0 && ret_bytes > 0 && pw_bytes > rc_bytes + ret_bytes);
+        assert_eq!(vardct_receipt["icc_limit_uncapped"], true);
+        assert_eq!(vardct_receipt["memory_admitted"], true);
+        assert_eq!(vardct_receipt["frame_count"], 4);
+        assert!(vardct_output.join("prog_0000.jxl").is_file());
+    }
+
+    #[test]
+    fn jpeg_xl_sequence_export_gui_refuses_overwrite_by_default_and_honors_toggle() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpegxl-sequence-export-gui-overwrite");
+        let source = data.path.join("jxl-overwrite-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                16,
+                12,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..4u16 {
+                let mut sample = Vec::with_capacity(16 * 12 * 8);
+                for idx in 0..(16 * 12) {
+                    let v = (idx as u16).wrapping_mul(173).wrapping_add(frame * 900);
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&v.to_be_bytes());
+                    sample.extend_from_slice(&(v ^ 0x3333).to_be_bytes());
+                    sample.extend_from_slice(&(v.wrapping_add(41)).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        app.draw(&mut canvas);
+
+        // Page 3 (index 2) exposes the overwrite toggle defaulting to false.
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "JPEG XL sequence export panel must expose op:toggle:overwrite on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // Later-frame collision in a pre-populated directory is refused in preflight
+        // before writing earlier frames.
+        let output = data.path.join("out-overwrite");
+        std::fs::create_dir_all(&output).unwrap();
+        let sentinel = b"gui-sentinel-frame-2\n";
+        std::fs::write(output.join("shot_0002.jxl"), sentinel).unwrap();
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:name").unwrap();
+        app.input("shot_%04d");
+
+        let default_payload = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &default_payload)
+            .expect_err("default overwrite=false must refuse existing frame");
+        assert!(
+            err.contains("jpeg_xl_sequence_export") && err.contains("overwrite"),
+            "refusal must be scoped and explain overwrite policy: {err}"
+        );
+        assert_eq!(
+            std::fs::read(output.join("shot_0002.jxl")).unwrap(),
+            sentinel,
+            "refused GUI export must keep existing sentinel intact"
+        );
+        assert!(
+            !output.join("shot_0000.jxl").exists() && !output.join("shot_0001.jxl").exists(),
+            "preflight refusal must not write earlier frames"
+        );
+
+        // Toggling overwrite on replaces the sentinel and writes all 4 valid frames.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        let overwrite_payload = app.operation.payload().unwrap();
+        let overwrite_json: serde_json::Value = serde_json::from_str(&overwrite_payload).unwrap();
+        assert_eq!(overwrite_json["overwrite"], serde_json::json!(true));
+        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &overwrite_payload)
+            .expect("explicit overwrite=true succeeds through GUI");
+        assert_eq!(receipt["overwrite"], true);
+        assert_eq!(receipt["frame_count"], 4);
+        let replaced = std::fs::read(output.join("shot_0002.jxl")).unwrap();
+        assert_ne!(replaced.as_slice(), sentinel);
+        assert_eq!(&replaced[..2], &[0xFF, 0x0A]);
+
+        // Toggling overwrite back off refuses replacing the newly written files.
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(!app.operation.effective_bool("overwrite"));
+        let off_payload = app.operation.payload().unwrap();
+        let err_off = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &off_payload)
+            .expect_err("toggling overwrite off must refuse overwriting again");
+        assert!(err_off.contains("overwrite"), "{err_off}");
+
+        // Persisted setting `jpeg_xl_sequence_export.overwrite = true` flows into the panel default.
+        std::fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"jpeg_xl_sequence_export.overwrite":true}}"#,
+        )
+        .unwrap();
+        app.action("op:kind:jpeg_xl_sequence_export").unwrap();
+        assert!(
+            app.operation.effective_bool("overwrite"),
+            "saved jpeg_xl_sequence_export.overwrite=true must populate the panel default"
+        );
+    }
+
+    #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
@@ -36392,6 +36807,198 @@ mod operation_tests {
         assert_eq!(recovered["frames"], 4);
         assert_eq!(recovered["audio_bitrate_kbps"], 64);
         assert_eq!(recovered["shear_sample_rows"], 48);
+    }
+
+    #[test]
+    fn hdr_metadata_gui_wires_the_controls_and_copies_the_signalling() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("hdr-metadata-gui");
+        let source = data.path.join("hdr-source.mp4");
+        {
+            // A real movie whose sample entry carries the signalling of a
+            // high dynamic range picture, written with the bytes of the
+            // standard.
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                32,
+                16,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_video_codec(*b"avc1", *b"avcC", Vec::new());
+            let mut mdcv = vec![0u8; 24];
+            mdcv[16..20].copy_from_slice(&10_000_000u32.to_be_bytes());
+            mdcv[20..24].copy_from_slice(&50u32.to_be_bytes());
+            writer.set_hdr_boxes(vec![
+                (
+                    *b"colr",
+                    vec![b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09, 0x00],
+                ),
+                (*b"mdcv", mdcv),
+                (*b"clli", vec![0x03, 0xe8, 0x01, 0x90]),
+            ]);
+            for _ in 0..2 {
+                let mut sample = Vec::new();
+                sample.extend_from_slice(&4u32.to_be_bytes());
+                sample.extend_from_slice(&[0x65, 0x88, 0x84, 0x00]);
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:hdr_metadata").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel exposes the operation's controls, and the action is
+        // fixed to the copy that keeps the signalling.
+        assert_eq!(app.operation.action, "preserve");
+        for action in ["op:field:source", "op:field:output", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:mode:")),
+            "the mode choice is exposed"
+        );
+
+        let output = data.path.join("hdr-copy.mp4");
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the high dynamic range response");
+        assert_eq!(response["operation"], "hdr_metadata");
+        assert_eq!(response["high_dynamic_range"], true);
+        assert_eq!(response["boxes"], json!(["colr", "mdcv", "clli"]));
+
+        // The copy carries the signalling into the file.
+        let tracks = crate::media_pipeline::mp4::read_tracks(&output).unwrap();
+        let video = tracks.iter().find(|track| track.is_video()).unwrap();
+        assert!(
+            video
+                .hdr_boxes
+                .iter()
+                .any(|(code, _)| code == b"colr"),
+            "the copy carries the colour description"
+        );
+
+        // The details render as a receipt, never as raw JSON, and scale
+        // mastering display luminance from 0.0001 cd/m² units while showing
+        // both minimum and maximum.
+        let (lines, label) = operation_result_lines("hdr_metadata", Some(response), "")
+            .expect("the high dynamic range details format");
+        assert_eq!(label, "HDR metadata");
+        assert!(lines[0].contains("High dynamic range"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("mastered 0.005–1000 cd/m²")),
+            "expected scaled mastering min–max luminance in {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("10000000")),
+            "raw 0.0001 cd/m² mastering code must not be displayed unscaled: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn hdr_metadata_gui_formats_scaled_mastering_luminance_range() {
+        let response = json!({
+            "high_dynamic_range": true,
+            "mode": "preserve",
+            "signalling": {
+                "colour": {
+                    "transfer_name": "smpte2084",
+                    "primaries_name": "bt2020"
+                },
+                "content_light": {
+                    "max_content_light_level": 1000
+                },
+                "mastering_display": {
+                    "max_luminance": 10_000_000,
+                    "min_luminance": 50
+                }
+            },
+            "boxes": ["colr", "mdcv", "clli"]
+        });
+        let lines = format_hdr_metadata_lines(&response);
+        assert!(
+            lines.iter().any(|l| l.contains("mastered 0.005–1000 cd/m²")),
+            "expected scaled min–max cd/m² in {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("10000000")),
+            "raw max code must never appear unscaled: {lines:?}"
+        );
+
+        let high_range = json!({
+            "high_dynamic_range": true,
+            "mode": "strict",
+            "signalling": {
+                "mastering_display": {
+                    "max_luminance": 40_000_000,
+                    "min_luminance": 1
+                }
+            }
+        });
+        let high_lines = format_hdr_metadata_lines(&high_range);
+        assert!(
+            high_lines
+                .iter()
+                .any(|l| l.contains("mastered 0.0001–4000 cd/m²")),
+            "expected 0.0001–4000 cd/m² in {high_lines:?}"
+        );
+    }
+
+    #[test]
+    fn hdr_metadata_gui_formats_bt2020_sdr_as_standard_dynamic_range() {
+        let response = json!({
+            "high_dynamic_range": false,
+            "mode": "preserve",
+            "signalling": {
+                "high_dynamic_range": false,
+                "colour": {
+                    "primaries": 9,
+                    "primaries_name": "bt2020",
+                    "transfer": 14,
+                    "transfer_name": "bt2020-10",
+                    "matrix": 9,
+                    "matrix_name": "bt2020nc"
+                }
+            },
+            "boxes": ["colr"],
+            "carried": ["colr"]
+        });
+        let lines = format_hdr_metadata_lines(&response);
+        assert!(
+            lines[0].contains("Standard dynamic range"),
+            "BT.2020 SDR 9/14/9 must render as Standard dynamic range: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("transfer bt2020-10") && l.contains("primaries bt2020")),
+            "expected bt2020-10 transfer and bt2020 primaries in {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l == "Carried: colr"),
+            "expected Carried: colr in {lines:?}"
+        );
     }
 
     #[test]
