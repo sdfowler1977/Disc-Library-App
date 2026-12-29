@@ -871,29 +871,10 @@ where
 // Incremental premultiplied-alpha separable Gaussian blur
 // ---------------------------------------------------------------------------
 
-/// Build strictly increasing blur radii from `0.0` to `max_blur`.
-fn blur_radius_schedule(max_blur: f64) -> Vec<f64> {
-    if !max_blur.is_finite() || max_blur <= 1e-6 {
-        return vec![0.0];
-    }
-    let mut radii = vec![0.0];
-    let mut r = 1.0f64.min(max_blur);
-    while r < max_blur - 1e-6 {
-        radii.push(r);
-        let next = (r * 1.35).max(r + 1.0);
-        if !next.is_finite() || max_blur - next < 0.35 * (next - r) {
-            break;
-        }
-        r = next;
-    }
-    radii.push(max_blur);
-    radii
-}
-
 /// Build strictly increasing blur radii tailored to a `width x height` frame,
-/// avoiding thousands of redundant intermediate levels above the asymptotic
-/// clamped-blur convergence scale while preserving all finite `max_blur` values
-/// with no artificial cap.
+/// skipping empty lower brackets and redundant intermediate levels above the
+/// asymptotic clamped-blur convergence scale while preserving all finite
+/// `max_blur` values with no artificial cap.
 fn blur_radius_schedule_for_frame(
     max_blur: f64,
     width: usize,
@@ -903,35 +884,35 @@ fn blur_radius_schedule_for_frame(
     if !max_blur.is_finite() || max_blur <= 1e-6 {
         return vec![0.0];
     }
-    let max_dim = width.max(height).max(1) as f64;
-    // Above `1e6 * max_dim`, the clamped box blur differs from the infinite-radius
-    // limit by at most `0.5e-6` per pass (< 0.04 of a 16-bit code value).
-    let r_sat = max_dim * 1_000_000.0;
-    if max_blur <= r_sat {
-        return blur_radius_schedule(max_blur);
-    }
     let Some(min_r) = min_local_r else {
         return vec![0.0];
     };
-    if min_r >= r_sat {
+    let max_dim = width.max(height).max(1) as f64;
+    // Above `65536 * max_dim`, the clamped box blur differs from the
+    // infinite-radius limit by at most `7.6e-6` per pass (< 0.5 of a 16-bit LSB).
+    let r_sat = max_dim * 65_536.0;
+    let ladder_cap = max_blur.min(r_sat);
+    if min_r >= ladder_cap && max_blur > r_sat {
         return vec![0.0, r_sat, max_blur];
     }
     let mut radii = vec![0.0];
     let mut r = if min_r > 1.35 {
-        (min_r / 1.35).min(r_sat)
+        (min_r / 1.35).min(ladder_cap)
     } else {
-        1.0f64.min(r_sat)
+        1.0f64.min(ladder_cap)
     };
-    while r < r_sat - 1e-6 {
+    while r < ladder_cap - 1e-6 {
         radii.push(r);
         let next = (r * 1.35).max(r + 1.0);
-        if !next.is_finite() || r_sat - next < 0.35 * (next - r) {
+        if !next.is_finite() || ladder_cap - next < 0.35 * (next - r) {
             break;
         }
         r = next;
     }
-    radii.push(r_sat);
-    radii.push(max_blur);
+    radii.push(ladder_cap);
+    if max_blur > ladder_cap {
+        radii.push(max_blur);
+    }
     radii
 }
 
@@ -2394,7 +2375,12 @@ mod tests {
             let rep1 = process_bytes(&mut out_w1, w, h, &params, false, 1, &policy).unwrap();
             let rep4 = process_bytes(&mut out_w4, w, h, &params, false, 4, &policy).unwrap();
             assert!(
-                started.elapsed().as_secs() < 5,
+                rep1.blur_levels <= 32,
+                "max_blur={max_blur:e} generated too many blur levels: {}",
+                rep1.blur_levels
+            );
+            assert!(
+                started.elapsed().as_secs() < 30,
                 "max_blur={max_blur:e} took too long: {:?}",
                 started.elapsed()
             );

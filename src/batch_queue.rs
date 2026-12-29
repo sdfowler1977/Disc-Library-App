@@ -66,6 +66,16 @@ fn ms_of(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+/// Make `path` absolute against the current directory when it is relative,
+/// so a relinked origin survives a change of working directory.
+fn absolute_path(path: &Path) -> R<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("Cannot read current directory: {e}"))?;
+    Ok(cwd.join(path))
+}
+
 /// A counter that keeps every temporary name unique inside the process.
 ///
 /// The clock only has millisecond resolution, so two writes in the same
@@ -1101,6 +1111,75 @@ impl BatchQueue {
             return Err(format!("Item {id:?} is not held"));
         }
         item.phase = Phase::Queued;
+        self.checkpoint()
+    }
+
+    /// Point a file-backed item at a replacement file. The item keeps its
+    /// queue position, its priority, and every other setting: only the
+    /// origin path changes. A disc-backed item has no file to relink.
+    pub fn relink(&mut self, id: &str, replacement: &Path) -> R<()> {
+        let absolute = absolute_path(replacement)?;
+        if !absolute.is_file() {
+            return Err(format!("Replacement {} is not a file", absolute.display()));
+        }
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match &mut item.origin {
+            Origin::File { path } => *path = absolute,
+            Origin::Disc { .. } => {
+                return Err(format!("Item {id:?} does not read from a file"));
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Return an item to the dispatch pool: a held or waiting item is
+    /// released, and a failed item receives a fresh attempt budget. A queued
+    /// item is already in the pool; a running or completed item cannot be
+    /// rearmed.
+    pub fn rearm(&mut self, id: &str) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match item.phase {
+            Phase::Queued => {}
+            Phase::Held | Phase::Waiting => {
+                item.phase = Phase::Queued;
+                item.retry_after_ms = None;
+            }
+            Phase::Failed => {
+                item.phase = Phase::Queued;
+                item.attempts = 0;
+                item.retry_after_ms = None;
+                item.last_error = String::new();
+            }
+            Phase::Running | Phase::Done => {
+                return Err(format!("Item {id:?} cannot be rearmed while {:?}", item.phase));
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Park an item out of the dispatch pool until it is released or
+    /// rearmed. A running or completed item cannot be skipped.
+    pub fn skip(&mut self, id: &str) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match item.phase {
+            Phase::Queued | Phase::Waiting | Phase::Failed => {
+                item.phase = Phase::Held;
+                item.retry_after_ms = None;
+            }
+            Phase::Held => {}
+            Phase::Running | Phase::Done => {
+                return Err(format!("Item {id:?} cannot be skipped while {:?}", item.phase));
+            }
+        }
         self.checkpoint()
     }
 
