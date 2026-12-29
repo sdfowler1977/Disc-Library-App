@@ -1504,6 +1504,7 @@ fn r16_memory_budget_uses_live_os_budget_bounds_surfaces_and_releases_on_drop() 
         return;
     }
 
+    let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
     let previous_budget = memory_budget::shared_config();
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut enc = RealH264Encoder::new(128, 64, 30, 800);
@@ -1588,6 +1589,7 @@ fn mid_stream_budget_breach_is_not_ignored_and_releases_hardware_session() {
         return;
     }
 
+    let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
     let previous_budget = memory_budget::shared_config();
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut enc = RealH264Encoder::new(160, 96, 30, 900);
@@ -2791,6 +2793,7 @@ fn live_d3d11va_decodes_real_material_with_hardware_receipt_and_sw_parity() {
         return;
     }
 
+    let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
     let previous_budget = memory_budget::shared_config();
     memory_budget::apply_shared_config(BudgetConfig {
         mode: ResourceMode::Standard,
