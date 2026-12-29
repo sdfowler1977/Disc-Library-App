@@ -28,6 +28,9 @@ pub enum ProResProfile {
     ProRes4444Xq,
 }
 
+/// Neutral SMPTE RDD 36 profile alias.
+pub type Rdd36Profile = ProResProfile;
+
 const QMAT_PROXY: [u8; 64] = [
     4,  7,  9, 11, 13, 14, 15, 63,
     7,  7, 11, 12, 14, 15, 63, 63,
@@ -590,6 +593,9 @@ pub struct ProResEncoder {
     dct_cos: [[f64; 8]; 8],
     last_frame_bytes: Option<Vec<u8>>,
 }
+
+/// Neutral SMPTE RDD 36 10-bit 4:2:2 intraframe mezzanine encoder alias.
+pub type Rdd36Encoder = ProResEncoder;
 
 impl ProResEncoder {
     pub fn new(width: usize, height: usize, profile: ProResProfile) -> Self {
@@ -1225,6 +1231,14 @@ pub fn decode_frame_rgba16_with_color(
 /// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame into an RGB view (and 16-bit RGBA).
 pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame16> {
     decode_frame_rgba16(data)
+}
+
+/// Neutral alias for a decoded SMPTE RDD 36 frame.
+pub type DecodedRdd36Frame = DecodedProResFrame;
+
+/// Neutral alias for decoding a complete SMPTE RDD 36 `icpf` intraframe.
+pub fn decode_rdd36_frame(frame: &[u8]) -> R<DecodedRdd36Frame> {
+    decode_prores_frame(frame)
 }
 
 /// Decode a complete SMPTE RDD 36 `icpf` 4:2:2 (10-bit) or 4:4:4 / 4:4:4:4

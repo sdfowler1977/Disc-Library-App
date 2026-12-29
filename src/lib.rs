@@ -155,6 +155,8 @@ pub mod media_pipeline {
     pub mod profile;
     #[path = "prores.rs"]
     pub mod prores;
+    /// Neutral SMPTE RDD 36 10-bit intraframe codec module alias.
+    pub use prores as rdd36;
     #[path = "ps.rs"]
     pub mod ps;
     #[path = "quality.rs"]

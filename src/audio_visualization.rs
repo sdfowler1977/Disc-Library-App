@@ -9,7 +9,7 @@ use crate::{
         self,
         h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
         mp4::{self, AudioTrackSpec, Mp4Writer, PcmDepth},
-        prores::{ProResEncoder, ProResProfile},
+        rdd36::{Rdd36Encoder, Rdd36Profile},
         MediaTags,
     },
     scene_transitions::Picture,
@@ -729,8 +729,8 @@ impl Options {
         {
             return Err("Choose a .mp4 or .mov filename matching the movie container".into());
         }
-        if self.codec == "prores" && ext != "mov" {
-            return Err("Choose a .mov file for 10-bit ProRes".into());
+        if self.codec == "rdd36" && ext != "mov" {
+            return Err("Choose a .mov file for 10-bit RDD 36 encoding".into());
         }
         Ok(ext == "mov" && self.codec != "h264")
     }
@@ -775,7 +775,7 @@ impl Drop for PartialMovie {
 
 enum Encoder {
     Avc(Box<RealH264Encoder>),
-    Intra(ProResEncoder),
+    Intra(Rdd36Encoder),
 }
 
 /// The sample at which picture `index` begins on the source audio clock.
@@ -967,7 +967,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     let width = w as usize;
     let height = h as usize;
     let mut encoder = if high {
-        let enc = ProResEncoder::new(width, height, ProResProfile::Hq);
+        let enc = Rdd36Encoder::new(width, height, Rdd36Profile::Hq);
         writer.set_video_codec(enc.fourcc(), [0; 4], Vec::new());
         Encoder::Intra(enc)
     } else {
@@ -1085,7 +1085,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     Ok(json!({
         "output":output,"source":source,"frames":frames,"width":w,"height":h,
         "fps":opt.fps,"denominator":opt.denominator,"duration_ms":opt.ticks(frames,1000),
-        "codec":if high {"prores"} else {"h264"},"bit_depth":if high {10} else {8},
+        "codec":if high {"rdd36"} else {"h264"},"bit_depth":if high {10} else {8},
         "container":container,"sample_rate":rate,"channels":ch,
         "audio_samples":total,"audio_track":audio_codec,
         "fft_size":opt.fft_size,"frequency_scale":opt.frequency_scale,"colors":opt.colors,
@@ -1233,5 +1233,30 @@ mod tests {
                 "sample {sample:?} must stay Float32"
             );
         }
+    }
+
+    #[test]
+    fn codec_options_use_neutral_rdd36_and_preserve_mov_capability() {
+        let mut opt = test_options();
+        opt.codec = "rdd36".into();
+        assert_eq!(opt.format(Path::new("out.mov")).unwrap(), true);
+        let err = opt.format(Path::new("out.mp4")).unwrap_err();
+        assert_eq!(err, "Choose a .mov file for 10-bit RDD 36 encoding");
+
+        opt.codec = "auto".into();
+        assert_eq!(opt.format(Path::new("out.mov")).unwrap(), true);
+        assert_eq!(opt.format(Path::new("out.mp4")).unwrap(), false);
+
+        opt.codec = "h264".into();
+        assert_eq!(opt.format(Path::new("out.mov")).unwrap(), false);
+        assert_eq!(opt.format(Path::new("out.mp4")).unwrap(), false);
+
+        let mut valid = Map::new();
+        valid.insert("codec".into(), json!("rdd36"));
+        assert!(validate_options(&valid).is_ok());
+
+        let mut rejected = Map::new();
+        rejected.insert("codec".into(), json!("unknown_codec"));
+        assert!(validate_options(&rejected).is_err());
     }
 }

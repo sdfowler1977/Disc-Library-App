@@ -2,7 +2,7 @@
 //! history or reports, then decode their actual visualization output files.
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
-use disc_library::media_pipeline::{h264::BaselineH264Decoder, mp4};
+use disc_library::media_pipeline::{h264::BaselineH264Decoder, mp4, rdd36};
 use movie_rpc::*;
 use serde_json::{json, Value};
 use std::{
@@ -252,7 +252,7 @@ fn rpc_publishes_the_tool_and_refusals_leave_no_partials() {
     );
     assert_eq!(
         schema["properties"]["codec"]["enum"],
-        json!(["auto", "h264", "prores"])
+        json!(["auto", "h264", "rdd36"])
     );
     assert_eq!(
         schema["properties"]["container"]["enum"],
@@ -504,7 +504,7 @@ fn float32_soundtrack_survives_bitwise_in_mp4_and_mov() {
     let source = dir.join("float32.wav");
     let expected = stereo_float32_wave(&source, rate, frames);
 
-    for (filename, expected_codec) in [("out.mp4", "h264"), ("out.mov", "prores")] {
+    for (filename, expected_codec) in [("out.mp4", "h264"), ("out.mov", "rdd36")] {
         let output = dir.join(filename);
         let request = json!({
             "source": source,
@@ -563,7 +563,7 @@ fn float64_soundtrack_survives_bitwise_in_mp4_mov_and_reingest() {
     );
 
     let mut mp4_out = None;
-    for (filename, expected_codec) in [("out.mp4", "h264"), ("out.mov", "prores")] {
+    for (filename, expected_codec) in [("out.mp4", "h264"), ("out.mov", "rdd36")] {
         let output = dir.join(filename);
         let request = json!({
             "source": source,
@@ -691,4 +691,137 @@ fn high_frame_rate_above_240_fps_works_via_settings_and_explicit_request() {
     let video = tracks.iter().find(|t| t.is_video()).unwrap();
     assert_eq!(video.timescale, 480);
     assert_eq!(video.sizes.len(), 24);
+}
+
+#[test]
+fn neutral_rdd36_codec_encodes_decodes_and_widget_digest_verifies() {
+    use sha2::{Digest, Sha256};
+
+    // 1. Merged operations widget parses, verifies canonical content_digest,
+    //    exposes neutral `rdd36` codec choice, and preserves master controls.
+    let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let mut widget: Value = serde_json::from_str(raw).expect("operations widget parses");
+    let declared = widget["content_digest"]
+        .as_str()
+        .expect("content_digest present")
+        .to_owned();
+    widget.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&widget).expect("canonical widget JSON");
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+
+    let controls = widget["controls"].as_object().expect("controls object");
+    for required in [
+        "audio_visualization",
+        "beat_analysis",
+        "adaptive_stream_export",
+        "conversion_profiles",
+    ] {
+        assert!(controls.contains_key(required), "missing control {required}");
+    }
+    let av_fields: Vec<&str> = controls["audio_visualization"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        av_fields.contains(&"codec:choice:auto|h264|rdd36"),
+        "{av_fields:?}"
+    );
+    assert!(
+        av_fields
+            .iter()
+            .all(|f| !f.to_ascii_lowercase().contains("prores")),
+        "vendor codec token leaked into audio_visualization widget fields: {av_fields:?}"
+    );
+
+    // 2. Settings registry exposes neutral `rdd36` choice with no vendor token.
+    let stage = Stage::new("rdd36");
+    let dir = &stage.0;
+    let desc = stage.cli(&["--settings-describe"]);
+    let codec_row = desc
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "audio_visualization.codec")
+        .expect("audio_visualization.codec setting");
+    let row_text = codec_row.to_string().to_ascii_lowercase();
+    assert!(!row_text.contains("prores"), "{codec_row}");
+
+    stage.cli(&["--settings-set", "audio_visualization.codec=rdd36"]);
+    let got_codec = stage.cli(&["--settings-get", "audio_visualization.codec"]);
+    assert_eq!(got_codec["value"], json!("rdd36"), "{got_codec}");
+    let rejected_setting = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", dir)
+        .args(["--settings-set", "audio_visualization.codec=prores"])
+        .output()
+        .unwrap();
+    assert!(
+        !rejected_setting.status.success(),
+        "vendor codec setting value must be rejected"
+    );
+    stage.cli(&["--settings-set", "audio_visualization.codec=auto"]);
+
+    // 3. Explicit `rdd36` encodes a real 10-bit 4:2:2 intraframe MOV that decodes cleanly.
+    let tone = dir.join("tone.wav");
+    stereo_tone(&tone, 44_100, 4_410);
+    let mov_out = dir.join("vis_rdd36.mov");
+    let req = json!({
+        "source": tone,
+        "output": mov_out,
+        "width": 64,
+        "height": 48,
+        "fps": 10,
+        "codec": "rdd36",
+        "container": "mov",
+    });
+    let receipt = stage.cli(&["--audio-visualization", &req.to_string()]);
+    assert_eq!(receipt["codec"], "rdd36", "{receipt}");
+    assert_eq!(receipt["bit_depth"], 10, "{receipt}");
+    assert_eq!(receipt["container"], "mov", "{receipt}");
+    assert!(!receipt.to_string().to_ascii_lowercase().contains("prores"));
+
+    let tracks = mp4::read_tracks(&mov_out).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "apch");
+    assert_eq!((video.width, video.height), (64, 48));
+    assert_eq!(video.sizes.len(), 1);
+    let mut file = fs::File::open(&mov_out).unwrap();
+    let sample0 = mp4::read_sample(&mut file, video, 0).unwrap();
+    let decoded = rdd36::decode_rdd36_frame(&sample0).expect("decode 10-bit RDD 36 frame");
+    assert_eq!((decoded.width, decoded.height), (64, 48));
+    let luma_peak = decoded.y10.iter().copied().max().unwrap();
+    assert!(luma_peak > 200, "decoded RDD 36 frame is blank: {luma_peak}");
+
+    // 4. `rdd36` into `.mp4` is refused with a neutral message, and vendor token is rejected.
+    for (filename, codec_value) in [("bad_container.mp4", "rdd36"), ("bad_vendor.mov", "prores")] {
+        let out = dir.join(filename);
+        let bad = json!({
+            "source": tone,
+            "output": out,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+            "codec": codec_value,
+        });
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", dir)
+            .args(["--audio-visualization", &bad.to_string()])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{bad}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!stderr.is_empty(), "{bad}");
+        if codec_value == "rdd36" {
+            assert!(
+                !stderr.to_ascii_lowercase().contains("prores"),
+                "error leaked vendor name: {stderr}"
+            );
+        }
+        assert!(!out.exists());
+    }
+    assert!(fs::read_dir(dir)
+        .unwrap()
+        .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
 }

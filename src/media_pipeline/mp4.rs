@@ -2812,7 +2812,7 @@ pub fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<Ac
 
 /// Read the Nero chapter markers (`moov/udta/chpl`) of an existing MP4 file.
 pub fn read_chapters(path: &Path) -> R<Vec<MarkerSpan>> {
-    let yolo = disc_library::memory_budget::shared_config().mode.is_yolo();
+    let yolo = disc_library::memory_budget::effective_config().mode.is_yolo();
     let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
     let Some(udta) = find_box(&moov_data, b"udta") else {
         return Ok(Vec::new());

@@ -350,7 +350,7 @@ pub fn properties() -> Value {
         "multipass":{"type":["string","null"],"enum":["full_res","quarter_res","two_pass",null]},
         "scene_threshold":{"type":["integer","null"],"minimum":1,"maximum":255}
     });
-    let mut top = json!({
+    let mut document = json!({
         "input":{"type":["object","string"]},
         "action":{"type":"string","enum":["list","save","load","validate","apply","export"]},
         "profile":{"type":"string"},"name":{"type":"string"},
@@ -360,14 +360,59 @@ pub fn properties() -> Value {
         "workers":{"type":["integer","null"],"minimum":0},
         "overrides":{"type":"object","additionalProperties":false,"properties":fields.clone()}
     });
-    // The Operations panel publishes the override fields at the top level of
-    // its form and nests them before sending; the request table accepts the
-    // same fields in either shape, so a flat client cannot declare a field
-    // the engine would then reject.
-    top.as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-    top
+    // The operations GUI names these controls flat and the payload nests them
+    // under `overrides`. Publish both forms so a flat control name is a
+    // genuine request field; the engine hoists flat keys back into the nested
+    // form before it parses.
+    for (key, schema) in fields.as_object().expect("the override fields are an object") {
+        document[key.clone()] = schema.clone();
+    }
+    document
+}
+
+/// The override control names the engine accepts both flat at the request
+/// root and nested under `overrides`. Derived from the published schema so
+/// the two forms can never drift apart.
+fn flat_override_keys() -> Vec<String> {
+    properties()["overrides"]["properties"]
+        .as_object()
+        .expect("the override fields are an object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Moves flat override control names into the nested `overrides` object so a
+/// published flat field reaches the engine the same way the GUI payload
+/// does. A nested value for the same key wins, and `"auto"` or blank choice
+/// values keep the profile's own setting just like the Operations panel.
+fn hoist_flat_overrides(value: &mut Value) {
+    let Some(root) = value.as_object_mut() else {
+        return;
+    };
+    let mut nested = match root.get("overrides") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+    let mut moved = false;
+    for key in flat_override_keys() {
+        if let Some(flat) = root.remove(&key) {
+            if matches!(
+                key.as_str(),
+                "codec" | "container" | "rate_control" | "multipass" | "audio_codec"
+            ) && flat
+                .as_str()
+                .is_some_and(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("auto"))
+            {
+                continue;
+            }
+            moved = true;
+            nested.entry(key).or_insert(flat);
+        }
+    }
+    if moved {
+        root.insert("overrides".into(), Value::Object(nested));
+    }
 }
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     if values.is_empty() {
@@ -442,63 +487,11 @@ pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize)
         .min(item_count)
 }
 
-/// The fields the Operations panel publishes beside the action and nests
-/// inside `overrides` before sending. A flat request carries them at the top
-/// level; the engine nests them here so both shapes reach the same profile.
-const OVERRIDE_FIELDS: &[&str] = &[
-    "codec",
-    "container",
-    "rate_control",
-    "target_kbps",
-    "max_kbps",
-    "quantizer",
-    "keyframe_interval",
-    "cfr",
-    "drop_frame",
-    "detect_scenes",
-    "sidecars",
-    "audio_offset_ms",
-    "drift_ppm",
-    "stems",
-    "audio_codec",
-    "audio_bit_depth",
-    "audio_bitrate_kbps",
-    "audio_sample_rate",
-    "buffer_size_kbps",
-    "multipass",
-    "scene_threshold",
-];
-
 pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
-    let mut flat = value
-        .as_object()
-        .cloned()
-        .ok_or("Expected a conversion profiles request")?;
-    let mut overrides = flat
-        .remove("overrides")
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-    for key in OVERRIDE_FIELDS {
-        let Some(val) = flat.remove(*key) else {
-            continue;
-        };
-        // "auto" keeps the profile's own value; the panel skips it the same way.
-        if matches!(
-            *key,
-            "codec" | "container" | "rate_control" | "multipass" | "audio_codec"
-        ) && val
-            .as_str()
-            .is_some_and(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("auto"))
-        {
-            continue;
-        }
-        overrides.insert((*key).into(), val);
-    }
-    if !overrides.is_empty() {
-        flat.insert("overrides".into(), Value::Object(overrides));
-    }
+    let mut request = value.clone();
+    hoist_flat_overrides(&mut request);
     let req: Request =
-        serde_json::from_value(Value::Object(flat)).map_err(|e| format!("Conversion profiles: {e}"))?;
+        serde_json::from_value(request).map_err(|e| format!("Conversion profiles: {e}"))?;
     let action = req.action.as_str();
     if [&req.source, &req.output, &req.reference]
         .into_iter()
@@ -1052,5 +1045,47 @@ mod tests {
         )
         .unwrap();
         let _ = crate::engine_cli::sync_memory_budget_settings();
+    }
+
+    #[test]
+    fn flat_override_hoisting_preserves_nested_precedence_and_skips_auto() {
+        let mut req = json!({
+            "action": "validate",
+            "profile": "share",
+            "codec": "auto",
+            "container": "",
+            "quantizer": 20,
+            "target_kbps": 8000,
+            "overrides": {
+                "target_kbps": 12000
+            }
+        });
+        hoist_flat_overrides(&mut req);
+        assert!(req.get("codec").is_none());
+        assert!(req.get("container").is_none());
+        assert!(req.get("quantizer").is_none());
+        assert!(req.get("target_kbps").is_none());
+        let overrides = req["overrides"].as_object().expect("hoisted overrides");
+        assert!(overrides.get("codec").is_none());
+        assert!(overrides.get("container").is_none());
+        assert_eq!(overrides["quantizer"], json!(20));
+        // Nested override takes precedence over flat override for the same key.
+        assert_eq!(overrides["target_kbps"], json!(12000));
+
+        // End-to-end validate succeeds with flat "auto" choices and hoisted numeric overrides.
+        let validated = operation(
+            &json!({
+                "action": "validate",
+                "profile": "share",
+                "codec": "auto",
+                "quantizer": 20,
+                "overrides": { "target_kbps": 12000 }
+            }),
+            |_, _| Ok(()),
+        )
+        .expect("validate with flat and nested overrides");
+        assert_eq!(validated["profile"]["codec"], json!("h264"));
+        assert_eq!(validated["profile"]["quantizer"], json!(20));
+        assert_eq!(validated["profile"]["target_kbps"], json!(12000));
     }
 }
