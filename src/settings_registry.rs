@@ -6133,6 +6133,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",
     ),
+    (
+        "halftone_print",
+        "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
@@ -6225,6 +6230,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "bmp_sequence",
         "Bitmap image sequence export (source, timeline, sources, output, bit_depth, row_order, alpha, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers)",
         r#"{"bit_depth":24,"row_order":"bottom_up","alpha":"source","prefix":"frame","start_number":1,"digits":4,"overwrite":false}"#,
+    ),
+    (
+        "psd_sequence",
+        "Layered document image sequence export and import (source, timeline, sources, output, compression, color_mode, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, read_cache_frames, queue_depth, codec, bitrate_kbps)",
+        r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
     ),
     (
         "keyframe_motion",
@@ -7747,6 +7757,80 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
+    entries.push(descriptor(
+        "psd_sequence.compression", "Way the picture of a written document is stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["raw", "rle", "zip", "zip_prediction"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.color_mode", "Colour mode of a written document", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["bitmap", "grayscale", "indexed", "rgb", "cmyk", "multichannel", "duotone", "lab"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.alpha", "Where the transparency of a written picture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.bit_depth", "Bits each sample of a written picture carries", ValueType::Int, Unit::None,
+        SettingValue::Int(8), Rule::IntChoice(&[1, 8, 16, 32]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.overwrite", "Whether a file this operation wrote may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.read_cache_frames", "Reader frame-cache capacity (0 = automatic per resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.queue_depth", "In-flight export frame queue depth (0 = automatic; uncapped in YOLO)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.codec", "Video encoding written by the import (lossless or h264)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("lossless".into()), Rule::Choice(&["lossless", "h264"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
+        SettingValue::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
         ("time_remap.window_radius", "Motion window radius (automatic by default)"),
@@ -8296,11 +8380,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
-    // pixel-verification window and tolerance).
+    // Hardware video decoding runtime controls (Windows D3D11VA H.264/HEVC/AV1
+    // and Linux Vulkan Video H.264/AV1 + startup pixel-verification window and
+    // tolerance).
     entries.push(descriptor(
         "hardware_decode.enabled",
-        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        "Enable hardware video decoding (Windows D3D11VA H.264/HEVC/AV1 and Vulkan Video H.264/AV1)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -8310,7 +8395,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "hardware_decode.av1_enabled",
-        "Enable Vulkan Video AV1 hardware decoding",
+        "Enable AV1 hardware decoding (Windows D3D11VA and Vulkan Video)",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
@@ -11430,7 +11515,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "vp8",
                 "prores",
                 "prores_proxy",
+                "prores_422_proxy",
                 "prores_lt",
+                "prores_422_lt",
                 "prores_422",
                 "prores_422_hq",
                 "prores_hq",

@@ -2847,7 +2847,7 @@ fn encode_movie(
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    analysis::stream_ordered_video_frames(&mut file, video, |index, frame| {
+    video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -3409,7 +3409,7 @@ pub fn preview_stream(
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
         let topology = active_topology(crate::overrides::accelerators_enabled());
-        analysis::stream_ordered_video_frames(&mut file, video, |index, picture| {
+        video_track::stream_ordered_platform_video_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
                 (picture.y, picture.u, picture.v)
