@@ -77,6 +77,12 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     _preview_lease: Option<L>,
 }
 type HalftoneFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+/// The pair the posterize preview carries: the source as it was, and the
+/// source as the effect leaves it.
+struct PosterizeFrames {
+    before: MenuFrame<crate::memory_budget::DispatchLease>,
+    after: MenuFrame<crate::memory_budget::DispatchLease>,
+}
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -112,6 +118,36 @@ fn halftone_frame_for_canvas(
         height: preview.height,
         rgba: preview.rgba,
         _preview_lease: Some(preview._lease),
+    })
+}
+fn posterize_frame_for_canvas(
+    preview: crate::posterize_effect::Preview,
+) -> Result<PosterizeFrames, String> {
+    let crate::posterize_effect::Preview {
+        width,
+        height,
+        before,
+        after,
+        _lease,
+    } = preview;
+    let count = width.checked_mul(height).ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if before.len() != bytes || after.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(PosterizeFrames {
+        before: MenuFrame {
+            width,
+            height,
+            rgba: before,
+            _preview_lease: Some(_lease),
+        },
+        after: MenuFrame {
+            width,
+            height,
+            rgba: after,
+            _preview_lease: None,
+        },
     })
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
@@ -6933,6 +6969,51 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines a posterize receipt is read as.
+fn format_posterize_effect_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("posterize") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let levels = report["levels"].as_u64().unwrap_or(0);
+    let dither = report["dither"].as_str().unwrap_or("none");
+    let strength = report["strength"].as_f64().unwrap_or(1.0);
+    push_wrapped(
+        &mut lines,
+        format!("Posterize  ·  {levels} levels  ·  {dither}  ·  strength {strength:.2}"),
+    );
+    let frames = report["frames"].as_u64().unwrap_or(0);
+    let active = report["active_frames"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Timeline  ·  {active} of {frames} frames reduced"),
+    );
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let changed = report["changed_pixels"].as_u64().unwrap_or(0);
+    let share = if pixels == 0 {
+        0.0
+    } else {
+        changed as f64 / pixels as f64
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Reduced  ·  {changed} of {pixels} pixels  ·  {:.1}%",
+            share * 100.0
+        ),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10759,6 +10840,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "posterize_effect" {
+            let lines = format_posterize_effect_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Posterize"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -11067,6 +11154,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "posterize_effect"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11624,6 +11712,12 @@ struct OperationPanel {
     halftone_preview_key: String,
     halftone_preview_pending: String,
     halftone_preview_error: String,
+    posterize_frames: Option<PosterizeFrames>,
+    posterize_view: bool,
+    posterize_preview_rx: Option<Receiver<Result<PosterizeFrames, String>>>,
+    posterize_preview_key: String,
+    posterize_preview_pending: String,
+    posterize_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11728,6 +11822,12 @@ impl Default for OperationPanel {
             halftone_preview_key: String::new(),
             halftone_preview_pending: String::new(),
             halftone_preview_error: String::new(),
+            posterize_frames: None,
+            posterize_view: false,
+            posterize_preview_rx: None,
+            posterize_preview_key: String::new(),
+            posterize_preview_pending: String::new(),
+            posterize_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -14384,6 +14484,11 @@ impl App {
         if key == "op:halftone-close" || key == "op:halftone-view" {
             self.operation.halftone_view =
                 key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:posterize-close" || key == "op:posterize-view" {
+            self.operation.posterize_view =
+                key == "op:posterize-view" && self.operation.posterize_frames.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -17160,6 +17265,71 @@ impl App {
             self.operation.halftone_frame = None;
             self.operation.halftone_view = false;
         }
+        if let Some(rx) = &self.operation.posterize_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.posterize_preview_rx = None;
+                if self.operation.posterize_preview_key == self.operation.posterize_preview_pending {
+                    match result {
+                        Ok(frames) => {
+                            self.operation.posterize_frames = Some(frames);
+                            self.operation.posterize_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.posterize_frames = None;
+                            self.operation.posterize_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.posterize_preview_key.clear();
+                }
+            }
+        }
+        // The reduction is previewed as the panel changes, so the picture
+        // before and the picture after are on show before the operation runs.
+        let request = (self.operation.kind == "posterize_effect")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.posterize_preview_pending {
+                self.operation.posterize_frames = None;
+                self.operation.posterize_view = false;
+                self.operation.posterize_preview_error.clear();
+                self.operation.posterize_preview_pending = key.clone();
+            }
+            if self.operation.posterize_preview_rx.is_none()
+                && key != self.operation.posterize_preview_key
+            {
+                self.operation.posterize_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::posterize_preview(&value)
+                        .and_then(|preview| posterize_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.posterize_preview_rx = Some(rx),
+                    Err(e) => self.operation.posterize_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.posterize_preview_pending.clear();
+            self.operation.posterize_preview_key.clear();
+            self.operation.posterize_preview_error.clear();
+            self.operation.posterize_frames = None;
+            self.operation.posterize_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -17568,6 +17738,18 @@ impl App {
                 c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.posterize_view && self.operation.kind == "posterize_effect" {
+            if let Some(frames) = &self.operation.posterize_frames {
+                c.txt(x + 24, 107, width - 200, "Posterize effect", 22, true, WHITE);
+                let half = (width - 72) / 2;
+                c.txt(x + 24, 150, half, "Before", 14, true, SOFT);
+                c.txt(x + 48 + half, 150, half, "After", 14, true, SOFT);
+                draw_color_frame(c, &frames.before, x + 24, 174, half, h - 236);
+                draw_color_frame(c, &frames.after, x + 48 + half, 174, half, h - 236);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:posterize-close", "Back", 0);
                 return;
             }
         }
@@ -19212,6 +19394,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "posterize_effect" {
+            let label = if self.operation.posterize_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.posterize_frames.is_some() { "View before + after" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.posterize_frames.is_some() { "op:posterize-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -19489,6 +19677,9 @@ impl App {
             }
             if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "posterize_effect" && !self.operation.posterize_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.posterize_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()

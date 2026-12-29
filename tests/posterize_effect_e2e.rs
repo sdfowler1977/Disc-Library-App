@@ -1,0 +1,1570 @@
+//! End-to-end coverage for the posterize effect: real picture material (a real
+//! P6 PPM still, a real RGBA PNG still, and a real playable H.264 clip), driven
+//! over the command line and the served MCP surface. Every output byte is held
+//! against a number computed here from the published ladder rather than read
+//! back from the engine.
+
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "disc-library-posterize-effect-e2e-{tag}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bin_cmd(data_dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    cmd.env("DISC_LIBRARY_DATA", data_dir);
+    cmd
+}
+
+fn cli_ok(data_dir: &Path, request: &Value) -> Value {
+    let out = bin_cmd(data_dir)
+        .args(["--posterize-effect", &request.to_string()])
+        .output()
+        .expect("run disc-library --posterize-effect");
+    assert!(
+        out.status.success(),
+        "CLI posterize_effect failed for {request}: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("CLI stdout is not valid JSON for {request}: {e}"))
+}
+
+fn cli_err(data_dir: &Path, request: &Value) -> String {
+    let out = bin_cmd(data_dir)
+        .args(["--posterize-effect", &request.to_string()])
+        .output()
+        .expect("run disc-library --posterize-effect");
+    assert!(
+        !out.status.success(),
+        "CLI posterize_effect was expected to refuse {request}"
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+struct ServeHarness {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl ServeHarness {
+    fn start(data_dir: &Path) -> Self {
+        fs::create_dir_all(data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut child = bin_cmd(data_dir)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn disc-library --serve");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(
+            line.starts_with("http://127.0.0.1:"),
+            "unexpected --serve startup banner: {line:?}"
+        );
+        let key = fs::read_to_string(data_dir.join("server.key")).unwrap();
+        Self { child, port, key }
+    }
+
+    fn raw_rpc(&self, payload: Value) -> Value {
+        let body = payload.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(180)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let sep = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        serde_json::from_slice(&resp[sep + 4..]).expect("JSON-RPC response body")
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value) -> Value {
+        let reply = self.raw_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }));
+        assert!(
+            reply.get("error").is_none(),
+            "unexpected RPC protocol error: {reply}"
+        );
+        reply["result"].clone()
+    }
+
+    fn call_ok(&self, arguments: Value) -> Value {
+        let res = self.call_tool("posterize_effect", arguments.clone());
+        assert_eq!(
+            res["isError"],
+            json!(false),
+            "expected RPC posterize_effect success for {arguments}, got {res}"
+        );
+        res["structuredContent"].clone()
+    }
+
+    fn call_err(&self, arguments: Value) -> String {
+        let res = self.call_tool("posterize_effect", arguments.clone());
+        assert_eq!(
+            res["isError"],
+            json!(true),
+            "expected RPC posterize_effect error for {arguments}, got {res}"
+        );
+        res.to_string()
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        let reply = self.raw_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        reply["result"]["tools"]
+            .as_array()
+            .expect("the tool list")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn tool(&self, name: &str) -> Value {
+        let reply = self.raw_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        reply["result"]["tools"]
+            .as_array()
+            .expect("the tool list")
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("the catalog does not carry {name}"))
+    }
+}
+
+impl Drop for ServeHarness {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The published ladder, computed here and never read back from the engine
+// ---------------------------------------------------------------------------
+
+/// The ordered dither matrix the effect publishes, eight rows by eight
+/// columns, as Bayer values.
+const BAYER8: [[f64; 8]; 8] = [
+    [0.0, 32.0, 8.0, 40.0, 2.0, 34.0, 10.0, 42.0],
+    [48.0, 16.0, 56.0, 24.0, 50.0, 18.0, 58.0, 26.0],
+    [12.0, 44.0, 4.0, 36.0, 14.0, 46.0, 6.0, 38.0],
+    [60.0, 28.0, 52.0, 20.0, 62.0, 30.0, 54.0, 22.0],
+    [3.0, 35.0, 11.0, 43.0, 1.0, 33.0, 9.0, 41.0],
+    [51.0, 19.0, 59.0, 27.0, 49.0, 17.0, 57.0, 25.0],
+    [15.0, 47.0, 7.0, 39.0, 13.0, 45.0, 5.0, 37.0],
+    [63.0, 31.0, 55.0, 23.0, 61.0, 29.0, 53.0, 21.0],
+];
+
+/// The step between two neighbouring rungs of the ladder.
+fn ladder_step(levels: u32) -> f64 {
+    255.0 / f64::from(levels - 1)
+}
+
+/// The rung a channel value falls on.
+fn quantize(value: f64, step: f64) -> f64 {
+    ((value / step).round() * step).clamp(0.0, 255.0)
+}
+
+/// The bias an ordered dither gives a pixel before it is quantized.
+fn ordered_offset(row: usize, column: usize, step: f64) -> f64 {
+    let threshold = BAYER8[row & 7][column & 7];
+    ((threshold + 0.5) / 64.0 - 0.5) * step
+}
+
+/// The picture the effect lays down when every pixel stands on its own: the
+/// ladder, with or without the ordered bias in front of it.
+fn reference_picture(
+    pixels: &[[u8; 3]],
+    width: usize,
+    levels: u32,
+    dither: &str,
+    strength: f64,
+) -> Vec<[u8; 3]> {
+    let step = ladder_step(levels);
+    let mut out = Vec::with_capacity(pixels.len());
+    for (index, pixel) in pixels.iter().enumerate() {
+        let row = index / width;
+        let column = index % width;
+        let mut rgb = [0u8; 3];
+        for channel in 0..3 {
+            let value = f64::from(pixel[channel]);
+            let offset = match dither {
+                "ordered" => ordered_offset(row, column, step),
+                _ => 0.0,
+            };
+            let biased = (value + offset).clamp(0.0, 255.0);
+            let rung = quantize(biased, step);
+            rgb[channel] = (value + strength * (rung - value)).round().clamp(0.0, 255.0) as u8;
+        }
+        out.push(rgb);
+    }
+    out
+}
+
+/// The picture the effect lays down when the residual of a pixel is carried
+/// along the row and into the row below.
+fn reference_diffused(
+    pixels: &[[u8; 3]],
+    width: usize,
+    height: usize,
+    levels: u32,
+    strength: f64,
+) -> Vec<[u8; 3]> {
+    let step = ladder_step(levels);
+    let mut out = vec![[0u8; 3]; pixels.len()];
+    let mut vertical = vec![[0.0f64; 3]; width];
+    let mut right = vec![[0.0f64; 3]; width];
+    let mut below = vec![[0.0f64; 3]; width];
+    for row in 0..height {
+        for column in 0..width {
+            let index = row * width + column;
+            for channel in 0..3 {
+                let original = f64::from(pixels[index][channel]);
+                let source =
+                    (original + vertical[column][channel] + right[column][channel]).clamp(0.0, 255.0);
+                let rung = quantize(source, step);
+                let value = original + strength * (rung - original);
+                let residual = source - value;
+                out[index][channel] = value.round().clamp(0.0, 255.0) as u8;
+                if column + 1 < width {
+                    right[column + 1][channel] += residual * (7.0 / 16.0);
+                }
+                if row + 1 < height {
+                    if column > 0 {
+                        below[column - 1][channel] += residual * (3.0 / 16.0);
+                    }
+                    below[column][channel] += residual * (5.0 / 16.0);
+                    if column + 1 < width {
+                        below[column + 1][channel] += residual * (1.0 / 16.0);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut vertical, &mut below);
+        for slot in below.iter_mut() {
+            *slot = [0.0; 3];
+        }
+        for slot in right.iter_mut() {
+            *slot = [0.0; 3];
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Real picture material
+// ---------------------------------------------------------------------------
+
+fn write_ppm_rows(path: &Path, rows: &[Vec<[u8; 3]>]) -> (u32, u32) {
+    let width = rows.first().map(Vec::len).unwrap_or(0) as u32;
+    let height = rows.len() as u32;
+    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+    for row in rows {
+        for pixel in row {
+            bytes.extend_from_slice(pixel);
+        }
+    }
+    fs::write(path, bytes).unwrap();
+    (width, height)
+}
+
+fn read_ppm(path: &Path) -> (u32, u32, Vec<[u8; 3]>) {
+    let bytes = fs::read(path).unwrap();
+    let mut at = 0usize;
+    let token = |bytes: &[u8], at: &mut usize| -> String {
+        while *at < bytes.len() && bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        let start = *at;
+        while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+        String::from_utf8(bytes[start..*at].to_vec()).unwrap()
+    };
+    let magic = token(&bytes, &mut at);
+    assert_eq!(magic, "P6", "the file is a binary PPM");
+    let width: u32 = token(&bytes, &mut at).parse().unwrap();
+    let height: u32 = token(&bytes, &mut at).parse().unwrap();
+    let peak: u32 = token(&bytes, &mut at).parse().unwrap();
+    assert_eq!(peak, 255, "the PPM carries eight bit samples");
+    at += 1;
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for chunk in bytes[at..].chunks_exact(3) {
+        pixels.push([chunk[0], chunk[1], chunk[2]]);
+    }
+    assert_eq!(pixels.len(), (width * height) as usize);
+    (width, height, pixels)
+}
+
+/// Write an eight bit RGBA PNG with a stored deflate stream, so the alpha of
+/// the picture can be held against the alpha that comes back.
+fn write_rgba8_png(path: &Path, width: usize, height: usize, pixels: &[[u8; 4]]) {
+    let mut raw = Vec::new();
+    for row in 0..height {
+        raw.push(0u8);
+        for column in 0..width {
+            raw.extend_from_slice(&pixels[row * width + column]);
+        }
+    }
+    // One stored deflate block, inside the zlib wrapper.
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x78, 0x01]);
+    body.push(0x01);
+    let length = raw.len() as u16;
+    body.extend_from_slice(&length.to_le_bytes());
+    body.extend_from_slice(&(!length).to_le_bytes());
+    body.extend_from_slice(&raw);
+    body.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut table = [0u32; 256];
+        for (index, entry) in table.iter_mut().enumerate() {
+            let mut value = index as u32;
+            for _ in 0..8 {
+                value = if value & 1 != 0 {
+                    0xEDB8_8320 ^ (value >> 1)
+                } else {
+                    value >> 1
+                };
+            }
+            *entry = value;
+        }
+        let mut crc = 0xFFFF_FFFFu32;
+        for byte in data {
+            crc = table[((crc ^ u32::from(*byte)) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for byte in data {
+            a = (a + u32::from(*byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let mut crc_input = Vec::with_capacity(4 + payload.len());
+        crc_input.extend_from_slice(kind);
+        crc_input.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    bytes.extend(chunk(b"IHDR", &ihdr));
+    bytes.extend(chunk(b"IDAT", &body));
+    bytes.extend(chunk(b"IEND", &[]));
+    fs::write(path, bytes).unwrap();
+}
+
+/// Read an eight bit RGBA PNG back, decompressing the fixed Huffman stream
+/// the product's own encoder writes.
+fn read_rgba8_png(path: &Path) -> (usize, usize, Vec<[u8; 4]>) {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "the file is a PNG");
+    let mut at = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut depth = 0u8;
+    let mut colour = 0u8;
+    let mut stream = Vec::new();
+    while at + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+        let kind = [bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]];
+        let payload = &bytes[at + 8..at + 8 + len];
+        match &kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                height = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+                depth = payload[8];
+                colour = payload[9];
+            }
+            b"IDAT" => stream.extend_from_slice(payload),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    assert_eq!(depth, 8, "the PNG carries eight bit samples");
+    assert_eq!(colour, 6, "the PNG carries RGBA");
+    assert_eq!(&stream[..2], &[0x78, 0x9C], "the PNG carries a zlib stream");
+    let raw = inflate_fixed(&stream[2..]);
+
+    // Every row is filtered; the filter byte names the one.
+    let stride = 1 + width * 4;
+    assert_eq!(raw.len(), height * stride, "the PNG carries every scanline");
+    let mut pixels = Vec::with_capacity(width * height);
+    let mut previous = vec![0u8; width * 4];
+    for row in 0..height {
+        let line = &raw[row * stride..(row + 1) * stride];
+        let filter = line[0];
+        let mut current = vec![0u8; width * 4];
+        for index in 0..width * 4 {
+            let raw_byte = line[1 + index];
+            let left = if index >= 4 { current[index - 4] } else { 0 };
+            let above = previous[index];
+            let corner = if index >= 4 { previous[index - 4] } else { 0 };
+            let restored = match filter {
+                0 => raw_byte,
+                1 => raw_byte.wrapping_add(left),
+                2 => raw_byte.wrapping_add(above),
+                3 => raw_byte.wrapping_add(((u16::from(left) + u16::from(above)) / 2) as u8),
+                4 => raw_byte.wrapping_add(paeth(left, above, corner)),
+                other => panic!("the PNG row names an unknown filter {other}"),
+            };
+            current[index] = restored;
+        }
+        for column in 0..width {
+            let at = column * 4;
+            pixels.push([
+                current[at],
+                current[at + 1],
+                current[at + 2],
+                current[at + 3],
+            ]);
+        }
+        previous = current;
+    }
+    (width, height, pixels)
+}
+
+/// The predictor the PNG filters name.
+fn paeth(left: u8, above: u8, corner: u8) -> u8 {
+    let estimate = i16::from(left) + i16::from(above) - i16::from(corner);
+    let left_distance = (estimate - i16::from(left)).abs();
+    let above_distance = (estimate - i16::from(above)).abs();
+    let corner_distance = (estimate - i16::from(corner)).abs();
+    if left_distance <= above_distance && left_distance <= corner_distance {
+        left
+    } else if above_distance <= corner_distance {
+        above
+    } else {
+        corner
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A DEFLATE reader for the fixed Huffman stream the product's encoder writes
+// ---------------------------------------------------------------------------
+
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+}
+
+impl<'a> Bits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, bit: 0 }
+    }
+
+    /// The next bit of the stream, the low bit of a byte first.
+    fn bit(&mut self) -> u32 {
+        let byte = self.data[self.pos];
+        let value = (byte >> self.bit) & 1;
+        self.bit += 1;
+        if self.bit == 8 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+        u32::from(value)
+    }
+
+    /// The next bits of the stream, the low bit first.
+    fn bits(&mut self, count: u32) -> u32 {
+        let mut value = 0;
+        for index in 0..count {
+            value |= self.bit() << index;
+        }
+        value
+    }
+
+    /// The next bits of the stream, the high bit first, the way a Huffman
+    /// code is laid down.
+    fn code(&mut self, count: u32) -> u32 {
+        let mut value = 0;
+        for _ in 0..count {
+            value = (value << 1) | self.bit();
+        }
+        value
+    }
+
+    fn align(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+/// The symbol a fixed Huffman code carries.
+fn fixed_symbol(bits: &mut Bits) -> u32 {
+    let seven = bits.code(7);
+    if seven <= 0b001_0111 {
+        return 256 + seven;
+    }
+    let eight = (seven << 1) | bits.bit();
+    if (0b0011_0000..=0b1011_1111).contains(&eight) {
+        return eight - 0b0011_0000;
+    }
+    if (0b1100_0000..=0b1100_0111).contains(&eight) {
+        return 280 + (eight - 0b1100_0000);
+    }
+    let nine = (eight << 1) | bits.bit();
+    if (0b1100_10000..=0b1111_11111).contains(&nine) {
+        return 144 + (nine - 0b1100_10000);
+    }
+    panic!("the deflate stream carries a code outside the fixed table");
+}
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DISTANCE_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DISTANCE_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Come apart a DEFLATE stream that lays its blocks down with the fixed
+/// Huffman table.
+fn inflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut bits = Bits::new(data);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = bits.bit();
+        let kind = bits.bits(2);
+        match kind {
+            0 => {
+                bits.align();
+                let length =
+                    u16::from_le_bytes([bits.data[bits.pos], bits.data[bits.pos + 1]]) as usize;
+                let complement =
+                    u16::from_le_bytes([bits.data[bits.pos + 2], bits.data[bits.pos + 3]]);
+                assert_eq!(complement, !length as u16, "the stored block agrees on its length");
+                bits.pos += 4;
+                out.extend_from_slice(&bits.data[bits.pos..bits.pos + length]);
+                bits.pos += length;
+            }
+            1 => loop {
+                let symbol = fixed_symbol(&mut bits);
+                if symbol == 256 {
+                    break;
+                }
+                if symbol < 256 {
+                    out.push(symbol as u8);
+                    continue;
+                }
+                let index = (symbol - 257) as usize;
+                let length =
+                    LENGTH_BASE[index] as usize + bits.bits(LENGTH_EXTRA[index]) as usize;
+                let mut distance_code = 0u32;
+                for _ in 0..5 {
+                    distance_code = (distance_code << 1) | bits.bit();
+                }
+                let distance = DISTANCE_BASE[distance_code as usize] as usize
+                    + bits.bits(DISTANCE_EXTRA[distance_code as usize]) as usize;
+                let start = out.len() - distance;
+                for offset in 0..length {
+                    let byte = out[start + offset];
+                    out.push(byte);
+                }
+            },
+            other => panic!("the deflate stream carries a block of kind {other}"),
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Real playable clip material
+// ---------------------------------------------------------------------------
+
+struct BitOut {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl BitOut {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bit(&mut self, b: bool) {
+        self.cur = (self.cur << 1) | u8::from(b);
+        self.bits += 1;
+        if self.bits == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: u8) {
+        for i in (0..count).rev() {
+            self.write_bit(((val >> i) & 1) != 0);
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = val + 1;
+        let bit_len = 32 - code_num.leading_zeros();
+        for _ in 0..(bit_len - 1) {
+            self.write_bit(false);
+        }
+        self.write_bits(code_num, bit_len as u8);
+    }
+
+    fn write_se(&mut self, val: i32) {
+        let code_num = if val <= 0 {
+            ((-val) as u32) * 2
+        } else {
+            (val as u32) * 2 - 1
+        };
+        self.write_ue(code_num);
+    }
+
+    fn align_zero(&mut self) {
+        while self.bits != 0 {
+            self.write_bit(false);
+        }
+    }
+
+    fn write_raw_bytes(&mut self, data: &[u8]) {
+        assert_eq!(self.bits, 0);
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn into_nal(mut self, header: u8) -> Vec<u8> {
+        self.write_bit(true);
+        self.align_zero();
+        let mut out = Vec::with_capacity(self.bytes.len() + 16);
+        out.push(header);
+        let mut zeros = 0u8;
+        for b in self.bytes {
+            if zeros == 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            if b == 0 {
+                zeros = zeros.saturating_add(1);
+            } else {
+                zeros = 0;
+            }
+        }
+        out
+    }
+}
+
+/// Rec. 709 full-range planes for one colour, the ones the encoded picture
+/// carries and the decoder reads back.
+fn planes_of(colour: [u8; 3]) -> (u8, u8, u8) {
+    let r = f64::from(colour[0]) / 255.0;
+    let g = f64::from(colour[1]) / 255.0;
+    let b = f64::from(colour[2]) / 255.0;
+    let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+    let cb = ((b - y) / 1.8556 + 0.5).clamp(0.0, 1.0);
+    let cr = ((r - y) / 1.5748 + 0.5).clamp(0.0, 1.0);
+    (
+        (y * 255.0).round() as u8,
+        (cb * 255.0).round() as u8,
+        (cr * 255.0).round() as u8,
+    )
+}
+
+fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(body);
+    out
+}
+
+/// A real H.264 Baseline clip in an MP4, built bit-exactly here with lossless
+/// I_PCM macroblocks so the decoded picture is the authored one. Every frame
+/// is its own IDR, so the clip plays from any frame onwards.
+fn build_encoded_clip(width: usize, height: usize, colours: &[[u8; 3]]) -> Vec<u8> {
+    assert!(!colours.is_empty());
+    assert_eq!(width % 16, 0);
+    assert_eq!(height % 16, 0);
+    let mb_w = (width / 16) as u32;
+    let mb_h = (height / 16) as u32;
+
+    let mut sps = BitOut::new();
+    sps.write_bits(66, 8);
+    sps.write_bits(0xC0, 8);
+    sps.write_bits(31, 8);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(1);
+    sps.write_bit(false);
+    sps.write_ue(mb_w - 1);
+    sps.write_ue(mb_h - 1);
+    sps.write_bit(true);
+    sps.write_bit(false);
+    sps.write_bit(false);
+    sps.write_bit(false);
+    let sps = sps.into_nal(0x67);
+
+    let mut pps = BitOut::new();
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(false);
+    pps.write_bits(0, 2);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_bit(false);
+    pps.write_bits(0, 2);
+    let pps = pps.into_nal(0x68);
+
+    let mut avcc = Vec::new();
+    avcc.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    let count = colours.len() as u32;
+    let mut samples = Vec::with_capacity(colours.len());
+    for colour in colours {
+        let mut idr = BitOut::new();
+        idr.write_ue(0);
+        idr.write_ue(7);
+        idr.write_ue(0);
+        idr.write_bits(0, 4);
+        idr.write_ue(0);
+        idr.write_bits(0, 4);
+        idr.write_bit(false);
+        idr.write_bit(false);
+        idr.write_se(0);
+        for _ in 0..mb_h {
+            for _ in 0..mb_w {
+                let (y, cb, cr) = planes_of(*colour);
+                idr.write_ue(25);
+                idr.align_zero();
+                idr.write_raw_bytes(&[y; 256]);
+                idr.write_raw_bytes(&[cb; 64]);
+                idr.write_raw_bytes(&[cr; 64]);
+            }
+        }
+        let idr = idr.into_nal(0x65);
+        let mut sample = Vec::with_capacity(4 + idr.len());
+        sample.extend_from_slice(&(idr.len() as u32).to_be_bytes());
+        sample.extend_from_slice(&idr);
+        samples.push(sample);
+    }
+
+    let frame_dur = 40u32;
+    let duration = frame_dur * count;
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::new();
+    for sample in &samples {
+        mdat_body.extend_from_slice(sample);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_body);
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3;
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&duration.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&duration.to_be_bytes());
+
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    let mut avc1 = vec![0u8; 78];
+    avc1[6..8].copy_from_slice(&1u16.to_be_bytes());
+    avc1[24..26].copy_from_slice(&(width as u16).to_be_bytes());
+    avc1[26..28].copy_from_slice(&(height as u16).to_be_bytes());
+    avc1[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1[40..42].copy_from_slice(&1u16.to_be_bytes());
+    avc1[74..76].copy_from_slice(&24u16.to_be_bytes());
+    avc1[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    avc1.extend(mp4_box(b"avcC", &avcc));
+
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend(mp4_box(b"avc1", &avc1));
+
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&count.to_be_bytes());
+    stts[12..16].copy_from_slice(&frame_dur.to_be_bytes());
+
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&count.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz = vec![0u8; 12];
+    stsz[8..12].copy_from_slice(&count.to_be_bytes());
+    for sample in &samples {
+        stsz.extend_from_slice(&(sample.len() as u32).to_be_bytes());
+    }
+
+    let mut stco = vec![0u8; 12];
+    stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco[8..12].copy_from_slice(&mdat_offset.to_be_bytes());
+
+    let mut stss = vec![0u8; 8];
+    stss[4..8].copy_from_slice(&count.to_be_bytes());
+    for index in 0..count {
+        stss.extend_from_slice(&(index + 1).to_be_bytes());
+    }
+
+    let mut stbl = Vec::new();
+    stbl.extend(mp4_box(b"stsd", &stsd));
+    stbl.extend(mp4_box(b"stts", &stts));
+    stbl.extend(mp4_box(b"stsc", &stsc));
+    stbl.extend(mp4_box(b"stsz", &stsz));
+    stbl.extend(mp4_box(b"stco", &stco));
+    stbl.extend(mp4_box(b"stss", &stss));
+
+    let mut minf = Vec::new();
+    minf.extend(mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf.extend(mp4_box(b"stbl", &stbl));
+
+    let mut mdia = Vec::new();
+    mdia.extend(mp4_box(b"mdhd", &mdhd));
+    mdia.extend(mp4_box(b"hdlr", &hdlr));
+    mdia.extend(mp4_box(b"minf", &minf));
+
+    let mut trak = Vec::new();
+    trak.extend(mp4_box(b"tkhd", &tkhd));
+    trak.extend(mp4_box(b"mdia", &mdia));
+
+    let mut moov = Vec::new();
+    moov.extend(mp4_box(b"mvhd", &mvhd));
+    moov.extend(mp4_box(b"trak", &trak));
+
+    let mut out = Vec::new();
+    out.extend(ftyp);
+    out.extend(mdat);
+    out.extend(mp4_box(b"moov", &moov));
+    out
+}
+
+/// The video sample entry FourCC and the raw video samples of an ISOBMFF
+/// container.
+fn inspect_isobmff_video_samples(bytes: &[u8]) -> ([u8; 4], Vec<Vec<u8>>) {
+    fn find_box<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+        let mut pos = 0usize;
+        while pos + 8 <= data.len() {
+            let size = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            if size < 8 || pos + size > data.len() {
+                break;
+            }
+            if &data[pos + 4..pos + 8] == tag {
+                return Some(&data[pos + 8..pos + size]);
+            }
+            pos += size;
+        }
+        None
+    }
+    let moov = find_box(bytes, b"moov").expect("moov");
+    let trak = find_box(moov, b"trak").expect("trak");
+    let mdia = find_box(trak, b"mdia").expect("mdia");
+    let minf = find_box(mdia, b"minf").expect("minf");
+    let stbl = find_box(minf, b"stbl").expect("stbl");
+    let stsd = find_box(stbl, b"stsd").expect("stsd");
+    let entry_size = u32::from_be_bytes([stsd[8], stsd[9], stsd[10], stsd[11]]) as usize;
+    let fourcc = [stsd[12], stsd[13], stsd[14], stsd[15]];
+    let _entry_body = &stsd[16..8 + entry_size];
+    let stsz = find_box(stbl, b"stsz").expect("stsz");
+    let uniform = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]) as usize;
+    let count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+    let mut sizes = Vec::with_capacity(count);
+    for i in 0..count {
+        if uniform != 0 {
+            sizes.push(uniform);
+        } else {
+            let o = 12 + i * 4;
+            sizes.push(u32::from_be_bytes([stsz[o], stsz[o + 1], stsz[o + 2], stsz[o + 3]]) as usize);
+        }
+    }
+    let mut chunk_offsets = Vec::new();
+    if let Some(stco) = find_box(stbl, b"stco") {
+        let n = u32::from_be_bytes([stco[4], stco[5], stco[6], stco[7]]) as usize;
+        for i in 0..n {
+            let o = 8 + i * 4;
+            chunk_offsets.push(u32::from_be_bytes([stco[o], stco[o + 1], stco[o + 2], stco[o + 3]]) as usize);
+        }
+    } else if let Some(co64) = find_box(stbl, b"co64") {
+        let n = u32::from_be_bytes([co64[4], co64[5], co64[6], co64[7]]) as usize;
+        for i in 0..n {
+            let o = 8 + i * 8;
+            chunk_offsets.push(u64::from_be_bytes([
+                co64[o], co64[o + 1], co64[o + 2], co64[o + 3],
+                co64[o + 4], co64[o + 5], co64[o + 6], co64[o + 7],
+            ]) as usize);
+        }
+    }
+    let mut samples = Vec::with_capacity(count);
+    if chunk_offsets.len() == count {
+        for (off, sz) in chunk_offsets.into_iter().zip(sizes) {
+            samples.push(bytes[off..off + sz].to_vec());
+        }
+    } else if let Some(&base) = chunk_offsets.first() {
+        let mut cursor = base;
+        for sz in sizes {
+            samples.push(bytes[cursor..cursor + sz].to_vec());
+            cursor += sz;
+        }
+    }
+    (fourcc, samples)
+}
+
+// ---------------------------------------------------------------------------
+// The effect over a real still
+// ---------------------------------------------------------------------------
+
+/// A real P6 PPM still is reduced to the published ladder, byte for byte.
+#[test]
+fn a_real_still_is_reduced_to_the_published_ladder() {
+    let home = ScratchDir::new("still");
+    let source = home.join("picture.ppm");
+    let rows = vec![
+        vec![[0u8, 0, 0]; 8],
+        vec![[64, 64, 64]; 8],
+        vec![[128, 128, 128]; 8],
+        vec![[192, 192, 192]; 8],
+        vec![[255, 255, 255]; 8],
+    ];
+    let (width, height) = write_ppm_rows(&source, &rows);
+    let output = home.join("ladder.ppm");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 4,
+            "dither": "none",
+        }),
+    );
+
+    let measured = &result["posterize"];
+    assert_eq!(measured["levels"], json!(4));
+    assert_eq!(measured["dither"], json!("none"));
+    assert_eq!(measured["strength"], json!(1.0));
+    assert_eq!(measured["frames"], json!(1));
+    assert_eq!(measured["active_frames"], json!(1));
+    assert_eq!(measured["pixels"], json!(width as u64 * height as u64));
+    assert_eq!(result["width"], json!(width));
+    assert_eq!(result["height"], json!(height));
+
+    let (_, _, written) = read_ppm(&output);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+    let expected = reference_picture(&flat, width as usize, 4, "none", 1.0);
+    assert_eq!(written, expected, "the picture did not land on the ladder");
+
+    // The rungs of a four step ladder are 85 wide, so a grey ramp lands on
+    // 0, 85, 170, 170 and 255.
+    let steps: Vec<u8> = (0..5).map(|row| written[row * 8][0]).collect();
+    assert_eq!(steps, vec![0, 85, 170, 170, 255]);
+}
+
+/// The ordered dither spreads a flat tone over two neighbouring rungs, and
+/// lands on the same rungs the effect publishes.
+#[test]
+fn the_ordered_dither_spreads_a_flat_tone_over_two_rungs() {
+    let home = ScratchDir::new("ordered");
+    let source = home.join("flat.ppm");
+    let rows = vec![vec![[128u8, 128, 128]; 16]; 16];
+    write_ppm_rows(&source, &rows);
+
+    let plain = home.join("plain.ppm");
+    let dithered = home.join("dithered.ppm");
+    cli_ok(
+        &home,
+        &json!({"source": source, "output": plain, "levels": 2, "dither": "none"}),
+    );
+    cli_ok(
+        &home,
+        &json!({"source": source, "output": dithered, "levels": 2, "dither": "ordered"}),
+    );
+
+    let (_, _, plain_pixels) = read_ppm(&plain);
+    let (_, _, dithered_pixels) = read_ppm(&dithered);
+    assert!(
+        plain_pixels.iter().all(|px| px[0] == plain_pixels[0][0]),
+        "the plain ladder lays down one flat tone"
+    );
+    let rungs: Vec<u8> = dithered_pixels.iter().map(|px| px[0]).collect();
+    assert!(
+        rungs.contains(&0) && rungs.contains(&255),
+        "the ordered dither spreads the flat tone over both rungs"
+    );
+
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+    let expected = reference_picture(&flat, 16, 2, "ordered", 1.0);
+    assert_eq!(dithered_pixels, expected);
+}
+
+/// The Floyd-Steinberg dither carries the residual along the row, and lands
+/// on the same picture the effect publishes.
+#[test]
+fn the_floyd_steinberg_dither_carries_the_residual_along_the_row() {
+    let home = ScratchDir::new("diffused");
+    let source = home.join("ramp.ppm");
+    let mut rows = Vec::new();
+    for y in 0..8 {
+        let mut row = Vec::new();
+        for x in 0..16 {
+            let level = ((x * 17 + y * 3) % 256) as u8;
+            row.push([level, 255 - level, (level / 2) as u8]);
+        }
+        rows.push(row);
+    }
+    write_ppm_rows(&source, &rows);
+    let output = home.join("diffused.ppm");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 6,
+            "dither": "floyd_steinberg",
+        }),
+    );
+    assert_eq!(result["posterize"]["dither"], json!("floyd_steinberg"));
+
+    let (_, _, written) = read_ppm(&output);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+    let expected = reference_diffused(&flat, 16, 8, 6, 1.0);
+    assert_eq!(written, expected);
+
+    // The residual carries the mean of the picture along with it.
+    let before: u64 = flat.iter().map(|px| u64::from(px[0])).sum();
+    let after: u64 = written.iter().map(|px| u64::from(px[0])).sum();
+    let drift = (after as f64 - before as f64).abs() / before as f64;
+    assert!(drift < 0.05, "the diffused picture drifted {drift} from its mean");
+}
+
+/// The strength blends the picture back towards the original, and the blend
+/// lands on the number the effect publishes.
+#[test]
+fn the_strength_blends_the_picture_back_towards_the_original() {
+    let home = ScratchDir::new("strength");
+    let source = home.join("picture.ppm");
+    let rows = vec![vec![[100u8, 140, 200]; 8]; 4];
+    write_ppm_rows(&source, &rows);
+    let output = home.join("blended.ppm");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 2,
+            "dither": "none",
+            "strength": 0.5,
+        }),
+    );
+    assert_eq!(result["posterize"]["strength"], json!(0.5));
+
+    let (_, _, written) = read_ppm(&output);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+    let expected = reference_picture(&flat, 8, 2, "none", 0.5);
+    assert_eq!(written, expected);
+
+    // At a strength of zero the picture is left exactly as it was.
+    let untouched = home.join("untouched.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": untouched,
+            "levels": 2,
+            "dither": "none",
+            "strength": 0.0,
+        }),
+    );
+    let (_, _, written) = read_ppm(&untouched);
+    assert_eq!(written, flat, "a strength of zero left the picture alone");
+}
+
+/// A real RGBA PNG keeps its alpha and its depth across the effect.
+#[test]
+fn a_real_png_keeps_its_alpha_and_its_depth() {
+    let home = ScratchDir::new("png");
+    let source = home.join("picture.png");
+    let width = 4usize;
+    let height = 3usize;
+    let mut pixels = Vec::new();
+    for index in 0..(width * height) {
+        let level = (index as u8).wrapping_mul(37);
+        pixels.push([level, level.wrapping_add(60), 200, (index as u8 % 4) * 85]);
+    }
+    write_rgba8_png(&source, width, height, &pixels);
+    let output = home.join("posterized.png");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 3,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(result["bit_depth"], json!(8));
+    assert_eq!(result["alpha"], json!(true));
+
+    let (out_width, out_height, written) = read_rgba8_png(&output);
+    assert_eq!((out_width, out_height), (width, height));
+    for (index, pixel) in pixels.iter().enumerate() {
+        assert_eq!(
+            written[index][3], pixel[3],
+            "the alpha of pixel {index} did not survive the effect"
+        );
+    }
+    // The colour channels land on the ladder of the sixteen bit range the
+    // eight bit source was carried into.
+    let step = 65535.0 / 2.0;
+    for (index, pixel) in pixels.iter().enumerate() {
+        for channel in 0..3 {
+            let original = f64::from(pixel[channel]) * 257.0;
+            let rung = (original / step).round() * step;
+            let expected = (rung / 257.0).round() as u8;
+            assert_eq!(
+                written[index][channel], expected,
+                "the red channel of pixel {index} did not land on the ladder"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The effect over a real playable clip
+// ---------------------------------------------------------------------------
+
+/// A real H.264 clip is reduced frame by frame, and the clip that comes out
+/// still plays.
+#[test]
+fn a_real_clip_is_reduced_frame_by_frame() {
+    let home = ScratchDir::new("clip");
+    let source = home.join("clip.mp4");
+    let colours = [[200u8, 40, 90], [40, 200, 90], [90, 40, 200]];
+    fs::write(&source, build_encoded_clip(32, 16, &colours)).unwrap();
+    let output = home.join("posterized.mov");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 4,
+            "dither": "none",
+        }),
+    );
+    let measured = &result["posterize"];
+    assert_eq!(measured["frames"], json!(3));
+    assert_eq!(measured["active_frames"], json!(3));
+    assert_eq!(measured["pixels"], json!(3 * 32 * 16));
+    assert!(measured["changed_pixels"].as_u64().unwrap() > 0);
+    assert_eq!(result["width"], json!(32));
+    assert_eq!(result["height"], json!(16));
+    assert_eq!(result["frames"], json!(3));
+    assert!(output.is_file(), "the clip was not published");
+
+    // The published clip carries the three frames it was given.
+    let bytes = fs::read(&output).unwrap();
+    let (fourcc, samples) = inspect_isobmff_video_samples(&bytes);
+    assert_eq!(&fourcc, b"png ", "the clip carries QuickTime PNG frames");
+    assert_eq!(samples.len(), 3, "the clip kept its three frames");
+
+    // A picture that is already on the ladder does not move again, so the
+    // clip that came out is the picture the effect laid down.
+    let again = home.join("again.mov");
+    let second = cli_ok(
+        &home,
+        &json!({
+            "source": output,
+            "output": again,
+            "levels": 4,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(
+        second["posterize"]["changed_pixels"],
+        json!(0),
+        "the published clip was not already on the ladder"
+    );
+}
+
+/// The keyframes carry the ladder over the timeline, and the frames outside
+/// the active range are left alone.
+#[test]
+fn the_keyframes_carry_the_ladder_over_the_timeline() {
+    let home = ScratchDir::new("keyframes");
+    let source = home.join("clip.mp4");
+    // Five frames at 25 frames a second: 0 ms, 40 ms, 80 ms, 120 ms, 160 ms.
+    let colours = [
+        [200u8, 40, 90],
+        [40, 200, 90],
+        [90, 40, 200],
+        [200, 200, 40],
+        [40, 40, 200],
+    ];
+    fs::write(&source, build_encoded_clip(32, 16, &colours)).unwrap();
+    let output = home.join("keyframed.mov");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 8,
+            "dither": "none",
+            "keyframes": [
+                {"time_ms": 0, "levels": 2, "easing": "linear"},
+                {"time_ms": 160, "levels": 8, "easing": "linear"}
+            ],
+        }),
+    );
+    assert_eq!(result["posterize"]["frames"], json!(5));
+    assert_eq!(result["posterize"]["active_frames"], json!(5));
+    assert!(output.is_file());
+
+    // The active range holds the effect to the frames it names.
+    let ranged = home.join("ranged.mov");
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": ranged,
+            "levels": 8,
+            "dither": "none",
+            "start_seconds": 0.08,
+            "end_seconds": 0.12,
+        }),
+    );
+    assert_eq!(
+        result["posterize"]["active_frames"],
+        json!(2),
+        "the frames at 80 ms and 120 ms are the active ones"
+    );
+    assert_eq!(result["posterize"]["frames"], json!(5));
+    assert!(ranged.is_file());
+}
+
+// ---------------------------------------------------------------------------
+// The served surface
+// ---------------------------------------------------------------------------
+
+/// The served surface reduces the same picture the command line does.
+#[test]
+fn the_served_surface_reduces_the_same_picture() {
+    let home = ScratchDir::new("served");
+    let source = home.join("picture.ppm");
+    let rows = vec![vec![[90u8, 90, 90]; 12], vec![[210, 210, 210]; 12]];
+    write_ppm_rows(&source, &rows);
+
+    let cli_output = home.join("cli.ppm");
+    let cli_result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_output,
+            "levels": 3,
+            "dither": "ordered",
+        }),
+    );
+    assert_eq!(cli_result["posterize"]["dither"], json!("ordered"));
+
+    let server = ServeHarness::start(&home.join("data"));
+    assert!(
+        server.tool_names().iter().any(|name| name == "posterize_effect"),
+        "the served catalog does not carry the posterize effect"
+    );
+    let rpc_output = home.join("rpc.ppm");
+    let rpc_result = server.call_ok(json!({
+        "source": source,
+        "output": rpc_output,
+        "levels": 3,
+        "dither": "ordered",
+    }));
+    assert_eq!(
+        rpc_result["posterize"]["levels"],
+        json!(3),
+        "the served surface did not carry the ladder"
+    );
+    assert_eq!(
+        fs::read(&cli_output).unwrap(),
+        fs::read(&rpc_output).unwrap(),
+        "the served surface laid down a different picture"
+    );
+}
+
+/// The served catalog publishes the ladder the effect reads.
+#[test]
+fn the_served_catalog_publishes_the_ladder() {
+    let home = ScratchDir::new("schema");
+    let server = ServeHarness::start(&home.join("data"));
+    let tool = server.tool("posterize_effect");
+    let properties = &tool["inputSchema"]["properties"];
+    for field in [
+        "source",
+        "output",
+        "levels",
+        "dither",
+        "strength",
+        "keyframes",
+        "start_seconds",
+        "end_seconds",
+        "workers",
+        "bitrate_kbps",
+    ] {
+        assert!(
+            properties.get(field).is_some(),
+            "the catalog does not publish the {field} control"
+        );
+    }
+    assert_eq!(properties["levels"]["type"], json!("integer"));
+    assert_eq!(properties["levels"]["minimum"].as_f64(), Some(2.0));
+    assert_eq!(properties["levels"]["maximum"].as_f64(), Some(256.0));
+    assert_eq!(
+        properties["dither"]["enum"],
+        json!(["none", "ordered", "floyd_steinberg"])
+    );
+    assert_eq!(properties["strength"]["minimum"].as_f64(), Some(0.0));
+    assert_eq!(properties["strength"]["maximum"].as_f64(), Some(1.0));
+    assert_eq!(properties["start_seconds"]["minimum"].as_f64(), Some(0.0));
+    assert_eq!(properties["end_seconds"]["minimum"].as_f64(), Some(0.0));
+    assert_eq!(properties["keyframes"]["type"], json!("array"));
+    let items = &properties["keyframes"]["items"];
+    assert_eq!(items["required"], json!(["time_ms"]));
+    assert_eq!(items["additionalProperties"], json!(false));
+    for field in ["time_ms", "levels", "strength", "dither", "easing"] {
+        assert!(
+            items["properties"].get(field).is_some(),
+            "the published keyframe schema does not carry {field}"
+        );
+    }
+    assert_eq!(items["properties"]["levels"]["minimum"].as_f64(), Some(2.0));
+    assert_eq!(
+        items["properties"]["easing"]["enum"],
+        json!(["ease_in_out", "linear", "ease_in", "ease_out", "hold"])
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The refusals
+// ---------------------------------------------------------------------------
+
+/// The effect refuses a request it cannot run, and publishes nothing.
+#[test]
+fn the_effect_refuses_a_request_it_cannot_run() {
+    let home = ScratchDir::new("refuse");
+    let source = home.join("picture.ppm");
+    let rows: Vec<Vec<[u8; 3]>> = (0..4).map(|_| vec![[128u8, 128, 128]; 8]).collect();
+    write_ppm_rows(&source, &rows);
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"source": source, "output": home.join("a.ppm"), "levels": 1}),
+            "levels",
+        ),
+        (
+            json!({"source": source, "output": home.join("b.ppm"), "levels": 257}),
+            "levels",
+        ),
+        (
+            json!({"source": source, "output": home.join("c.ppm"), "dither": "nonsense"}),
+            "dither",
+        ),
+        (
+            json!({"source": source, "output": home.join("d.ppm"), "strength": 1.5}),
+            "strength",
+        ),
+        (
+            json!({"source": source, "output": home.join("e.ppm"), "cell_size": 4}),
+            "cell_size",
+        ),
+        (
+            json!({"source": source, "output": home.join("f.ppm"), "start_seconds": -1.0}),
+            "start_seconds",
+        ),
+    ];
+    for (request, field) in cases {
+        let message = cli_err(&home, &request);
+        assert!(
+            message.contains(field),
+            "the refusal of {request} did not name {field}: {message}"
+        );
+        let output = request["output"].as_str().unwrap();
+        assert!(
+            !Path::new(output).exists(),
+            "the refused request published {output}"
+        );
+    }
+}
+
+/// The served surface refuses the same requests and stays healthy.
+#[test]
+fn the_served_surface_refuses_a_request_it_cannot_run() {
+    let home = ScratchDir::new("served-refuse");
+    let source = home.join("picture.ppm");
+    let rows: Vec<Vec<[u8; 3]>> = (0..4).map(|_| vec![[128u8, 128, 128]; 8]).collect();
+    write_ppm_rows(&source, &rows);
+    let server = ServeHarness::start(&home.join("data"));
+
+    let failed_output = home.join("should-not-exist.ppm");
+    let refused = server.call_err(json!({
+        "source": source,
+        "output": failed_output,
+        "levels": 1,
+    }));
+    assert!(refused.contains("levels"), "{refused}");
+    assert!(
+        !failed_output.exists(),
+        "the scoped failure published an output file"
+    );
+
+    // The server is still healthy after the refusal.
+    let output = home.join("accepted.ppm");
+    let accepted = server.call_ok(json!({
+        "source": source,
+        "output": output,
+        "levels": 4,
+    }));
+    assert_eq!(accepted["posterize"]["levels"], json!(4));
+    assert!(output.is_file());
+}

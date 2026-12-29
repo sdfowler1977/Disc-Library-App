@@ -158,6 +158,32 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "posterize_effect" => {
+            props["levels"] = json!({"type":"integer","minimum":2,"maximum":256});
+            props["dither"] = json!({"type":"string","enum":["none","ordered","floyd_steinberg"]});
+            props["strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["start_seconds"] = json!({"type":"number","minimum":0});
+            props["end_seconds"] = json!({"type":"number","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["keyframes"] = json!({
+                "type":"array",
+                "items":{
+                    "type":"object",
+                    "required":["time_ms"],
+                    "additionalProperties":false,
+                    "properties":{
+                        "time_ms":{"type":"integer","minimum":0},
+                        "levels":{"type":"integer","minimum":2,"maximum":256},
+                        "strength":{"type":"number","minimum":0,"maximum":1},
+                        "dither":{"type":"string","enum":["none","ordered","floyd_steinberg"]},
+                        "easing":{"type":"string","enum":[
+                            "ease_in_out","linear","ease_in","ease_out","hold"
+                        ]}
+                    }
+                }
+            });
+        }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
             props["color_mode"] = json!({

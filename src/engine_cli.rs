@@ -1873,6 +1873,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "posterize_effect" => {
+            crate::posterize_effect::validate_request_object(fields)?;
+        }
         "audials_autotag" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -8095,6 +8098,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "posterize_effect" {
+        crate::posterize_effect::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -8656,6 +8662,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "premiere_ingest"
             | "bmp_sequence"
             | "halftone_print"
+            | "posterize_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
             | "dds_sequence"
@@ -10114,7 +10121,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" => {
+        | "chroma_key" | "halftone_print" | "posterize_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10459,6 +10466,14 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Read the first frame of a source and reduce it, for the live before and
+/// after preview of the posterize operation panel.
+pub(crate) fn posterize_preview(input: &Value) -> R<crate::posterize_effect::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::posterize_effect::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {
