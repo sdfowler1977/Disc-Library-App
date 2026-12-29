@@ -1425,15 +1425,38 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
     if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
         let header = reader.header();
         if header.bit_depth > 8 || header.color.is_hdr() {
-            return halftone_high_depth_video(
+            let mut halftone_report: Option<crate::halftone_print::Report> = None;
+            let mut result = precision_video_pipeline(
                 reader,
                 output,
                 container,
                 bitrate_kbps,
-                &settings,
+                "Halftone",
                 &policy,
                 compressed_audio.as_deref(),
-            );
+                |samples, width, height, frame| {
+                    let measured = crate::halftone_print::screen_samples(
+                        samples,
+                        width,
+                        height,
+                        &settings,
+                        frame as u64,
+                        &policy,
+                    )?;
+                    match halftone_report.take() {
+                        Some(mut into) => {
+                            into.merge(&measured);
+                            halftone_report = Some(into);
+                        }
+                        None => halftone_report = Some(measured),
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some(report) = &halftone_report {
+                result["halftone"] = report.to_json(&settings);
+            }
+            return Ok(result);
         }
     }
     let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
@@ -1505,18 +1528,381 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
     Ok(result)
 }
 
-/// Screen a high-depth (10/12/16-bit) or HDR video clip frame-by-frame at full
-/// 16-bit precision without 8-bit truncation, writing a matching high-depth
-/// MOV, MKV, or MP4 container with staged atomic publication.
-fn halftone_high_depth_video(
+/// Paint a picture with brush strokes and write the result.
+fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or("The oil painting request must be a JSON object")?;
+    crate::oil_paint::validate_request_object(fields)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let settings = crate::oil_paint::Settings::from_json(x)?;
+    refuse_key_destination(output)?;
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if is_still_source(source) {
+        let format = match out_ext.as_deref() {
+            Some("png") => "png",
+            Some("ppm") => "ppm",
+            other => {
+                return Err(format!(
+                    "Oil paint picture output must be a PNG or PPM file, not {}",
+                    other.unwrap_or("a file without an extension")
+                ))
+            }
+        };
+        let is_ppm_source = source
+            .extension()
+            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
+        if is_ppm_source {
+            use std::io::Read;
+            let (w, h, mut reader) = open_ppm_stream(source)?;
+            let width = w as usize;
+            let height = h as usize;
+            let count = width
+                .checked_mul(height)
+                .ok_or("Picture dimensions overflow")?;
+            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+            let total_bytes = u64::try_from(
+                rgba_bytes
+                    .checked_add(row_bytes)
+                    .ok_or("Picture buffer byte count overflows")?,
+            )
+            .map_err(|_| "Picture buffer byte count overflows")?;
+            let _frame_lease = reserve_picture_memory(
+                "Oil paint",
+                &policy,
+                total_bytes,
+                "decoded RGBA picture buffer",
+            )?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Oil paint could not allocate RGBA picture: {e}"))?;
+            rgba.resize(rgba_bytes, 0);
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Oil paint could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            for y in 0..height {
+                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+            let report =
+                crate::oil_paint::paint_bytes(&mut rgba, width, height, &settings, None, &policy)?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "frames": 1,
+                    "alpha": true,
+                    "oil_paint": report.to_json(&settings),
+                }));
+            }
+            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
+            let mut result = ppm_result(output, w, h);
+            result["alpha"] = json!(false);
+            result["oil_paint"] = report.to_json(&settings);
+            return Ok(result);
+        }
+
+        // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before
+        // the read, convert to 16-bit samples under a reserved lease, and drop
+        // the source bytes and the decoded planes as soon as they are read.
+        let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+        let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
+            let _file_lease =
+                reserve_picture_memory("Oil paint", &policy, file_len, "source picture file")?;
+            let bytes = fs::read(source).map_err(|e| e.to_string())?;
+            let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+            drop(bytes);
+            drop(_file_lease);
+            let w = u32::try_from(frame.width)
+                .map_err(|_| "Picture width exceeds renderer range")?;
+            let h = u32::try_from(frame.height)
+                .map_err(|_| "Picture height exceeds renderer range")?;
+            let source_depth = frame.depth;
+            let has_alpha = frame.alpha.is_some();
+            let primaries = frame.primaries;
+            let transfer = frame.transfer;
+            let count = frame
+                .width
+                .checked_mul(frame.height)
+                .ok_or("Picture dimensions overflow")?;
+            let samples_bytes = u64::try_from(
+                count
+                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                    .ok_or("16-bit picture byte count overflows")?,
+            )
+            .map_err(|_| "16-bit picture byte count overflows")?;
+            let samples_lease = reserve_picture_memory(
+                "Oil paint",
+                &policy,
+                samples_bytes,
+                "16-bit still picture buffer",
+            )?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Oil paint could not allocate 16-bit picture: {e}"))?;
+            for i in 0..count {
+                samples.push(crate::video_filters::Sample16 {
+                    r: frame.red[i],
+                    g: frame.green[i],
+                    b: frame.blue[i],
+                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
+                });
+            }
+            (
+                w,
+                h,
+                source_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                samples,
+                samples_lease,
+            )
+        };
+        let report = crate::oil_paint::paint_samples(
+            &mut samples,
+            w as usize,
+            h as usize,
+            &settings,
+            None,
+            &policy,
+        )?;
+        if format == "png" {
+            if source_depth > 8 {
+                let png_bytes = crate::color_scopes::encode_samples16_png(
+                    w,
+                    h,
+                    |i| {
+                        let s = samples[i];
+                        [s.r, s.g, s.b, s.a]
+                    },
+                    has_alpha,
+                    primaries,
+                    transfer,
+                )?;
+                drop(samples);
+                drop(samples_lease);
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 16,
+                    "frames": 1,
+                    "alpha": has_alpha,
+                    "oil_paint": report.to_json(&settings),
+                }));
+            }
+            let count = (w as usize) * (h as usize);
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA8 output byte count overflows")?;
+            let _rgba_lease = reserve_picture_memory(
+                "Oil paint",
+                &policy,
+                rgba_bytes as u64,
+                "RGBA8 PNG conversion buffer",
+            )?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Oil paint could not allocate RGBA8 buffer: {e}"))?;
+            for sample in &samples {
+                rgba.extend_from_slice(&sample.to_rgba8());
+            }
+            drop(samples);
+            drop(samples_lease);
+            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+            write_new(output, &png_bytes)?;
+            return Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": "png",
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": true,
+                "oil_paint": report.to_json(&settings),
+            }));
+        }
+        if source_depth > 8 {
+            write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        } else {
+            write_samples_as_ppm_streaming("Oil paint", output, w, h, &samples, &policy)?;
+        }
+        drop(samples);
+        drop(samples_lease);
+        let mut result = ppm_result(output, w, h);
+        result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
+        result["alpha"] = json!(false);
+        result["oil_paint"] = report.to_json(&settings);
+        return Ok(result);
+    }
+
+    let container = match out_ext.as_deref() {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Oil paint video output must be an MOV, MKV, or MP4 file".into()),
+    };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
+        let header = reader.header();
+        if header.bit_depth > 8 || header.color.is_hdr() {
+            let mut report: Option<crate::oil_paint::Report> = None;
+            let mut memory = crate::oil_paint::FrameMemory::new(
+                reader.header().width as usize,
+                reader.header().height as usize,
+            )?;
+            let mut result = precision_video_pipeline(
+                reader,
+                output,
+                container,
+                bitrate_kbps,
+                "Oil paint",
+                &policy,
+                compressed_audio.as_deref(),
+                |samples, width, height, frame| {
+                    let measured = crate::oil_paint::paint_samples(
+                        samples,
+                        width,
+                        height,
+                        &settings,
+                        Some(&mut memory),
+                        &policy,
+                    )?;
+                    match report.take() {
+                        Some(mut into) => {
+                            into.merge(&measured);
+                            report = Some(into);
+                        }
+                        None => report = Some(measured),
+                    }
+                    let _ = frame;
+                    Ok(())
+                },
+            )?;
+            if let Some(report) = &report {
+                result["oil_paint"] = report.to_json(&settings);
+            }
+            return Ok(result);
+        }
+    }
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width =
+        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let height =
+        u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
+    let count = rgba_clip.frames.len();
+    let clip_bytes = u64::try_from(
+        rgba_clip
+            .width
+            .checked_mul(rgba_clip.height)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(count))
+            .ok_or("Video RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Video RGBA clip size overflows")?;
+    let _clip_lease =
+        reserve_picture_memory("Oil paint", &policy, clip_bytes, "decoded RGBA video clip")?;
+
+    // The memory carries the direction of the frame before, so the strokes
+    // hold their place from one frame of the clip to the next.
+    let mut memory = crate::oil_paint::FrameMemory::new(rgba_clip.width, rgba_clip.height)?;
+    let mut oil_paint_report: Option<crate::oil_paint::Report> = None;
+    for rgba_frame in rgba_clip.frames.iter_mut() {
+        let measured = crate::oil_paint::paint_bytes(
+            rgba_frame,
+            rgba_clip.width,
+            rgba_clip.height,
+            &settings,
+            Some(&mut memory),
+            &policy,
+        )?;
+        oil_paint_report = Some(match oil_paint_report {
+            Some(mut into) => {
+                into.merge(&measured);
+                into
+            }
+            None => measured,
+        });
+    }
+
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
+    let mut result = json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "bit_depth": 8,
+        "alpha": alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+    });
+    if let Some(report) = &oil_paint_report {
+        result["oil_paint"] = report.to_json(&settings);
+    }
+    Ok(result)
+}
+
+/// Write a high-depth (10/12/16-bit) or HDR video clip frame by frame at full
+/// 16-bit precision without 8-bit truncation, into a matching high-depth MOV,
+/// MKV, or MP4 container with staged atomic publication.
+///
+/// The transform is given the pixels of one frame, so an operation lays its
+/// own effect over the clip while the container work is written once.
+fn precision_video_pipeline<F>(
     mut reader: crate::footage::PrecisionVideoReader,
     output: &Path,
     container: &str,
     bitrate_kbps: u32,
-    settings: &crate::halftone_print::Settings,
+    label: &str,
     policy: &crate::memory_budget::BudgetPolicy,
     compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
-) -> R<Value> {
+    mut transform: F,
+) -> R<Value>
+where
+    F: FnMut(&mut [crate::video_filters::Sample16], usize, usize, usize) -> R<()>,
+{
     use crate::container_recording::{
         ContainerEncodeOptions, PrecisionMatroskaSink, RecordingAudioCodec, RecordingContainer,
         TimedPacket,
@@ -1611,7 +1997,7 @@ fn halftone_high_depth_video(
     )
     .map_err(|_| "16-bit video frame byte size overflows")?;
     let _frame_lease = reserve_picture_memory(
-        "Halftone",
+        label,
         policy,
         sample_frame_bytes,
         "16-bit high-depth video working frame",
@@ -1619,7 +2005,7 @@ fn halftone_high_depth_video(
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(pixel_count)
-        .map_err(|e| format!("Halftone could not allocate 16-bit video frame: {e}"))?;
+        .map_err(|e| format!("{label} could not allocate 16-bit video frame: {e}"))?;
 
     let use_compressed_audio = container != "mkv"
         && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
@@ -1634,13 +2020,14 @@ fn halftone_high_depth_video(
     let file_name = output
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("halftone");
+        .unwrap_or(label);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
+    let tag = label.to_ascii_lowercase().replace(' ', "-");
     let staged_path = parent.join(format!(
-        ".{file_name}.halftone-stage-{}-{nanos}.{container}",
+        ".{file_name}.{tag}-stage-{}-{nanos}.{container}",
         std::process::id()
     ));
     let _staged_guard = StagedOutput(staged_path.clone());
@@ -1790,7 +2177,6 @@ fn halftone_high_depth_video(
         }
     };
 
-    let mut halftone_report: Option<crate::halftone_print::Report> = None;
     for frame_index in 0..frame_count {
         let pframe = reader.load_frame(frame_index)?;
         let pic_in = match pframe {
@@ -1811,21 +2197,7 @@ fn halftone_high_depth_video(
         }
         drop(pic_in);
 
-        let measured = crate::halftone_print::screen_samples(
-            &mut samples,
-            width,
-            height,
-            settings,
-            frame_index as u64,
-            policy,
-        )?;
-        halftone_report = Some(match halftone_report {
-            Some(mut into) => {
-                into.merge(&measured);
-                into
-            }
-            None => measured,
-        });
+        transform(&mut samples, width, height, frame_index)?;
 
         let mut rgb_out = Vec::with_capacity(pixel_count);
         let mut alpha_out = if out_alpha {
@@ -1975,9 +2347,6 @@ fn halftone_high_depth_video(
         "audio_preserved": audio_preserved,
         "bitrate_kbps": bitrate_kbps,
     });
-    if let Some(report) = &halftone_report {
-        result["halftone"] = report.to_json(settings);
-    }
     Ok(result)
 }
 
@@ -2177,6 +2546,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
     if name == "halftone_print" {
         return halftone_print_operation(source, output, x);
+    }
+    if name == crate::oil_paint::OPERATION {
+        return oil_paint_effect_operation(source, output, x);
     }
     let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
     if name != "interchange_atoms" && !source_is_ppm {

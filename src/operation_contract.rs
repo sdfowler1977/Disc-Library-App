@@ -158,6 +158,22 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "oil_paint_effect" => {
+            props["brush_size"] = json!({"type":"integer","minimum":1});
+            props["stroke_length"] = json!({"type":"integer","minimum":1});
+            props["detail"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["canvas_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["canvas_grain"] = json!({"type":"integer","minimum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["directions"] = json!({"type":"integer","minimum":1});
+            props["anisotropy"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smoothing"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["spacing"] = json!({"type":"number","minimum":0.25,"maximum":4});
+            props["seed"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
+        }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
             props["color_mode"] = json!({
@@ -672,6 +688,57 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn oil_paint_effect_contract_has_no_artificial_64_cap_on_workers_or_brush_size() {
+        let entry = direct("oil_paint_effect", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "oil_paint_effect.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        assert!(
+            props["brush_size"].get("maximum").is_none(),
+            "oil_paint_effect.brush_size must not carry an artificial maximum: {}",
+            props["brush_size"]
+        );
+        assert!(
+            props["stroke_length"].get("maximum").is_none(),
+            "oil_paint_effect.stroke_length must not carry an artificial maximum: {}",
+            props["stroke_length"]
+        );
+        check(
+            "oil_paint_effect",
+            &json!({
+                "source": "in.ppm",
+                "output": "out.ppm",
+                "brush_size": 96,
+                "stroke_length": 128,
+                "workers": 96,
+            }),
+            false,
+        )
+        .expect("contract accepts brush_size > 64, stroke_length > 64 and workers > 64");
+        assert!(
+            check(
+                "oil_paint_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "brush_size": 0}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse brush_size == 0"
+        );
+        assert!(
+            check(
+                "oil_paint_effect",
+                &json!({"source": "in.ppm", "output": "out.ppm", "detail": 1.5}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse a detail share above one"
         );
     }
 }

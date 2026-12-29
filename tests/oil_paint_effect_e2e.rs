@@ -1,0 +1,1319 @@
+//! End-to-end verification of the oil painting engine on real picture
+//! material: a real P6 PPM still and a real H.264 Baseline MP4 clip, driven
+//! over the command line and the served MCP surface. Every claim is checked
+//! against the bytes the engine wrote, never against a value read back out of
+//! the engine's own receipt.
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "disc-library-oil-paint-e2e-{tag}-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for ScratchDir {
+    type Target = Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn bin_cmd(data_dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    cmd.env("DISC_LIBRARY_DATA", data_dir);
+    cmd
+}
+
+fn cli_ok(data_dir: &Path, request: &Value) -> Value {
+    let out = bin_cmd(data_dir)
+        .args(["--oil-paint-effect", &request.to_string()])
+        .output()
+        .expect("run disc-library --oil-paint-effect");
+    assert!(
+        out.status.success(),
+        "CLI oil_paint_effect failed for {request}: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("CLI stdout is not valid JSON for {request}: {e}"))
+}
+
+fn cli_err(data_dir: &Path, request: &Value) -> String {
+    let out = bin_cmd(data_dir)
+        .args(["--oil-paint-effect", &request.to_string()])
+        .output()
+        .expect("run disc-library --oil-paint-effect");
+    assert!(
+        !out.status.success(),
+        "CLI oil_paint_effect was expected to refuse {request}"
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+struct ServeHarness {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl ServeHarness {
+    fn start(data_dir: &Path) -> Self {
+        fs::create_dir_all(data_dir).unwrap();
+        fs::write(
+            data_dir.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut child = bin_cmd(data_dir)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn disc-library --serve");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(
+            line.starts_with("http://127.0.0.1:"),
+            "unexpected --serve startup banner: {line:?}"
+        );
+        let key = fs::read_to_string(data_dir.join("server.key")).unwrap();
+        Self { child, port, key }
+    }
+
+    fn raw_rpc(&self, payload: Value) -> Value {
+        let body = payload.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(180)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).unwrap();
+        let sep = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        serde_json::from_slice(&resp[sep + 4..]).expect("JSON-RPC response body")
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value) -> Value {
+        let reply = self.raw_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }));
+        assert!(
+            reply.get("error").is_none(),
+            "unexpected RPC protocol error: {reply}"
+        );
+        reply["result"].clone()
+    }
+
+    fn call_ok(&self, arguments: Value) -> Value {
+        let res = self.call_tool("oil_paint_effect", arguments.clone());
+        assert_eq!(
+            res["isError"],
+            json!(false),
+            "expected RPC oil_paint_effect success for {arguments}, got {res}"
+        );
+        res["structuredContent"].clone()
+    }
+
+    fn call_err(&self, arguments: Value) -> String {
+        let res = self.call_tool("oil_paint_effect", arguments.clone());
+        assert_eq!(
+            res["isError"],
+            json!(true),
+            "expected RPC oil_paint_effect error for {arguments}, got {res}"
+        );
+        res.to_string()
+    }
+
+    fn tool_names(&self) -> Vec<String> {
+        let reply = self.raw_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        reply["result"]["tools"]
+            .as_array()
+            .expect("the tool list")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    fn tool(&self, name: &str) -> Value {
+        let reply = self.raw_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        reply["result"]["tools"]
+            .as_array()
+            .expect("the tool list")
+            .iter()
+            .find(|tool| tool["name"].as_str() == Some(name))
+            .cloned()
+            .unwrap_or_else(|| panic!("the catalog does not carry {name}"))
+    }
+}
+
+impl Drop for ServeHarness {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real picture material
+// ---------------------------------------------------------------------------
+
+/// Write a real P6 PPM still.
+fn write_ppm(path: &Path, width: usize, height: usize, pixels: &[[u8; 3]]) {
+    let mut out = Vec::with_capacity(width * height * 3 + 32);
+    out.extend_from_slice(format!("P6\n{width} {height}\n255\n").as_bytes());
+    for pixel in pixels {
+        out.extend_from_slice(pixel);
+    }
+    fs::write(path, out).unwrap();
+}
+
+/// Read a real P6 PPM still back.
+fn read_ppm(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
+    let bytes = fs::read(path).expect("read the PPM");
+    let mut cursor = 0usize;
+    let token = |cursor: &mut usize| -> String {
+        while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        let start = *cursor;
+        while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        String::from_utf8_lossy(&bytes[start..*cursor]).into_owned()
+    };
+    assert_eq!(token(&mut cursor), "P6", "the still must be a binary PPM");
+    let width: usize = token(&mut cursor).parse().unwrap();
+    let height: usize = token(&mut cursor).parse().unwrap();
+    assert_eq!(token(&mut cursor), "255");
+    cursor += 1;
+    let mut pixels = Vec::with_capacity(width * height);
+    for _ in 0..width * height {
+        pixels.push([
+            bytes[cursor],
+            bytes[cursor + 1],
+            bytes[cursor + 2],
+        ]);
+        cursor += 3;
+    }
+    (width, height, pixels)
+}
+
+/// A still whose left third is dark and whose right two thirds are light, so
+/// the picture carries one strong vertical contour.
+fn vertical_edge(width: usize, height: usize) -> Vec<[u8; 3]> {
+    (0..height)
+        .flat_map(|_| {
+            (0..width).map(move |x| {
+                if x < width / 3 {
+                    [24, 28, 40]
+                } else {
+                    [232, 226, 210]
+                }
+            })
+        })
+        .collect()
+}
+
+/// The same picture turned on its side, so it carries one strong horizontal
+/// contour instead.
+fn horizontal_edge(width: usize, height: usize) -> Vec<[u8; 3]> {
+    (0..height)
+        .flat_map(|y| {
+            (0..width).map(move |_| {
+                if y < height / 3 {
+                    [24, 28, 40]
+                } else {
+                    [232, 226, 210]
+                }
+            })
+        })
+        .collect()
+}
+
+/// The mean absolute difference between a pixel and the one beside it, in the
+/// direction named. The direction is measured on the luma.
+fn gradient_energy(pixels: &[[u8; 3]], width: usize, height: usize, horizontal: bool) -> f64 {
+    let luma = |pixel: [u8; 3]| {
+        0.2126 * f64::from(pixel[0]) + 0.7152 * f64::from(pixel[1]) + 0.0722 * f64::from(pixel[2])
+    };
+    let mut total = 0.0f64;
+    let mut count = 0.0f64;
+    for y in 0..height {
+        for x in 0..width {
+            let here = luma(pixels[y * width + x]);
+            let other = if horizontal {
+                if x + 1 >= width {
+                    continue;
+                }
+                luma(pixels[y * width + x + 1])
+            } else {
+                if y + 1 >= height {
+                    continue;
+                }
+                luma(pixels[(y + 1) * width + x])
+            };
+            total += (here - other).abs();
+            count += 1.0;
+        }
+    }
+    if count == 0.0 {
+        0.0
+    } else {
+        total / count
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A real H.264 Baseline MP4 clip, built bit-exactly here
+// ---------------------------------------------------------------------------
+
+struct BitOut {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits: u8,
+}
+
+impl BitOut {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits: 0,
+        }
+    }
+
+    fn write_bit(&mut self, b: bool) {
+        self.cur = (self.cur << 1) | u8::from(b);
+        self.bits += 1;
+        if self.bits == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits = 0;
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, count: u8) {
+        for i in (0..count).rev() {
+            self.write_bit(((val >> i) & 1) != 0);
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = val + 1;
+        let bit_len = 32 - code_num.leading_zeros();
+        for _ in 0..(bit_len - 1) {
+            self.write_bit(false);
+        }
+        self.write_bits(code_num, bit_len as u8);
+    }
+
+    fn write_se(&mut self, val: i32) {
+        let code_num = if val <= 0 {
+            ((-val) as u32) * 2
+        } else {
+            (val as u32) * 2 - 1
+        };
+        self.write_ue(code_num);
+    }
+
+    fn align_zero(&mut self) {
+        while self.bits != 0 {
+            self.write_bit(false);
+        }
+    }
+
+    fn write_raw_bytes(&mut self, data: &[u8]) {
+        assert_eq!(self.bits, 0);
+        self.bytes.extend_from_slice(data);
+    }
+
+    fn into_nal(mut self, header: u8) -> Vec<u8> {
+        self.write_bit(true);
+        self.align_zero();
+        let mut out = Vec::with_capacity(self.bytes.len() + 16);
+        out.push(header);
+        let mut zeros = 0u8;
+        for b in self.bytes {
+            if zeros == 2 && b <= 3 {
+                out.push(3);
+                zeros = 0;
+            }
+            out.push(b);
+            zeros = if b == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+}
+
+/// The luma and the two chroma planes of a colour.
+fn planes_of(colour: [u8; 3]) -> (u8, u8, u8) {
+    let r = f64::from(colour[0]) / 255.0;
+    let g = f64::from(colour[1]) / 255.0;
+    let b = f64::from(colour[2]) / 255.0;
+    let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+    let cb = ((b - y) / 1.8556 + 0.5).clamp(0.0, 1.0);
+    let cr = ((r - y) / 1.5748 + 0.5).clamp(0.0, 1.0);
+    (
+        (y * 255.0).round() as u8,
+        (cb * 255.0).round() as u8,
+        (cr * 255.0).round() as u8,
+    )
+}
+
+/// A real H.264 Baseline MP4 clip whose frames carry lossless I_PCM
+/// macroblocks, so the decoded picture is the authored one. Every frame
+/// carries the same picture unless the clip is asked to move.
+fn build_encoded_clip(
+    width: usize,
+    height: usize,
+    frames: usize,
+    colour_of: impl Fn(usize, usize, usize) -> [u8; 3],
+) -> Vec<u8> {
+    assert_eq!(width % 16, 0);
+    assert_eq!(height % 16, 0);
+    assert!(frames > 0);
+    let mb_w = (width / 16) as u32;
+    let mb_h = (height / 16) as u32;
+
+    let mut sps = BitOut::new();
+    sps.write_bits(66, 8);
+    sps.write_bits(0xC0, 8);
+    sps.write_bits(31, 8);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(1);
+    sps.write_bit(false);
+    sps.write_ue(mb_w - 1);
+    sps.write_ue(mb_h - 1);
+    sps.write_bit(true);
+    sps.write_bit(false);
+    sps.write_bit(false);
+    sps.write_bit(false);
+    let sps = sps.into_nal(0x67);
+
+    let mut pps = BitOut::new();
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(false);
+    pps.write_bits(0, 2);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    let pps = pps.into_nal(0x68);
+
+    let mut samples: Vec<Vec<u8>> = Vec::with_capacity(frames);
+    for frame in 0..frames {
+        let mut idr = BitOut::new();
+        idr.write_ue(0);
+        idr.write_ue(7);
+        idr.write_ue(0);
+        idr.write_bits(0, 4);
+        idr.write_ue(0);
+        idr.write_bits(0, 4);
+        idr.write_bit(false);
+        idr.write_bit(false);
+        idr.write_se(0);
+        for mb_y in 0..mb_h {
+            for mb_x in 0..mb_w {
+                let (y, cb, cr) = planes_of(colour_of(mb_x as usize, mb_y as usize, frame));
+                idr.write_ue(25);
+                idr.align_zero();
+                idr.write_raw_bytes(&[y; 256]);
+                idr.write_raw_bytes(&[cb; 64]);
+                idr.write_raw_bytes(&[cr; 64]);
+            }
+        }
+        let nal = idr.into_nal(0x65);
+        let mut sample = Vec::with_capacity(4 + nal.len());
+        sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        sample.extend_from_slice(&nal);
+        samples.push(sample);
+    }
+
+    let mut avcc = Vec::new();
+    avcc.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out
+    }
+
+    let count = samples.len() as u32;
+    let duration = 40u32;
+    let total_duration = duration * count;
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::new();
+    for sample in &samples {
+        mdat_body.extend_from_slice(sample);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_body);
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&total_duration.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3;
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&total_duration.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&total_duration.to_be_bytes());
+
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    let mut avc1 = vec![0u8; 78];
+    avc1[6..8].copy_from_slice(&1u16.to_be_bytes());
+    avc1[24..26].copy_from_slice(&(width as u16).to_be_bytes());
+    avc1[26..28].copy_from_slice(&(height as u16).to_be_bytes());
+    avc1[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1[40..42].copy_from_slice(&1u16.to_be_bytes());
+    avc1[74..76].copy_from_slice(&24u16.to_be_bytes());
+    avc1[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    avc1.extend(mp4_box(b"avcC", &avcc));
+
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend(mp4_box(b"avc1", &avc1));
+
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&count.to_be_bytes());
+    stts[12..16].copy_from_slice(&duration.to_be_bytes());
+
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&count.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz = vec![0u8; 12 + samples.len() * 4];
+    stsz[8..12].copy_from_slice(&count.to_be_bytes());
+    for (index, sample) in samples.iter().enumerate() {
+        stsz[12 + index * 4..16 + index * 4].copy_from_slice(&(sample.len() as u32).to_be_bytes());
+    }
+
+    let mut stco = vec![0u8; 12];
+    stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco[8..12].copy_from_slice(&mdat_offset.to_be_bytes());
+
+    let mut stss = vec![0u8; 8 + samples.len() * 4];
+    stss[4..8].copy_from_slice(&count.to_be_bytes());
+    for index in 0..samples.len() {
+        stss[8 + index * 4..12 + index * 4].copy_from_slice(&((index + 1) as u32).to_be_bytes());
+    }
+
+    let mut stbl = Vec::new();
+    stbl.extend(mp4_box(b"stsd", &stsd));
+    stbl.extend(mp4_box(b"stts", &stts));
+    stbl.extend(mp4_box(b"stsc", &stsc));
+    stbl.extend(mp4_box(b"stsz", &stsz));
+    stbl.extend(mp4_box(b"stco", &stco));
+    stbl.extend(mp4_box(b"stss", &stss));
+
+    let mut minf = Vec::new();
+    minf.extend(mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf.extend(mp4_box(b"stbl", &stbl));
+
+    let mut mdia = Vec::new();
+    mdia.extend(mp4_box(b"mdhd", &mdhd));
+    mdia.extend(mp4_box(b"hdlr", &hdlr));
+    mdia.extend(mp4_box(b"minf", &minf));
+
+    let mut trak = Vec::new();
+    trak.extend(mp4_box(b"tkhd", &tkhd));
+    trak.extend(mp4_box(b"mdia", &mdia));
+
+    let mut moov = Vec::new();
+    moov.extend(mp4_box(b"mvhd", &mvhd));
+    moov.extend(mp4_box(b"trak", &trak));
+
+    let mut out = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len() + 8);
+    out.extend(ftyp);
+    out.extend(mdat);
+    out.extend(mp4_box(b"moov", &moov));
+    out
+}
+
+/// Read one 24-bit or 32-bit bitmap back into plain pixels.
+fn read_bmp(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
+    let bytes = fs::read(path).expect("read the bitmap");
+    assert_eq!(&bytes[0..2], b"BM");
+    let offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+    let header = u32::from_le_bytes(bytes[14..18].try_into().unwrap()) as usize;
+    assert_eq!(header, 40, "the exported bitmap must carry a plain header");
+    let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap()) as usize;
+    let raw_height = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
+    let height = raw_height.unsigned_abs() as usize;
+    let depth = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
+    assert!(depth == 24 || depth == 32, "unexpected bitmap depth {depth}");
+    let stride = width * (depth as usize / 8);
+    let bottom_up = raw_height > 0;
+    let mut pixels = vec![[0u8; 3]; width * height];
+    for row in 0..height {
+        let line = if bottom_up {
+            height - 1 - row
+        } else {
+            row
+        };
+        for x in 0..width {
+            let base = offset + line * stride + x * (depth as usize / 8);
+            pixels[row * width + x] = [bytes[base + 2], bytes[base + 1], bytes[base]];
+        }
+    }
+    (width, height, pixels)
+}
+
+// ---------------------------------------------------------------------------
+// The still
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_real_still_is_painted_and_the_receipt_describes_the_strokes() {
+    let home = ScratchDir::new("still");
+    let source = home.join("edge.ppm");
+    let (width, height) = (72usize, 54usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+    let output = home.join("painted.ppm");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+
+    assert_eq!(result["format"], json!("ppm"));
+    assert_eq!(result["width"], json!(width));
+    assert_eq!(result["height"], json!(height));
+    let report = &result["oil_paint"];
+    assert_eq!(report["pixels"], json!((width * height) as u64));
+    assert_eq!(report["brush_size"], json!(6));
+    assert_eq!(report["stroke_length"], json!(18));
+    assert!(
+        report["strokes"].as_u64().expect("the brush marks") > 0,
+        "the painting laid no brush marks down: {report}"
+    );
+    let coverage = report["coverage"].as_f64().expect("the coverage");
+    assert!(coverage > 0.0 && coverage <= 1.0, "the coverage is {coverage}");
+
+    assert!(output.is_file(), "the painted still was not written");
+    let (out_width, out_height, painted) = read_ppm(&output);
+    assert_eq!((out_width, out_height), (width, height));
+    assert_ne!(painted, vertical_edge(width, height), "the paint left the picture alone");
+}
+
+#[test]
+fn a_blend_of_nothing_leaves_the_picture_alone_and_a_full_blend_replaces_it() {
+    let home = ScratchDir::new("blend");
+    let source = home.join("edge.ppm");
+    let (width, height) = (48usize, 36usize);
+    let original = vertical_edge(width, height);
+    write_ppm(&source, width, height, &original);
+
+    let untouched = home.join("untouched.ppm");
+    cli_ok(
+        &home,
+        &json!({"source": source, "output": untouched, "blend": 0.0}),
+    );
+    let (_, _, pixels) = read_ppm(&untouched);
+    assert_eq!(
+        pixels, original,
+        "a blend of nothing must leave the picture exactly as it was"
+    );
+
+    let replaced = home.join("replaced.ppm");
+    cli_ok(
+        &home,
+        &json!({"source": source, "output": replaced, "blend": 1.0}),
+    );
+    let (_, _, pixels) = read_ppm(&replaced);
+    assert_ne!(pixels, original, "a full blend must replace the picture");
+}
+
+#[test]
+fn the_same_request_paints_the_same_picture_however_many_workers_lay_the_strokes_down() {
+    let home = ScratchDir::new("workers");
+    let source = home.join("edge.ppm");
+    let (width, height) = (64usize, 48usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+
+    let mut painted = Vec::new();
+    for workers in [1usize, 4, 96] {
+        let output = home.join(format!("painted-{workers}.ppm"));
+        let result = cli_ok(
+            &home,
+            &json!({
+                "source": source,
+                "output": output,
+                "workers": workers,
+                "seed": 7,
+            }),
+        );
+        assert_eq!(
+            result["oil_paint"]["workers"],
+            json!(workers as u64),
+            "the request named {workers} workers and the receipt must say so"
+        );
+        painted.push(fs::read(&output).expect("read the painted still"));
+    }
+    assert_eq!(
+        painted[0], painted[1],
+        "the picture painted by one worker and by four must be the same picture"
+    );
+    assert_eq!(
+        painted[1], painted[2],
+        "the picture painted by four workers and by ninety-six must be the same picture"
+    );
+}
+
+#[test]
+fn the_seed_moves_the_brush_marks() {
+    let home = ScratchDir::new("seed");
+    let source = home.join("edge.ppm");
+    let (width, height) = (64usize, 48usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+
+    let first = home.join("seed-one.ppm");
+    let second = home.join("seed-two.ppm");
+    let one = cli_ok(
+        &home,
+        &json!({"source": source, "output": first, "seed": 1}),
+    );
+    let two = cli_ok(
+        &home,
+        &json!({"source": source, "output": second, "seed": 2}),
+    );
+    assert_eq!(one["oil_paint"]["seed"], json!(1));
+    assert_eq!(two["oil_paint"]["seed"], json!(2));
+    assert_ne!(
+        fs::read(&first).unwrap(),
+        fs::read(&second).unwrap(),
+        "a different seed must move the brush marks"
+    );
+}
+
+#[test]
+fn the_strokes_run_along_the_contour_they_sit_on() {
+    let home = ScratchDir::new("contours");
+    let (width, height) = (64usize, 64usize);
+
+    let vertical_source = home.join("vertical.ppm");
+    write_ppm(&vertical_source, width, height, &vertical_edge(width, height));
+    let vertical_output = home.join("vertical-painted.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": vertical_source,
+            "output": vertical_output,
+            "brush_size": 8,
+            "stroke_length": 24,
+            "detail": 0.5,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+        }),
+    );
+    let (_, _, vertical) = read_ppm(&vertical_output);
+    let across = gradient_energy(&vertical, width, height, true);
+    let along = gradient_energy(&vertical, width, height, false);
+    assert!(
+        across > along * 1.5,
+        "a vertical contour must leave a vertical edge: across={across} along={along}"
+    );
+
+    let horizontal_source = home.join("horizontal.ppm");
+    write_ppm(&horizontal_source, width, height, &horizontal_edge(width, height));
+    let horizontal_output = home.join("horizontal-painted.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": horizontal_source,
+            "output": horizontal_output,
+            "brush_size": 8,
+            "stroke_length": 24,
+            "detail": 0.5,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+        }),
+    );
+    let (_, _, horizontal) = read_ppm(&horizontal_output);
+    let across = gradient_energy(&horizontal, width, height, true);
+    let along = gradient_energy(&horizontal, width, height, false);
+    assert!(
+        along > across * 1.5,
+        "a horizontal contour must leave a horizontal edge: across={across} along={along}"
+    );
+}
+
+#[test]
+fn the_detail_control_keeps_more_of_the_picture_when_it_rises() {
+    let home = ScratchDir::new("detail");
+    let source = home.join("edge.ppm");
+    let (width, height) = (64usize, 48usize);
+    let original = vertical_edge(width, height);
+    write_ppm(&source, width, height, &original);
+
+    let mut differences = Vec::new();
+    for detail in [0.0f64, 1.0] {
+        let output = home.join(format!("detail-{detail}.ppm"));
+        cli_ok(
+            &home,
+            &json!({
+                "source": source,
+                "output": output,
+                "detail": detail,
+                "canvas_texture": 0.0,
+                "blend": 1.0,
+            }),
+        );
+        let (_, _, painted) = read_ppm(&output);
+        let difference: u64 = painted
+            .iter()
+            .zip(original.iter())
+            .map(|(a, b)| u64::from(a[0].abs_diff(b[0])) + u64::from(a[1].abs_diff(b[1])) + u64::from(a[2].abs_diff(b[2])))
+            .sum();
+        differences.push(difference);
+    }
+    assert!(
+        differences[1] < differences[0],
+        "a detail of one must keep more of the picture than a detail of none: {differences:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The clip
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_real_clip_is_painted_frame_by_frame_and_the_strokes_hold_still() {
+    let home = ScratchDir::new("clip");
+    let source = home.join("clip.mp4");
+    let width = 64usize;
+    let height = 48usize;
+    let frames = 3usize;
+    let encoded = build_encoded_clip(width, height, frames, |mb_x, _, _| {
+        if mb_x == 0 {
+            [16, 18, 28]
+        } else {
+            [230, 224, 206]
+        }
+    });
+    fs::write(&source, &encoded).unwrap();
+    let output = home.join("painted.mov");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+
+    assert_eq!(result["format"], json!("video"));
+    assert_eq!(result["container"], json!("mov"));
+    assert_eq!(result["width"], json!(width));
+    assert_eq!(result["height"], json!(height));
+    assert_eq!(result["frames"], json!(frames));
+    assert_eq!(result["oil_paint"]["pixels"], json!((width * height * frames) as u64));
+    assert!(output.is_file(), "the painted clip was not written");
+
+    // The painted clip is a real video: the engine reads its frames back out
+    // into bitmaps, and every frame of a clip whose picture never moved must
+    // carry the same strokes.
+    let frames_dir = home.join("frames");
+    let export = bin_cmd(&home)
+        .args([
+            "--bmp-sequence",
+            &json!({
+                "action": "export",
+                "source": output,
+                "output": frames_dir,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run disc-library --bmp-sequence");
+    assert!(
+        export.status.success(),
+        "the painted clip could not be read back: stderr={}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let export: Value = serde_json::from_slice(&export.stdout).expect("the export result");
+    assert_eq!(export["frames"], json!(frames));
+
+    let mut painted_frames = Vec::new();
+    for index in 0..frames {
+        let name = format!("frame{:04}.bmp", index + 1);
+        let (out_width, out_height, pixels) = read_bmp(&frames_dir.join(name));
+        assert_eq!((out_width, out_height), (width, height));
+        painted_frames.push(pixels);
+    }
+    for index in 1..frames {
+        assert_eq!(
+            painted_frames[index], painted_frames[0],
+            "the strokes must hold their place from one frame of the clip to the next"
+        );
+    }
+}
+
+#[test]
+fn a_moving_clip_keeps_its_frames_and_its_shape() {
+    let home = ScratchDir::new("moving");
+    let source = home.join("moving.mp4");
+    let width = 64usize;
+    let height = 48usize;
+    let frames = 3usize;
+    let encoded = build_encoded_clip(width, height, frames, |mb_x, _, frame| {
+        let shift = (mb_x + frame) % 3;
+        if shift == 0 {
+            [16, 18, 28]
+        } else {
+            [230, 224, 206]
+        }
+    });
+    fs::write(&source, &encoded).unwrap();
+    let output = home.join("painted.mov");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+    assert_eq!(result["format"], json!("video"));
+    assert_eq!(result["container"], json!("mov"));
+    assert_eq!(result["frames"], json!(frames));
+    assert_eq!(result["width"], json!(width));
+    assert_eq!(result["height"], json!(height));
+    assert!(output.is_file(), "the painted clip was not written");
+
+    let frames_dir = home.join("frames");
+    let export = bin_cmd(&home)
+        .args([
+            "--bmp-sequence",
+            &json!({
+                "action": "export",
+                "source": output,
+                "output": frames_dir,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run disc-library --bmp-sequence");
+    assert!(
+        export.status.success(),
+        "the painted clip could not be read back: stderr={}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let export: Value = serde_json::from_slice(&export.stdout).expect("the export result");
+    assert_eq!(export["frames"], json!(frames));
+    assert_eq!(export["width"], json!(width));
+    assert_eq!(export["height"], json!(height));
+
+    let mut painted_frames = Vec::new();
+    for index in 0..frames {
+        let name = format!("frame{:04}.bmp", index + 1);
+        let (out_width, out_height, pixels) = read_bmp(&frames_dir.join(name));
+        assert_eq!((out_width, out_height), (width, height));
+        painted_frames.push(pixels);
+    }
+
+    // The picture of the clip moves, so no two of its frames may carry the
+    // same picture once it has been painted.
+    assert_ne!(painted_frames[0], painted_frames[1]);
+    assert_ne!(painted_frames[1], painted_frames[2]);
+
+    // The shape of the clip survives the painting: every frame still holds a
+    // dark band against a light ground, and the band has moved with the
+    // picture it belongs to.
+    let mut dark_centres = Vec::new();
+    for (index, frame) in painted_frames.iter().enumerate() {
+        let mut dark = 0usize;
+        let mut centre = 0f64;
+        for (x, pixel) in frame.iter().enumerate() {
+            let luma = 0.2126 * f64::from(pixel[0])
+                + 0.7152 * f64::from(pixel[1])
+                + 0.0722 * f64::from(pixel[2]);
+            if luma < 100.0 {
+                dark += 1;
+                centre += x as f64;
+            }
+        }
+        assert!(
+            dark * 5 > width * height && dark * 5 < width * height * 4,
+            "the painted frame {index} must keep the shape of the clip: {dark} dark pixels of {}",
+            width * height
+        );
+        dark_centres.push(centre / dark as f64);
+    }
+    assert!(
+        (dark_centres[0] - dark_centres[1]).abs() > 2.0
+            && (dark_centres[1] - dark_centres[2]).abs() > 2.0,
+        "the painted frames must keep the moving shape of the clip: {dark_centres:?}"
+    );
+
+    // The same picture also writes into a Matroska container, and the engine
+    // hands back the container and the codec it wrote.
+    let matroska = home.join("painted.mkv");
+    let mkv = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": matroska,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+    assert_eq!(mkv["container"], json!("mkv"));
+    assert_eq!(mkv["codec"], json!("ffv1"));
+    assert_eq!(mkv["frames"], json!(frames));
+    assert_eq!(mkv["width"], json!(width));
+    assert_eq!(mkv["height"], json!(height));
+    assert!(matroska.is_file(), "the painted matroska clip was not written");
+    let head = fs::read(&matroska).expect("read the painted matroska clip");
+    assert_eq!(
+        &head[..4],
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        "the painted matroska clip must carry an EBML header"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The served surface
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_served_surface_paints_the_same_picture() {
+    let home = ScratchDir::new("served");
+    let source = home.join("edge.ppm");
+    let (width, height) = (64usize, 48usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+
+    let harness = ServeHarness::start(&home);
+    let names = harness.tool_names();
+    assert!(
+        names.iter().any(|name| name == "oil_paint_effect"),
+        "the served catalog does not carry the oil painting operation: {names:?}"
+    );
+    let tool = harness.tool("oil_paint_effect");
+    let properties = &tool["inputSchema"]["properties"];
+    for field in [
+        "source",
+        "output",
+        "brush_size",
+        "stroke_length",
+        "detail",
+        "canvas_texture",
+        "canvas_grain",
+        "blend",
+        "directions",
+        "anisotropy",
+        "temporal_smoothing",
+        "spacing",
+        "seed",
+        "workers",
+        "accelerator",
+        "bitrate_kbps",
+    ] {
+        assert!(
+            properties.get(field).is_some(),
+            "the served schema does not carry the {field} control: {properties}"
+        );
+    }
+    assert!(
+        properties["workers"].get("maximum").is_none(),
+        "the served schema must not cap the worker count: {}",
+        properties["workers"]
+    );
+
+    let served_output = home.join("served.ppm");
+    let served = harness.call_ok(
+        json!({
+            "source": source,
+            "output": served_output,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+    assert_eq!(served["oil_paint"]["pixels"], json!((width * height) as u64));
+    assert!(served_output.is_file(), "the served painting was not written");
+
+    // The command line and the served surface paint the same picture.
+    let cli_output = home.join("cli.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_output,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+    assert_eq!(
+        fs::read(&served_output).unwrap(),
+        fs::read(&cli_output).unwrap(),
+        "the served surface must paint the picture the command line paints"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The failures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_painting_refuses_a_source_it_cannot_read() {
+    let home = ScratchDir::new("missing");
+    let missing = home.join("not-here.ppm");
+    let output = home.join("painted.ppm");
+    let request = json!({"source": missing, "output": output});
+
+    let error = cli_err(&home, &request);
+    assert!(
+        error.contains("not-here.ppm") || error.to_lowercase().contains("no such file"),
+        "the refusal must name the source it cannot read: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "a refused painting must not leave an output behind"
+    );
+}
+
+#[test]
+fn the_painting_refuses_a_control_it_does_not_carry() {
+    let home = ScratchDir::new("unknown");
+    let source = home.join("edge.ppm");
+    let (width, height) = (32usize, 24usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+    let output = home.join("painted.ppm");
+
+    let error = cli_err(
+        &home,
+        &json!({"source": source, "output": output, "impressionism": 3}),
+    );
+    assert!(
+        error.contains("impressionism"),
+        "the refusal must name the control it does not carry: {error}"
+    );
+}
+
+#[test]
+fn the_painting_refuses_a_brush_it_cannot_work_with() {
+    let home = ScratchDir::new("range");
+    let source = home.join("edge.ppm");
+    let (width, height) = (32usize, 24usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+    let output = home.join("painted.ppm");
+
+    let error = cli_err(
+        &home,
+        &json!({"source": source, "output": output, "brush_size": 0}),
+    );
+    assert!(
+        error.contains("brush_size"),
+        "the refusal must name the control out of range: {error}"
+    );
+}
+
+#[test]
+fn the_served_surface_refuses_the_same_request_the_command_line_refuses() {
+    let home = ScratchDir::new("served-failure");
+    let missing = home.join("not-here.ppm");
+    let output = home.join("painted.ppm");
+
+    let harness = ServeHarness::start(&home);
+    let error = harness.call_err(json!({"source": missing, "output": output}));
+    assert!(
+        error.contains("not-here.ppm") || error.to_lowercase().contains("no such file"),
+        "the served refusal must name the source it cannot read: {error}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The settings registry and the widget declaration
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_settings_registry_carries_the_oil_painting_operation() {
+    let home = ScratchDir::new("settings");
+    let set = bin_cmd(&home)
+        .args([
+            "--settings-set",
+            "oil_paint_effect={\"brush_size\":12,\"detail\":0.5,\"blend\":0.9}",
+        ])
+        .output()
+        .expect("run disc-library --settings-set");
+    assert!(
+        set.status.success(),
+        "the settings registry refused the oil painting defaults: stderr={}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+
+    let got = bin_cmd(&home)
+        .args(["--settings-get", "oil_paint_effect"])
+        .output()
+        .expect("run disc-library --settings-get");
+    assert!(
+        got.status.success(),
+        "the settings registry could not read the oil painting defaults: stderr={}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let row: Value = serde_json::from_slice(&got.stdout).expect("the settings row");
+    assert_eq!(row["key"], json!("oil_paint_effect"));
+    assert_eq!(row["value"], json!("{\"brush_size\":12,\"detail\":0.5,\"blend\":0.9}"));
+
+    // A saved default the engine cannot work with is refused.
+    let refused = bin_cmd(&home)
+        .args([
+            "--settings-set",
+            "oil_paint_effect={\"brush_size\":0}",
+        ])
+        .output()
+        .expect("run disc-library --settings-set");
+    assert!(
+        !refused.status.success(),
+        "the settings registry accepted a brush of no size"
+    );
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("brush_size"),
+        "the refusal must name the control out of range: {error}"
+    );
+}
+
+#[test]
+fn the_operations_widget_declares_the_oil_painting_controls() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let raw = fs::read_to_string(&path).expect("read the operations widget");
+    let mut document: Value = serde_json::from_str(&raw).expect("the operations widget parses");
+    let declared = document["content_digest"]
+        .as_str()
+        .expect("the content digest")
+        .to_owned();
+    document.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&document).unwrap();
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(declared, computed, "the operations widget digest is stale");
+
+    let fields: Vec<String> = document["controls"]["oil_paint_effect"]["fields"]
+        .as_array()
+        .expect("the oil painting fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    for field in [
+        "source:path",
+        "output:path",
+        "brush_size:uint",
+        "stroke_length:uint",
+        "detail:float",
+        "canvas_texture:float",
+        "canvas_grain:uint",
+        "blend:float",
+        "directions:uint",
+        "anisotropy:float",
+        "temporal_smoothing:float",
+        "spacing:float",
+        "seed:uint",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint",
+    ] {
+        assert!(
+            fields.iter().any(|carried| carried == field),
+            "the operations widget does not declare {field}: {fields:?}"
+        );
+    }
+}

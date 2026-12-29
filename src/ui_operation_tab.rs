@@ -6532,6 +6532,64 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines an oil painting receipt is read as.
+fn format_oil_paint_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("oil_paint") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let brush_size = report["brush_size"].as_u64().unwrap_or(0);
+    let stroke_length = report["stroke_length"].as_u64().unwrap_or(0);
+    let detail = report["detail"].as_f64().unwrap_or(0.0);
+    let blend = report["blend"].as_f64().unwrap_or(0.0);
+    let directions = report["directions"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Oil paint  ·  {brush_size} px brush  ·  {stroke_length} px strokes"),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Detail  ·  {detail:.2}  ·  blend {blend:.2}  ·  {directions} directions"),
+    );
+    let strokes = report["strokes"].as_u64().unwrap_or(0);
+    let painted = report["painted_pixels"].as_u64().unwrap_or(0);
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let coverage = report["coverage"].as_f64().unwrap_or(0.0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Brush marks  ·  {strokes}  ·  {painted} of {pixels} pixels painted  ·  {:.1}%",
+            coverage * 100.0
+        ),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let class = exec["device_class"].as_str().unwrap_or("cpu");
+        let precision = exec["precision"].as_str().unwrap_or("");
+        if let Some(reason) = exec["fallback"]["reason"].as_str() {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})  ·  fallback: {reason}"),
+            );
+        } else {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})"),
+            );
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10300,6 +10358,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "oil_paint_effect" {
+            let lines = format_oil_paint_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Paint"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -10607,6 +10671,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "oil_paint_effect"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));

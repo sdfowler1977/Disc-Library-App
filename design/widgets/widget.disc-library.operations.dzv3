@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7e618e1b0e66d9e0b34ca4bb04f8a51cf26d2c2e09be23dfd84bf41be5ee47b3",
+  "content_digest": "sha256:dc03345f806f553bd2ee584c82092ae64a1b90eba8da4fc6c65f5f9361d89e46",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -194,6 +194,27 @@
         "ink:text",
         "paper:text",
         "black_generation:float",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "oil_paint_effect": {
+      "label": "Oil paint",
+      "fields": [
+        "source:path",
+        "output:path",
+        "brush_size:uint",
+        "stroke_length:uint",
+        "detail:float",
+        "canvas_texture:float",
+        "canvas_grain:uint",
+        "blend:float",
+        "directions:uint",
+        "anisotropy:float",
+        "temporal_smoothing:float",
+        "spacing:float",
+        "seed:uint",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
