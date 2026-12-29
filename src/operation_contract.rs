@@ -158,6 +158,19 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "pencil_sketch" => {
+            props["style"] = json!({"type":"string","enum":["graphite","colored_pencil","charcoal"]});
+            props["line_strength"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["hatch_density"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["hatch_angle"] = json!({"type":"number","minimum":0,"maximum":180});
+            props["detail"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["color_retention"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":4});
+            props["seed"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
             props["color_mode"] = json!({

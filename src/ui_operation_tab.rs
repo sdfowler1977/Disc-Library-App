@@ -114,6 +114,25 @@ fn halftone_frame_for_canvas(
         _preview_lease: Some(preview._lease),
     })
 }
+type PencilFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+fn pencil_frame_for_canvas(
+    preview: crate::pencil_sketch::Preview,
+) -> Result<PencilFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
+    })
+}
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
     if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
     let scale = (c.px(w) as f64 / frame.width as f64)
@@ -6532,6 +6551,71 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines a pencil sketch receipt is read as.
+fn format_pencil_sketch_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("pencil_sketch") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let style = report["style"].as_str().unwrap_or("graphite");
+    let line_strength = report["line_strength"].as_f64().unwrap_or(0.0);
+    let hatch_density = report["hatch_density"].as_f64().unwrap_or(0.0);
+    let hatch_angle = report["hatch_angle"].as_f64().unwrap_or(0.0);
+    let detail = report["detail"].as_f64().unwrap_or(0.0);
+    let paper_texture = report["paper_texture"].as_f64().unwrap_or(0.0);
+    let color_retention = report["color_retention"].as_f64().unwrap_or(0.0);
+    let blend = report["blend"].as_f64().unwrap_or(0.0);
+    let seed = report["seed"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Pencil sketch  ·  {style}  ·  line {line_strength:.2}  ·  hatch {hatch_density:.2} at {hatch_angle:.0}°"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Detail {detail:.2}  ·  paper {paper_texture:.2}  ·  colour {color_retention:.2}  ·  blend {blend:.2}  ·  seed {seed}"
+        ),
+    );
+    let coverage = report["coverage"].as_f64().unwrap_or(0.0);
+    let ink_pixels = report["ink_pixels"].as_u64().unwrap_or(0);
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Graphite  ·  {:.1}% of {pixels} pixels  ·  {ink_pixels} marked",
+            coverage * 100.0
+        ),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
+        let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
+        let class = exec["device_class"].as_str().unwrap_or("cpu");
+        let precision = exec["precision"].as_str().unwrap_or("");
+        if let Some(reason) = exec["fallback"]["reason"].as_str() {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})  ·  fallback: {reason}"),
+            );
+        } else {
+            push_wrapped(
+                &mut lines,
+                format!("Compute  ·  {selected} ({class}, {precision})"),
+            );
+        }
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        push_wrapped(&mut lines, format!("Depth  ·  {bit_depth}-bit"));
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10300,6 +10384,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "pencil_sketch" {
+            let lines = format_pencil_sketch_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Sketch"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -10607,6 +10697,7 @@ fn operation_result_lines(
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
+                | "pencil_sketch"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11161,6 +11252,12 @@ struct OperationPanel {
     halftone_preview_key: String,
     halftone_preview_pending: String,
     halftone_preview_error: String,
+    pencil_frame: Option<PencilFrame>,
+    pencil_view: bool,
+    pencil_preview_rx: Option<Receiver<Result<PencilFrame, String>>>,
+    pencil_preview_key: String,
+    pencil_preview_pending: String,
+    pencil_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11262,6 +11359,12 @@ impl Default for OperationPanel {
             halftone_preview_key: String::new(),
             halftone_preview_pending: String::new(),
             halftone_preview_error: String::new(),
+            pencil_frame: None,
+            pencil_view: false,
+            pencil_preview_rx: None,
+            pencil_preview_key: String::new(),
+            pencil_preview_pending: String::new(),
+            pencil_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -13869,6 +13972,11 @@ impl App {
         if key == "op:halftone-close" || key == "op:halftone-view" {
             self.operation.halftone_view =
                 key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:pencil-close" || key == "op:pencil-view" {
+            self.operation.pencil_view =
+                key == "op:pencil-view" && self.operation.pencil_frame.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -16538,6 +16646,71 @@ impl App {
             self.operation.halftone_frame = None;
             self.operation.halftone_view = false;
         }
+        if let Some(rx) = &self.operation.pencil_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.pencil_preview_rx = None;
+                if self.operation.pencil_preview_key == self.operation.pencil_preview_pending {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.pencil_frame = Some(frame);
+                            self.operation.pencil_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.pencil_frame = None;
+                            self.operation.pencil_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.pencil_preview_key.clear();
+                }
+            }
+        }
+        // The sketch is previewed as the panel changes, so the picture the
+        // operation would write is on show before the operation runs.
+        let pencil_request = (self.operation.kind == "pencil_sketch")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = pencil_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.pencil_preview_pending {
+                self.operation.pencil_frame = None;
+                self.operation.pencil_view = false;
+                self.operation.pencil_preview_error.clear();
+                self.operation.pencil_preview_pending = key.clone();
+            }
+            if self.operation.pencil_preview_rx.is_none()
+                && key != self.operation.pencil_preview_key
+            {
+                self.operation.pencil_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::pencil_preview(&value)
+                        .and_then(|preview| pencil_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.pencil_preview_rx = Some(rx),
+                    Err(e) => self.operation.pencil_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.pencil_preview_pending.clear();
+            self.operation.pencil_preview_key.clear();
+            self.operation.pencil_preview_error.clear();
+            self.operation.pencil_frame = None;
+            self.operation.pencil_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -16935,6 +17108,14 @@ impl App {
                 c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.pencil_view && self.operation.kind == "pencil_sketch" {
+            if let Some(frame) = &self.operation.pencil_frame {
+                c.txt(x + 24, 107, width - 200, "Pencil sketch", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:pencil-close", "Back", 0);
                 return;
             }
         }
@@ -18411,6 +18592,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "pencil_sketch" {
+            let label = if self.operation.pencil_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.pencil_frame.is_some() { "View sketch" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.pencil_frame.is_some() { "op:pencil-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -18688,6 +18875,9 @@ impl App {
             }
             if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "pencil_sketch" && !self.operation.pencil_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.pencil_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -30171,6 +30361,162 @@ mod operation_tests {
         )
         .expect("the halftone receipt formats readable lines");
         assert!(lines[0].starts_with("Halftone"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_pencil_panel_previews_the_sketch_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pencil-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("sketched.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for index in 0..64 {
+            // The left half stays dark and the right half stays light. A fine
+            // checkerboard would blur into one tone at this picture size, so
+            // the two halves keep the sketch's dark and light regions apart.
+            let level = if index % 8 < 4 { 40 } else { 210 };
+            ppm.extend_from_slice(&[level, level, level]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:pencil_sketch").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel offers every runtime control of the sketch, over the
+        // pages of fields it spreads them across.
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:line_strength",
+            "op:field:hatch_density",
+            "op:field:hatch_angle",
+            "op:field:detail",
+            "op:field:paper_texture",
+            "op:field:color_retention",
+            "op:field:blend",
+            "op:field:seed",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+            "op:choice:style:graphite",
+            "op:choice:style:colored_pencil",
+            "op:choice:style:charcoal",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the panel does not carry {action}"
+            );
+        }
+        // Cycling the 3-option style control reaches every style and returns to graphite.
+        for style in ["graphite", "colored_pencil", "charcoal", "graphite"] {
+            app.action(&format!("op:choice:style:{style}")).unwrap();
+            assert_eq!(app.operation.field("style"), style);
+        }
+
+        // A source puts the live preview on show before the operation runs.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.pencil_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (frame_width, frame_height, frame_rgba) = {
+            let frame = app
+                .operation
+                .pencil_frame
+                .as_ref()
+                .unwrap_or_else(|| panic!("the preview failed: {}", app.operation.pencil_preview_error));
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((frame_width, frame_height), (8, 8));
+        // The preview carries a sketch, not the picture it read: the dark
+        // pixels stay graphite and the light ones stay paper.
+        assert!(
+            frame_rgba.chunks_exact(4).all(|pixel| pixel[3] == 255),
+            "the preview must be opaque"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] < 200),
+            "the preview carries no graphite"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] > 40),
+            "the preview carries no paper"
+        );
+        // The dark half of the source keeps graphite and the light half keeps
+        // paper, so the interior of the dark half stays darker than the
+        // interior of the light half. The two boundary columns sit between.
+        let region_mean = |columns: std::ops::Range<usize>| -> f64 {
+            let pixels: Vec<u32> = frame_rgba
+                .chunks_exact(4)
+                .enumerate()
+                .filter(|(i, _)| columns.contains(&(i % 8)))
+                .map(|(_, px)| u32::from(px[0]))
+                .collect();
+            pixels.iter().sum::<u32>() as f64 / pixels.len() as f64
+        };
+        let dark_mean = region_mean(0..3);
+        let light_mean = region_mean(5..8);
+        assert!(
+            dark_mean < light_mean,
+            "the pencil preview inverted dark and light tones ({dark_mean} >= {light_mean})"
+        );
+
+        // The sketch view opens over the panel and closes again.
+        app.action("op:pencil-view").unwrap();
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_PENCIL_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Pencil sketch");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:pencil-close"),
+            "the sketch view does not close"
+        );
+        app.action("op:pencil-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.pencil_view);
+
+        // The operation writes the sketch the preview showed.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "the sketch did not finish");
+        assert!(output.is_file(), "the sketch wrote no picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n8 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        // The receipt reads as lines a person can read.
+        let (lines, _) = operation_result_lines(
+            "pencil_sketch",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the pencil receipt formats readable lines");
+        assert!(lines[0].starts_with("Pencil"), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Compute")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
         assert!(

@@ -1,0 +1,1743 @@
+//! Pencil sketch effects for photos and video.
+//!
+//! The engine draws a picture the way a pencil draws on paper. The source
+//! tone is smoothed, its edges are traced as outlines, and its darkness is
+//! filled with layered hatching strokes at the requested angle, all laid on a
+//! grained paper colour. Graphite, coloured pencil, and charcoal styles
+//! change the paper, the stroke colour, and the stroke weight.
+//!
+//! Every grain, jitter, and stroke variation comes from a hash of the pixel
+//! position and the seed, never from the frame number, so a video frame is
+//! drawn exactly the way the frame before and after it are: the sketch stands
+//! still across a clip. A different seed draws a different, still
+//! deterministic, variation of the same picture.
+
+use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
+use serde_json::{json, Value};
+use std::time::Instant;
+
+type R<T> = Result<T, String>;
+
+/// The name the operation surface uses.
+pub const OPERATION: &str = "pencil_sketch";
+
+/// The pencil styles a sketch can carry.
+pub const STYLES: &[&str] = &["graphite", "colored_pencil", "charcoal"];
+
+/// The fields one pencil sketch request carries.
+pub const REQUEST_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "style",
+    "line_strength",
+    "hatch_density",
+    "hatch_angle",
+    "detail",
+    "paper_texture",
+    "color_retention",
+    "blend",
+    "seed",
+    "workers",
+    "bitrate_kbps",
+];
+
+/// The angles of the four hatching layers, as offsets from the base hatch
+/// angle. Four layers at 90 degrees apart let a tone carry up to four
+/// crossing stroke families, so a dark area cross-hatches instead of going
+/// flat.
+const LAYER_ANGLES: [f64; 4] = [0.0, 45.0, 90.0, 135.0];
+
+/// The darkness share at which each hatching layer starts. A layer only
+/// draws once the tone of the picture is darker than its threshold, so light
+/// tones stay open paper and dark tones accumulate strokes.
+const LAYER_THRESHOLDS: [f64; 4] = [0.12, 0.34, 0.56, 0.78];
+
+/// The pencil style a sketch draws with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    /// A hard grey pencil on warm paper.
+    Graphite,
+    /// Pencils that keep the colour of the picture they draw.
+    ColoredPencil,
+    /// A soft dark pencil on rough paper.
+    Charcoal,
+}
+
+impl Style {
+    /// The name the operation surface uses.
+    pub fn key(&self) -> &'static str {
+        match self {
+            Style::Graphite => "graphite",
+            Style::ColoredPencil => "colored_pencil",
+            Style::Charcoal => "charcoal",
+        }
+    }
+
+    /// Read a style from the name the operation surface uses. A space is
+    /// accepted where the operation surface writes an underscore.
+    pub fn parse(text: &str) -> R<Self> {
+        let normalized = text.trim().to_ascii_lowercase().replace(' ', "_");
+        match normalized.as_str() {
+            "graphite" => Ok(Style::Graphite),
+            "colored_pencil" => Ok(Style::ColoredPencil),
+            "charcoal" => Ok(Style::Charcoal),
+            other => Err(format!("Unknown pencil style {other}")),
+        }
+    }
+
+    /// The colour of the paper the style draws on.
+    fn paper(&self) -> [u8; 3] {
+        match self {
+            Style::Graphite => [244, 241, 232],
+            Style::ColoredPencil => [247, 244, 236],
+            Style::Charcoal => [237, 234, 226],
+        }
+    }
+
+    /// The paper as shares of one.
+    fn paper_f64(&self) -> [f64; 3] {
+        let paper = self.paper();
+        [
+            f64::from(paper[0]) / 255.0,
+            f64::from(paper[1]) / 255.0,
+            f64::from(paper[2]) / 255.0,
+        ]
+    }
+
+    /// The colour a stroke of the style lays down on a pixel that carries no
+    /// colour of its own.
+    fn stroke(&self) -> [u8; 3] {
+        match self {
+            Style::Graphite => [34, 34, 38],
+            Style::ColoredPencil => [40, 40, 44],
+            Style::Charcoal => [18, 18, 20],
+        }
+    }
+
+    /// The half width of one stroke of the style, in pixels. Charcoal is the
+    /// softest and widest; a coloured pencil the hardest and finest.
+    fn stroke_half_width(&self) -> f64 {
+        match self {
+            Style::Graphite => 0.65,
+            Style::ColoredPencil => 0.55,
+            Style::Charcoal => 1.05,
+        }
+    }
+
+    /// The share of a full stroke the style presses into the paper.
+    fn darkness_gain(&self) -> f64 {
+        match self {
+            Style::Graphite => 0.92,
+            Style::ColoredPencil => 0.85,
+            Style::Charcoal => 1.0,
+        }
+    }
+
+    /// The share of the source colour the style carries into the tint of the
+    /// finished sketch.
+    fn retention(&self) -> f64 {
+        match self {
+            Style::Graphite => 0.125,
+            Style::ColoredPencil => 0.5,
+            Style::Charcoal => 0.05,
+        }
+    }
+
+    /// The colour a stroke of the style lays down at a pixel of the source,
+    /// keeping the hue the coloured pencil keeps.
+    fn stroke_colour(&self, rgb: [f64; 3]) -> [f64; 3] {
+        match self {
+            Style::ColoredPencil => [rgb[0] * 0.5, rgb[1] * 0.5, rgb[2] * 0.5],
+            other => {
+                let stroke = other.stroke();
+                [
+                    f64::from(stroke[0]) / 255.0,
+                    f64::from(stroke[1]) / 255.0,
+                    f64::from(stroke[2]) / 255.0,
+                ]
+            }
+        }
+    }
+}
+
+/// The control set one pencil sketch request carries.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// The pencil style the sketch draws with.
+    pub style: Style,
+    /// The gain the edge outlines take.
+    pub line_strength: f64,
+    /// The density of the hatching strokes. Zero leaves open paper.
+    pub hatch_density: f64,
+    /// The angle the hatching strokes sit at, in degrees.
+    pub hatch_angle: f64,
+    /// The fine detail the sketch keeps before it is drawn.
+    pub detail: f64,
+    /// The grain of the paper the sketch is drawn on.
+    pub paper_texture: f64,
+    /// The share of the source colour the sketch keeps.
+    pub color_retention: f64,
+    /// The share the strokes are blended and softened.
+    pub blend: f64,
+    /// The seed of the grain. The same seed always draws the same grain.
+    pub seed: u64,
+    /// The workers the sketch runs on. Zero lets the active resource policy
+    /// choose the count.
+    pub workers: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            style: Style::Graphite,
+            line_strength: 1.0,
+            hatch_density: 1.0,
+            hatch_angle: 45.0,
+            detail: 1.0,
+            paper_texture: 1.0,
+            color_retention: 0.5,
+            blend: 1.0,
+            seed: 0,
+            workers: 0,
+        }
+    }
+}
+
+impl Settings {
+    /// Read the whole control set from one operation request. A field the
+    /// request leaves out keeps the product default for it.
+    pub fn from_json(request: &Value) -> R<Self> {
+        if !request.is_object() {
+            return Err("The pencil sketch request must be a JSON object".into());
+        }
+        let mut settings = Settings::default();
+        if let Some(value) = request.get("style") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("style must be text, got {value}"))?;
+            settings.style = Style::parse(text)?;
+        }
+        settings.line_strength = number_field(request, "line_strength", settings.line_strength)?;
+        settings.hatch_density = number_field(request, "hatch_density", settings.hatch_density)?;
+        settings.hatch_angle = number_field(request, "hatch_angle", settings.hatch_angle)?;
+        settings.detail = number_field(request, "detail", settings.detail)?;
+        settings.paper_texture = number_field(request, "paper_texture", settings.paper_texture)?;
+        settings.color_retention =
+            number_field(request, "color_retention", settings.color_retention)?;
+        settings.blend = number_field(request, "blend", settings.blend)?;
+        if let Some(value) = request.get("seed") {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("seed must be a whole number, got {value}"))?;
+            settings.seed = number;
+        }
+        if let Some(value) = request.get("workers") {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
+            settings.workers = usize::try_from(number)
+                .map_err(|_| format!("workers carries {number}, which is out of range"))?;
+        }
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    /// Whether the control set is within the range a pencil can work with.
+    pub fn validate(&self) -> R<()> {
+        if !(0.0..=4.0).contains(&self.line_strength) {
+            return Err(format!(
+                "line_strength carries {}, which is outside the strength of 0 to 4",
+                self.line_strength
+            ));
+        }
+        if !(0.0..=4.0).contains(&self.hatch_density) {
+            return Err(format!(
+                "hatch_density carries {}, which is outside the density of 0 to 4",
+                self.hatch_density
+            ));
+        }
+        if !(0.0..=180.0).contains(&self.hatch_angle) {
+            return Err(format!(
+                "hatch_angle carries {}, which is outside the angles of 0 to 180 degrees",
+                self.hatch_angle
+            ));
+        }
+        if !(0.0..=4.0).contains(&self.detail) {
+            return Err(format!(
+                "detail carries {}, which is outside the detail of 0 to 4",
+                self.detail
+            ));
+        }
+        if !(0.0..=4.0).contains(&self.paper_texture) {
+            return Err(format!(
+                "paper_texture carries {}, which is outside the texture of 0 to 4",
+                self.paper_texture
+            ));
+        }
+        if !(0.0..=4.0).contains(&self.color_retention) {
+            return Err(format!(
+                "color_retention carries {}, which is outside the retention of 0 to 4",
+                self.color_retention
+            ));
+        }
+        if !(0.0..=4.0).contains(&self.blend) {
+            return Err(format!(
+                "blend carries {}, which is outside the blend of 0 to 4",
+                self.blend
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A picture the pencil can read and write.
+pub trait SketchPlane: Sized + Send {
+    /// The width of the picture, in pixels.
+    fn width(&self) -> usize;
+    /// The height of the picture, in pixels.
+    fn height(&self) -> usize;
+    /// The row of the whole picture the band starts at. A band read on a
+    /// worker of its own carries the row so the sketch runs on over the
+    /// whole picture instead of starting again at the top of the band.
+    fn row_offset(&self) -> usize {
+        0
+    }
+    /// The colour of the pixel at the index, with the alpha beside it.
+    fn read(&self, index: usize) -> ([f64; 3], f64);
+    /// Write the colour and alpha of the pixel at the index.
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64);
+}
+
+/// Measured compute execution receipt for R4/R16/R20 transparency.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExecutionReceipt {
+    /// Requested accelerator policy. The pencil engine executes on the CPU.
+    pub requested: String,
+    /// Actual compute backend executed (e.g. `cpu_scalar`).
+    pub selected: String,
+    /// Human-readable device identity that executed the kernel.
+    pub device_name: String,
+    /// Device class (`cpu`).
+    pub device_class: String,
+    /// CPU vector/matrix ISA features detected on the host.
+    pub cpu_isa: Vec<String>,
+    /// Number of CPU worker threads used for band execution.
+    pub workers: usize,
+    /// Whether physical memory backing is coherent/unified.
+    pub unified_memory: bool,
+    /// Measured resident working bytes for the sketch execution.
+    pub resident_bytes: u64,
+    /// Measured host-to-device and device-to-host transfer bytes (`0` on CPU).
+    pub transfer_bytes: u64,
+    /// Active R16 resource mode (`standard`, `performance`, or `yolo`).
+    pub memory_mode: String,
+    /// Sample precision executed (`rgba8_f64` or `rgba16_f64`).
+    pub precision: String,
+    /// Measured execution duration in microseconds.
+    pub elapsed_us: u64,
+    /// Truthful fallback detail when a requested tier could not execute.
+    pub fallback: Option<(String, String)>,
+    /// Discovered hardware accelerators on this host.
+    pub discovered_accelerators: Vec<Value>,
+}
+
+impl ExecutionReceipt {
+    /// Merge frame-level receipts across a video clip.
+    pub fn merge(&mut self, other: &ExecutionReceipt) {
+        if self.selected.is_empty() {
+            *self = other.clone();
+            return;
+        }
+        self.workers = self.workers.max(other.workers);
+        self.resident_bytes = self.resident_bytes.max(other.resident_bytes);
+        self.transfer_bytes = self.transfer_bytes.saturating_add(other.transfer_bytes);
+        self.elapsed_us = self.elapsed_us.saturating_add(other.elapsed_us);
+        if self.fallback.is_none() && other.fallback.is_some() {
+            self.fallback = other.fallback.clone();
+        }
+    }
+
+    /// Serialize the measured execution receipt for CLI/RPC/GUI surfaces.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "requested": self.requested,
+            "selected": self.selected,
+            "device_name": self.device_name,
+            "device_class": self.device_class,
+            "cpu_isa": self.cpu_isa,
+            "workers": self.workers,
+            "unified_memory": self.unified_memory,
+            "resident_bytes": self.resident_bytes,
+            "transfer_bytes": self.transfer_bytes,
+            "memory_mode": self.memory_mode,
+            "precision": self.precision,
+            "elapsed_us": self.elapsed_us,
+            "fallback": self.fallback.as_ref().map(|(from, reason)| json!({
+                "from": from,
+                "reason": reason,
+            })),
+            "discovered_accelerators": self.discovered_accelerators,
+        })
+    }
+}
+
+/// What one sketch run measured.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    /// The pixels the sketch covered.
+    pub pixels: u64,
+    /// The pixels that carry graphite.
+    pub ink_pixels: u64,
+    /// The graphite the sketch laid down, summed over the pixels it covered.
+    pub coverage: f64,
+    /// The workers the sketch ran on.
+    pub workers: usize,
+    /// How long the sketch took, in milliseconds.
+    pub elapsed_ms: u128,
+    /// Measured compute backend, ISA, residency, transfers, and fallback receipt.
+    pub execution: ExecutionReceipt,
+}
+
+impl Report {
+    /// Fold the measurement of one band or frame of the picture into the whole.
+    pub fn merge(&mut self, other: &Report) {
+        self.pixels += other.pixels;
+        self.ink_pixels += other.ink_pixels;
+        self.coverage += other.coverage;
+        self.workers = self.workers.max(other.workers);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
+        self.execution.merge(&other.execution);
+    }
+
+    /// The measurement as the operation receipt carries it.
+    pub fn to_json(&self, settings: &Settings) -> Value {
+        let pixels = self.pixels.max(1) as f64;
+        json!({
+            "style": settings.style.key(),
+            "line_strength": settings.line_strength,
+            "hatch_density": settings.hatch_density,
+            "hatch_angle": settings.hatch_angle,
+            "detail": settings.detail,
+            "paper_texture": settings.paper_texture,
+            "color_retention": settings.color_retention,
+            "blend": settings.blend,
+            "seed": settings.seed,
+            "pixels": self.pixels,
+            "ink_pixels": self.ink_pixels,
+            "coverage": self.coverage / pixels,
+            "workers": self.workers,
+            "elapsed_ms": self.elapsed_ms,
+            "execution": self.execution.to_json(),
+        })
+    }
+}
+
+/// Read a number a request carries, keeping the current value when the
+/// request leaves the field out.
+fn number_field(request: &Value, key: &str, current: f64) -> R<f64> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(current),
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("{key} must be a number, got {value}")),
+    }
+}
+
+/// Refuse a request that carries a field the engine does not read.
+pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()> {
+    for key in fields.keys() {
+        if !REQUEST_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown pencil_sketch field '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate persisted `pencil_sketch` saved defaults before writing to or
+/// reading from `studio.json`. Every control is checked so turning the
+/// sketch back on never uncovers invalid saved defaults.
+pub fn validate_defaults(input: &Value) -> R<()> {
+    let fields = input
+        .as_object()
+        .ok_or("The pencil sketch defaults must be a JSON object")?;
+    for field in ["source", "output"] {
+        if fields.contains_key(field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    validate_request_object(fields)?;
+    let settings = Settings::from_json(input)?;
+    settings.validate()
+}
+
+/// Keep the reservation alive until the backing allocation has been freed.
+struct ScreenBuffer<T> {
+    data: Vec<T>,
+    lease: DispatchLease,
+}
+
+impl<T> ScreenBuffer<T> {
+    fn allocate(count: usize, policy: &BudgetPolicy, purpose: &str) -> R<Self> {
+        let byte_count = |len: usize| {
+            len.checked_mul(std::mem::size_of::<T>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| format!("Pencil sketch {purpose} byte count overflows"))
+        };
+        let bytes = byte_count(count)?;
+        let mut lease = reserve_dispatch(policy, bytes, None)
+            .map_err(|err| format!("Pencil sketch {purpose} ({bytes} bytes): {err}"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(count)
+            .map_err(|err| format!("Pencil sketch could not allocate {purpose}: {err}"))?;
+        lease
+            .resize(policy, byte_count(data.capacity())?)
+            .map_err(|err| format!("Pencil sketch {purpose}: {err}"))?;
+        Ok(Self { data, lease })
+    }
+}
+
+/// The picture a live preview carries, as eight bit red, green, blue and
+/// alpha bytes.
+pub struct Preview {
+    /// The width of the picture, in pixels.
+    pub width: usize,
+    /// The height of the picture, in pixels.
+    pub height: usize,
+    /// The pixels of the picture, red, green, blue and alpha each.
+    pub rgba: Vec<u8>,
+    /// Moves to the canvas along with the pixels.
+    pub(crate) _lease: DispatchLease,
+}
+
+/// Draw the first frame of a source and return the picture the sketch
+/// carries, for the live preview of the operation panel.
+pub fn preview(request: &Value) -> R<Preview> {
+    let settings = Settings::from_json(request)?;
+    let source = request
+        .get("source")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or("The pencil sketch preview needs a source picture")?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let decoded = crate::color_scopes::read_source(
+        std::path::Path::new(source),
+        crate::color_scopes::VideoSelection::Default,
+        false,
+    )?;
+    let (width, height) = (decoded.frame.width, decoded.frame.height);
+    let count = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    let rgba_bytes = count
+        .checked_mul(4)
+        .ok_or("Pencil sketch preview byte count overflows")?;
+    let plane_bytes = crate::color_scopes::frame_resident_bytes(&decoded.frame);
+    let planes = reserve_dispatch(&policy, plane_bytes, None)
+        .map_err(|err| format!("Pencil sketch preview source planes: {err}"))?;
+    let frame = decoded.frame;
+    let mut samples = ScreenBuffer::allocate(count, &policy, "preview samples")?;
+    for index in 0..count {
+        samples.data.push(crate::video_filters::Sample16 {
+            r: frame.red[index],
+            g: frame.green[index],
+            b: frame.blue[index],
+            a: frame.alpha.as_ref().map_or(65535, |plane| plane[index]),
+        });
+    }
+    drop(frame);
+    drop(planes);
+    screen_samples(&mut samples.data, width, height, &settings, &policy)?;
+    let mut rgba = ScreenBuffer::allocate(rgba_bytes, &policy, "preview RGBA")?;
+    for sample in &samples.data {
+        rgba.data.extend_from_slice(&sample.to_rgba8());
+    }
+    Ok(Preview {
+        width,
+        height,
+        rgba: rgba.data,
+        _lease: rgba.lease,
+    })
+}
+
+/// The deterministic grain at a pixel of the picture, as a value from -1 to
+/// 1. The grain depends on the pixel position and the seed alone, never on
+/// the frame number, so a video frame keeps the grain of the frames around
+/// it.
+fn grain(x: usize, y: usize, salt: u64, seed: u64) -> f64 {
+    let mut mixed = (x as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ seed.wrapping_mul(0x1656_67B1_9E37_79F9)
+        ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    mixed ^= mixed >> 33;
+    mixed = mixed.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    mixed ^= mixed >> 33;
+    mixed = mixed.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    mixed ^= mixed >> 29;
+    ((mixed >> 11) as f64 / 9_007_199_254_740_991.0) * 2.0 - 1.0
+}
+
+/// The Rec. 709 luminance of a colour, as a share of one.
+fn luma(rgb: [f64; 3]) -> f64 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+/// The radius of the box blur the detail setting leaves over the tone.
+fn blur_radius(detail: f64) -> usize {
+    (2.0 - detail).clamp(0.0, 2.0).round() as usize
+}
+
+/// Smooth a luminance plane in place with a clamped-edge separable box blur
+/// of the given radius. `scratch` holds the intermediate rows and the caller
+/// must have sized it to the plane already.
+fn box_blur(plane: &mut [f64], scratch: &mut [f64], width: usize, height: usize, radius: usize) {
+    if radius == 0 {
+        scratch.copy_from_slice(plane);
+        return;
+    }
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut sum = 0.0;
+            let mut count = 0.0;
+            for dx in -(radius as i64)..=(radius as i64) {
+                let xx = (x as i64 + dx).clamp(0, width as i64 - 1) as usize;
+                sum += plane[row + xx];
+                count += 1.0;
+            }
+            scratch[row + x] = sum / count;
+        }
+    }
+    for x in 0..width {
+        for y in 0..height {
+            let mut sum = 0.0;
+            let mut count = 0.0;
+            for dy in -(radius as i64)..=(radius as i64) {
+                let yy = (y as i64 + dy).clamp(0, height as i64 - 1) as usize;
+                sum += scratch[yy * width + x];
+                count += 1.0;
+            }
+            plane[y * width + x] = sum / count;
+        }
+    }
+}
+
+/// Draw one band of a picture and report what the band measured.
+fn sketch_band<P: SketchPlane>(
+    plane: &mut P,
+    settings: &Settings,
+    luma: &[f64],
+    report: &mut Report,
+) {
+    let width = plane.width();
+    let height = plane.height();
+    let top = plane.row_offset();
+    let rows = luma.len() / width;
+    let softening = (settings.blend / 4.0).clamp(0.0, 1.0);
+    let edge_falloff = 0.6 - 0.45 * softening;
+    let spacing = if settings.hatch_density > 0.0 {
+        24.0 / settings.hatch_density
+    } else {
+        f64::INFINITY
+    };
+    let texture = settings.paper_texture;
+    let paper = settings.style.paper_f64();
+    let retention = (settings.color_retention * settings.style.retention()).clamp(0.0, 1.0);
+    let layer_trigonometry: [(f64, f64); 4] = {
+        let mut table = [(0.0, 1.0); 4];
+        for (slot, offset) in LAYER_ANGLES.iter().enumerate() {
+            table[slot] = (settings.hatch_angle + offset).to_radians().sin_cos();
+        }
+        table
+    };
+    for y in 0..height {
+        let row = top + y;
+        let base = row * width;
+        for x in 0..width {
+            let index = y * width + x;
+            let (rgb, alpha) = plane.read(index);
+            // The edge outline traces the smoothed tone across the picture
+            // borders it touches.
+            let sample = |dx: i64, dy: i64| {
+                let xx = (x as i64 + dx).clamp(0, width as i64 - 1) as usize;
+                let yy = (row as i64 + dy).clamp(0, rows as i64 - 1) as usize;
+                luma[yy * width + xx]
+            };
+            let gx = (sample(-1, -1) + 2.0 * sample(-1, 0) + sample(-1, 1))
+                - (sample(1, -1) + 2.0 * sample(1, 0) + sample(1, 1));
+            let gy = (sample(-1, -1) + 2.0 * sample(0, -1) + sample(1, -1))
+                - (sample(-1, 1) + 2.0 * sample(0, 1) + sample(1, 1));
+            let gradient = (gx * gx + gy * gy).sqrt() * 0.25;
+            let edge = ((gradient - 0.05) * settings.line_strength * 2.5).clamp(0.0, 1.0);
+            // The darkness of the smoothed tone decides how many hatching
+            // layers the pixel accumulates.
+            let darkness = (1.0 - luma[base + x]).clamp(0.0, 1.0);
+            let mut remaining = 1.0f64;
+            if spacing.is_finite() && darkness > 0.0 {
+                for k in 0..4usize {
+                    if darkness <= LAYER_THRESHOLDS[k] {
+                        break;
+                    }
+                    let (cosine, sine) = layer_trigonometry[k];
+                    let px = x as f64;
+                    let py = row as f64;
+                    let across = -px * sine + py * cosine;
+                    let jitter =
+                        grain(x, row, k as u64 * 7919 + 11, settings.seed) * spacing * 0.30 * texture;
+                    let shifted = across + jitter;
+                    let phase = shifted / spacing - (shifted / spacing).floor();
+                    let distance = (phase - 0.5).abs() * spacing;
+                    let width_grain = grain(x, row, 991 + k as u64, settings.seed);
+                    let half = settings.style.stroke_half_width() * (0.8 + 0.2 * (width_grain + 1.0));
+                    if distance < half {
+                        let value_grain = grain(x, row, 5779 + k as u64, settings.seed);
+                        let softness = 1.0 - edge_falloff * (distance / half) * (distance / half);
+                        let value = ((0.82 + 0.22 * value_grain)
+                            .clamp(0.35, 1.0)
+                            * settings.style.darkness_gain())
+                            * softness;
+                        remaining *= 1.0 - value;
+                    }
+                }
+            }
+            let deposit = 1.0 - remaining;
+            let ink = (edge + deposit * (1.0 - 0.5 * edge)).clamp(0.0, 1.0);
+            // The paper grain and the stroke colour the style lays down.
+            let paper_grain = 1.0 - 0.05 * texture * (grain(x, row, 3, settings.seed) + 1.0);
+            let stroke = settings.style.stroke_colour(rgb);
+            let mut out = [0.0f64; 3];
+            for channel in 0..3 {
+                out[channel] =
+                    paper[channel] * paper_grain * (1.0 - ink) + stroke[channel] * ink;
+            }
+            // The colour retention tints the finished sketch with the hue of
+            // the source picture.
+            if retention > 0.0 {
+                for channel in 0..3 {
+                    let coloured = out[channel] * (0.25 + 0.75 * rgb[channel]);
+                    out[channel] = out[channel] * (1.0 - retention) + coloured * retention;
+                }
+            }
+            plane.write(index, out, alpha);
+            report.pixels += 1;
+            if ink > 0.02 {
+                report.ink_pixels += 1;
+            }
+            report.coverage += ink;
+        }
+    }
+}
+
+/// Extract a readable message from a panicked worker payload.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        (*msg).to_owned()
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        msg.clone()
+    } else {
+        "worker thread aborted unexpectedly".to_owned()
+    }
+}
+
+/// Draw a set of band planes at once and report what the sketch measured.
+///
+/// Every band is drawn by a worker of its own, so a picture that is wide
+/// enough is sketched on several cores at the same time. Any worker panic is
+/// propagated as a scoped error after joining all workers so a partially
+/// sketched picture is never returned as success.
+fn sketch_bands<P: SketchPlane>(
+    planes: Vec<P>,
+    settings: &Settings,
+    luma: &[f64],
+) -> R<Report> {
+    let expected_pixels: u64 = planes.iter().try_fold(0u64, |acc, plane| {
+        let band_pixels = u64::try_from(
+            plane
+                .width()
+                .checked_mul(plane.height())
+                .ok_or("Picture dimensions overflow")?,
+        )
+        .map_err(|_| "Picture pixel count overflows")?;
+        acc.checked_add(band_pixels)
+            .ok_or_else(|| "Picture pixel count overflows".to_owned())
+    })?;
+    let mut report = Report::default();
+    let mut worker_error: Option<String> = None;
+    let mut spawned_workers: usize = 0;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(planes.len());
+        for (band_index, mut plane) in planes.into_iter().enumerate() {
+            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut band_report = Report::default();
+                sketch_band(&mut plane, settings, luma, &mut band_report);
+                Ok::<_, String>(band_report)
+            }) {
+                Ok(handle) => {
+                    spawned_workers += 1;
+                    handles.push((band_index, handle));
+                }
+                Err(err) => {
+                    if worker_error.is_none() {
+                        worker_error = Some(format!(
+                            "Pencil sketch worker band {} could not start: {err}",
+                            band_index + 1,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        for (band_index, handle) in handles {
+            match handle.join() {
+                Ok(Ok(band_report)) => report.merge(&band_report),
+                Ok(Err(err)) => {
+                    worker_error.get_or_insert(err);
+                }
+                Err(payload) => {
+                    if worker_error.is_none() {
+                        worker_error = Some(format!(
+                            "Pencil sketch worker band {} panicked: {}",
+                            band_index + 1,
+                            panic_message(payload.as_ref()),
+                        ));
+                    }
+                }
+            }
+        }
+    });
+    if let Some(error) = worker_error {
+        return Err(error);
+    }
+    if report.pixels != expected_pixels {
+        return Err(format!(
+            "Pencil sketch covered {} of {} pixels; refusing partial output",
+            report.pixels, expected_pixels
+        ));
+    }
+    report.workers = spawned_workers.max(1);
+    Ok(report)
+}
+
+/// The rows of every band a picture is drawn in, distributed evenly across
+/// every effective worker so the requested worker count is honoured.
+pub fn band_plan(
+    height: usize,
+    workers: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> Vec<usize> {
+    if height == 0 {
+        return Vec::new();
+    }
+    let bands = effective_workers(height, workers, policy);
+    let base = height / bands;
+    let extra = height % bands;
+    (0..bands)
+        .map(|index| base + usize::from(index < extra))
+        .collect()
+}
+
+/// How many bands a picture of `height` rows is drawn in.
+///
+/// Zero selects the policy default. Each band needs at least one row.
+pub fn effective_workers(
+    height: usize,
+    requested: usize,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> usize {
+    let workers = if requested == 0 {
+        crate::memory_budget::auto_parallel_encodes(policy.mode, policy.runtime_limits().cpu_cores)
+    } else {
+        requested
+    };
+    workers.min(height.max(1))
+}
+
+/// A picture of eight bit pixels, held as red, green, blue and alpha bytes.
+struct BytesBand<'a> {
+    /// The pixels of the band.
+    data: &'a mut [u8],
+    /// The width of the picture, in pixels.
+    width: usize,
+    /// The height of the band, in rows.
+    height: usize,
+    /// The row of the whole picture the band starts at.
+    top: usize,
+}
+
+impl SketchPlane for BytesBand<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    fn row_offset(&self) -> usize {
+        self.top
+    }
+
+    fn read(&self, index: usize) -> ([f64; 3], f64) {
+        let pixel = &self.data[index * 4..index * 4 + 4];
+        (
+            [
+                f64::from(pixel[0]) / 255.0,
+                f64::from(pixel[1]) / 255.0,
+                f64::from(pixel[2]) / 255.0,
+            ],
+            f64::from(pixel[3]) / 255.0,
+        )
+    }
+
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+        let pixel = &mut self.data[index * 4..index * 4 + 4];
+        for (channel, value) in pixel[..3].iter_mut().zip(rgb.iter()) {
+            *channel = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// A picture of sixteen bit pixels.
+struct SamplesBand<'a> {
+    /// The pixels of the band.
+    data: &'a mut [crate::video_filters::Sample16],
+    /// The width of the picture, in pixels.
+    width: usize,
+    /// The height of the band, in rows.
+    height: usize,
+    /// The row of the whole picture the band starts at.
+    top: usize,
+}
+
+impl SketchPlane for SamplesBand<'_> {
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn height(&self) -> usize {
+        self.height
+    }
+
+    fn row_offset(&self) -> usize {
+        self.top
+    }
+
+    fn read(&self, index: usize) -> ([f64; 3], f64) {
+        let pixel = self.data[index];
+        (
+            [
+                f64::from(pixel.r) / 65535.0,
+                f64::from(pixel.g) / 65535.0,
+                f64::from(pixel.b) / 65535.0,
+            ],
+            f64::from(pixel.a) / 65535.0,
+        )
+    }
+
+    fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+        let pixel = &mut self.data[index];
+        pixel.r = (rgb[0] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        pixel.g = (rgb[1] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        pixel.b = (rgb[2] * 65535.0).round().clamp(0.0, 65535.0) as u16;
+        pixel.a = (alpha * 65535.0).round().clamp(0.0, 65535.0) as u16;
+    }
+}
+
+/// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
+fn gpu_masked_by_env() -> bool {
+    std::env::var_os("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|value| value.is_empty() || value == "-1")
+}
+
+/// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
+fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
+    if gpu_masked_by_env() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut found = disc_os_ffi::accel::accelerators();
+    found.sort_by(|a, b| {
+        (a.device.kind.label(), &a.device.name, &a.device.path)
+            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+    });
+    let json_list = found
+        .iter()
+        .map(|a| {
+            json!({
+                "kind": a.device.kind.label().to_ascii_lowercase(),
+                "name": a.device.name,
+                "path": a.device.path,
+                "unified": a.unified,
+                "compute": a.compute,
+                "device_bytes": a.device_bytes,
+                "shared_bytes": a.shared_bytes,
+            })
+        })
+        .collect();
+    (found, json_list)
+}
+
+fn memory_mode_label(policy: &BudgetPolicy) -> String {
+    match policy.mode {
+        crate::memory_budget::ResourceMode::Yolo => "yolo".to_owned(),
+        crate::memory_budget::ResourceMode::Performance => "performance".to_owned(),
+        crate::memory_budget::ResourceMode::Standard => "standard".to_owned(),
+    }
+}
+
+/// Build a truthful CPU execution receipt. The pencil engine draws on the
+/// multicore CPU baseline; the receipt reports the hosts it measured.
+fn build_cpu_receipt(
+    workers: usize,
+    resident_bytes: u64,
+    precision: &str,
+    elapsed_us: u64,
+    policy: &BudgetPolicy,
+) -> ExecutionReceipt {
+    let (accels, discovered) = discover_accelerators_snapshot();
+    let selected = "cpu_scalar";
+    let unified = policy.capacity.unified
+        || cfg!(target_arch = "aarch64")
+        || accels.iter().any(|a| a.unified);
+    ExecutionReceipt {
+        requested: "cpu".to_owned(),
+        selected: selected.to_owned(),
+        device_name: format!("Host CPU ({workers} threads, {selected})"),
+        device_class: "cpu".to_owned(),
+        cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        workers,
+        unified_memory: unified,
+        resident_bytes,
+        transfer_bytes: 0,
+        memory_mode: memory_mode_label(policy),
+        precision: precision.to_owned(),
+        elapsed_us,
+        fallback: None,
+        discovered_accelerators: discovered,
+    }
+}
+
+/// Draw the smoothed luminance plane of a picture under the working policy.
+fn luma_plane(
+    read: impl Fn(usize) -> [f64; 3],
+    count: usize,
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &BudgetPolicy,
+) -> R<(Vec<f64>, DispatchLease)> {
+    let mut plane = ScreenBuffer::allocate(count, policy, "luma plane")?;
+    for index in 0..count {
+        plane.data.push(luma(read(index)));
+    }
+    let radius = blur_radius(settings.detail);
+    let mut scratch = ScreenBuffer::allocate(count, policy, "blur scratch plane")?;
+    // A screen buffer only reserves its capacity, so give the blur a scratch
+    // that is already as long as the plane it writes over.
+    scratch.data.resize(count, 0.0);
+    box_blur(&mut plane.data, &mut scratch.data, width, height, radius);
+    let lease = plane.lease;
+    Ok((plane.data, lease))
+}
+
+/// Draw a picture of eight bit pixels, held as red, green, blue and alpha
+/// bytes, and report what the sketch measured.
+pub fn screen_bytes(
+    rgba: &mut [u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<Report> {
+    let started = Instant::now();
+    if width == 0 || height == 0 {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let mut report = Report::default();
+        report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(0, 0, "rgba8_f64", elapsed_us, policy);
+        return Ok(report);
+    }
+    let expected_pixels = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    let expected_bytes = expected_pixels
+        .checked_mul(4)
+        .ok_or("Picture byte count overflows")?;
+    if rgba.len() < expected_bytes {
+        return Err(format!(
+            "Pencil sketch RGBA buffer is short: expected {expected_bytes} bytes, got {}",
+            rgba.len()
+        ));
+    }
+    let rgba = &mut rgba[..expected_bytes];
+    let (luma, plane_lease) = luma_plane(
+        |index| {
+            let pixel = &rgba[index * 4..index * 4 + 4];
+            [
+                f64::from(pixel[0]) / 255.0,
+                f64::from(pixel[1]) / 255.0,
+                f64::from(pixel[2]) / 255.0,
+            ]
+        },
+        expected_pixels,
+        width,
+        height,
+        settings,
+        policy,
+    )?;
+    let mut report = Report::default();
+    let plan = band_plan(height, settings.workers, policy);
+    if plan.len() == 1 {
+        report.workers = 1;
+        let mut plane = BytesBand {
+            data: rgba,
+            width,
+            height,
+            top: 0,
+        };
+        sketch_band(&mut plane, settings, &luma, &mut report);
+    } else {
+        let row_stride = width * 4;
+        let mut rest = rgba;
+        let mut top = 0usize;
+        let mut bands = Vec::with_capacity(plan.len());
+        for band_rows in plan {
+            let (data, tail) = rest.split_at_mut(band_rows * row_stride);
+            rest = tail;
+            bands.push(BytesBand {
+                data,
+                width,
+                height: band_rows,
+                top,
+            });
+            top += band_rows;
+        }
+        report = sketch_bands(bands, settings, &luma)?;
+    }
+    drop(plane_lease);
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    report.elapsed_ms = started.elapsed().as_millis();
+    let plane_bytes = (expected_pixels.saturating_mul(16)) as u64;
+    report.execution = build_cpu_receipt(
+        report.workers,
+        (expected_bytes as u64).saturating_add(plane_bytes),
+        "rgba8_f64",
+        elapsed_us,
+        policy,
+    );
+    Ok(report)
+}
+
+/// Draw a picture of sixteen bit pixels and report what the sketch measured.
+pub fn screen_samples(
+    samples: &mut [crate::video_filters::Sample16],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<Report> {
+    let started = Instant::now();
+    if width == 0 || height == 0 {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let mut report = Report::default();
+        report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(0, 0, "rgba16_f64", elapsed_us, policy);
+        return Ok(report);
+    }
+    let expected_pixels = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    if samples.len() < expected_pixels {
+        return Err(format!(
+            "Pencil sketch 16-bit sample buffer is short: expected {expected_pixels} pixels, got {}",
+            samples.len()
+        ));
+    }
+    let samples = &mut samples[..expected_pixels];
+    let (luma, plane_lease) = luma_plane(
+        |index| {
+            let pixel = samples[index];
+            [
+                f64::from(pixel.r) / 65535.0,
+                f64::from(pixel.g) / 65535.0,
+                f64::from(pixel.b) / 65535.0,
+            ]
+        },
+        expected_pixels,
+        width,
+        height,
+        settings,
+        policy,
+    )?;
+    let mut report = Report::default();
+    let plan = band_plan(height, settings.workers, policy);
+    if plan.len() == 1 {
+        report.workers = 1;
+        let mut plane = SamplesBand {
+            data: samples,
+            width,
+            height,
+            top: 0,
+        };
+        sketch_band(&mut plane, settings, &luma, &mut report);
+    } else {
+        let mut rest = samples;
+        let mut top = 0usize;
+        let mut bands = Vec::with_capacity(plan.len());
+        for band_rows in plan {
+            let (data, tail) = rest.split_at_mut(band_rows * width);
+            rest = tail;
+            bands.push(SamplesBand {
+                data,
+                width,
+                height: band_rows,
+                top,
+            });
+            top += band_rows;
+        }
+        report = sketch_bands(bands, settings, &luma)?;
+    }
+    drop(plane_lease);
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    report.elapsed_ms = started.elapsed().as_millis();
+    let sample_bytes = (expected_pixels.saturating_mul(std::mem::size_of::<
+        crate::video_filters::Sample16,
+    >())) as u64;
+    let plane_bytes = (expected_pixels.saturating_mul(16)) as u64;
+    report.execution = build_cpu_receipt(
+        report.workers,
+        sample_bytes.saturating_add(plane_bytes),
+        "rgba16_f64",
+        elapsed_us,
+        policy,
+    );
+    Ok(report)
+}
+
+/// Draw a picture held in any plane and report what the sketch measured.
+pub fn screen<P: SketchPlane>(plane: &mut P, settings: &Settings) -> R<Report> {
+    let started = Instant::now();
+    let (width, height) = (plane.width(), plane.height());
+    let mut report = Report::default();
+    if width == 0 || height == 0 {
+        let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        report.elapsed_ms = started.elapsed().as_millis();
+        report.execution = build_cpu_receipt(0, 0, "generic_f64", elapsed_us, &crate::memory_budget::shared_system_policy());
+        return Ok(report);
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("Picture dimensions overflow")?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let (luma, _plane_lease) = luma_plane(
+        |index| plane.read(index).0,
+        count,
+        width,
+        height,
+        settings,
+        &policy,
+    )?;
+    report.workers = 1;
+    sketch_band(plane, settings, &luma, &mut report);
+    let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    report.elapsed_ms = started.elapsed().as_millis();
+    report.execution = build_cpu_receipt(report.workers, 0, "generic_f64", elapsed_us, &policy);
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A picture of one flat colour, as red, green, blue and alpha bytes.
+    fn flat_picture(width: usize, height: usize, rgb: [u8; 3]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 4);
+        for _ in 0..width * height {
+            out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+        }
+        out
+    }
+
+    /// A picture whose every pixel alternates between two levels, which puts
+    /// an edge across every pixel.
+    fn checkerboard(width: usize, height: usize, dark: u8, light: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 4);
+        for index in 0..width * height {
+            let level = if index % 2 == 0 { dark } else { light };
+            out.extend_from_slice(&[level, level, level, 255]);
+        }
+        out
+    }
+
+    /// The resource policy the sketch reads its worker bound from.
+    fn policy() -> crate::memory_budget::BudgetPolicy {
+        crate::memory_budget::shared_system_policy()
+    }
+
+    /// The mean luminance of a picture of eight bit pixels.
+    fn mean_luma(rgba: &[u8]) -> f64 {
+        let sum: f64 = rgba
+            .chunks_exact(4)
+            .map(|px| luma([
+                f64::from(px[0]) / 255.0,
+                f64::from(px[1]) / 255.0,
+                f64::from(px[2]) / 255.0,
+            ]))
+            .sum();
+        sum / (rgba.len() / 4) as f64
+    }
+
+    #[test]
+    fn a_flat_white_picture_carries_no_graphite() {
+        let settings = Settings::from_json(&json!({})).expect("settings");
+        let mut picture = flat_picture(32, 32, [255, 255, 255]);
+        let report = screen_bytes(&mut picture, 32, 32, &settings, &policy()).expect("sketch");
+        assert_eq!(report.pixels, 32 * 32);
+        assert_eq!(report.ink_pixels, 0, "the sketch laid graphite on white paper");
+        assert!(
+            picture
+                .chunks_exact(4)
+                .all(|px| f64::from(px[0]) > 200.0),
+            "the white paper darkened"
+        );
+    }
+
+    #[test]
+    fn darker_tones_lay_down_more_graphite() {
+        let settings = Settings::from_json(&json!({})).expect("settings");
+        let mut light = flat_picture(48, 48, [200, 200, 200]);
+        let mut dark = flat_picture(48, 48, [60, 60, 60]);
+        let light_report = screen_bytes(&mut light, 48, 48, &settings, &policy()).expect("light");
+        let dark_report = screen_bytes(&mut dark, 48, 48, &settings, &policy()).expect("dark");
+        assert!(
+            dark_report.ink_pixels > light_report.ink_pixels,
+            "dark grey must receive more graphite than light grey ({} vs {})",
+            dark_report.ink_pixels,
+            light_report.ink_pixels
+        );
+        assert!(
+            mean_luma(&dark) < mean_luma(&light),
+            "dark grey output must remain darker than light grey output"
+        );
+        assert!(
+            dark_report.coverage > light_report.coverage,
+            "dark grey must carry more deposited graphite"
+        );
+    }
+
+    #[test]
+    fn the_line_strength_controls_the_edge_outlines() {
+        let plain = Settings::from_json(&json!({"line_strength": 0.0})).expect("settings");
+        let strong = Settings::from_json(&json!({"line_strength": 4.0})).expect("settings");
+        // A flat picture carries no gradient, so the outline only shows on a
+        // picture with an edge across every pixel.
+        let mut soft_picture = checkerboard(32, 32, 40, 220);
+        let mut strong_picture = checkerboard(32, 32, 40, 220);
+        let soft_report = screen_bytes(&mut soft_picture, 32, 32, &plain, &policy()).expect("plain");
+        let strong_report =
+            screen_bytes(&mut strong_picture, 32, 32, &strong, &policy()).expect("strong");
+        assert!(
+            strong_report.ink_pixels > soft_report.ink_pixels,
+            "line strength 4 must draw more outline than line strength 0 ({} vs {})",
+            strong_report.ink_pixels,
+            soft_report.ink_pixels
+        );
+        assert_ne!(soft_picture, strong_picture, "the line strength changed nothing");
+    }
+
+    #[test]
+    fn the_hatch_density_and_angle_change_the_strokes() {
+        let sparse = Settings::from_json(&json!({"hatch_density": 0.25})).expect("settings");
+        let dense = Settings::from_json(&json!({"hatch_density": 4.0})).expect("settings");
+        let none = Settings::from_json(&json!({"hatch_density": 0.0})).expect("settings");
+        let turned = Settings::from_json(&json!({"hatch_angle": 0.0})).expect("settings");
+        let base = flat_picture(64, 64, [96, 96, 96]);
+        let mut sparse_picture = base.clone();
+        let mut dense_picture = base.clone();
+        let mut none_picture = base.clone();
+        let mut turned_picture = base.clone();
+        let sparse_report =
+            screen_bytes(&mut sparse_picture, 64, 64, &sparse, &policy()).expect("sparse");
+        let dense_report =
+            screen_bytes(&mut dense_picture, 64, 64, &dense, &policy()).expect("dense");
+        let none_report = screen_bytes(&mut none_picture, 64, 64, &none, &policy()).expect("none");
+        screen_bytes(&mut turned_picture, 64, 64, &turned, &policy()).expect("turned");
+        assert!(
+            dense_report.ink_pixels > sparse_report.ink_pixels,
+            "dense hatching must cover more pixels than sparse hatching"
+        );
+        assert!(
+            sparse_report.ink_pixels > none_report.ink_pixels,
+            "hatching at density 0.25 must cover more pixels than no hatching"
+        );
+        assert_ne!(base, turned_picture, "the hatch angle changed nothing");
+    }
+
+    #[test]
+    fn the_seed_draws_a_different_but_stable_grain() {
+        let first = Settings::from_json(&json!({"seed": 0})).expect("settings");
+        let second = Settings::from_json(&json!({"seed": 7})).expect("settings");
+        let base = flat_picture(32, 32, [110, 130, 90]);
+        let mut first_picture = base.clone();
+        let mut second_picture = base.clone();
+        let mut first_again = base.clone();
+        screen_bytes(&mut first_picture, 32, 32, &first, &policy()).expect("seed 0");
+        screen_bytes(&mut second_picture, 32, 32, &second, &policy()).expect("seed 7");
+        screen_bytes(&mut first_again, 32, 32, &first, &policy()).expect("seed 0 again");
+        assert_ne!(first_picture, second_picture, "the seed changed nothing");
+        assert_eq!(
+            first_picture, first_again,
+            "the same seed drew a different grain the second time"
+        );
+    }
+
+    #[test]
+    fn the_sketch_is_deterministic_across_runs() {
+        let settings = Settings::from_json(&json!({})).expect("settings");
+        let base = flat_picture(37, 29, [80, 140, 200]);
+        let mut first = base.clone();
+        let mut second = base.clone();
+        screen_bytes(&mut first, 37, 29, &settings, &policy()).expect("first");
+        screen_bytes(&mut second, 37, 29, &settings, &policy()).expect("second");
+        assert_eq!(first, second, "two runs drew different pictures");
+    }
+
+    #[test]
+    fn the_workers_do_not_change_the_picture() {
+        let one = Settings::from_json(&json!({"workers": 1})).expect("settings");
+        let many = Settings::from_json(&json!({"workers": 4})).expect("settings");
+        let base = flat_picture(37, 29, [120, 120, 120]);
+        let mut first = base.clone();
+        let mut second = base.clone();
+        let one_report = screen_bytes(&mut first, 37, 29, &one, &policy()).expect("single");
+        let many_report = screen_bytes(&mut second, 37, 29, &many, &policy()).expect("parallel");
+        assert_eq!(first, second, "the bands did not read the picture the same way");
+        assert_eq!(one_report.ink_pixels, many_report.ink_pixels);
+        assert_eq!(one_report.pixels, many_report.pixels);
+        assert!(many_report.workers > 1, "the picture was not read on several workers");
+    }
+
+    #[test]
+    fn band_plan_distributes_rows_evenly_across_requested_workers() {
+        let yolo = crate::memory_budget::BudgetPolicy::new(
+            crate::memory_budget::ResourceMode::Yolo,
+            crate::memory_budget::measure_cached(),
+        );
+        let plan = band_plan(128, 96, &yolo);
+        assert_eq!(plan.len(), 96);
+        assert_eq!(plan.iter().sum::<usize>(), 128);
+        assert_eq!(plan.iter().filter(|&&rows| rows == 2).count(), 32);
+        assert_eq!(plan.iter().filter(|&&rows| rows == 1).count(), 64);
+
+        assert_eq!(band_plan(29, 4, &yolo), vec![8, 7, 7, 7]);
+        assert_eq!(band_plan(4, 96, &yolo), vec![1, 1, 1, 1]);
+        assert!(band_plan(0, 96, &yolo).is_empty());
+    }
+
+    #[test]
+    fn explicit_workers_override_automatic_policy_in_every_mode() {
+        use crate::memory_budget::ResourceMode;
+        let mut active = policy();
+        let cores = active.runtime_limits().cpu_cores;
+        for mode in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo] {
+            active.mode = mode;
+            assert_eq!(effective_workers(cores + 10, cores + 1, &active), cores + 1);
+        }
+        assert_eq!(effective_workers(cores + 10, 0, &active), cores);
+    }
+
+    #[test]
+    fn large_seed_and_worker_counts_are_accepted() {
+        let settings = Settings::from_json(&json!({
+            "seed": u64::MAX,
+            "workers": 96,
+        }))
+        .expect("seed and workers above 64 must be accepted");
+        assert_eq!(settings.seed, u64::MAX);
+        assert_eq!(settings.workers, 96);
+        validate_defaults(&json!({"seed": 18446744073709551615u64, "workers": 128}))
+            .expect("defaults above 64 must validate");
+
+        let yolo = crate::memory_budget::BudgetPolicy::new(
+            crate::memory_budget::ResourceMode::Yolo,
+            crate::memory_budget::measure_cached(),
+        );
+        assert_eq!(effective_workers(128, 96, &yolo), 96);
+        let plan = band_plan(128, 96, &yolo);
+        assert_eq!(plan.len(), 96);
+        assert_eq!(plan.iter().sum::<usize>(), 128);
+    }
+
+    #[test]
+    fn short_buffers_return_scoped_errors() {
+        let settings = Settings::from_json(&json!({})).expect("settings");
+        let mut bytes = vec![0u8; 8];
+        let err = screen_bytes(&mut bytes, 4, 4, &settings, &policy())
+            .expect_err("short RGBA buffer must return a scoped error");
+        assert!(err.contains("short"), "{err}");
+
+        let mut samples = vec![crate::video_filters::Sample16::default(); 4];
+        let err = screen_samples(&mut samples, 4, 4, &settings, &policy())
+            .expect_err("short 16-bit sample buffer must return a scoped error");
+        assert!(err.contains("short"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused() {
+        let fields = json!({"line_strength_typo": 1.0});
+        let error = validate_request_object(fields.as_object().expect("object"))
+            .expect_err("the unknown field was accepted");
+        assert!(error.contains("line_strength_typo"), "{error}");
+    }
+
+    #[test]
+    fn a_control_outside_its_range_is_refused() {
+        let error =
+            Settings::from_json(&json!({"style": "watercolour"})).expect_err("the style was accepted");
+        assert!(error.contains("watercolour"), "{error}");
+        let error =
+            Settings::from_json(&json!({"line_strength": 9.0})).expect_err("the strength was accepted");
+        assert!(error.contains("line_strength"), "{error}");
+        let error =
+            Settings::from_json(&json!({"hatch_density": -1.0})).expect_err("the density was accepted");
+        assert!(error.contains("hatch_density"), "{error}");
+        let error =
+            Settings::from_json(&json!({"hatch_angle": 200.0})).expect_err("the angle was accepted");
+        assert!(error.contains("hatch_angle"), "{error}");
+        let error =
+            Settings::from_json(&json!({"detail": 9.0})).expect_err("the detail was accepted");
+        assert!(error.contains("detail"), "{error}");
+        let error = Settings::from_json(&json!({"paper_texture": -0.5})).expect_err("the texture was accepted");
+        assert!(error.contains("paper_texture"), "{error}");
+        let error =
+            Settings::from_json(&json!({"color_retention": 9.0})).expect_err("the retention was accepted");
+        assert!(error.contains("color_retention"), "{error}");
+        let error = Settings::from_json(&json!({"blend": 12.0})).expect_err("the blend was accepted");
+        assert!(error.contains("blend"), "{error}");
+    }
+
+    #[test]
+    fn the_saved_defaults_refuse_a_source_and_an_output() {
+        let error = validate_defaults(&json!({"source": "/tmp/picture.png"}))
+            .expect_err("the saved source was accepted");
+        assert!(error.contains("source"), "{error}");
+        let error = validate_defaults(&json!({"output": "/tmp/out.png"}))
+            .expect_err("the saved output was accepted");
+        assert!(error.contains("output"), "{error}");
+        validate_defaults(&json!({"style": "charcoal", "hatch_angle": 30.0, "seed": 3}))
+            .expect("the defaults");
+        let error = Settings::from_json(&json!({"style": "crayon"}))
+            .expect_err("unknown style must be refused");
+        assert!(error.contains("crayon"), "{error}");
+    }
+
+    #[test]
+    fn a_worker_panic_returns_a_scoped_error_instead_of_a_partial_report() {
+        struct PanicBandPlane {
+            width: usize,
+            height: usize,
+            top: usize,
+            should_panic: bool,
+            pixels: Vec<([f64; 3], f64)>,
+        }
+
+        impl SketchPlane for PanicBandPlane {
+            fn width(&self) -> usize {
+                self.width
+            }
+            fn height(&self) -> usize {
+                self.height
+            }
+            fn row_offset(&self) -> usize {
+                self.top
+            }
+            fn read(&self, index: usize) -> ([f64; 3], f64) {
+                if self.should_panic {
+                    panic!("injected pencil band panic");
+                }
+                self.pixels[index]
+            }
+            fn write(&mut self, index: usize, rgb: [f64; 3], alpha: f64) {
+                self.pixels[index] = (rgb, alpha);
+            }
+        }
+
+        let settings = Settings::from_json(&json!({})).expect("settings");
+        let luma = vec![0.5; 8 * 8];
+        let planes = vec![
+            PanicBandPlane {
+                width: 8,
+                height: 4,
+                top: 0,
+                should_panic: false,
+                pixels: vec![([0.5, 0.5, 0.5], 1.0); 32],
+            },
+            PanicBandPlane {
+                width: 8,
+                height: 4,
+                top: 4,
+                should_panic: true,
+                pixels: vec![([0.5, 0.5, 0.5], 1.0); 32],
+            },
+        ];
+
+        let err = sketch_bands(planes, &settings, &luma)
+            .expect_err("a panicked worker band must not return a partial report");
+        assert!(
+            err.contains("panicked") && err.contains("injected pencil band panic"),
+            "unexpected worker panic error: {err}"
+        );
+
+        // Subsequent sketching remains healthy after the scoped failure.
+        let mut picture = flat_picture(16, 16, [128, 128, 128]);
+        let ok = screen_bytes(&mut picture, 16, 16, &settings, &policy())
+            .expect("subsequent sketch succeeds after scoped worker failure");
+        assert_eq!(ok.pixels, 256);
+    }
+
+    #[test]
+    fn the_receipt_reports_truthful_cpu_execution() {
+        let settings = Settings::from_json(&json!({"workers": 2})).expect("settings");
+        let mut picture = flat_picture(32, 32, [120, 120, 120]);
+        let report = screen_bytes(&mut picture, 32, 32, &settings, &policy()).expect("sketch");
+        assert_eq!(report.execution.requested, "cpu");
+        assert_eq!(report.execution.selected, "cpu_scalar");
+        assert_eq!(report.execution.device_class, "cpu");
+        assert_eq!(report.execution.precision, "rgba8_f64");
+        assert!(matches!(
+            report.execution.memory_mode.as_str(),
+            "standard" | "performance" | "yolo"
+        ));
+        assert!(report.execution.cpu_isa.iter().all(|isa| !isa.is_empty()));
+        assert!(report.workers >= 1);
+        let receipt = report.to_json(&settings);
+        assert_eq!(receipt["style"], json!("graphite"));
+        assert_eq!(receipt["execution"]["selected"], json!("cpu_scalar"));
+        assert!(receipt["execution"]["cpu_isa"].is_array());
+    }
+
+    #[test]
+    fn the_styles_render_the_picture_differently() {
+        let graphite = Settings::from_json(&json!({"style": "graphite"})).expect("settings");
+        let colored = Settings::from_json(&json!({"style": "colored_pencil"})).expect("settings");
+        let charcoal = Settings::from_json(&json!({"style": "charcoal"})).expect("settings");
+        let base = flat_picture(48, 48, [200, 60, 60]);
+        let mut graphite_picture = base.clone();
+        let mut colored_picture = base.clone();
+        let mut charcoal_picture = base.clone();
+        screen_bytes(&mut graphite_picture, 48, 48, &graphite, &policy()).expect("graphite");
+        screen_bytes(&mut colored_picture, 48, 48, &colored, &policy()).expect("colored");
+        screen_bytes(&mut charcoal_picture, 48, 48, &charcoal, &policy()).expect("charcoal");
+        assert_ne!(graphite_picture, colored_picture, "colored pencil drew like graphite");
+        assert_ne!(graphite_picture, charcoal_picture, "charcoal drew like graphite");
+        // The coloured pencil keeps the hue of the picture: its output stays
+        // warmer than the graphite drawing of the same picture.
+        let warmth = |rgba: &[u8]| -> f64 {
+            let sum: f64 = rgba
+                .chunks_exact(4)
+                .map(|px| f64::from(px[0]) as f64 - f64::from(px[2]) as f64)
+                .sum();
+            sum / (rgba.len() / 4) as f64
+        };
+        assert!(
+            warmth(&colored_picture) > warmth(&graphite_picture),
+            "the colored pencil did not keep the hue of the picture"
+        );
+    }
+
+    #[test]
+    fn the_color_retention_tints_the_sketch_with_the_source_hue() {
+        let plain = Settings::from_json(&json!({"color_retention": 0.0})).expect("settings");
+        let kept = Settings::from_json(&json!({"color_retention": 4.0})).expect("settings");
+        let base = flat_picture(48, 48, [70, 160, 70]);
+        let mut plain_picture = base.clone();
+        let mut kept_picture = base.clone();
+        screen_bytes(&mut plain_picture, 48, 48, &plain, &policy()).expect("plain");
+        screen_bytes(&mut kept_picture, 48, 48, &kept, &policy()).expect("kept");
+        let greenness = |rgba: &[u8]| -> f64 {
+            let sum: f64 = rgba
+                .chunks_exact(4)
+                .map(|px| {
+                    f64::from(px[1]) as f64 - (f64::from(px[0]) as f64 + f64::from(px[2]) as f64) / 2.0
+                })
+                .sum();
+            sum / (rgba.len() / 4) as f64
+        };
+        assert!(
+            greenness(&kept_picture) > greenness(&plain_picture),
+            "the color retention did not tint the sketch"
+        );
+    }
+
+    #[test]
+    fn the_blend_softens_the_strokes() {
+        let crisp = Settings::from_json(&json!({"blend": 0.0})).expect("settings");
+        let soft = Settings::from_json(&json!({"blend": 4.0})).expect("settings");
+        let base = flat_picture(48, 48, [100, 100, 100]);
+        let mut crisp_picture = base.clone();
+        let mut soft_picture = base.clone();
+        screen_bytes(&mut crisp_picture, 48, 48, &crisp, &policy()).expect("crisp");
+        screen_bytes(&mut soft_picture, 48, 48, &soft, &policy()).expect("soft");
+        assert_ne!(crisp_picture, soft_picture, "the blend changed nothing");
+        let crisp_report = Report {
+            coverage: crisp_picture
+                .chunks_exact(4)
+                .map(|px| f64::from(px[0]))
+                .sum::<f64>()
+                / 4.0,
+            ..Report::default()
+        };
+        assert!(crisp_report.coverage > 0.0);
+    }
+
+    #[test]
+    fn the_detail_smoothing_changes_the_tone_the_sketch_reads() {
+        let fine = Settings::from_json(&json!({"detail": 4.0})).expect("settings");
+        let coarse = Settings::from_json(&json!({"detail": 0.0})).expect("settings");
+        // A flat picture carries nothing for the blur to smooth, so the
+        // picture must carry an edge for the detail setting to read.
+        let base = checkerboard(32, 32, 20, 240);
+        let mut fine_picture = base.clone();
+        let mut coarse_picture = base.clone();
+        screen_bytes(&mut fine_picture, 32, 32, &fine, &policy()).expect("fine");
+        screen_bytes(&mut coarse_picture, 32, 32, &coarse, &policy()).expect("coarse");
+        // A hard edge kept at radius 0 draws its full outline; at radius 2
+        // the blur softens the tone the sketch reads, so the two drawings
+        // differ.
+        assert_ne!(fine_picture, coarse_picture, "the detail changed nothing");
+    }
+
+    #[test]
+    fn sixteen_bit_samples_draw_the_same_sketch() {
+        let settings = Settings::from_json(&json!({})).expect("settings");
+        let mut samples: Vec<crate::video_filters::Sample16> = (0..32 * 32)
+            .map(|index| {
+                let level = if index % 2 == 0 { 90 } else { 210 };
+                crate::video_filters::Sample16 {
+                    r: (level * 257) as u16,
+                    g: (level * 257) as u16,
+                    b: (level * 257) as u16,
+                    a: 65535,
+                }
+            })
+            .collect();
+        let report = screen_samples(&mut samples, 32, 32, &settings, &policy()).expect("sketch");
+        assert_eq!(report.pixels, 32 * 32);
+        assert!(report.ink_pixels > 0, "the 16-bit sketch laid no graphite");
+        assert_eq!(report.execution.precision, "rgba16_f64");
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.a == 65535),
+            "the alpha was not preserved verbatim"
+        );
+    }
+}

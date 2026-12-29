@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7e618e1b0e66d9e0b34ca4bb04f8a51cf26d2c2e09be23dfd84bf41be5ee47b3",
+  "content_digest": "sha256:b0fd0c877c885df64e2ece186b5e2e0eb8d4efa9a7775581cbb906b907e614d9",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -196,6 +196,24 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "pencil_sketch": {
+      "label": "Pencil sketch",
+      "fields": [
+        "source:path",
+        "output:path",
+        "style:choice:graphite|colored_pencil|charcoal",
+        "line_strength:float",
+        "hatch_density:float",
+        "hatch_angle:float",
+        "detail:float",
+        "paper_texture:float",
+        "color_retention:float",
+        "blend:float",
+        "seed:uint",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
