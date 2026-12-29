@@ -8227,6 +8227,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "bloom_effect" {
+        bloom_media::settings(&Value::Object(values.clone()))?;
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8501,6 +8504,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "bloom_effect" => {
+            let x = operation_input(name, input, false)?;
+            bloom_operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8667,24 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+#[path = "bloom_media.rs"]
+mod bloom_media;
+
+pub(crate) fn bloom_operation(input: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Value> {
+    sync_memory_budget_settings()?;
+    bloom_media::operation(input, Some(cancel))
+}
+
+pub(crate) fn bloom_panel_defaults() -> R<Value> {
+    merged_operation_fields("bloom_effect", &json!({}), true, true)
+}
+
+pub(crate) fn bloom_preview(input: &Value) -> R<bloom_media::Preview> {
+    sync_memory_budget_settings()?;
+    let request = merged_operation_fields("bloom_effect", input, true, true)?;
+    bloom_media::preview(&request)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9063,6 +9088,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "bloom_effect"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10313,6 +10339,7 @@ fn run_operation_inner(
         | "chroma_key" | "halftone_print" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
+        "bloom_effect" => bloom_media::operation(&x, None),
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),

@@ -240,6 +240,22 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "bloom_effect" => {
+            for key in ["source", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for (key, description) in [
+                ("threshold", "Linear highlight level relative to diffuse white"),
+                ("softness", "Half-width of the threshold knee in linear light"),
+                ("radius", "Width of the broadest halo in pixels"),
+                ("intensity", "Gain applied to the scattered light"),
+            ] {
+                props[key] = json!({"type":"number","minimum":0,"description":description});
+            }
+            props["tint"] = json!({"type":"string","description":"RGB multipliers in #RRGGBB notation"});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero uses all available CPUs"});
+        }
         "watercolor_effect" => {
             props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
             props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
@@ -492,7 +508,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "bloom_effect") {
         schema["required"] = json!(["source", "output"]);
     }
     let props = &mut schema["properties"];

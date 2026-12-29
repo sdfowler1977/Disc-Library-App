@@ -82,6 +82,7 @@ pub mod hdr_metadata;
 pub mod color_scopes;
 pub mod halftone_print;
 pub mod watercolor_effect;
+pub mod bloom_effect;
 pub mod overrides;
 pub mod render_delay_filter;
 pub mod pgs_subtitles;

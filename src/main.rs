@@ -40,6 +40,7 @@ mod drive_widgets;
 mod color_scopes;
 mod halftone_print;
 mod watercolor_effect;
+use disc_library::bloom_effect;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
