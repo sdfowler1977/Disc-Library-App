@@ -2342,13 +2342,19 @@ mod tests {
 
         let mut session = scroll_test_session(&source, step_ms, (0, 0, 64, 48));
 
-        // A speed past the expressible range is refused, and so is a bound
-        // that runs backwards; the source keeps showing its plain picture.
-        let mut too_fast = ScrollSpec::new(5000.0, 0.0);
-        too_fast.edge_mode = ScrollEdgeMode::Wrap;
+        // Non-finite speeds and backwards bounds are refused; the source keeps
+        // showing its plain picture.
+        let mut nan_speed = ScrollSpec::new(f64::NAN, 0.0);
+        nan_speed.edge_mode = ScrollEdgeMode::Wrap;
         assert!(
-            !session.registry_mut().set_scroll(PROOF_SOURCE_ID, &too_fast),
-            "a speed past the limit must be refused"
+            !session.registry_mut().set_scroll(PROOF_SOURCE_ID, &nan_speed),
+            "a NaN speed must be refused"
+        );
+        let mut inf_speed = ScrollSpec::new(0.0, f64::INFINITY);
+        inf_speed.edge_mode = ScrollEdgeMode::Wrap;
+        assert!(
+            !session.registry_mut().set_scroll(PROOF_SOURCE_ID, &inf_speed),
+            "an infinite speed must be refused"
         );
         let mut backwards = ScrollSpec::new(100.0, 0.0);
         backwards.edge_mode = ScrollEdgeMode::Wrap;
@@ -2372,8 +2378,9 @@ mod tests {
             "a refused scroll must not report"
         );
 
-        // A bounded scroll stops at its bounds on both axes and stays there.
-        let mut bounded = ScrollSpec::new(600.0, -600.0);
+        // A high finite speed above the former 4096 px/s cap is accepted and
+        // clamps safely to its bounds on both axes.
+        let mut bounded = ScrollSpec::new(10_000.0, -25_000.0);
         bounded.edge_mode = ScrollEdgeMode::Wrap;
         bounded.bounds.x = Some(ScrollAxisBounds {
             min: 0.0,
@@ -2385,9 +2392,9 @@ mod tests {
         });
         assert!(
             session.registry_mut().set_scroll(PROOF_SOURCE_ID, &bounded),
-            "the bounded scroll must be accepted"
+            "the high-speed bounded scroll must be accepted"
         );
-        for index in 4..12u64 {
+        for index in 4..8u64 {
             let result = session.step(index * step_ms, None).expect("step");
             let expected =
                 scroll_pixels(&pictures[index as usize].bgra, 64, 48, &bounded, (6.0, -4.0));
@@ -2410,6 +2417,29 @@ mod tests {
             (report.offset_y + 4.0).abs() < 1e-9,
             "the vertical bound must hold the picture"
         );
+
+        // An unbounded high finite speed above 4096 px/s also wraps real-media
+        // frames accurately across the canvas without artificial caps.
+        let mut high_wrap = ScrollSpec::new(10_025.0, -5_050.0);
+        high_wrap.edge_mode = ScrollEdgeMode::Wrap;
+        assert!(
+            session.registry_mut().set_scroll(PROOF_SOURCE_ID, &high_wrap),
+            "an unbounded high finite speed must be accepted"
+        );
+        let seconds = step_ms as f64 / 1000.0;
+        let mut off_x = 6.0;
+        let mut off_y = -4.0;
+        for index in 8..12u64 {
+            off_x += high_wrap.speed_x * seconds;
+            off_y += high_wrap.speed_y * seconds;
+            let result = session.step(index * step_ms, None).expect("step");
+            let expected =
+                scroll_pixels(&pictures[index as usize].bgra, 64, 48, &high_wrap, (off_x, off_y));
+            assert_eq!(
+                result.canvas.bgra, expected,
+                "step {index}: the high-speed wrap scroll must land accurately at ({off_x}, {off_y})"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

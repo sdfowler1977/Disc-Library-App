@@ -27,9 +27,6 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use serde_json::{json, Map, Value as V};
 
-/// The largest speed magnitude, in pixels per second, a scroll may carry.
-pub const MAX_SCROLL_SPEED: f64 = 4096.0;
-
 /// The result type every fallible call in this module answers with.
 pub type R<T> = Result<T, String>;
 
@@ -272,11 +269,6 @@ impl ScrollSpec {
             if !speed.is_finite() {
                 return Err(format!("The scroll {name} must be a finite number"));
             }
-            if speed.abs() > MAX_SCROLL_SPEED {
-                return Err(format!(
-                    "The scroll {name} of {speed} exceeds the {MAX_SCROLL_SPEED} pixel per second limit"
-                ));
-            }
         }
         self.bounds.validate()
     }
@@ -446,14 +438,10 @@ impl ScrollEngine {
             if delta > 0 {
                 if let Some(spec) = self.spec.as_mut() {
                     let seconds = delta as f64 / 1000.0;
-                    self.offset_x += spec.speed_x * seconds;
-                    self.offset_y += spec.speed_y * seconds;
-                    if let Some(bounds) = spec.bounds.x {
-                        self.offset_x = self.offset_x.clamp(bounds.min, bounds.max);
-                    }
-                    if let Some(bounds) = spec.bounds.y {
-                        self.offset_y = self.offset_y.clamp(bounds.min, bounds.max);
-                    }
+                    self.offset_x =
+                        step_offset(self.offset_x, spec.speed_x, seconds, spec.bounds.x);
+                    self.offset_y =
+                        step_offset(self.offset_y, spec.speed_y, seconds, spec.bounds.y);
                 }
                 self.elapsed_ms = self.elapsed_ms.saturating_add(delta);
             }
@@ -506,6 +494,29 @@ impl ScrollReport {
     }
 }
 
+/// Integrate one scroll axis forward safely for any finite speed and elapsed
+/// time, saturating to the configured bounds or finite `f64` limits if
+/// multiplication or addition would overflow floating-point range.
+fn step_offset(current: f64, speed: f64, seconds: f64, bounds: Option<ScrollAxisBounds>) -> f64 {
+    let delta = speed * seconds;
+    let next = current + delta;
+    if let Some(bounds) = bounds {
+        if next.is_finite() {
+            next.clamp(bounds.min, bounds.max)
+        } else if delta.is_sign_positive() || (delta == 0.0 && current.is_sign_positive()) {
+            bounds.max
+        } else {
+            bounds.min
+        }
+    } else if next.is_finite() {
+        next
+    } else if delta.is_sign_positive() || (delta == 0.0 && current.is_sign_positive()) {
+        f64::MAX
+    } else {
+        -f64::MAX
+    }
+}
+
 /// Move one picture to where the scroll has carried it.
 ///
 /// Every output pixel samples the source picture one displacement back,
@@ -527,41 +538,66 @@ pub fn scroll_pixels(
 ) -> Vec<u8> {
     let width = width as usize;
     let height = height as usize;
-    let mut out = vec![0u8; width * height * 4];
-    if width == 0 || height == 0 || !spec.enabled {
+    let Some(pixel_count) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    let Some(byte_len) = pixel_count.checked_mul(4) else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; byte_len];
+    if width == 0 || height == 0 || bgra.len() < byte_len || !spec.enabled {
         return out;
     }
     let off_x = offset.0.round();
     let off_y = offset.1.round();
-    for row in 0..height {
-        for column in 0..width {
-            let source_x = column as f64 - off_x;
-            let source_y = row as f64 - off_y;
-            let from = match spec.edge_mode {
-                ScrollEdgeMode::Wrap => {
-                    let sx = source_x.rem_euclid(width as f64) as usize;
-                    let sy = source_y.rem_euclid(height as f64) as usize;
-                    (sy * width + sx) * 4
+    match spec.edge_mode {
+        ScrollEdgeMode::Wrap => {
+            if !off_x.is_finite() || !off_y.is_finite() {
+                return out;
+            }
+            let wrap_x = (off_x.rem_euclid(width as f64) as usize) % width;
+            let wrap_y = (off_y.rem_euclid(height as f64) as usize) % height;
+            for row in 0..height {
+                let sy = (row + height - wrap_y) % height;
+                let src_row = sy * width;
+                let dst_row = row * width;
+                for column in 0..width {
+                    let sx = (column + width - wrap_x) % width;
+                    let from = (src_row + sx) * 4;
+                    let to = (dst_row + column) * 4;
+                    out[to..to + 4].copy_from_slice(&bgra[from..from + 4]);
                 }
-                ScrollEdgeMode::Transparent => {
-                    if source_x >= 0.0
-                        && source_y >= 0.0
-                        && (source_x as usize) < width
-                        && (source_y as usize) < height
-                    {
-                        (source_y as usize * width + source_x as usize) * 4
-                    } else {
-                        // The output is zero-filled, so an uncovered pixel
-                        // is already transparent.
+            }
+        }
+        ScrollEdgeMode::Transparent => {
+            if !off_x.is_finite()
+                || !off_y.is_finite()
+                || off_x.abs() >= width as f64
+                || off_y.abs() >= height as f64
+            {
+                return out;
+            }
+            let shift_x = off_x as isize;
+            let shift_y = off_y as isize;
+            let w_isize = width as isize;
+            let h_isize = height as isize;
+            for row in 0..height {
+                let sy = row as isize - shift_y;
+                if sy < 0 || sy >= h_isize {
+                    continue;
+                }
+                let src_row = (sy as usize) * width;
+                let dst_row = row * width;
+                for column in 0..width {
+                    let sx = column as isize - shift_x;
+                    if sx < 0 || sx >= w_isize {
                         continue;
                     }
+                    let from = (src_row + sx as usize) * 4;
+                    let to = (dst_row + column) * 4;
+                    out[to..to + 4].copy_from_slice(&bgra[from..from + 4]);
                 }
-            };
-            let to = (row * width + column) * 4;
-            out[to] = bgra[from];
-            out[to + 1] = bgra[from + 1];
-            out[to + 2] = bgra[from + 2];
-            out[to + 3] = bgra[from + 3];
+            }
         }
     }
     out
@@ -1150,11 +1186,78 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_over_the_limit_is_refused() {
-        assert!(ScrollSpec::new(MAX_SCROLL_SPEED + 1.0, 0.0).validate().is_err());
+    fn any_finite_speed_is_accepted_and_non_finite_speeds_are_refused() {
         assert!(ScrollSpec::new(f64::NAN, 0.0).validate().is_err());
+        assert!(ScrollSpec::new(0.0, f64::NAN).validate().is_err());
         assert!(ScrollSpec::new(f64::INFINITY, 0.0).validate().is_err());
+        assert!(ScrollSpec::new(0.0, f64::NEG_INFINITY).validate().is_err());
         assert!(ScrollSpec::new(0.5, -12.25).validate().is_ok());
+        assert!(ScrollSpec::new(5000.0, -25_000.0).validate().is_ok());
+        assert!(ScrollSpec::new(1_000_000.0, -1_000_000.0).validate().is_ok());
+        assert!(ScrollSpec::new(f64::MAX, -f64::MAX).validate().is_ok());
+    }
+
+    #[test]
+    fn large_and_extreme_finite_speeds_advance_and_scroll_safely() {
+        // High finite speeds above the former 4096 px/s cap travel accurately
+        // and wrap/transparent-scroll without precision loss or panics.
+        let mut engine = ScrollEngine::new();
+        let mut spec = ScrollSpec::new(10_000.0, -50_000.0);
+        spec.edge_mode = ScrollEdgeMode::Wrap;
+        engine.set_spec(spec).expect("high finite speed is accepted");
+        engine.advance(0);
+        engine.advance(100);
+        assert!((engine.offset().0 - 1_000.0).abs() < 1e-9);
+        assert!((engine.offset().1 + 5_000.0).abs() < 1e-9);
+
+        let (width, height) = (4u32, 3u32);
+        let frame = pattern(width, height, 5);
+        // Offset (1_000_001, -500_002) wraps identically to (1, 2) on 4x3
+        // because 1_000_001 ≡ 1 (mod 4) and -500_002 ≡ 2 (mod 3).
+        let wrapped_large = scroll_pixels(&frame, width, height, &spec, (1_000_001.0, -500_002.0));
+        let wrapped_small = scroll_pixels(&frame, width, height, &spec, (1.0, 2.0));
+        assert_eq!(wrapped_large, wrapped_small);
+
+        // Even offsets above 2^53 preserve per-column wrapping instead of
+        // collapsing columns to a single streak.
+        let huge_offset = (1u64 << 54) as f64;
+        let wrapped_huge = scroll_pixels(&frame, width, height, &spec, (huge_offset, 0.0));
+        assert_eq!(wrapped_huge, frame, "2^54 is a multiple of 4, so wrap is identity");
+
+        // Transparent mode at large offsets clears cleanly without panic.
+        let mut transparent = ScrollSpec::new(100_000.0, -100_000.0);
+        transparent.edge_mode = ScrollEdgeMode::Transparent;
+        let cleared = scroll_pixels(&frame, width, height, &transparent, (100_000.0, -100_000.0));
+        assert_eq!(cleared, vec![0u8; frame.len()]);
+
+        // Extreme finite speeds clamp cleanly to bounds when bounded, and
+        // stay finite (never Inf/NaN) when unbounded.
+        let mut bounded_extreme = ScrollSpec::new(f64::MAX, -f64::MAX);
+        bounded_extreme.edge_mode = ScrollEdgeMode::Wrap;
+        bounded_extreme.bounds.x = Some(ScrollAxisBounds { min: -10.0, max: 25.0 });
+        bounded_extreme.bounds.y = Some(ScrollAxisBounds { min: -40.0, max: 15.0 });
+        let mut bounded_engine = ScrollEngine::new();
+        bounded_engine
+            .set_spec(bounded_extreme)
+            .expect("extreme bounded speed is accepted");
+        bounded_engine.advance(0);
+        bounded_engine.advance(10_000);
+        assert_eq!(bounded_engine.offset(), (25.0, -40.0));
+
+        let mut unbounded_extreme = ScrollSpec::new(f64::MAX, -f64::MAX);
+        unbounded_extreme.edge_mode = ScrollEdgeMode::Wrap;
+        let mut unbounded_engine = ScrollEngine::new();
+        unbounded_engine
+            .set_spec(unbounded_extreme)
+            .expect("extreme unbounded speed is accepted");
+        unbounded_engine.advance(0);
+        unbounded_engine.advance(10_000);
+        let (ox, oy) = unbounded_engine.offset();
+        assert!(ox.is_finite() && oy.is_finite(), "offsets stay finite: ({ox}, {oy})");
+        assert_eq!(ox, f64::MAX);
+        assert_eq!(oy, -f64::MAX);
+        let moved = scroll_pixels(&frame, width, height, &unbounded_extreme, (ox, oy));
+        assert_eq!(moved.len(), frame.len());
     }
 
     #[test]
@@ -1417,7 +1520,12 @@ mod tests {
         assert!(validate_sources_json(&text).is_ok());
         assert!(validate_sources_json("").is_ok(), "empty text is no sources");
         assert!(validate_sources_json("{broken").is_err());
-        assert!(validate_sources_json(r#"{"cam": {"speed_x": 9999}}"#).is_err());
+        assert!(
+            validate_sources_json(r#"{"cam": {"speed_x": 9999}}"#).is_ok(),
+            "any finite speed is accepted"
+        );
+        assert!(validate_sources_json(r#"{"cam": {"speed_x": "fast"}}"#).is_err());
+        assert!(validate_sources_json(r#"{"cam": {"bounds_x": {"min": 10, "max": 2}}}"#).is_err());
         assert!(validate_sources_json(r#"{"": {"speed_x": 1}}"#).is_err());
     }
 

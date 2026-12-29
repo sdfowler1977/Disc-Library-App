@@ -265,13 +265,21 @@ fn the_scroll_engine_carries_a_picture_at_the_set_rate() {
     assert!(report.paused);
     assert_eq!(report.edge_mode, ScrollEdgeMode::Wrap);
 
-    // A scroll the filter cannot express is refused.
-    let mut too_fast = ScrollSpec::new(5000.0, 0.0);
-    too_fast.edge_mode = ScrollEdgeMode::Transparent;
-    assert!(engine.set_spec(too_fast).is_err());
+    // High finite speeds are accepted and advance accurately; non-finite
+    // speeds are refused.
+    let mut fast = ScrollSpec::new(5000.0, -25_000.0);
+    fast.edge_mode = ScrollEdgeMode::Transparent;
+    engine.set_spec(fast).expect("any finite speed is accepted");
+    engine.advance(600);
+    assert!((engine.offset().0 - 500.0).abs() < 1e-9);
+    assert!((engine.offset().1 + 2500.0).abs() < 1e-9);
     assert!(
         engine.set_spec(ScrollSpec::new(f64::NAN, 0.0)).is_err(),
         "a speed that is not a number is refused"
+    );
+    assert!(
+        engine.set_spec(ScrollSpec::new(0.0, f64::INFINITY)).is_err(),
+        "an infinite speed is refused"
     );
 
     // Clearing takes the scroll and the position away together.
@@ -494,11 +502,22 @@ fn the_command_line_refuses_a_field_the_operation_does_not_read() {
         fault.contains("dance"),
         "the fault must name the action it refuses: {fault}"
     );
-    // A speed past the limit is refused truthfully.
-    let fault = cli_failure(&data, json!({"action":"set","speed_x":5000}));
+    // High finite speeds above 4096 px/s are accepted and persisted.
+    let answer = cli(
+        &data,
+        json!({"action":"set","speed_x":5000,"speed_y":-100000}),
+    );
+    assert_eq!(answer["ok"], json!(true));
+    assert_eq!(answer["scroll"]["speed_x"], json!(5000.0));
+    assert_eq!(answer["scroll"]["speed_y"], json!(-100000.0));
+    // Backwards bounds are refused truthfully.
+    let fault = cli_failure(
+        &data,
+        json!({"action":"set","bounds_x":{"min":50,"max":10}}),
+    );
     assert!(
-        fault.contains("exceeds"),
-        "the fault must say the speed exceeds the limit: {fault}"
+        fault.contains("backwards"),
+        "the fault must say the bounds run backwards: {fault}"
     );
     // An edge mode the filter does not know is refused.
     let fault = cli_failure(&data, json!({"action":"set","edge_mode":"sideways"}));
@@ -654,14 +673,29 @@ fn the_served_operation_carries_a_closed_schema_and_works() {
         "the served surface must refuse the field: {fault}"
     );
 
-    // A speed past the limit is refused truthfully.
+    // High finite speeds above 4096 px/s work over the served RPC surface.
+    let answer = server.call(
+        "source_scroll",
+        json!({"action":"set","speed_x":5000,"speed_y":-25000,"bounds_x":{"min":0,"max":1920}}),
+    );
+    assert_eq!(answer["structuredContent"]["ok"], json!(true), "{answer}");
+    assert_eq!(
+        answer["structuredContent"]["scroll"]["speed_x"],
+        json!(5000.0)
+    );
+    assert_eq!(
+        answer["structuredContent"]["scroll"]["speed_y"],
+        json!(-25000.0)
+    );
+
+    // Backwards bounds are refused truthfully over the wire.
     let fault = server.fails(
         "source_scroll",
-        json!({"action":"set","speed_x":5000}),
+        json!({"action":"set","bounds_x":{"min":100,"max":10}}),
     );
     assert!(
-        fault.contains("exceeds"),
-        "the served surface must refuse the speed: {fault}"
+        fault.contains("backwards"),
+        "the served surface must refuse backwards bounds: {fault}"
     );
     let _ = fs::remove_dir_all(&data);
 }
@@ -699,8 +733,15 @@ fn the_saved_sources_document_names_the_scroll_of_each_source() {
             .map(|bounds| (bounds.min, bounds.max)),
         Some((0.0, 64.0))
     );
-    // A document the filter cannot read is refused.
-    assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"speed_x":9999}}"#).is_err());
+    // High finite speeds are accepted; invalid documents are refused.
+    let fast_sources = source_scroll_filter::parse_sources_json(r#"{"camera:0":{"speed_x":9999}}"#)
+        .expect("any finite speed is accepted");
+    assert_eq!(
+        fast_sources.get("camera:0").map(|spec| spec.speed_x),
+        Some(9999.0)
+    );
+    assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"speed_x":"fast"}}"#).is_err());
+    assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"bounds_x":{"min":10,"max":2}}}"#).is_err());
     assert!(source_scroll_filter::parse_sources_json(r#"{"camera:0":{"unknown":1}}"#).is_err());
     assert!(source_scroll_filter::parse_sources_json("not json").is_err());
     assert!(source_scroll_filter::parse_sources_json("").is_ok());
