@@ -568,6 +568,7 @@ fn the_saved_settings_describe_the_split_knobs() {
         "capture_scheduler.settings_refresh_polls",
         "capture_scheduler.signal_cooldown_seconds",
         "capture_scheduler.lease_ttl_ms",
+        "capture_scheduler.max_duration_minutes",
         "capture_scheduler.scene_confirm_frames",
         "capture_scheduler.motion_average_weight",
     ] {
@@ -634,11 +635,21 @@ impl Drop for Server {
 
 /// Start the product on the loopback interface and open its door.
 fn server(data: &Path) -> Server {
+    server_with_env_and_args(data, &[], &[])
+}
+
+fn server_with_env_and_args(data: &Path, envs: &[(&str, &str)], extra_args: &[&str]) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port is reserved");
     let port = listener.local_addr().expect("the address is read").port();
     drop(listener);
-    let mut child = command(data)
-        .args(["--serve", &port.to_string()])
+    let mut cmd = command(data);
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut args: Vec<String> = vec!["--serve".to_owned(), port.to_string()];
+    args.extend(extra_args.iter().map(|s| (*s).to_owned()));
+    let mut child = cmd
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -971,8 +982,8 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
         names[1].file_name().expect("the name reads").to_string_lossy(),
         "Evening-news-2.mp4"
     );
-    assert!(!base.exists(), "raw base part was replaced by named output");
-    assert!(!second.exists(), "raw _part2 was replaced by named output");
+    assert!(base.exists(), "raw base recording must be preserved on disk");
+    assert!(second.exists(), "raw _part2 recording must be preserved on disk");
 
     // Verify real MP4 probing via the shipped CLI binary and decode the actual
     // output frames to confirm pre/post-roll overlap is physically encoded.
@@ -1221,8 +1232,19 @@ fn scheduled_start_failure_records_last_error_and_keeps_served_scheduler_availab
     assert_eq!(disarmed["armed"], false);
 }
 
+/// Serialize live display-capture E2E tests within this test binary so
+/// concurrent tests do not contend on the single X11 display / CPU encoder
+/// under default `cargo test` parallelism.
+fn live_capture_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
+    let _live_guard = live_capture_guard();
     let scratch = Scratch::new("live-split-rpc");
     let data = scratch.data();
     let recordings = scratch.0.join("recordings");
@@ -1452,6 +1474,7 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
 
 #[test]
 fn live_settings_episode_title_change_splits_at_corresponding_metrics_timeline_point() {
+    let _live_guard = live_capture_guard();
     let scratch = Scratch::new("live-settings-episode-split");
     let data = scratch.data();
     let recordings = scratch.0.join("recordings");
@@ -1680,6 +1703,7 @@ fn the_split_rules_read_the_settings_the_product_saved() {
 
 #[test]
 fn the_served_product_preserves_parts_when_disarmed_during_live_recording() {
+    let _live_guard = live_capture_guard();
     let scratch = Scratch::new("live-disarm-results");
     let data = scratch.data();
     let recordings = scratch.0.join("recordings");
@@ -1792,6 +1816,7 @@ fn the_served_product_preserves_parts_when_disarmed_during_live_recording() {
 
 #[test]
 fn the_served_product_preserves_parts_on_scheduled_duration_expiry() {
+    let _live_guard = live_capture_guard();
     let scratch = Scratch::new("live-duration-expiry");
     let data = scratch.data();
     let recordings = scratch.0.join("recordings");
@@ -2207,4 +2232,417 @@ fn consecutive_due_scheduled_start_preserves_previous_results_over_served_rpc() 
     let disarmed = srv.call("capture_scheduler", json!({"action": "disarm"}));
     assert_eq!(disarmed["armed"], false);
     assert_eq!(disarmed["last_parts"], json!([prior_part.to_string_lossy()]));
+}
+
+#[test]
+fn duration_minutes_schema_core_minimum_and_runtime_bound_e2e() {
+    let scratch = Scratch::new("duration-schema-bound");
+    let data = scratch.data();
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+    let srv = server(&data);
+
+    // 1. Inspect tools/list schema for capture_scheduler: minimum == 1, no hardcoded 1440 cap.
+    let tools = srv.rpc("tools/list", json!({}));
+    let sched_tool = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "capture_scheduler")
+        .expect("capture_scheduler tool listed");
+    let dur_schema = &sched_tool["inputSchema"]["properties"]["duration_minutes"];
+    assert_eq!(
+        dur_schema["minimum"],
+        json!(1),
+        "schema minimum must match core minimum of 1: {dur_schema}"
+    );
+    assert!(
+        dur_schema.get("maximum").is_none(),
+        "schema must not hardcode a 1440 maximum: {dur_schema}"
+    );
+
+    // 2. duration_minutes: 0 is rejected consistently via CLI and served RPC.
+    let cli_zero = refused(
+        &data,
+        &json!({
+            "action": "add",
+            "name": "Zero",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 0
+        }),
+    );
+    assert!(
+        cli_zero.contains("at least 1") || cli_zero.contains("out of range") || cli_zero.contains("minimum"),
+        "CLI zero refusal: {cli_zero}"
+    );
+    let rpc_zero = srv.fails(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Zero",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 0
+        }),
+    );
+    assert!(
+        rpc_zero.contains("at least 1") || rpc_zero.contains("out of range") || rpc_zero.contains("minimum"),
+        "RPC zero refusal: {rpc_zero}"
+    );
+
+    // 3. Explicit duration > 1440 succeeds by default (capture_scheduler.max_duration_minutes = 0).
+    let long = srv.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Two Day Marathon",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 2880
+        }),
+    );
+    assert_eq!(long["schedule"]["duration_minutes"], 2880);
+    let id = long["schedule"]["id"].as_str().unwrap().to_owned();
+
+    // 4. Runtime max_duration_minutes cap is enforced for non-YOLO and lifted for YOLO.
+    set_setting(&data, "capture_scheduler.max_duration_minutes", "120");
+    let capped = srv.fails(
+        "capture_scheduler",
+        json!({
+            "action": "update",
+            "id": id,
+            "duration_minutes": 180
+        }),
+    );
+    assert!(
+        capped.contains("max_duration_minutes") && capped.contains("120"),
+        "configured cap refusal: {capped}"
+    );
+
+    let yolo_lifted = srv.call(
+        "capture_scheduler",
+        json!({
+            "action": "update",
+            "id": id,
+            "duration_minutes": 4320,
+            "yolo": true
+        }),
+    );
+    assert_eq!(yolo_lifted["schedule"]["duration_minutes"], 4320);
+    assert_eq!(yolo_lifted["schedule"]["yolo"], true);
+}
+
+#[test]
+fn scheduler_launched_capture_honors_env_and_cli_container_overrides_with_split_roll() {
+    if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
+        return;
+    }
+    let _live_guard = live_capture_guard();
+    let scratch = Scratch::new("sched-container-e2e");
+    let data = scratch.data();
+    let rec_mkv = scratch.0.join("rec-mkv");
+    let rec_mov = scratch.0.join("rec-mov");
+    fs::create_dir_all(&rec_mkv).unwrap();
+    fs::create_dir_all(&rec_mov).unwrap();
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .unwrap();
+    set_setting(&data, "capture_scheduler.auto_split", "true");
+    set_setting(&data, "capture_scheduler.split_unit", "episode");
+    set_setting(&data, "capture_scheduler.min_segment_ms", "800");
+    set_setting(&data, "capture_scheduler.pre_roll_ms", "200");
+    set_setting(&data, "capture_scheduler.post_roll_ms", "200");
+    set_setting(&data, "capture_scheduler.naming_template", "{title}-{index}");
+
+    // 1. DISC_CAPTURE_CONTAINER=mkv produces real MKV parts with pre/post-roll
+    //    overlap AND preserves the raw recorded MKV files on disk.
+    {
+        let srv = server_with_env_and_args(&data, &[("DISC_CAPTURE_CONTAINER", "mkv")], &[]);
+        let added = srv.call(
+            "capture_scheduler",
+            json!({
+                "action": "add",
+                "name": "Mkv Override E2E",
+                "trigger": {"kind": "at", "minute": 900},
+                "duration_minutes": 5,
+                "folder": rec_mkv.to_string_lossy(),
+                "mode": "studio",
+                "split": true,
+                "episode_title": "Mkv Ep 1"
+            }),
+        );
+        let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+        srv.call("capture_scheduler", json!({"action": "start", "id": id}));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = srv.call("capture_scheduler", json!({"action": "status"}));
+            let pts = st["running"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|r| r["latest_metrics_pts_ms"].as_u64());
+            if pts.is_some_and(|p| p >= 1_200) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "MKV capture did not advance: {st}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        srv.call(
+            "capture_scheduler",
+            json!({"action": "update", "id": id, "episode_title": "Mkv Ep 2"}),
+        );
+        let split_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = srv.call("capture_scheduler", json!({"action": "status"}));
+            let has_ep2 = st["running"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|r| r["boundaries"].as_array())
+                .is_some_and(|bs| bs.iter().any(|b| b["title"] == json!("Mkv Ep 2")));
+            if has_ep2 {
+                break;
+            }
+            assert!(std::time::Instant::now() < split_deadline, "MKV live split did not fire: {st}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(1_500));
+
+        let stopped = srv.call("capture_scheduler", json!({"action": "stop"}));
+        let parts = stopped["parts"].as_array().expect("parts returned");
+        assert!(parts.len() >= 2, "MKV live split produced parts: {stopped}");
+        for p in parts {
+            let path = PathBuf::from(p.as_str().unwrap());
+            assert_eq!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("mkv"),
+                "DISC_CAPTURE_CONTAINER=mkv must produce .mkv split parts: {}",
+                path.display()
+            );
+            let probe = command(&data).args(["--probe", path.to_str().unwrap()]).output().unwrap();
+            assert!(probe.status.success(), "--probe failed for MKV part {}: {}", path.display(), String::from_utf8_lossy(&probe.stderr));
+            let media = disc_library::media_pipeline::mkv::read_mkv_media(&path).expect("MKV part readable");
+            assert!(media.duration_ms > 0, "MKV part carries real duration");
+        }
+        // Raw recorded MKV files must still exist beside the named parts.
+        let mkv_files: Vec<PathBuf> = fs::read_dir(&rec_mkv)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("mkv"))
+            .collect();
+        assert!(
+            mkv_files.len() >= parts.len() + 2,
+            "raw MKV recordings must be preserved alongside named split parts: {mkv_files:?}"
+        );
+    }
+
+    // 2. CLI --capture-container mov outranks DISC_CAPTURE_CONTAINER=mkv on the scheduler path.
+    {
+        let srv = server_with_env_and_args(
+            &data,
+            &[("DISC_CAPTURE_CONTAINER", "mkv")],
+            &["--capture-container", "mov"],
+        );
+        let added = srv.call(
+            "capture_scheduler",
+            json!({
+                "action": "add",
+                "name": "Mov Override E2E",
+                "trigger": {"kind": "at", "minute": 1000},
+                "duration_minutes": 5,
+                "folder": rec_mov.to_string_lossy(),
+                "mode": "studio",
+                "split": false
+            }),
+        );
+        let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+        srv.call("capture_scheduler", json!({"action": "start", "id": id}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let st = srv.call("capture_scheduler", json!({"action": "status"}));
+            let state = st["running"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .map(|r| r["state"].clone())
+                .unwrap_or(Value::Null);
+            if state == json!("recording") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "MOV capture did not start: {st}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(1_000));
+        let stopped = srv.call("capture_scheduler", json!({"action": "stop"}));
+        let parts = stopped["parts"].as_array().expect("parts returned");
+        assert_eq!(parts.len(), 1, "MOV capture returned output: {stopped}");
+        let mov_path = PathBuf::from(parts[0].as_str().unwrap());
+        assert_eq!(
+            mov_path.extension().and_then(|e| e.to_str()),
+            Some("mov"),
+            "--capture-container mov must outrank DISC_CAPTURE_CONTAINER=mkv: {}",
+            mov_path.display()
+        );
+        let probe = command(&data).args(["--probe", mov_path.to_str().unwrap()]).output().unwrap();
+        assert!(probe.status.success(), "--probe failed for MOV output: {}", String::from_utf8_lossy(&probe.stderr));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gui_host_resumes_armed_scheduler_across_restart() {
+    struct ChildGuard(Option<Child>);
+    impl ChildGuard {
+        fn id(&self) -> u32 {
+            self.0.as_ref().unwrap().id()
+        }
+        fn terminate_cleanly(&mut self) -> std::process::ExitStatus {
+            let mut child = self.0.take().expect("child still running");
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    return status;
+                }
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    return child.wait().expect("wait after kill");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let scratch = Scratch::new("gui-resume-restart");
+    let data = scratch.data();
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .unwrap();
+    set_setting(&data, "capture_scheduler.lease_ttl_ms", "5000");
+
+    // Pre-seed durable armed state (as produced by arming and cleanly exiting).
+    fs::write(
+        data.join("capture-scheduler-state.json"),
+        json!({
+            "armed": true,
+            "tick_interval_ms": 120,
+            "owner_pid": null,
+            "lease_expires_epoch_ms": null,
+            "fired": {},
+            "last_parts": [],
+            "last_boundaries": [],
+            "last_error": null
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Ensure an X11 display is available (use a private Xvfb so the test never
+    // disturbs a desktop display or fails when DISPLAY is absent).
+    let mut xvfb: Option<ChildGuard> = None;
+    let display = {
+        let mut chosen = None;
+        for num in 120..160 {
+            let lock = PathBuf::from(format!("/tmp/.X{num}-lock"));
+            if lock.exists() {
+                continue;
+            }
+            if let Ok(child) = Command::new("Xvfb")
+                .args([&format!(":{num}"), "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let guard = ChildGuard(Some(child));
+                std::thread::sleep(Duration::from_millis(300));
+                xvfb = Some(guard);
+                chosen = Some(format!(":{num}"));
+                break;
+            }
+        }
+        chosen.or_else(|| std::env::var("DISPLAY").ok())
+    };
+    let Some(display) = display else {
+        return;
+    };
+
+    let spawn_gui = |data: &Path, display: &str| -> ChildGuard {
+        let child = command(data)
+            .env("DISPLAY", display)
+            .env_remove("WAYLAND_DISPLAY")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("GUI host launches");
+        ChildGuard(Some(child))
+    };
+
+    // 1. Launch GUI host #1 and confirm capture_scheduler::resume_if_armed()
+    //    claims the active runner lease with GUI host #1's PID.
+    let mut gui1 = spawn_gui(&data, &display);
+    let pid1 = gui1.id();
+    let deadline1 = std::time::Instant::now() + Duration::from_secs(20);
+    let st1 = loop {
+        let st = run(&data, &json!({"action": "status"})).expect("CLI status reads");
+        if st["continuation_active"] == json!(true)
+            && st["active_runner_pid"] == json!(pid1)
+        {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline1,
+            "GUI host #1 (pid {pid1}) did not resume armed scheduler in time: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(st1["persisted_armed"], json!(true));
+    assert_eq!(st1["cadence_ms"], json!(120));
+
+    // 2. Cleanly terminate GUI host #1 via SIGTERM and verify shutdown()
+    //    releases the runner lease while preserving durable armed intent.
+    let exit1 = gui1.terminate_cleanly();
+    assert!(exit1.success(), "GUI host #1 did not exit cleanly: {exit1}");
+    let st_between = run(&data, &json!({"action": "status"})).expect("CLI status between restarts");
+    assert_eq!(st_between["persisted_armed"], json!(true));
+    assert_eq!(st_between["continuation_active"], json!(false));
+    assert_eq!(st_between["active_runner_pid"], Value::Null);
+
+    // 3. Restart GUI host #2 and verify it resumes automatically with its own PID.
+    let mut gui2 = spawn_gui(&data, &display);
+    let pid2 = gui2.id();
+    assert_ne!(pid1, pid2);
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(20);
+    let st2 = loop {
+        let st = run(&data, &json!({"action": "status"})).expect("CLI status reads");
+        if st["continuation_active"] == json!(true)
+            && st["active_runner_pid"] == json!(pid2)
+        {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline2,
+            "GUI host #2 (pid {pid2}) did not resume armed scheduler across restart: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(st2["persisted_armed"], json!(true));
+    assert_eq!(st2["cadence_ms"], json!(120));
+
+    let exit2 = gui2.terminate_cleanly();
+    assert!(exit2.success(), "GUI host #2 did not exit cleanly: {exit2}");
+    drop(xvfb);
 }

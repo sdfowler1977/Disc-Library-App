@@ -1900,6 +1900,10 @@ pub const SIGNAL_COOLDOWN_SECONDS_KEY: &str = "capture_scheduler.signal_cooldown
 /// The key the schedule-store and runner lease TTL lives under (milliseconds).
 pub const LEASE_TTL_MS_KEY: &str = "capture_scheduler.lease_ttl_ms";
 
+/// The key the optional maximum scheduled recording duration lives under
+/// (minutes; `0` means uncapped, and YOLO mode lifts any configured cap).
+pub const MAX_DURATION_MINUTES_KEY: &str = "capture_scheduler.max_duration_minutes";
+
 /// The key the consecutive scene-change confirmation frame count lives under.
 pub const SCENE_CONFIRM_FRAMES_KEY: &str = "capture_scheduler.scene_confirm_frames";
 
@@ -1923,6 +1927,9 @@ pub const DEFAULT_SIGNAL_COOLDOWN_SECONDS: u64 = 60;
 
 /// Default bounded writer and runner lease TTL in milliseconds.
 pub const DEFAULT_LEASE_TTL_MS: u64 = 10_000;
+
+/// Default maximum scheduled recording duration in minutes (`0` = uncapped).
+pub const DEFAULT_MAX_DURATION_MINUTES: u64 = 0;
 
 /// Default number of consecutive hot frames required to confirm a scene change.
 pub const DEFAULT_SCENE_CONFIRM_FRAMES: u32 = 2;
@@ -4376,6 +4383,16 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Milliseconds,
             SettingValue::Int(DEFAULT_LEASE_TTL_MS as i128),
             Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            MAX_DURATION_MINUTES_KEY,
+            "Scheduler maximum duration (0 = uncapped)",
+            ValueType::Int,
+            Unit::Minutes,
+            SettingValue::Int(DEFAULT_MAX_DURATION_MINUTES as i128),
+            Rule::NonNegative,
             BOTH_MODES,
             1,
         ),

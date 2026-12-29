@@ -10510,7 +10510,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "from_minute": {"type": "integer", "minimum": 0, "maximum": 1439},
                     "signal": {"type": "string", "enum": ["content", "window_title", "process"]},
                     "contains": {"type": "string"},
-                    "duration_minutes": {"type": "integer", "minimum": 0, "maximum": 1440},
+                    "duration_minutes": {"type": ["integer", "null"], "minimum": 1},
                     "folder": {"type": "string"},
                     "mode": {"type": "string", "enum": ["automatic", "studio"]},
                     "split": {"type": "boolean"},

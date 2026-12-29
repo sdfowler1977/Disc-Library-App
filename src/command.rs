@@ -14,7 +14,7 @@ fn explicit_weights(value: &str) -> R<std::path::PathBuf> {
 /// above the environment, the config file and the GUI; any positive value
 /// works, because the command line holds no ceiling. Both the `--flag VALUE`
 /// and the `--flag=VALUE` shapes are accepted.
-fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
+pub(crate) fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
     use crate::overrides::set_cli_override;
     const FLAGS: [(&str, &str); 33] = [
         ("--capture-bitrate", "capture_video_bitrate_kbps"),

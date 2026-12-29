@@ -257,18 +257,33 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, tags, attachments, false)
+        Self::with_file(file, title, "matroska", tracks, tags, attachments, false)
+    }
+
+    /// Start an EBML Matroska or WebM (`doc_type = "matroska"` or `"webm"`)
+    /// file carrying the given tags.
+    pub fn create_with_doc_type_and_tags(
+        output: &Path,
+        title: &str,
+        doc_type: &str,
+        tracks: &[MkvTrackSpec],
+        tags: &[(String, String)],
+    ) -> R<Self> {
+        let file = File::create(output)
+            .map_err(|e| format!("Cannot create {doc_type} file {}: {e}", output.display()))?;
+        Self::with_file(file, title, doc_type, tracks, tags, &[], false)
     }
 
     /// A seekable output owned by the caller. Emit each block directly in
     /// its own sized cluster instead of buffering copies of media payloads.
     pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        Self::with_file(file, title, tracks, &[], &[], true)
+        Self::with_file(file, title, "matroska", tracks, &[], &[], true)
     }
 
     fn with_file(
         file: File,
         title: &str,
+        doc_type: &str,
         tracks: &[MkvTrackSpec],
         tags: &[(String, String)],
         attachments: &[MkvAttachment],
@@ -286,7 +301,7 @@ impl MkvWriter {
         ebml_body.extend_from_slice(&elem_uint(0x42F7, 1)); // EBMLReadVersion
         ebml_body.extend_from_slice(&elem_uint(0x42F2, 4)); // EBMLMaxIDLength
         ebml_body.extend_from_slice(&elem_uint(0x42F3, 8)); // EBMLMaxSizeLength
-        ebml_body.extend_from_slice(&elem_str(0x4282, "matroska")); // DocType
+        ebml_body.extend_from_slice(&elem_str(0x4282, doc_type)); // DocType
         ebml_body.extend_from_slice(&elem_uint(0x4287, 4)); // DocTypeVersion
         ebml_body.extend_from_slice(&elem_uint(0x4285, 2)); // DocTypeReadVersion
         let ebml_elem = elem_bytes(0x1A45_DFA3, &ebml_body);

@@ -204,6 +204,10 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    a = match command::capture_cli_overrides(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench" || s == "--accel-decode") {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),

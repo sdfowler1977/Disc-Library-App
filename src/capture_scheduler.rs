@@ -102,6 +102,8 @@ pub struct SchedulerTiming {
     pub signal_cooldown_seconds: u64,
     /// Bounded expiring lease TTL for schedule writes and active runner ownership, in milliseconds.
     pub lease_ttl_ms: u64,
+    /// Optional maximum scheduled recording duration in minutes (`0` = uncapped; lifted in YOLO mode).
+    pub max_duration_minutes: u64,
 }
 
 impl Default for SchedulerTiming {
@@ -113,6 +115,7 @@ impl Default for SchedulerTiming {
             signal_cooldown_seconds:
                 disc_library::settings_registry::DEFAULT_SIGNAL_COOLDOWN_SECONDS,
             lease_ttl_ms: disc_library::settings_registry::DEFAULT_LEASE_TTL_MS,
+            max_duration_minutes: disc_library::settings_registry::DEFAULT_MAX_DURATION_MINUTES,
         }
     }
 }
@@ -160,6 +163,13 @@ impl SchedulerTiming {
                 }
             }
         }
+        if let Ok(value) =
+            registry.get_int(disc_library::settings_registry::MAX_DURATION_MINUTES_KEY)
+        {
+            if let Ok(minutes) = u64::try_from(value) {
+                timing.max_duration_minutes = minutes;
+            }
+        }
         timing
     }
 
@@ -178,6 +188,7 @@ impl SchedulerTiming {
             "settings_refresh_polls": self.settings_refresh_polls,
             "signal_cooldown_seconds": self.signal_cooldown_seconds,
             "lease_ttl_ms": self.lease_ttl_ms,
+            "max_duration_minutes": self.max_duration_minutes,
         })
     }
 }
@@ -188,7 +199,7 @@ impl SchedulerTiming {
 const SPLIT_NEEDS_A_MEASURED_RECORDING: &str = "The automatic recording carries no sound and is not measured while it runs, so it cannot be cut into parts; use the studio recording or turn the split off";
 
 /// The settings the scheduler and automatic split read.
-const SPLIT_SETTINGS: [&str; 18] = [
+const SPLIT_SETTINGS: [&str; 19] = [
     disc_library::settings_registry::AUTO_SPLIT_KEY,
     disc_library::settings_registry::SPLIT_UNIT_KEY,
     disc_library::settings_registry::SILENCE_DB_KEY,
@@ -207,6 +218,7 @@ const SPLIT_SETTINGS: [&str; 18] = [
     disc_library::settings_registry::SETTINGS_REFRESH_POLLS_KEY,
     disc_library::settings_registry::SIGNAL_COOLDOWN_SECONDS_KEY,
     disc_library::settings_registry::LEASE_TTL_MS_KEY,
+    disc_library::settings_registry::MAX_DURATION_MINUTES_KEY,
 ];
 
 /// What makes a recording start by itself.
@@ -1597,7 +1609,7 @@ impl Scheduler {
         CONTENT_PROBE.with(|slot| {
             let mut held = slot.borrow_mut();
             if held.is_none() {
-                let settings = crate::screen_capture::config::EngineSettings::load();
+                let settings = resolve_capture_settings();
                 *held = ContentProbe::for_display(&settings).ok();
             }
             held.as_mut().is_some_and(ContentProbe::content_stands)
@@ -1686,7 +1698,7 @@ impl Scheduler {
                 let ran_its_length = match capture.duration_minutes {
                     Some(minutes) => {
                         epoch_secs.saturating_sub(capture.started_epoch_secs)
-                            >= u64::from(minutes) * 60
+                            >= u64::from(minutes).saturating_mul(60)
                     }
                     None => false,
                 };
@@ -2134,6 +2146,21 @@ fn drain_and_observe_split_metrics<F>(
     }
 }
 
+/// Resolve capture engine settings along the full product precedence chain:
+/// persisted `capture-settings`, GUI extra choices, `studio.json` runtime
+/// settings, and top-layer CLI/environment overrides (including
+/// `--capture-container` and `DISC_CAPTURE_CONTAINER`).
+fn resolve_capture_settings() -> crate::screen_capture::config::EngineSettings {
+    let mut settings = crate::screen_capture::config::EngineSettings::load();
+    let cfg = crate::queue::Config::load();
+    crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
+    if let Ok(runtime_reg) = crate::engine_cli::runtime_settings() {
+        let _ = crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg);
+    }
+    crate::screen_capture::settings::apply_overrides(&mut settings);
+    settings
+}
+
 /// Open a recording for a schedule.
 ///
 /// The recording runs on the unified capture engine, and the automatic split
@@ -2192,7 +2219,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
     let worker_schedule = schedule.clone();
     let worker_folder = folder.clone();
     let handle = std::thread::spawn(move || {
-        let settings = crate::screen_capture::config::EngineSettings::load();
+        let settings = resolve_capture_settings();
         let name = recording_name(&worker_schedule);
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2550,7 +2577,15 @@ fn add(input: &Value) -> R<Value> {
     let name = required_text(input, "name")?;
     let trigger = trigger_from_input(input)?
         .ok_or_else(|| "The schedule needs a trigger".to_owned())?;
-    let duration_minutes = optional_minutes(input)?;
+    let yolo = optional_bool(input, "yolo")?.unwrap_or(false);
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let timing = registry
+        .as_ref()
+        .map(SchedulerTiming::from_registry)
+        .unwrap_or_default();
+    let effective_yolo = yolo || registry_or_shared_yolo(registry.as_ref());
+    let duration_minutes =
+        optional_minutes(input, timing.max_duration_minutes, effective_yolo)?;
     if duration_minutes.is_none() && !matches!(trigger, ScheduleTrigger::OnStart { .. }) {
         return Err("A timed schedule needs a length in minutes".to_owned());
     }
@@ -2560,8 +2595,7 @@ fn add(input: &Value) -> R<Value> {
     let folder = PathBuf::from(optional_text(input, "folder")?.unwrap_or_default());
     let episode_title = optional_text(input, "episode_title")?;
     let split_metrics_queue_capacity = optional_usize(input, "split_metrics_queue_capacity")?;
-    let yolo = optional_bool(input, "yolo")?.unwrap_or(false);
-    let lease_ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+    let lease_ttl_ms = timing.lease_ttl_ms;
 
     let schedule = ScheduleStore::mutate_with_lease(
         &ScheduleStore::default_path(),
@@ -2602,11 +2636,6 @@ fn update(input: &Value) -> R<Value> {
     let new_name = optional_text(input, "name")?;
     let new_trigger = trigger_from_input(input)?;
     let duration_updated = input.get("duration_minutes").is_some();
-    let new_duration = if duration_updated {
-        optional_minutes(input)?
-    } else {
-        None
-    };
     let new_folder = optional_text(input, "folder")?;
     let new_mode = optional_text(input, "mode")?;
     let split_updated = input.get("split").is_some();
@@ -2634,7 +2663,13 @@ fn update(input: &Value) -> R<Value> {
         false
     };
     let queue_policy_updated = capacity_updated || yolo_updated;
-    let lease_ttl_ms = SchedulerTiming::current().lease_ttl_ms;
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let timing = registry
+        .as_ref()
+        .map(SchedulerTiming::from_registry)
+        .unwrap_or_default();
+    let global_yolo = registry_or_shared_yolo(registry.as_ref());
+    let lease_ttl_ms = timing.lease_ttl_ms;
 
     let schedule = ScheduleStore::mutate_with_lease(
         &ScheduleStore::default_path(),
@@ -2652,8 +2687,18 @@ fn update(input: &Value) -> R<Value> {
             if let Some(trigger) = new_trigger {
                 schedule.trigger = trigger;
             }
+            if yolo_updated {
+                schedule.yolo = new_yolo;
+            }
             if duration_updated {
-                schedule.duration_minutes = new_duration;
+                let effective_yolo = schedule.yolo || global_yolo;
+                schedule.duration_minutes =
+                    optional_minutes(input, timing.max_duration_minutes, effective_yolo)?;
+            }
+            if schedule.duration_minutes.is_none()
+                && !matches!(schedule.trigger, ScheduleTrigger::OnStart { .. })
+            {
+                return Err("A timed schedule needs a length in minutes".to_owned());
             }
             if let Some(folder) = new_folder {
                 schedule.folder = folder.into();
@@ -2669,9 +2714,6 @@ fn update(input: &Value) -> R<Value> {
             }
             if capacity_updated {
                 schedule.split_metrics_queue_capacity = new_capacity;
-            }
-            if yolo_updated {
-                schedule.yolo = new_yolo;
             }
             if schedule.split && !schedule.can_split() {
                 return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
@@ -3113,6 +3155,7 @@ fn rules() -> R<Value> {
     shown["settings_refresh_polls"] = json!(timing.settings_refresh_polls);
     shown["signal_cooldown_seconds"] = json!(timing.signal_cooldown_seconds);
     shown["lease_ttl_ms"] = json!(timing.lease_ttl_ms);
+    shown["max_duration_minutes"] = json!(timing.max_duration_minutes);
     Ok(json!({
         "action": "rules",
         "rules": shown,
@@ -3315,19 +3358,31 @@ fn optional_minute(input: &Value, field: &str) -> R<Option<u32>> {
 }
 
 /// The length a request holds, when it holds one.
-fn optional_minutes(input: &Value) -> R<Option<u32>> {
+///
+/// Minimum is 1 minute (matching the JSON schema). The optional upper bound
+/// comes from `capture_scheduler.max_duration_minutes` (`0` = uncapped) and is
+/// lifted whenever YOLO mode is active per R16.
+fn optional_minutes(input: &Value, max_duration_minutes: u64, yolo: bool) -> R<Option<u32>> {
     match input.get("duration_minutes") {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::Number(number)) => {
-            let minutes = number
-                .as_u64()
-                .ok_or_else(|| "The capture scheduler field duration_minutes must be a whole number".to_owned())?;
-            if minutes == 0 || minutes > MINUTES_PER_DAY as u64 {
+            let minutes = number.as_u64().ok_or_else(|| {
+                "The capture scheduler field duration_minutes must be a whole number".to_owned()
+            })?;
+            if minutes == 0 {
+                return Err(
+                    "The capture scheduler field duration_minutes must be at least 1".to_owned(),
+                );
+            }
+            if !yolo && max_duration_minutes > 0 && minutes > max_duration_minutes {
                 return Err(format!(
-                    "The capture scheduler field duration_minutes must be between 1 and {MINUTES_PER_DAY}"
+                    "The capture scheduler field duration_minutes ({minutes}) exceeds configured capture_scheduler.max_duration_minutes ({max_duration_minutes}); raise capture_scheduler.max_duration_minutes, set it to 0 for uncapped, or enable yolo"
                 ));
             }
-            Ok(Some(minutes as u32))
+            let minutes_u32 = u32::try_from(minutes).map_err(|_| {
+                "The capture scheduler field duration_minutes exceeds 32-bit range".to_owned()
+            })?;
+            Ok(Some(minutes_u32))
         }
         Some(_) => Err(
             "The capture scheduler field duration_minutes must be a whole number".to_owned(),
@@ -5318,6 +5373,8 @@ mod tests {
             .unwrap();
         reg.set("capture_scheduler.lease_ttl_ms", SettingValue::Int(45_000), Origin::UserOverride)
             .unwrap();
+        reg.set("capture_scheduler.max_duration_minutes", SettingValue::Int(2_880), Origin::UserOverride)
+            .unwrap();
 
         let timing = SchedulerTiming::from_registry(&reg);
         assert_eq!(timing.tick_interval_ms, 2_500);
@@ -5325,5 +5382,116 @@ mod tests {
         assert_eq!(timing.settings_refresh_polls, 25);
         assert_eq!(timing.signal_cooldown_seconds, 300);
         assert_eq!(timing.lease_ttl_ms, 45_000);
+        assert_eq!(timing.max_duration_minutes, 2_880);
+    }
+
+    #[test]
+    fn duration_minutes_bound_is_runtime_configurable_and_lifted_for_explicit_or_yolo() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-duration-bounds");
+
+        // 1. Zero is rejected to match the JSON schema minimum of 1.
+        let err_zero = operation(&json!({
+            "action": "add",
+            "name": "Zero Duration",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 0
+        }))
+        .expect_err("duration_minutes=0 must be rejected");
+        assert!(err_zero.contains("at least 1"), "unexpected error: {err_zero}");
+
+        // 2. Default max_duration_minutes=0 (uncapped) accepts explicit durations > 1440.
+        let added = operation(&json!({
+            "action": "add",
+            "name": "Marathon Stream",
+            "trigger": {"kind": "at", "minute": 600},
+            "duration_minutes": 2880
+        }))
+        .expect("explicit duration > 1440 must be accepted by default");
+        assert_eq!(added["schedule"]["duration_minutes"], 2880);
+        let marathon_id = added["schedule"]["id"].as_str().unwrap().to_owned();
+
+        // 3. A configured runtime bound (capture_scheduler.max_duration_minutes) is
+        //    enforced for non-YOLO requests and lifted when YOLO is enabled.
+        let mut reg = crate::engine_cli::runtime_settings().expect("runtime settings");
+        reg.set(
+            disc_library::settings_registry::MAX_DURATION_MINUTES_KEY,
+            disc_library::settings_registry::SettingValue::Int(120),
+            disc_library::settings_registry::Origin::UserOverride,
+        )
+        .unwrap();
+        let studio_path = crate::queue::home().join("studio.json");
+        std::fs::write(&studio_path, reg.to_json().to_string()).unwrap();
+
+        let err_capped = operation(&json!({
+            "action": "update",
+            "id": marathon_id,
+            "duration_minutes": 180
+        }))
+        .expect_err("non-YOLO duration above configured max_duration_minutes must fail");
+        assert!(
+            err_capped.contains("max_duration_minutes") && err_capped.contains("120"),
+            "error must reference runtime max_duration_minutes: {err_capped}"
+        );
+
+        let lifted = operation(&json!({
+            "action": "update",
+            "id": marathon_id,
+            "duration_minutes": 4320,
+            "yolo": true
+        }))
+        .expect("YOLO mode must lift configured max_duration_minutes cap");
+        assert_eq!(lifted["schedule"]["duration_minutes"], 4320);
+        assert_eq!(lifted["schedule"]["yolo"], true);
+
+        // 4. Setting duration_minutes: null clears duration on on_start schedules,
+        //    while timed schedules still require a positive duration.
+        let on_start = operation(&json!({
+            "action": "add",
+            "name": "On Start Null",
+            "trigger": {"kind": "on_start", "signal": {"kind": "content"}},
+            "duration_minutes": 60
+        }))
+        .expect("on_start schedule added");
+        let on_start_id = on_start["schedule"]["id"].as_str().unwrap().to_owned();
+        let cleared = operation(&json!({
+            "action": "update",
+            "id": on_start_id,
+            "duration_minutes": null
+        }))
+        .expect("on_start schedule allows clearing duration_minutes to null");
+        assert_eq!(cleared["schedule"]["duration_minutes"], Value::Null);
+
+        let err_timed_null = operation(&json!({
+            "action": "update",
+            "id": marathon_id,
+            "duration_minutes": null
+        }))
+        .expect_err("timed schedule must reject null duration_minutes");
+        assert!(err_timed_null.contains("length"), "{err_timed_null}");
+    }
+
+    #[test]
+    fn resolve_capture_settings_applies_env_and_cli_container_overrides() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sched-container-overrides");
+        let prev_env = std::env::var_os("DISC_CAPTURE_CONTAINER");
+        crate::overrides::clear_cli_overrides();
+
+        std::env::set_var("DISC_CAPTURE_CONTAINER", "mkv");
+        let from_env = resolve_capture_settings();
+        assert_eq!(from_env.studio.container, "mkv");
+        assert_eq!(from_env.basic.container, "mkv");
+
+        crate::overrides::set_cli_override("capture_container", "--capture-container", "mov");
+        let from_cli = resolve_capture_settings();
+        assert_eq!(from_cli.studio.container, "mov");
+        assert_eq!(from_cli.basic.container, "mov");
+
+        crate::overrides::clear_cli_overrides();
+        match prev_env {
+            Some(v) => std::env::set_var("DISC_CAPTURE_CONTAINER", v),
+            None => std::env::remove_var("DISC_CAPTURE_CONTAINER"),
+        }
     }
 }

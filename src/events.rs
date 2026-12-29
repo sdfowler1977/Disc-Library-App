@@ -207,6 +207,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             .unwrap_or(crate::memory_budget::ResourceMode::Standard);
         let _ = crate::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
     }
+    crate::capture_scheduler::resume_if_armed();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -576,6 +577,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .unwrap_or_else(|p| p.into_inner())
         .hide_tray();
     crate::broadcast_capture::stop_all_schedule_runners();
+    crate::capture_scheduler::shutdown();
     let studio_result = a.mcp.shutdown_studio();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
