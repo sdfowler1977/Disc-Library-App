@@ -1261,3 +1261,52 @@ fn scoped_failures_are_refused_and_leave_the_store_untouched() {
 
     scratch.cleanup();
 }
+
+/// The settings surface validates every operation's effective defaults, and
+/// a smart collection's saved document carries its standing action. The
+/// describe surface must accept the built-in and the saved standing action,
+/// and the operation must still run past a saved one.
+#[test]
+fn the_standing_action_default_survives_settings_validation() {
+    let scratch = Scratch::new("standing-action");
+
+    // A fresh data folder describes the built-in defaults; the smart
+    // collection's built-in default carries its standing action and the
+    // describe surface must accept it.
+    let built_in = scratch
+        .command()
+        .arg("--settings-describe")
+        .output()
+        .expect("the shipped binary runs");
+    assert!(
+        built_in.status.success(),
+        "the describe surface refused the built-in default: {}",
+        String::from_utf8_lossy(&built_in.stderr)
+    );
+    serde_json::from_slice::<Value>(&built_in.stdout).expect("the describe reports JSON");
+
+    // The product persists an operation's saved defaults as the document's
+    // JSON text. A saved standing action must survive the same validation,
+    // and the operation must still run.
+    scratch.set_override(
+        OPERATION,
+        Value::String(json!({"action": "status"}).to_string()),
+    );
+    let saved = scratch
+        .command()
+        .arg("--settings-describe")
+        .output()
+        .expect("the shipped binary runs");
+    assert!(
+        saved.status.success(),
+        "the describe surface refused the saved standing action: {}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let ran = scratch.operation(json!({"action": "list"}));
+    assert_eq!(
+        ran["action"], "list",
+        "the operation ran past the saved default: {ran}"
+    );
+
+    scratch.cleanup();
+}

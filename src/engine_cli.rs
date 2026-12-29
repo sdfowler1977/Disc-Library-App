@@ -7946,6 +7946,11 @@ fn operation_defaults_inner(
         "palette",
     ] {
         if values.contains_key(field) {
+            // A smart collection's saved document carries its standing
+            // action; smart_collections::validate_defaults checks it below.
+            if name == "smart_collections" && field == "action" {
+                continue;
+            }
             return Err(format!(
                 "Provide {field} with the operation, not as a saved default"
             ));
