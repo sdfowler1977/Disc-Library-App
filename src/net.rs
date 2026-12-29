@@ -701,6 +701,21 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["workers"] = json!({"type":"integer","minimum":0});
                 props["yolo"] = json!({"type":"boolean"});
             }
+            "sgi_rgb_sequence" => {
+                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["resource_mode"] =
+                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+                props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["frame_step"] = json!({"type":"integer","minimum":1});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
             "cineon_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
@@ -2785,7 +2800,7 @@ fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     frame.extend_from_slice(b);
     s.write_all(&frame).s()?;
     let _ = s.flush();
-    // RFC 7230 §6.6 graceful teardown: send FIN first and wait briefly for the
+    // RFC 7230 Â§6.6 graceful teardown: send FIN first and wait briefly for the
     // peer to drain and close before closesocket(), avoiding Windows loopback
     // WSAECONNRESET (10054) races under concurrent RPC traffic.
     let _ = s.shutdown(std::net::Shutdown::Write);

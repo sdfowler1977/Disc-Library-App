@@ -2090,6 +2090,20 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "sgi_rgb_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The SGI RGB sequence action must be text")?,
+            };
+            let allowed = crate::sgi_rgb_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown sgi_rgb_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -8625,6 +8639,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "farbfeld_sequence"
             | "dds_sequence"
             | "stream_broadcast_delay"
+            | "sgi_rgb_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8925,6 +8940,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "farbfeld_sequence"
                 | "dds_sequence"
                 | "stream_broadcast_delay"
+                | "sgi_rgb_sequence"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -9067,6 +9083,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(ref allowed) = psd_sequence_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if name == "sgi_rgb_sequence" {
+            let action = explicit
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("export");
+            if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(action) {
+                saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+            }
+        }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -9137,6 +9162,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "farbfeld_sequence" => Some("farbfeld_sequence."),
         "dds_sequence" => Some("dds_sequence."),
         "stream_broadcast_delay" => Some("stream_broadcast_delay."),
+        "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9494,6 +9520,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                         .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
                     fields.insert(field.into(), parsed);
                     continue;
+                }
+            }
+            // Each SGI RGB action reads its own fields, so a saved setting the
+            // action does not read is left out rather than carried into a
+            // request the action would refuse.
+            if name == "sgi_rgb_sequence" {
+                let action = explicit
+                    .get("action")
+                    .or_else(|| fields.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("export");
+                if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(action) {
+                    if !allowed.contains(&field) {
+                        continue;
+                    }
                 }
             }
             fields.insert(field.into(), value);
@@ -10064,6 +10105,7 @@ fn run_operation_inner(
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
         "dds_sequence" => crate::dds_sequence::operation(&x),
         "stream_broadcast_delay" => crate::stream_broadcast_delay_op::operation(&x),
+        "sgi_rgb_sequence" => crate::sgi_rgb_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;

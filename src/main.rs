@@ -152,6 +152,7 @@ mod psd_sequence;
 mod farbfeld_sequence;
 mod dds_bc;
 mod dds_sequence;
+mod sgi_rgb_sequence;
 mod pcx_sequence;
 mod png_sequence;
 mod tga_sequence;

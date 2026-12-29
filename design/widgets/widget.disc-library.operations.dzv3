@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:25e011397ab246d08538e994e768aa3dbe785c216d37e0eb1736fdce99f3570b",
+  "content_digest": "sha256:7ae5bd24c2695982af4dfdbaebba897cad321baabba59a50bdafb6bf4f0f90a6",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -742,6 +742,43 @@
         "yolo:bool"
       ]
     },
+    "sgi_rgb_sequence": {
+      "label": "SGI RGB sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "timeline:path",
+        "timeline_text:text",
+        "sources:list:reel.text|path.path",
+        "bit_depth:choice:8|16",
+        "channels:choice:1|2|3|4",
+        "compression:choice:verbatim|rle",
+        "orientation:choice:left_to_right_top_to_bottom|right_to_left_top_to_bottom|left_to_right_bottom_to_top|right_to_left_bottom_to_top|left_to_right_top_to_bottom_column_plane_interleave|right_to_left_top_to_bottom_column_plane_interleave|left_to_right_bottom_to_top_column_plane_interleave|right_to_left_bottom_to_top_column_plane_interleave",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "start_number:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_step:uint",
+        "fps:uint",
+        "denominator:uint",
+        "image_name:text",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "memory_budget_bytes:uint",
+        "yolo:bool",
+        "width:uint",
+        "height:uint",
+        "sample_limit:uint"
+      ]
+    },
+
     "keyframe_motion": {
       "label": "Keyframe motion",
       "fields": [
