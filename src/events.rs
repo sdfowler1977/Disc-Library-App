@@ -537,7 +537,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         if sync_wayland_text_input(win, &a) {
             dirty = true;
         }
-        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()) { dirty = true; }
+        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()
+            || a.operation.prompter.as_ref().is_some_and(|frame| frame.due()))
+        {
+            dirty = true;
+        }
         #[cfg(target_os = "linux")]
         if wayland::preedit(win) != last_preedit {
             dirty = true;

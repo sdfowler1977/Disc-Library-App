@@ -5,7 +5,8 @@
 //! composites the result over a decoded picture. The overlay can be burned
 //! into a new video that keeps the original audio, timing and resolution, or
 //! previewed as a still picture, or driven as a live session that can be
-//! started, paused, resumed and restarted while a capture is running.
+//! started, paused, resumed and restarted. The UI pulls frames on its display
+//! clock. Headless controls publish a transparent PNG of the current frame.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -45,13 +46,15 @@ pub const DEFAULT_LINE_SPACING: f32 = 1.25;
 pub const DEFAULT_PICTURE_WIDTH: u32 = 1920;
 /// Default picture height used when a preview has no source to measure.
 pub const DEFAULT_PICTURE_HEIGHT: u32 = 1080;
+pub const DEFAULT_BITRATE_KBPS: u32 = 8_000;
+const DEFAULT_FPS: u32 = 30;
 
 /// Directory under the data home that holds the live sessions.
 const SESSION_DIR: &str = "teleprompter-sessions";
 
 /// One request field's value, kept as plain data so the same configuration
 /// serves the CLI, the served RPC and the native UI.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OverlayConfig {
     /// Script text, already read from `script` when a script file is given.
     pub text: String,
@@ -85,6 +88,21 @@ pub struct OverlayConfig {
     pub start_delay_ms: u64,
     /// Restart the script when the last line reaches the reading line.
     pub loop_script: bool,
+    /// Zero selects source timing for video and the display default for live use.
+    #[serde(default)]
+    pub fps: u32,
+    #[serde(default = "default_denominator")]
+    pub fps_den: u32,
+    #[serde(default = "default_bitrate")]
+    pub bitrate_kbps: u32,
+}
+
+fn default_denominator() -> u32 {
+    1
+}
+
+fn default_bitrate() -> u32 {
+    DEFAULT_BITRATE_KBPS
 }
 
 impl Default for OverlayConfig {
@@ -106,6 +124,9 @@ impl Default for OverlayConfig {
             mirror: false,
             start_delay_ms: 0,
             loop_script: false,
+            fps: 0,
+            fps_den: 1,
+            bitrate_kbps: DEFAULT_BITRATE_KBPS,
         }
     }
 }
@@ -131,6 +152,9 @@ impl OverlayConfig {
             "mirror": self.mirror,
             "start_delay_ms": self.start_delay_ms,
             "loop_script": self.loop_script,
+            "fps": self.fps,
+            "fps_den": self.fps_den,
+            "bitrate_kbps": self.bitrate_kbps,
         })
     }
 }
@@ -166,7 +190,7 @@ impl Layout {
     /// Top of the reading line: the fixed line the operator reads from and the
     /// line the script arrives at from below.
     fn reading_y(&self) -> i64 {
-        i64::from(self.origin_y) + i64::from(self.visible_height) - i64::from(self.line_height)
+        i64::from(self.origin_y) + i64::from(self.visible_height.saturating_sub(self.line_height))
     }
 
     /// Distance the script has travelled, in pixels, at `elapsed_ms`.
@@ -272,6 +296,10 @@ pub struct Session {
     pub id: String,
     /// The configuration the session scrolls with.
     pub config: OverlayConfig,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
     /// One of `running`, `paused` or `stopped`.
     pub state: String,
     /// Milliseconds the script has been scrolling for.
@@ -282,6 +310,14 @@ pub struct Session {
     pub updated_at_ms: u64,
 }
 
+fn default_width() -> u32 {
+    DEFAULT_PICTURE_WIDTH
+}
+
+fn default_height() -> u32 {
+    DEFAULT_PICTURE_HEIGHT
+}
+
 impl Session {
     /// Milliseconds the script has been scrolling for right now.
     pub fn elapsed_ms(&self, now_ms: u64) -> u64 {
@@ -290,6 +326,14 @@ impl Session {
                 .elapsed_ms
                 .saturating_add(now_ms.saturating_sub(self.started_at_ms)),
             _ => self.elapsed_ms,
+        }
+    }
+
+    fn rate(&self) -> (u32, u32) {
+        if self.config.fps == 0 {
+            (DEFAULT_FPS, 1)
+        } else {
+            (self.config.fps, self.config.fps_den)
         }
     }
 }
@@ -380,6 +424,26 @@ fn uint_field(input: &Value, key: &str) -> R<Option<u64>> {
     }
 }
 
+fn u32_field(input: &Value, key: &str, default: u32) -> R<u32> {
+    let value = uint_field(input, key)?.unwrap_or(u64::from(default));
+    u32::try_from(value).map_err(|_| format!("{key} exceeds the 32-bit field range"))
+}
+
+fn positive_field(input: &Value, key: &str, default: u32) -> R<u32> {
+    let value = u32_field(input, key, default)?;
+    if value == 0 {
+        return Err(format!("{key} must be positive"));
+    }
+    Ok(value)
+}
+
+fn picture_size(input: &Value) -> R<(u32, u32)> {
+    Ok((
+        positive_field(input, "width", DEFAULT_PICTURE_WIDTH)?,
+        positive_field(input, "height", DEFAULT_PICTURE_HEIGHT)?,
+    ))
+}
+
 /// Read a fractional number field from the request.
 fn number_field(input: &Value, key: &str) -> R<Option<f64>> {
     match input.get(key) {
@@ -417,7 +481,7 @@ fn kind_of(value: &Value) -> &'static str {
 /// Parse a colour written as `#RRGGBB` or `#RRGGBBAA`.
 fn parse_color(text: &str) -> R<[u8; 3]> {
     let trimmed = text.trim().trim_start_matches('#');
-    if trimmed.len() != 6 && trimmed.len() != 8 {
+    if !trimmed.is_ascii() || !matches!(trimmed.len(), 6 | 8) {
         return Err(format!("{text} is not a #RRGGBB colour"));
     }
     let mut value = [0u8; 3];
@@ -444,6 +508,13 @@ fn action_of(input: &Value) -> R<String> {
     Ok(action)
 }
 
+fn rate_settings(input: &Value, config: &mut OverlayConfig) -> R<()> {
+    config.bitrate_kbps = positive_field(input, "bitrate_kbps", config.bitrate_kbps)?;
+    config.fps = u32_field(input, "fps", config.fps)?;
+    config.fps_den = positive_field(input, "fps_den", config.fps_den)?;
+    Ok(())
+}
+
 /// Build the overlay configuration from a request.
 pub fn config_from_request(input: &Value) -> R<OverlayConfig> {
     let mut config = OverlayConfig::default();
@@ -455,18 +526,15 @@ pub fn config_from_request(input: &Value) -> R<OverlayConfig> {
             .map_err(|error| format!("Cannot read the script {}: {error}", script.display()))?;
         config.text = body;
     }
-    if let Some(size) = uint_field(input, "font_size")? {
-        if size == 0 || size > u64::from(u32::MAX) {
-            return Err("font_size must be a whole number of glyph rows".into());
-        }
-        config.font_size = size as u32;
-    }
+    config.font_size = positive_field(input, "font_size", config.font_size)?;
+    rate_settings(input, &mut config)?;
     if let Some(spacing) = number_field(input, "line_spacing")? {
         if !spacing.is_finite() || spacing <= 0.0 {
             return Err("line_spacing must be a positive number of glyph heights".into());
         }
         config.line_spacing = spacing as f32;
     }
+    glyph_heights(&config)?;
     if let Some(speed) = number_field(input, "speed")? {
         if !speed.is_finite() || speed < 0.0 {
             return Err("speed must be a number of lines per second".into());
@@ -491,26 +559,10 @@ pub fn config_from_request(input: &Value) -> R<OverlayConfig> {
         }
         config.background_opacity = opacity as f32;
     }
-    for key in [
-        "margin_left",
-        "margin_right",
-        "margin_top",
-        "margin_bottom",
-    ] {
-        let Some(value) = uint_field(input, key)? else {
-            continue;
-        };
-        if value > 8192 {
-            return Err(format!("{key} must be 8192 pixels or less"));
-        }
-        let value = value as u32;
-        match key {
-            "margin_left" => config.margin_left = value,
-            "margin_right" => config.margin_right = value,
-            "margin_top" => config.margin_top = value,
-            _ => config.margin_bottom = value,
-        }
-    }
+    config.margin_left = u32_field(input, "margin_left", config.margin_left)?;
+    config.margin_right = u32_field(input, "margin_right", config.margin_right)?;
+    config.margin_top = u32_field(input, "margin_top", config.margin_top)?;
+    config.margin_bottom = u32_field(input, "margin_bottom", config.margin_bottom)?;
     if let Some(alignment) = text_field(input, "alignment")? {
         let alignment = alignment.trim().to_ascii_lowercase();
         if !ALIGNMENTS.contains(&alignment.as_str()) {
@@ -536,6 +588,9 @@ pub fn config_from_request(input: &Value) -> R<OverlayConfig> {
 /// Validate a request and report the action it asks for.
 pub fn validate_request(input: &Value) -> R<String> {
     let action = action_of(input)?;
+    if matches!(action.as_str(), "report" | "preview" | "render" | "start") {
+        glyph_height(positive_field(input, "font_size", DEFAULT_FONT_SIZE)?)?;
+    }
     if action == "render" {
         let source = path_field(input, "source")?
             .ok_or("The teleprompter overlay needs a source video to render over")?;
@@ -551,10 +606,9 @@ pub fn validate_request(input: &Value) -> R<String> {
     }
     if matches!(
         action.as_str(),
-        "pause" | "resume" | "restart" | "status" | "stop"
+        "start" | "pause" | "resume" | "restart" | "status" | "stop"
     ) {
-        path_field(input, "session")?
-            .ok_or("The teleprompter session needs a session name")?;
+        session_name(input)?;
     }
     Ok(action)
 }
@@ -620,6 +674,28 @@ fn wrap_script(config: &OverlayConfig, font: &Font, usable_width: u32) -> Vec<St
     lines
 }
 
+fn metric(pixels: f64, field: &str) -> R<u32> {
+    if !pixels.is_finite() || pixels <= 0.0 || pixels.round() > f64::from(u32::MAX) {
+        return Err(format!("{field} produces an unrepresentable pixel size"));
+    }
+    Ok((pixels.round() as u32).max(1))
+}
+
+fn glyph_height(font_size: u32) -> R<u32> {
+    font_size
+        .checked_mul(7)
+        .ok_or_else(|| "font_size overflows the seven-row glyph height".into())
+}
+
+fn glyph_heights(config: &OverlayConfig) -> R<(u32, u32)> {
+    let cell = glyph_height(config.font_size)?;
+    let line = metric(
+        f64::from(cell) * f64::from(config.line_spacing),
+        "font_size or line_spacing",
+    )?;
+    Ok((cell, line))
+}
+
 /// Lay the script out for a picture of the given size.
 pub fn layout_for(config: &OverlayConfig, width: u32, height: u32) -> R<Layout> {
     let font = script_font().ok_or("The script font is unavailable")?;
@@ -635,13 +711,11 @@ pub fn layout_for(config: &OverlayConfig, width: u32, height: u32) -> R<Layout> 
         );
     }
     let advance = cell_advance(&font);
-    let cell_width = ((advance * f64::from(config.font_size)).round() as u32).max(1);
-    let cell_height = (config.font_size * 7).max(1);
-    let line_height =
-        ((f64::from(cell_height) * f64::from(config.line_spacing)).round() as u32).max(1);
+    let (cell_height, line_height) = glyph_heights(config)?;
+    let cell_width = metric(advance * f64::from(config.font_size), "font_size")?;
     if cell_width > usable_width || cell_height > visible_height {
         return Err(format!(
-            "A glyph of {} by {} pixels does not fit the {usable_width} by {visible_height} pixel prompter area. Use a smaller font size or smaller margins.",
+            "A glyph of {} by {} pixels does not fit the {usable_width} by {visible_height} pixel prompter area. Reduce font_size or the margins.",
             cell_width, cell_height
         ));
     }
@@ -788,13 +862,23 @@ fn draw_script(
     let origin_x = i64::from(layout.origin_x);
     let origin_y = i64::from(layout.origin_y);
     let band_top = origin_y;
-    let band_bottom = origin_y + i64::from(layout.visible_height);
+    let band_bottom = (origin_y + i64::from(layout.visible_height)).min(i64::from(picture_height));
+    let row_width = picture_width as usize;
+    let text_coverage =
+        &mut text_coverage[band_top as usize * row_width..band_bottom as usize * row_width];
     let line_height = i64::from(layout.line_height);
     let advance = cell_advance(font).max(1.0);
 
     // Line `i` sits at `reading_y + i * line_height - scroll` and reaches into
     // the prompter area while its top is above the bottom of the area and its
     // bottom is below the top of it.
+    // Once all lines are off screen the elapsed distance can be much
+    // larger than a signed pixel coordinate.
+    if i128::from(scroll)
+        >= i128::from(band_bottom - band_top) + i128::from(line_height) * layout.lines.len() as i128
+    {
+        return;
+    }
     let first = (band_top - reading_y + scroll).div_euclid(line_height).max(0);
     let last = -((reading_y - band_bottom - scroll).div_euclid(line_height));
     let last = last.min(layout.lines.len() as i64);
@@ -813,13 +897,8 @@ fn draw_script(
         let band_y0 = top.max(band_top);
         let band_y1 = bottom.min(band_bottom);
         for py in band_y0..band_y1 {
-            let row = py as usize * picture_width as usize;
-            for px in origin_x..origin_x + i64::from(layout.usable_width) {
-                if px < 0 || px >= i64::from(picture_width) {
-                    continue;
-                }
-                band_coverage[row + px as usize] = 255;
-            }
+            let start = py as usize * row_width + layout.origin_x as usize;
+            band_coverage[start..start + layout.usable_width as usize].fill(255);
         }
         let width = line_width(line, font, layout.cell_width);
         let align_x = match config.alignment.as_str() {
@@ -833,8 +912,15 @@ fn draw_script(
             let cells = glyph
                 .map(|glyph| glyph.advance)
                 .unwrap_or(advance);
-            let glyph_width = layout.cell_width;
             if let Some(glyph) = glyph {
+                // The advance includes the gap between letters. Scale only
+                // the ink bitmap, leaving that gap open in both orientations.
+                let glyph_width = match &glyph.coverage {
+                    GlyphCoverage::Bitmap { width, .. } => width
+                        .checked_mul(config.font_size)
+                        .unwrap_or(layout.cell_width),
+                    _ => layout.cell_width,
+                };
                 let draw_x = if config.mirror {
                     origin_x + i64::from(layout.usable_width) - (cursor - origin_x)
                         - i64::from(glyph_width)
@@ -844,28 +930,28 @@ fn draw_script(
                 stamp_glyph(
                     glyph,
                     draw_x,
-                    top,
+                    top - band_top,
                     glyph_width,
                     layout.cell_height,
                     config.mirror,
                     text_coverage,
                     picture_width,
-                    picture_height,
+                    layout.visible_height,
                 );
             } else {
                 // A character the built-in font does not carry is drawn as a
                 // hollow box so the operator can see that something is there.
                 draw_missing_glyph(
                     cursor,
-                    top,
-                    glyph_width,
+                    top - band_top,
+                    layout.cell_width,
                     layout.cell_height,
                     config.mirror,
                     origin_x,
                     layout.usable_width,
                     text_coverage,
                     picture_width,
-                    picture_height,
+                    layout.visible_height,
                 );
             }
             cursor += ((cells / advance) * f64::from(layout.cell_width)).round() as i64;
@@ -968,21 +1054,55 @@ struct Overlay {
     band_coverage: Vec<u8>,
     picture_width: u32,
     picture_height: u32,
+    _coverage_memory: crate::memory_budget::HostMemoryLease,
+}
+
+fn zero_bytes(len: usize) -> R<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate the teleprompter picture: {e}"))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+fn picture_bytes(width: u32, height: u32, bytes_per_pixel: usize) -> R<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|cells| cells.checked_mul(bytes_per_pixel))
+        .ok_or_else(|| "Teleprompter picture size overflow".to_owned())
 }
 
 impl Overlay {
     fn new(config: &OverlayConfig, picture_width: u32, picture_height: u32) -> R<Self> {
         let font = script_font().ok_or("The script font is unavailable")?;
         let layout = layout_for(config, picture_width, picture_height)?;
-        let cells = (picture_width as usize).saturating_mul(picture_height as usize);
+        let bytes = picture_bytes(picture_width, picture_height, 2)?;
+        let memory = crate::memory_budget::reserve_host_memory(bytes as u64, 0)?;
         Ok(Self {
             layout,
             font,
-            text_coverage: vec![0u8; cells],
-            band_coverage: vec![0u8; cells],
+            text_coverage: zero_bytes(bytes / 2)?,
+            band_coverage: zero_bytes(bytes / 2)?,
             picture_width,
             picture_height,
+            _coverage_memory: memory,
         })
+    }
+
+    fn draw(&mut self, config: &OverlayConfig, elapsed_ms: u64) {
+        self.text_coverage.fill(0);
+        self.band_coverage.fill(0);
+        draw_script(
+            config,
+            &self.layout,
+            &self.font,
+            self.picture_width,
+            self.picture_height,
+            elapsed_ms,
+            &mut self.text_coverage,
+            &mut self.band_coverage,
+        );
     }
 
     /// Draw the script for `elapsed_ms` and composite it over the picture.
@@ -998,22 +1118,7 @@ impl Overlay {
         chroma_step_y: u32,
         space: ColorSpace,
     ) {
-        for value in self.text_coverage.iter_mut() {
-            *value = 0;
-        }
-        for value in self.band_coverage.iter_mut() {
-            *value = 0;
-        }
-        draw_script(
-            config,
-            &self.layout,
-            &self.font,
-            self.picture_width,
-            self.picture_height,
-            elapsed_ms,
-            &mut self.text_coverage,
-            &mut self.band_coverage,
-        );
+        self.draw(config, elapsed_ms);
         composite(
             y_plane,
             u_plane,
@@ -1146,11 +1251,13 @@ fn first_frame(source: &Path) -> R<PrompterPicture> {
 }
 
 /// Render a still preview of the prompter.
-fn preview(input: &Value, config: &OverlayConfig) -> R<Value> {
+fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R<Value> {
     let output = path_field(input, "output")?
         .ok_or("The teleprompter preview needs an output path")?;
     let source = path_field(input, "source")?;
-    let at_ms = uint_field(input, "at_ms")?.unwrap_or(0);
+    let at_ms = uint_field(input, "at_ms")?
+        .unwrap_or_else(|| session.map_or(0, |s| s.elapsed_ms(now_ms())));
+    let _preview_memory;
     let mut picture = match &source {
         Some(source) => {
             if !source.is_file() {
@@ -1159,13 +1266,14 @@ fn preview(input: &Value, config: &OverlayConfig) -> R<Value> {
             first_frame(source)?
         }
         None => {
-            let width = uint_field(input, "width")?
-                .unwrap_or(u64::from(DEFAULT_PICTURE_WIDTH)) as u32;
-            let height = uint_field(input, "height")?
-                .unwrap_or(u64::from(DEFAULT_PICTURE_HEIGHT)) as u32;
-            if width == 0 || height == 0 {
-                return Err("The preview picture size must be greater than zero".into());
-            }
+            let (width, height) = match session {
+                Some(s) => (s.width, s.height),
+                None => picture_size(input)?,
+            };
+            layout_for(config, width, height)?;
+            // The background and the converted RGB planes coexist until PNG encoding.
+            let bytes = picture_bytes(width, height, 9)?;
+            _preview_memory = crate::memory_budget::reserve_host_memory(bytes as u64, 0)?;
             checkerboard(width, height, ColorSpace::default())
         }
     };
@@ -1275,7 +1383,6 @@ fn write_output(path: &Path, bytes: &[u8]) -> R<u64> {
 struct RenderOptions {
     source: PathBuf,
     output: PathBuf,
-    bitrate_kbps: u32,
     quality: Option<u8>,
     overwrite: bool,
     duration_ms: Option<u64>,
@@ -1287,11 +1394,8 @@ struct RenderOptions {
 fn render_options(input: &Value) -> R<RenderOptions> {
     let source = path_field(input, "source")?
         .ok_or("The teleprompter overlay needs a source video to render over")?;
-    let output = path_field(input, "output")?
-        .ok_or("The teleprompter overlay needs an output path")?;
-    let bitrate_kbps = uint_field(input, "bitrate_kbps")?
-        .unwrap_or(8_000)
-        .clamp(64, 200_000) as u32;
+    let output =
+        path_field(input, "output")?.ok_or("The teleprompter overlay needs an output path")?;
     let quality = match uint_field(input, "quality")? {
         Some(value) if value <= 51 => Some(value as u8),
         Some(_) => return Err("quality must be between 0 and 51".into()),
@@ -1305,7 +1409,6 @@ fn render_options(input: &Value) -> R<RenderOptions> {
     Ok(RenderOptions {
         source,
         output,
-        bitrate_kbps,
         quality,
         overwrite: bool_field(input, "overwrite")?.unwrap_or(false),
         duration_ms: uint_field(input, "duration_ms")?,
@@ -1314,9 +1417,21 @@ fn render_options(input: &Value) -> R<RenderOptions> {
     })
 }
 
-/// Burn the prompter into a new video that keeps the original audio, timing
-/// and resolution.
-fn render(input: &Value, config: &OverlayConfig) -> R<Value> {
+/// Count output instants strictly before the end of this source picture.
+/// A rate change samples the source timeline without retiming the soundtrack.
+fn output_end(ticks: u64, clock: u32, num: u32, den: u32) -> R<u64> {
+    let end = (u128::from(ticks) * u128::from(num)).div_ceil(u128::from(clock) * u128::from(den));
+    u64::try_from(end).map_err(|_| "The output frame count overflows".into())
+}
+
+fn timestamp_us(ticks: u64, clock: u32) -> R<u64> {
+    let value = (u128::from(ticks) * 1_000_000 + u128::from(clock / 2)) / u128::from(clock);
+    u64::try_from(value).map_err(|_| "The video timestamp overflows".into())
+}
+
+/// A named session supplies the script and initial playhead. File export
+/// advances on media time, independently of how fast the encoder runs.
+fn render(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> R<Value> {
     use crate::media_pipeline::mp4;
     use crate::media_pipeline::video_track;
 
@@ -1351,22 +1466,47 @@ fn render(input: &Value, config: &OverlayConfig) -> R<Value> {
     if width == 0 || height == 0 {
         return Err("The source picture size is unknown".into());
     }
-    let fps = if video.timescale > 0 && video.duration_ticks > 0 {
-        let frames = video.sizes.len() as u64;
-        let rate = (frames * u64::from(video.timescale)) / video.duration_ticks;
-        rate.clamp(1, 240) as u32
+    let mut overlay = Overlay::new(config, width, height)?;
+    let timeline = if video.timescale > 0 && video.duration_ticks > 0 {
+        Some(video.presentation_timeline()?)
     } else {
-        30
+        None
+    };
+    let source_rate = timeline
+        .as_ref()
+        .and_then(|t| t.samples.iter().find(|sample| sample.duration > 0))
+        .map(|sample| u32::try_from(sample.duration).map(|delta| (video.timescale, delta)))
+        .transpose()
+        .map_err(|_| "Source frame duration exceeds MP4 clock precision")?
+        .unwrap_or((DEFAULT_FPS, 1));
+    let (clock, delta) = if config.fps == 0 {
+        source_rate
+    } else {
+        if let Some(timing) = &timeline {
+            let frames = output_end(
+                timing.duration_ticks,
+                video.timescale,
+                config.fps,
+                config.fps_den,
+            )?;
+            if options.duration_ms.is_none() && frames > u64::from(u32::MAX) {
+                return Err(
+                    "The selected fps exceeds the MP4 sample count for this duration".into(),
+                );
+            }
+        }
+        (config.fps, config.fps_den)
     };
     let space = ColorSpace::from_track(video.matrix_coefficients, video.full_range, width);
-    let frame_duration_ms = 1000.0 / f64::from(fps);
-
-    let mut encoder_config = crate::media_pipeline::h264::H264EncoderConfig::new(
+    let mut encoder_config = crate::media_pipeline::h264::H264EncoderConfig::new_rational(
         width as usize,
         height as usize,
-        fps,
-        options.bitrate_kbps,
+        clock,
+        delta,
+        config.bitrate_kbps,
     );
+    let (fps_num, fps_den) = encoder_config.resolved_frame_rate();
+    let nominal_fps = encoder_config.fps;
     if let Some(quality) = options.quality {
         encoder_config.rate_control =
             crate::media_pipeline::h264::RateControlMode::Crf { crf: quality };
@@ -1385,6 +1525,15 @@ fn render(input: &Value, config: &OverlayConfig) -> R<Value> {
         topology.default_workers = workers as usize;
     }
     let effective_workers = topology.default_workers.max(1);
+    let workspace = crate::media_pipeline::h264::RealH264Encoder::streaming_working_bytes(
+        &encoder_config,
+        &topology,
+    )?;
+    let _encoder_memory = crate::memory_budget::BudgetLease::reserve(
+        "teleprompter encoder",
+        workspace,
+        options.yolo,
+    )?;
     let mut encoder = crate::media_pipeline::h264::RealH264Encoder::with_config(encoder_config);
 
     let staged = staged_path(&options.output);
@@ -1392,60 +1541,105 @@ fn render(input: &Value, config: &OverlayConfig) -> R<Value> {
         &staged,
         width,
         height,
-        fps,
+        nominal_fps,
         &crate::media_pipeline::types::MediaTags::default(),
         &[],
     )
     .map_err(|error| format!("Cannot create {}: {error}", staged.display()))?;
-    writer.set_picture_rate(fps, 1)?;
+    writer.set_picture_rate(clock, delta)?;
     writer.set_video_config(encoder.avcc_record());
 
-    let mut overlay = Overlay::new(config, width, height)?;
+    let start_ms = session.map_or(0, |s| s.elapsed_ms(now_ms()));
+    let paused = session.is_some_and(|s| s.state == "paused");
+    let mut durations = Vec::new();
     let mut frames = 0u64;
     let mut source_video = file
         .try_clone()
         .map_err(|error| format!("Cannot read {}: {error}", options.source.display()))?;
-    let video = tracks
-        .iter()
-        .find(|track| track.handler == *b"vide")
-        .ok_or("The source does not hold a video track")?;
     let limit = options.duration_ms;
     let render_result = video_track::stream_ordered_video_frames_from(
         &mut source_video,
         video,
         0,
         |index, mut frame| {
-            let elapsed_ms = (index as f64 * frame_duration_ms).round() as u64;
-            if let Some(limit) = limit {
-                if elapsed_ms > limit {
-                    return Ok(false);
-                }
-            }
+            let source_time = timeline
+                .as_ref()
+                .map(|t| {
+                    t.samples
+                        .get(index)
+                        .ok_or("Decoded picture is missing its source timestamp")
+                })
+                .transpose()?;
+            let end = match source_time {
+                Some(time) if config.fps != 0 => output_end(
+                    time.pts
+                        .checked_add(time.duration)
+                        .ok_or("Source timestamp overflow")?,
+                    video.timescale,
+                    clock,
+                    delta,
+                )?,
+                _ => frames + 1,
+            };
             let (chroma_step_x, chroma_step_y) = chroma_geometry(
                 frame.width as u32,
                 frame.height as u32,
                 frame.u.len(),
             );
-            overlay.apply(
-                config,
-                elapsed_ms,
-                &mut frame.y,
-                &mut frame.u,
-                &mut frame.v,
-                chroma_step_x,
-                chroma_step_y,
-                space,
-            );
-            let (encoded, _receipt) = encoder.encode_yuv420p(
-                &topology,
-                &frame.y,
-                &frame.u,
-                &frame.v,
-                elapsed_ms.saturating_mul(1_000),
-                index == 0,
-            );
-            writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
-            frames += 1;
+            while frames < end {
+                let ticks = match source_time {
+                    Some(time) if config.fps == 0 => time.pts,
+                    _ => frames
+                        .checked_mul(u64::from(delta))
+                        .ok_or("Output timestamp overflow")?,
+                };
+                let pts_us = timestamp_us(ticks, clock)?;
+                let elapsed_ms = (pts_us.saturating_add(500)) / 1000;
+                if limit.is_some_and(|limit| elapsed_ms > limit) {
+                    return Ok(false);
+                }
+                if frames >= u64::from(u32::MAX) {
+                    return Err("The picture count exceeds the MP4 sample table".into());
+                }
+                if let Some(time) = source_time.filter(|_| config.fps == 0) {
+                    durations.push(
+                        u32::try_from(time.duration)
+                            .map_err(|_| "Frame duration exceeds MP4 clock precision")?,
+                    );
+                }
+                // Keep the unmodified source for any additional output instants.
+                let mut copy;
+                let picture = if frames + 1 < end {
+                    copy = frame.clone();
+                    &mut copy
+                } else {
+                    &mut frame
+                };
+                overlay.apply(
+                    config,
+                    if paused {
+                        start_ms
+                    } else {
+                        start_ms.saturating_add(elapsed_ms)
+                    },
+                    &mut picture.y,
+                    &mut picture.u,
+                    &mut picture.v,
+                    chroma_step_x,
+                    chroma_step_y,
+                    space,
+                );
+                let (encoded, _) = encoder.try_encode_yuv420p(
+                    &topology,
+                    &picture.y,
+                    &picture.u,
+                    &picture.v,
+                    pts_us,
+                    frames == 0,
+                )?;
+                writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+                frames += 1;
+            }
             Ok(true)
         },
     );
@@ -1456,6 +1650,9 @@ fn render(input: &Value, config: &OverlayConfig) -> R<Value> {
     if frames == 0 {
         let _ = std::fs::remove_file(&staged);
         return Err("The source does not hold a decodable picture".into());
+    }
+    if durations.iter().any(|&duration| duration != delta) {
+        writer.set_video_durations_budgeted(&durations, options.yolo)?;
     }
 
     // The original sound rides along untouched, so the rendered video keeps
@@ -1491,7 +1688,10 @@ fn render(input: &Value, config: &OverlayConfig) -> R<Value> {
         "output": options.output.display().to_string(),
         "width": width,
         "height": height,
-        "fps": fps,
+        "fps": if fps_den == 1 { json!(fps_num) } else { json!(f64::from(fps_num) / f64::from(fps_den)) },
+        "fps_num": fps_num,
+        "fps_den": fps_den,
+        "bitrate_kbps": config.bitrate_kbps,
         "frames": frames,
         "audio_samples": audio_samples,
         "workers": effective_workers,
@@ -1573,140 +1773,278 @@ fn publish(staged: &Path, target: &Path, overwrite: bool) -> R<()> {
     })
 }
 
-/// Read a session file.
-fn read_session(id: &str) -> R<Session> {
-    let path = session_path(id);
-    let body = std::fs::read_to_string(&path)
-        .map_err(|error| format!("Cannot read the session {}: {error}", path.display()))?;
-    serde_json::from_str(&body).map_err(|error| format!("Cannot read the session: {error}"))
+fn session_name(input: &Value) -> R<String> {
+    let name = text_field(input, "session")?.unwrap_or_default();
+    let id = name.trim();
+    if id.is_empty() {
+        return Err("The teleprompter session needs a session name".into());
+    }
+    if id.contains(['/', '\\', ':']) || id.contains("..") || id == "." {
+        return Err("The session name must not contain a path separator".into());
+    }
+    Ok(id.to_owned())
 }
 
-/// Write a session file.
-fn write_session(session: &Session) -> R<()> {
+fn read_session(id: &str) -> R<Session> {
+    let path = session_path(id);
+    let body = std::fs::read(&path)
+        .map_err(|error| format!("Cannot read the session {}: {error}", path.display()))?;
+    let session: Session = serde_json::from_slice(&body)
+        .map_err(|error| format!("Cannot read the session: {error}"))?;
+    if session.id != id || session.config.fps_den == 0 {
+        return Err("Invalid teleprompter session name or frame rate".into());
+    }
+    Ok(session)
+}
+
+/// Replace one whole frame or session so readers never see a partial write.
+fn replace_file(path: &Path, bytes: &[u8]) -> R<()> {
+    let staged = staged_path(path);
+    if let Err(error) = write_output(&staged, bytes) {
+        let _ = std::fs::remove_file(staged);
+        return Err(error);
+    }
+    publish(&staged, path, true)
+}
+
+/// The display and the headless frame sink share the same straight-alpha
+/// renderer. Only the current frame and glyph coverage are retained.
+pub struct LiveFrame {
+    session: Session,
+    overlay: Overlay,
+    pub rgba: Vec<u8>,
+    pub elapsed_ms: u64,
+    _memory: crate::memory_budget::HostMemoryLease,
+    drawn_at: std::time::Instant,
+}
+
+impl LiveFrame {
+    fn new(session: Session, now: u64) -> R<Self> {
+        let overlay = Overlay::new(&session.config, session.width, session.height)?;
+        let bytes = picture_bytes(session.width, session.height, 4)?;
+        let memory = crate::memory_budget::reserve_host_memory(bytes as u64, 0)?;
+        let mut frame = Self {
+            session,
+            overlay,
+            rgba: zero_bytes(bytes)?,
+            elapsed_ms: 0,
+            _memory: memory,
+            drawn_at: std::time::Instant::now(),
+        };
+        frame.draw(now);
+        Ok(frame)
+    }
+
+    pub fn open(id: &str) -> R<Self> {
+        let name = session_name(&json!({"session":id}))?;
+        Self::new(read_session(&name)?, now_ms())
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    pub fn due(&self) -> bool {
+        let (num, den) = self.session.rate();
+        self.session.state == "running"
+            && self.drawn_at.elapsed().as_nanos() * u128::from(num)
+                >= 1_000_000_000 * u128::from(den)
+    }
+
+    /// Follow controls issued from another product window, the CLI or RPC.
+    pub fn refresh(&mut self) -> R<()> {
+        let latest = read_session(&self.session.id)?;
+        let now = now_ms();
+        if latest.config != self.session.config
+            || latest.width != self.session.width
+            || latest.height != self.session.height
+        {
+            *self = Self::new(latest, now)?;
+        } else {
+            self.session = latest;
+            if self.elapsed_ms != self.session.elapsed_ms(now) {
+                self.draw(now);
+            }
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self, now: u64) {
+        use crate::media_pipeline::compute::{active_pool_threads, parallel_for};
+        self.drawn_at = std::time::Instant::now();
+        self.elapsed_ms = self.session.elapsed_ms(now);
+        let config = &self.session.config;
+        self.overlay.draw(config, self.elapsed_ms);
+        let text = &self.overlay.text_coverage;
+        let band = &self.overlay.band_coverage;
+        let workers = active_pool_threads(self.session.height as usize);
+        let block = text.len().div_ceil(workers);
+        // Each job owns an independent slice of the destination. Geometry
+        // and the script clock are fixed before work reaches the shared pool.
+        let chunks: Vec<_> = self
+            .rgba
+            .chunks_mut(4 * block)
+            .map(std::sync::Mutex::new)
+            .collect();
+        parallel_for(chunks.len(), |index| {
+            let mut chunk = chunks[index].lock().unwrap_or_else(|e| e.into_inner());
+            chunk.fill(0);
+            let start = index * block;
+            for (offset, pixel) in chunk.chunks_exact_mut(4).enumerate() {
+                let i = start + offset;
+                if text[i] == 0 && band[i] == 0 {
+                    continue;
+                }
+                let fg = f32::from(text[i]) * config.text_opacity / 255.0;
+                let bg = f32::from(band[i]) * config.background_opacity / 255.0 * (1.0 - fg);
+                let alpha = fg + bg;
+                if alpha > 0.0 {
+                    for (channel, sample) in pixel[..3].iter_mut().enumerate() {
+                        *sample = ((fg * f32::from(config.text_color[channel])
+                            + bg * f32::from(config.background_color[channel]))
+                            / alpha)
+                            .round() as u8;
+                    }
+                    pixel[3] = (alpha * 255.0).round() as u8;
+                }
+            }
+        });
+    }
+}
+
+/// Start publishes the first frame before acknowledging playback. Each
+/// control and status request pulls a fresh frame at the session clock.
+fn playback(input: &Value, action: &str) -> R<Value> {
+    let id = session_name(input)?;
     let directory = session_dir();
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("Cannot create {}: {error}", directory.display()))?;
-    let path = session_path(&session.id);
-    let body = serde_json::to_string_pretty(session)
-        .map_err(|error| format!("Cannot write the session: {error}"))?;
-    std::fs::write(&path, body)
-        .map_err(|error| format!("Cannot write {}: {error}", path.display()))?;
-    Ok(())
-}
-
-/// Report a session as plain JSON.
-fn session_json(session: &Session, now: u64) -> Value {
-    json!({
-        "session": session.id,
-        "state": session.state,
-        "elapsed_ms": session.elapsed_ms(now),
-        "config": session.config.to_json(),
-    })
-}
-
-/// Drive a live scrolling session.
-fn playback(input: &Value, action: &str, config: &OverlayConfig) -> R<Value> {
-    let id = path_field(input, "session")?
-        .ok_or("The teleprompter session needs a session name")?
-        .display()
-        .to_string();
-    if id.contains('/') || id.contains('\\') || id.contains("..") {
-        return Err("The session name must not contain a path separator".into());
+    // A file handle owns the lock for just this action. A crash or a return
+    // releases it, and a leftover file alone never blocks the session.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(directory.join(format!("{id}.lock")))
+        .map_err(|e| format!("Cannot open the session lock: {e}"))?;
+    lock.try_lock()
+        .map_err(|e| format!("Cannot update the session: {e}"))?;
+    let path = session_path(&id);
+    let frame_path = directory.join(format!("{id}.png"));
+    if action == "stop" {
+        let stopped = match std::fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("Cannot stop the session: {e}")),
+        };
+        if stopped {
+            if let Err(e) = std::fs::remove_file(&frame_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("Cannot release the session frame: {e}"));
+                }
+            }
+        }
+        return Ok(
+            json!({"operation":OPERATION, "action":action, "session":id, "stopped":stopped}),
+        );
     }
+
     let now = now_ms();
-    match action {
-        "start" => {
-            let session = Session {
-                id: id.clone(),
-                config: config.clone(),
-                state: "running".to_owned(),
-                elapsed_ms: 0,
-                started_at_ms: now,
-                updated_at_ms: now,
-            };
-            write_session(&session)?;
-            Ok(json!({
-                "operation": OPERATION,
-                "action": "start",
-                "session": session_json(&session, now),
-            }))
+    let mut session = if action == "start" {
+        let config = config_from_request(input)?;
+        if config.text.trim().is_empty() {
+            return Err("A live session needs text or a script".into());
         }
-        "pause" => {
-            let mut session = read_session(&id)?;
-            if session.state == "running" {
-                session.elapsed_ms = session.elapsed_ms(now);
-                session.state = "paused".to_owned();
-            }
-            session.updated_at_ms = now;
-            write_session(&session)?;
-            Ok(json!({
-                "operation": OPERATION,
-                "action": "pause",
-                "session": session_json(&session, now),
-            }))
+        let (width, height) = picture_size(input)?;
+        Session {
+            id,
+            config,
+            width,
+            height,
+            state: "running".into(),
+            elapsed_ms: 0,
+            started_at_ms: now,
+            updated_at_ms: now,
         }
-        "resume" => {
-            let mut session = read_session(&id)?;
-            if session.state == "paused" {
-                session.started_at_ms = now;
-                session.state = "running".to_owned();
-            }
-            session.updated_at_ms = now;
-            write_session(&session)?;
-            Ok(json!({
-                "operation": OPERATION,
-                "action": "resume",
-                "session": session_json(&session, now),
-            }))
-        }
-        "restart" => {
-            let mut session = read_session(&id)?;
+    } else {
+        read_session(&id)?
+    };
+    let starting =
+        matches!(action, "start" | "restart") || (action == "resume" && session.state == "paused");
+    if action == "pause" && session.state == "running" {
+        session.elapsed_ms = session.elapsed_ms(now);
+        session.state = "paused".into();
+    } else if starting {
+        if action == "restart" {
             session.elapsed_ms = 0;
-            session.started_at_ms = now;
-            session.state = "running".to_owned();
-            session.updated_at_ms = now;
-            write_session(&session)?;
-            Ok(json!({
-                "operation": OPERATION,
-                "action": "restart",
-                "session": session_json(&session, now),
-            }))
         }
-        "status" => {
-            let session = read_session(&id)?;
-            Ok(json!({
-                "operation": OPERATION,
-                "action": "status",
-                "session": session_json(&session, now),
-            }))
-        }
-        "stop" => {
-            let path = session_path(&id);
-            let existed = path.exists();
-            if existed {
-                std::fs::remove_file(&path)
-                    .map_err(|error| format!("Cannot remove {}: {error}", path.display()))?;
-            }
-            Ok(json!({
-                "operation": OPERATION,
-                "action": "stop",
-                "session": id,
-                "stopped": existed,
-            }))
-        }
-        _ => Err(format!("Unknown teleprompter action {action:?}")),
+        session.started_at_ms = now;
+        session.state = "running".into();
     }
+
+    let frame = LiveFrame::new(session, now)?;
+    let mut session = frame.session;
+    let bytes = crate::color_scopes::encode_rgba8_png(session.width, session.height, &frame.rgba)?;
+    replace_file(&frame_path, &bytes)?;
+    if action != "status" {
+        session.updated_at_ms = now_ms();
+        if starting {
+            session.started_at_ms = session.updated_at_ms;
+        }
+        let body =
+            serde_json::to_vec(&session).map_err(|e| format!("Cannot encode session: {e}"))?;
+        replace_file(&path, &body)?;
+    }
+    let (num, den) = session.rate();
+    Ok(json!({
+        "operation": OPERATION,
+        "action": action,
+        "session": {
+            "session": session.id,
+            "state": session.state,
+            "elapsed_ms": frame.elapsed_ms,
+            "config": session.config.to_json(),
+        },
+        "frame": {
+            "path": frame_path,
+            "width": session.width,
+            "height": session.height,
+            "elapsed_ms": frame.elapsed_ms,
+            "fps_num": num,
+            "fps_den": den,
+            "bytes": bytes.len(),
+        }
+    }))
 }
 
 /// Run the operation.
 pub fn operation(input: &Value) -> R<Value> {
     let action = validate_request(input)?;
-    let config = config_from_request(input)?;
     match action.as_str() {
-        "report" => report(&config),
-        "preview" => preview(input, &config),
-        "render" => render(input, &config),
-        other => playback(input, other, &config),
+        "report" => report(&config_from_request(input)?),
+        "preview" | "render" => {
+            let session = if input.get("session").is_some_and(|v| !v.is_null()) {
+                Some(read_session(&session_name(input)?)?)
+            } else {
+                None
+            };
+            let config = match &session {
+                Some(s) => {
+                    // The session owns the loaded text, even when the original
+                    // script file is no longer present.
+                    let mut config = s.config.clone();
+                    rate_settings(input, &mut config)?;
+                    config
+                }
+                None => config_from_request(input)?,
+            };
+            if action == "preview" {
+                preview(input, &config, session.as_ref())
+            } else {
+                render(input, &config, session.as_ref())
+            }
+        }
+        other => playback(input, other),
     }
 }
 
@@ -1825,11 +2163,69 @@ mod tests {
             "speed": 5_000.0,
             "font_size": 120,
             "line_spacing": 12.0,
+            "margin_left": 9000,
+            "margin_right": 10000,
+            "margin_top": 11000,
+            "margin_bottom": 12000,
+            "fps": 480,
+            "bitrate_kbps": 500_000,
         });
         let config = config_from_request(&request).unwrap();
         assert_eq!(config.speed, 5_000.0);
         assert_eq!(config.font_size, 120);
         assert_eq!(config.line_spacing, 12.0);
+        let layout = layout_for(&config, 25_000, 35_000).unwrap();
+        assert_eq!((layout.usable_width, layout.visible_height), (6000, 12_000));
+        assert_eq!(config.fps, 480);
+        assert_eq!(config.bitrate_kbps, 500_000);
+        assert_eq!(
+            config_from_request(&json!({"bitrate_kbps": 2}))
+                .unwrap()
+                .bitrate_kbps,
+            2
+        );
+    }
+
+    #[test]
+    fn unrepresentable_sizes_are_local_errors_before_rasterization() {
+        for size in [1_000_000_000u32, u32::MAX] {
+            let mut config = config_with("test");
+            config.font_size = size;
+            assert!(layout_for(&config, 320, 180)
+                .unwrap_err()
+                .contains("font_size"));
+            assert!(config_from_request(&json!({"font_size":size}))
+                .unwrap_err()
+                .contains("font_size"));
+        }
+        for field in [
+            "margin_left",
+            "margin_right",
+            "margin_top",
+            "margin_bottom",
+            "fps",
+            "fps_den",
+            "bitrate_kbps",
+        ] {
+            let error =
+                config_from_request(&json!({(field): u64::from(u32::MAX) + 1})).unwrap_err();
+            assert!(error.contains(field), "{error}");
+        }
+        for field in ["fps_den", "bitrate_kbps", "font_size"] {
+            assert!(config_from_request(&json!({(field): 0})).is_err());
+        }
+        assert!(config_from_request(&json!({"line_spacing":1e100})).is_err());
+        assert!(layout_for(&config_with("test"), 320, 180).is_ok());
+    }
+
+    #[test]
+    fn output_instants_follow_the_exact_media_clock() {
+        assert_eq!(output_end(1, 30, 480, 1).unwrap(), 16);
+        assert_eq!(output_end(1001, 30000, 30000, 1001).unwrap(), 1);
+        assert_eq!(output_end(1002, 30000, 30000, 1001).unwrap(), 2);
+        assert_eq!(timestamp_us(1, 480).unwrap(), 2083);
+        assert_eq!(timestamp_us(1001, 30000).unwrap(), 33367);
+        assert_eq!(timestamp_us(2, 1).unwrap(), 2_000_000);
     }
 
     #[test]
@@ -1938,6 +2334,8 @@ mod tests {
             "action": "start",
             "session": "prompter",
             "text": "one\ntwo",
+            "width": 320,
+            "height": 180,
         }))
         .unwrap();
         assert_eq!(response["session"]["state"], "running");

@@ -222,6 +222,70 @@ fn decode(path: &Path) -> analysis::VideoTrack {
     analysis::decode_video_software(path).unwrap_or_else(|error| panic!("{path:?}: {error}"))
 }
 
+/// A dark, stationary picture makes the script the only source of movement.
+fn short_recording(dir: &Path, clock: u32, durations: &[u32]) -> PathBuf {
+    let path = dir.join("clock.mp4");
+    let (w, h) = (320, 180);
+    let config = H264EncoderConfig::new_rational(w, h, clock, durations[0], 900);
+    let mut writer = Mp4Writer::create(
+        &path,
+        w as u32,
+        h as u32,
+        config.fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    let mut encoder = RealH264Encoder::with_config(config);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    writer.set_picture_rate(clock, durations[0]).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let y = vec![30; w * h];
+    let chroma = vec![128; w * h / 4];
+    let mut ticks = 0u64;
+    for &delta in durations {
+        let pts = ticks * 1_000_000 / u64::from(clock);
+        let (sample, _) = encoder
+            .try_encode_yuv420p(&topology, &y, &chroma, &chroma, pts, ticks == 0)
+            .unwrap();
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+        ticks += u64::from(delta);
+    }
+    writer.set_video_durations(durations).unwrap();
+    writer.finish().unwrap();
+    path
+}
+
+fn video_track(path: &Path) -> disc_library::media_pipeline::mp4::Mp4Track {
+    disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap()
+        .into_iter()
+        .find(|track| track.handler == *b"vide")
+        .unwrap()
+}
+
+fn live_pixels(response: &Value) -> Vec<disc_library::web_page::Rgba> {
+    let frame = &response["frame"];
+    let bytes = fs::read(frame["path"].as_str().unwrap()).unwrap();
+    assert_eq!(frame["bytes"], bytes.len());
+    assert_eq!(frame["elapsed_ms"], response["session"]["elapsed_ms"]);
+    let image = disc_library::web_page::decode_png(&bytes).unwrap();
+    assert_eq!((image.width, image.height), (320, 180));
+    assert_eq!(image.pixels[0].a, 0);
+    assert!(image.pixels.iter().any(|p| p.a > 0 && p.a < 255));
+    assert!(
+        image
+            .pixels
+            .iter()
+            .filter(|p| p.a == 255 && p.r > 240)
+            .count()
+            > 100
+    );
+    image.pixels
+}
+
 // ---------------------------------------------------------------------------
 // The served RPC surface.
 // ---------------------------------------------------------------------------
@@ -357,6 +421,109 @@ fn the_operation_reports_its_configuration() {
     assert_eq!(tuned["config"]["speed"], json!(2.5));
     assert_eq!(tuned["config"]["alignment"], json!("left"));
     assert_eq!(tuned["config"]["mirror"], json!(true));
+}
+
+#[test]
+fn saved_rates_and_margins_are_overridable_at_runtime() {
+    let dir = scratch("settings");
+    for (field, value) in [
+        ("margin_left", 9000),
+        ("margin_right", 9100),
+        ("margin_top", 9200),
+        ("margin_bottom", 9300),
+        ("bitrate_kbps", 250000),
+        ("fps", 600),
+        ("fps_den", 2),
+    ] {
+        let saved = process(&dir)
+            .arg("--settings-set")
+            .arg(format!("teleprompter_overlay.{field}={value}"))
+            .output()
+            .unwrap();
+        assert!(
+            saved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        assert_eq!(
+            operation(&dir, json!({"action":"report"}))["config"][field],
+            value
+        );
+    }
+    let source = short_recording(&dir, 150, &[1, 1]);
+    let output = dir.join("adjusted.mp4");
+    let render = operation(
+        &dir,
+        json!({
+            "action":"render", "source":source, "output":output, "text":"ON AIR",
+            "margin_left":4, "margin_right":4, "margin_top":4, "margin_bottom":4,
+        }),
+    );
+    assert_eq!(render["bitrate_kbps"], 250000);
+    assert_eq!(render["frames"], 4);
+    let track = video_track(&output);
+    assert_eq!(track.timescale, 300 * track.sample_delta);
+    assert_eq!(decode(&output).frames.len(), 4);
+    assert_eq!(
+        operation(&dir, json!({"action":"report","fps":1,"bitrate_kbps":12}))["config"]
+            ["bitrate_kbps"],
+        12
+    );
+}
+
+#[test]
+fn source_clocks_survive_high_fractional_slow_and_variable_rates() {
+    for (clock, durations) in [
+        (480, [1, 1, 1]),
+        (30000, [1001, 1001, 1001]),
+        (1, [2, 2, 2]),
+        (600, [2, 3, 4]),
+    ] {
+        let dir = scratch("source-timing");
+        let source = short_recording(&dir, clock, &durations);
+        let output = dir.join("rendered.mp4");
+        let response = operation(
+            &dir,
+            json!({
+                "action":"render", "source":source, "output":output, "text":"TEST",
+                "font_size":3, "bitrate_kbps":32,
+            }),
+        );
+        assert_eq!(response["bitrate_kbps"], 32);
+        let track = video_track(&output);
+        assert_eq!(track.timescale, clock);
+        assert_eq!(track.sample_durations, durations);
+        assert_eq!(decode(&output).frames.len(), durations.len());
+    }
+}
+
+#[test]
+fn overflowing_fonts_refuse_only_the_request_and_publish_nothing() {
+    let dir = scratch("font");
+    let output = dir.join("preview.png");
+    assert_eq!(
+        operation(&dir, json!({}))["operation"],
+        "teleprompter_overlay"
+    );
+    for size in [1_000_000_000u32, u32::MAX] {
+        let error = refused(
+            &dir,
+            json!({"action":"preview","font_size":size,"output":output}),
+        );
+        assert!(error.contains("font_size"), "{error}");
+        assert!(!output.exists());
+    }
+    operation(
+        &dir,
+        json!({"action":"preview","text":"TEST","output":output,"width":320,"height":180}),
+    );
+    assert!(disc_library::web_page::decode_png(&fs::read(output).unwrap()).is_ok());
+    assert!(process(&dir)
+        .arg("--settings-describe")
+        .output()
+        .unwrap()
+        .status
+        .success());
 }
 
 // ---------------------------------------------------------------------------
@@ -581,16 +748,30 @@ fn the_live_session_runs_pauses_and_resumes() {
     let dir = scratch("session");
     let started = operation(
         dir.path(),
-        json!({"action": "start", "session": "prompter", "text": SCRIPT, "speed": 2.0}),
+        json!({"action": "start", "session": "prompter", "text": SCRIPT, "speed": 2.0,
+            "width":320, "height":180, "font_size":3, "loop_script":true}),
     );
     assert_eq!(started["session"]["state"], json!("running"));
     assert_eq!(started["session"]["config"]["speed"], json!(2.0));
+    let first = live_pixels(&started);
+    let path = PathBuf::from(started["frame"]["path"].as_str().unwrap());
+    let first_row = |pixels: &[disc_library::web_page::Rgba]| {
+        pixels.iter().position(|p| p.a == 255 && p.r > 240).unwrap() / 320
+    };
+    std::thread::sleep(Duration::from_millis(110));
+    let moving = operation(&dir, json!({"action":"status","session":"prompter"}));
+    assert!(first_row(&live_pixels(&moving)) < first_row(&first));
 
     let paused = operation(dir.path(), json!({"action": "pause", "session": "prompter"}));
     assert_eq!(paused["session"]["state"], json!("paused"));
     let held = paused["session"]["elapsed_ms"].as_u64().unwrap();
+    let frozen = live_pixels(&paused);
+    // The picture is an output, never a prerequisite for the next draw.
+    fs::remove_file(&path).unwrap();
+    std::thread::sleep(Duration::from_millis(75));
 
     let status = operation(dir.path(), json!({"action": "status", "session": "prompter"}));
+    assert!(live_pixels(&status) == frozen);
     assert_eq!(status["session"]["state"], json!("paused"));
     assert_eq!(
         status["session"]["elapsed_ms"].as_u64().unwrap(),
@@ -600,9 +781,14 @@ fn the_live_session_runs_pauses_and_resumes() {
 
     let resumed = operation(dir.path(), json!({"action": "resume", "session": "prompter"}));
     assert_eq!(resumed["session"]["state"], json!("running"));
+    assert!(live_pixels(&resumed) == frozen);
+    std::thread::sleep(Duration::from_millis(100));
+    let again = operation(&dir, json!({"action":"status","session":"prompter"}));
+    assert!(live_pixels(&again) != frozen);
 
     let restarted = operation(dir.path(), json!({"action": "restart", "session": "prompter"}));
     assert_eq!(restarted["session"]["state"], json!("running"));
+    assert!(live_pixels(&restarted) == first);
     assert!(
         restarted["session"]["elapsed_ms"].as_u64().unwrap() < held + 1_000,
         "a restarted session starts over"
@@ -610,6 +796,7 @@ fn the_live_session_runs_pauses_and_resumes() {
 
     let stopped = operation(dir.path(), json!({"action": "stop", "session": "prompter"}));
     assert_eq!(stopped["stopped"], json!(true));
+    assert!(!path.exists());
     let refusal = refused(dir.path(), json!({"action": "status", "session": "prompter"}));
     assert!(
         refusal.contains("session"),
@@ -748,6 +935,13 @@ fn the_operation_is_served_over_rpc() {
         "text",
         "speed",
         "font_size",
+        "fps",
+        "fps_den",
+        "bitrate_kbps",
+        "margin_left",
+        "margin_right",
+        "margin_top",
+        "margin_bottom",
         "alignment",
         "mirror",
     ] {
@@ -804,19 +998,85 @@ fn the_live_session_is_served_over_rpc() {
     let server = Serve::start_in(dir.path());
     let started = server.structured(
         "teleprompter_overlay",
-        json!({"input": {"action": "start", "session": "rpc-prompter", "text": SCRIPT}}),
+        json!({"input": {"action": "start", "session": "rpc-prompter", "text": SCRIPT,
+            "width":320, "height":180, "font_size":3, "loop_script":true, "speed":2.0}}),
     );
     assert_eq!(started["session"]["state"], json!("running"));
+    let first = live_pixels(&started);
+    std::thread::sleep(Duration::from_millis(120));
+    let bad = server.call(
+        "teleprompter_overlay",
+        json!({
+            "action":"start","session":"rpc-prompter","text":"INVALID","font_size":1_000_000_000,
+        }),
+    );
+    assert_eq!(bad["isError"], true);
+    assert!(bad.to_string().contains("font_size"), "{bad}");
+    assert!(
+        live_pixels(&started) == first,
+        "a refused replacement changed the active frame"
+    );
+    assert_eq!(
+        server.structured("settings_get", json!({"key":"teleprompter_overlay.fps"}))["value"],
+        0
+    );
     let paused = server.structured(
         "teleprompter_overlay",
         json!({"input": {"action": "pause", "session": "rpc-prompter"}}),
     );
     assert_eq!(paused["session"]["state"], json!("paused"));
+    let held = live_pixels(&paused);
+    assert!(first != held);
+    let status = server.structured(
+        "teleprompter_overlay",
+        json!({"action":"status","session":"rpc-prompter"}),
+    );
+    assert!(live_pixels(&status) == held);
+
+    // No text is supplied here. The named session drives real encoded pictures.
+    let source = short_recording(&dir, 2, &[1, 1, 1]);
+    let output = dir.join("session.mp4");
+    let rendered = server.structured(
+        "teleprompter_overlay",
+        json!({
+            "action":"render", "session":"rpc-prompter", "source":source, "output":output,
+        }),
+    );
+    assert_eq!(rendered["frames"], 3);
+    let frames = decode(&output).frames;
+    assert_eq!(frames.len(), 3);
+    assert!(decode(&source)
+        .frames
+        .iter()
+        .all(|frame| frame.y.iter().all(|&y| y < 100)));
+    let expected = held.iter().filter(|p| p.a == 255 && p.r > 240).count();
+    for frame in frames {
+        let matching = frame
+            .y
+            .iter()
+            .zip(&held)
+            .filter(|(y, p)| **y > 160 && p.a == 255 && p.r > 240)
+            .count();
+        assert!(
+            matching * 10 > expected * 9,
+            "only {matching} of {expected} glyph pixels"
+        );
+    }
+    let restarted = server.structured(
+        "teleprompter_overlay",
+        json!({"action":"restart","session":"rpc-prompter"}),
+    );
+    assert!(live_pixels(&restarted) == first);
     let stopped = server.structured(
         "teleprompter_overlay",
         json!({"input": {"action": "stop", "session": "rpc-prompter"}}),
     );
     assert_eq!(stopped["stopped"], json!(true));
+    assert!(!Path::new(started["frame"]["path"].as_str().unwrap()).exists());
+    assert_eq!(
+        server.structured("teleprompter_overlay", json!({"action":"report"}))["operation"],
+        "teleprompter_overlay"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -856,6 +1116,9 @@ fn the_operations_widget_carries_the_operation() {
         "text:text",
         "speed:float",
         "font_size:uint",
+        "fps:uint",
+        "fps_den:uint",
+        "bitrate_kbps:uint",
         "alignment:choice:left|center|right",
         "mirror:bool",
     ] {
@@ -876,4 +1139,7 @@ fn the_settings_registry_carries_the_operation() {
     let defaults: Value = serde_json::from_str(operation.2).expect("the defaults parse");
     assert_eq!(defaults["font_size"], json!(6));
     assert_eq!(defaults["alignment"], json!("center"));
+    assert_eq!(defaults["bitrate_kbps"], 8000);
+    assert_eq!(defaults["fps"], 0);
+    assert_eq!(defaults["fps_den"], 1);
 }

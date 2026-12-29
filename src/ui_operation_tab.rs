@@ -115,23 +115,31 @@ fn paint_frame_for_canvas(
     })
 }
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
-    if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
-    let scale = (c.px(w) as f64 / frame.width as f64)
-        .min(c.px(h) as f64 / frame.height as f64);
-    let dw = (frame.width as f64 * scale).max(1.0) as usize;
-    let dh = (frame.height as f64 * scale).max(1.0) as usize;
+    draw_color_pixels(c, (frame.width, frame.height, &frame.rgba), (x, y, w, h), [84, 126]);
+}
+fn draw_color_pixels(
+    c: &mut Canvas,
+    (width, height, rgba): (usize, usize, &[u8]),
+    (x, y, w, h): (i32, i32, i32, i32),
+    backdrop: [u32; 2],
+) {
+    if width == 0 || height == 0 || w <= 0 || h <= 0 { return; }
+    let scale = (c.px(w) as f64 / width as f64)
+        .min(c.px(h) as f64 / height as f64);
+    let dw = (width as f64 * scale).max(1.0) as usize;
+    let dh = (height as f64 * scale).max(1.0) as usize;
     let stride = c.w as usize;
     let left = c.px(x).max(0) as usize + (c.px(w).max(0) as usize).saturating_sub(dw) / 2;
     let top = c.px(y).max(0) as usize + (c.px(h).max(0) as usize).saturating_sub(dh) / 2;
     let pixels = c.data();
     for row in 0..dh {
-        let sy = row * frame.height / dh;
+        let sy = row * height / dh;
         for col in 0..dw {
-            let src = (sy * frame.width + col * frame.width / dw) * 4;
+            let src = (sy * width + col * width / dw) * 4;
             if left + col >= stride { break; }
-            let Some(rgba) = frame.rgba.get(src..src + 4) else { continue; };
+            let Some(rgba) = rgba.get(src..src + 4) else { continue; };
             if let Some(pixel) = pixels.get_mut((top + row).saturating_mul(stride).saturating_add(left + col)) {
-                let background = if (row / 12 + col / 12) % 2 == 0 { 84 } else { 126 };
+                let background = backdrop[(row / 12 + col / 12) % 2];
                 let alpha = u32::from(rgba[3]);
                 let blend = |sample: u8| ((u32::from(sample) * alpha + background * (255 - alpha) + 127) / 255) as u8;
                 *pixel = u32::from_be_bytes([0, blend(rgba[0]), blend(rgba[1]), blend(rgba[2])]);
@@ -11203,6 +11211,7 @@ fn operation_result_lines(
                 | "ab_compare"
                 | "color_scopes"
                 | "caption_burn_in"
+                | "teleprompter_overlay"
                 | "clip_color_match"
                 | "video_stabilizer"
                 | "library_export"
@@ -11778,6 +11787,7 @@ struct OperationPanel {
     preview_frame_counts: (u64, u64),
     preview_meta: String,
     color_frames: Option<(MenuFrame, MenuFrame)>,
+    prompter: Option<crate::teleprompter_overlay::LiveFrame>,
     color_view: bool,
     color_preview_rx: Option<Receiver<Result<(MenuFrame, MenuFrame), String>>>,
     color_preview_key: String,
@@ -11882,6 +11892,7 @@ impl Default for OperationPanel {
             preview_frame_counts: (0, 0),
             preview_meta: String::new(),
             color_frames: None,
+            prompter: None,
             color_view: false,
             color_preview_rx: None,
             color_preview_key: String::new(),
@@ -11912,6 +11923,15 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "teleprompter_overlay" {
+            fields.retain(|field| match self.action {
+                "pause" | "resume" | "restart" | "status" | "stop" => *field == "session:text",
+                "start" => !matches!(field.split(':').next(), Some("source" | "output" | "at_ms"
+                    | "bitrate_kbps" | "quality" | "duration_ms" | "workers" | "overwrite" | "yolo")),
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13176,6 +13196,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "rolling_shutter"
                 | "caption_burn_in"
+                | "teleprompter_overlay"
                 | "spherical_video"
                 | "clip_color_match"
                 | "library_export"
@@ -15079,7 +15100,7 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
-            } else if value == "caption_burn_in" {
+            } else if matches!(value, "caption_burn_in" | "teleprompter_overlay") {
                 "report"
             } else if value == "iso_archive" {
                 "dump"
@@ -15151,7 +15172,7 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video") {
+            } else if matches!(value, "time_remap" | "spherical_video" | "teleprompter_overlay") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -16169,6 +16190,7 @@ impl App {
             self.operation.refreshing = false;
             self.operation.height.clear();
             self.operation.bitrate.clear();
+            self.operation.prompter = None;
             if value == "photo_slideshow" {
                 self.operation.output.clear();
                 let controls = if self.is_professional() { "professional" } else { "auto" };
@@ -16697,6 +16719,7 @@ impl App {
         }
         if key == "op:execute" {
             self.operation.preview = None;
+            self.operation.prompter = None;
             self.operation.last_response = None;
             self.operation.progress = None;
             self.operation.progress_rx = None;
@@ -17000,6 +17023,17 @@ impl App {
                 OperationValue::Number(n) => format!("Default   {n}"),
                 OperationValue::String(s) => s.clone(),
                 _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "teleprompter_overlay" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "session" => "Session name".into(),
+                "script" => "Script file".into(),
+                "text" => "Script text".into(),
+                "fps" if saved == 0 => "Automatic".into(),
+                _ if saved.is_number() => format!("Default   {saved}"),
+                _ if saved.is_string() => saved.as_str().unwrap_or_default().into(),
+                _ => "Click to enter".into(),
             }
         } else if self.operation.kind == "spherical_video" {
             let saved = &self.operation.remap_defaults[key];
@@ -17535,6 +17569,18 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "teleprompter_overlay" {
+                    let id = self.operation.last_response.as_ref()
+                        .and_then(|v| v["session"]["session"].as_str());
+                    self.operation.prompter = match id.map(crate::teleprompter_overlay::LiveFrame::open).transpose() {
+                        Ok(view) => view,
+                        Err(error) => {
+                            self.operation.last_response = None;
+                            self.operation.result = format!("Error: {error}");
+                            None
+                        }
+                    };
+                }
                 if self.operation.kind == "watch_state" {
                     if let Err(e) = self.watch_completed() {
                         self.operation.result = format!("Error: {e}");
@@ -18363,7 +18409,6 @@ impl App {
                 ("teleprompter_overlay", "pause") => "Pause",
                 ("teleprompter_overlay", "resume") => "Resume",
                 ("teleprompter_overlay", "restart") => "Restart",
-                ("teleprompter_overlay", "status") => "Status",
                 ("teleprompter_overlay", "stop") => "Stop",
                 ("clip_color_match", "analyze") => "Analyse",
                 ("clip_color_match", "preview") => "Preview",
@@ -18846,6 +18891,7 @@ impl App {
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
+                        ("teleprompter_overlay", "alignment") => "Text alignment".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -19089,7 +19135,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "teleprompter_overlay")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19241,6 +19287,21 @@ impl App {
                         }
                         _ => label.to_owned(),
                     }
+                } else if self.operation.kind == "teleprompter_overlay" {
+                    match key {
+                        "fps" => "Frame rate (0 for automatic)",
+                        "fps_den" => "Frame rate denominator",
+                        "bitrate_kbps" => "Video bitrate (kbps)",
+                        "speed" => "Speed (lines per second)",
+                        "font_size" => "Font size",
+                        "line_spacing" => "Line spacing",
+                        "session" => "Session",
+                        "script" => "Script file",
+                        "text" => "Script text",
+                        "text_color" => "Text colour",
+                        "background_color" => "Background colour",
+                        _ => key,
+                    }.replace('_', " ")
                 } else if self.operation.kind == "time_remap" {
                     match key {
                         "source" => "Source",
@@ -19618,6 +19679,28 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "teleprompter_overlay" && !self.operation.running {
+                if let Some(view) = self.operation.prompter.as_mut() {
+                    match view.refresh() {
+                        Ok(()) => {
+                            let session = view.session();
+                            let label = format!("{}   ·   {}   ·   {}   ·   {} × {}",
+                                session.id, session.state, format_duration_ms(view.elapsed_ms),
+                                session.width, session.height);
+                            c.txt(x + 24, result_y, width - 48, &label, 14, true, WHITE);
+                            draw_color_pixels(c, (session.width as usize, session.height as usize, &view.rgba),
+                                (x + 24, result_y + 24, width - 48, result_bottom - result_y - 24),
+                                [32, 32]);
+                            return;
+                        }
+                        Err(error) => {
+                            self.operation.prompter = None;
+                            self.operation.last_response = None;
+                            self.operation.result = format!("Error: {error}");
+                        }
+                    }
+                }
+            }
             if self.operation.kind == "desktop_audio_loopback" && self.operation.action == "list"
                 && result_bottom - result_y >= 76
                 && self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
@@ -33290,6 +33373,8 @@ mod operation_tests {
             "at_ms",
             "width",
             "height",
+            "fps",
+            "fps_den",
             "bitrate_kbps",
             "quality",
             "duration_ms",
@@ -33309,6 +33394,63 @@ mod operation_tests {
         }
         app.draw(&mut canvas);
         assert_eq!(app.operation.action, "stop");
+    }
+
+    #[test]
+    fn teleprompter_overlay_gui_renders_moving_and_paused_script_pixels() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("teleprompter-display");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:teleprompter_overlay").unwrap();
+        app.action("op:action:start").unwrap();
+        for (key, value) in [
+            ("session", "Studio"),
+            ("text", "ON THE AIR\nWELCOME BACK\nGOOD EVENING"),
+            ("text_color", "#FFE6AA"),
+            ("width", "640"),
+            ("height", "360"),
+            ("fps", "60"),
+            ("speed", "2"),
+            ("loop_script", "true"),
+        ] {
+            *app.operation.field_mut(key).unwrap() = value.into();
+        }
+        execute(&mut app, &mut canvas);
+        let script_pixels = |c: &mut Canvas| c.data().iter().enumerate()
+            .filter_map(|(i, pixel)| (*pixel == 0x00ffe6aa).then_some(i)).collect::<Vec<_>>();
+        let first = script_pixels(&mut canvas);
+        assert!(first.len() > 100, "{}", app.operation.result);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(Instant::now() < deadline, "the live view did not advance");
+            thread::sleep(Duration::from_millis(10));
+            if app.operation.prompter.as_ref().unwrap().due() {
+                app.draw(&mut canvas);
+                if first != script_pixels(&mut canvas) {
+                    break;
+                }
+            }
+        }
+        app.action("op:action:pause").unwrap();
+        execute(&mut app, &mut canvas);
+        let paused = script_pixels(&mut canvas);
+        assert!(paused.len() > 100, "{}", app.operation.result);
+        thread::sleep(Duration::from_millis(80));
+        app.draw(&mut canvas);
+        assert_eq!(paused, script_pixels(&mut canvas));
+        if let Some(path) = std::env::var_os("DISC_TELEPROMPTER_SNAPSHOT") {
+            let rgba: Vec<_> = canvas.data().iter().flat_map(|pixel| {
+                let [_, r, g, b] = pixel.to_be_bytes();
+                [r, g, b, 255]
+            }).collect();
+            std::fs::write(path, crate::color_scopes::encode_rgba8_png(1440, 900, &rgba).unwrap()).unwrap();
+        }
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.prompter.is_none());
+        assert!(script_pixels(&mut canvas).is_empty());
     }
 
     #[test]

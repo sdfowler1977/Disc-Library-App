@@ -16,6 +16,17 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "teleprompter_overlay" => {
+            for key in ["margin_left", "margin_right", "margin_top", "margin_bottom", "fps"] {
+                props[key] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            }
+            for key in ["fps_den", "bitrate_kbps", "width", "height", "font_size"] {
+                props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            }
+            props["fps"]["description"] = json!("Rate numerator. Zero keeps source timing or uses 30 fps for live display.");
+            props["fps_den"]["description"] = json!("Rate denominator, for example 1001 with fps 30000.");
+            props["session"]["description"] = json!("Named live overlay. Start and status publish the current transparent frame. Render and preview can use the session script and clock.");
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});

@@ -7497,6 +7497,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "podcast_manager"
             | "color_scopes"
             | "caption_burn_in"
+            | "teleprompter_overlay"
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
@@ -8193,6 +8194,11 @@ fn operation_defaults_inner(
     }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
+    }
+    if name == "teleprompter_overlay" && strict_write {
+        let mut defaults = values.clone();
+        defaults.remove("script");
+        crate::teleprompter_overlay::config_from_request(&Value::Object(defaults))?;
     }
     if name == "clip_color_match" {
         crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
@@ -9069,6 +9075,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "color_scopes"
                 | "rolling_shutter"
                 | "caption_burn_in"
+                | "teleprompter_overlay"
                 | "clip_color_match"
                 | "timecode_slate"
                 | "disc_mastering"
@@ -9369,6 +9376,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
+        "teleprompter_overlay" => Some("teleprompter_overlay."),
         "timecode_slate" => Some("timecode_slate."),
         "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
