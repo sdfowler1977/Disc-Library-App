@@ -6264,6 +6264,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Oil painting with directional brush strokes (source, output, brush_size, stroke_length, detail, canvas_texture, canvas_grain, blend, directions, anisotropy, temporal_smoothing, spacing, seed, workers, accelerator, accelerator_min_edge, bitrate_kbps)",
         "{}",
     ),
+    (
+        "watercolor_effect",
+        "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (
