@@ -18586,6 +18586,10 @@ impl App {
                 let usable = (width - 48).max(560);
                 let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
                 (cols, bw, 38, bw + gap, 46)
+            } else if self.operation.kind == "audio_fingerprint" {
+                // Leave room for the field page number and its two buttons.
+                let bw = ((width - 368) / 5).clamp(105, 140);
+                (5, bw, 36, bw + 7, 44)
             } else if compact_actions {
                 let usable = (width - 48).max(560);
                 let cols = ((usable + 6) / 110).clamp(5, 10) as usize;
@@ -19753,8 +19757,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "audio_fingerprint");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19773,7 +19777,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19787,7 +19791,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -37860,7 +37864,9 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         let both = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(both["tracks"].as_array().unwrap().len(), 2);
-        assert!(app.operation.result.contains("Track 1") && app.operation.result.contains("Track 2"));
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(both), &app.operation.result).unwrap();
+        assert!(lines.iter().any(|line| line.contains("Track 1") && line.contains("16000 Hz")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("Track 2") && line.contains("24000 Hz")), "{lines:?}");
         app.action("op:choice:audio_track:primary").unwrap();
         execute(&mut app, &mut canvas);
         assert_eq!(app.operation.last_response.as_ref().unwrap()["sample_rate"], 16_000);
@@ -37882,8 +37888,31 @@ mod operation_tests {
             app.draw(&mut canvas);
             fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
         }
+        app.action("op:action:scan").unwrap();
+        let index = data.path.join("tracks.jsonl");
+        app.operation.fields.insert("index_path".into(), index.to_string_lossy().into_owned());
+        execute(&mut app, &mut canvas);
+        let scan = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(scan["indexed"], 2);
+        app.action("op:action:match").unwrap();
+        let copy = data.path.join("copy.mov");
+        fs::copy(&movie, &copy).unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.action("op:field:audio_track").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let matched = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(matched["matches"][0]["query_audio_track"], 2);
+        assert_eq!(matched["matches"][0]["audio_track"], 2);
+        assert_eq!(matched["matches"][0]["matched"], true);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(matched), &app.operation.result).unwrap();
+        assert!(lines.iter().any(|line| line.contains("Query Track 2") && line.matches("Track 2").count() == 2), "{lines:?}");
         app.action("op:action:index").unwrap();
         assert!(!app.operation.visible_fields().contains(&"audio_track:text"));
+        execute(&mut app, &mut canvas);
+        let records = &app.operation.last_response.as_ref().expect(&app.operation.result)["records"];
+        assert_eq!(records[0]["audio_track"], 1);
+        assert_eq!(records[1]["audio_track"], 2);
     }
 
     #[test]
