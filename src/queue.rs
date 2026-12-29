@@ -1217,6 +1217,27 @@ impl Job {
                 note.push_str(" · Saved. Please check the drive tray.");
             }
         }
+        // Post-save verification measures the published file against the
+        // working rip; it is read-only, best-effort, and never rewrites the
+        // saved media. Findings land in the verification review queue.
+        if let Some(report) = crate::post_save_verification::verify_after_save(
+            &self.saved,
+            Some(src),
+            &self.name,
+        ) {
+            if report["status"] == "issues" {
+                let open = report["checks"]
+                    .as_array()
+                    .map(|checks| {
+                        checks
+                            .iter()
+                            .filter(|check| check["status"] == "failed")
+                            .count()
+                    })
+                    .unwrap_or_default();
+                note.push_str(&format!(" · Verification found {open} issue(s)"));
+            }
+        }
         self.event(tx, "Saved", 1.0, &note);
         self.persist()?;
         Ok(())

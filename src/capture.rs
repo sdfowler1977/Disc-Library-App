@@ -1303,6 +1303,10 @@ pub fn start_capture_with_container(
             }
         }
         sink.finish()?;
+        // A recording has no separate source file on disk: the saved file is
+        // verified against itself so a truncated or unprobeable recording
+        // still lands in the verification review queue.
+        crate::post_save_verification::verify_after_save(&out_worker, None, "capture");
         #[cfg(target_os = "linux")]
         let display_backend = {
             let method_label = match active_method {
@@ -1821,6 +1825,10 @@ pub fn start_capture_with_framing_and_container(
                 }
             }
             sink.finish()?;
+            // A recording has no separate source file on disk: the saved file
+            // is verified against itself so a truncated or unprobeable
+            // recording still lands in the verification review queue.
+            crate::post_save_verification::verify_after_save(&out_c, None, "recording");
             let duration_ms = pause_c
                 .lock()
                 .map(|controller| controller.recorded_duration().as_millis() as u64)

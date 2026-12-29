@@ -6648,6 +6648,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
     ),
+    (
+        "post_save_verification",
+        "Post-save verification of a rip, recording, or conversion against its source and the job requirements (verify, list, review, reverify; source, output, id, job, expected_chapters, expected_runtime_ms, audio_languages, subtitle_languages, expected_audio_tracks, expected_subtitle_tracks, status, note, check_chapters, check_runtime, check_tracks, check_timing, check_languages, check_quality, runtime_tolerance_ms, chapter_tolerance, timing_tolerance_ms, quality_samples, psnr_floor_db, ssim_floor, identify_languages, measure_quality, auto_verify, workers, queue_dir)",
+        r#"{}"#,
+    ),
 ];
 
 /// Key, description, unit, default, inclusive lower bound, and optional
@@ -6698,6 +6703,19 @@ pub const LIVE_AD_SKIP_THRESHOLDS: &[(&str, &str, Unit, i64, i64, i64)] = &[
     ("capture.ad_skip_credits_motion_min", "Scrolling credits minimum motion energy", Unit::Level, 2, 0, 765),
 ];
 
+/// Post-save verification runtime knobs. Key, label, value type, unit,
+/// default, inclusive lower bound, and optional inclusive upper bound. These
+/// feed the settings editor, the CLI, the RPC surface, and the operation
+/// request merge, so every check and tolerance is runtime-configurable.
+pub const POST_SAVE_VERIFICATION_THRESHOLDS: &[(&str, &str, ValueType, Unit, f64, f64, Option<f64>)] = &[
+    ("post_save_verification.runtime_tolerance_ms", "Runtime difference allowance (milliseconds)", ValueType::Int, Unit::Milliseconds, 500.0, 0.0, Some(3_600_000.0)),
+    ("post_save_verification.chapter_tolerance", "Chapter count difference allowance", ValueType::Int, Unit::Count, 0.0, 0.0, Some(1_000.0)),
+    ("post_save_verification.timing_tolerance_ms", "Stream timing difference allowance (milliseconds)", ValueType::Int, Unit::Milliseconds, 50.0, 0.0, Some(60_000.0)),
+    ("post_save_verification.quality_samples", "Quality sample frames", ValueType::Int, Unit::Count, 6.0, 1.0, Some(256.0)),
+    ("post_save_verification.psnr_floor_db", "Minimum mean PSNR (decibels)", ValueType::Float, Unit::Decibels, 30.0, -120.0, Some(120.0)),
+    ("post_save_verification.ssim_floor", "Minimum mean SSIM", ValueType::Float, Unit::Ratio, 0.75, 0.0, Some(1.0)),
+];
+
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -6718,6 +6736,119 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             2,
         ));
     }
+    for &(key, label, value_type, unit, default, min, max) in POST_SAVE_VERIFICATION_THRESHOLDS {
+        let rule = match (value_type, unit, max) {
+            (ValueType::Float, Unit::Ratio, _) => Rule::Fraction,
+            (ValueType::Float, _, _) => Rule::AnyFloat,
+            (_, _, Some(max)) => Rule::BoundedInt {
+                min: min as i64,
+                max: max as i64,
+            },
+            (_, _, None) if min == 0.0 => Rule::NonNegative,
+            (_, _, None) => Rule::MinInt { min: min as i64 },
+        };
+        let value = match value_type {
+            ValueType::Float => SettingValue::Float(default),
+            _ => SettingValue::Int(default as i128),
+        };
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            value,
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    for &(key, label, default, rule) in &[
+        (
+            "post_save_verification.identify_languages",
+            "Identify audio and subtitle languages",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.measure_quality",
+            "Measure perceptual picture quality",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.auto_verify",
+            "Verify automatically after every save",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_chapters",
+            "Check the chapter count",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_runtime",
+            "Check the runtime",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_tracks",
+            "Check the selected track presence",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_timing",
+            "Check the stream timing",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_languages",
+            "Check the language identification",
+            true,
+            Rule::Boolean,
+        ),
+        (
+            "post_save_verification.check_quality",
+            "Check the perceptual quality",
+            true,
+            Rule::Boolean,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(default),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    entries.push(descriptor(
+        "post_save_verification.workers",
+        "Worker threads for quality decoding (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::BoundedInt { min: 0, max: 1024 },
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "post_save_verification.queue_dir",
+        "Review queue folder (empty for the data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
     for &(key, label, value, unit, rule) in &[
         ("capture.ad_skip_enter_frames", "Commercial frames before ad skip starts", 6, Unit::Count, Rule::Positive),
         ("capture.ad_skip_resume_frames", "Active video frames before ad skip resumes", 4, Unit::Count, Rule::Positive),

@@ -9851,6 +9851,100 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// Render the native review queue of saved-media verifications: the record
+/// list for `list`, and the per-check results with issues and suggested fixes
+/// for `verify`, `reverify` and `review`. Verification only reads the media;
+/// these lines describe measurements, they never rewrite the saved file.
+fn format_post_save_verification_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(records) = resp["records"].as_array() {
+        let count = resp["count"].as_u64().unwrap_or(records.len() as u64);
+        let open = resp["open"].as_u64().unwrap_or_default();
+        if let Some(queue) = resp["queue"].as_str() {
+            push_wrapped(&mut lines, format!("Queue {queue}"));
+        }
+        push_wrapped(&mut lines, format!("Records {count}  ·  open {open}"));
+        for record in records {
+            let reviewed = if record["reviewed"].as_bool() == Some(true) {
+                "  ·  reviewed"
+            } else {
+                ""
+            };
+            let issues = record["open_issues"].as_u64().unwrap_or_default();
+            push_wrapped(&mut lines, format!(
+                "[{}] {}{}  ·  {issues} issue(s)  ·  {}",
+                record["id"].as_str().unwrap_or(""),
+                record["status"].as_str().unwrap_or(""),
+                reviewed,
+                record["job"].as_str().unwrap_or("")
+            ));
+            if let Some(output) = record["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved {output}"));
+            }
+            if let Some(issue) = record["first_issue"].as_str() {
+                push_wrapped(&mut lines, format!("Issue: {issue}"));
+            }
+            if let Some(fix) = record["first_fix"].as_str() {
+                push_wrapped(&mut lines, format!("Fix: {fix}"));
+            }
+        }
+        return lines;
+    }
+    let status = resp["status"].as_str().unwrap_or("");
+    if !status.is_empty() {
+        let reviewed = if resp["reviewed"].as_bool() == Some(true) {
+            "  ·  reviewed"
+        } else {
+            ""
+        };
+        push_wrapped(&mut lines, format!(
+            "Verification {status}{reviewed}  ·  {}  ·  {}",
+            resp["id"].as_str().unwrap_or(""),
+            resp["job"].as_str().unwrap_or("")
+        ));
+        if let Some(output) = resp["output"].as_str() {
+            push_wrapped(&mut lines, format!("Saved {output}"));
+        }
+    }
+    for check in resp["checks"].as_array().into_iter().flatten() {
+        let name = check["name"].as_str().unwrap_or("");
+        match check["status"].as_str().unwrap_or("") {
+            "failed" => {
+                if let Some(issue) = check["issue"].as_str() {
+                    push_wrapped(&mut lines, format!("Issue: {name}  ·  {issue}"));
+                }
+                if let Some(fix) = check["fix"].as_str() {
+                    push_wrapped(&mut lines, format!("Fix: {fix}"));
+                }
+            }
+            "unmeasured" => {
+                if let Some(reason) = check["detail"]["reason"].as_str() {
+                    push_wrapped(&mut lines, format!("Unmeasured: {name}  ·  {reason}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(quality) = resp["quality"].as_object() {
+        let psnr = quality["mean_psnr_db"].as_f64();
+        let ssim = quality["mean_ssim"].as_f64();
+        let compared = quality["frames_compared"].as_u64().unwrap_or_default();
+        if compared > 0 {
+            let psnr_text = match psnr {
+                Some(value) if value.is_finite() => format!("{value:.2} dB"),
+                _ => "identical frames".to_owned(),
+            };
+            let ssim_text = match ssim {
+                Some(value) if value.is_finite() => format!("{value:.3}"),
+                _ => "—".to_owned(),
+            };
+            push_wrapped(&mut lines, format!(
+                "Quality  ·  PSNR {psnr_text}  ·  SSIM {ssim_text}  ·  {compared} frame(s)"
+            ));
+        }
+    }
+    lines
+}
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
@@ -9967,6 +10061,12 @@ fn operation_result_lines(
         }
         if kind == "tga_sequence_export" {
             let lines = format_tga_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "post_save_verification" {
+            let lines = format_post_save_verification_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -12583,6 +12683,7 @@ impl OperationPanel {
                 | "psd_sequence"
                 | "contact_sheet"
                 | "target_quality_encoding"
+                | "post_save_verification"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -14487,6 +14588,9 @@ impl App {
                 "export"
             } else if value == "midi_control" {
                 "devices"
+            } else if value == "post_save_verification" {
+                // The primary action verifies the file that was just saved.
+                "verify"
             } else {
                 "render"
             };
@@ -19128,6 +19232,8 @@ impl App {
                             || line.starts_with("Warning:")
                             || line.starts_with("Missing:")
                             || line.starts_with("Missing title:")
+                            || line.starts_with("Issue:")
+                            || line.starts_with("Unmeasured:")
                         {
                             AMBER
                         } else if row == 0
@@ -20654,6 +20760,178 @@ mod operation_tests {
             validate_lines.iter().any(|line| line.contains("Package valid")),
             "{validate_lines:?}"
         );
+    }
+
+    /// A flat-luma movie for the post-save verification panel. Two sinks with
+    /// different luma levels give the quality check a real measured difference.
+    fn write_panel_movie(path: &std::path::Path, frames: usize, level: u8) {
+        let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4,
+            64,
+            48,
+            (10, 1),
+            256,
+            None,
+        );
+        let mut sink =
+            crate::container_recording::ContainerMediaSink::create(path, options).unwrap();
+        let pixel = [level, level, level, 255u8];
+        let frame: Vec<u8> = pixel.iter().copied().cycle().take(64 * 48 * 4).collect();
+        for _ in 0..frames {
+            sink.push_bgra(&frame).unwrap();
+        }
+        sink.finish().unwrap();
+    }
+
+    #[test]
+    fn post_save_verification_panel_verifies_lists_and_reviews() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("post-save-panel");
+        let source = data.path.join("source.mp4");
+        write_panel_movie(&source, 5, 40);
+        let clean = data.path.join("clean.mp4");
+        std::fs::copy(&source, &clean).unwrap();
+        let lossy = data.path.join("lossy.mp4");
+        write_panel_movie(&lossy, 5, 220);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:post_save_verification").unwrap();
+        app.draw(&mut canvas);
+        // Every declared action and the first field page are reachable.
+        for action in [
+            "op:action:verify",
+            "op:action:list",
+            "op:action:review",
+            "op:action:reverify",
+            "op:field:source",
+            "op:field:output",
+            "op:field:id",
+            "op:fields:1",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        // The middle page carries the per-check toggles; the knobs page
+        // carries the tolerances and the auto-verify switch.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:toggle:check_quality", "op:toggle:check_chapters"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:runtime_tolerance_ms",
+            "op:field:psnr_floor_db",
+            "op:toggle:auto_verify",
+            "op:toggle:measure_quality",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // A byte-identical copy verifies as passed and persists a record.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(clean.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let receipt: OperationValue = serde_json::from_str(&app.operation.result)
+            .unwrap_or_else(|error| {
+                panic!("the verification receipt is JSON: {error}\n{}", app.operation.result)
+            });
+        assert_eq!(receipt["status"], "passed", "{receipt}");
+        let (lines, label) =
+            operation_result_lines("post_save_verification", Some(&receipt), "")
+                .expect("the verification renders");
+        assert_eq!(label, "Details");
+        assert!(
+            lines.iter().any(|line| line.contains("Verification passed")),
+            "{lines:?}"
+        );
+
+        // A visibly different picture fails the quality floor with a fix.
+        *app.operation.field_mut("output").expect("the output field") =
+            lossy.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let receipt: OperationValue = serde_json::from_str(&app.operation.result)
+            .expect("the failure receipt is JSON");
+        assert_eq!(receipt["status"], "issues", "{receipt}");
+        let quality = receipt["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "quality")
+            .expect("the quality check runs");
+        assert_eq!(quality["status"], "failed", "{quality}");
+        let (lines, _) =
+            operation_result_lines("post_save_verification", Some(&receipt), "")
+                .expect("the failure renders");
+        assert!(
+            lines.iter().any(|line| line.starts_with("Issue:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Fix:")),
+            "{lines:?}"
+        );
+        let failed_id = receipt["id"].as_str().unwrap().to_owned();
+
+        // The review queue lists both records with their open findings.
+        app.action("op:action:list").unwrap();
+        execute(&mut app, &mut canvas);
+        let listing: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the listing is JSON");
+        assert_eq!(listing["count"], 2);
+        let (lines, _) =
+            operation_result_lines("post_save_verification", Some(&listing), "")
+                .expect("the listing renders");
+        assert!(
+            lines.iter().any(|line| line.contains("Records 2")),
+            "{lines:?}"
+        );
+
+        // Reviewing the failed record closes the finding without re-measuring.
+        app.action("op:action:review").unwrap();
+        *app.operation.field_mut("id").expect("the id field") = failed_id.clone();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:choice:status:reviewed").unwrap();
+        execute(&mut app, &mut canvas);
+        let reviewed: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the review is JSON");
+        assert_eq!(reviewed["reviewed"], true);
+        assert_eq!(reviewed["status"], "issues", "the review never rewrites the measurement");
+
+        // Re-verification re-runs the measurement and reopens the finding.
+        app.action("op:action:reverify").unwrap();
+        execute(&mut app, &mut canvas);
+        let reverified: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the reverify is JSON");
+        assert_eq!(reverified["reviewed"], false);
+        assert_eq!(reverified["status"], "issues");
+
+        // A saved knob turns the quality check off at runtime: the same lossy
+        // pair then verifies as passed with the check disabled.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"post_save_verification.check_quality":false}}"#,
+        )
+        .unwrap();
+        app.action("op:action:verify").unwrap();
+        execute(&mut app, &mut canvas);
+        let relaxed: OperationValue =
+            serde_json::from_str(&app.operation.result).expect("the relaxed receipt is JSON");
+        assert_eq!(relaxed["status"], "passed", "{relaxed}");
+        let quality = relaxed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "quality")
+            .expect("the quality check is reported");
+        assert_eq!(quality["status"], "disabled", "{quality}");
     }
 
     #[test]

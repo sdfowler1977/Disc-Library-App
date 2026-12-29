@@ -7829,6 +7829,9 @@ fn operation_defaults_inner(
     if name == "ab_compare" {
         validate_ab_compare_defaults(&values)?;
     }
+    if name == "post_save_verification" {
+        crate::post_save_verification::validate_defaults(&values)?;
+    }
     if name == "library_catalog" {
         reject_unknown_fields(
             &Value::Object(values.clone()),
@@ -8932,6 +8935,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     if let Some(prefix) = match name {
         "ad_breaks" => Some("ad_breaks."),
+        "post_save_verification" => Some("post_save_verification."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
@@ -10077,6 +10081,7 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::ad_breaks::operation(&x)
         }
+        "post_save_verification" => crate::post_save_verification::operation(&x),
         "render_delay" => {
             sync_memory_budget_settings()?;
             render_delay_operation(&x)

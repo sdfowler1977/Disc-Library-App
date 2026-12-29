@@ -562,6 +562,26 @@ pub fn convert_file_with_receipt(
     req: &ConvertRequest,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<ConvertExecutionReceipt> {
+    let receipt = convert_file_with_receipt_inner(req, progress)?;
+    // Post-save verification is read-only and best-effort: it measures the
+    // saved file against the source and never rewrites or deletes either.
+    let job = if req.tags.title.trim().is_empty() {
+        req.source
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("conversion")
+            .to_owned()
+    } else {
+        req.tags.title.trim().to_owned()
+    };
+    crate::post_save_verification::verify_after_save(&req.output, Some(&req.source), &job);
+    Ok(receipt)
+}
+
+fn convert_file_with_receipt_inner(
+    req: &ConvertRequest,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<ConvertExecutionReceipt> {
     if !req.source.is_file() {
         return Err(format!("Source file does not exist: {}", req.source.display()));
     }
