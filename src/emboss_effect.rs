@@ -1,10 +1,9 @@
-//! The directional relief, the picture effect Premiere calls "Emboss".
+//! Directional emboss and relief.
 //!
 //! A picture is read as a surface whose height is its luminance. A light
 //! stands at a chosen azimuth and casts that surface into relief: the slope
 //! of the height along the light decides how bright, or how dark, every
-//! point of the picture becomes. This is the same directional-relief effect
-//! Premiere calls "Emboss".
+//! point of the picture becomes.
 //!
 //! Six controls shape the relief. The angle is the azimuth of the light,
 //! measured clockwise from the top of the picture. The depth is the height
@@ -22,7 +21,11 @@
 //! The relief is computed on the CPU only, over as many cores as the host
 //! offers.
 
+use crate::color_scopes::Frame;
 use crate::disc::R;
+use crate::footage::{PrecisionFrame, PrecisionHeader, PrecisionVideoReader};
+use crate::memory_budget::DispatchLease;
+use disc_library::time_remap::YuvPicture;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -85,7 +88,7 @@ const DEFAULT_FIELDS: [&str; 11] = [
 pub struct Window {
     /// The tone the relief is centred on.
     pub mid: f64,
-    /// The distance from the centre of the window to either end.
+    /// The distance between the dark and bright ends.
     pub span: f64,
 }
 
@@ -100,6 +103,24 @@ impl Window {
         mid: 125.5,
         span: 219.0,
     };
+
+    fn for_depth(depth: u8, full_range: bool) -> Self {
+        if full_range && depth == 8 {
+            Self::FULL
+        } else if full_range {
+            let span = f64::from((1u32 << depth) - 1);
+            Self {
+                mid: span / 2.0,
+                span,
+            }
+        } else {
+            let scale = f64::from(1u32 << (depth - 8));
+            Self {
+                mid: Self::STUDIO.mid * scale,
+                span: Self::STUDIO.span * scale,
+            }
+        }
+    }
 }
 
 /// The controls that shape the relief.
@@ -231,16 +252,17 @@ impl Request {
             &points(&self.keyframes, |key| key.blend),
             time,
         );
-        settings.grayscale = hold(self.base.grayscale, &points(&self.keyframes, |key| key.grayscale), time);
+        settings.grayscale = hold(
+            self.base.grayscale,
+            &points(&self.keyframes, |key| key.grayscale),
+            time,
+        );
         settings
     }
 }
 
 /// The moments one control changes at, with the value it changes to.
-fn points<T: Copy>(
-    keyframes: &[Keyframe],
-    pick: impl Fn(&Keyframe) -> Option<T>,
-) -> Vec<(f64, T)> {
+fn points<T: Copy>(keyframes: &[Keyframe], pick: impl Fn(&Keyframe) -> Option<T>) -> Vec<(f64, T)> {
     let mut found: Vec<(f64, T)> = keyframes
         .iter()
         .filter_map(|key| pick(key).map(|value| (key.time, value)))
@@ -301,152 +323,205 @@ fn hold(base: bool, track: &[(f64, bool)], time: f64) -> bool {
     value
 }
 
-/// The relief the light casts over one luma plane.
-///
-/// The plane is read as a surface whose height is its tone. The slope of
-/// the surface along the light decides the tone of every point of the
-/// relief. The plane is measured across as many cores as the host offers.
-pub fn emboss_plane(
-    luma: &[u8],
+fn check_cancelled() -> R<()> {
+    if crate::net::operation_cancelled() {
+        return Err("Emboss cancelled".into());
+    }
+    Ok(())
+}
+
+fn reserve(bytes: u64) -> R<DispatchLease> {
+    check_cancelled()?;
+    let policy = crate::memory_budget::shared_system_policy();
+    crate::memory_budget::reserve_dispatch(&policy, bytes, None)
+        .map_err(|error| format!("Emboss memory budget ({bytes} bytes): {error}"))
+}
+
+fn buffer<T: Default + Clone>(len: usize) -> R<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate emboss buffer: {e}"))?;
+    values.resize(len, T::default());
+    Ok(values)
+}
+
+/// The caller accounts for the returned plane for as long as it is in use.
+/// The stencil reads the source directly, so workers need no private scanlines.
+fn emboss_plane<T>(
+    luma: &[T],
     width: usize,
     height: usize,
     settings: &Settings,
     window: Window,
     workers: usize,
-) -> Vec<u8> {
-    let count = width.saturating_mul(height);
-    let mut out = vec![0u8; count];
+) -> R<Vec<T>>
+where
+    T: Copy + Default + Into<f64> + TryFrom<u16> + Send + Sync,
+{
+    check_cancelled()?;
+    let count = width
+        .checked_mul(height)
+        .ok_or("Emboss plane size overflow")?;
     if count == 0 || luma.len() < count {
-        return out;
+        return Err("Invalid emboss plane geometry".into());
     }
+    let mut out = buffer(count)?;
     let (sine, cosine) = settings.angle.to_radians().sin_cos();
     let depth_gain = settings.depth / 100.0;
     let strength_gain = settings.strength / 100.0;
     let contrast_gain = 1.0 + settings.contrast / 100.0;
     let blend_gain = settings.blend / 100.0;
-    let cores = core_count(workers);
-    let band_rows = height.div_ceil(cores).max(1);
+    let cores = core_count(workers).min(core_count(0));
+    let band_rows = height.div_ceil(cores);
     let token = crate::net::operation_token();
-    let run = |band: usize, chunk: &mut [u8]| {
+    let run = |band: usize, chunk: &mut [T]| -> R<()> {
         let first = band * band_rows;
-        let mut above = vec![0.0f64; width];
-        let mut here = vec![0.0f64; width];
-        let mut below = vec![0.0f64; width];
         for (offset, row) in chunk.chunks_exact_mut(width).enumerate() {
+            if token
+                .as_ref()
+                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err("Emboss cancelled".into());
+            }
             let line = first + offset;
             let up = line.saturating_sub(1);
             let down = (line + 1).min(height - 1);
-            scale_row(&mut above, &luma[up * width..up * width + width], depth_gain, window);
-            scale_row(&mut here, &luma[line * width..line * width + width], depth_gain, window);
-            scale_row(&mut below, &luma[down * width..down * width + width], depth_gain, window);
-            if let Some(stop) = token.as_ref() {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-            }
-            for column in 0..width {
+            let surface = |x: usize, y: usize| {
+                let sample: f64 = luma[y * width + x].into();
+                let tone = ((sample - window.mid) / window.span + 0.5).clamp(0.0, 1.0);
+                0.5 + (tone - 0.5) * depth_gain
+            };
+            for (column, pixel) in row.iter_mut().enumerate() {
                 let left = column.saturating_sub(1);
                 let right = (column + 1).min(width - 1);
-                // The slope of the surface across the picture, and the slope
-                // of the surface down the picture. Both are measured across
-                // the three lines that meet at the point.
-                let slope_x = (above[right] + 2.0 * here[right] + below[right]
-                    - above[left]
-                    - 2.0 * here[left]
-                    - below[left])
+                let upper_left = surface(left, up);
+                let upper_right = surface(right, up);
+                let lower_left = surface(left, down);
+                let lower_right = surface(right, down);
+                let slope_x = (upper_right + 2.0 * surface(right, line) + lower_right
+                    - upper_left
+                    - 2.0 * surface(left, line)
+                    - lower_left)
                     / 4.0;
-                let slope_y = (below[left] + 2.0 * below[column] + below[right]
-                    - above[left]
-                    - 2.0 * above[column]
-                    - above[right])
+                let slope_y = (lower_left + 2.0 * surface(column, down) + lower_right
+                    - upper_left
+                    - 2.0 * surface(column, up)
+                    - upper_right)
                     / 4.0;
                 let slope = -slope_x * sine + slope_y * cosine;
-                let mut relief = 0.5 + strength_gain * slope;
-                relief = 0.5 + (relief - 0.5) * contrast_gain;
-                let relief = relief.clamp(0.0, 1.0);
+                let relief = 0.5 + strength_gain * slope;
+                let relief = (0.5 + (relief - 0.5) * contrast_gain).clamp(0.0, 1.0);
                 let cast = window.mid + window.span * (relief - 0.5);
-                let source = f64::from(luma[line * width + column]);
-                row[column] = (source + (cast - source) * blend_gain)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
+                let source: f64 = luma[line * width + column].into();
+                *pixel = T::try_from((source + (cast - source) * blend_gain).round() as u16)
+                    .map_err(|_| "Emboss sample exceeds its output depth")?;
             }
         }
+        Ok(())
     };
-    if band_rows >= height {
-        run(0, &mut out);
-    } else {
-        std::thread::scope(|scope| {
-            let mut bands = out.chunks_mut(band_rows * width).enumerate();
-            let caller = bands.next();
-            let job = &run;
-            for (index, band) in bands {
+    std::thread::scope(|scope| -> R<()> {
+        let (caller, rest) = out.split_at_mut(band_rows * width);
+        let mut jobs = Vec::new();
+        let job = &run;
+        for (index, band) in rest.chunks_mut(band_rows * width).enumerate() {
+            jobs.push(
                 std::thread::Builder::new()
-                    .spawn_scoped(scope, move || job(index, band))
-                    .expect("Cannot start emboss worker");
-            }
-            if let Some((index, band)) = caller {
-                job(index, band);
-            }
-        });
-    }
-    out
+                    .spawn_scoped(scope, move || job(index + 1, band))
+                    .map_err(|e| format!("Cannot start emboss worker: {e}"))?,
+            );
+        }
+        run(0, caller)?;
+        for job in jobs {
+            job.join().map_err(|_| "Emboss worker stopped")??;
+        }
+        Ok(())
+    })?;
+    check_cancelled()?;
+    Ok(out)
 }
 
-/// The height of one row of a picture, measured about the middle of the
-/// window and scaled by the depth of the surface.
-fn scale_row(row: &mut [f64], samples: &[u8], depth_gain: f64, window: Window) {
-    for (slot, sample) in row.iter_mut().zip(samples.iter()) {
-        let tone = ((f64::from(*sample) - window.mid) / window.span + 0.5).clamp(0.0, 1.0);
-        *slot = 0.5 + (tone - 0.5) * depth_gain;
+/// Still and video RGB samples share the same calculation. Alpha is never
+/// modified. Recomputing chroma from each original pixel saves two planes.
+enum Rgb<'a> {
+    Planes(&'a mut Frame),
+    Pixels(&'a mut [crate::video_filters::Sample16]),
+}
+
+impl Rgb<'_> {
+    fn pixel(&mut self, index: usize) -> [&mut u16; 3] {
+        match self {
+            Self::Planes(frame) => [
+                &mut frame.red[index],
+                &mut frame.green[index],
+                &mut frame.blue[index],
+            ],
+            Self::Pixels(samples) => {
+                let sample = &mut samples[index];
+                [&mut sample.r, &mut sample.g, &mut sample.b]
+            }
+        }
     }
 }
 
-/// The relief cast over one picture, in 8-bit RGB.
-///
-/// The picture is read as a surface whose height is its luma. The relief is
-/// cast over the luma and the colour of the source is carried through, so
-/// the relief changes the brightness of a picture without turning it grey.
-pub fn emboss_rgb(
-    rgb: &[u8],
+fn emboss_rgb(
+    mut rgb: Rgb<'_>,
     width: usize,
     height: usize,
+    depth: u8,
     settings: &Settings,
     workers: usize,
-) -> Vec<u8> {
-    let count = width.saturating_mul(height);
-    let mut out = vec![0u8; count.saturating_mul(3)];
-    if count == 0 || rgb.len() < count.saturating_mul(3) {
-        return out;
+) -> R<()> {
+    let count = width
+        .checked_mul(height)
+        .ok_or("Emboss picture size overflow")?;
+    let _planes = reserve(
+        (count as u64)
+            .checked_mul(4)
+            .ok_or("Emboss luma size overflow")?,
+    )?;
+    let mut luma = buffer::<u16>(count)?;
+    // The decoder expands byte samples by 257. Use their original grid for
+    // the established eight-bit result, and all sixteen bits for deep input.
+    let scale = if depth > 8 { 1 } else { 257 };
+    let window = Window::for_depth(if depth > 8 { 16 } else { 8 }, true);
+    let channels = |samples: [&mut u16; 3]| samples.map(|v| f64::from(*v / scale));
+    let brightness = |[r, g, b]: [f64; 3]| 0.299 * r + 0.587 * g + 0.114 * b;
+    for (i, sample) in luma.iter_mut().enumerate() {
+        if i % width == 0 {
+            check_cancelled()?;
+        }
+        *sample = brightness(channels(rgb.pixel(i))).round() as u16;
     }
-    let mut luma = vec![0u8; count];
-    let mut chroma_u = vec![0f64; count];
-    let mut chroma_v = vec![0f64; count];
-    for index in 0..count {
-        let red = f64::from(rgb[index * 3]);
-        let green = f64::from(rgb[index * 3 + 1]);
-        let blue = f64::from(rgb[index * 3 + 2]);
-        let y = 0.299 * red + 0.587 * green + 0.114 * blue;
-        luma[index] = y.round().clamp(0.0, 255.0) as u8;
-        chroma_u[index] = (blue - y) / 1.772;
-        chroma_v[index] = (red - y) / 1.402;
-    }
-    let cast = emboss_plane(&luma, width, height, settings, Window::FULL, workers);
-    for index in 0..count {
-        let y = f64::from(cast[index]);
-        let (red, green, blue) = if settings.grayscale {
-            (y, y, y)
+    let cast = emboss_plane(&luma, width, height, settings, window, workers)?;
+    for (i, &tone) in cast.iter().enumerate() {
+        if i % width == 0 {
+            check_cancelled()?;
+        }
+        let [r, g, b] = channels(rgb.pixel(i));
+        let y = brightness([r, g, b]);
+        let shade = f64::from(tone);
+        let result = if settings.grayscale {
+            [shade; 3]
+        } else if depth > 8 {
+            // Apply the exact luma change to every channel. This also keeps
+            // a zero blend bit-exact, including low chroma bits.
+            let delta = shade - f64::from(luma[i]);
+            [r + delta, g + delta, b + delta]
         } else {
-            (
-                y + 1.402 * chroma_v[index],
-                y - 0.344_136 * chroma_u[index] - 0.714_136 * chroma_v[index],
-                y + 1.772 * chroma_u[index],
-            )
+            let u = (b - y) / 1.772;
+            let v = (r - y) / 1.402;
+            [
+                shade + 1.402 * v,
+                shade - 0.344_136 * u - 0.714_136 * v,
+                shade + 1.772 * u,
+            ]
         };
-        out[index * 3] = red.round().clamp(0.0, 255.0) as u8;
-        out[index * 3 + 1] = green.round().clamp(0.0, 255.0) as u8;
-        out[index * 3 + 2] = blue.round().clamp(0.0, 255.0) as u8;
+        for (sample, value) in rgb.pixel(i).into_iter().zip(result) {
+            *sample = (value.round().clamp(0.0, window.span) as u16) * scale;
+        }
     }
-    out
+    check_cancelled()
 }
 
 /// What one emboss request asks for.
@@ -467,9 +542,7 @@ pub struct Options {
 
 /// Refuse a field the operation does not know.
 fn reject_unknown_fields(value: &Value, allowed: &[&str]) -> R<()> {
-    let map = value
-        .as_object()
-        .ok_or("The emboss takes a JSON object")?;
+    let map = value.as_object().ok_or("The emboss takes a JSON object")?;
     for key in map.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("emboss_effect: unknown field {key:?}").into());
@@ -528,9 +601,7 @@ fn keyframes(value: &Value) -> R<Vec<Keyframe>> {
             .ok_or("Each keyframe must be a moment of the clip")?;
         let time = match map.get("time") {
             Some(raw) => {
-                let time = raw
-                    .as_f64()
-                    .ok_or("The keyframe time must be a number")?;
+                let time = raw.as_f64().ok_or("The keyframe time must be a number")?;
                 if !time.is_finite() || time < 0.0 {
                     return Err("The keyframe time must be a moment of zero or more".into());
                 }
@@ -627,9 +698,8 @@ pub fn parse_options(x: &Value, require_paths: bool) -> R<Options> {
         blend: number(x, "blend", 0.0, 100.0)?.unwrap_or(DEFAULT_BLEND),
         grayscale: truth(x, "grayscale")?.unwrap_or(false),
     };
-    // The count of workers is taken as it stands. The work the relief has
-    // to do bounds how many of them are ever busy, so a count above the
-    // number of cores the host offers is honoured rather than refused.
+    // The worker request is an upper bound. The scheduler also accounts for
+    // the number of rows and the usable host cores.
     let workers = number(x, "workers", 0.0, f64::MAX)?.unwrap_or(0.0) as usize;
     let bitrate_kbps = number(x, "bitrate_kbps", 1.0, u32::MAX as f64)?.unwrap_or(6000.0) as u32;
     Ok(Options {
@@ -671,22 +741,9 @@ pub fn validate_defaults(x: &Value) -> R<()> {
     Ok(())
 }
 
-/// Whether the file names a picture rather than a clip.
-fn is_still_source(path: &Path) -> bool {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        None => true,
-        Some(ext) => matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "ppm" | "png" | "bmp" | "jpg" | "jpeg"
-        ),
-    }
-}
-
 /// The number of cores the relief may use.
 ///
-/// A request that names a count is honoured as it stands, even when it
-/// asks for more cores than the host offers. A request that names none
-/// takes every core the host offers.
+/// Zero requests all usable cores.
 fn core_count(workers: usize) -> usize {
     if workers == 0 {
         std::thread::available_parallelism().map_or(1, |count| count.get())
@@ -706,6 +763,7 @@ struct Engine {
     frame: u64,
     cast: u64,
     spared: u64,
+    planes: Option<DispatchLease>,
 }
 
 impl Engine {
@@ -717,6 +775,7 @@ impl Engine {
             frame: 0,
             cast: 0,
             spared: 0,
+            planes: None,
         }
     }
 
@@ -729,37 +788,118 @@ impl Engine {
         self.frame as f64 * f64::from(denominator) / f64::from(numerator)
     }
 
-    /// The relief carried over one picture.
-    fn cast(&mut self, luma: &[u8], cb: &[u8], cr: &[u8], width: usize, height: usize) -> R<(
-        Vec<u8>,
-        Vec<u8>,
-        Vec<u8>,
-    )> {
-        let moment = self.moment();
-        let settings = match self.request.at(moment) {
-            Some(settings) => settings,
-            None => {
-                self.frame += 1;
-                self.spared += 1;
-                return Ok((luma.to_vec(), cb.to_vec(), cr.to_vec()));
-            }
-        };
-        let cast = emboss_plane(
-            luma,
-            width,
-            height,
-            &settings,
-            Window::STUDIO,
-            self.workers,
-        );
-        let (chroma_u, chroma_v) = if settings.grayscale {
-            (vec![128u8; cb.len()], vec![128u8; cr.len()])
-        } else {
-            (cb.to_vec(), cr.to_vec())
-        };
+    fn finish_frame(&mut self, cast: bool) -> R<()> {
+        check_cancelled()?;
         self.frame += 1;
-        self.cast += 1;
-        Ok((cast, chroma_u, chroma_v))
+        if cast {
+            self.cast += 1;
+        } else {
+            self.spared += 1;
+        }
+        Ok(())
+    }
+
+    /// Keep the output planes charged until the pipeline consumes them.
+    fn cast<T>(
+        &mut self,
+        luma: &[T],
+        cb: &[T],
+        cr: &[T],
+        width: usize,
+        height: usize,
+        window: Window,
+        neutral: T,
+    ) -> R<(Vec<T>, Vec<T>, Vec<T>)>
+    where
+        T: Copy + Default + Into<f64> + TryFrom<u16> + Send + Sync,
+    {
+        check_cancelled()?;
+        let bytes = luma
+            .len()
+            .checked_add(cb.len())
+            .and_then(|n| n.checked_add(cr.len()))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<T>()))
+            .ok_or("Emboss frame size overflow")?;
+        match &mut self.planes {
+            Some(lease) => {
+                lease.resize(&crate::memory_budget::shared_system_policy(), bytes as u64)?
+            }
+            None => self.planes = Some(reserve(bytes as u64)?),
+        }
+        let settings = self.request.at(self.moment());
+        let copy = |source: &[T], grey: bool| -> R<Vec<T>> {
+            let mut out = buffer(source.len())?;
+            if grey {
+                out.fill(neutral);
+            } else {
+                out.copy_from_slice(source);
+            }
+            Ok(out)
+        };
+        let cast = match settings {
+            Some(settings) => emboss_plane(luma, width, height, &settings, window, self.workers)?,
+            None => copy(luma, false)?,
+        };
+        let grey = settings.is_some_and(|s| s.grayscale);
+        let planes = (cast, copy(cb, grey)?, copy(cr, grey)?);
+        self.finish_frame(settings.is_some())?;
+        Ok(planes)
+    }
+}
+
+impl crate::picture::ClipPainter for Engine {
+    fn radius(&self) -> usize {
+        0
+    }
+
+    fn paint_yuv(&mut self, source: &YuvPicture) -> R<Option<YuvPicture>> {
+        let depth = source.bit_depth();
+        let (y, cb, cr) = self.cast(
+            source.y(),
+            source.cb(),
+            source.cr(),
+            source.width() as usize,
+            source.height() as usize,
+            Window::for_depth(depth, source.color().full_range),
+            1 << (depth - 1),
+        )?;
+        YuvPicture::new(
+            source.width(),
+            source.height(),
+            depth,
+            source.chroma(),
+            source.color(),
+            y,
+            cb,
+            cr,
+            None,
+        )
+        .map(Some)
+        .map_err(|e| e.to_string())
+    }
+
+    fn paint(
+        &mut self,
+        pixels: &mut [crate::video_filters::Sample16],
+        _before: &[&[crate::video_filters::Sample16]],
+        _after: &[&[crate::video_filters::Sample16]],
+        width: usize,
+        height: usize,
+        _index: usize,
+    ) -> R<()> {
+        check_cancelled()?;
+        let settings = self.request.at(self.moment());
+        if let Some(settings) = settings {
+            emboss_rgb(
+                Rgb::Pixels(pixels),
+                width,
+                height,
+                16,
+                &settings,
+                self.workers,
+            )?;
+        }
+        self.finish_frame(settings.is_some())
     }
 }
 
@@ -773,37 +913,218 @@ pub fn operation(x: &Value) -> R<Value> {
     run(&options)
 }
 
-/// The relief over one clip.
+/// Inspect the coded depth before entering the byte-only delivery pipeline.
+/// MPEG-2 in Matroska is handled by that pipeline's own demuxer.
+fn precision_header(source: &Path) -> R<Option<PrecisionHeader>> {
+    use crate::media_pipeline::source::{self, SourceKind};
+    check_cancelled()?;
+    let kind = source::detect(source)?;
+    if !matches!(
+        kind,
+        SourceKind::Mp4 | SourceKind::Matroska | SourceKind::Avi
+    ) {
+        return Ok(None);
+    }
+    let header = if kind == SourceKind::Mp4 {
+        let policy = crate::memory_budget::shared_system_policy();
+        let tracks =
+            crate::media_pipeline::mp4::read_tracks_budgeted(source, policy.mode.is_yolo())?;
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .ok_or("Missing video track")?;
+        if matches!(video.codec.as_str(), "jpeg" | "mjpg") {
+            return Ok(None);
+        }
+        crate::footage::mp4_precision_header(source, &tracks)
+    } else {
+        crate::footage::probe_precision_header(source)
+    };
+    match header {
+        Ok(h) if h.bit_depth > 8 || h.has_alpha || h.color.is_hdr() => Ok(Some(h)),
+        Ok(_) => Ok(None),
+        Err(_)
+            if kind == SourceKind::Matroska
+                && source::probe(source)?.video == source::VIDEO_MPEG2 =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The reader keeps two cached frames alongside its current decode, RGB
+/// conversion, packing and codec reference pictures. Charge the coded group
+/// separately since its size depends on the actual distances between keys.
+fn precision_reader(
+    source: &Path,
+    h: &PrecisionHeader,
+) -> R<(PrecisionVideoReader, DispatchLease)> {
+    let bytes = h
+        .width
+        .checked_mul(h.height)
+        .and_then(|n| n.checked_mul(8 * 8))
+        .and_then(|n| n.checked_add(h.frame_count.checked_mul(128)?))
+        .ok_or("Emboss video working size overflow")?;
+    let mut lease = reserve(bytes as u64)?;
+    let reader = PrecisionVideoReader::open(source, 2)?;
+    let opened = reader.header();
+    if (h.width, h.height, h.frame_count, h.bit_depth)
+        != (
+            opened.width,
+            opened.height,
+            opened.frame_count,
+            opened.bit_depth,
+        )
+    {
+        return Err("The video changed while opening it".into());
+    }
+    lease.reserve_more_host(
+        &crate::memory_budget::shared_system_policy(),
+        reader.decode_group_bytes()?,
+    )?;
+    Ok((reader, lease))
+}
+
+fn run_precision_clip(options: &Options, header: PrecisionHeader) -> R<Value> {
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let container = match options
+        .output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Emboss video output must be an MOV, MKV or MP4 file".into()),
+    };
+    let (reader, _video) = precision_reader(&options.source, &header)?;
+    let kind = detect(&options.source)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let compressed_bytes = header
+        .audio_track_compressed_bytes
+        .iter()
+        .try_fold(0u64, |sum, &bytes| sum.checked_add(bytes))
+        .ok_or("Emboss audio size overflow")?;
+    let mut audio = reserve(compressed_bytes)?;
+    let tracks = match kind {
+        _ if container == "mkv" => None,
+        SourceKind::Mp4 => crate::footage::mp4_compressed_audio(&options.source)?,
+        SourceKind::Matroska => crate::legacy_footage::matroska_compressed_audio(&options.source)?,
+        _ => None,
+    };
+    if tracks.as_ref().is_none_or(Vec::is_empty) {
+        let peak = header
+            .audio_track_decode_peak_bytes
+            .iter()
+            .try_fold(header.estimated_audio_bytes, |sum, &bytes| {
+                sum.checked_add(bytes)
+            })
+            .ok_or("Emboss audio decode size overflow")?;
+        audio.resize(&policy, peak)?;
+    }
+    let chapters = if kind == SourceKind::Mp4 && container != "mkv" {
+        crate::media_pipeline::mp4::read_chapters(&options.source)?
+    } else {
+        Vec::new()
+    };
+    let mut engine = Engine::new(options.request.clone(), header.fps, options.workers);
+    check_cancelled()?;
+    let result = crate::picture::high_depth_video(
+        reader,
+        &options.output,
+        container,
+        options.bitrate_kbps,
+        &policy,
+        tracks.as_deref(),
+        &chapters,
+        "Emboss",
+        &mut engine,
+    )?;
+    Ok(clip_receipt(options, &engine, result))
+}
+
+/// Keep the stage on the destination filesystem. The only operation that
+/// binds the requested filename is a no-replace publication of a whole file.
+struct OutputStage(PathBuf);
+
+impl OutputStage {
+    fn open(output: &Path, suffix: &str) -> R<(Self, std::fs::File)> {
+        let (path, file) = crate::media_pipeline::mp4::open_unique_scratch_file(output, suffix)?;
+        Ok((Self(path), file))
+    }
+
+    fn publish(self, output: &Path) -> R<()> {
+        check_cancelled()?;
+        crate::queue::publish(&self.0, output)
+    }
+}
+
+impl Drop for OutputStage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn run_clip(options: &Options) -> R<Value> {
+    use crate::media_pipeline::{
+        self,
+        h264::{H264EncoderConfig, RealH264Encoder},
+    };
     let source = &options.source;
     let output = &options.output;
-    if !source.exists() {
-        return Err(format!("The source {} is not there", source.display()).into());
-    }
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(format!("The folder {} is not there", parent.display()).into());
-        }
+    if let Some(header) = precision_header(source)? {
+        return run_precision_clip(options, header);
     }
     let probe = crate::media_pipeline::probe(source)?;
     if probe.size.0 < 16 || probe.size.1 < 16 {
         return Err("The source carries no picture".into());
     }
     let frame_rate = if probe.fps.0 == 0 { (25, 1) } else { probe.fps };
+    let config = H264EncoderConfig::new(
+        probe.size.0 as usize,
+        probe.size.1 as usize,
+        media_pipeline::frame_rate(frame_rate),
+        options.bitrate_kbps,
+    );
+    let topology = media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+    let encoder = RealH264Encoder::streaming_working_bytes(&config, &topology)?;
+    // Match the video preview decoder's 64-pixel blocks for references,
+    // prediction and block metadata, plus the streaming input buffer.
+    let blocks = u64::from(probe.size.0).div_ceil(64) * u64::from(probe.size.1).div_ceil(64);
+    let bytes = blocks
+        .checked_mul(64 * 64 * 128)
+        .and_then(|n| n.checked_add(4 << 20))
+        .and_then(|n| n.checked_add(encoder))
+        .ok_or("Emboss video working size overflow")?;
+    let _video = reserve(bytes)?;
+    let suffix = if output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+    {
+        "mov"
+    } else {
+        "mp4"
+    };
+    let (stage, file) = OutputStage::open(output, suffix)?;
+    drop(file);
     let engine = std::rc::Rc::new(std::cell::RefCell::new(Engine::new(
         options.request.clone(),
         frame_rate,
         options.workers,
     )));
     let driven = std::rc::Rc::clone(&engine);
-    let hook: crate::media_pipeline::PictureHook =
-        Box::new(move |luma, cb, cr, width, height| {
-            driven.borrow_mut().cast(luma, cb, cr, width, height)
-        });
-    let mut progress = |_fraction: f32| Ok(());
+    let hook: crate::media_pipeline::PictureHook = Box::new(move |luma, cb, cr, width, height| {
+        driven
+            .borrow_mut()
+            .cast(luma, cb, cr, width, height, Window::STUDIO, 128)
+    });
+    let mut progress = |_fraction: f32| check_cancelled();
     let mut request = crate::media_pipeline::EncodeRequest {
         source,
-        output,
+        output: &stage.0,
         height: 0,
         bitrate_kbps: options.bitrate_kbps,
         tags: crate::media_pipeline::MediaTags::default(),
@@ -825,91 +1146,154 @@ fn run_clip(options: &Options) -> R<Value> {
     };
     crate::media_pipeline::transcode(&mut request)?;
     let engine = engine.borrow();
-    let frames = engine.cast + engine.spared;
+    if engine.frame == 0 {
+        return Err("No emboss frames were processed".into());
+    }
+    stage.publish(output)?;
+    Ok(clip_receipt(
+        options,
+        &engine,
+        json!({
+            "width": probe.size.0, "height": probe.size.1, "bit_depth": 8,
+        }),
+    ))
+}
+
+fn clip_receipt(options: &Options, engine: &Engine, mut result: Value) -> Value {
+    let frames = engine.frame;
     let summary = format!(
         "Relief cast over {} picture{}  ·  {}x{}  ·  {} cast, {} spared",
         frames,
         if frames == 1 { "" } else { "s" },
-        probe.size.0,
-        probe.size.1,
+        result["width"],
+        result["height"],
         engine.cast,
         engine.spared
     );
-    Ok(json!({
-        "operation": OPERATION,
-        "source": source.display().to_string(),
-        "output": output.display().to_string(),
-        "format": "video",
-        "width": probe.size.0,
-        "height": probe.size.1,
-        "frames": frames,
-        "cast_frames": engine.cast,
-        "spared_frames": engine.spared,
-        "frame_rate": format!("{}:{}", frame_rate.0, frame_rate.1),
-        "settings": options.request.base.to_json(),
-        "keyframes": options.request.keyframes.len(),
-        "time_range": options.request.time_range.map(|range| json!({
-            "start": range.start,
-            "end": range.end,
-        })),
-        "summary": summary,
-    }))
+    result["operation"] = json!(OPERATION);
+    result["source"] = json!(options.source);
+    result["output"] = json!(options.output);
+    result["format"] = json!("video");
+    result["frames"] = json!(frames);
+    result["cast_frames"] = json!(engine.cast);
+    result["spared_frames"] = json!(engine.spared);
+    result["frame_rate"] = json!(format!("{}:{}", engine.frame_rate.0, engine.frame_rate.1));
+    result["settings"] = options.request.base.to_json();
+    result["keyframes"] = json!(options.request.keyframes.len());
+    result["time_range"] = json!(options.request.time_range.map(|range| json!({
+        "start": range.start, "end": range.end,
+    })));
+    result["summary"] = json!(summary);
+    result
 }
 
-/// The relief over one picture.
+/// Reserve the file before reading it and the decoded planes before expansion.
+/// The decoder charges its own codec workspace. The plane lease survives the
+/// decoder and covers the full lifetime of the picture, including preview.
+fn read_still(source: &Path) -> R<(Frame, DispatchLease)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(source)
+        .map_err(|e| format!("Cannot open {}: {e}", source.display()))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let _input = reserve(len)?;
+    let mut bytes = buffer::<u8>(usize::try_from(len).map_err(|_| "Picture file too large")?)?;
+    for chunk in bytes.chunks_mut(1024 * 1024) {
+        check_cancelled()?;
+        file.read_exact(chunk)
+            .map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
+    }
+    let (bytes, pixels, scratch) =
+        if bytes.starts_with(b"\x89PNG") || bytes.starts_with(&[0xff, 0xd8]) {
+            let image = disc_library::cover_art::CoverArt::from_bytes(bytes)?;
+            let (w, h, _) = image.dimensions();
+            let pixels = u64::from(w) * u64::from(h);
+            if pixels == 0 {
+                return Err("Invalid emboss picture header".into());
+            }
+            // The decoder gathers compressed chunks before inflation. JPEG
+            // also holds three byte planes while lifting the samples.
+            let scratch = if image.data.starts_with(b"\x89PNG") {
+                len.checked_mul(2).ok_or("PNG chunk size overflow")?
+            } else {
+                pixels.checked_mul(3).ok_or("JPEG plane size overflow")?
+            };
+            (image.data, pixels, scratch)
+        } else {
+            // A P6 pixel occupies at least three bytes. Packed bitmaps can
+            // contain up to eight pixels per byte, so use their declared size.
+            let pixels = if bytes.starts_with(b"BM") && bytes.len() >= 26 {
+                if bytes[14..18] == 12u32.to_le_bytes() {
+                    let width = u16::from_le_bytes([bytes[18], bytes[19]]);
+                    let height = u16::from_le_bytes([bytes[20], bytes[21]]);
+                    u64::from(width) * u64::from(height)
+                } else {
+                    let width = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
+                    let height = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
+                    u64::from(width) * u64::from(height.unsigned_abs())
+                }
+            } else {
+                len / 3
+            };
+            (
+                bytes,
+                pixels,
+                pixels.checked_mul(3).ok_or("Picture plane size overflow")?,
+            )
+        };
+    let mut lease = reserve(pixels.checked_mul(8).ok_or("Picture dimensions overflow")?)?;
+    let _scratch = reserve(scratch)?;
+    let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+    let used = crate::color_scopes::frame_resident_bytes(&frame);
+    if used > lease.host_bytes() {
+        return Err("Decoded picture exceeds the declared geometry".into());
+    }
+    lease.release_host(lease.host_bytes() - used);
+    check_cancelled()?;
+    Ok((frame, lease))
+}
+
+fn apply_picture(frame: &mut Frame, settings: &Settings, workers: usize) -> R<()> {
+    let (width, height, depth) = (frame.width, frame.height, frame.depth);
+    emboss_rgb(Rgb::Planes(frame), width, height, depth, settings, workers)
+}
+
 fn run_picture(options: &Options) -> R<Value> {
+    use std::io::Write;
     let source = &options.source;
     let output = &options.output;
-    if !source.exists() {
-        return Err(format!("The source {} is not there", source.display()).into());
-    }
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            return Err(format!("The folder {} is not there", parent.display()).into());
-        }
-    }
-    let bytes = std::fs::read(source)
-        .map_err(|error| format!("The source {} could not be read: {error}", source.display()))?;
-    let (frame, _format) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
-    let width = frame.width;
-    let height = frame.height;
-    let (red, green, blue) = frame.to_eight_bit();
-    let count = width.checked_mul(height).ok_or("Picture dimensions overflow")?;
-    let mut rgb = Vec::with_capacity(count.saturating_mul(3));
-    for index in 0..count {
-        rgb.push(red[index]);
-        rgb.push(green[index]);
-        rgb.push(blue[index]);
-    }
-    let cast = emboss_rgb(&rgb, width, height, &options.request.base, options.workers);
-    let extension = output
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase());
-    let written = match extension.as_deref() {
-        Some("png") => {
-            let mut rgba = Vec::with_capacity(count.saturating_mul(4));
-            for index in 0..count {
-                rgba.push(cast[index * 3]);
-                rgba.push(cast[index * 3 + 1]);
-                rgba.push(cast[index * 3 + 2]);
-                rgba.push(match frame.alpha.as_ref() {
-                    Some(alpha) => (alpha[index] >> 8) as u8,
-                    None => 255,
-                });
-            }
-            crate::color_scopes::encode_rgba8_png(width as u32, height as u32, &rgba)?
-        }
-        Some("ppm") => {
-            let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-            ppm.extend_from_slice(&cast);
-            ppm
-        }
-        _ => {
-            return Err("The emboss picture output must be a PNG or PPM file".into());
-        }
+    let png = match output.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("png") => true,
+        Some(ext) if ext.eq_ignore_ascii_case("ppm") => false,
+        _ => return Err("The emboss picture output must be a PNG or PPM file".into()),
     };
-    write_new(output, &written)?;
+    let (mut frame, _frame_lease) = read_still(source)?;
+    let (width, height) = (frame.width, frame.height);
+    apply_picture(&mut frame, &options.request.base, options.workers)?;
+    // PPM needs at most six bytes per pixel including byte-plane conversion.
+    // PNG also holds filtered rows, compressed data, a dictionary and chunks.
+    let pixels = frame.red.len() as u64;
+    let workspace = if png {
+        crate::color_scopes::frame_resident_bytes(&frame)
+            .checked_mul(6)
+            .and_then(|n| n.checked_add(8192 * std::mem::size_of::<usize>() as u64 + 512))
+    } else {
+        pixels.checked_mul(6).and_then(|n| n.checked_add(64))
+    };
+    let _encoding = reserve(workspace.ok_or("Emboss encoder size overflow")?)?;
+    let bytes = if png {
+        crate::color_scopes::media::encode_png(&frame)?
+    } else {
+        crate::color_scopes::media::encode_ppm(&frame)?
+    };
+    check_cancelled()?;
+    let (stage, mut file) = OutputStage::open(output, "picture")?;
+    for chunk in bytes.chunks(1024 * 1024) {
+        check_cancelled()?;
+        file.write_all(chunk).map_err(|e| e.to_string())?;
+    }
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    stage.publish(output)?;
     let summary = format!(
         "Relief cast over one picture  ·  {width}x{height}  ·  {}",
         if options.request.base.grayscale {
@@ -928,7 +1312,8 @@ fn run_picture(options: &Options) -> R<Value> {
         "frames": 1,
         "cast_frames": 1,
         "spared_frames": 0,
-        "alpha": frame.alpha.is_some(),
+        "alpha": png && frame.alpha.is_some(),
+        "bit_depth": if frame.depth > 8 { 16 } else { 8 },
         "settings": options.request.base.to_json(),
         "keyframes": options.request.keyframes.len(),
         "time_range": options.request.time_range.map(|range| json!({
@@ -954,64 +1339,111 @@ pub struct Preview {
     pub(crate) _lease: crate::memory_budget::DispatchLease,
 }
 
-/// Screen the first frame of a source and return the picture before the
-/// relief and the picture the relief is cast over.
-///
-/// The two pictures are the native before-and-after of the operation panel:
-/// the source on one side, the relief on the other. The source is read the
-/// way it is written, so the alpha of the source is carried into the
-/// preview.
-pub fn preview(request: &Value) -> R<Preview> {
-    let options = parse_options(request, false)?;
-    if options.source.as_os_str().is_empty() {
-        return Err("The emboss preview needs a source picture".into());
-    }
-    let policy = crate::memory_budget::shared_system_policy();
-    let decoded = crate::color_scopes::read_source(
-        &options.source,
-        crate::color_scopes::VideoSelection::Default,
-        true,
+fn preview_samples(frame: &Frame) -> R<Vec<u8>> {
+    let count = frame.red.len();
+    let _display = reserve(
+        (count as u64)
+            .checked_mul(3)
+            .ok_or("Preview size overflow")?,
     )?;
-    let width = decoded.frame.width;
-    let height = decoded.frame.height;
-    let count = width
-        .checked_mul(height)
-        .ok_or("Picture dimensions overflow")?;
-    let (red, green, blue) = decoded.frame.display_rgb();
-    if red.len() != count || green.len() != count || blue.len() != count {
+    let (red, green, blue) = frame.display_rgb();
+    let mut rgba = buffer(count.checked_mul(4).ok_or("Preview size overflow")?)?;
+    for (i, pixel) in rgba.chunks_exact_mut(4).enumerate() {
+        if i % frame.width == 0 {
+            check_cancelled()?;
+        }
+        let alpha = frame
+            .alpha
+            .as_ref()
+            .map_or(255, |a| ((u32::from(a[i]) + 128) / 257) as u8);
+        pixel.copy_from_slice(&[red[i], green[i], blue[i], alpha]);
+    }
+    Ok(rgba)
+}
+
+fn preview_picture(
+    picture: &disc_library::time_remap::Picture,
+    header: &PrecisionHeader,
+) -> R<Frame> {
+    if picture.width() as usize != header.width || picture.height() as usize != header.height {
         return Err("Preview plane geometry mismatch".into());
     }
-    let alpha: Vec<u8> = match decoded.frame.alpha.as_ref() {
-        Some(plane) => plane.iter().map(|sample| (sample >> 8) as u8).collect(),
-        None => vec![255u8; count],
+    let mut frame = Frame::new(header.width, header.height)?;
+    frame.primaries = Some(header.color.primaries);
+    frame.transfer = Some(header.color.transfer_characteristics);
+    frame.matrix = Some(header.color.matrix_coefficients);
+    for (i, p) in picture.pixels().iter().enumerate() {
+        frame.red[i] = p.r;
+        frame.green[i] = p.g;
+        frame.blue[i] = p.b;
+    }
+    if let Some(alpha) = picture.alpha() {
+        let mut plane = buffer(alpha.len())?;
+        plane.copy_from_slice(alpha);
+        frame.alpha = Some(plane);
+    }
+    Ok(frame)
+}
+
+/// Apply the relief at source depth. Only the final canvas copies are
+/// converted to display bytes. Their lease travels with them to the panel.
+pub fn preview(request: &Value) -> R<Preview> {
+    use crate::picture::ClipPainter;
+    let options = parse_options(request, false)?;
+    let source = &options.source;
+    if source.as_os_str().is_empty() {
+        return Err("The emboss preview needs a source picture".into());
+    }
+    check_cancelled()?;
+    let still = crate::color_scopes::still_source(source)?;
+    let mut planar = None;
+    let (mut frame, _decoded) = if still {
+        read_still(source)?
+    } else if let Some(header) = precision_header(source)? {
+        let (mut reader, lease) = precision_reader(source, &header)?;
+        let frame = match reader.load_frame(0)? {
+            PrecisionFrame::Rgb16(pic) => preview_picture(&pic, &header)?,
+            PrecisionFrame::Yuv(yuv) => {
+                let frame = preview_picture(&yuv.to_picture16(), &header)?;
+                planar = Some((yuv, header));
+                frame
+            }
+        };
+        (frame, lease)
+    } else {
+        let probe = crate::media_pipeline::probe(source)?;
+        let pixels = u64::from(probe.size.0) * u64::from(probe.size.1);
+        let lease = reserve(pixels.checked_mul(8).ok_or("Preview size overflow")?)?;
+        let decoded = crate::color_scopes::read_source(
+            source,
+            crate::color_scopes::VideoSelection::Default,
+            true,
+        )?;
+        if crate::color_scopes::frame_resident_bytes(&decoded.frame) > lease.host_bytes() {
+            return Err("Preview exceeds the declared video geometry".into());
+        }
+        (decoded.frame, lease)
     };
-    let mut rgb = Vec::with_capacity(count.saturating_mul(3));
-    for index in 0..count {
-        rgb.push(red[index]);
-        rgb.push(green[index]);
-        rgb.push(blue[index]);
+    let (width, height) = (frame.width, frame.height);
+    let lease = reserve(
+        (frame.red.len() as u64)
+            .checked_mul(8)
+            .ok_or("Preview size overflow")?,
+    )?;
+    let before = preview_samples(&frame)?;
+    if let Some((yuv, header)) = planar {
+        let mut engine = Engine::new(options.request, header.fps, options.workers);
+        let cast = engine
+            .paint_yuv(&yuv)?
+            .ok_or("Missing emboss preview frame")?;
+        frame = preview_picture(&cast.to_picture16(), &header)?;
+    } else if still {
+        apply_picture(&mut frame, &options.request.base, options.workers)?;
+    } else if let Some(settings) = options.request.at(0.0) {
+        apply_picture(&mut frame, &settings, options.workers)?;
     }
-    let cast = emboss_rgb(
-        &rgb,
-        width,
-        height,
-        &options.request.base,
-        options.workers,
-    );
-    let bytes = (count as u64).saturating_mul(8);
-    let lease = crate::memory_budget::reserve_dispatch(&policy, bytes, None)
-        .map_err(|error| format!("Emboss preview ({bytes} bytes): {error}"))?;
-    let mut before = Vec::with_capacity(count.saturating_mul(4));
-    let mut after = Vec::with_capacity(count.saturating_mul(4));
-    for index in 0..count {
-        before.extend_from_slice(&[red[index], green[index], blue[index], alpha[index]]);
-        after.extend_from_slice(&[
-            cast[index * 3],
-            cast[index * 3 + 1],
-            cast[index * 3 + 2],
-            alpha[index],
-        ]);
-    }
+    let after = preview_samples(&frame)?;
+    check_cancelled()?;
     Ok(Preview {
         width,
         height,
@@ -1021,23 +1453,16 @@ pub fn preview(request: &Value) -> R<Preview> {
     })
 }
 
-/// Write a file that is not there yet.
-///
-/// The file is created new, so an existing file is never written over.
-fn write_new(path: &Path, bytes: &[u8]) -> R<()> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("The output {} could not be created: {error}", path.display()))?;
-    file.write_all(bytes)
-        .map_err(|error| format!("The output {} could not be written: {error}", path.display()))
-}
-
 /// Run the operation.
 fn run(options: &Options) -> R<Value> {
-    if is_still_source(&options.source) {
+    check_cancelled()?;
+    if options.output.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!(
+            "The output {} already exists",
+            options.output.display()
+        ));
+    }
+    if crate::color_scopes::still_source(&options.source)? {
         run_picture(options)
     } else {
         run_clip(options)
@@ -1047,6 +1472,252 @@ fn run(options: &Options) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn work_dir(tag: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!(
+                "emboss-{tag}-{}-{}",
+                std::process::id(),
+                stamp.as_nanos()
+            ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn still_and_preview_reserve_before_input_and_expansion() {
+        use crate::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+        let dir = work_dir("budget");
+        let source = dir.join("input.ppm");
+        let output = dir.join("relief.ppm");
+        let mut bytes = b"P6\n64 64\n255\n".to_vec();
+        bytes.extend_from_slice(&[40, 99, 152].repeat(4096));
+        std::fs::write(&source, &bytes).unwrap();
+        let request = json!({"source":source, "output":output});
+        // The second limit admits the file, but not its decoded planes.
+        for limit in [1, bytes.len() as u64 + 4096] {
+            let _config = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(limit),
+                reserve: None,
+            });
+            assert!(operation(&request).unwrap_err().contains("memory budget"));
+            assert!(preview(&request).err().unwrap().contains("memory budget"));
+            assert!(!output.exists());
+        }
+        let _config = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1),
+            reserve: None,
+        });
+        operation(&request).unwrap();
+        let rendered = preview(&request).unwrap();
+        assert_eq!(rendered._lease.host_bytes(), 64 * 64 * 8);
+        assert!(output.exists());
+    }
+
+    #[test]
+    fn cancellation_neither_counts_a_frame_nor_publishes_pixels() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let dir = work_dir("cancel");
+        let source = dir.join("input.ppm");
+        let output = dir.join("result.png");
+        std::fs::write(
+            &source,
+            [b"P6\n16 16\n255\n".as_slice(), &[80; 16 * 16 * 3]].concat(),
+        )
+        .unwrap();
+        let request = json!({"source":source, "output":output});
+        let mut engine = Engine::new(parse_options(&request, true).unwrap().request, (25, 1), 4);
+        crate::net::with_operation_token(&Arc::new(AtomicBool::new(true)), || {
+            let y = [100u8; 256];
+            let cb = [90u8; 64];
+            assert!(emboss_plane(&y, 16, 16, &Settings::default(), Window::FULL, 4).is_err());
+            assert!(engine
+                .cast(&y, &cb, &cb, 16, 16, Window::STUDIO, 128)
+                .is_err());
+            engine.request.time_range = Some(TimeRange {
+                start: 1.0,
+                end: 2.0,
+            });
+            assert!(engine
+                .cast(&y, &cb, &cb, 16, 16, Window::STUDIO, 128)
+                .is_err());
+            assert_eq!((engine.frame, engine.cast, engine.spared), (0, 0, 0));
+            assert!(operation(&request).unwrap_err().contains("cancel"));
+            assert!(preview(&request).err().unwrap().contains("cancel"));
+        });
+        assert!(!output.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        operation(&request).unwrap();
+        assert!(output.exists());
+    }
+
+    fn cancel_staged_movie(source: &Path) {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let dir = source.parent().unwrap();
+        let output = dir.join("result.mov");
+        let token = Arc::new(AtomicBool::new(false));
+        let request = json!({"source":source,"output":output,"workers":2});
+        let result = std::thread::scope(|scope| {
+            let job =
+                scope.spawn(|| crate::net::with_operation_token(&token, || operation(&request)));
+            while !job.is_finished() {
+                if std::fs::read_dir(dir).unwrap().count() > 1 {
+                    token.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            job.join().unwrap()
+        });
+        assert!(result.unwrap_err().contains("cancel"));
+        assert!(!output.exists());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn cancellation_during_movie_encoding_discards_the_stage() {
+        use crate::media_pipeline::mp4::Mp4Writer;
+        let source = work_dir("movie-cancel").join("movie.mov");
+        let mut writer =
+            Mp4Writer::create(&source, 256, 256, 25, &Default::default(), &[]).unwrap();
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        writer.set_video_sample_depth(64);
+        let frame = [0xff, 0xff, 0x55, 0xab, 0x12, 0x12, 0x34, 0x51].repeat(256 * 256);
+        for _ in 0..8 {
+            writer.write_video_sample(&frame, true).unwrap();
+        }
+        writer.finish().unwrap();
+        cancel_staged_movie(&source);
+    }
+
+    fn byte_movie() -> PathBuf {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let source = work_dir("byte-cancel").join("movie.m2v");
+        let movie = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 12,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 100,
+        });
+        std::fs::write(&source, movie).unwrap();
+        source
+    }
+
+    #[test]
+    fn cancellation_during_byte_video_discards_the_stage() {
+        cancel_staged_movie(&byte_movie());
+    }
+
+    #[test]
+    fn byte_video_reserves_codec_memory_before_staging() {
+        use crate::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+        let source = byte_movie();
+        let dir = source.parent().unwrap();
+        let output = dir.join("result.mp4");
+        let _config = enter_local_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(1024 * 1024),
+            reserve: None,
+        });
+        let error = operation(&json!({"source":source, "output":output})).unwrap_err();
+        assert!(error.contains("memory budget"), "{error}");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn png_preserves_every_alpha_bit_and_the_colour_description() {
+        let dir = work_dir("alpha");
+        let source = dir.join("source.png");
+        let output = dir.join("relief.png");
+        let values = |i: usize| [1025 + i as u16, 20001, 34567, 10000 + 3 * i as u16];
+        let bytes =
+            crate::color_scopes::encode_samples16_png(16, 16, values, true, Some(9), Some(16))
+                .unwrap();
+        std::fs::write(&source, bytes).unwrap();
+        operation(&json!({"source":source,"output":output,"blend":0})).unwrap();
+        let (decoded, _lease) = read_still(&output).unwrap();
+        assert_eq!(
+            (decoded.depth, decoded.primaries, decoded.transfer),
+            (16, Some(9), Some(16))
+        );
+        for i in 0..256 {
+            assert_eq!(
+                [
+                    decoded.red[i],
+                    decoded.green[i],
+                    decoded.blue[i],
+                    decoded.alpha.as_ref().unwrap()[i]
+                ],
+                values(i)
+            );
+        }
+    }
+
+    #[test]
+    fn hevc_retains_ten_and_twelve_bit_luma_chroma_and_range() {
+        use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
+        use crate::media_pipeline::mp4::Mp4Writer;
+        use disc_library::time_remap::{ChromaSubsampling, ColorMetadata};
+        for depth in [10, 12] {
+            let dir = work_dir("hevc");
+            let source = dir.join("input.mp4");
+            let output = dir.join("relief.mp4");
+            let chroma = ChromaSubsampling::Yuv420;
+            let color = ColorMetadata::bt709();
+            let encoder =
+                HevcPrecisionIntraEncoder::new(32, 32, (25, 1), depth, chroma, color).unwrap();
+            let neutral = 1u16 << (depth - 1);
+            let y = (0..1024).map(|i| neutral + (i % 32) * 3 + 1).collect();
+            let picture = YuvPicture::new(
+                32,
+                32,
+                depth,
+                chroma,
+                color,
+                y,
+                vec![neutral - 1; 256],
+                vec![neutral + 3; 256],
+                None,
+            )
+            .unwrap();
+            let mut writer =
+                Mp4Writer::create(&source, 32, 32, 25, &Default::default(), &[]).unwrap();
+            writer.set_video_codec(*b"hvc1", *b"hvcC", encoder.hvcc());
+            writer
+                .write_video_sample(&encoder.encode_idr_hvcc(&picture).unwrap(), true)
+                .unwrap();
+            writer.finish().unwrap();
+            let request = json!({"source":source, "output":output, "angle":270,
+                "strength":100, "depth":100, "contrast":0});
+            let screen = preview(&request).unwrap();
+            assert_ne!(screen.before, screen.after);
+            let receipt = operation(&request).unwrap();
+            assert_eq!(receipt["bit_depth"], depth);
+            let mut reader = PrecisionVideoReader::open(&output, 2).unwrap();
+            let PrecisionFrame::Yuv(cast) = reader.load_frame(0).unwrap() else {
+                panic!("Expected coded YUV planes");
+            };
+            assert_eq!(cast.bit_depth(), depth);
+            assert_eq!(cast.cb(), picture.cb());
+            assert_eq!(cast.cr(), picture.cr());
+            assert_eq!(cast.y()[0], (251 << (depth - 9)) + 3);
+            assert_eq!(cast.y()[1], (251 << (depth - 9)) + 6);
+        }
+    }
 
     fn settings(angle: f64) -> Settings {
         Settings {
@@ -1075,14 +1746,7 @@ mod tests {
                 }
             }
         }
-        let cast = emboss_plane(
-            &luma,
-            width,
-            height,
-            &settings(angle),
-            Window::FULL,
-            1,
-        );
+        let cast = emboss_plane(&luma, width, height, &settings(angle), Window::FULL, 1).unwrap();
         if angle == 0.0 || angle == 180.0 {
             (cast[1 * width + 2], cast[3 * width + 2])
         } else {
@@ -1109,7 +1773,7 @@ mod tests {
         luma[10] = 200;
         let mut plain = settings(0.0);
         plain.blend = 0.0;
-        let cast = emboss_plane(&luma, width, height, &plain, Window::FULL, 1);
+        let cast = emboss_plane(&luma, width, height, &plain, Window::FULL, 1).unwrap();
         assert_eq!(cast, luma);
     }
 
@@ -1120,9 +1784,12 @@ mod tests {
         let luma = vec![128u8; width * height];
         let mut flat = settings(45.0);
         flat.blend = 100.0;
-        let cast = emboss_plane(&luma, width, height, &flat, Window::FULL, 1);
+        let cast = emboss_plane(&luma, width, height, &flat, Window::FULL, 1).unwrap();
         for sample in cast {
-            assert!((126..=129).contains(&sample), "a flat surface gave {sample}");
+            assert!(
+                (126..=129).contains(&sample),
+                "a flat surface gave {sample}"
+            );
         }
     }
 
@@ -1175,10 +1842,14 @@ mod tests {
                 *sample = 40 + 40 * line as u8;
             }
         }
-        let from_the_side = emboss_plane(&luma, width, height, &settings(270.0), Window::FULL, 1);
-        let from_above = emboss_plane(&luma, width, height, &settings(0.0), Window::FULL, 1);
+        let from_the_side =
+            emboss_plane(&luma, width, height, &settings(270.0), Window::FULL, 1).unwrap();
+        let from_above =
+            emboss_plane(&luma, width, height, &settings(0.0), Window::FULL, 1).unwrap();
         assert!(
-            from_the_side.iter().all(|sample| (127..=129).contains(sample)),
+            from_the_side
+                .iter()
+                .all(|sample| (127..=129).contains(sample)),
             "a light from the side cast a relief over a picture with no side to it"
         );
         assert!(
@@ -1192,8 +1863,8 @@ mod tests {
         let width = 17;
         let height = 11;
         let luma: Vec<u8> = (0..width * height).map(|index| (index * 7) as u8).collect();
-        let one = emboss_plane(&luma, width, height, &settings(30.0), Window::FULL, 1);
-        let many = emboss_plane(&luma, width, height, &settings(30.0), Window::FULL, 8);
+        let one = emboss_plane(&luma, width, height, &settings(30.0), Window::FULL, 1).unwrap();
+        let many = emboss_plane(&luma, width, height, &settings(30.0), Window::FULL, 8).unwrap();
         assert_eq!(one, many);
     }
 

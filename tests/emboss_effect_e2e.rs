@@ -328,6 +328,154 @@ fn a_real_picture_is_raised_by_the_relief_and_the_bytes_match_the_published_geom
 }
 
 #[test]
+fn sixteen_bit_stills_keep_low_bits_through_png_and_relief() {
+    let work = work_dir("deep-still");
+    let source = work.join("input.ppm");
+    let png = work.join("pass.png");
+    let output = work.join("relief.ppm");
+    let header = b"P6\n16 16\n65535\n";
+    let mut pixels = header.to_vec();
+    for i in 0..256u16 {
+        // Every sample has the same high byte. Only the low bits form a slope.
+        let level = 30_000 + (i % 16).pow(2) / 2;
+        pixels.extend_from_slice(&level.to_be_bytes().repeat(3));
+    }
+    fs::write(&source, &pixels).unwrap();
+    call(&work, json!({"source":source, "output":png, "blend":0}));
+    assert_eq!(fs::read(&png).unwrap()[24], 16);
+    let pass = work.join("pass.ppm");
+    call(&work, json!({"source":png, "output":pass, "blend":0}));
+    assert_eq!(fs::read(pass).unwrap(), pixels);
+    let receipt = call(
+        &work,
+        json!({"source":png, "output":output, "angle":270,
+        "depth":100, "strength":100, "contrast":0, "grayscale":true}),
+    );
+    assert_eq!(receipt["bit_depth"], 16);
+    let bytes = fs::read(output).unwrap();
+    let values = bytes.strip_prefix(header).unwrap();
+    assert_eq!(values.len(), 256 * 6);
+    for x in 1..15 {
+        let level = u16::from_be_bytes(values[x * 6..x * 6 + 2].try_into().unwrap());
+        assert!(level.abs_diff(32768 + 2 * x as u16) <= 1, "{x}: {level}");
+    }
+}
+
+#[test]
+fn sixteen_bit_movie_preserves_alpha_and_spares_exact_samples() {
+    let work = work_dir("deep-movie");
+    let source = work.join("input.mov");
+    let output = work.join("relief.mov");
+    let mut writer = mp4::Mp4Writer::create(&source, 16, 16, 25, &Default::default(), &[]).unwrap();
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    writer.set_video_sample_depth(64);
+    writer.set_color_info(9, 16, 9, true);
+    let mut raw = Vec::new();
+    for i in 0..256u16 {
+        raw.extend_from_slice(&(12000 + i).to_be_bytes());
+        raw.extend_from_slice(&(30000 + (i % 16).pow(2) / 2).to_be_bytes().repeat(3));
+    }
+    writer.write_video_sample(&raw, true).unwrap();
+    writer.write_video_sample(&raw, true).unwrap();
+    writer.finish().unwrap();
+    let receipt = call(
+        &work,
+        json!({"source":source, "output":output, "angle":270,
+        "time_range_start":0.0, "time_range_end":0.02, "strength":100, "depth":100, "contrast":0}),
+    );
+    assert_eq!(receipt["bit_depth"], 16);
+    assert_eq!(receipt["cast_frames"], 1);
+    assert_eq!(receipt["spared_frames"], 1);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "b64a");
+    assert_eq!(video.color_nclx, Some((9, 16, 9, true)));
+    let mut file = fs::File::open(output).unwrap();
+    assert_eq!(mp4::read_sample(&mut file, video, 1).unwrap(), raw);
+    let cast = mp4::read_sample(&mut file, video, 0).unwrap();
+    assert_eq!(cast.len(), raw.len());
+    for (i, pixel) in cast.chunks_exact(8).enumerate() {
+        assert_eq!(&pixel[..2], &raw[i * 8..i * 8 + 2]);
+        let x = i % 16;
+        if (1..15).contains(&x) {
+            let level = u16::from_be_bytes([pixel[2], pixel[3]]);
+            assert!(level.abs_diff(32768 + 2 * x as u16) <= 1, "{x}: {level}");
+        }
+    }
+}
+
+#[test]
+fn planar_movie_keeps_coded_chroma_and_studio_range() {
+    let work = work_dir("planar");
+    let source = work.join("source.mov");
+    let output = work.join("emboss.mov");
+    let mut writer = mp4::Mp4Writer::create(&source, 16, 16, 25, &Default::default(), &[]).unwrap();
+    writer.set_video_codec(*b"Y416", [0; 4], Vec::new());
+    writer.set_color_info(9, 18, 9, false);
+    let mut raw = Vec::new();
+    for i in 0..256u16 {
+        raw.extend_from_slice(&(25000 + (i % 16).pow(2) / 2).to_le_bytes());
+    }
+    // Excursions that cannot survive a round trip through clamped RGB.
+    for i in 0..256u16 {
+        raw.extend_from_slice(&(60000 + i).to_le_bytes());
+    }
+    for i in 0..256u16 {
+        raw.extend_from_slice(&(1000 + i).to_le_bytes());
+    }
+    writer.write_video_sample(&raw, true).unwrap();
+    writer.write_video_sample(&raw, true).unwrap();
+    writer.finish().unwrap();
+    let receipt = call(
+        &work,
+        json!({"source":source, "output":output, "angle":270,
+        "depth":100, "strength":100, "contrast":0, "keyframes":[
+            {"time":0,"grayscale":false}, {"time":0.04,"grayscale":true}
+        ]}),
+    );
+    assert_eq!(receipt["bit_depth"], 16);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "Y416");
+    assert_eq!(video.color_nclx, Some((9, 18, 9, false)));
+    let mut file = fs::File::open(output).unwrap();
+    let cast = mp4::read_sample(&mut file, video, 0).unwrap();
+    assert_eq!(&cast[512..], &raw[512..]);
+    for x in 1..15 {
+        let level = u16::from_le_bytes([cast[x * 2], cast[x * 2 + 1]]);
+        assert_eq!(level, 32128 + 2 * x as u16);
+    }
+    let gray = mp4::read_sample(&mut file, video, 1).unwrap();
+    assert_eq!(&gray[..512], &cast[..512]);
+    assert_eq!(&gray[512..], &32768u16.to_le_bytes().repeat(512));
+}
+
+#[test]
+fn ten_bit_av1_uses_the_precision_movie_writer() {
+    use disc_library::media_pipeline::av1_cpu::Av1SoftwareEncoder;
+    let work = work_dir("ten-bit");
+    let source = work.join("source.mp4");
+    let output = work.join("emboss.mp4");
+    let mut encoder = Av1SoftwareEncoder::new(64, 64, 10, 16, 1, 1).unwrap();
+    let mut writer = mp4::Mp4Writer::create(&source, 64, 64, 25, &Default::default(), &[]).unwrap();
+    writer.set_video_codec(*b"av01", *b"av1C", encoder.av1c_record().to_vec());
+    let y: Vec<_> = (0..4096).map(|i| 101u16 + (i % 64) * 7).collect();
+    let uv = vec![513; 1024];
+    let (packet, key) = encoder.encode_yuv420p_u16(&y, &uv, &uv, true).unwrap();
+    writer.write_video_sample(&packet, key).unwrap();
+    writer.finish().unwrap();
+    let receipt = call(&work, json!({"source":source, "output":output, "angle":90}));
+    assert_eq!(receipt["bit_depth"], 10);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "hvc1");
+    let config = disc_library::hevc_av1::parse_hvcc(&video.avcc_record).unwrap();
+    assert_eq!(config.bit_depth_luma, 10);
+    assert_eq!(config.bit_depth_chroma, 10);
+    assert_eq!(video.sizes.len(), 1);
+}
+
+#[test]
 fn the_light_stands_where_the_request_names_it() {
     let work = work_dir("light");
     let width = 21;
@@ -784,6 +932,18 @@ fn the_operation_answers_over_the_rpc_surface() {
         "the operation answered with success where a refusal was due"
     );
     assert!(!refused.exists(), "the refusal wrote the output anyway");
+    let ready = server.post(&json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}));
+    let tools = ready["result"]["tools"].as_array().unwrap();
+    for name in ["emboss_effect", "halftone_print"] {
+        assert!(tools.iter().any(|tool| tool["name"] == name));
+    }
+    let screened = work.join("screened.ppm");
+    let other = server.post(&json!({
+        "jsonrpc":"2.0","id":5,"method":"tools/call",
+        "params":{"name":"halftone_print","arguments":{"source":source,"output":screened}}
+    }));
+    assert_eq!(other["result"]["isError"], false, "{other}");
+    assert_eq!(read_ppm(&screened).2.len(), width * height);
 }
 
 /// The served MCP surface, so the operation can be proved over the wire.

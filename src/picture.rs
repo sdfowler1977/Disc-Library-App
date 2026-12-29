@@ -1991,9 +1991,17 @@ fn watercolor_paint_samples(
 /// The painter is handed the frame being painted and the frames around it, so
 /// a painter that has to hold a clip steady can read the frames beside it.
 /// The frames around the painted frame are given oldest first.
-trait ClipPainter {
+pub(crate) trait ClipPainter {
     /// How many frames on each side of the painted frame the painter reads.
     fn radius(&self) -> usize;
+    /// A single-frame filter may work directly on coded luma and chroma.
+    /// Returning None selects the RGB window used by the other painters.
+    fn paint_yuv(
+        &mut self,
+        _source: &disc_library::time_remap::YuvPicture,
+    ) -> R<Option<disc_library::time_remap::YuvPicture>> {
+        Ok(None)
+    }
     /// Prepare the painter for the clip it is about to paint.
     fn prepare(
         &mut self,
@@ -2021,13 +2029,14 @@ trait ClipPainter {
 /// The frames around the painted frame are held while the frame is painted, so
 /// a painter can read them. The window never holds more frames than the
 /// painter asked for.
-fn high_depth_video(
+pub(crate) fn high_depth_video(
     mut reader: crate::footage::PrecisionVideoReader,
     output: &Path,
     container: &str,
     bitrate_kbps: u32,
     policy: &crate::memory_budget::BudgetPolicy,
     compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+    chapters: &[crate::media_pipeline::MarkerSpan],
     label: &str,
     painter: &mut dyn ClipPainter,
 ) -> R<Value> {
@@ -2223,7 +2232,7 @@ fn high_depth_video(
             height_u32,
             fps_rounded,
             &MediaTags::default(),
-            &[],
+            chapters,
         )?;
         writer.set_yolo(policy.mode.is_yolo())?;
         writer.set_brand(if container == "mov" {
@@ -2302,10 +2311,49 @@ fn high_depth_video(
         }
     };
 
+    // Keep planar filters in the source sample grid. An RGB round trip can
+    // clip legal excursions and move low chroma bits even on a spared frame.
+    let mut write_frame = |frame_index: usize, frame: PrecisionFrame| -> R<()> {
+        let encode_yuv = |yuv: &YuvPicture| -> R<Vec<u8>> {
+            match codec_kind {
+                HighDepthCodec::Yuv16 => Ok(pack_yuv16(yuv)?.1),
+                HighDepthCodec::V210 => pack_v210(yuv),
+                HighDepthCodec::HevcIntra => {
+                    let hevc = match &active_sink {
+                        HighDepthSink::Mp4 { hevc, .. } | HighDepthSink::Mkv { hevc, .. } => hevc,
+                    };
+                    hevc.as_ref()
+                        .ok_or("Missing HEVC encoder")?
+                        .encode_idr_hvcc(yuv)
+                }
+                HighDepthCodec::Rgba16 => Err("Expected an RGB picture".into()),
+            }
+        };
+        let packet = match frame {
+            PrecisionFrame::Yuv(yuv) => encode_yuv(&yuv)?,
+            PrecisionFrame::Rgb16(pic) if codec_kind == HighDepthCodec::Rgba16 => pack_b64a(&pic),
+            PrecisionFrame::Rgb16(pic) => encode_yuv(&YuvPicture::from_picture(
+                &pic,
+                target_depth,
+                target_chroma,
+                color,
+            ))?,
+        };
+        match &mut active_sink {
+            HighDepthSink::Mp4 { writer, .. } => writer.write_video_sample(&packet, true),
+            HighDepthSink::Mkv { sink, .. } => sink.write_video_packet(TimedPacket {
+                data: &packet,
+                pts_ns: (frame_index as u128 * 1_000_000_000 * u128::from(fps.1)
+                    / u128::from(fps.0.max(1))) as u64,
+                duration_ns: frame_dur_ns,
+                keyframe: true,
+            }),
+        }
+    };
     let mut window: Vec<Vec<crate::video_filters::Sample16>> = Vec::new();
     let mut window_start = 0usize;
     let mut next_load = 0usize;
-    for frame_index in 0..frame_count {
+    'frames: for frame_index in 0..frame_count {
         // The frames that are no longer beside the painted frame are let go
         // before the new ones are read, so the window never holds more frames
         // than the painter asked for.
@@ -2317,6 +2365,16 @@ fn high_depth_video(
         let wanted = (frame_index + radius).min(frame_count - 1);
         while next_load <= wanted {
             let pframe = reader.load_frame(next_load)?;
+            if radius == 0 && !out_alpha {
+                if let PrecisionFrame::Yuv(yuv) = &pframe {
+                    if let Some(painted) = painter.paint_yuv(yuv)? {
+                        write_frame(frame_index, PrecisionFrame::Yuv(painted))?;
+                        next_load += 1;
+                        window_start = next_load;
+                        continue 'frames;
+                    }
+                }
+            }
             let pic_in = match pframe {
                 PrecisionFrame::Rgb16(pic) => pic,
                 PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
@@ -2380,61 +2438,7 @@ fn high_depth_video(
         }
         let pic_out = Picture::with_alpha(width_u32, height_u32, rgb_out, alpha_out)
             .map_err(|e| e.to_string())?;
-        let pts_ns = (frame_index as u128 * 1_000_000_000 * u128::from(fps.1)
-            / u128::from(fps.0.max(1))) as u64;
-
-        match &mut active_sink {
-            HighDepthSink::Mp4 { writer, hevc, .. } => match codec_kind {
-                HighDepthCodec::Rgba16 => {
-                    let packed = pack_b64a(&pic_out);
-                    writer.write_video_sample(&packed, true)?;
-                }
-                HighDepthCodec::Yuv16 => {
-                    let yuv = YuvPicture::from_picture(&pic_out, 16, target_chroma, color);
-                    let (_, packed) = pack_yuv16(&yuv)?;
-                    writer.write_video_sample(&packed, true)?;
-                }
-                HighDepthCodec::V210 => {
-                    let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
-                    let packed = pack_v210(&yuv)?;
-                    writer.write_video_sample(&packed, true)?;
-                }
-                HighDepthCodec::HevcIntra => {
-                    let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
-                    let sample = hevc
-                        .as_ref()
-                        .expect("HEVC intra encoder")
-                        .encode_idr_hvcc(&yuv)?;
-                    writer.write_video_sample(&sample, true)?;
-                }
-            },
-            HighDepthSink::Mkv { sink, hevc } => {
-                let packet = match codec_kind {
-                    HighDepthCodec::Rgba16 => pack_b64a(&pic_out),
-                    HighDepthCodec::Yuv16 => {
-                        let yuv = YuvPicture::from_picture(&pic_out, 16, target_chroma, color);
-                        let (_, packed) = pack_yuv16(&yuv)?;
-                        packed
-                    }
-                    HighDepthCodec::V210 => {
-                        let yuv = YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
-                        pack_v210(&yuv)?
-                    }
-                    HighDepthCodec::HevcIntra => {
-                        let yuv = YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
-                        hevc.as_ref()
-                            .expect("HEVC intra encoder")
-                            .encode_idr_hvcc(&yuv)?
-                    }
-                };
-                sink.write_video_packet(TimedPacket {
-                    data: &packet,
-                    pts_ns,
-                    duration_ns: frame_dur_ns,
-                    keyframe: true,
-                })?;
-            }
-        }
+        write_frame(frame_index, PrecisionFrame::Rgb16(pic_out))?;
     }
 
     match active_sink {
@@ -2498,6 +2502,9 @@ fn high_depth_video(
         }
     }
 
+    if crate::net::operation_cancelled() {
+        return Err(format!("{label} cancelled"));
+    }
     crate::queue::publish(&staged_path, output)
         .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
 
@@ -2573,6 +2580,7 @@ fn halftone_high_depth_video(
         bitrate_kbps,
         policy,
         compressed_audio,
+        &[],
         "Halftone",
         &mut painter,
     )?;
@@ -2722,6 +2730,7 @@ fn watercolor_high_depth_video(
         bitrate_kbps,
         policy,
         compressed_audio,
+        &[],
         "Watercolour",
         &mut painter,
     )?;

@@ -3718,7 +3718,7 @@ pub(crate) fn decode_still_luma8(path: &Path, bytes: &[u8]) -> R<(Vec<u8>, usize
 }
 
 /// Share the same content probe between destination validation and decoding.
-fn still_source(path: &Path) -> R<bool> {
+pub(crate) fn still_source(path: &Path) -> R<bool> {
     use std::io::Read;
     let mut head = [0u8; 64];
     let head_len = {

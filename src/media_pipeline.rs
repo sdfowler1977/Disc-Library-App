@@ -54,7 +54,8 @@ type R<T> = Result<T, String>;
 
 pub use disc_library::media_pipeline::reframe::{ReframeHook, ReframePlan};
 
-/// The engine that treats each decoded picture.
+/// The filter for the eight-bit delivery path. The precision reader and
+/// writer handle deep sources separately.
 ///
 /// The engine is handed the luma, the two chroma planes and the geometry of
 /// the picture at the size of the source, and answers with the three planes
@@ -1225,7 +1226,7 @@ fn apply_work(
 }
 
 /// The frame rate to encode at, as a whole number of frames per second.
-fn frame_rate(fps: (u32, u32)) -> u32 {
+pub(crate) fn frame_rate(fps: (u32, u32)) -> u32 {
     if fps.0 == 0 {
         return 25;
     }
@@ -2899,6 +2900,9 @@ fn encode_movie(
     let cleanup = request.cleanup;
     let resampler = request.resampler;
     video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
+        if state.picture_hook.is_some() && frame.bit_depth() > 8 {
+            return Err("The decoded picture exceeds the eight-bit filter depth".into());
+        }
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,

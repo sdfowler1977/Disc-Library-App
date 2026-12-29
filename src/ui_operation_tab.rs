@@ -31859,6 +31859,70 @@ mod operation_tests {
     }
 
     #[test]
+    fn emboss_preview_and_export_share_the_sixteen_bit_relief() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("emboss-panel");
+        let source = data.path.join("rings.ppm");
+        let output = data.path.join("relief.ppm");
+        let header = b"P6\n128 96\n65535\n";
+        let mut ppm = header.to_vec();
+        for y in 0..96 {
+            for x in 0..128 {
+                let radius = (f64::from(x) - 63.5).hypot(f64::from(y) - 47.5);
+                let level = (32000.0 + 26000.0 * (radius * 0.42).cos()) as u16;
+                ppm.extend_from_slice(&level.to_be_bytes().repeat(3));
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:emboss_effect").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.emboss_frames.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (before, after) = app
+            .operation
+            .emboss_frames
+            .as_ref()
+            .unwrap_or_else(|| panic!("{}", app.operation.emboss_preview_error));
+        assert_ne!(before.rgba, after.rgba);
+        assert_eq!(
+            after._preview_lease.as_ref().unwrap().host_bytes(),
+            128 * 96 * 8
+        );
+        let displayed = after.rgba.clone();
+        assert!(app.hits.iter().any(|h| h.action == "op:emboss-view"));
+        app.action("op:emboss-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:emboss-close"));
+        if let Some(path) = std::env::var_os("DISC_EMBOSS_PREVIEW_SNAPSHOT") {
+            fs::write(
+                path,
+                crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+        app.action("op:emboss-close").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let written = fs::read(output).unwrap();
+        let samples = written.strip_prefix(header).unwrap();
+        assert_eq!(samples.len(), 128 * 96 * 6);
+        for (pixel, samples) in displayed.chunks_exact(4).zip(samples.chunks_exact(6)) {
+            let value = u16::from_be_bytes([samples[0], samples[1]]);
+            assert_eq!(pixel[0], ((u32::from(value) + 128) / 257) as u8);
+        }
+    }
+
+    #[test]
     fn halftone_preview_charges_samples_and_retains_the_display_buffer() {
         use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
         let _lock = crate::overrides::test_env_lock();
