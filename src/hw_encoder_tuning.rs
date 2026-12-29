@@ -265,6 +265,18 @@ pub enum RateControlMode {
     ConstantQuantizer,
 }
 
+/// Number of encoding passes for variable-bitrate (VBR) rate control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VbrPassMode {
+    /// Single-pass VBR with real-time target and maximum bitrate VBV control.
+    #[default]
+    OnePass,
+    /// Two-pass VBR: pass 1 measures per-frame complexity and coded bit cost;
+    /// pass 2 allocates bits across the program under the target and max
+    /// bitrate constraints.
+    TwoPass,
+}
+
 /// The rate settings for one encoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateProfile {
@@ -692,18 +704,37 @@ impl HardwareCapabilities {
 
 /// The video codec an encoder is asked to produce.
 ///
-/// The three codecs are the ones the product's record understands: the
-/// baseline codec every machine can produce, the high efficiency codec that
-/// carries more of the picture in the same number of bits, and the newest
-/// codec the drivers on the machine may offer.
+/// Covers delivery codecs (H.264, HEVC, AV1) as well as edit-ready
+/// all-intraframe mezzanine codecs (SMPTE RDD 36 ProRes 422/HQ/LT/Proxy/4444,
+/// SMPTE ST 2019 DNxHR LB/SQ/HQ/HQX, and lossless FFV1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VideoCodec {
-    /// The baseline codec.
+    /// The baseline delivery codec (ITU-T H.264 / AVC).
     H264,
-    /// The high efficiency codec.
+    /// The high efficiency delivery codec (ITU-T H.265 / HEVC).
     Hevc,
-    /// The newest codec.
+    /// AOMedia Video 1 (AV1).
     Av1,
+    /// ProRes 422 Proxy (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422Proxy,
+    /// ProRes 422 LT (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422Lt,
+    /// ProRes 422 (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422,
+    /// ProRes 422 HQ (SMPTE RDD 36, 10-bit 4:2:2 intraframe mezzanine).
+    ProRes422Hq,
+    /// ProRes 4444 (SMPTE RDD 36, 10-bit 4:4:4 intraframe mezzanine).
+    ProRes4444,
+    /// DNxHR LB (SMPTE ST 2019, 8-bit 4:2:2 intraframe mezzanine).
+    DnxhrLb,
+    /// DNxHR SQ (SMPTE ST 2019, 8-bit 4:2:2 intraframe mezzanine).
+    DnxhrSq,
+    /// DNxHR HQ (SMPTE ST 2019, 8-bit 4:2:2 intraframe mezzanine).
+    DnxhrHq,
+    /// DNxHR HQX (SMPTE ST 2019, 10-bit 4:2:2 intraframe mezzanine).
+    DnxhrHqx,
+    /// FFV1 lossless intraframe archival mezzanine.
+    Ffv1,
 }
 
 impl VideoCodec {
@@ -713,6 +744,16 @@ impl VideoCodec {
             VideoCodec::H264 => "H.264",
             VideoCodec::Hevc => "HEVC",
             VideoCodec::Av1 => "AV1",
+            VideoCodec::ProRes422Proxy => "ProRes 422 Proxy",
+            VideoCodec::ProRes422Lt => "ProRes 422 LT",
+            VideoCodec::ProRes422 => "ProRes 422",
+            VideoCodec::ProRes422Hq => "ProRes 422 HQ",
+            VideoCodec::ProRes4444 => "ProRes 4444",
+            VideoCodec::DnxhrLb => "DNxHR LB",
+            VideoCodec::DnxhrSq => "DNxHR SQ",
+            VideoCodec::DnxhrHq => "DNxHR HQ",
+            VideoCodec::DnxhrHqx => "DNxHR HQX",
+            VideoCodec::Ffv1 => "FFV1",
         }
     }
 
@@ -722,19 +763,49 @@ impl VideoCodec {
             VideoCodec::H264 => "avc1",
             VideoCodec::Hevc => "hvc1",
             VideoCodec::Av1 => "av01",
+            VideoCodec::ProRes422Proxy => "apco",
+            VideoCodec::ProRes422Lt => "apcs",
+            VideoCodec::ProRes422 => "apcn",
+            VideoCodec::ProRes422Hq => "apch",
+            VideoCodec::ProRes4444 => "ap4h",
+            VideoCodec::DnxhrLb
+            | VideoCodec::DnxhrSq
+            | VideoCodec::DnxhrHq
+            | VideoCodec::DnxhrHqx => "AVdh",
+            VideoCodec::Ffv1 => "FFV1",
         }
     }
 
+    /// Whether this codec is an edit-ready all-intraframe mezzanine codec.
+    pub const fn is_mezzanine(self) -> bool {
+        matches!(
+            self,
+            VideoCodec::ProRes422Proxy
+                | VideoCodec::ProRes422Lt
+                | VideoCodec::ProRes422
+                | VideoCodec::ProRes422Hq
+                | VideoCodec::ProRes4444
+                | VideoCodec::DnxhrLb
+                | VideoCodec::DnxhrSq
+                | VideoCodec::DnxhrHq
+                | VideoCodec::DnxhrHqx
+                | VideoCodec::Ffv1
+        )
+    }
+
     /// The depth the codec is used at when nothing deeper is asked for.
-    ///
-    /// The baseline codec is used at eight bits, because that is the depth
-    /// every encoder on every machine takes. The two newer codecs are used at
-    /// ten bits, which is the depth they were made for.
     pub const fn default_bit_depth(self) -> u32 {
         match self {
-            VideoCodec::H264 => 8,
-            VideoCodec::Hevc => 10,
-            VideoCodec::Av1 => 10,
+            VideoCodec::H264 | VideoCodec::DnxhrLb | VideoCodec::DnxhrSq | VideoCodec::DnxhrHq => 8,
+            VideoCodec::Hevc
+            | VideoCodec::Av1
+            | VideoCodec::ProRes422Proxy
+            | VideoCodec::ProRes422Lt
+            | VideoCodec::ProRes422
+            | VideoCodec::ProRes422Hq
+            | VideoCodec::ProRes4444
+            | VideoCodec::DnxhrHqx
+            | VideoCodec::Ffv1 => 10,
         }
     }
 }
@@ -1153,7 +1224,7 @@ pub struct RateControlSettings {
     pub max_bitrate_kbps: u32,
     /// The lowest rate the encoder may fall to, in kilobits a second.
     pub min_bitrate_kbps: u32,
-    /// The quantizer the encoder starts from.
+    /// The quantizer or CRF target the encoder starts from.
     pub quantizer: u8,
     /// How many pictures the encoder looks at before it spends the rate.
     pub lookahead_frames: u32,
@@ -1161,6 +1232,8 @@ pub struct RateControlSettings {
     pub passes: u8,
     /// Whether the encoder makes two passes over the picture.
     pub two_pass: bool,
+    /// Explicit VBR pass selection (`OnePass` vs `TwoPass`).
+    pub vbr_pass_mode: VbrPassMode,
 }
 
 impl RateControlSettings {
@@ -1174,10 +1247,6 @@ impl RateControlSettings {
     }
 
     /// The settings a rate and a negotiated codec work with.
-    ///
-    /// The rate the caller asked for is the target, half of it is the floor
-    /// the encoder may fall to, and the quantizer the encoder starts from is
-    /// the one the rate profile allows.
     pub fn for_rate(rate: &RateProfile, codec: &NegotiatedCodec) -> Self {
         let default_passes = if matches!(
             codec.rate_control,
@@ -1204,6 +1273,7 @@ impl RateControlSettings {
             | RateControlMode::ConstantBitrate
             | RateControlMode::ConstantQuantizer => 1,
         };
+        let two_pass = passes >= 2;
         Self {
             mode: codec.rate_control,
             target_bitrate_kbps: rate.target_bitrate_kbps,
@@ -1212,8 +1282,109 @@ impl RateControlSettings {
             quantizer: rate.max_quantizer,
             lookahead_frames: codec.lookahead_frames,
             passes,
-            two_pass: passes >= 2,
+            two_pass,
+            vbr_pass_mode: if two_pass {
+                VbrPassMode::TwoPass
+            } else {
+                VbrPassMode::OnePass
+            },
         }
+    }
+
+    /// Explicit NLE-ingest VBR 1-pass or 2-pass settings with target and
+    /// maximum bitrate ceilings.
+    pub fn vbr(target_bitrate_kbps: u32, max_bitrate_kbps: u32, pass_mode: VbrPassMode) -> Self {
+        let target = target_bitrate_kbps.max(1);
+        let max_br = max_bitrate_kbps.max(target);
+        let two_pass = pass_mode == VbrPassMode::TwoPass;
+        Self {
+            mode: RateControlMode::VariableBitrate,
+            target_bitrate_kbps: target,
+            max_bitrate_kbps: max_br,
+            min_bitrate_kbps: target / 2,
+            quantizer: 20,
+            lookahead_frames: if two_pass { 32 } else { 4 },
+            passes: if two_pass { 2 } else { 1 },
+            two_pass,
+            vbr_pass_mode: pass_mode,
+        }
+    }
+
+    /// Explicit CBR settings.
+    pub fn cbr(bitrate_kbps: u32) -> Self {
+        let br = bitrate_kbps.max(1);
+        Self {
+            mode: RateControlMode::ConstantBitrate,
+            target_bitrate_kbps: br,
+            max_bitrate_kbps: br,
+            min_bitrate_kbps: br,
+            quantizer: 22,
+            lookahead_frames: 0,
+            passes: 1,
+            two_pass: false,
+            vbr_pass_mode: VbrPassMode::OnePass,
+        }
+    }
+
+    /// Explicit content-adaptive CRF settings with optional VBV peak bitrate cap.
+    pub fn crf(crf: u8, max_bitrate_kbps: Option<u32>) -> Self {
+        let cap = max_bitrate_kbps.unwrap_or(0);
+        Self {
+            mode: RateControlMode::ConstantRateFactor,
+            target_bitrate_kbps: cap,
+            max_bitrate_kbps: cap,
+            min_bitrate_kbps: 0,
+            quantizer: crf.min(51),
+            lookahead_frames: 4,
+            passes: 1,
+            two_pass: false,
+            vbr_pass_mode: VbrPassMode::OnePass,
+        }
+    }
+
+    /// Explicit Constant Quantizer (CQP) settings.
+    pub fn cqp(qp: u8) -> Self {
+        Self {
+            mode: RateControlMode::ConstantQuantizer,
+            target_bitrate_kbps: 0,
+            max_bitrate_kbps: 0,
+            min_bitrate_kbps: 0,
+            quantizer: qp.min(51),
+            lookahead_frames: 0,
+            passes: 1,
+            two_pass: false,
+            vbr_pass_mode: VbrPassMode::OnePass,
+        }
+    }
+
+    /// Apply these rate control settings directly onto an owned H.264 encoder
+    /// configuration (`H264EncoderConfig`), wiring VBR 1-pass/2-pass, target &
+    /// max bitrate, CBR, CRF, and CQP cleanly into the actual encoder.
+    pub fn apply_to_h264(&self, cfg: &mut crate::media_pipeline::h264::H264EncoderConfig) {
+        use crate::media_pipeline::h264::RateControlMode as H264Rc;
+        if self.target_bitrate_kbps > 0 {
+            cfg.bitrate_kbps = self.target_bitrate_kbps;
+        }
+        cfg.max_bitrate_kbps = (self.max_bitrate_kbps > 0).then_some(self.max_bitrate_kbps);
+        cfg.vbr_two_pass = self.two_pass
+            || self.passes >= 2
+            || self.vbr_pass_mode == VbrPassMode::TwoPass
+            || self.mode == RateControlMode::VariableBitrateTwoPass;
+        cfg.rate_control = match self.mode {
+            RateControlMode::ConstantBitrate => H264Rc::Cbr,
+            RateControlMode::VariableBitrate => {
+                if cfg.vbr_two_pass {
+                    H264Rc::Vbr2Pass
+                } else {
+                    H264Rc::Vbr
+                }
+            }
+            RateControlMode::VariableBitrateTwoPass => H264Rc::Vbr2Pass,
+            RateControlMode::ConstantQuality | RateControlMode::ConstantRateFactor => {
+                H264Rc::Crf { crf: self.quantizer.min(51) }
+            }
+            RateControlMode::ConstantQuantizer => H264Rc::Cqp { qp: self.quantizer.min(51) },
+        };
     }
 
     /// Configure explicit VBR 2-pass (`quarter_res` or `full_res`) or 1-pass (`single`)
