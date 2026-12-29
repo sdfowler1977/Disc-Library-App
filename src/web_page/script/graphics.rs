@@ -1,6 +1,10 @@
 //! CPU canvas back ends. GL state applies immediately. GPU passes record
 //! commands until the matching queue submits the completed encoder.
 use super::*;
+use crate::web_page::{Picture, Rgba};
+#[path = "shader.rs"]
+mod shader;
+
 type Color = [u8; 4];
 fn rgba(c: [f64; 4]) -> EvalResult<Color> {
     if !c.iter().all(|v| v.is_finite()) {
@@ -14,19 +18,54 @@ fn color(o: &V) -> EvalResult<Color> {
     }
     rgba(["r", "g", "b", "a"].map(|k| to_number(&get(o, k))))
 }
-fn canvas(
-    rt: &mut Runtime,
-    id: NodeId,
-) -> EvalResult<&mut crate::web_page::script::canvas::Canvas2dContext> {
+fn color_value(c: Color) -> V {
+    array(c.map(|v| V::Number(v as f64 / 255.)).to_vec())
+}
+fn canvas(rt: &mut Runtime, id: NodeId) -> EvalResult<&mut Picture> {
     rt.arena
         .nodes
         .get_mut(id.0)
         .and_then(|n| n.canvas.as_mut())
+        .and_then(|ctx| ctx.attachment())
         .ok_or_else(|| err("Canvas unavailable"))
 }
-fn clear(rt: &mut Runtime, id: NodeId, c: Color) -> EvalResult {
-    canvas(rt, id)?.clear_color(c).map_err(err)?;
+fn clear(rt: &mut Runtime, id: NodeId, [r, g, b, a]: Color) -> EvalResult {
+    canvas(rt, id)?.pixels.fill(Rgba::new(r, g, b, a));
     Ok(V::Undefined)
+}
+
+// Intersect each row of pixel centers with the three edges. Half-open spans
+// give adjacent triangles consistent coverage, including shared strip edges.
+fn triangle(
+    target: &mut Picture,
+    points: [[f64; 2]; 3],
+    [r, g, b, a]: Color,
+    viewport: Option<[f64; 4]>,
+) {
+    let width = target.width as usize;
+    let height = target.height as f64;
+    let [x, y, w, h] = viewport.unwrap_or([0., 0., width as f64, height]);
+    let row =
+        |v: f64| ((v.clamp(height - y - h, height - y) - 0.5).ceil() as usize).min(height as usize);
+    let column = |v: f64| ((v.clamp(x, x + w) - 0.5).ceil() as usize).min(width);
+    let rows = points.map(|[_, y]| row(y));
+    for y in *rows.iter().min().unwrap()..*rows.iter().max().unwrap() {
+        let center = y as f64 + 0.5;
+        let mut left = width;
+        let mut right = 0;
+        for edge in 0..3 {
+            let [x0, y0] = points[edge];
+            let [x1, y1] = points[(edge + 1) % 3];
+            if (y0 <= center) != (y1 <= center) {
+                let x = column(x0 + (center - y0) * (x1 - x0) / (y1 - y0));
+                left = left.min(x);
+                right = right.max(x);
+            }
+        }
+        if left < right {
+            target.pixels[y * width + left..y * width + right].fill(Rgba::new(r, g, b, a));
+        }
+    }
 }
 fn sequence(o: V) -> EvalResult<Vec<V>> {
     if let V::Array(a) = o {
@@ -42,34 +81,10 @@ struct Gl {
     viewport: [f64; 4],
     buffer: Option<V>,
     program: Option<V>,
-    attribute: Option<(V, usize, usize)>,
+    attribute: Option<(V, usize, usize, usize)>,
     enabled: bool,
 }
 
-// Parse numeric vector constructors for constant fragment output.
-fn vector(src: &str) -> Option<Color> {
-    let (_, rhs) = src.split_once("vec4")?;
-    let (_, args) = rhs.split_once('(')?;
-    let (args, _) = args.split_once(')')?;
-    let nums = args
-        .split(',')
-        .map(|x| x.trim().trim_end_matches('f').parse::<f64>())
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    rgba(if nums.len() == 1 {
-        [nums[0]; 4]
-    } else {
-        nums.try_into().ok()?
-    })
-    .ok()
-}
-fn fragment(src: &str) -> Option<Color> {
-    let expr = src
-        .split_once("gl_FragColor")
-        .or_else(|| src.rsplit_once('}').and_then(|(s, _)| s.rsplit_once('=')))?
-        .1;
-    vector(expr)
-}
 pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
     let o = object();
     let (w, h) = rt.arena.nodes[id.0].canvas.as_ref().unwrap().dimensions();
@@ -134,7 +149,16 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                         return clear(rt, id, gl.clear);
                     }
                 }
-                "viewport" => gl.viewport = std::array::from_fn(val),
+                "viewport" => {
+                    let viewport = std::array::from_fn(val);
+                    if !viewport.iter().all(|v| v.is_finite())
+                        || viewport[2] < 0.
+                        || viewport[3] < 0.
+                    {
+                        return Err(err("Invalid GL viewport"));
+                    }
+                    gl.viewport = viewport;
+                }
                 "createBuffer" | "createProgram" => return Ok(object()),
                 "bindBuffer" => {
                     if val(0) != 34962. {
@@ -154,23 +178,37 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                     set(&s, "kind", first);
                     return Ok(s);
                 }
-                "shaderSource" => set(&first, "source", arg(a, 1)),
+                "shaderSource" => {
+                    set(&first, "source", arg(a, 1));
+                    set(&first, "compiled", V::Bool(false));
+                }
                 "compileShader" => {
                     let src = rt.to_string_val(&get(&first, "source"));
-                    let ok = src.contains("void main")
-                        && match to_number(&get(&first, "kind")) as u32 {
-                            35633 => src.contains("gl_Position") && src.contains("vec4"),
-                            35632 => fragment(&src).is_some(),
-                            _ => false,
-                        };
-                    set(&first, "compiled", V::Bool(ok));
+                    let compiled = match to_number(&get(&first, "kind")) as u32 {
+                        35633 => shader::position(&src).map(|(name, size)| {
+                            set(&first, "position", string(name));
+                            set(&first, "components", V::Number(size as f64));
+                        }),
+                        35632 => shader::fragment(&src).map(|value| {
+                            set(
+                                &first,
+                                "color",
+                                array(value.map(|n| V::Number(n.into())).to_vec()),
+                            );
+                        }),
+                        _ => None,
+                    };
+                    if compiled.is_none() {
+                        rt.warnings.push("GL shaders require a pass-through position and a constant fragment color".into());
+                    }
+                    set(&first, "compiled", V::Bool(compiled.is_some()));
                 }
                 "getShaderParameter" => return Ok(V::Bool(is_truthy(&get(&first, "compiled")))),
                 "getShaderInfoLog" | "getProgramInfoLog" => {
                     return Ok(string(if is_truthy(&get(&first, "compiled")) {
                         ""
                     } else {
-                        "Expected position input and constant fragment color"
+                        "Expected a pass-through position and a constant fragment color"
                     }))
                 }
                 "attachShader" => {
@@ -185,15 +223,20 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                         s,
                     );
                 }
-                "linkProgram" => set(
-                    &first,
-                    "compiled",
-                    V::Bool(
-                        ["vertex", "fragment"]
-                            .iter()
-                            .all(|k| is_truthy(&get(&get(&first, k), "compiled"))),
-                    ),
-                ),
+                "linkProgram" => {
+                    // Link the compiled values. Changes to the shader source
+                    // cannot alter the running program without a new link.
+                    let vertex = get(&first, "vertex");
+                    let fragment = get(&first, "fragment");
+                    let linked = is_truthy(&get(&vertex, "compiled"))
+                        && is_truthy(&get(&fragment, "compiled"));
+                    set(&first, "compiled", V::Bool(linked));
+                    if linked {
+                        set(&first, "position", get(&vertex, "position"));
+                        set(&first, "components", get(&vertex, "components"));
+                        set(&first, "color", get(&fragment, "color"));
+                    }
+                }
                 "getProgramParameter" => return Ok(V::Bool(is_truthy(&get(&first, "compiled")))),
                 "useProgram" => {
                     if !is_truthy(&get(&first, "compiled")) {
@@ -202,22 +245,17 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                     gl.program = Some(first);
                 }
                 "getAttribLocation" => {
-                    let src = rt.to_string_val(&get(&get(&first, "vertex"), "source"));
-                    let name = rt.to_string_val(&arg(a, 1));
-                    return Ok(V::Number(
-                        if src
-                            .split(|c: char| !c.is_alphanumeric() && c != '_')
-                            .any(|v| v == name)
-                        {
-                            0.
-                        } else {
-                            -1.
-                        },
-                    ));
+                    let found = is_truthy(&get(&first, "compiled"))
+                        && strict_eq(&get(&first, "position"), &arg(a, 1));
+                    return Ok(V::Number(if found { 0. } else { -1. }));
                 }
                 "enableVertexAttribArray" => gl.enabled = val(0) == 0.,
                 "vertexAttribPointer" => {
-                    if val(0) != 0. || val(2) != 5126. || !(2..=4).contains(&(val(1) as usize)) {
+                    if val(0) != 0.
+                        || val(2) != 5126.
+                        || !matches!(val(1), 2. | 3. | 4.)
+                        || [val(4), val(5)].iter().any(|n| *n < 0. || n % 4. != 0.)
+                    {
                         return Err(err("Expected float position attribute"));
                     }
                     let buffer = gl.buffer.clone().ok_or_else(|| err("No bound buffer"))?;
@@ -226,16 +264,16 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                     } else {
                         val(4) as usize / 4
                     };
-                    gl.attribute = Some((buffer, stride, val(5) as usize / 4));
+                    gl.attribute = Some((buffer, val(1) as usize, stride, val(5) as usize / 4));
                 }
                 "drawArrays" => {
                     let program = gl
                         .program
                         .as_ref()
                         .ok_or_else(|| err("No current GL program"))?;
-                    let c = fragment(&rt.to_string_val(&get(&get(program, "fragment"), "source")))
-                        .ok_or_else(|| err("Unsupported fragment expression"))?;
-                    let (buffer, stride, offset) = gl
+                    let c = color(&get(program, "color"))?;
+                    let components = to_number(&get(program, "components")) as usize;
+                    let (buffer, size, stride, offset) = gl
                         .attribute
                         .as_ref()
                         .ok_or_else(|| err("No vertex attribute"))?;
@@ -247,20 +285,43 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                     let [x, y, width, height] = gl.viewport;
                     let mut vertices = Vec::new();
                     for i in 0..n {
-                        let index = i
+                        let vertex = i
                             .checked_add(start)
                             .and_then(|v| v.checked_mul(*stride))
                             .and_then(|v| v.checked_add(*offset))
-                            .filter(|&v| v < data.len() - 1)
+                            .and_then(|v| data.get(v..)?.get(..*size))
                             .ok_or_else(|| err("Vertex outside array"))?;
-                        vertices.push([
-                            x + (to_number(&data[index]) + 1.) * width / 2.,
-                            h as f64 - y - (to_number(&data[index + 1]) + 1.) * height / 2.,
-                        ]);
+                        let coord = |i: usize| to_number(&vertex[i]);
+                        let z = if components >= 3 && *size >= 3 {
+                            coord(2)
+                        } else {
+                            0.
+                        };
+                        let w = if components == 4 && *size == 4 {
+                            coord(3)
+                        } else {
+                            1.
+                        };
+                        if !w.is_finite() || w <= 0. || !(-w..=w).contains(&z) {
+                            return Err(err("Unsupported depth or perspective clipping"));
+                        }
+                        let point = [
+                            x + (coord(0) / w + 1.) * width / 2.,
+                            h as f64 - y - (coord(1) / w + 1.) * height / 2.,
+                        ];
+                        if !point.iter().all(|v| v.is_finite()) {
+                            return Err(err("Invalid vertex coordinates"));
+                        }
+                        vertices.push(point);
                     }
                     for tri in vertices.windows(3).step_by(if mode == 4 { 3 } else { 1 }) {
                         rt.tick_budget()?;
-                        canvas(rt, id)?.triangle([tri[0], tri[1], tri[2]], c);
+                        triangle(
+                            canvas(rt, id)?,
+                            [tri[0], tri[1], tri[2]],
+                            c,
+                            Some(gl.viewport),
+                        );
                     }
                 }
                 "readPixels" => {
@@ -281,14 +342,11 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId) -> V {
                     {
                         return Err(err("Invalid read rectangle"));
                     }
-                    let pic = canvas(rt, id)?.to_picture();
+                    let pic = canvas(rt, id)?;
                     for row in 0..rh {
                         for col in 0..rw {
-                            let c = pic
-                                .as_ref()
-                                .map(|p| p.pixels[((h - 1 - y - row) * w + x + col) as usize])
-                                .map(|p| [p.r, p.g, p.b, p.a])
-                                .unwrap_or([0; 4]);
+                            let p = pic.sample(x + col, h - 1 - y - row);
+                            let c = [p.r, p.g, p.b, p.a];
                             for (i, v) in c.into_iter().enumerate() {
                                 dst[4 * (row * rw + col) as usize + i] = V::Number(v.into());
                             }
@@ -348,76 +406,32 @@ pub(super) fn gpu() -> V {
     g
 }
 
-// A vertex-indexed triangle list with literal coordinates and a constant
-// fragment return is sufficient for solid fills without a vertex buffer.
-// Reject other expressions rather than substituting default geometry.
-fn shader_stage(source: &str, stage: &str, entry: &V) -> Option<String> {
-    let compact: String = source
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or_default())
-        .flat_map(str::chars)
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    let body = compact.split_once(stage)?.1.split_once("fn")?.1;
-    if let V::String(name) = entry {
-        if body.split_once('(')?.0 != name {
-            return None;
-        }
-    }
-    Some(body.split_once('{')?.1.split_once('}')?.0.to_string())
-}
-
 fn pipeline(desc: &V) -> EvalResult {
-    let stage = |name: &str, attr: &str| {
+    let stage = |name: &str| {
         let config = get(desc, name);
         let V::String(code) = get(&get(&config, "module"), "code") else {
             return Err(err("Missing shader module"));
         };
-        shader_stage(&code, attr, &get(&config, "entryPoint"))
-            .ok_or_else(|| err("Missing shader entry point"))
+        let entry = match get(&config, "entryPoint") {
+            V::String(name) => Some(name),
+            V::Undefined => None,
+            _ => return Err(err("Invalid shader entry point")),
+        };
+        Ok((code, entry))
     };
-    let vertex = stage("vertex", "@vertex")?;
-    let fragment = stage("fragment", "@fragment")?;
-    let output = fragment
-        .strip_prefix("return")
-        .filter(|v| v.starts_with("vec4") && v.ends_with(");"))
+    let (source, entry) = stage("vertex")?;
+    let vertices = shader::gpu_positions(&source, entry.as_deref())
+        .ok_or_else(|| err("Expected vertex-indexed literal positions"))?;
+    let (source, entry) = stage("fragment")?;
+    let value = shader::gpu_color(&source, entry.as_deref())
         .ok_or_else(|| err("Expected a constant fragment result"))?;
-    let color = vector(output).ok_or_else(|| err("Invalid fragment vector"))?;
-    let (positions, position) = vertex
-        .split_once("return")
-        .ok_or_else(|| err("Missing position return"))?;
-    if !position.starts_with("vec4") || !position.contains('[') || !position.ends_with(");") {
-        return Err(err("Expected an indexed vertex position"));
-    }
-    let positions = positions
-        .replace("vec2<f32>(", "vec2(")
-        .replace("vec2f(", "vec2(");
-    let mut vertices = Vec::new();
-    for pair in positions.split("vec2(").skip(1) {
-        let pair = pair
-            .split_once(')')
-            .and_then(|(p, _)| p.split_once(','))
-            .ok_or_else(|| err("Invalid vertex pair"))?;
-        for value in [pair.0, pair.1] {
-            let n = value
-                .trim_end_matches('f')
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite())
-                .ok_or_else(|| err("Expected literal vertex coordinates"))?;
-            vertices.push(V::Number(n));
-        }
-    }
-    if vertices.is_empty() {
-        return Err(err("Missing position array"));
-    }
     let p = object();
-    set(&p, "positions", array(vertices));
     set(
         &p,
-        "color",
-        array(color.map(|v| V::Number(v as f64 / 255.)).to_vec()),
+        "positions",
+        array(vertices.into_iter().map(|n| V::Number(n.into())).collect()),
     );
+    set(&p, "color", color_value(rgba(value.map(f64::from))?));
     Ok(p)
 }
 
@@ -454,7 +468,8 @@ fn device() -> V {
                         if vertices.len() != 6 {
                             return Err(err("Invalid triangle"));
                         }
-                        let (w, h) = canvas(rt, id)?.dimensions();
+                        let target = canvas(rt, id)?;
+                        let (w, h) = (target.width, target.height);
                         Some(std::array::from_fn(|i| {
                             [
                                 (number(&vertices, i * 2) + 1.) * w as f64 / 2.,
@@ -468,8 +483,8 @@ fn device() -> V {
         }
         for (id, c, points) in jobs {
             rt.tick_budget()?;
-            if let Some(triangle) = points {
-                canvas(rt, id)?.triangle(triangle, c);
+            if let Some(points) = points {
+                triangle(canvas(rt, id)?, points, c, None);
             } else {
                 clear(rt, id, c)?;
             }
@@ -506,11 +521,7 @@ fn device() -> V {
                     let bytes = color(&c)?;
                     let op = object();
                     set(&op, "canvas", target);
-                    set(
-                        &op,
-                        "clearValue",
-                        array(bytes.map(|v| V::Number(v as f64 / 255.)).to_vec()),
-                    );
+                    set(&op, "clearValue", color_value(bytes));
                     ops.push(op);
                 } else if !matches!(load,V::String(s) if s=="load") {
                     return Err(err("Invalid attachment load operation"));

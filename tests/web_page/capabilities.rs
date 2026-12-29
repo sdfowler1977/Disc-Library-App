@@ -9,8 +9,13 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
     let cli = dir.join("cli.ppm");
-    let mut input = json!({"action":"render","url":page,"width":128,"height":64,"output":cli,
- "required_capabilities":["webgl","webgpu","webrtc","object_embed","indexeddb","service_workers","woff","woff2"]});
+    let mut input = json!({
+        "action":"render", "url":page, "width":128, "height":64, "output":cli,
+        "required_capabilities":[
+            "webgl_cpu_clear_readback", "webgpu_cpu_pass_clear", "in_document_ordered_data_channels",
+            "object_embed", "indexeddb", "service_workers", "woff", "woff2"
+        ]
+    });
     let result = run_cli(&home, &["--web-page", &input.to_string()]);
     assert!(
         result.status.success(),
@@ -24,6 +29,29 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
         json!({"action":"render","url":dir.join("missing.html")}),
     );
     assert_eq!(missing["isError"], true, "{missing}");
+    for name in ["webgl", "webgpu", "webrtc"] {
+        let request = json!({"action":"negotiate","required_capabilities":["canvas_2d", name]});
+        let cli_error = run_cli(&home, &["--web-page", &request.to_string()]);
+        assert!(!cli_error.status.success());
+        assert!(String::from_utf8_lossy(&cli_error.stderr).contains(name));
+        let rejected = server.tool_call("web_page", request);
+        assert_eq!(rejected["isError"], true, "{rejected}");
+        assert!(rejected["content"].to_string().contains(name), "{rejected}");
+    }
+    let settings = server.rpc(
+        "tools/call",
+        json!({"name":"settings_get","arguments":{"key":"capture.ad_skip_enter_frames"}}),
+    );
+    assert_eq!(settings["result"]["isError"], false, "{settings}");
+    let negotiated = server.tool_call(
+        "web_page",
+        json!({"action":"negotiate","required_capabilities":input["required_capabilities"]}),
+    );
+    assert_eq!(negotiated["isError"], false, "{negotiated}");
+    assert_eq!(
+        negotiated["structuredContent"]["contract"]["required_capabilities"],
+        input["required_capabilities"]
+    );
     let served = dir.join("served.ppm");
     input["output"] = json!(served);
     let result = server.tool_call("web_page", input);
@@ -50,6 +78,187 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
     );
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["title"], "On air", "{report}");
+}
+
+#[test]
+fn fragment_expression_controls_readback_and_exported_pixels() {
+    let dir = scratch_dir("fragment");
+    let page = dir.join("fragment.html");
+    let home = dir.join("profile");
+    std::fs::create_dir(&home).unwrap();
+    let source = r#"<html><body style="margin:0;background:black">
+    <canvas id="surface" width="16" height="16"></canvas><script>
+    const gl=document.getElementById('surface').getContext('webgl');
+    const v=gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(v,'attribute vec2 p; void main(){gl_Position=vec4(p,0.,1.);}');
+    gl.compileShader(v);
+    const f=gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(f,'precision mediump float; void main(){gl_FragColor=EXPRESSION;}');
+    gl.compileShader(f);
+    const program=gl.createProgram();
+    gl.attachShader(program,v); gl.attachShader(program,f); gl.linkProgram(program);
+    console.log('status',gl.getShaderParameter(f,gl.COMPILE_STATUS),gl.getProgramParameter(program,gl.LINK_STATUS));
+    gl.useProgram(program);
+    gl.clearColor(0,0,1,1); gl.clear(gl.COLOR_BUFFER_BIT);
+    const b=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,b);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+    gl.drawArrays(gl.TRIANGLES,0,3);
+    const pixel=new Uint8Array(4);
+    gl.readPixels(8,8,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+    console.log('rgba',pixel[0],pixel[1],pixel[2],pixel[3]);
+    </script></body></html>"#;
+    let output = dir.join("canvas.ppm");
+    let request = json!({
+        "action":"render","url":page,"width":16,"height":16,"output":output,
+        "required_capabilities":["webgl_cpu_clear_readback","webgl_cpu_solid_triangles"]
+    });
+    std::fs::write(
+        &page,
+        source.replace("EXPRESSION", "vec4(1.0, 0.0, 0.0, 1.0) * 0.0"),
+    )
+    .unwrap();
+    let result = run_cli(&home, &["--web-page", &request.to_string()]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["script_errors"], json!([]), "{report}");
+    assert_eq!(report["warnings"], json!([]), "{report}");
+    assert!(
+        report["console_logs"]
+            .to_string()
+            .contains("status true true"),
+        "{report}"
+    );
+    assert!(
+        report["console_logs"].to_string().contains("rgba 0 0 0 0"),
+        "{report}"
+    );
+    let pixels = std::fs::read(&output).unwrap();
+    assert_eq!(
+        pixels.strip_prefix(b"P6\n16 16\n255\n").unwrap(),
+        &[0; 16 * 16 * 3]
+    );
+
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+    let server = Server::start(&home, pick_port());
+    let mut served = request;
+    served["output"] = json!(dir.join("served.ppm"));
+    let response = server.tool_call("web_page", served.clone());
+    assert_eq!(response["isError"], false, "{response}");
+    assert_eq!(response["structuredContent"]["script_errors"], json!([]));
+    assert_eq!(std::fs::read(dir.join("served.ppm")).unwrap(), pixels);
+
+    // An unimplemented operand cannot silently turn into the leading literal.
+    std::fs::write(
+        &page,
+        source.replace("EXPRESSION", "vec4(1.0, 0.0, 0.0, 1.0) * gl_FragCoord.x"),
+    )
+    .unwrap();
+    served.as_object_mut().unwrap().remove("output");
+    let rejected = server.tool_call("web_page", served.clone());
+    let invalid = &rejected["structuredContent"];
+    assert!(
+        invalid["console_logs"]
+            .to_string()
+            .contains("status false false"),
+        "{invalid}"
+    );
+    assert!(
+        invalid["script_errors"]
+            .to_string()
+            .contains("Unlinked GL program"),
+        "{invalid}"
+    );
+    assert!(!invalid["warnings"].as_array().unwrap().is_empty());
+
+    // The same server still renders a different, nonzero expression exactly.
+    std::fs::write(
+        &page,
+        source.replace(
+            "EXPRESSION",
+            "vec4(2.,0.,0.,1.) * .25 + vec4(0.,.75,0.,.75)",
+        ),
+    )
+    .unwrap();
+    let next = dir.join("arithmetic.ppm");
+    served["output"] = json!(next);
+    let response = server.tool_call("web_page", served);
+    assert_eq!(response["isError"], false, "{response}");
+    let report = &response["structuredContent"];
+    assert_eq!(report["script_errors"], json!([]), "{report}");
+    assert!(
+        report["console_logs"]
+            .to_string()
+            .contains("rgba 128 191 0 255"),
+        "{report}"
+    );
+    let ppm = std::fs::read(next).unwrap();
+    assert_eq!(
+        ppm.strip_prefix(b"P6\n16 16\n255\n").unwrap(),
+        [128, 191, 0].repeat(16 * 16)
+    );
+}
+
+#[test]
+fn scene_requirements_survive_descriptor_migration() {
+    let mut descriptor = json!({"source":"overlay.html","required_capabilities":["in_document_ordered_data_channels"]});
+    let migrated =
+        web_page::operation(&json!({"action":"migrate","source_descriptor":descriptor})).unwrap();
+    assert_eq!(
+        migrated["canonical_descriptor"]["required_capabilities"],
+        descriptor["required_capabilities"]
+    );
+    for name in ["webgl", "webgpu", "webrtc"] {
+        descriptor["required_capabilities"] = json!(["canvas_2d", name]);
+        let error =
+            web_page::scene_source_request(&descriptor.to_string(), 16, 16, None).unwrap_err();
+        assert!(error.contains(name), "{error}");
+        let error =
+            web_page::operation(&json!({"action":"migrate","source_descriptor":descriptor}))
+                .unwrap_err();
+        assert!(error.contains(name), "{error}");
+    }
+}
+
+#[test]
+fn document_channels_deliver_in_order_and_reject_remote_descriptions() {
+    let dir = scratch_dir("channels");
+    let page = dir.join("channels.html");
+    std::fs::write(
+        &page,
+        r#"<html><head><title>messages</title></head><body><script>
+        const a=new RTCPeerConnection();
+        const b=new RTCPeerConnection();
+        const c=a.createDataChannel('captions');
+        b.ondatachannel=function(event){
+            event.channel.onmessage=function(e){document.title=document.title+' '+e.data;};
+        };
+        c.onopen=function(){c.send('one');c.send('two');};
+        const offer=await a.createOffer();
+        await a.setLocalDescription(offer);
+        await b.setRemoteDescription({type:offer.type,sdp:offer.sdp});
+        await b.setLocalDescription(await b.createAnswer());
+        await a.setRemoteDescription(b.localDescription);
+        </script><script>
+        const peer=new RTCPeerConnection();
+        await peer.setRemoteDescription({type:'offer',sdp:'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\n'});
+        </script></body></html>"#,
+    )
+    .unwrap();
+    let report = web_page::operation(&json!({
+        "action":"inspect", "url":page, "width":64, "height":32,
+        "required_capabilities":["in_document_ordered_data_channels"]
+    }))
+    .unwrap();
+    assert_eq!(report["title"], "messages one two", "{report}");
+    assert!(
+        report["script_errors"].to_string().contains("in-document"),
+        "{report}"
+    );
 }
 
 #[test]

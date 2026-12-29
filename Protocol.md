@@ -109,22 +109,31 @@ The Operations panel exposes Status, Negotiate, Inspect and Render. For example,
 this request negotiates the content features needed by a local overlay.
 
 ```json
-{"action":"negotiate","required_capabilities":["object_embed","webgl","webgpu","webrtc","service_workers","indexeddb","woff","woff2"]}
+{"action":"negotiate","required_capabilities":["object_embed","webgl_cpu_clear_readback","webgpu_cpu_pass_clear","in_document_ordered_data_channels","service_workers","indexeddb","woff","woff2"]}
 ```
 
-The following capabilities describe the renderer's current scope.
+The contract lists the operations available to page scripts. A request that
+requires `webgl`, `webgpu` or `webrtc` fails negotiation, including when mixed
+with supported capabilities. Choose the specific operations the page needs.
 
 * Object data and embed sources use the page's resource policy. They accept
   images, media frames and nested documents. An unreadable object displays its
   fallback children. External executable plugins cannot run.
-* Canvas graphics run on the CPU. WebGL supports clears, float position
-  attributes, triangle lists and strips, constant fragment colors and RGBA
-  readback. WebGPU supports canvas configuration, command submission, render
-  pass clears and vertex-indexed triangle lists with literal positions and
-  constant fragment colors. General shader programs and compute passes are
-  outside this subset.
-* Peer connections negotiate ordered data channels between peers in the
-  same document. They do not exchange traffic with remote peers.
+* `webgl_cpu_clear_readback` covers color clears and RGBA byte readback.
+  `webgl_cpu_solid_triangles` draws triangle lists and strips from float
+  positions passed through to clip space. The fragment shader assigns one
+  constant color. It can combine numeric scalars and four-component vectors
+  using parentheses and the arithmetic operators `+`, `-`, `*` and `/`.
+  Unsupported expressions fail compilation and prevent linking.
+* `webgpu_cpu_pass_clear` covers canvas configuration and queued render pass
+  clears. `webgpu_cpu_literal_solid_triangles` draws triangle lists with
+  vertex-indexed literal positions and a constant fragment color. General
+  shaders, compute passes and hardware execution are unavailable.
+* `in_document_ordered_data_channels` delivers ordered messages between
+  two script peers in the same document during a render. The page can use
+  `RTCPeerConnection` for this local exchange. The `sdp` field carries an opaque
+  document-local reference. No remote signaling, network transport or media
+  connection is available.
 * Each document can register a scoped worker script for install, activate
   and fetch events during the render. Worker responses can supply text or
   JSON to page fetches. No worker stays running after rendering.

@@ -885,9 +885,9 @@ impl DomArena {
             .unwrap_or_default()
     }
 
-    pub fn ensure_canvas_2d(&mut self, id: NodeId) -> bool {
+    pub fn ensure_canvas(&mut self, id: NodeId, is_2d: bool) -> Result<bool, String> {
         if self.tag_name(id) != Some("canvas") {
-            return false;
+            return Ok(false);
         }
         if self.nodes[id.0].canvas.is_none() {
             let w = self
@@ -900,9 +900,9 @@ impl DomArena {
                 .and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok())
                 .filter(|&v| v > 0)
                 .unwrap_or(150);
-            self.nodes[id.0].canvas = Some(Canvas2dContext::new(w, h));
+            self.nodes[id.0].canvas = Some(Canvas2dContext::new(w, h, is_2d)?);
         }
-        true
+        Ok(true)
     }
 
     /// Rebuild `Document` from the mutated DOM arena and collect any rendered

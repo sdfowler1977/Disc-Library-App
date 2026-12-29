@@ -70,9 +70,11 @@ pub const CAPABILITIES: &[&str] = &[
     "javascript_dom",
     "canvas_2d",
     "object_embed",
-    "webgl",
-    "webgpu",
-    "webrtc",
+    "webgl_cpu_clear_readback",
+    "webgl_cpu_solid_triangles",
+    "webgpu_cpu_pass_clear",
+    "webgpu_cpu_literal_solid_triangles",
+    "in_document_ordered_data_channels",
     "service_workers",
     "indexeddb",
     "woff",
@@ -143,8 +145,9 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_
 pub const SUPPORTED: &[&str] = &[
     "documents read from a local path, a file:// URL or an http(s):// URL",
     "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, object, embed, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
-    "WebGL canvas clears and triangle rasterization, WebGPU canvas render passes and command queues",
-    "WebRTC in-document peer data channels, service workers for scoped fetch handlers and IndexedDB object stores",
+    "CPU WebGL subset with color clears, RGBA byte readback and solid triangle lists and strips using pass-through positions",
+    "CPU WebGPU subset with queued render pass clears and solid triangle lists using vertex-indexed literal positions",
+    "ordered data channels within one document, service workers for scoped fetch handlers and IndexedDB object stores",
     "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, and isolated local/same-origin fetch)",
     "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face TrueType, WOFF and WOFF2 loading and custom properties (--var / var())",
     "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
@@ -159,7 +162,7 @@ pub const SUPPORTED: &[&str] = &[
 /// What this renderer does not carry, named so a document that relies on it is
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
-    "external executable plugins, remote peer transports and hardware shader execution",
+    "external executable plugins, remote WebRTC connections, general shader programs, compute passes and hardware shader execution",
     "non-TrueType outlines and explicit collection face selection",
 ];
 
@@ -523,6 +526,15 @@ pub fn negotiate_contract(object: &Map<String, Value>) -> R<NegotiatedContract> 
             })?
     };
 
+    Ok(NegotiatedContract {
+        schema: negotiated_schema,
+        required_capabilities: required_capabilities(object)?,
+        migrated: false,
+        migrations_applied: Vec::new(),
+    })
+}
+
+fn required_capabilities(object: &Map<String, Value>) -> R<Vec<String>> {
     let mut required_capabilities = Vec::new();
     if let Some(val) = object.get("required_capabilities") {
         match val {
@@ -552,12 +564,7 @@ pub fn negotiate_contract(object: &Map<String, Value>) -> R<NegotiatedContract> 
         }
     }
 
-    Ok(NegotiatedContract {
-        schema: negotiated_schema,
-        required_capabilities,
-        migrated: false,
-        migrations_applied: Vec::new(),
-    })
+    Ok(required_capabilities)
 }
 
 /// Canonical migrated representation of a persisted web-page source descriptor.
@@ -608,6 +615,11 @@ fn migrate_persisted_object(value: &Value) -> R<(Map<String, Value>, Vec<String>
         .ok_or("A persisted web page source descriptor must be a JSON object")?;
     let mut out = Map::new();
     let mut migrations = Vec::new();
+
+    // Scene loading and nested migration must not drop an explicit requirement.
+    if src.contains_key("required_capabilities") {
+        out.insert("required_capabilities".into(), json!(required_capabilities(src)?));
+    }
 
     const ALIASES: &[(&str, &str)] = &[
         ("source", "url"),

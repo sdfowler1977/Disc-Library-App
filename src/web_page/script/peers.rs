@@ -10,7 +10,9 @@ pub(super) struct Peer {
 fn description(id: usize, kind: &str) -> V {
     let d = object();
     set(&d, "type", string(kind));
-    set(&d,"sdp",string(format!("v=0\r\no=- {id} 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:data\r\na=sctp-port:5000\r\na=setup:{}\r\n",if kind=="offer"{"actpass"}else{"active"})));
+    // Keep the description field used by page scripts, without advertising
+    // a network address, port or transport that this document cannot use.
+    set(&d, "sdp", string(format!("document/{kind}/{id}")));
     d
 }
 fn channel(id: usize, index: usize, label: V) -> V {
@@ -147,14 +149,13 @@ pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
             };
             let kind = rt.to_string_val(&get(&d, "type"));
             let sdp = rt.to_string_val(&get(&d, "sdp"));
-            let Some(other) = sdp.lines().find_map(|line| {
-                line.strip_prefix("o=- ")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<usize>()
-                    .ok()
-            }) else {
-                return Ok(rejected("Invalid peer description"));
+            let Some(other) = sdp
+                .strip_prefix("document/")
+                .and_then(|rest| rest.strip_prefix(&kind))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .and_then(|value| value.parse::<usize>().ok())
+            else {
+                return Ok(rejected("Expected an in-document channel description"));
             };
             if !matches!(kind.as_str(), "offer" | "answer")
                 || local != (other == id)

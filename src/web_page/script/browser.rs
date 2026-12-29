@@ -183,7 +183,9 @@ pub(super) fn context(rt: &mut Runtime, id: NodeId, kind: &str) -> EvalResult {
             V::Null
         });
     }
-    if !matches!(kind, "2d" | "webgl" | "webgl2" | "webgpu") || !rt.arena.ensure_canvas_2d(id) {
+    if !matches!(kind, "2d" | "webgl" | "webgl2" | "webgpu")
+        || !rt.arena.ensure_canvas(id, kind == "2d").map_err(err)?
+    {
         return Ok(V::Null);
     }
     let ctx = match kind {

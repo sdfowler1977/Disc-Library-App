@@ -50,6 +50,7 @@ pub(crate) struct Canvas2dContext {
     width: u32,
     height: u32,
     surface: Option<Surface>,
+    attachment: Option<Picture>,
     state: SavedState,
     stack: Vec<SavedState>,
     path: Vec<PathCmd>,
@@ -60,14 +61,36 @@ pub(crate) struct Canvas2dContext {
 }
 
 impl Canvas2dContext {
-    pub fn new(width: u32, height: u32) -> Self {
+    pub fn new(width: u32, height: u32, is_2d: bool) -> Result<Self, String> {
         let w = width.max(1);
         let h = height.max(1);
-        let surface = Surface::new(w, h).ok();
-        Self {
+        // GL and GPU render targets store straight RGBA bytes. A shader write
+        // replaces the previous pixel, including when its alpha is zero.
+        let (surface, attachment) = if is_2d {
+            (Some(Surface::new(w, h)?), None)
+        } else {
+            let count = (w as usize)
+                .checked_mul(h as usize)
+                .ok_or("Canvas size overflow")?;
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Canvas allocation: {e}"))?;
+            pixels.resize(count, Rgba::transparent());
+            (
+                None,
+                Some(Picture {
+                    width: w,
+                    height: h,
+                    pixels,
+                }),
+            )
+        };
+        Ok(Self {
             width: w,
             height: h,
             surface,
+            attachment,
             state: SavedState::default(),
             stack: Vec::new(),
             path: Vec::new(),
@@ -75,37 +98,15 @@ impl Canvas2dContext {
             stroke_style_text: "#000000".into(),
             font_text: "16px sans-serif".into(),
             dirty: false,
-        }
+        })
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
 
-    pub fn clear_color(&mut self, rgba: [u8; 4]) -> Result<(), String> {
-        let [r, g, b, a] = rgba;
-        self.surface
-            .as_mut()
-            .ok_or("Canvas surface allocation failed")?
-            .fill(Pixel::from_color(Color::bytes(r, g, b, a)));
-        self.dirty = true;
-        Ok(())
-    }
-
-    pub fn triangle(&mut self, points: [[f64; 2]; 3], rgba: [u8; 4]) {
-        let saved = self.state.clone();
-        self.state.fill_style = Rgba::new(rgba[0], rgba[1], rgba[2], rgba[3]);
-        self.begin_path();
-        for (i, [x, y]) in points.into_iter().enumerate() {
-            if i == 0 {
-                self.move_to(x, y)
-            } else {
-                self.line_to(x, y)
-            }
-        }
-        self.close_path();
-        self.fill();
-        self.state = saved;
+    pub fn attachment(&mut self) -> Option<&mut Picture> {
+        self.attachment.as_mut()
     }
 
     pub fn set_fill_style(&mut self, value: &str) {
@@ -473,6 +474,9 @@ impl Canvas2dContext {
     }
 
     pub fn to_picture(&self) -> Option<Picture> {
+        if let Some(picture) = &self.attachment {
+            return Some(picture.clone());
+        }
         if !self.dirty {
             return None;
         }

@@ -166,9 +166,24 @@ fn the_status_action_reports_the_source_surface() {
             .is_some_and(|text| text.contains("javascript"))),
         "the report names in-house javascript execution as supported"
     );
-    for name in ["object_embed", "webgl", "webgpu", "webrtc", "service_workers", "indexeddb", "woff", "woff2"] {
-        assert!(status["contract"]["capabilities"].as_array().unwrap().contains(&json!(name)), "{name}");
+    let capabilities = status["contract"]["capabilities"].as_array().unwrap();
+    for name in [
+        "object_embed",
+        "webgl_cpu_clear_readback",
+        "webgl_cpu_solid_triangles",
+        "webgpu_cpu_pass_clear",
+        "webgpu_cpu_literal_solid_triangles",
+        "in_document_ordered_data_channels",
+        "service_workers",
+        "indexeddb",
+        "woff",
+        "woff2",
+    ] {
+        assert!(capabilities.contains(&json!(name)), "{name}");
         assert!(!status["unsupported"].to_string().to_lowercase().contains(name));
+    }
+    for name in ["webgl", "webgpu", "webrtc"] {
+        assert!(!capabilities.contains(&json!(name)), "{name}");
     }
 
     // A request that names no action reads the same report.
