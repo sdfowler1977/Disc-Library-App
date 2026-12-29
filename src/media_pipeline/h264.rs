@@ -47,64 +47,171 @@ const PRODUCTION_NAL_TYPES: &[u8] = &[1, 5, 6, 7, 8, 9, 12];
 /// the picture itself. Every other message, including the
 /// `user_data_unregistered` message an encoder uses to sign its own work, is
 /// provenance and never reaches a file.
-const PLAYBACK_SEI_PAYLOAD_TYPES: &[u8] = &[0, 1, 3, 4];
+const PLAYBACK_SEI_PAYLOAD_TYPES: &[u32] = &[0, 1, 3, 4];
 
-/// Split an AVCC sample into the NAL units it carries.
-fn avcc_nal_units(sample: &[u8]) -> Vec<&[u8]> {
+/// Strictly split a length-prefixed AVCC sample into the NAL units it carries.
+///
+/// Rejects truncated length prefixes, zero-length NALs, truncated NAL payloads,
+/// trailing garbage, and empty samples so provenance bytes cannot hide outside
+/// parsed NAL boundaries.
+fn parse_avcc_nal_units(sample: &[u8], nal_length_size: usize) -> Result<Vec<&[u8]>, String> {
+    if !(1..=4).contains(&nal_length_size) {
+        return Err(format!("invalid AVCC NAL length size {nal_length_size}"));
+    }
     let mut out = Vec::new();
     let mut pos = 0usize;
-    while pos + 4 <= sample.len() {
-        let len = u32::from_be_bytes([
-            sample[pos],
-            sample[pos + 1],
-            sample[pos + 2],
-            sample[pos + 3],
-        ]) as usize;
-        pos += 4;
+    while pos < sample.len() {
+        if pos + nal_length_size > sample.len() {
+            return Err("truncated NAL length prefix in a production sample".to_string());
+        }
+        let mut len = 0usize;
+        for &b in &sample[pos..pos + nal_length_size] {
+            len = (len << 8) | usize::from(b);
+        }
+        pos += nal_length_size;
         if len == 0 || pos + len > sample.len() {
-            break;
+            return Err("invalid or truncated NAL unit in a production sample".to_string());
         }
         out.push(&sample[pos..pos + len]);
         pos += len;
     }
-    out
+    if out.is_empty() {
+        return Err("the video sample carries no NAL unit".to_string());
+    }
+    Ok(out)
 }
 
-/// The payload types of the SEI messages inside one SEI NAL unit.
-///
-/// A message that cannot be read ends the list, so a malformed tail is never
-/// mistaken for another message.
-fn sei_payload_types(nal: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut pos = 1usize; // the NAL header byte
-    while pos < nal.len() {
-        let mut payload_type = 0u32;
-        while pos < nal.len() && nal[pos] == 0xFF {
-            payload_type += 255;
-            pos += 1;
-        }
-        if pos >= nal.len() {
-            break;
-        }
-        payload_type += u32::from(nal[pos]);
-        pos += 1;
-        let mut payload_size = 0usize;
-        while pos < nal.len() && nal[pos] == 0xFF {
-            payload_size += 255;
-            pos += 1;
-        }
-        if pos >= nal.len() {
-            break;
-        }
-        payload_size += usize::from(nal[pos]);
-        pos += 1;
-        if payload_size == 0 || pos + payload_size > nal.len() {
-            break;
-        }
-        out.push(payload_type as u8);
-        pos += payload_size;
+/// Split a 4-byte length-prefixed AVCC sample into the NAL units it carries.
+fn avcc_nal_units(sample: &[u8]) -> Vec<&[u8]> {
+    parse_avcc_nal_units(sample, 4).unwrap_or_default()
+}
+
+/// Append one NAL unit with a big-endian `nal_length_size`-byte length prefix.
+fn write_avcc_nal(out: &mut Vec<u8>, nal: &[u8], nal_length_size: usize) -> Result<(), String> {
+    let max_len = if nal_length_size == 4 {
+        u32::MAX as usize
+    } else {
+        (1usize << (nal_length_size * 8)) - 1
+    };
+    if nal.is_empty() || nal.len() > max_len {
+        return Err("NAL unit length exceeds AVCC length prefix range".to_string());
     }
-    out
+    let be = (nal.len() as u32).to_be_bytes();
+    out.extend_from_slice(&be[4 - nal_length_size..]);
+    out.extend_from_slice(nal);
+    Ok(())
+}
+
+/// Parse all SEI `(payload_type, payload_bytes)` messages inside an SEI NAL.
+///
+/// Unescapes EBSP emulation prevention bytes first and returns `None` if the
+/// NAL carries no valid SEI message or has a truncated/malformed tail so
+/// non-playback payloads can never sneak past via malformed framing.
+fn parse_sei_messages(nal: &[u8]) -> Option<Vec<(u32, Vec<u8>)>> {
+    if nal.len() < 2 {
+        return None;
+    }
+    let rbsp = ebsp_to_rbsp(nal);
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < rbsp.len() {
+        if rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0) {
+            break;
+        }
+        let mut payload_type = 0u32;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            payload_type = payload_type.checked_add(255)?;
+            pos += 1;
+        }
+        let &last_type = rbsp.get(pos)?;
+        payload_type = payload_type.checked_add(u32::from(last_type))?;
+        pos += 1;
+
+        let mut payload_size = 0usize;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            payload_size = payload_size.checked_add(255)?;
+            pos += 1;
+        }
+        let &last_size = rbsp.get(pos)?;
+        payload_size = payload_size.checked_add(usize::from(last_size))?;
+        pos += 1;
+
+        let end = pos.checked_add(payload_size)?;
+        if end > rbsp.len() {
+            return None;
+        }
+        out.push((payload_type, rbsp[pos..end].to_vec()));
+        pos = end;
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Re-encode retained playback SEI messages into an EBSP NAL unit.
+fn encode_sei_nal(nal_header: u8, messages: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut rbsp = Vec::new();
+    for (ptype, payload) in messages {
+        let mut t = *ptype;
+        while t >= 255 {
+            rbsp.push(0xFF);
+            t -= 255;
+        }
+        rbsp.push(t as u8);
+        let mut s = payload.len();
+        while s >= 255 {
+            rbsp.push(0xFF);
+            s -= 255;
+        }
+        rbsp.push(s as u8);
+        rbsp.extend_from_slice(payload);
+    }
+    rbsp.push(0x80);
+    rbsp_to_ebsp(nal_header, &rbsp)
+}
+
+/// Remove the supplementary enhancement information a player does not need
+/// from a length-prefixed AVCC sample with the given NAL length prefix size
+/// (`1..=4`, from `avcC` byte 4).
+///
+/// A production sample keeps only the messages that describe the picture, so
+/// an encoder's own `user_data_unregistered` signature, a statistics block or
+/// any other tool metadata never reaches the file. Mixed SEI NAL units retain
+/// only their playback messages; malformed SEI NAL units are dropped.
+pub fn strip_non_playback_sei_with_len_size(
+    sample: &[u8],
+    nal_length_size: usize,
+) -> Result<Vec<u8>, String> {
+    let nals = parse_avcc_nal_units(sample, nal_length_size)?;
+    let mut out = Vec::with_capacity(sample.len());
+    for nal in nals {
+        let nal_type = nal[0] & 0x1F;
+        if nal_type != 6 {
+            write_avcc_nal(&mut out, nal, nal_length_size)?;
+            continue;
+        }
+        let Some(messages) = parse_sei_messages(nal) else {
+            continue;
+        };
+        if messages
+            .iter()
+            .all(|(ptype, _)| PLAYBACK_SEI_PAYLOAD_TYPES.contains(ptype))
+        {
+            write_avcc_nal(&mut out, nal, nal_length_size)?;
+        } else {
+            let kept: Vec<(u32, Vec<u8>)> = messages
+                .into_iter()
+                .filter(|(ptype, _)| PLAYBACK_SEI_PAYLOAD_TYPES.contains(ptype))
+                .collect();
+            if !kept.is_empty() {
+                let rebuilt = encode_sei_nal(nal[0], &kept);
+                write_avcc_nal(&mut out, &rebuilt, nal_length_size)?;
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Remove the supplementary enhancement information a player does not need.
@@ -113,41 +220,19 @@ fn sei_payload_types(nal: &[u8]) -> Vec<u8> {
 /// an encoder's own `user_data_unregistered` signature, a statistics block or
 /// any other tool metadata never reaches the file.
 pub fn strip_non_playback_sei(sample: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(sample.len());
-    let mut pos = 0usize;
-    while pos + 4 <= sample.len() {
-        let len = u32::from_be_bytes([
-            sample[pos],
-            sample[pos + 1],
-            sample[pos + 2],
-            sample[pos + 3],
-        ]) as usize;
-        if len == 0 || pos + 4 + len > sample.len() {
-            break;
-        }
-        let nal = &sample[pos + 4..pos + 4 + len];
-        let nal_type = nal[0] & 0x1F;
-        let keep = nal_type != 6
-            || sei_payload_types(nal)
-                .iter()
-                .all(|t| PLAYBACK_SEI_PAYLOAD_TYPES.contains(t));
-        if keep {
-            out.extend_from_slice(&sample[pos..pos + 4 + len]);
-        }
-        pos += 4 + len;
-    }
-    out
+    strip_non_playback_sei_with_len_size(sample, 4).unwrap_or_else(|_| sample.to_vec())
 }
 
-/// Refuse a production sample that carries anything but playback information.
+/// Refuse a production sample that carries anything but playback information,
+/// using the given AVCC NAL length prefix size (`1..=4`).
 ///
 /// The check runs on every sample that is written, so a stream that arrived
 /// from elsewhere cannot smuggle an encoder signature into a finished file.
-pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
-    let nals = avcc_nal_units(sample);
-    if nals.is_empty() {
-        return Err("the video sample carries no NAL unit".to_string());
-    }
+pub fn verify_avcc_sample_clean_with_len_size(
+    sample: &[u8],
+    nal_length_size: usize,
+) -> Result<(), String> {
+    let nals = parse_avcc_nal_units(sample, nal_length_size)?;
     for nal in nals {
         let nal_type = nal[0] & 0x1F;
         if !PRODUCTION_NAL_TYPES.contains(&nal_type) {
@@ -168,7 +253,12 @@ pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
             }
         }
         if nal_type == 6 {
-            for payload_type in sei_payload_types(nal) {
+            let Some(messages) = parse_sei_messages(nal) else {
+                return Err(
+                    "malformed supplemental NAL unit in a production sample".to_string(),
+                );
+            };
+            for (payload_type, _) in messages {
                 if !PLAYBACK_SEI_PAYLOAD_TYPES.contains(&payload_type) {
                     return Err(format!(
                         "forbidden supplemental payload type {payload_type} in a production sample"
@@ -178,6 +268,14 @@ pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Refuse a production sample that carries anything but playback information.
+///
+/// The check runs on every sample that is written, so a stream that arrived
+/// from elsewhere cannot smuggle an encoder signature into a finished file.
+pub fn verify_avcc_sample_clean(sample: &[u8]) -> Result<(), String> {
+    verify_avcc_sample_clean_with_len_size(sample, 4)
 }
 
 
