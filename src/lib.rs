@@ -24,6 +24,7 @@ pub mod quality_guard;
 pub mod video_filters;
 pub mod studio_audio_mixer;
 pub mod studio_compositor;
+pub mod radio_podcast;
 pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod keyframe_motion;

@@ -214,6 +214,7 @@ pub struct Mp4Writer {
     brand: Mp4Brand,
     video_fourcc: [u8; 4],
     video_config_fourcc: [u8; 4],
+    video_depth: u16,
     color_nclx: Option<(u16, u16, u16, bool)>,
     avcc_record: Vec<u8>,
     video: VideoState,
@@ -338,6 +339,7 @@ impl Mp4Writer {
             brand: if quicktime_brand { Mp4Brand::QuickTime } else { Mp4Brand::Isom },
             video_fourcc: *b"avc1",
             video_config_fourcc: *b"avcC",
+            video_depth: 0x0018,
             color_nclx: None,
             avcc_record: Vec::new(),
             video: VideoState {
@@ -373,7 +375,18 @@ impl Mp4Writer {
     ) {
         self.video_fourcc = sample_fourcc;
         self.video_config_fourcc = config_fourcc;
+        self.video_depth = 0x0018;
         self.avcc_record = config_record;
+    }
+
+    /// Supply an uncompressed/raw QuickTime visual sample entry fourcc (such as
+    /// `b64a` 16-bit-per-channel ARGB) with its explicit `stsd` bit depth and
+    /// no codec configuration child box.
+    pub fn set_video_raw_codec(&mut self, sample_fourcc: [u8; 4], depth_bits: u16) {
+        self.video_fourcc = sample_fourcc;
+        self.video_config_fourcc = [0; 4];
+        self.video_depth = depth_bits;
+        self.avcc_record.clear();
     }
 
     /// Select the container brand written into the leading `ftyp` box (`isom`, `M4A `, or `qt  `).
@@ -1038,7 +1051,11 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let cfg_box = box_wrap(&self.video_config_fourcc, &self.avcc_record);
+        let cfg_box = if self.avcc_record.is_empty() {
+            Vec::new()
+        } else {
+            box_wrap(&self.video_config_fourcc, &self.avcc_record)
+        };
         let mut vis_body = Vec::with_capacity(78 + cfg_box.len());
         vis_body.extend_from_slice(&[0u8; 6]);
         vis_body.extend_from_slice(&1u16.to_be_bytes());
@@ -1050,9 +1067,11 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&0u32.to_be_bytes());
         vis_body.extend_from_slice(&1u16.to_be_bytes());
         vis_body.extend_from_slice(&[0u8; 32]);
-        vis_body.extend_from_slice(&0x0018u16.to_be_bytes());
+        vis_body.extend_from_slice(&self.video_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
-        vis_body.extend_from_slice(&cfg_box);
+        if !cfg_box.is_empty() {
+            vis_body.extend_from_slice(&cfg_box);
+        }
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
             let mut colr_body = Vec::with_capacity(11);
             colr_body.extend_from_slice(b"nclx");
@@ -1846,6 +1865,7 @@ pub struct Mp4Track {
     pub codec: String,
     pub width: u32,
     pub height: u32,
+    pub video_depth: u16,
     pub sample_rate: u32,
     pub channels: u16,
     pub avcc_record: Vec<u8>,
@@ -2721,6 +2741,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         codec,
         width,
         height,
+        video_depth,
         avcc_record,
         field_order,
         audio_specific_config,
@@ -2894,6 +2915,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         codec,
         width,
         height,
+        video_depth,
         sample_rate,
         channels,
         avcc_record,
@@ -2953,6 +2975,7 @@ type StsdInfo = (
     String,
     u32,
     u32,
+    u16,
     Vec<u8>,
     Option<(u8, u8)>,
     [u8; 2],
@@ -2973,6 +2996,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut codec = String::from_utf8_lossy(&code).into_owned();
     let mut width = 0u32;
     let mut height = 0u32;
+    let mut video_depth = 0u16;
     let mut avcc_record = Vec::new();
     let mut field_order = None;
     let mut audio_specific_config = [0u8; 2];
@@ -2982,10 +3006,13 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"b64a" | b"mp4v" | b"m2v1" | b"mp2v") {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
+        if body.len() >= 76 {
+            video_depth = u16::from_be_bytes([body[74], body[75]]);
+        }
         if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
             let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
             if let Some(config) = find_child_box(body, 78, config_box) {

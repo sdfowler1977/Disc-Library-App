@@ -3901,8 +3901,10 @@ fn operation_result_lines(
                     resp["layers"].as_u64().unwrap_or(0)));
                 if let Some(enc) = resp.get("encode").and_then(OperationValue::as_object) {
                     push_wrapped(&mut lines, format!(
-                        "Encode: {} {} ({}-pass)  ·  {}/{} fps CFR={}  ·  {} frame(s)",
+                        "Encode: {} ({} {}-bit) {} ({}-pass)  ·  {}/{} fps CFR={}  ·  {} frame(s)",
                         enc.get("codec").and_then(OperationValue::as_str).unwrap_or("h264"),
+                        enc.get("measured_profile").and_then(OperationValue::as_str).unwrap_or("high"),
+                        enc.get("measured_bit_depth").and_then(OperationValue::as_u64).unwrap_or(8),
                         enc.get("rate_control").and_then(OperationValue::as_str).unwrap_or("vbr"),
                         enc.get("passes").and_then(OperationValue::as_u64).unwrap_or(1),
                         enc.get("fps_num").and_then(OperationValue::as_u64).unwrap_or(30),
@@ -3932,6 +3934,93 @@ fn operation_result_lines(
                     resp["canvas"]["width"].as_u64().unwrap_or(0),
                     resp["canvas"]["height"].as_u64().unwrap_or(0),
                     resp["outputs"].as_array().map_or(0, Vec::len)));
+            }
+            return Some((lines, "Details"));
+        }
+        if kind == "radio_podcast" {
+            let mut lines = Vec::new();
+            let act = resp["action"].as_str().unwrap_or("status");
+            push_wrapped(&mut lines, format!("Radio & Podcast: {act}"));
+            match act {
+                "status" => {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Catalog: {} station(s)  ·  {} podcast(s)  ·  {} schedule(s) ({} enabled)",
+                            resp["stations"].as_u64().unwrap_or(0),
+                            resp["podcasts"].as_u64().unwrap_or(0),
+                            resp["schedules"].as_u64().unwrap_or(0),
+                            resp["enabled_schedules"].as_u64().unwrap_or(0),
+                        ),
+                    );
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Store: {}  ·  Workers: {}",
+                            resp["store_path"].as_str().unwrap_or("—"),
+                            resp["worker_budget"].as_u64().unwrap_or(1),
+                        ),
+                    );
+                }
+                "record_station" => {
+                    if let Some(rec) = resp.get("receipt") {
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Station: {}  ·  Captured: {}  ·  Tracks: {} written, {} skipped",
+                                rec["station_id"].as_str().unwrap_or("—"),
+                                format_byte_count(rec["bytes_captured"].as_u64().unwrap_or(0)),
+                                rec["tracks_written"].as_array().map_or(0, Vec::len),
+                                rec["tracks_skipped"].as_array().map_or(0, Vec::len),
+                            ),
+                        );
+                    }
+                }
+                "record_parallel" | "schedule_run_due" => {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Batch: {} succeeded  ·  {} failed  ·  Workers: {}",
+                            resp["succeeded"].as_u64().unwrap_or(0),
+                            resp["failed"].as_u64().unwrap_or(0),
+                            resp["workers"].as_u64().unwrap_or(1),
+                        ),
+                    );
+                }
+                "sync_podcasts" => {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Podcasts synced: {} ({} succeeded, {} failed)",
+                            resp["synced_feeds"].as_u64().unwrap_or(0),
+                            resp["succeeded"].as_u64().unwrap_or(0),
+                            resp["failed"].as_u64().unwrap_or(0),
+                        ),
+                    );
+                }
+                "download_episode" => {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Episode: {}  ·  {}  ·  {}",
+                            resp["title"].as_str().unwrap_or("—"),
+                            format_byte_count(resp["bytes"].as_u64().unwrap_or(0)),
+                            resp["path"].as_str().unwrap_or("—"),
+                        ),
+                    );
+                }
+                _ => {
+                    if let Some(count) = resp["count"]
+                        .as_u64()
+                        .or_else(|| resp["due_count"].as_u64())
+                        .or_else(|| resp["episode_count"].as_u64())
+                        .or_else(|| resp["total_stations"].as_u64())
+                        .or_else(|| resp["total_podcasts"].as_u64())
+                        .or_else(|| resp["total_schedules"].as_u64())
+                    {
+                        push_wrapped(&mut lines, format!("Items: {count}"));
+                    }
+                }
             }
             return Some((lines, "Details"));
         }
@@ -4341,6 +4430,66 @@ impl OperationPanel {
             if self.action == "status" {
                 fields.clear();
             }
+        } else if self.kind == "radio_podcast" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "list_stations" | "list_podcasts" | "schedule_list" => {
+                        key == "store_path"
+                    }
+                    "add_station" => matches!(
+                        key,
+                        "id" | "name" | "url" | "genre" | "country" | "language" | "codec"
+                            | "bitrate_kbps" | "icy_metadata" | "store_path"
+                    ),
+                    "remove_station" | "remove_podcast" | "schedule_remove" => {
+                        matches!(key, "id" | "store_path")
+                    }
+                    "discover_stations" => matches!(
+                        key,
+                        "directory_url" | "import_discovered" | "query" | "genre" | "country"
+                            | "language" | "codec" | "min_bitrate_kbps" | "store_path"
+                    ),
+                    "record_station" => matches!(
+                        key,
+                        "station_id" | "url" | "output_dir" | "output_format" | "duration_seconds"
+                            | "max_bytes" | "split_tracks" | "skip_ads" | "ad_keywords"
+                            | "min_track_bytes" | "icy_metadata" | "store_path"
+                    ),
+                    "record_parallel" => matches!(
+                        key,
+                        "station_ids" | "output_dir" | "output_format" | "duration_seconds"
+                            | "max_bytes" | "split_tracks" | "skip_ads" | "ad_keywords"
+                            | "max_workers" | "store_path"
+                    ),
+                    "subscribe_podcast" => matches!(
+                        key,
+                        "id" | "name" | "feed_url" | "genre" | "language" | "auto_download"
+                            | "max_episodes" | "store_path"
+                    ),
+                    "fetch_feed" => matches!(key, "podcast_id" | "feed_url" | "store_path"),
+                    "download_episode" => matches!(
+                        key,
+                        "podcast_id" | "url" | "episode_index" | "guid" | "output_dir"
+                            | "output_format" | "store_path"
+                    ),
+                    "sync_podcasts" => matches!(
+                        key,
+                        "podcast_id" | "output_dir" | "output_format" | "store_path"
+                    ),
+                    "schedule_add" => matches!(
+                        key,
+                        "id" | "name" | "target_kind" | "target_id" | "mode" | "start_epoch_s"
+                            | "time_of_day_utc" | "weekdays" | "duration_seconds" | "max_bytes"
+                            | "output_dir" | "output_format" | "split_tracks" | "skip_ads"
+                            | "ad_keywords" | "enabled" | "store_path"
+                    ),
+                    "schedule_due" | "schedule_run_due" => {
+                        matches!(key, "now_epoch_s" | "max_workers" | "store_path")
+                    }
+                    _ => true,
+                }
+            });
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -4683,6 +4832,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "studio_compositor"
+                | "radio_podcast"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());

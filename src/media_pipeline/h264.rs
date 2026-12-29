@@ -515,6 +515,8 @@ pub struct H264EncoderConfig {
     pub matrix_coefficients: Option<u8>,
     /// True when the coded stream uses full-range (0..255) video levels.
     pub full_range: bool,
+    /// True when VUI `fixed_frame_rate_flag` should advertise constant frame rate.
+    pub fixed_frame_rate: bool,
     /// How many pictures between two anchors wait for a later picture.
     ///
     /// A picture that waits is predicted from the picture before it and from
@@ -550,6 +552,7 @@ impl H264EncoderConfig {
             transfer_characteristics: None,
             matrix_coefficients: None,
             full_range: false,
+            fixed_frame_rate: true,
             b_frames: 0,
         }
     }
@@ -2173,6 +2176,7 @@ impl RealH264Encoder {
             config.transfer_characteristics,
             config.matrix_coefficients,
             config.full_range,
+            config.fixed_frame_rate,
         );
         let pps_nal = build_pps_nal(config.use_cabac);
         let rate_ctrl = RateController::with_mode(
@@ -7233,6 +7237,7 @@ fn build_sps_nal(
     transfer_characteristics: Option<u8>,
     matrix_coefficients: Option<u8>,
     full_range: bool,
+    fixed_frame_rate: bool,
 ) -> Vec<u8> {
     let level_idc: u32 = if mb_w * mb_h > 8704 { 51 } else { 42 };
     let mut bw = BitWriter::new();
@@ -7286,7 +7291,7 @@ fn build_sps_nal(
     bw.write_bit(true); // timing_info_present_flag
     bw.write_bits(1, 32); // num_units_in_tick
     bw.write_bits(fps.max(1) * 2, 32); // time_scale
-    bw.write_bit(true); // fixed_frame_rate_flag
+    bw.write_bit(fixed_frame_rate); // fixed_frame_rate_flag
     bw.write_bit(false); // nal_hrd_parameters_present_flag
     bw.write_bit(false); // vcl_hrd_parameters_present_flag
     bw.write_bit(false); // pic_struct_present_flag

@@ -193,7 +193,6 @@ fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
 /// A machine with no optical drive, a non-optical path, an unreadable medium,
 /// or a zero-sector session reports a non-sound condition and fails honestly.
 pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
     let params = validate_drive_health_input(input)?;
     let report_path = params.report_path;
     match &params.path {
@@ -721,7 +720,6 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     if a.len() > 3 {
         return Err(usage.into());
@@ -1162,10 +1160,10 @@ fn validate_strict_operation_fields(
                     "width", "height", "transparent", "bit_depth", "cancel_file",
                     "accelerator", "layout", "transition", "transition_to_scene",
                     "transition_progress", "frames", "fps", "fps_num", "fps_den", "cfr",
-                    "codec", "rate_control", "passes", "bitrate_kbps", "max_bitrate_kbps",
-                    "qp", "crf", "keyframe_interval", "b_frames", "profile", "color_space",
-                    "full_range", "audio_source", "audio_tracks", "audio_bitrate_kbps",
-                    "audio_resync",
+                    "frame_durations_ms", "codec", "rate_control", "passes", "bitrate_kbps",
+                    "max_bitrate_kbps", "qp", "crf", "keyframe_interval", "b_frames", "profile",
+                    "color_space", "full_range", "audio_source", "audio_tracks",
+                    "audio_bitrate_kbps", "audio_resync",
                 ],
                 other => return Err(format!("Unknown studio_compositor action {other}")),
             };
@@ -1181,8 +1179,16 @@ fn validate_strict_operation_fields(
                     {
                         return Err(format!("studio_compositor.{key} must be a positive 32-bit integer"));
                     }
-                    "bit_depth" if !matches!(value.as_u64(), Some(8 | 16)) =>
-                        return Err("studio_compositor.bit_depth must be 8 or 16".into()),
+                    "bit_depth" if !matches!(value.as_u64(), Some(8 | 10 | 16)) =>
+                        return Err("studio_compositor.bit_depth must be 8, 10, or 16".into()),
+                    "frame_durations_ms"
+                        if !value.as_array().is_some_and(|arr| {
+                            !arr.is_empty()
+                                && arr.iter().all(|v| v.as_u64().is_some_and(|n| n > 0 && n <= u32::MAX as u64))
+                        }) =>
+                    {
+                        return Err("studio_compositor.frame_durations_ms must be a non-empty array of positive integers".into());
+                    }
                     "passes" if !matches!(value.as_u64(), Some(1 | 2)) =>
                         return Err("studio_compositor.passes must be 1 or 2".into()),
                     "qp" | "crf" if !value.as_u64().is_some_and(|n| n <= 51) =>
@@ -5082,7 +5088,7 @@ pub(crate) fn studio_compositor_input_schema() -> Value {
     props.insert("width".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     props.insert("height".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     props.insert("transparent".into(), json!({"type": "boolean"}));
-    props.insert("bit_depth".into(), json!({"type": "integer", "enum": [8, 16]}));
+    props.insert("bit_depth".into(), json!({"type": "integer", "enum": [8, 10, 16]}));
     props.insert("cancel_file".into(), json!({"type": "string", "minLength": 1}));
     props.insert("accelerator".into(), json!({"type": "string", "minLength": 1}));
     props.insert("layout".into(), json!({"type": "string", "enum": ["program", "studio_mode", "multiview"]}));
@@ -5094,7 +5100,8 @@ pub(crate) fn studio_compositor_input_schema() -> Value {
     props.insert("fps_num".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     props.insert("fps_den".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     props.insert("cfr".into(), json!({"type": "boolean"}));
-    props.insert("codec".into(), json!({"type": "string", "enum": ["h264", "h264_intra", "hevc", "hevc_intra"]}));
+    props.insert("frame_durations_ms".into(), json!({"type": "array", "minItems": 1, "items": {"type": "integer", "minimum": 1, "maximum": u32::MAX}}));
+    props.insert("codec".into(), json!({"type": "string", "enum": ["h264", "h264_intra", "hevc", "hevc_intra", "b64a"]}));
     props.insert("rate_control".into(), json!({"type": "string", "enum": ["vbr", "cbr", "cqp", "crf", "lossless"]}));
     props.insert("passes".into(), json!({"type": "integer", "enum": [1, 2]}));
     props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
@@ -5103,7 +5110,7 @@ pub(crate) fn studio_compositor_input_schema() -> Value {
     props.insert("crf".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
     props.insert("keyframe_interval".into(), json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
     props.insert("b_frames".into(), json!({"type": "integer", "minimum": 0, "maximum": 3}));
-    props.insert("profile".into(), json!({"type": "string", "enum": ["baseline", "main", "high", "mezzanine"]}));
+    props.insert("profile".into(), json!({"type": "string", "enum": ["baseline", "main", "main10", "high", "mezzanine"]}));
     props.insert("color_space".into(), json!({"type": "string", "enum": ["bt709", "bt601", "bt2020_pq", "bt2020_hlg"]}));
     props.insert("full_range".into(), json!({"type": "boolean"}));
     props.insert("audio_source".into(), json!({"type": "string", "minLength": 1}));
@@ -6578,6 +6585,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "studio_compositor" => crate::screen_capture::studio::compositor::operation(&x),
+        "radio_podcast" => {
+            sync_memory_budget_settings()?;
+            crate::radio_podcast::operation(&x)
+        }
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.

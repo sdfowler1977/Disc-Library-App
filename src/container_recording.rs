@@ -729,12 +729,15 @@ impl HevcBitWriter {
 }
 
 /// Real ITU-T H.265 / ISO 23008-2 intra encoder using 16x16 PCM coding units
-/// (`CtbLog2SizeY = 4`, `pcm_enabled_flag = 1`, `EncodeTerminate` CABAC coding).
+/// (`CtbLog2SizeY = 4`, `pcm_enabled_flag = 1`, `EncodeTerminate` CABAC coding),
+/// supporting both 8-bit Main (`profile_idc = 1`) and 10-bit Main 10
+/// (`profile_idc = 2`) with VUI colourimetry signalling.
 pub(crate) struct HevcIntraEncoder {
     coded_w: usize,
     coded_h: usize,
     display_w: usize,
     display_h: usize,
+    bit_depth: u8,
     vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
@@ -743,22 +746,54 @@ pub(crate) struct HevcIntraEncoder {
 
 impl HevcIntraEncoder {
     pub(crate) fn new(width: usize, height: usize, fps: (u32, u32)) -> Self {
+        Self::new_with_config(width, height, fps, 8, None)
+    }
+
+    /// Build a lossless all-intra HEVC encoder at 8-bit (Main, `profile_idc = 1`)
+    /// or 10-bit (Main 10, `profile_idc = 2`), optionally embedding VUI
+    /// colourimetry (`primaries`, `transfer`, `matrix`, `full_range`).
+    pub(crate) fn new_with_config(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        bit_depth: u8,
+        color_nclx: Option<(u8, u8, u8, bool)>,
+    ) -> Self {
+        let bit_depth = if bit_depth == 10 { 10 } else { 8 };
+        let profile_idc: u8 = if bit_depth == 10 { 2 } else { 1 };
+        let compat_flags: u32 = if bit_depth == 10 {
+            0x2000_0000
+        } else {
+            0x6000_0000
+        };
         let coded_w = width.div_ceil(16) * 16;
         let coded_h = height.div_ceil(16) * 16;
-        let vps = Self::build_vps();
-        let sps = Self::build_sps(coded_w, coded_h, width, height, fps);
+        let vps = Self::build_vps(profile_idc, compat_flags);
+        let sps = Self::build_sps(
+            coded_w,
+            coded_h,
+            width,
+            height,
+            fps,
+            bit_depth,
+            profile_idc,
+            compat_flags,
+            color_nclx,
+        );
         let pps = Self::build_pps();
         let hvcc = crate::hevc_av1::build_hvcc(&crate::hevc_av1::HevcConfiguration {
             profile_tier_level: crate::hevc_av1::ProfileTierLevel {
-                profile_idc: 1,
+                profile_idc,
+                compatibility_flags: compat_flags,
+                constraint_flags: 0xB000_0000_0000,
                 level_idc: 120,
                 ..crate::hevc_av1::ProfileTierLevel::default()
             },
             min_spatial_segmentation_idc: 0,
             parallelism_type: 0,
             chroma_format: 1,
-            bit_depth_luma: 8,
-            bit_depth_chroma: 8,
+            bit_depth_luma: bit_depth,
+            bit_depth_chroma: bit_depth,
             average_frame_rate: 0,
             constant_frame_rate: 0,
             temporal_layers: 1,
@@ -787,6 +822,7 @@ impl HevcIntraEncoder {
             coded_h,
             display_w: width,
             display_h: height,
+            bit_depth,
             vps,
             sps,
             pps,
@@ -800,7 +836,7 @@ impl HevcIntraEncoder {
         out
     }
 
-    fn build_vps() -> Vec<u8> {
+    fn build_vps(profile_idc: u8, compat_flags: u32) -> Vec<u8> {
         let mut b = HevcBitWriter::new();
         b.bits(4, 0);
         b.bit(true);
@@ -810,8 +846,8 @@ impl HevcIntraEncoder {
         b.bit(true);
         b.bits(16, 0xffff);
         b.zeroes(3);
-        b.bits(5, 1);
-        b.bits(32, 0x6000_0000);
+        b.bits(5, u64::from(profile_idc));
+        b.bits(32, u64::from(compat_flags));
         b.bits(48, 0xB000_0000_0000);
         b.bits(8, 120);
         b.bit(true);
@@ -825,20 +861,27 @@ impl HevcIntraEncoder {
         Self::wrap_nal(crate::hevc_av1::VIDEO_PARAMETER_SET, &b.finish_rbsp())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_sps(
         coded_w: usize,
         coded_h: usize,
         display_w: usize,
         display_h: usize,
         fps: (u32, u32),
+        bit_depth: u8,
+        profile_idc: u8,
+        compat_flags: u32,
+        color_nclx: Option<(u8, u8, u8, bool)>,
     ) -> Vec<u8> {
+        let depth_minus8 = u32::from(bit_depth.saturating_sub(8));
+        let pcm_depth_minus1 = u64::from(bit_depth.saturating_sub(1));
         let mut b = HevcBitWriter::new();
         b.bits(4, 0);
         b.bits(3, 0);
         b.bit(true);
         b.zeroes(3);
-        b.bits(5, 1);
-        b.bits(32, 0x6000_0000);
+        b.bits(5, u64::from(profile_idc));
+        b.bits(32, u64::from(compat_flags));
         b.bits(48, 0xB000_0000_0000);
         b.bits(8, 120);
         b.ue(0); // sps_seq_parameter_set_id
@@ -853,8 +896,8 @@ impl HevcIntraEncoder {
             b.ue(0);
             b.ue(((coded_h - display_h) / 2) as u32);
         }
-        b.ue(0); // bit_depth_luma_minus8
-        b.ue(0); // bit_depth_chroma_minus8
+        b.ue(depth_minus8); // bit_depth_luma_minus8
+        b.ue(depth_minus8); // bit_depth_chroma_minus8
         b.ue(0); // log2_max_pic_order_cnt_lsb_minus4
         b.bit(true);
         b.ue(0);
@@ -870,8 +913,8 @@ impl HevcIntraEncoder {
         b.bit(false); // amp_enabled_flag
         b.bit(false); // sample_adaptive_offset_enabled_flag
         b.bit(true); // pcm_enabled_flag
-        b.bits(4, 7); // pcm_sample_bit_depth_luma_minus1 = 7 (8-bit)
-        b.bits(4, 7); // pcm_sample_bit_depth_chroma_minus1 = 7 (8-bit)
+        b.bits(4, pcm_depth_minus1); // pcm_sample_bit_depth_luma_minus1
+        b.bits(4, pcm_depth_minus1); // pcm_sample_bit_depth_chroma_minus1
         b.ue(1); // log2_min_pcm_luma_coding_block_size_minus3 = 1 (16x16)
         b.ue(0); // log2_diff_max_min_pcm_luma_coding_block_size = 0 (16x16)
         b.bit(true); // pcm_loop_filter_disabled_flag
@@ -882,7 +925,17 @@ impl HevcIntraEncoder {
         b.bit(true); // vui_parameters_present_flag
         b.bit(false); // aspect_ratio_info_present_flag
         b.bit(false); // overscan_info_present_flag
-        b.bit(false); // video_signal_type_present_flag
+        if let Some((primaries, transfer, matrix, full_range)) = color_nclx {
+            b.bit(true); // video_signal_type_present_flag
+            b.bits(3, 5); // video_format = unspecified
+            b.bit(full_range); // video_full_range_flag
+            b.bit(true); // colour_description_present_flag
+            b.bits(8, u64::from(primaries));
+            b.bits(8, u64::from(transfer));
+            b.bits(8, u64::from(matrix));
+        } else {
+            b.bit(false); // video_signal_type_present_flag
+        }
         b.bit(false); // chroma_loc_info_present_flag
         b.bit(false); // neutral_chroma_indication_flag
         b.bit(false); // field_seq_flag
@@ -924,6 +977,70 @@ impl HevcIntraEncoder {
 
     pub(crate) fn hvcc(&self) -> &[u8] {
         &self.hvcc
+    }
+
+    /// Encode one 10-bit YUV420p (`[0..=1023]`) picture into a 4-byte-length-prefixed
+    /// `hvc1` Main 10 lossless PCM IDR sample.
+    pub(crate) fn encode_idr_hvcc_10bit(&self, y: &[u16], u: &[u16], v: &[u16]) -> Vec<u8> {
+        let nal = self.encode_idr_nal_10bit(y, u, v);
+        let mut out = Vec::with_capacity(4 + nal.len());
+        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        out.extend_from_slice(&nal);
+        out
+    }
+
+    fn encode_idr_nal_10bit(&self, y: &[u16], u: &[u16], v: &[u16]) -> Vec<u8> {
+        debug_assert_eq!(self.bit_depth, 10);
+        let mut b = HevcBitWriter::new();
+        b.bit(true); // first_slice_segment_in_pic_flag = 1
+        b.bit(false); // no_output_of_prior_pics_flag = 0
+        b.ue(0); // slice_pic_parameter_set_id = 0
+        b.ue(2); // slice_type = I (2)
+        b.se(0); // slice_qp_delta = 0
+        b.byte_align_one();
+
+        let src_w = self.display_w;
+        let src_h = self.display_h;
+        let src_cw = src_w / 2;
+        let src_ch = src_h / 2;
+        let ctu_cols = self.coded_w / 16;
+        let ctu_rows = self.coded_h / 16;
+        let total_ctus = ctu_cols * ctu_rows;
+
+        // Per ITU-T H.265 7.3.8.7, each 16x16 10-bit PCM CTU carries 256 luma
+        // samples (2560 bits = 320 bytes), 64 Cb samples (640 bits = 80 bytes),
+        // and 64 Cr samples (640 bits = 80 bytes) = 480 bytes exact byte-aligned.
+        for idx in 0..total_ctus {
+            let cy = idx / ctu_cols;
+            let cx = idx % ctu_cols;
+            let prefix = if idx == 0 { [0xFE, 0x80] } else { [0xFD, 0x80] };
+            b.bytes.extend_from_slice(&prefix);
+            b.bit_pos += 16;
+            for dy in 0..16 {
+                let py = (cy * 16 + dy).min(src_h - 1);
+                for dx in 0..16 {
+                    let px = (cx * 16 + dx).min(src_w - 1);
+                    b.bits(10, u64::from(y[py * src_w + px] & 0x3FF));
+                }
+            }
+            for dy in 0..8 {
+                let py = (cy * 8 + dy).min(src_ch - 1);
+                for dx in 0..8 {
+                    let px = (cx * 8 + dx).min(src_cw - 1);
+                    b.bits(10, u64::from(u[py * src_cw + px] & 0x3FF));
+                }
+            }
+            for dy in 0..8 {
+                let py = (cy * 8 + dy).min(src_ch - 1);
+                for dx in 0..8 {
+                    let px = (cx * 8 + dx).min(src_cw - 1);
+                    b.bits(10, u64::from(v[py * src_cw + px] & 0x3FF));
+                }
+            }
+        }
+        b.bytes.extend_from_slice(&[0xFE, 0x80]);
+        b.bit_pos += 16;
+        Self::wrap_nal(19, &b.bytes)
     }
 
     /// Encode one YUV420p picture into a 4-byte-length-prefixed `hvc1` IDR sample.
