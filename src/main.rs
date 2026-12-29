@@ -71,6 +71,10 @@ mod game_capture;
 mod media_pipeline;
 mod moved_media;
 mod scene_chapters;
+mod ad_breaks;
+#[cfg(test)]
+#[path = "../tests/support/recorded_break.rs"]
+mod recorded_break;
 mod scene_cut;
 mod scene_qc;
 mod smart_crop;
