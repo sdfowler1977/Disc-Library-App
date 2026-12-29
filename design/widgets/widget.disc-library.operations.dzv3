@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:071d5c71b938e76a55458950c7657ac1728cb5fc5caf38a3ab8361c144891ba9",
+  "content_digest": "sha256:04aec1e99142ac450c009f7c2e1fc1873803faf8ab4fb2e32ec31c47d00ddbdc",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -3372,6 +3372,39 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "media_bookmarks": {
+      "label": "Media bookmarks",
+      "actions": [
+        "list",
+        "add_bookmark",
+        "rename_bookmark",
+        "reorder_bookmark",
+        "delete_bookmark",
+        "add_range",
+        "rename_range",
+        "reorder_range",
+        "delete_range",
+        "navigate",
+        "clear",
+        "export_range",
+        "export_chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "label:text",
+        "id:uint",
+        "position_ms:uint",
+        "start_ms:uint",
+        "end_ms:uint",
+        "index:uint",
+        "direction:choice:next|previous",
+        "kind:choice:bookmark|range",
+        "at_ms:uint",
+        "container:choice:mp4|mkv",
+        "format:choice:auto|index|metadata"
       ]
     }
   }

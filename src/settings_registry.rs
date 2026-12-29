@@ -6569,6 +6569,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "media_bookmarks",
+        "Local media bookmarks and labelled time ranges (list, add_bookmark, rename_bookmark, reorder_bookmark, delete_bookmark, add_range, rename_range, reorder_range, delete_range, navigate, clear, export_range, export_chapters)",
+        "{}",
+    ),
+    (
         "watch_folder_auto_convert",
         "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, stop, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms, reconcile_interval_ms, backoff_floor_ms, backoff_ceiling_ms, backoff_growth)",
         r#"{}"#,
@@ -12332,6 +12337,56 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Text(String::new()),
         Rule::WhipAudioTracks,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "media_bookmarks.store_dir",
+        "Folder for media bookmark stores (empty keeps each store beside its media file)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "media_bookmarks.default_label",
+        "Default label for a media bookmark or range created without one",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "media_bookmarks.max_entries",
+        "Most bookmarks and ranges one media file may hold (0 means no limit)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "media_bookmarks.export_container",
+        "Container a media bookmark range export is written in",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("mp4".into()),
+        Rule::Choice(&["mp4", "mkv"]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "media_bookmarks.chapter_format",
+        "How media bookmarks are written out as chapters",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "index", "metadata"]),
         BOTH_MODES,
         2,
     ));

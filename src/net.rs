@@ -482,6 +482,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
+                | "media_bookmarks"
                 | "ad_breaks"
                 | "scene_collections"
                 | "scene_cut"

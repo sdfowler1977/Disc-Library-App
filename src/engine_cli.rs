@@ -1980,6 +1980,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "media_bookmarks" => {
+            crate::media_bookmarks::validate_request_object(fields)?;
+        }
         "network_delivery" => {
             let action = match fields.get("action") {
                 None => "deliver",
@@ -7247,6 +7250,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "conversion_profiles"
             | "jpeg2000"
             | "live_chapter_markers"
+            | "media_bookmarks"
             | "scene_collections"
             | "scene_cut"
             | "target_quality_encoding"
@@ -8471,6 +8475,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "stream_health"
             | "jpeg2000"
             | "live_chapter_markers"
+            | "media_bookmarks"
             | "scene_collections"
             | "scene_cut"
             | "beat_analysis"
@@ -8574,6 +8579,21 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .unwrap_or("analyze");
         let allowed = crate::beat_analysis::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The bookmark store reads a different field set for each action, so a
+    // saved default that the action does not read is left out rather than
+    // carried into a request the action would refuse.
+    let media_bookmarks_allowed = if name == "media_bookmarks" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| "list".to_owned());
+        let allowed = crate::media_bookmarks::allowed_fields_for_action(&action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -8774,6 +8794,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "audials_autotag"
+                | "media_bookmarks"
         ) {
             // Keep the panel's request alongside the built fields instead of
             // moving it into them, so the saved settings below only fill what
@@ -8899,6 +8920,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = beat_analysis_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
+        if let Some(allowed) = media_bookmarks_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = caption_burn_in_allowed {
@@ -10156,6 +10180,11 @@ fn run_operation_inner(
                 }
             }
             crate::live_chapter_markers::operation(&x, live)
+        }
+        "media_bookmarks" => {
+            let fields = x.as_object().cloned().unwrap_or_default();
+            crate::media_bookmarks::validate_request_object(&fields)?;
+            crate::media_bookmarks::operation(&x)
         }
         "dlna" => {
             let action = x

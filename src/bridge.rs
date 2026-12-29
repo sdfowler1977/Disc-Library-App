@@ -10493,6 +10493,25 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "journal": {"type": "string"},
                     "finalize": {"type": "boolean"}
                 });
+            } else if name == crate::media_bookmarks::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::media_bookmarks::ACTIONS},
+                    "source": {"type": "string", "minLength": 1},
+                    "id": {"type": "integer", "minimum": 0},
+                    "label": {"type": "string"},
+                    "position_ms": {"type": "integer", "minimum": 0},
+                    "start_ms": {"type": "integer", "minimum": 0},
+                    "end_ms": {"type": "integer", "minimum": 0},
+                    "index": {"type": "integer", "minimum": 0},
+                    "direction": {"type": "string", "enum": ["next", "previous"]},
+                    "kind": {"type": "string", "enum": ["bookmark", "range"]},
+                    "at_ms": {"type": "integer", "minimum": 0},
+                    "output": {"type": "string"},
+                    "container": {"type": "string", "enum": crate::media_bookmarks::EXPORT_CONTAINERS},
+                    "format": {"type": "string", "enum": crate::media_bookmarks::CHAPTER_FORMATS}
+                });
             } else if name == "live_voice_chain" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);

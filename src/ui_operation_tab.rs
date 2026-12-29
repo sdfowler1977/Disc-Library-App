@@ -12136,6 +12136,16 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "media_bookmarks" {
+            // Each action reads its own fields, so the panel offers only the
+            // ones the chosen action takes and the request never carries a
+            // field the action would refuse.
+            let allowed = crate::media_bookmarks::allowed_fields_for_action(self.action)
+                .unwrap_or(&["action", "source"]);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                allowed.contains(&key)
+            });
         } else if self.kind == "scene_collections" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -12679,6 +12689,7 @@ impl OperationPanel {
                 | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
+                | "media_bookmarks"
                 | "ad_breaks"
                 | "scene_collections"
                 | "disc_mastering"
@@ -14606,6 +14617,8 @@ impl App {
                 "export"
             } else if value == "midi_control" {
                 "devices"
+            } else if value == "media_bookmarks" {
+                "list"
             } else {
                 "render"
             };
