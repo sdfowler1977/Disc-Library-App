@@ -2091,6 +2091,14 @@ fn bound_for(rule: &Rule) -> UpperBound {
 /// profile or an override may hold a different value, and the built-in
 /// default stays the value every layer above it falls back to.
 pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
+    // Cached because the deep command-line path rebuilds the registry several
+    // times per process; materialising the whole inventory on the stack each
+    // time is what overflows the main thread's stack down there.
+    static BUILT_IN: std::sync::OnceLock<Vec<SettingDescriptor>> = std::sync::OnceLock::new();
+    BUILT_IN.get_or_init(build_builtin_descriptors).clone()
+}
+
+fn build_builtin_descriptors() -> Vec<SettingDescriptor> {
     let mut entries = vec![
         descriptor(
             "accelerator",
