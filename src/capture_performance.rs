@@ -41,6 +41,7 @@
 //! name, no directory listings — so nothing identifying travels with the
 //! media.
 
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -160,7 +161,7 @@ pub fn measure_system_load(cpu: &mut CpuLoadMeter) -> SystemLoad {
 /// The runtime-configurable warning levels. Every level has a warning and a
 /// critical threshold; a metric at or above its warning level raises a
 /// warning, at or above its critical level raises a critical warning.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 pub struct PerformanceThresholds {
     /// Whole-machine CPU load that raises a warning, percent.
     pub cpu_warn_percent: f64,
@@ -1612,8 +1613,94 @@ pub fn validate_threshold_levels(fields: &Map<String, Value>) -> R<()> {
     apply_threshold_patch(&mut thresholds, &threshold_patch(fields))
 }
 
+/// Only the nested monitor snapshot describes a status. The envelope's
+/// activity flag accounts for a finished capture or an idle reset.
+fn persisted_status(record: &Value) -> Option<Value> {
+    let active = record["active"].as_bool()?;
+    let status = record.get("status")?;
+    if status["operation"] != OPERATION || status["action"] != "status" || status["ok"] != true {
+        return None;
+    }
+    status["active"].as_bool()?;
+    status["enabled"].as_bool()?;
+    status["started_ms"].as_u64()?;
+    status["elapsed_ms"].as_u64()?;
+    status["dropped_frames"].as_u64()?;
+    status["audio_underruns"].as_u64()?;
+    // A positional list cannot supply the named thresholds in a status reply.
+    status["thresholds"].as_object()?;
+    PerformanceThresholds::deserialize(&status["thresholds"])
+        .ok()?
+        .validate()
+        .ok()?;
+
+    let frames = status["frames"].as_u64()?;
+    let latest = status.get("latest")?;
+    if frames == 0 {
+        if !latest.is_null() {
+            return None;
+        }
+    } else if PerformanceSample::from_json(latest)?.seq != frames {
+        return None;
+    }
+    let totals = &status["totals"];
+    let measured = &status["measured"];
+    for (key, unit) in [
+        ("render_ms", "ms"),
+        ("encoder_ms", "ms"),
+        ("write_lag_ms", "ms"),
+        ("cpu_load_percent", "%"),
+        ("memory_load_percent", "%"),
+    ] {
+        let metric = &totals[key];
+        let samples = metric["samples"].as_u64()?;
+        if samples > frames || measured[key] != (samples > 0) || metric["unit"] != unit {
+            return None;
+        }
+        let valid_reading = |value: &Value| {
+            value
+                .as_f64()
+                .is_some_and(|v| v >= 0.0 && (unit != "%" || v <= 100.0))
+        };
+        match (samples, metric.get("avg")?, metric.get("max")?) {
+            (0, Value::Null, Value::Null) => {}
+            (1.., avg, max) if valid_reading(avg) && valid_reading(max) => {}
+            _ => return None,
+        }
+        if frames > 0 {
+            let value = latest.get(key)?;
+            if !value.is_null() && (samples == 0 || !valid_reading(value)) {
+                return None;
+            }
+        }
+    }
+    let memory = totals.get("process_memory_bytes_max")?;
+    if measured["process_memory_bytes"].as_bool()? {
+        memory.as_u64()?;
+    } else if !memory.is_null() {
+        return None;
+    }
+    if frames > 0 && !latest.get("process_memory_bytes")?.is_null() {
+        if latest["process_memory_bytes"].as_u64()? > memory.as_u64()? {
+            return None;
+        }
+    }
+    let warnings = &status["warnings"];
+    let current = warnings["active"].as_array()?;
+    if current.len() as u64 > warnings["total"].as_u64()? {
+        return None;
+    }
+    for warning in current {
+        PerformanceWarning::from_json(warning)?;
+    }
+    let mut view = status.clone();
+    view["active"] = json!(active);
+    view["source"] = json!("persisted");
+    Some(view)
+}
+
 /// Read the live or persisted view for `status` and `summary`. Returns
-/// `None` when neither the process nor the data directory holds a record.
+/// `None` when no usable record is available for the requested view.
 pub fn reported_view(action: &str) -> Option<Value> {
     if let Some(monitor) = live() {
         if let Ok(guard) = monitor.lock() {
@@ -1627,26 +1714,15 @@ pub fn reported_view(action: &str) -> Option<Value> {
         }
     }
     let persisted = load_state()?;
-    let active = persisted
-        .get("active")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if action == "summary" {
+        let active = persisted["active"].as_bool().unwrap_or(false);
         let summary = persisted.get("summary").cloned()?;
         let mut reported = summary;
         reported["source"] = json!("persisted");
         reported["active"] = json!(active);
         return Some(reported);
     }
-    // The persisted record carries the live view under "status"; report
-    // that so a cross-process status read carries the same shape as the
-    // live one.
-    let mut view = persisted.get("status").cloned().unwrap_or(persisted);
-    view["active"] = json!(active);
-    view["source"] = json!("persisted");
-    view["action"] = json!("status");
-    view["ok"] = json!(true);
-    Some(view)
+    persisted_status(&persisted)
 }
 
 /// The idle threshold view: the configured levels with no capture running.
@@ -1995,6 +2071,47 @@ mod tests {
         assert_eq!(loaded["frames"], json!(7));
         assert_eq!(loaded["summary"]["ok"], json!(true));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn persisted_status_requires_a_monitor_snapshot_with_matching_measurements() {
+        let mut monitor = monitor();
+        monitor.observe(
+            FrameMetrics {
+                encoder_ms: Some(12.5),
+                ..FrameMetrics::default()
+            },
+            None,
+        );
+        let record = monitor.persist_payload();
+        let status = persisted_status(&record).unwrap();
+        assert_eq!(status["latest"]["encoder_ms"], 12.5);
+        assert_eq!(status["measured"]["cpu_load_percent"], false);
+        assert!(status["latest"]["cpu_load_percent"].is_null());
+
+        for (path, invalid) in [
+            ("/active", json!("yes")),
+            ("/status", json!(false)),
+            ("/status", json!({"ok": true})),
+            ("/status/operation", json!("stream_health")),
+            ("/status/action", json!("summary")),
+            ("/status/frames", json!(-1)),
+            ("/status/latest", Value::Null),
+            ("/status/latest/encoder_ms", json!(-1.0)),
+            ("/status/thresholds", json!({})),
+            (
+                "/status/thresholds",
+                json!(vec![1; PerformanceThresholds::FIELDS.len()]),
+            ),
+            ("/status/thresholds/window_frames", json!(0)),
+            ("/status/measured/encoder_ms", json!(false)),
+            ("/status/totals/encoder_ms/avg", Value::Null),
+            ("/status/warnings/active", json!([null])),
+        ] {
+            let mut malformed = record.clone();
+            *malformed.pointer_mut(path).unwrap() = invalid;
+            assert!(persisted_status(&malformed).is_none(), "{path}");
+        }
     }
 
     static SESSION_LOCK: Mutex<()> = Mutex::new(());

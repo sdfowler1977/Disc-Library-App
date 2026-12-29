@@ -404,6 +404,40 @@ fn the_idle_surface_reports_thresholds_and_refuses_an_unrecorded_status() {
 }
 
 #[test]
+fn malformed_persisted_status_is_refused_without_disrupting_other_requests() {
+    let scratch = Scratch::new("malformed-status");
+    let data = scratch.data();
+    let path = data.join("capture_performance.json");
+    fs::write(&path, br#"{"active":true}"#).unwrap();
+    let error = cp_err(&data, json!({"action": "status"}));
+    assert!(
+        error.contains("capture_performance") && error.contains("status"),
+        "{error}"
+    );
+
+    seed_connections(&data);
+    let server = server(&data);
+    rpc_ok(&server, "capture_performance", json!({"action": "reset"}));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["status"]["ok"] = json!(false);
+    fs::write(&path, record.to_string()).unwrap();
+    let error = rpc_err(&server, "capture_performance", json!({"action": "status"}));
+    assert!(
+        error.contains("capture_performance") && error.contains("status"),
+        "{error}"
+    );
+    let summary = rpc_ok(&server, "capture_performance", json!({"action": "summary"}));
+    assert_eq!(summary["frames"], 0);
+    assert!(rpc_ok(&server, "stream_health", json!({"action": "status"})).is_object());
+
+    rpc_ok(&server, "capture_performance", json!({"action": "reset"}));
+    let status = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["active"], false);
+    assert_eq!(status["source"], "persisted");
+}
+
+#[test]
 fn threshold_patches_round_trip_through_flat_and_nested_spellings() {
     let scratch = Scratch::new("patch");
     let data = scratch.data();
