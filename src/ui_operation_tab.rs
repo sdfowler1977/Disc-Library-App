@@ -34320,5 +34320,100 @@ mod operation_tests {
             .expect("GUI status recovers after scoped failure");
         assert_eq!(status_out["action"], serde_json::json!("status"));
         assert_eq!(status_out["records"], serde_json::json!(0));
+
+        // GUI scan and match surface folder enumeration errors instead of
+        // silently dropping failing directory entries, then recover cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(std::path::PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let folder = data.path.join("enum-folder");
+            let locked = folder.join("locked-dir");
+            fs::create_dir_all(&locked).unwrap();
+
+            // Write a short real PCM WAV query so `match` decodes the query and
+            // reaches candidate folder expansion.
+            let query_wav = data.path.join("query.wav");
+            let sample_rate = 16_000u32;
+            let frames = sample_rate as usize * 4;
+            let data_len = (frames * 2) as u32;
+            let mut wav = Vec::with_capacity(44 + frames * 2);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f64 / sample_rate as f64;
+                let s = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.5
+                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25) as f32;
+                let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                wav.extend_from_slice(&q.to_le_bytes());
+            }
+            fs::write(&query_wav, &wav).unwrap();
+            fs::write(folder.join("top.wav"), &wav).unwrap();
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = RestoreMode(locked.clone());
+
+            app.action("op:action:scan").unwrap();
+            app.operation.fields.clear();
+            app.operation
+                .fields
+                .insert("sources".into(), folder.to_string_lossy().into_owned());
+            app.operation
+                .fields
+                .insert("recursive".into(), "true".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("locked-dir"),
+                "GUI scan must surface folder enumeration error, got {:?}",
+                app.operation.result
+            );
+
+            app.action("op:action:match").unwrap();
+            app.operation.fields.clear();
+            app.operation.source = query_wav.to_string_lossy().into_owned();
+            app.operation
+                .fields
+                .insert("sources".into(), folder.to_string_lossy().into_owned());
+            app.operation
+                .fields
+                .insert("recursive".into(), "true".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains("locked-dir"),
+                "GUI match must surface folder enumeration error, got {:?}",
+                app.operation.result
+            );
+
+            // Recovery after folder enumeration failures.
+            app.action("op:action:status").unwrap();
+            app.operation.source.clear();
+            app.operation.fields.clear();
+            execute(&mut app, &mut canvas);
+            let recovered = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect("GUI recovers after folder enumeration errors");
+            assert_eq!(recovered["action"], serde_json::json!("status"));
+        }
     }
 }

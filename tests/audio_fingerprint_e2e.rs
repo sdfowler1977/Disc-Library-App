@@ -1195,3 +1195,189 @@ fn status_and_match_report_unreadable_index_and_malformed_candidates() {
     assert_eq!(indexed_match["failed"], json!(0));
     assert_eq!(indexed_match["skipped_records"], json!(1));
 }
+
+#[test]
+fn folder_enumeration_errors_surface_through_cli_and_served_rpc() {
+    let fixtures = Fixtures::build("folder-enum-errors");
+    let data = &fixtures.data;
+
+    // Build a candidate folder containing a valid WAV alongside a failing entry
+    // so partial discovery would be observable if errors were silently dropped.
+    let broken_folder = fixtures.root.join("broken-folder");
+    fs::create_dir_all(&broken_folder).expect("create broken folder");
+    let valid_copy = broken_folder.join("valid-copy.wav");
+    fs::copy(&fixtures.gained, &valid_copy).expect("copy valid wav");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        // 1. Unreadable nested subfolder alongside a valid top-level WAV must
+        // fail both scan and match through CLI and served MCP/RPC instead of
+        // silently returning a partial candidate set.
+        let locked_sub = broken_folder.join("locked-subfolder");
+        fs::create_dir_all(&locked_sub).expect("create locked subfolder");
+        fs::copy(&fixtures.gained, locked_sub.join("hidden.wav")).expect("copy nested wav");
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000))
+            .expect("lock subfolder permissions");
+        let _restore = RestoreMode(locked_sub.clone());
+
+        let locked_index = fixtures.root.join("locked-scan.jsonl");
+        let cli_scan_err = fingerprint_fails(
+            data,
+            &json!({
+                "action": "scan",
+                "sources": [broken_folder.display().to_string()],
+                "index_path": locked_index.display().to_string(),
+                "recursive": true,
+            }),
+        );
+        assert!(
+            cli_scan_err.contains("locked-subfolder"),
+            "CLI scan error names unreadable subfolder: {cli_scan_err}"
+        );
+        assert!(
+            !locked_index.exists(),
+            "failed CLI folder scan must not write a partial index"
+        );
+
+        let cli_match_err = fingerprint_fails(
+            data,
+            &json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [broken_folder.display().to_string()],
+                "recursive": true,
+            }),
+        );
+        assert!(
+            cli_match_err.contains("locked-subfolder"),
+            "CLI match error names unreadable subfolder: {cli_match_err}"
+        );
+
+        // Serve MCP/RPC and verify both tools/call and direct RPC report the
+        // folder enumeration error and remain healthy afterward.
+        let server = Server::start(data);
+
+        let mcp_scan = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "scan",
+                "sources": [broken_folder.display().to_string()],
+                "index_path": locked_index.display().to_string(),
+                "recursive": true,
+            }),
+        );
+        assert_eq!(mcp_scan["isError"], json!(true), "{mcp_scan}");
+        assert!(mcp_scan.get("structuredContent").is_none());
+        let mcp_scan_msg = mcp_scan["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            mcp_scan_msg.contains("locked-subfolder"),
+            "MCP scan error names unreadable subfolder: {mcp_scan_msg}"
+        );
+
+        let mcp_match = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [broken_folder.display().to_string()],
+                "recursive": true,
+            }),
+        );
+        assert_eq!(mcp_match["isError"], json!(true), "{mcp_match}");
+        assert!(mcp_match.get("structuredContent").is_none());
+        let mcp_match_msg = mcp_match["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            mcp_match_msg.contains("locked-subfolder"),
+            "MCP match error names unreadable subfolder: {mcp_match_msg}"
+        );
+
+        let (rpc_status, rpc_match) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "audio_fingerprint",
+            "params": {
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [broken_folder.display().to_string()],
+                "recursive": true,
+            },
+        }));
+        assert_eq!(rpc_status, 200);
+        let rpc_err_msg = rpc_match["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            rpc_err_msg.contains("locked-subfolder"),
+            "direct RPC match error names unreadable subfolder: {rpc_match}"
+        );
+
+        // 2. Broken symlink entry inside a readable folder must also fail both
+        // scan and match instead of being silently dropped during expansion.
+        let symlink_folder = fixtures.root.join("symlink-folder");
+        fs::create_dir_all(&symlink_folder).expect("create symlink folder");
+        fs::copy(&fixtures.gained, symlink_folder.join("good.wav")).expect("copy good wav");
+        std::os::unix::fs::symlink(
+            fixtures.root.join("nonexistent-audio.wav"),
+            symlink_folder.join("broken-link.wav"),
+        )
+        .expect("create broken symlink");
+
+        let link_scan_err = fingerprint_fails(
+            data,
+            &json!({
+                "action": "scan",
+                "sources": [symlink_folder.display().to_string()],
+                "index_path": fixtures.root.join("link-scan.jsonl").display().to_string(),
+            }),
+        );
+        assert!(
+            link_scan_err.contains("broken-link.wav"),
+            "CLI scan surfaces broken symlink entry: {link_scan_err}"
+        );
+        let link_match_err = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [symlink_folder.display().to_string()],
+            }),
+        );
+        assert_eq!(link_match_err["isError"], json!(true), "{link_match_err}");
+        assert!(
+            link_match_err["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("broken-link.wav")),
+            "MCP match surfaces broken symlink entry: {link_match_err}"
+        );
+
+        // Scoped failure isolation: healthy scan + match on the valid album
+        // folder still succeed on both CLI and the same running MCP server.
+        let healthy_mcp = server.call(
+            "audio_fingerprint",
+            json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [fixtures.nested.display().to_string()],
+            }),
+        );
+        assert_eq!(healthy_mcp["isError"], json!(false), "{healthy_mcp}");
+        assert_eq!(healthy_mcp["structuredContent"]["matched"], json!(1));
+
+        let healthy_cli = fingerprint_ok(
+            data,
+            &json!({
+                "action": "match",
+                "source": fixtures.original.display().to_string(),
+                "sources": [fixtures.gained.display().to_string()],
+            }),
+        );
+        assert_eq!(healthy_cli["matched"], json!(1));
+    }
+}

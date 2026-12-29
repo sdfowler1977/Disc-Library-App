@@ -789,56 +789,99 @@ fn align(query: &Fingerprint, reference: &Fingerprint) -> Alignment {
 // The batch inputs
 // ---------------------------------------------------------------------------
 
+/// Read every entry path of one directory without dropping per-entry
+/// `ReadDir` errors.
+fn read_dir_paths(
+    dir: &Path,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<PathBuf>>> {
+    std::fs::read_dir(dir).map(|entries| entries.map(|entry| entry.map(|item| item.path())))
+}
+
 /// Expand the request's files and folders into the concrete files the scan
-/// or the match runs over, in a stable order.
-fn expand_inputs(inputs: &[String], recursive: bool) -> Result<Vec<PathBuf>, String> {
+/// or the match runs over, in a stable order. Filesystem enumeration errors
+/// (folder open, per-entry ReadDir failures, and unreadable entry metadata)
+/// are propagated rather than silently discarded.
+fn expand_inputs_with<F, I>(
+    inputs: &[String],
+    recursive: bool,
+    read_dir: &F,
+) -> Result<Vec<PathBuf>, String>
+where
+    F: Fn(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
     let mut files: Vec<PathBuf> = Vec::new();
     for input in inputs {
-        let path = PathBuf::from(input);
-        if path.is_dir() {
-            let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&path)
-                .map_err(|fault| format!("{}: {fault}", path.display()))?
-                .filter_map(|entry| entry.ok())
-                .collect();
-            let mut names: Vec<PathBuf> = entries
-                .iter()
-                .map(|entry| entry.path())
-                .filter(|entry| {
-                    entry.is_file()
-                        && entry
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| {
-                                INPUT_EXTENSIONS
-                                    .iter()
-                                    .any(|known| ext.eq_ignore_ascii_case(known))
-                            })
-                })
-                .collect();
-            names.sort();
-            files.extend(names);
-            if recursive {
-                let mut subdirectories: Vec<PathBuf> = entries
-                    .iter()
-                    .map(|entry| entry.path())
-                    .filter(|entry| entry.is_dir())
-                    .collect();
-                subdirectories.sort();
-                for directory in subdirectories {
-                    let nested: Vec<String> = vec![directory.to_string_lossy().into_owned()];
-                    let expanded = expand_inputs(&nested, recursive)?;
-                    files.extend(expanded);
-                }
-            }
-        } else if path.is_file() {
-            files.push(path);
-        } else {
-            return Err(format!("{}: no such file or folder", path.display()));
-        }
+        expand_path_with(Path::new(input), recursive, read_dir, &mut files)?;
     }
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+fn expand_path_with<F, I>(
+    path: &Path,
+    recursive: bool,
+    read_dir: &F,
+    files: &mut Vec<PathBuf>,
+) -> Result<(), String>
+where
+    F: Fn(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(fault) if fault.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("{}: no such file or folder", path.display()));
+        }
+        Err(fault) => {
+            return Err(format!("{}: {fault}", path.display()));
+        }
+    };
+    if metadata.is_dir() {
+        let reader =
+            read_dir(path).map_err(|fault| format!("{}: {fault}", path.display()))?;
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for entry in reader {
+            let entry_path =
+                entry.map_err(|fault| format!("{}: {fault}", path.display()))?;
+            entries.push(entry_path);
+        }
+        let mut names: Vec<PathBuf> = Vec::new();
+        let mut subdirectories: Vec<PathBuf> = Vec::new();
+        for entry_path in entries {
+            let entry_meta = std::fs::metadata(&entry_path)
+                .map_err(|fault| format!("{}: {fault}", entry_path.display()))?;
+            if entry_meta.is_file() {
+                if entry_path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        INPUT_EXTENSIONS
+                            .iter()
+                            .any(|known| ext.eq_ignore_ascii_case(known))
+                    })
+                {
+                    names.push(entry_path);
+                }
+            } else if recursive && entry_meta.is_dir() {
+                subdirectories.push(entry_path);
+            }
+        }
+        names.sort();
+        files.extend(names);
+        if recursive {
+            subdirectories.sort();
+            for directory in subdirectories {
+                expand_path_with(&directory, recursive, read_dir, files)?;
+            }
+        }
+    } else if metadata.is_file() {
+        files.push(path.to_path_buf());
+    } else {
+        return Err(format!("{}: not a file or folder", path.display()));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -897,11 +940,23 @@ fn fingerprint_action(fields: &Map<String, Value>, settings: &MatchSettings) -> 
 }
 
 fn scan_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
+    scan_action_with(fields, settings, &read_dir_paths)
+}
+
+fn scan_action_with<F, I>(
+    fields: &Map<String, Value>,
+    settings: &MatchSettings,
+    read_dir: &F,
+) -> Result<Value, String>
+where
+    F: Fn(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
     let inputs = input_list(fields);
     if inputs.is_empty() {
         return Err("The audio fingerprint scan needs sources".into());
     }
-    let files = expand_inputs(&inputs, settings.recursive)?;
+    let files = expand_inputs_with(&inputs, settings.recursive, read_dir)?;
     let (mut records, skipped_records) = read_index(&settings.index_path)?;
     let mut results = Vec::with_capacity(files.len());
     // The scans run on the bounded worker pool; the index is written once,
@@ -1026,6 +1081,18 @@ fn scan_files(
 }
 
 fn match_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
+    match_action_with(fields, settings, &read_dir_paths)
+}
+
+fn match_action_with<F, I>(
+    fields: &Map<String, Value>,
+    settings: &MatchSettings,
+    read_dir: &F,
+) -> Result<Value, String>
+where
+    F: Fn(&Path) -> std::io::Result<I>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
+{
     let source = field_str(fields, "source").ok_or("The audio fingerprint match needs one source file")?;
     let (query, _) = fingerprint_file(Path::new(source), settings)?;
     let inputs: Vec<String> = fields
@@ -1048,7 +1115,7 @@ fn match_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
     let mut candidate_errors: Vec<Value> = Vec::new();
     let mut skipped_records = 0usize;
     let candidates: Vec<(String, Fingerprint)> = if !inputs.is_empty() {
-        let files = expand_inputs(&inputs, settings.recursive)?;
+        let files = expand_inputs_with(&inputs, settings.recursive, read_dir)?;
         let outcomes = scan_files(&files, settings);
         let mut usable = Vec::new();
         for (file, outcome) in files.into_iter().zip(outcomes) {
@@ -1562,6 +1629,186 @@ mod tests {
                 assert_eq!(fp_l.anchors.len(), fp_r.anchors.len());
                 assert_eq!(fp_l.peak_count, fp_r.peak_count);
             }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_expansion_surfaces_readdir_item_errors_for_scan_and_match() {
+        let dir = test_dir("readdir-errors");
+        let query_wav = dir.join("query.wav");
+        let library_dir = dir.join("library");
+        let nested_dir = library_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).expect("nested folder");
+
+        let samples = tone_signal(16_000, 8);
+        let gained: Vec<f32> = samples.iter().map(|s| s * 0.45).collect();
+        write_pcm16_wav(&query_wav, 16_000, &samples);
+        let top_copy = library_dir.join("copy.wav");
+        let nested_copy = nested_dir.join("nested-copy.wav");
+        write_pcm16_wav(&top_copy, 16_000, &gained);
+        write_pcm16_wav(&nested_copy, 16_000, &gained);
+
+        // Simulate ReadDir opening `library_dir`, yielding one valid file, and
+        // then returning an I/O error on the next directory entry.
+        let top_copy_for_closure = top_copy.clone();
+        let top_item_error_reader = move |_dir: &Path| -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+            Ok(vec![
+                Ok(top_copy_for_closure.clone()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated readdir item failure",
+                )),
+            ])
+        };
+
+        let index_path = dir.join("should-not-exist.jsonl");
+        let mut settings = MatchSettings::default();
+        settings.index_path = index_path.clone();
+
+        let expand_err = expand_inputs_with(
+            &[library_dir.to_string_lossy().into_owned()],
+            true,
+            &top_item_error_reader,
+        )
+        .expect_err("expand_inputs_with must surface ReadDir item errors");
+        assert!(
+            expand_err.contains(&library_dir.to_string_lossy().to_string())
+                && expand_err.contains("simulated readdir item failure"),
+            "expand error names folder and fault: {expand_err}"
+        );
+
+        let scan_fields = json!({
+            "action": "scan",
+            "sources": [library_dir.to_string_lossy()],
+            "index_path": index_path.to_string_lossy(),
+        });
+        let scan_err = scan_action_with(
+            scan_fields.as_object().unwrap(),
+            &settings,
+            &top_item_error_reader,
+        )
+        .expect_err("scan must fail when ReadDir drops an entry");
+        assert!(
+            scan_err.contains("simulated readdir item failure"),
+            "scan error preserves fault: {scan_err}"
+        );
+        assert!(
+            !index_path.exists(),
+            "failed folder enumeration must not write a partial index"
+        );
+
+        let match_fields = json!({
+            "action": "match",
+            "source": query_wav.to_string_lossy(),
+            "sources": [library_dir.to_string_lossy()],
+        });
+        let match_err = match_action_with(
+            match_fields.as_object().unwrap(),
+            &settings,
+            &top_item_error_reader,
+        )
+        .expect_err("match must fail when ReadDir drops an entry");
+        assert!(
+            match_err.contains("simulated readdir item failure"),
+            "match error preserves fault: {match_err}"
+        );
+
+        // Simulate ReadDir succeeding on the parent folder and returning a
+        // per-entry ReadDir error inside a recursive subdirectory.
+        let library_for_nested = library_dir.clone();
+        let top_copy_for_nested = top_copy.clone();
+        let nested_for_closure = nested_dir.clone();
+        let nested_copy_for_closure = nested_copy.clone();
+        let nested_item_error_reader =
+            move |dir: &Path| -> std::io::Result<Vec<std::io::Result<PathBuf>>> {
+                if dir == library_for_nested {
+                    Ok(vec![
+                        Ok(top_copy_for_nested.clone()),
+                        Ok(nested_for_closure.clone()),
+                    ])
+                } else if dir == nested_for_closure {
+                    Ok(vec![
+                        Ok(nested_copy_for_closure.clone()),
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated nested readdir denial",
+                        )),
+                    ])
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "unexpected directory",
+                    ))
+                }
+            };
+
+        let nested_scan_err = scan_action_with(
+            scan_fields.as_object().unwrap(),
+            &settings,
+            &nested_item_error_reader,
+        )
+        .expect_err("recursive scan must surface nested ReadDir item error");
+        assert!(
+            nested_scan_err.contains("nested")
+                && nested_scan_err.contains("simulated nested readdir denial"),
+            "nested scan error names subfolder and fault: {nested_scan_err}"
+        );
+
+        let nested_match_err = match_action_with(
+            match_fields.as_object().unwrap(),
+            &settings,
+            &nested_item_error_reader,
+        )
+        .expect_err("recursive match must surface nested ReadDir item error");
+        assert!(
+            nested_match_err.contains("nested")
+                && nested_match_err.contains("simulated nested readdir denial"),
+            "nested match error names subfolder and fault: {nested_match_err}"
+        );
+
+        // Non-recursive expansion ignores subdirectories, so top-level match
+        // succeeds when the fault lives only inside the unvisited subfolder.
+        let mut non_recursive = MatchSettings::default();
+        non_recursive.index_path = index_path.clone();
+        non_recursive.recursive = false;
+        let non_rec_match = match_action_with(
+            match_fields.as_object().unwrap(),
+            &non_recursive,
+            &nested_item_error_reader,
+        )
+        .expect("non-recursive match succeeds when subfolder is not traversed");
+        assert_eq!(non_rec_match["candidates"], json!(1));
+        assert_eq!(non_rec_match["matched"], json!(1));
+
+        // Real filesystem unreadable entry (broken symlink) inside a folder
+        // also fails both scan and match instead of being silently skipped.
+        #[cfg(unix)]
+        {
+            let broken_link = library_dir.join("dangling.wav");
+            std::os::unix::fs::symlink(dir.join("missing-target.wav"), &broken_link)
+                .expect("create dangling symlink");
+            let real_scan_err = operation(&json!({
+                "action": "scan",
+                "sources": [library_dir.to_string_lossy()],
+                "index_path": index_path.to_string_lossy(),
+            }))
+            .expect_err("real scan must surface broken symlink metadata error");
+            assert!(
+                real_scan_err.contains("dangling.wav"),
+                "real scan error names broken entry: {real_scan_err}"
+            );
+            let real_match_err = operation(&json!({
+                "action": "match",
+                "source": query_wav.to_string_lossy(),
+                "sources": [library_dir.to_string_lossy()],
+            }))
+            .expect_err("real match must surface broken symlink metadata error");
+            assert!(
+                real_match_err.contains("dangling.wav"),
+                "real match error names broken entry: {real_match_err}"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
