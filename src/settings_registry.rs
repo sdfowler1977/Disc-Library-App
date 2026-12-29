@@ -6108,6 +6108,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
+    (
+        "tilt_shift",
+        "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (

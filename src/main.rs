@@ -38,6 +38,7 @@ mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
 mod halftone_print;
+mod tilt_shift;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
