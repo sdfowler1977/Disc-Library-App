@@ -12,13 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 pub fn home() -> PathBuf {
-    let mut ex = crate::overrides::ExtraSettings::default();
-    if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
-        if let Ok(s) = fs::read_to_string(crate::overrides::default_data_dir().join("settings")) {
-            ex.load_from_lines(s.lines().skip(16));
-        }
-    }
-    crate::overrides::resolve_data_dir(&ex).value
+    crate::overrides::data_home()
 }
 pub fn id() -> String {
     format!(
@@ -494,7 +488,11 @@ impl Job {
             && j.drive.as_ref().is_some_and(|d| d.key == disc.key && d.kind == disc.kind))
     }
     pub fn needs_review(&self, jobs: &[Job]) -> bool {
-        !self.active() && !matches!(self.phase.as_str(), "Saved" | "Archived" | "Bonus disc")
+        !self.active()
+            && !matches!(
+                self.phase.as_str(),
+                "Saved" | "Archived" | "Bonus disc" | "Skipped"
+            )
             && self.resolved_menu(jobs).is_none()
     }
     pub fn active(&self) -> bool {
@@ -570,7 +568,7 @@ impl Job {
         save(
             &dir.join("job"),
             &format!(
-                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+                "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
                 self.name,
                 self.label,
                 self.source.display(),
@@ -582,7 +580,11 @@ impl Job {
                 self.remote_id,
                 self.pick,
                 self.drive.as_ref().map(|x| x.key.as_str()).unwrap_or(""),
-                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or("")
+                self.drive.as_ref().map(|x| x.kind.as_str()).unwrap_or(""),
+                self.donor
+                    .as_ref()
+                    .map(|x| x.display().to_string())
+                    .unwrap_or_default()
             ),
         )
     }
@@ -1263,13 +1265,18 @@ fn read_job(dir: &Path) -> Option<Job> {
         ..Default::default()
     };
     let disc_key = next();
+    let disc_kind = next();
     if !disc_key.is_empty() {
         j.drive = Some(Drive {
             root: j.source.clone(),
             label: j.label.clone(),
             key: disc_key,
-            kind: next(),
+            kind: disc_kind,
         });
+    }
+    let donor = next();
+    if !donor.is_empty() {
+        j.donor = Some(donor.into());
     }
     if j.phase.is_empty() { return None; }
     if j.phase == "Saved" {
@@ -1291,6 +1298,16 @@ pub(crate) fn moved(from:&Path,to:&Path){
 }
 fn saved_job(dir: &Path) -> Option<Job> {
     read_job(dir).filter(|j| j.phase == "Saved")
+}
+
+/// The cache folder of one movie job.
+pub fn job_folder(id: &str) -> PathBuf {
+    home().join("cache").join(id)
+}
+
+/// Load one movie job from its cache folder.
+pub fn load_job(id: &str) -> R<Job> {
+    read_job(&job_folder(id)).ok_or_else(|| format!("No movie job {id:?}"))
 }
 // Reconcile successful saves from another worker without resetting live jobs,
 // in-memory review choices or the pause/cancel flags of a running conversion.
