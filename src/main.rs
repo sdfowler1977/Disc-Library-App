@@ -338,7 +338,21 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--radio-catalog") {
-        match disc_library::radio_podcast::cli_radio_catalog(&a) {
+        // Keep both command forms. The earlier flag-style commands that use the
+        // older handler options (--out, --name, --favorites, --min-bitrate) keep
+        // that handler; every other request, including flag-style search against
+        // the shared catalog store, uses the catalog dispatcher.
+        let legacy_flags = ["--out", "--name", "--favorites", "--min-bitrate"];
+        let legacy_request = a
+            .iter()
+            .skip(2)
+            .any(|s| legacy_flags.contains(&s.as_str()));
+        let result = if legacy_request {
+            disc_library::radio_podcast::cli_radio_catalog(&a)
+        } else {
+            disc_library::stream_ingest::cli_radio_catalog(&a)
+        };
+        match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

@@ -236,6 +236,7 @@ pub mod render_queue;
 pub mod scene_collections;
 pub mod snapshot_png;
 pub mod stream_ingest;
+pub(crate) mod radio_catalog;
 pub mod text_input;
 pub mod tiff;
 #[path = "dvd_nav/title_set.rs"]

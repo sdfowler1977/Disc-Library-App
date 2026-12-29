@@ -7120,6 +7120,8 @@ pub fn help() -> String {
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
+         --radio-catalog ACTION [JSON]    discover, import, list, search, add, resolve, favorite, subscribe, refresh, schedule, record, jobs, run_due, cancel, retry (supports --timeout-ms MS and radio.transport_timeout_ms)\n\
+         --radio-catalog discover '{\"source\":\"stations\"}'    Uses configured radio.station_directory_url / radio.podcast_directory_url, URLs, or local files\n\
          --studio-remote [PORT] [--max-command-bytes BYTES] [--max-connections COUNT]    Loopback WebSocket JSON-RPC at /studio (0 or --yolo = uncapped)\n\
          --vcam-status    Inspect the program camera API and provider registration\n\
          --vcam-register-machine | --vcam-unregister-machine    Install or remove the adjacent camera provider for the system service\n\
