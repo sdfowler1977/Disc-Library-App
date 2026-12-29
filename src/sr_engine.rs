@@ -3858,6 +3858,7 @@ mod tests {
     #[test]
     fn sr_topology_discover_tracks_shared_budget_and_yolo_lifts_worker_cap() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let saved = memory_budget::shared_config();
         struct Restore(memory_budget::BudgetConfig);
         impl Drop for Restore {

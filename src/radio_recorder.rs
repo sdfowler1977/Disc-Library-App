@@ -3142,6 +3142,7 @@ mod tests {
     #[test]
     fn radio_concurrency_honors_yolo_uncapped_and_runtime_setting_without_clamping() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("radio-concurrency-policy");
         let prev_budget = crate::memory_budget::shared_config();
         let store_path = data.path.join("radio_store.json");
