@@ -7989,6 +7989,9 @@ fn operation_defaults_inner(
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
+    if name == "frame_interpolation" {
+        crate::frame_interpolation::validate_defaults(&values)?;
+    }
     if name == "spherical_video" {
         crate::spherical_video::validate_defaults(&values)?;
     }
@@ -8279,6 +8282,9 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("frame_interpolation.") {
+        crate::frame_interpolation::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
         let mut map = serde_json::Map::new();
@@ -8600,6 +8606,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
                 crate::sound::validate_remap_options(&normalized)
             }
         }
+        "frame_interpolation" => crate::frame_interpolation::validate_request(request),
         _ => Ok(()),
     };
     match detail {
@@ -8775,7 +8782,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
-        | "spherical_video")
+        | "spherical_video" | "frame_interpolation")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -9039,6 +9046,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
                 | "time_remap"
+                | "frame_interpolation"
                 | "interchange_atoms"
                 | "nested_sequences"
                 | "autopilot"
@@ -9280,6 +9288,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_srt" => Some("srt."),
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
+        "frame_interpolation" => Some("frame_interpolation."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
@@ -10265,6 +10274,7 @@ fn run_operation_inner(
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
+        "frame_interpolation" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),

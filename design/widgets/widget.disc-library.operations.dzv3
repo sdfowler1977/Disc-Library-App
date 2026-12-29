@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a647db602869477c1347c8cd9e4b215b7c5aa18cec02e54bcb4019fe7085f48a",
+  "content_digest": "sha256:2f4ab2d253d8c74e253b472201c7ceb2f84abfd138e1c3c3bfb85f682d95876f",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -382,6 +382,35 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "frame_interpolation": {
+      "label": "Frame interpolation",
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_fps:text",
+        "scene_cut_threshold:float",
+        "refinements:uint",
+        "search_radius:uint",
+        "window_radius:uint",
+        "workers:uint",
+        "accelerator:choice:auto|gpu|npu|cpu",
+        "container:choice:auto|mp4|hybrid_mp4|fmp4|mov|mkv|webm|avi|ts|flv",
+        "video_codec:choice:auto|h264|h264_intra|hevc_intra|v210|yuv16|rgba16|vp8",
+        "audio_codec:choice:auto|aac|pcm|flac|alac|ac3|vorbis",
+        "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf|lossless",
+        "bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp:uint",
+        "crf:float",
+        "passes:uint",
+        "keyframe_interval:uint",
+        "bit_depth:choice:auto|8|10|12|16",
+        "chroma:choice:auto|420|422|444",
+        "preserve_alpha:bool",
+        "audio_bitrate_kbps:uint",
+        "audio_bit_depth:choice:auto|0|16|24"
       ]
     },
     "ab_compare": {
