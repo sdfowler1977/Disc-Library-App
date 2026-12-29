@@ -2260,6 +2260,33 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
 }
 
 #[test]
+fn hardware_decode_settings_describe_windows_d3d11va_and_vulkan_video() {
+    let reg = SettingsRegistry::new();
+    let enabled = reg
+        .descriptor("hardware_decode.enabled")
+        .expect("hardware_decode.enabled descriptor must exist");
+    assert!(
+        enabled.label.contains("D3D11VA"),
+        "hardware_decode.enabled description must include Windows D3D11VA: {}",
+        enabled.label
+    );
+    assert!(
+        enabled.label.contains("Vulkan Video"),
+        "hardware_decode.enabled description must also include Vulkan Video: {}",
+        enabled.label
+    );
+    let av1 = reg
+        .descriptor("hardware_decode.av1_enabled")
+        .expect("hardware_decode.av1_enabled descriptor must exist");
+    assert!(
+        av1.label.contains("D3D11VA") && av1.label.contains("Vulkan Video"),
+        "hardware_decode.av1_enabled description must include both D3D11VA and Vulkan Video: {}",
+        av1.label
+    );
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
 fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
     let mut reg = SettingsRegistry::new();
 
@@ -2583,5 +2610,26 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
         )
         .is_err(),
         "a persisted document must refuse an unknown default sort"
+    );
+
+    // The parallel container-probe worker setting defaults to 0 (automatic
+    // multicore topology), accepts any non-negative worker count without an
+    // artificial upper cap, and refuses negative or non-integer values.
+    assert_eq!(reg.get_int("library.search.workers").unwrap(), 0);
+    for count in [0i64, 1, 8, 64, 1024] {
+        reg.set_user("library.search.workers", SettingValue::Int(i128::from(count)))
+            .unwrap_or_else(|e| panic!("library.search.workers={count} must be accepted: {e}"));
+        assert_eq!(reg.get_int("library.search.workers").unwrap(), count);
+    }
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Text("4".into()))
+        .is_err());
+    let reloaded_workers = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded_workers.get_int("library.search.workers").unwrap(),
+        1024
     );
 }

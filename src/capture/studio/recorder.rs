@@ -32,7 +32,7 @@ use disc_os_ffi::encode_settings::{
     VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, SourceRegistry, ColorSource};
+use super::sources::{ColorSource, FrameSource, SourceKind, SourceRegistry};
 use super::sources::application_audio::{self, ApplicationFrame, ApplicationSources};
 use disc_library::studio_audio_mixer::application_inputs;
 use super::stream::{

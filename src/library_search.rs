@@ -20,6 +20,7 @@ use crate::media_organizer::VideoCodec;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Every action the library search operation takes.
 pub const ACTIONS: &[&str] = &[
@@ -505,6 +506,95 @@ pub struct SyncStats {
     pub removed: usize,
     /// Files the index kept without re-probing them.
     pub kept: usize,
+    /// Effective worker count configured for container metadata probing.
+    pub workers: usize,
+}
+
+/// Resolves the worker count for parallel container metadata probing:
+/// - Explicit positive caller request (`Some(n)` with `n > 0`): honored
+///   verbatim per R16 without clamping.
+/// - Unset or `Some(0)`: honors a positive `library.search.workers` setting
+///   verbatim; otherwise follows `compute.parallel_encodes` when set, or
+///   mode-proportional host CPU cores (`Standard`: 50% with minimum 2 on
+///   multi-core hosts; `Performance` / `YOLO`: all available host CPU cores).
+pub fn resolve_workers(requested: Option<usize>) -> usize {
+    if let Some(count) = requested.filter(|count| *count > 0) {
+        return count;
+    }
+    let configured = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_int("library.search.workers").ok())
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|count| *count > 0);
+    if let Some(count) = configured {
+        return count;
+    }
+    if let Some(count) = crate::memory_budget::shared_parallel_encodes().filter(|count| *count > 0)
+    {
+        return count;
+    }
+    crate::memory_budget::auto_parallel_encodes(
+        crate::memory_budget::shared_mode(),
+        crate::memory_budget::host_cpu_cores(),
+    )
+}
+
+/// Probes independent catalog entries across a bounded worker pool and
+/// returns the resulting documents in deterministic input order.
+fn probe_entries_parallel(entries: &[&CatalogEntry], workers: usize) -> Vec<SearchDoc> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let pool_size = workers.max(1).min(entries.len());
+    if pool_size <= 1 {
+        return entries.iter().map(|entry| index_entry(entry)).collect();
+    }
+
+    let cursor = AtomicUsize::new(0);
+    let drain = || {
+        let mut local: Vec<(usize, SearchDoc)> = Vec::new();
+        loop {
+            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+            if idx >= entries.len() {
+                break;
+            }
+            local.push((idx, index_entry(entries[idx])));
+        }
+        local
+    };
+
+    let mut collected: Vec<(usize, SearchDoc)> = Vec::with_capacity(entries.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(pool_size - 1);
+        for _ in 1..pool_size {
+            match std::thread::Builder::new().spawn_scoped(scope, drain) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => break,
+            }
+        }
+        collected.extend(drain());
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                collected.extend(part);
+            }
+        }
+    });
+    // Guarantee every entry is covered even if a worker panicked unexpectedly.
+    if collected.len() < entries.len() {
+        let mut present = vec![false; entries.len()];
+        for (idx, _) in &collected {
+            if let Some(slot) = present.get_mut(*idx) {
+                *slot = true;
+            }
+        }
+        for (idx, covered) in present.into_iter().enumerate() {
+            if !covered {
+                collected.push((idx, index_entry(entries[idx])));
+            }
+        }
+    }
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, doc)| doc).collect()
 }
 
 /// The search index: one document per catalogued file, keyed by path so a
@@ -559,25 +649,52 @@ impl SearchIndex {
         self.generated_ns
     }
 
-    /// Builds the whole index from a catalog, probing every file.
+    /// Builds the whole index from a catalog, probing every file across the
+    /// default bounded multicore worker pool.
     #[allow(dead_code)]
     pub fn build(catalog: &Catalog) -> R<Self> {
+        Self::build_with_workers(catalog, None)
+    }
+
+    /// Builds the whole index from a catalog using the requested worker count
+    /// (or automatic bounded multicore scheduling when `None` or `Some(0)`).
+    #[allow(dead_code)]
+    pub fn build_with_workers(catalog: &Catalog, workers: Option<usize>) -> R<Self> {
         let mut index = Self::new();
-        for entry in catalog.entries().values() {
-            index.put(index_entry(entry));
+        let entries: Vec<&CatalogEntry> = catalog.entries().values().collect();
+        let effective_workers = resolve_workers(workers);
+        for doc in probe_entries_parallel(&entries, effective_workers) {
+            index.put(doc);
         }
         index.recompute_duplicates();
         index.generated_ns = now_ns();
         Ok(index)
     }
 
-    /// Brings the index in line with a catalog, re-probing only the files
-    /// whose size, time, fingerprint or digest changed and dropping the
-    /// files the catalog no longer holds. This is the incremental update:
-    /// an untouched library re-probes nothing.
+    /// Brings the index in line with a catalog using the default bounded
+    /// multicore scheduler, re-probing only the files whose size, time,
+    /// fingerprint or digest changed and dropping the files the catalog no
+    /// longer holds.
+    #[allow(dead_code)]
     pub fn sync_with(&mut self, catalog: &Catalog) -> R<SyncStats> {
-        let mut stats = SyncStats::default();
+        self.sync_with_workers(catalog, None)
+    }
+
+    /// Brings the index in line with a catalog using the requested worker
+    /// count (honored verbatim when positive; automatic bounded multicore
+    /// topology when `None` or `Some(0)`).
+    pub fn sync_with_workers(
+        &mut self,
+        catalog: &Catalog,
+        workers: Option<usize>,
+    ) -> R<SyncStats> {
+        let effective_workers = resolve_workers(workers);
+        let mut stats = SyncStats {
+            workers: effective_workers,
+            ..SyncStats::default()
+        };
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut to_probe: Vec<&CatalogEntry> = Vec::new();
         for entry in catalog.entries().values() {
             seen.insert(entry.path.clone());
             let stale = match self.docs.get(&entry.path) {
@@ -596,10 +713,13 @@ impl SearchIndex {
                 if self.docs.contains_key(&entry.path) {
                     stats.updated += 1;
                 }
-                self.put(index_entry(entry));
+                to_probe.push(entry);
             } else {
                 stats.kept += 1;
             }
+        }
+        for doc in probe_entries_parallel(&to_probe, effective_workers) {
+            self.put(doc);
         }
         let gone: Vec<String> = self
             .docs
@@ -948,11 +1068,15 @@ fn index_entry(entry: &CatalogEntry) -> SearchDoc {
     };
     match extension_of(path).to_ascii_lowercase().as_str() {
         "mkv" => probe_mkv(path, &mut doc),
-        "mp4" | "m4v" => probe_mp4(path, &mut doc),
+        "mp4" | "m4v" | "mov" => probe_mp4(path, &mut doc),
+        "m4a" => {
+            doc.format = "audio".to_owned();
+            probe_mp4(path, &mut doc);
+        }
         other => {
             if matches!(
                 other,
-                "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wav" | "wma"
+                "mp3" | "flac" | "aac" | "ogg" | "opus" | "wav" | "wma"
             ) {
                 doc.format = "audio".to_owned();
             } else if matches!(
@@ -1038,13 +1162,46 @@ fn probe_mkv(path: &Path, doc: &mut SearchDoc) {
     }
 }
 
-/// Reads the ISO base media file's own metadata: its title and its track
-/// codecs, picture sizes and durations.
+/// Reads the ISO base media file's own metadata: its container tags (title,
+/// genre, collection, year, people) and its track codecs, languages, picture
+/// sizes and durations.
 fn probe_mp4(path: &Path, doc: &mut SearchDoc) {
-    if let Ok(Some(title)) = crate::media_pipeline::mp4::read_mp4_title(path) {
-        let title = title.trim();
-        if !title.is_empty() {
+    if let Ok(meta) = crate::media_pipeline::mp4::read_mp4_metadata(path) {
+        if let Some(title) = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
             doc.title = title.to_owned();
+        }
+        if let Some(genre) = meta
+            .genre
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            doc.genre.get_or_insert_with(|| genre.to_owned());
+        }
+        if let Some(collection) = meta
+            .collection
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            doc.collection.get_or_insert_with(|| collection.to_owned());
+        }
+        if doc.year.is_none() {
+            if let Some(year) = meta.year.filter(|year| *year > 0) {
+                doc.year = Some(year);
+            }
+        }
+        for raw_person in &meta.people {
+            for person in split_people(raw_person) {
+                if !doc.people.contains(&person) {
+                    doc.people.push(person);
+                }
+            }
         }
     }
     let Ok(tracks) = crate::media_pipeline::mp4::inspect_tracks_streaming(path) else {
@@ -1055,13 +1212,23 @@ fn probe_mp4(path: &Path, doc: &mut SearchDoc) {
         if !track.codec.is_empty() && !doc.codecs.contains(&track.codec) {
             doc.codecs.push(track.codec.clone());
         }
-        if track.width > 0 && track.height > 0 {
+        if track.timescale > 0 && track.duration_ticks > 0 {
+            let seconds = track.duration_ticks / u64::from(track.timescale);
+            if longest.is_none_or(|best| seconds > best) {
+                longest = Some(seconds);
+            }
+        }
+        if track.is_video() && track.width > 0 && track.height > 0 {
             doc.resolution = Some(format!("{}x{}", track.width, track.height));
-            if track.timescale > 0 && track.duration_ticks > 0 {
-                let seconds = track.duration_ticks / u64::from(track.timescale);
-                if longest.is_none_or(|best| seconds > best) {
-                    longest = Some(seconds);
-                }
+        } else if track.is_audio() {
+            let language = language_code(track.language);
+            if !language.is_empty() && !doc.audio_languages.contains(&language) {
+                doc.audio_languages.push(language);
+            }
+        } else if track.is_subtitle() {
+            let language = language_code(track.language);
+            if !language.is_empty() && !doc.subtitle_languages.contains(&language) {
+                doc.subtitle_languages.push(language);
             }
         }
     }
@@ -1069,14 +1236,13 @@ fn probe_mp4(path: &Path, doc: &mut SearchDoc) {
 }
 
 /// Splits one tag value into individual people on the separators containers
-/// and taggers use.
+/// and taggers use, preserving every entry and full name without truncation.
 fn split_people(value: &str) -> Vec<String> {
     value
         .split([',', ';', '/'])
         .map(str::trim)
-        .filter(|person| !person.is_empty() && person.len() <= 120)
+        .filter(|person| !person.is_empty())
         .map(|person| person.to_owned())
-        .take(64)
         .collect()
 }
 
@@ -1178,6 +1344,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "root",
             "directory",
             "digest",
+            "workers",
             "query",
             "text",
             "q",
@@ -1226,7 +1393,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
         ],
         "list_saved" => &["action"],
         "delete_saved" => &["action", "name"],
-        "index" | "reindex" => &["action", "root", "directory", "digest"],
+        "index" | "reindex" => &["action", "root", "directory", "digest", "workers"],
         other => return Err(format!("Unknown library_search action {other}")),
     };
     Ok(allowed)
@@ -1391,6 +1558,15 @@ fn open_indexed_catalog(
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err("The library search digest must be true or false.".into()),
     };
+    let workers = match input.get("workers") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let count = integer_field(value, "workers")?;
+            usize::try_from(count)
+                .map_err(|_| "The library search workers exceeds address space".to_owned())
+                .map(|n| (n > 0).then_some(n))?
+        }
+    };
     let mut catalog = Catalog::open(&catalog_dir)?;
     catalog
         .scan(&root, &config.scan)
@@ -1410,7 +1586,7 @@ fn open_indexed_catalog(
         SearchIndex::load_cache(&cache_path)?.unwrap_or_default()
     };
     let stats = index
-        .sync_with(&catalog)
+        .sync_with_workers(&catalog, workers)
         .map_err(|e| format!("library_search: indexing {}: {e}", root.display()))?;
     index
         .save_cache(&cache_path)
@@ -1520,6 +1696,7 @@ fn search_operation(input: &Value, config: &Config) -> R<Value> {
         "returned": page.len(),
         "total_indexed": index.len(),
         "indexed_files": catalog.entries().len(),
+        "workers": stats.workers,
         "incremental": {
             "added": stats.added,
             "updated": stats.updated,
@@ -1540,9 +1717,6 @@ fn save_operation(input: &Value) -> R<Value> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or("library_search: A saved search needs a name")?;
-    if name.chars().count() > 120 {
-        return Err("library_search: A saved search name is too long".to_owned());
-    }
     let query = SearchQuery::from_request(input)?;
     let query_json = query.to_json();
     let mut searches = load_saved_searches()?;
@@ -1599,6 +1773,7 @@ fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Val
         "catalog_dir": catalog_dir.display().to_string(),
         "documents": index.len(),
         "generated_ns": index.generated_ns(),
+        "workers": stats.workers,
         "incremental": {
             "added": stats.added,
             "updated": stats.updated,
@@ -1945,5 +2120,238 @@ mod tests {
         assert_eq!(empty["matched"], 0);
         assert_eq!(empty["total_indexed"], 0);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn write_real_mp4(
+        path: &Path,
+        width: usize,
+        height: usize,
+        fps: u32,
+        frames: usize,
+        audio_lang: [u8; 3],
+        sub_lang: Option<[u8; 3]>,
+        ilst_body: Vec<u8>,
+    ) {
+        use crate::media_pipeline::aac::AacEncoder;
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
+        use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec};
+        use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(width, height, fps, 600);
+        cfg.rate_control = RateControlMode::Cqp { qp: 24 };
+        cfg.keyframe_interval = 1;
+        cfg.b_frames = 0;
+        let mut encoder = RealH264Encoder::with_config(cfg);
+        let frame_us = 1_000_000 / u64::from(fps);
+
+        let mut writer =
+            Mp4Writer::create(path, width as u32, height as u32, fps, &MediaTags::default(), &[])
+                .expect("create real MP4 fixture");
+        writer.set_video_config(encoder.avcc_record());
+        if !ilst_body.is_empty() {
+            writer.set_custom_ilst_body(ilst_body);
+        }
+        let aac = AacEncoder::new(48_000, 2, 128);
+        let audio_id = writer.add_audio(AudioTrackSpec::aac(
+            "Main",
+            audio_lang,
+            aac.sample_rate,
+            aac.channels,
+            aac.audio_specific_config(),
+        ));
+        let sub_id = sub_lang.map(|lang| {
+            writer.add_text_subtitle(SubtitleTrackSpec {
+                name: "Subtitles".to_owned(),
+                language_iso639_2: lang,
+                width: width as u32,
+                height: height as u32,
+                palette_yuv: [0u8; 64],
+                enabled: true,
+            })
+        });
+
+        let chroma = vec![128u8; (width / 2) * (height / 2)];
+        for idx in 0..frames {
+            let luma = vec![(24 + (idx * 7) % 200) as u8; width * height];
+            let mut batch =
+                encoder.encode_picture(&topology, &luma, &chroma, &chroma, idx as u64 * frame_us, true);
+            batch.append(&mut encoder.flush_pictures(&topology));
+            for (coded, _) in &batch {
+                writer
+                    .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                    .expect("write video frame");
+            }
+        }
+        let total_samples = ((frames * 48_000) / fps as usize).div_ceil(1024) * 1024;
+        let mut pcm = Vec::with_capacity(total_samples * 2);
+        for n in 0..total_samples {
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin() * 6000.0)
+                as i16;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        for coded in aac.encode_pcm(&pcm, 0) {
+            writer
+                .write_audio_sample(audio_id, &coded.data)
+                .expect("write audio frame");
+        }
+        if let Some(track_id) = sub_id {
+            let cue = b"\x00\x05Hello";
+            writer
+                .write_subtitle_sample(track_id, 100, 900, cue)
+                .expect("write subtitle cue");
+        }
+        writer.finish().expect("finish real MP4 fixture");
+    }
+
+    #[test]
+    fn mp4_probe_reads_languages_genre_people_collection_and_year() {
+        use crate::media_pipeline::mp4::{encode_ilst_freeform, encode_ilst_text};
+
+        let root = temp_dir("real-mp4-meta");
+        let movie_path = root.join("audit_sample.mp4");
+        let mut ilst = Vec::new();
+        ilst.extend_from_slice(&encode_ilst_text(b"\xa9nam", "Audit Geometry Sample"));
+        ilst.extend_from_slice(&encode_ilst_text(b"\xa9gen", "Drama"));
+        ilst.extend_from_slice(&encode_ilst_text(b"\xa9grp", "Criterion Vault"));
+        ilst.extend_from_slice(&encode_ilst_text(b"\xa9day", "2024-05-01"));
+        ilst.extend_from_slice(&encode_ilst_text(b"\xa9ART", "Jane Doe, John Roe"));
+        ilst.extend_from_slice(&encode_ilst_freeform(
+            "com.apple.iTunes",
+            "DIRECTOR",
+            "Akira Kurosawa",
+        ));
+        write_real_mp4(
+            &movie_path,
+            320,
+            240,
+            10,
+            20,
+            *b"eng",
+            Some(*b"spa"),
+            ilst,
+        );
+
+        let mut catalog = Catalog::open(&root.join(".catalog")).unwrap();
+        catalog.scan(&root, &ScanOptions::default()).unwrap();
+        let index = SearchIndex::build(&catalog).unwrap();
+        assert_eq!(index.len(), 1);
+        let doc = index.all().next().unwrap();
+        assert_eq!(doc.title, "Audit Geometry Sample");
+        assert_eq!(doc.genre.as_deref(), Some("Drama"));
+        assert_eq!(doc.collection.as_deref(), Some("Criterion Vault"));
+        assert_eq!(doc.year, Some(2024));
+        assert_eq!(doc.resolution.as_deref(), Some("320x240"));
+        assert_eq!(doc.duration_seconds, Some(2));
+        assert_eq!(doc.audio_languages, vec!["eng"]);
+        assert_eq!(doc.subtitle_languages, vec!["spa"]);
+        assert!(doc.codecs.iter().any(|c| c == "avc1"));
+        assert!(doc.codecs.iter().any(|c| c == "mp4a"));
+        assert!(doc.people.contains(&"Jane Doe".to_owned()));
+        assert!(doc.people.contains(&"John Roe".to_owned()));
+        assert!(doc.people.contains(&"Akira Kurosawa".to_owned()));
+
+        let query = SearchQuery {
+            genre: Some("drama".to_owned()),
+            audio_language: Some("English".to_owned()),
+            subtitle_language: Some("Spanish".to_owned()),
+            collection: Some("criterion".to_owned()),
+            person: Some("kurosawa".to_owned()),
+            resolution: Some("320x240".to_owned()),
+            min_duration_seconds: Some(2),
+            ..SearchQuery::default()
+        };
+        assert_eq!(index.search(&query).len(), 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn split_people_preserves_unbounded_counts_and_long_names() {
+        let long_name = format!("Sir {}", "Maximilian-Bartholomew-".repeat(8));
+        assert!(long_name.len() > 160);
+        let mut names: Vec<String> = (1..=90).map(|i| format!("Performer {i:03}")).collect();
+        names.push(long_name.clone());
+        let joined = names.join(", ");
+        let parsed = split_people(&joined);
+        assert_eq!(parsed.len(), 91, "must not truncate at 64 entries");
+        assert!(
+            parsed.iter().any(|p| p == &long_name),
+            "must not discard names longer than 120 bytes"
+        );
+        assert!(parsed.iter().any(|p| p == "Performer 085"));
+    }
+
+    #[test]
+    fn parallel_index_probing_is_deterministic_and_honors_explicit_workers() {
+        let cores = crate::memory_budget::host_cpu_cores();
+        let explicit = cores + 7;
+        assert_eq!(
+            resolve_workers(Some(explicit)),
+            explicit,
+            "explicit positive worker count must be honored without clamping"
+        );
+        assert_eq!(resolve_workers(Some(1)), 1);
+        if cores > 1 {
+            let auto = resolve_workers(None);
+            assert!(
+                auto >= 2,
+                "default multicore scheduler must use >= 2 workers when host exposes {cores} cores, got {auto}"
+            );
+        }
+
+        let root = temp_dir("parallel-sync");
+        let files: Vec<(String, Vec<u8>)> = (0..12)
+            .map(|i| (format!("film_{i:02} (20{:02}).mkv", 10 + i), format!("payload-{i}").into_bytes()))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.as_slice()))
+            .collect();
+        let catalog = scanned_catalog(&root, &refs);
+
+        let mut serial = SearchIndex::new();
+        let serial_stats = serial.sync_with_workers(&catalog, Some(1)).unwrap();
+        assert_eq!(serial_stats.workers, 1);
+        assert_eq!(serial_stats.added, 12);
+
+        let mut parallel = SearchIndex::new();
+        let parallel_stats = parallel.sync_with_workers(&catalog, Some(4)).unwrap();
+        assert_eq!(parallel_stats.workers, 4);
+        assert_eq!(parallel_stats.added, 12);
+
+        let serial_paths: Vec<(&str, &str, Option<i64>)> = serial
+            .all()
+            .map(|d| (d.path.as_str(), d.title.as_str(), d.year))
+            .collect();
+        let parallel_paths: Vec<(&str, &str, Option<i64>)> = parallel
+            .all()
+            .map(|d| (d.path.as_str(), d.title.as_str(), d.year))
+            .collect();
+        assert_eq!(serial_paths, parallel_paths);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn operations_widget_declares_library_search_and_valid_digest() {
+        use sha2::{Digest, Sha256};
+
+        let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let doc: Value = serde_json::from_str(raw).expect("operations widget must parse as JSON");
+        let declared = doc["content_digest"]
+            .as_str()
+            .expect("operations widget must declare content_digest");
+        let mut canonical = doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed = format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()));
+        assert_eq!(declared, computed, "operations widget content_digest is stale");
+
+        let control = &doc["controls"]["library_search"];
+        let fields = control["fields"].as_array().expect("library_search fields");
+        assert!(fields.iter().any(|f| f == "workers:uint"));
+        assert!(fields.iter().any(|f| f == "genre:text"));
+        assert!(fields.iter().any(|f| f == "audio_language:text"));
     }
 }

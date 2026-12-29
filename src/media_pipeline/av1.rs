@@ -1421,6 +1421,7 @@ impl InternalAv1Frame {
             u16_plane,
             v16_plane,
             field_order: H264FieldOrder::Progressive,
+            high_bit_depth: None,
         })
     }
 }
@@ -7140,6 +7141,7 @@ impl RealAv1Encoder {
             u16_plane: if bd > 8 { recon_u16 } else { Vec::new() },
             v16_plane: if bd > 8 { recon_v16 } else { Vec::new() },
             field_order: H264FieldOrder::Progressive,
+            high_bit_depth: None,
         };
         if eff_refresh != 0 {
             for r in 0..STD_VIDEO_AV1_NUM_REF_FRAMES {

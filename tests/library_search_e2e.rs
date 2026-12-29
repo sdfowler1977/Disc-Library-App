@@ -1,14 +1,24 @@
 //! End-to-end verification of `library_search`: the indexed library search
 //! driven through the shipped binary - `--library-search` on the command
 //! line (both the JSON-object and the action-then-body spellings) and the
-//! served MCP `tools/call` envelope - against hand-built MKV containers
-//! carrying real Info, Tracks and Tags elements, an MP4 placeholder, and a
-//! duplicate copy. The tests cover compound filters over title, people,
-//! year, genre, collection, audio and subtitle languages, resolution,
-//! codec, duration and duplicates; multi-field sorting; saved searches;
-//! incremental index updates when the library changes; and the strict
-//! field and action refusals on both surfaces.
+//! served MCP `tools/call` envelope - against real in-house encoded H.264 +
+//! AAC + timed-text subtitle MP4 files carrying full ISO BMFF metadata atoms,
+//! MKV containers carrying real Info, Tracks and Tags elements, and a
+//! duplicate copy. The tests cover compound filters over title, people
+//! (including unbounded counts and long names), year, genre, collection,
+//! audio and subtitle languages, resolution, codec, duration and duplicates;
+//! multi-field sorting; bounded multicore workers (default and explicit);
+//! saved searches; incremental index updates; scoped failure isolation; and
+//! strict field and action refusals on both surfaces.
 
+use disc_library::media_pipeline::aac::AacEncoder;
+use disc_library::media_pipeline::compute::ComputeTopology;
+use disc_library::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
+use disc_library::media_pipeline::mp4::{
+    encode_ilst_freeform, encode_ilst_text, inspect_tracks_streaming, read_mp4_metadata,
+    AudioTrackSpec, Mp4Writer, SubtitleTrackSpec,
+};
+use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -468,9 +478,97 @@ fn search_mkv(
     out
 }
 
+/// Encodes a real playable H.264 + AAC (+ optional timed-text subtitle) MP4
+/// using the product's own pure-Rust encoders and MP4 muxer, embedding full
+/// ISO BMFF `udta/meta/ilst` metadata and track language codes in `mdhd`.
+#[allow(clippy::too_many_arguments)]
+fn encode_real_mp4(
+    path: &Path,
+    width: usize,
+    height: usize,
+    fps: u32,
+    frames: usize,
+    audio_lang: [u8; 3],
+    sub_lang: Option<[u8; 3]>,
+    ilst_body: Vec<u8>,
+) {
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(width, height, fps, 600);
+    cfg.rate_control = RateControlMode::Cqp { qp: 24 };
+    cfg.keyframe_interval = 1;
+    cfg.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(cfg);
+    let frame_us = 1_000_000 / u64::from(fps);
+
+    let mut writer =
+        Mp4Writer::create(path, width as u32, height as u32, fps, &MediaTags::default(), &[])
+            .expect("create real encoded MP4");
+    writer.set_video_config(encoder.avcc_record());
+    if !ilst_body.is_empty() {
+        writer.set_custom_ilst_body(ilst_body);
+    }
+    let aac = AacEncoder::new(48_000, 2, 128);
+    let audio_id = writer.add_audio(AudioTrackSpec::aac(
+        "Main",
+        audio_lang,
+        aac.sample_rate,
+        aac.channels,
+        aac.audio_specific_config(),
+    ));
+    let sub_id = sub_lang.map(|lang| {
+        writer.add_text_subtitle(SubtitleTrackSpec {
+            name: "Subtitles".to_owned(),
+            language_iso639_2: lang,
+            width: width as u32,
+            height: height as u32,
+            palette_yuv: [0u8; 64],
+            enabled: true,
+        })
+    });
+
+    let chroma = vec![128u8; (width / 2) * (height / 2)];
+    for idx in 0..frames {
+        let luma = vec![(20 + (idx * 9) % 210) as u8; width * height];
+        let mut batch = encoder.encode_picture(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            idx as u64 * frame_us,
+            true,
+        );
+        batch.append(&mut encoder.flush_pictures(&topology));
+        assert!(!batch.is_empty(), "frame {idx} must encode");
+        for (coded, _) in &batch {
+            writer
+                .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                .expect("write encoded H.264 sample");
+        }
+    }
+
+    let total_samples = ((frames * 48_000) / fps as usize).div_ceil(1024) * 1024;
+    let mut pcm = Vec::with_capacity(total_samples * 2);
+    for n in 0..total_samples {
+        let s = ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin() * 6000.0) as i16;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    for coded in aac.encode_pcm(&pcm, 0) {
+        writer
+            .write_audio_sample(audio_id, &coded.data)
+            .expect("write encoded AAC sample");
+    }
+    if let Some(track_id) = sub_id {
+        writer
+            .write_subtitle_sample(track_id, 100, 900, b"\x00\x05Hello")
+            .expect("write timed-text subtitle sample");
+    }
+    writer.finish().expect("finish real encoded MP4");
+}
+
 /// Writes the four-file fixture library: two byte-identical Dune MKVs (a
-/// duplicate pair), one Arrival MKV, and one MP4 whose probe finds no title
-/// or tracks, so the index keeps the catalog's own name and year for it.
+/// duplicate pair), one Arrival MKV, and one real encoded H.264 + AAC +
+/// timed-text subtitle Interstellar MP4 with full container metadata.
 fn build_search_library(library: &Path) {
     let dune = search_mkv(
         "Dune",
@@ -501,15 +599,30 @@ fn build_search_library(library: &Path) {
     );
     fs::write(library.join("arrival (2016) [1080p x264].mkv"), &arrival).unwrap();
 
-    let mut interstellar = Vec::new();
-    let mut ftyp = Vec::new();
-    ftyp.extend_from_slice(b"isom");
-    ftyp.extend_from_slice(&0u32.to_be_bytes());
-    ftyp.extend_from_slice(b"isom");
-    interstellar.extend_from_slice(&((8 + ftyp.len()) as u32).to_be_bytes());
-    interstellar.extend_from_slice(b"ftyp");
-    interstellar.extend_from_slice(&ftyp);
-    fs::write(library.join("interstellar (2014).mp4"), &interstellar).unwrap();
+    let mut ilst = Vec::new();
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9nam", "Interstellar"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9gen", "Adventure"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9grp", "Space Epics"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9day", "2014"));
+    ilst.extend_from_slice(&encode_ilst_text(
+        b"\xa9ART",
+        "Matthew McConaughey, Anne Hathaway",
+    ));
+    ilst.extend_from_slice(&encode_ilst_freeform(
+        "com.apple.iTunes",
+        "DIRECTOR",
+        "Christopher Nolan",
+    ));
+    encode_real_mp4(
+        &library.join("interstellar (2014).mp4"),
+        320,
+        240,
+        10,
+        20,
+        *b"eng",
+        Some(*b"fra"),
+        ilst,
+    );
 }
 
 fn titles_of(results: &Value) -> Vec<String> {
@@ -578,7 +691,7 @@ fn cli_search_indexes_real_media_and_answers_compound_questions() {
     let results = first["results"].as_array().unwrap();
     assert_eq!(
         titles_of(&first["results"]),
-        ["Arrival", "Dune", "Dune", "interstellar (2014)"]
+        ["Arrival", "Dune", "Dune", "Interstellar"]
     );
     assert!(results[1]["path"].as_str().unwrap() < results[2]["path"].as_str().unwrap());
 
@@ -632,11 +745,19 @@ fn cli_search_indexes_real_media_and_answers_compound_questions() {
     );
 
     let interstellar = &results[3];
-    assert_eq!(interstellar["title"], "interstellar (2014)");
+    assert_eq!(interstellar["title"], "Interstellar");
     assert_eq!(interstellar["year"], 2014);
-    assert!(interstellar["resolution"].is_null());
-    assert!(interstellar["duration_seconds"].is_null());
-    assert_eq!(interstellar["codecs"], json!([]));
+    assert_eq!(interstellar["resolution"], "320x240");
+    assert_eq!(interstellar["duration_seconds"], 2);
+    assert_eq!(interstellar["audio_languages"], json!(["eng"]));
+    assert_eq!(interstellar["subtitle_languages"], json!(["fra"]));
+    assert_eq!(interstellar["genre"], "Adventure");
+    assert_eq!(interstellar["collection"], "Space Epics");
+    assert_eq!(
+        interstellar["people"],
+        json!(["Matthew McConaughey", "Anne Hathaway", "Christopher Nolan"])
+    );
+    assert_eq!(interstellar["codecs"], json!(["avc1", "mp4a", "tx3g"]));
     assert_eq!(interstellar["duplicate"], false);
 
     // The second identical search keeps every document: the index updates
@@ -688,23 +809,30 @@ fn cli_search_indexes_real_media_and_answers_compound_questions() {
     assert_eq!(people_hit["matched"], 2);
     assert_eq!(titles_of(&people_hit["results"]), ["Dune", "Dune"]);
 
-    // Every filter answers its own question over the same index.
-    let filters: [(&str, Value, usize); 15] = [
+    // Every filter answers its own question over the same index, including
+    // real encoded MP4 metadata and track languages.
+    let filters: [(&str, Value, usize); 21] = [
         ("genre", json!("science"), 2),
+        ("genre", json!("adventure"), 1),
         ("collection", json!("dune collection"), 2),
-        ("audio_language", json!("english"), 3),
+        ("collection", json!("space epics"), 1),
+        ("audio_language", json!("english"), 4),
         ("subtitle_language", json!("spanish"), 2),
+        ("subtitle_language", json!("french"), 1),
         ("resolution", json!("2160"), 2),
         ("resolution", json!("1920x1080"), 1),
         ("resolution", json!("1080p"), 1),
+        ("resolution", json!("320x240"), 1),
         ("codec", json!("hevc"), 2),
-        ("codec", json!("avc"), 1),
+        ("codec", json!("avc"), 2),
+        ("codec", json!("mp4a"), 1),
         ("format", json!("movie"), 4),
         ("person", json!("chalamet"), 2),
+        ("person", json!("nolan"), 1),
         ("year_min", json!(2020), 2),
         ("year_max", json!(2016), 2),
         ("min_duration_seconds", json!(150), 2),
-        ("max_duration_seconds", json!(120), 1),
+        ("max_duration_seconds", json!(120), 2),
     ];
     for (key, value, expected) in filters {
         let mut request = json!({
@@ -795,7 +923,7 @@ fn cli_search_indexes_real_media_and_answers_compound_questions() {
         .iter()
         .map(|row| row["duration_seconds"].clone())
         .collect();
-    assert_eq!(json!(durations), json!([155, 155, 116, null]));
+    assert_eq!(json!(durations), json!([155, 155, 116, 2]));
 
     let multi = cli_ok(
         scratch.path(),
@@ -1270,6 +1398,10 @@ fn served_rpc_exposes_a_closed_schema_and_runs_the_same_search() {
         json!({"type": "integer", "minimum": 0})
     );
     assert_eq!(
+        schema["properties"]["workers"],
+        json!({"type": "integer", "minimum": 0})
+    );
+    assert_eq!(
         schema["properties"]["sort"]["type"],
         json!(["string", "array", "object"])
     );
@@ -1299,7 +1431,7 @@ fn served_rpc_exposes_a_closed_schema_and_runs_the_same_search() {
     assert!(structured.get("operation").is_none());
     assert_eq!(
         titles_of(&structured["results"]),
-        ["Arrival", "Dune", "Dune", "interstellar (2014)"]
+        ["Arrival", "Dune", "Dune", "Interstellar"]
     );
 
     // The direct call and the JSON-string input call run it too.
@@ -1378,4 +1510,180 @@ fn served_rpc_exposes_a_closed_schema_and_runs_the_same_search() {
     assert_eq!(deleted["isError"], false, "{}", rpc_error_text(&deleted));
     assert_eq!(deleted["structuredContent"]["action"], "delete_saved");
     assert_eq!(deleted["structuredContent"]["saved"], 0);
+}
+
+#[test]
+fn cli_and_rpc_verify_real_encoded_mp4_unbounded_people_workers_and_scoped_failure() {
+    let scratch = ScratchDir::new("real-mp4-e2e");
+    let root = scratch.library().to_path_buf();
+    let directory = scratch.catalog();
+
+    // Build a cast list exceeding the old 64-entry and 120-byte caps so any
+    // regression in people metadata indexing is caught end to end.
+    let long_person = format!("Professor {}", "Alexander-Montgomery-".repeat(8));
+    assert!(long_person.len() > 160);
+    let mut cast: Vec<String> = (1..=80).map(|i| format!("Cast Member {i:03}")).collect();
+    cast.push(long_person.clone());
+    let cast_csv = cast.join(", ");
+
+    let mut ilst = Vec::new();
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9nam", "Audit Geometry Sample"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9gen", "Drama"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9grp", "Festival Archive"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9day", "2025"));
+    ilst.extend_from_slice(&encode_ilst_text(b"\xa9ART", &cast_csv));
+    ilst.extend_from_slice(&encode_ilst_freeform(
+        "com.apple.iTunes",
+        "DIRECTOR",
+        "Sofia Coppola",
+    ));
+    let mp4_path = root.join("audit_geometry_sample.mp4");
+    encode_real_mp4(&mp4_path, 320, 240, 10, 20, *b"eng", Some(*b"spa"), ilst);
+
+    // Independently confirm the encoded MP4 has real tracks, languages, and tags.
+    let tracks = inspect_tracks_streaming(&mp4_path).expect("inspect encoded MP4 tracks");
+    assert!(tracks.iter().any(|t| t.is_video() && t.width == 320 && t.height == 240 && t.sample_count == 20));
+    assert!(tracks.iter().any(|t| t.is_audio() && t.language == *b"eng" && t.sample_count > 0));
+    assert!(tracks.iter().any(|t| t.is_subtitle() && t.language == *b"spa" && t.sample_count > 0));
+    let meta = read_mp4_metadata(&mp4_path).expect("read encoded MP4 metadata");
+    assert_eq!(meta.title.as_deref(), Some("Audit Geometry Sample"));
+    assert_eq!(meta.genre.as_deref(), Some("Drama"));
+    assert_eq!(meta.collection.as_deref(), Some("Festival Archive"));
+
+    // Add a second real encoded MP4 so parallel probing runs across multiple files.
+    let mut ilst2 = Vec::new();
+    ilst2.extend_from_slice(&encode_ilst_text(b"\xa9nam", "Quiet Harbor"));
+    ilst2.extend_from_slice(&encode_ilst_text(b"\xa9gen", "Documentary"));
+    encode_real_mp4(
+        &root.join("quiet_harbor.mp4"),
+        160,
+        120,
+        10,
+        20,
+        *b"fra",
+        None,
+        ilst2,
+    );
+
+    // Compound CLI queries on the real MP4: audio_language=English, subtitle_language=Spanish,
+    // genre=Drama, collection=Festival Archive, 75th cast member, and >160-byte person name.
+    let hit = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "query": "Audit Geometry Sample",
+            "format": "movie",
+            "resolution": "320x240",
+            "min_duration_seconds": 2,
+            "audio_language": "English",
+            "subtitle_language": "Spanish",
+            "genre": "Drama",
+            "collection": "Festival Archive",
+            "person": "Cast Member 075",
+        }),
+    );
+    assert_eq!(hit["matched"], 1);
+    assert_eq!(hit["results"][0]["title"], "Audit Geometry Sample");
+    assert_eq!(hit["results"][0]["audio_languages"], json!(["eng"]));
+    assert_eq!(hit["results"][0]["subtitle_languages"], json!(["spa"]));
+    assert_eq!(hit["results"][0]["genre"], "Drama");
+    assert_eq!(hit["results"][0]["collection"], "Festival Archive");
+    assert_eq!(hit["results"][0]["people"].as_array().unwrap().len(), 82);
+
+    let long_hit = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "person": long_person,
+        }),
+    );
+    assert_eq!(long_hit["matched"], 1);
+    assert_eq!(long_hit["results"][0]["title"], "Audit Geometry Sample");
+
+    // Explicit positive worker count above host cores is honored verbatim per R16.
+    let requested_workers = disc_library::memory_budget::host_cpu_cores() + 5;
+    let reindexed = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "reindex",
+            "root": root,
+            "directory": directory,
+            "workers": requested_workers,
+        }),
+    );
+    assert_eq!(reindexed["workers"], requested_workers);
+    assert_eq!(reindexed["documents"], 2);
+
+    // Negative workers is refused strictly.
+    let err = cli_err(
+        scratch.path(),
+        &json!({
+            "action": "reindex",
+            "root": root,
+            "directory": directory,
+            "workers": -1,
+        }),
+    );
+    assert!(err.contains("Invalid workers"), "{err}");
+
+    // Scoped failure isolation: a nonexistent root fails cleanly, while an
+    // immediately subsequent valid search and an unrelated settings query both succeed.
+    let missing_err = cli_err(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": scratch.path().join("does-not-exist"),
+            "directory": directory,
+        }),
+    );
+    assert!(missing_err.contains("is not a folder"), "{missing_err}");
+    let after_err = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "search",
+            "root": root,
+            "directory": directory,
+            "genre": "Drama",
+            "audio_language": "English",
+        }),
+    );
+    assert_eq!(after_err["matched"], 1);
+    let settings_out = bin_cmd(scratch.path())
+        .args(["--settings-get", "library.search.default_sort"])
+        .output()
+        .expect("run --settings-get after scoped search failure");
+    assert!(
+        settings_out.status.success(),
+        "unrelated settings query must succeed after scoped failure: {}",
+        String::from_utf8_lossy(&settings_out.stderr)
+    );
+
+    // Served MCP RPC reproduces the exact same real-MP4 metadata & explicit worker behavior.
+    let harness = ServeHarness::start(scratch.path());
+    let rpc_hit = harness.call_tool(
+        "library_search",
+        json!({
+            "input": {
+                "action": "search",
+                "root": root,
+                "directory": directory,
+                "genre": "Drama",
+                "audio_language": "English",
+                "subtitle_language": "Spanish",
+                "person": "Cast Member 080",
+                "workers": requested_workers,
+            }
+        }),
+    );
+    assert_eq!(rpc_hit["isError"], false, "{}", rpc_error_text(&rpc_hit));
+    assert_eq!(rpc_hit["structuredContent"]["matched"], 1);
+    assert_eq!(rpc_hit["structuredContent"]["workers"], requested_workers);
+    assert_eq!(
+        rpc_hit["structuredContent"]["results"][0]["title"],
+        "Audit Geometry Sample"
+    );
 }
