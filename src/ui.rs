@@ -2510,7 +2510,10 @@ impl App {
             || (self.lib.resync_view
                 && matches!(key, "lib:edit:resync-src" | "lib:edit:resync-ref"))
             || (self.lib.library_view
-                && matches!(key, "lib:edit:library-dest" | "lib:prev" | "lib:next"));
+                && matches!(
+                    key,
+                    "lib:edit:library-dest" | "lib:edit:library-search" | "lib:prev" | "lib:next"
+                ));
         if key.starts_with("lib:")
             && key != "lib:open"
             && !allow_library_catalog

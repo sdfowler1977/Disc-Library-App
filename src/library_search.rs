@@ -1,0 +1,1949 @@
+//! Library search, sort and filters: one index over the media library that
+//! the interface, the command line and the request surface all search
+//! through. The index carries the title, the people, the year, the genre,
+//! the collection, the audio and subtitle languages, the resolution, the
+//! codecs, the duration and the file path of every catalogued file, so a
+//! compound question ("the 2160p HEVC films with an English audio track in
+//! the Blade Runner collection") is one request instead of a folder walk.
+//!
+//! The index is incremental: it persists as a cache beside the catalog and
+//! only the files whose size, time, fingerprint or digest changed are
+//! re-probed when the library changes. Every untouched file keeps its
+//! indexed document across operations.
+//!
+//! The intake-folder search of the library grid is untouched: this module
+//! adds the library-wide search on top of it, and both keep working.
+
+use crate::disc::R;
+use crate::library_catalog::{Catalog, CatalogEntry, Config, Title};
+use crate::media_organizer::VideoCodec;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Every action the library search operation takes.
+pub const ACTIONS: &[&str] = &[
+    "search",
+    "save",
+    "list_saved",
+    "delete_saved",
+    "index",
+    "reindex",
+];
+
+/// The sort fields a request may order the matches by.
+pub const SORT_FIELDS: &[&str] = &[
+    "title",
+    "year",
+    "size",
+    "duration",
+    "path",
+    "modified",
+    "format",
+    "resolution",
+    "genre",
+    "collection",
+];
+
+/// The text fields a search reads, in the order the index reports them.
+pub const INDEXED_FIELDS: &[&str] = &[
+    "title",
+    "people",
+    "year",
+    "genre",
+    "collection",
+    "audio_languages",
+    "subtitle_languages",
+    "resolution",
+    "codecs",
+    "duration_seconds",
+    "path",
+];
+
+/// The cache file name beside the catalog index, holding the persisted
+/// documents so the next operation re-probes only what changed.
+pub const INDEX_CACHE_FILE: &str = "search-index.json";
+
+/// The saved-search file name inside the saved-search folder.
+pub const SAVED_SEARCHES_FILE: &str = "library-search.json";
+
+/// The cache and saved-document format version.
+const VERSION: u32 = 1;
+
+/// One indexed library file: everything the search can match, filter or
+/// sort on.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SearchDoc {
+    /// The file path, as the catalog holds it.
+    pub path: String,
+    /// The title: the container title when the file states one, the
+    /// catalogued title otherwise.
+    pub title: String,
+    /// The format kind: movie, episode, audio, photo or other.
+    pub format: String,
+    /// The year the file name or the container states, when either does.
+    pub year: Option<i64>,
+    /// The people the container tags name: directors, actors and the rest.
+    pub people: Vec<String>,
+    /// The genre the container tags state, when it states one.
+    pub genre: Option<String>,
+    /// The collection the file belongs to: the container's part-of-set tag,
+    /// or the folder the library groups it in.
+    pub collection: Option<String>,
+    /// The three-letter codes of the audio track languages.
+    pub audio_languages: Vec<String>,
+    /// The three-letter codes of the subtitle track languages.
+    pub subtitle_languages: Vec<String>,
+    /// The picture size as "widthxheight", when the file states one.
+    pub resolution: Option<String>,
+    /// The codec identifiers of the file's tracks.
+    pub codecs: Vec<String>,
+    /// The duration in whole seconds, when the file states one.
+    pub duration_seconds: Option<u64>,
+    /// The size of the file in bytes.
+    pub size_bytes: u64,
+    /// The modification time, in nanoseconds since the epoch.
+    pub modified_ns: i64,
+    /// The full content digest, once it has been taken.
+    pub digest: Option<String>,
+    /// The structural fingerprint, once it has been taken.
+    pub fingerprint: Option<String>,
+    /// Whether another indexed file carries the same content.
+    pub duplicate: bool,
+    /// When this document was indexed, in nanoseconds since the epoch.
+    pub indexed_at_ns: u64,
+}
+
+impl SearchDoc {
+    /// The searchable text of the document: every indexed field, folded to
+    /// lower case, so one query can match any of them.
+    fn haystack(&self) -> String {
+        let mut parts: Vec<String> = vec![
+            self.title.clone(),
+            self.path.clone(),
+            self.format.clone(),
+        ];
+        if let Some(year) = self.year {
+            parts.push(year.to_string());
+        }
+        parts.extend(self.people.iter().cloned());
+        if let Some(genre) = &self.genre {
+            parts.push(genre.clone());
+        }
+        if let Some(collection) = &self.collection {
+            parts.push(collection.clone());
+        }
+        parts.extend(self.audio_languages.iter().cloned());
+        parts.extend(self.subtitle_languages.iter().cloned());
+        if let Some(resolution) = &self.resolution {
+            parts.push(resolution.clone());
+        }
+        parts.extend(self.codecs.iter().cloned());
+        if let Some(duration) = self.duration_seconds {
+            parts.push(duration.to_string());
+            parts.push(format!("{duration}s"));
+        }
+        parts.join(" ").to_lowercase()
+    }
+}
+
+/// One sort instruction: the field to order by and its direction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SortSpec {
+    /// The field to order by, one of [`SORT_FIELDS`].
+    pub field: String,
+    /// Whether the order is descending.
+    pub desc: bool,
+}
+
+impl SortSpec {
+    /// Reads one sort instruction from its JSON form: the object
+    /// `{"field":"title","direction":"desc"}`, the string `"title"`,
+    /// `"title:desc"` or `"title-desc"`.
+    fn from_json(value: &Value) -> R<Self> {
+        let (field, desc) = match value {
+            Value::String(text) => {
+                let (field, rest) = match text.split_once(':') {
+                    Some((field, rest)) => (field.trim(), rest.trim()),
+                    None => match text.split_once('-') {
+                        Some((field, rest)) => (field.trim(), rest.trim()),
+                        None => (text.trim(), ""),
+                    },
+                };
+                let desc = match rest.to_ascii_lowercase().as_str() {
+                    "" => false,
+                    "asc" | "ascending" | "a" => false,
+                    "desc" | "descending" | "d" => true,
+                    other => {
+                        return Err(format!(
+                            "Unknown library search sort direction {other:?}; use asc or desc"
+                        ))
+                    }
+                };
+                (field.to_owned(), desc)
+            }
+            Value::Object(object) => {
+                let field = object
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or("Every library search sort needs a field")?
+                    .to_owned();
+                let desc = match object
+                    .get("direction")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("asc")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "asc" | "ascending" | "a" => false,
+                    "desc" | "descending" | "d" => true,
+                    other => {
+                        return Err(format!(
+                            "Unknown library search sort direction {other:?}; use asc or desc"
+                        ))
+                    }
+                };
+                (field, desc)
+            }
+            other => {
+                return Err(format!(
+                    "A library search sort must be text or an object, not {}",
+                    kind_name(other)
+                ))
+            }
+        };
+        if !SORT_FIELDS.contains(&field.as_str()) {
+            return Err(format!(
+                "Unknown library search sort field {field:?}; use one of {}",
+                SORT_FIELDS.join(", ")
+            ));
+        }
+        Ok(Self { field, desc })
+    }
+
+    /// The JSON form of the instruction, as the report carries it.
+    fn to_json(&self) -> Value {
+        json!({"field": self.field, "direction": if self.desc {"desc"} else {"asc"}})
+    }
+}
+
+/// One compound search request: free text, every filter, the sort and the
+/// page. Every filter that is set must match; the text matches any indexed
+/// field.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchQuery {
+    /// The free-text query: every word of it must match some indexed field.
+    pub text: Option<String>,
+    /// The format kind the matches must carry.
+    pub format: Option<String>,
+    /// The earliest year a match may carry.
+    pub year_min: Option<i64>,
+    /// The latest year a match may carry.
+    pub year_max: Option<i64>,
+    /// The resolution a match must carry, as "1080", "1080p" or "1920x1080".
+    pub resolution: Option<String>,
+    /// A codec substring every match must carry on one of its tracks.
+    pub codec: Option<String>,
+    /// The audio language code or name a match must carry.
+    pub audio_language: Option<String>,
+    /// The subtitle language code or name a match must carry.
+    pub subtitle_language: Option<String>,
+    /// A genre substring a match must carry.
+    pub genre: Option<String>,
+    /// A collection substring a match must carry.
+    pub collection: Option<String>,
+    /// A person substring a match must carry.
+    pub person: Option<String>,
+    /// The shortest duration, in seconds, a match may carry.
+    pub min_duration_seconds: Option<u64>,
+    /// The longest duration, in seconds, a match may carry.
+    pub max_duration_seconds: Option<u64>,
+    /// Whether the matches must (or must not) be duplicates of another file.
+    pub has_duplicate: Option<bool>,
+    /// The sort instructions, applied in order.
+    pub sort: Vec<SortSpec>,
+    /// The first match the report carries.
+    pub offset: Option<usize>,
+    /// How many matches the report carries; unset carries all of them.
+    pub limit: Option<usize>,
+}
+
+impl SearchQuery {
+    /// Reads the query from one request object. The text arrives as "query"
+    /// or "text"; the filters arrive flat or inside a "filters" object; the
+    /// sort arrives as "sort" (one instruction or a list of them).
+    pub fn from_request(input: &Value) -> R<Self> {
+        let mut query = Self::default();
+        if let Some(text) = first_present(input, &["query", "text", "q"])? {
+            let text = text.trim();
+            if !text.is_empty() {
+                query.text = Some(text.to_owned());
+            }
+        }
+        let filters = match input.get("filters") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(object)) => Some(object.clone()),
+            Some(other) => {
+                return Err(format!(
+                    "The library search filters must be an object, not {}",
+                    kind_name(other)
+                ))
+            }
+        };
+        let pick = |key: &str| -> R<Option<Value>> {
+            if let Some(filters) = &filters {
+                if let Some(value) = filters.get(key) {
+                    return Ok(Some(value.clone()));
+                }
+            }
+            Ok(input.get(key).cloned().filter(|value| !value.is_null()))
+        };
+        for key in [
+            "format",
+            "resolution",
+            "codec",
+            "audio_language",
+            "subtitle_language",
+            "genre",
+            "collection",
+            "person",
+        ] {
+            if let Some(value) = pick(key)? {
+                let text = value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(|text| text.to_lowercase()).ok_or_else(|| format!("The library search {key} filter must be text"))?;
+                match key {
+                    "format" => query.format = Some(text),
+                    "resolution" => query.resolution = Some(text),
+                    "codec" => query.codec = Some(text),
+                    "audio_language" => query.audio_language = Some(text),
+                    "subtitle_language" => query.subtitle_language = Some(text),
+                    "genre" => query.genre = Some(text),
+                    "collection" => query.collection = Some(text),
+                    _ => query.person = Some(text),
+                }
+            }
+        }
+        for (key, target) in [
+            ("year_min", &mut query.year_min),
+            ("year_max", &mut query.year_max),
+        ] {
+            if let Some(value) = pick(key)? {
+                *target = Some(integer_field(&value, key)? as i64);
+            }
+        }
+        for (key, target) in [
+            ("min_duration_seconds", &mut query.min_duration_seconds),
+            ("max_duration_seconds", &mut query.max_duration_seconds),
+        ] {
+            if let Some(value) = pick(key)? {
+                *target = Some(integer_field(&value, key)? as u64);
+            }
+        }
+        if let Some(value) = pick("has_duplicate")? {
+            query.has_duplicate = Some(
+                value
+                    .as_bool()
+                    .ok_or("The library search has_duplicate filter must be true or false")?,
+            );
+        }
+        if let Some(sort) = input
+            .get("sort")
+            .filter(|value| !value.is_null())
+            .or_else(|| filters.as_ref().and_then(|f| f.get("sort")))
+        {
+            query.sort = match sort {
+                Value::Array(items) => items
+                    .iter()
+                    .map(SortSpec::from_json)
+                    .collect::<R<Vec<_>>>()?,
+                other => vec![SortSpec::from_json(other)?],
+            };
+        }
+        if let Some(value) = pick("offset")? {
+            query.offset = Some(integer_field(&value, "offset")? as usize);
+        }
+        if let Some(value) = pick("limit")? {
+            query.limit = Some(integer_field(&value, "limit")? as usize);
+        }
+        if let (Some(low), Some(high)) = (query.year_min, query.year_max) {
+            if low > high {
+                return Err(format!(
+                    "The library search year range is empty: {low} is after {high}"
+                ));
+            }
+        }
+        if let (Some(low), Some(high)) = (query.min_duration_seconds, query.max_duration_seconds) {
+            if low > high {
+                return Err(format!(
+                    "The library search duration range is empty: {low}s is after {high}s"
+                ));
+            }
+        }
+        Ok(query)
+    }
+
+    /// The JSON form of the query, as the saved-search file carries it.
+    fn to_json(&self) -> Value {
+        let mut object = serde_json::Map::new();
+        if let Some(text) = &self.text {
+            object.insert("query".into(), json!(text));
+        }
+        for (key, value) in [
+            ("format", self.format.as_deref()),
+            ("resolution", self.resolution.as_deref()),
+            ("codec", self.codec.as_deref()),
+            ("audio_language", self.audio_language.as_deref()),
+            ("subtitle_language", self.subtitle_language.as_deref()),
+            ("genre", self.genre.as_deref()),
+            ("collection", self.collection.as_deref()),
+            ("person", self.person.as_deref()),
+        ] {
+            if let Some(value) = value {
+                object.insert(key.into(), json!(value));
+            }
+        }
+        if let Some(year) = self.year_min {
+            object.insert("year_min".into(), json!(year));
+        }
+        if let Some(year) = self.year_max {
+            object.insert("year_max".into(), json!(year));
+        }
+        if let Some(duration) = self.min_duration_seconds {
+            object.insert("min_duration_seconds".into(), json!(duration));
+        }
+        if let Some(duration) = self.max_duration_seconds {
+            object.insert("max_duration_seconds".into(), json!(duration));
+        }
+        if let Some(duplicate) = self.has_duplicate {
+            object.insert("has_duplicate".into(), json!(duplicate));
+        }
+        if !self.sort.is_empty() {
+            object.insert(
+                "sort".into(),
+                Value::Array(self.sort.iter().map(SortSpec::to_json).collect()),
+            );
+        }
+        if let Some(offset) = self.offset {
+            object.insert("offset".into(), json!(offset));
+        }
+        if let Some(limit) = self.limit {
+            object.insert("limit".into(), json!(limit));
+        }
+        Value::Object(object)
+    }
+
+    /// The query with the named request's sort and page applied over it, so
+    /// a saved search can still be re-sorted or re-paged per request.
+    fn overridden_by(&self, input: &Value) -> R<Self> {
+        let mut query = self.clone();
+        if let Some(sort) = input.get("sort").filter(|value| !value.is_null()) {
+            query.sort = match sort {
+                Value::Array(items) => items
+                    .iter()
+                    .map(SortSpec::from_json)
+                    .collect::<R<Vec<_>>>()?,
+                other => vec![SortSpec::from_json(other)?],
+            };
+        }
+        if let Some(offset) = input.get("offset").filter(|value| !value.is_null()) {
+            query.offset = Some(integer_field(offset, "offset")? as usize);
+        }
+        if let Some(limit) = input.get("limit").filter(|value| !value.is_null()) {
+            query.limit = Some(integer_field(limit, "limit")? as usize);
+        }
+        Ok(query)
+    }
+}
+
+/// One saved search: the name the interface and the command line call it by
+/// and the query it runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedSearch {
+    /// The name of the saved search.
+    pub name: String,
+    /// The query the saved search runs.
+    pub query: SearchQuery,
+}
+
+impl SavedSearch {
+    fn to_json(&self) -> Value {
+        json!({"name": self.name, "query": self.query.to_json()})
+    }
+
+    fn from_json(value: &Value) -> R<Self> {
+        let object = value
+            .as_object()
+            .ok_or("A saved library search must be an object")?;
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or("A saved library search needs a name")?
+            .to_owned();
+        let query = object
+            .get("query")
+            .cloned()
+            .unwrap_or(Value::Object(serde_json::Map::new()));
+        Ok(Self {
+            name,
+            query: SearchQuery::from_request(&query)?,
+        })
+    }
+}
+
+/// What one incremental sync re-probed, removed and kept.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SyncStats {
+    /// Files the index had never seen before.
+    pub added: usize,
+    /// Files whose size, time, fingerprint or digest changed.
+    pub updated: usize,
+    /// Files the index dropped because the catalog no longer holds them.
+    pub removed: usize,
+    /// Files the index kept without re-probing them.
+    pub kept: usize,
+}
+
+/// The search index: one document per catalogued file, keyed by path so a
+/// library change re-probes only what changed.
+#[derive(Debug, Clone, Default)]
+pub struct SearchIndex {
+    docs: BTreeMap<String, SearchDoc>,
+    generated_ns: u64,
+}
+
+impl SearchIndex {
+    /// An empty index.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How many files the index carries.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Whether the index carries no file.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// The document of one path, when the index carries it.
+    #[allow(dead_code)]
+    pub fn get(&self, path: &str) -> Option<&SearchDoc> {
+        self.docs.get(path)
+    }
+
+    /// Every indexed document, in path order.
+    #[allow(dead_code)]
+    pub fn all(&self) -> impl Iterator<Item = &SearchDoc> {
+        self.docs.values()
+    }
+
+    /// One document, replaced or inserted.
+    pub fn put(&mut self, doc: SearchDoc) {
+        self.docs.insert(doc.path.clone(), doc);
+    }
+
+    /// One document, dropped.
+    pub fn remove(&mut self, path: &str) -> Option<SearchDoc> {
+        self.docs.remove(path)
+    }
+
+    /// When the index was last written, in nanoseconds since the epoch.
+    pub fn generated_ns(&self) -> u64 {
+        self.generated_ns
+    }
+
+    /// Builds the whole index from a catalog, probing every file.
+    #[allow(dead_code)]
+    pub fn build(catalog: &Catalog) -> R<Self> {
+        let mut index = Self::new();
+        for entry in catalog.entries().values() {
+            index.put(index_entry(entry));
+        }
+        index.recompute_duplicates();
+        index.generated_ns = now_ns();
+        Ok(index)
+    }
+
+    /// Brings the index in line with a catalog, re-probing only the files
+    /// whose size, time, fingerprint or digest changed and dropping the
+    /// files the catalog no longer holds. This is the incremental update:
+    /// an untouched library re-probes nothing.
+    pub fn sync_with(&mut self, catalog: &Catalog) -> R<SyncStats> {
+        let mut stats = SyncStats::default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for entry in catalog.entries().values() {
+            seen.insert(entry.path.clone());
+            let stale = match self.docs.get(&entry.path) {
+                None => {
+                    stats.added += 1;
+                    true
+                }
+                Some(doc) => {
+                    doc.size_bytes != entry.size
+                        || doc.modified_ns != entry.modified_ns
+                        || doc.digest.as_deref() != entry.digest.as_deref()
+                        || doc.fingerprint.as_deref() != entry.fingerprint.as_deref()
+                }
+            };
+            if stale {
+                if self.docs.contains_key(&entry.path) {
+                    stats.updated += 1;
+                }
+                self.put(index_entry(entry));
+            } else {
+                stats.kept += 1;
+            }
+        }
+        let gone: Vec<String> = self
+            .docs
+            .keys()
+            .filter(|path| !seen.contains(*path))
+            .cloned()
+            .collect();
+        for path in gone {
+            self.remove(&path);
+            stats.removed += 1;
+        }
+        self.recompute_duplicates();
+        self.generated_ns = now_ns();
+        Ok(stats)
+    }
+
+    /// Marks every file another indexed file carries the same content of.
+    fn recompute_duplicates(&mut self) {
+        for doc in self.docs.values_mut() {
+            doc.duplicate = false;
+        }
+        let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+        for (path, doc) in self.docs.iter() {
+            if let Some(key) = doc.digest.as_deref().or(doc.fingerprint.as_deref()) {
+                groups.entry(key.to_owned()).or_default().push(path.clone());
+            }
+        }
+        for group in groups.values() {
+            if group.len() > 1 {
+                for path in group {
+                    if let Some(doc) = self.docs.get_mut(path) {
+                        doc.duplicate = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs one search against the index.
+    pub fn search(&self, query: &SearchQuery) -> Vec<&SearchDoc> {
+        let terms: Vec<String> = query
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|term| term.to_lowercase())
+            .collect();
+        let mut matches: Vec<&SearchDoc> = self
+            .docs
+            .values()
+            .filter(|doc| {
+                if !terms.is_empty() {
+                    let haystack = doc.haystack();
+                    if !terms.iter().all(|term| haystack.contains(term.as_str())) {
+                        return false;
+                    }
+                }
+                if let Some(format) = &query.format {
+                    if &doc.format.to_lowercase() != format {
+                        return false;
+                    }
+                }
+                if let Some(year) = query.year_min {
+                    if doc.year.is_none_or(|value| value < year) {
+                        return false;
+                    }
+                }
+                if let Some(year) = query.year_max {
+                    if doc.year.is_none_or(|value| value > year) {
+                        return false;
+                    }
+                }
+                if let Some(resolution) = &query.resolution {
+                    if !resolution_matches(doc.resolution.as_deref(), resolution) {
+                        return false;
+                    }
+                }
+                if let Some(codec) = &query.codec {
+                    if !doc
+                        .codecs
+                        .iter()
+                        .any(|candidate| candidate.to_lowercase().contains(codec.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(language) = &query.audio_language {
+                    let wanted = normalize_language(language);
+                    if !doc
+                        .audio_languages
+                        .iter()
+                        .any(|candidate| normalize_language(candidate) == wanted)
+                    {
+                        return false;
+                    }
+                }
+                if let Some(language) = &query.subtitle_language {
+                    let wanted = normalize_language(language);
+                    if !doc
+                        .subtitle_languages
+                        .iter()
+                        .any(|candidate| normalize_language(candidate) == wanted)
+                    {
+                        return false;
+                    }
+                }
+                if let Some(genre) = &query.genre {
+                    if !doc
+                        .genre
+                        .as_deref()
+                        .is_some_and(|value| value.to_lowercase().contains(genre.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(collection) = &query.collection {
+                    if !doc
+                        .collection
+                        .as_deref()
+                        .is_some_and(|value| value.to_lowercase().contains(collection.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(person) = &query.person {
+                    if !doc
+                        .people
+                        .iter()
+                        .any(|candidate| candidate.to_lowercase().contains(person.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if let Some(low) = query.min_duration_seconds {
+                    if doc.duration_seconds.is_none_or(|value| value < low) {
+                        return false;
+                    }
+                }
+                if let Some(high) = query.max_duration_seconds {
+                    if doc.duration_seconds.is_none_or(|value| value > high) {
+                        return false;
+                    }
+                }
+                if let Some(duplicate) = query.has_duplicate {
+                    if doc.duplicate != duplicate {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        if !query.sort.is_empty() {
+            matches.sort_by(|left, right| {
+                for spec in &query.sort {
+                    let ordering = compare_docs(left, right, &spec.field);
+                    let ordering = if spec.desc { ordering.reverse() } else { ordering };
+                    if ordering != std::cmp::Ordering::Equal {
+                        return ordering;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        } else {
+            // The default order is the catalog's own: title, then path.
+            matches.sort_by(|left, right| {
+                compare_docs(left, right, "title")
+                    .then_with(|| compare_docs(left, right, "path"))
+            });
+        }
+        matches
+    }
+
+    /// Loads the persisted index beside the catalog, when it exists and
+    /// carries this version's documents.
+    pub fn load_cache(path: &Path) -> R<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("library_search: reading {}: {e}", path.display()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("library_search: parsing {}: {e}", path.display()))?;
+        if value.get("version").and_then(Value::as_u64) != Some(u64::from(VERSION)) {
+            return Ok(None);
+        }
+        let documents: Vec<SearchDoc> = serde_json::from_value(
+            value
+                .get("documents")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        )
+        .map_err(|e| format!("library_search: decoding {}: {e}", path.display()))?;
+        let mut index = Self::new();
+        for doc in documents {
+            index.put(doc);
+        }
+        index.generated_ns = value
+            .get("generated_ns")
+ .and_then(Value::as_u64)
+            .unwrap_or(0);
+        Ok(Some(index))
+    }
+
+    /// Writes the index beside the catalog so the next operation re-probes
+    /// only what changed.
+    pub fn save_cache(&self, path: &Path) -> R<()> {
+        let documents: Vec<&SearchDoc> = self.docs.values().collect();
+        let value = json!({
+            "version": VERSION,
+            "generated_ns": self.generated_ns,
+            "documents": documents,
+        });
+        crate::queue::save(
+            path,
+            &serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+        )
+    }
+}
+
+/// Orders two documents by one sort field.
+fn compare_docs(left: &SearchDoc, right: &SearchDoc, field: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match field {
+        "title" => left
+            .title
+            .to_lowercase()
+            .cmp(&right.title.to_lowercase())
+            .then_with(|| left.path.cmp(&right.path)),
+        "year" => left.year.cmp(&right.year),
+        "size" => left.size_bytes.cmp(&right.size_bytes),
+        "duration" => left.duration_seconds.cmp(&right.duration_seconds),
+        "path" => left.path.cmp(&right.path),
+        "modified" => left.modified_ns.cmp(&right.modified_ns),
+        "format" => left.format.cmp(&right.format),
+        "resolution" => left.resolution.cmp(&right.resolution),
+        "genre" => left.genre.cmp(&right.genre),
+        "collection" => left.collection.cmp(&right.collection),
+        _ => Ordering::Equal,
+    }
+}
+
+/// Whether one resolution filter matches one indexed resolution. The filter
+/// may be the full "1920x1080", a height with or without its "p" ("1080",
+/// "1080p") or any substring of the indexed resolution.
+fn resolution_matches(indexed: Option<&str>, filter: &str) -> bool {
+    let Some(indexed) = indexed else {
+        return false;
+    };
+    let filter = filter.trim().to_lowercase();
+    if filter.is_empty() {
+        return true;
+    }
+    if indexed.to_lowercase().contains(&filter) {
+        return true;
+    }
+    let bare = filter.trim_end_matches('p');
+    if !bare.is_empty() && bare.chars().all(|c| c.is_ascii_digit()) {
+        if let Some(height) = indexed.rsplit_once('x').map(|(_, height)| height) {
+            return height == bare;
+        }
+    }
+    false
+}
+
+/// Normalizes one language to its three-letter code: a full name folds to
+/// the code the containers carry, and an unknown text passes through folded.
+pub fn normalize_language(language: &str) -> String {
+    let text = language.trim().to_lowercase();
+    match text.as_str() {
+        "en" | "eng" | "english" => "eng".to_owned(),
+        "es" | "spa" | "spanish" | "castilian" => "spa".to_owned(),
+        "fr" | "fre" | "fra" | "french" => "fre".to_owned(),
+        "de" | "ger" | "deu" | "german" => "ger".to_owned(),
+        "it" | "ita" | "italian" => "ita".to_owned(),
+        "ja" | "jpn" | "japanese" => "jpn".to_owned(),
+        "ko" | "kor" | "korean" => "kor".to_owned(),
+        "zh" | "chi" | "zho" | "chinese" | "mandarin" => "chi".to_owned(),
+        "ru" | "rus" | "russian" => "rus".to_owned(),
+        "pt" | "por" | "portuguese" => "por".to_owned(),
+        "nl" | "nld" | "dut" | "dutch" => "dut".to_owned(),
+        "sv" | "swe" | "swedish" => "swe".to_owned(),
+        "no" | "nor" | "norwegian" => "nor".to_owned(),
+        "pl" | "pol" | "polish" => "pol".to_owned(),
+        "tr" | "tur" | "turkish" => "tur".to_owned(),
+        "ar" | "ara" | "arabic" => "ara".to_owned(),
+        "hi" | "hin" | "hindi" => "hin".to_owned(),
+        "und" | "unknown" | "undetermined" => "und".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// The codec identifier one video codec enum variant carries, the same
+/// identifiers the file names use.
+fn video_codec_str(codec: &VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::Av1 => "av1",
+        VideoCodec::Hevc => "hevc",
+        VideoCodec::Vp9 => "vp9",
+        VideoCodec::H264 => "h264",
+        VideoCodec::Mpeg2 => "mpeg2",
+        VideoCodec::Xvid => "xvid",
+        VideoCodec::Divx => "divx",
+    }
+}
+
+/// Builds one indexed document from one catalog entry: the catalogued title
+/// and the file name's tags first, then the container's own metadata when
+/// the file is a readable Matroska or ISO base media file.
+fn index_entry(entry: &CatalogEntry) -> SearchDoc {
+    let path = Path::new(&entry.path);
+    let tags = crate::media_organizer::auto_tag(path);
+    let (title, format) = match &entry.title {
+        Title::Movie { name } => (name.clone(), "movie".to_owned()),
+        Title::Episode {
+            show,
+            season,
+            episode,
+        } => (
+            format!("{show} S{season:02}E{episode:02}"),
+            "episode".to_owned(),
+        ),
+    };
+    let mut doc = SearchDoc {
+        path: entry.path.clone(),
+        title,
+        format,
+        year: tags.year.filter(|year| *year > 0).map(i64::from),
+        people: Vec::new(),
+        genre: None,
+        collection: None,
+        audio_languages: Vec::new(),
+        subtitle_languages: Vec::new(),
+        resolution: resolution_from_height(tags.resolution),
+        codecs: tags
+            .video_codec
+            .as_ref()
+            .map(|codec| vec![video_codec_str(codec).to_owned()])
+            .unwrap_or_default(),
+        duration_seconds: None,
+        size_bytes: entry.size,
+        modified_ns: entry.modified_ns,
+        digest: entry.digest.clone(),
+        fingerprint: entry.fingerprint.clone(),
+        duplicate: false,
+        indexed_at_ns: now_ns(),
+    };
+    match extension_of(path).to_ascii_lowercase().as_str() {
+        "mkv" => probe_mkv(path, &mut doc),
+        "mp4" | "m4v" => probe_mp4(path, &mut doc),
+        other => {
+            if matches!(
+                other,
+                "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wav" | "wma"
+            ) {
+                doc.format = "audio".to_owned();
+            } else if matches!(
+                other,
+                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tiff"
+            ) {
+                doc.format = "photo".to_owned();
+            }
+        }
+    }
+    if doc.title.trim().is_empty() {
+        doc.title = file_stem(path);
+    }
+    doc
+}
+
+/// Reads the Matroska container's own metadata: its title, duration, track
+/// languages and codecs, and its tags (genre, part-of-set, people).
+fn probe_mkv(path: &Path, doc: &mut SearchDoc) {
+    let Ok(meta) = crate::media_pipeline::mkv::read_mkv_metadata(path) else {
+        return;
+    };
+    if let Some(title) = meta.title.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+        doc.title = title.to_owned();
+    }
+    if meta.duration_ms > 0 {
+        doc.duration_seconds = Some(meta.duration_ms / 1000);
+    }
+    for track in &meta.tracks {
+        if !track.codec_id.is_empty() && !doc.codecs.contains(&track.codec_id) {
+            doc.codecs.push(track.codec_id.clone());
+        }
+        match track.track_type {
+            1 => {
+                if track.width > 0 && track.height > 0 {
+                    doc.resolution = Some(format!("{}x{}", track.width, track.height));
+                }
+            }
+            2 => {
+                let language = language_code(track.language);
+                if !language.is_empty() && !doc.audio_languages.contains(&language) {
+                    doc.audio_languages.push(language);
+                }
+            }
+            17 | 0x20 => {
+                let language = language_code(track.language);
+                if !language.is_empty() && !doc.subtitle_languages.contains(&language) {
+                    doc.subtitle_languages.push(language);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (name, value) in &meta.tags {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        let key = name.replace(['_', ' ', '-'], "").to_ascii_uppercase();
+        match key.as_str() {
+            "GENRE" => {
+                doc.genre.get_or_insert_with(|| value.to_owned());
+            }
+            "PARTOFSET" | "COLLECTION" | "SET" => {
+                doc.collection.get_or_insert_with(|| value.to_owned());
+            }
+            "TITLE" => {
+                if doc.title.trim().is_empty() {
+                    doc.title = value.to_owned();
+                }
+            }
+            "DIRECTOR" | "DIRECTORS" | "ACTOR" | "ACTORS" | "CAST" | "PERFORMER"
+            | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY" | "AUTHOR" | "COMPOSER"
+            | "CREATEDBY" => {
+                for person in split_people(value) {
+                    if !doc.people.contains(&person) {
+                        doc.people.push(person);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads the ISO base media file's own metadata: its title and its track
+/// codecs, picture sizes and durations.
+fn probe_mp4(path: &Path, doc: &mut SearchDoc) {
+    if let Ok(Some(title)) = crate::media_pipeline::mp4::read_mp4_title(path) {
+        let title = title.trim();
+        if !title.is_empty() {
+            doc.title = title.to_owned();
+        }
+    }
+    let Ok(tracks) = crate::media_pipeline::mp4::inspect_tracks_streaming(path) else {
+        return;
+    };
+    let mut longest: Option<u64> = None;
+    for track in &tracks {
+        if !track.codec.is_empty() && !doc.codecs.contains(&track.codec) {
+            doc.codecs.push(track.codec.clone());
+        }
+        if track.width > 0 && track.height > 0 {
+            doc.resolution = Some(format!("{}x{}", track.width, track.height));
+            if track.timescale > 0 && track.duration_ticks > 0 {
+                let seconds = track.duration_ticks / u64::from(track.timescale);
+                if longest.is_none_or(|best| seconds > best) {
+                    longest = Some(seconds);
+                }
+            }
+        }
+    }
+    doc.duration_seconds = longest.filter(|seconds| *seconds > 0);
+}
+
+/// Splits one tag value into individual people on the separators containers
+/// and taggers use.
+fn split_people(value: &str) -> Vec<String> {
+    value
+        .split([',', ';', '/'])
+        .map(str::trim)
+        .filter(|person| !person.is_empty() && person.len() <= 120)
+        .map(|person| person.to_owned())
+        .take(64)
+        .collect()
+}
+
+/// Reads one Matroska language element into its three-letter code.
+fn language_code(language: [u8; 3]) -> String {
+    let text = String::from_utf8_lossy(&language)
+        .trim()
+        .to_ascii_lowercase();
+    if text.len() == 3 && text.chars().all(|c| c.is_ascii_lowercase()) {
+        text
+    } else {
+        String::new()
+    }
+}
+
+/// Turns a picture height into the indexed resolution text. The heights the
+/// product's own tagger recognizes carry their standard picture size; any
+/// other stated height is indexed with an unknown width so a height filter
+/// still finds it.
+fn resolution_from_height(height: Option<u32>) -> Option<String> {
+    match height {
+        None | Some(0) => None,
+        Some(480) => Some("854x480".to_owned()),
+        Some(576) => Some("1024x576".to_owned()),
+        Some(720) => Some("1280x720".to_owned()),
+        Some(1080) => Some("1920x1080".to_owned()),
+        Some(1440) => Some("2560x1440".to_owned()),
+        Some(2160) => Some("3840x2160".to_owned()),
+        Some(4320) => Some("7680x4320".to_owned()),
+        Some(other) => Some(format!("0x{other}")),
+    }
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .map(|extension| extension.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn file_stem(path: &Path) -> String {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn kind_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "text",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn integer_field(value: &Value, key: &str) -> R<i64> {
+    match value {
+        Value::Number(number) => number.as_i64().filter(|value| *value >= 0).ok_or_else(|| {
+            format!("The library search {key} must be a whole number of 0 or more")
+        }),
+        other => Err(format!(
+            "The library search {key} must be a whole number, not {}",
+            kind_name(other)
+        )),
+    }
+}
+
+fn first_present(input: &Value, keys: &[&str]) -> R<Option<String>> {
+    for key in keys {
+        if let Some(value) = input.get(*key).filter(|value| !value.is_null()) {
+            return Some(
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("The library search {key} must be text")),
+            )
+            .transpose();
+        }
+    }
+    Ok(None)
+}
+
+/// The fields one action of the library search operation reads. A field the
+/// operation reads but this list refuses would be unreachable from the
+/// command line; one listed here but not read would pass the gate and then
+/// be refused deeper in.
+pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
+    let allowed: &[&str] = match action {
+        "search" => &[
+            "action",
+            "root",
+            "directory",
+            "digest",
+            "query",
+            "text",
+            "q",
+            "filters",
+            "format",
+            "year_min",
+            "year_max",
+            "resolution",
+            "codec",
+            "audio_language",
+            "subtitle_language",
+            "genre",
+            "collection",
+            "person",
+            "min_duration_seconds",
+            "max_duration_seconds",
+            "has_duplicate",
+            "sort",
+            "limit",
+            "offset",
+            "saved",
+        ],
+        "save" => &[
+            "action",
+            "name",
+            "query",
+            "text",
+            "q",
+            "filters",
+            "format",
+            "year_min",
+            "year_max",
+            "resolution",
+            "codec",
+            "audio_language",
+            "subtitle_language",
+            "genre",
+            "collection",
+            "person",
+            "min_duration_seconds",
+            "max_duration_seconds",
+            "has_duplicate",
+            "sort",
+            "limit",
+            "offset",
+        ],
+        "list_saved" => &["action"],
+        "delete_saved" => &["action", "name"],
+        "index" | "reindex" => &["action", "root", "directory", "digest"],
+        other => return Err(format!("Unknown library_search action {other}")),
+    };
+    Ok(allowed)
+}
+
+/// The catalog directory one operation reads: the request's directory, or
+/// the configured catalog directory.
+fn argument_dir(input: &Value, config: &Config) -> R<PathBuf> {
+    match input.get("directory") {
+        None => Ok(config.catalog_dir.clone()),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Err("The library search needs a catalog directory.".into())
+            } else {
+                Ok(PathBuf::from(trimmed))
+            }
+        }
+        Some(_) => Err("The library search catalog directory must be a text path.".into()),
+    }
+}
+
+/// The saved-search folder: the `library.search.saved_path` setting when it
+/// names one, the product's data folder otherwise.
+fn saved_searches_path() -> PathBuf {
+    let configured = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text("library.search.saved_path").ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match configured {
+        Some(folder) => {
+            let path = PathBuf::from(folder);
+            if path.extension().is_some_and(|extension| extension == "json") {
+                path
+            } else {
+                path.join(SAVED_SEARCHES_FILE)
+            }
+        }
+        None => crate::queue::home().join(SAVED_SEARCHES_FILE),
+    }
+}
+
+/// The default sort the `library.search.default_sort` setting carries, when
+/// it names one and it parses.
+fn default_sort() -> Vec<SortSpec> {
+    let configured = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text("library.search.default_sort").ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match configured {
+        Some(text) => vec![SortSpec::from_json(&Value::String(text))
+            .unwrap_or_else(|_| SortSpec {
+                field: "title".to_owned(),
+                desc: false,
+            })],
+        None => vec![SortSpec {
+            field: "title".to_owned(),
+            desc: false,
+        }],
+    }
+}
+
+/// Loads the saved searches, dropping the entries that no longer parse so
+/// one corrupted document cannot lock the whole library out of its saved
+/// searches.
+fn load_saved_searches() -> R<Vec<SavedSearch>> {
+    let path = saved_searches_path();
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("library_search: reading {}: {e}", path.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("library_search: parsing {}: {e}", path.display()))?;
+    let searches = value
+        .get("searches")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut loaded = Vec::new();
+    for entry in searches {
+        if let Ok(saved) = SavedSearch::from_json(&entry) {
+            loaded.push(saved);
+        }
+    }
+    Ok(loaded)
+}
+
+/// Writes the saved searches back, replacing the file's whole content.
+fn save_saved_searches(searches: &[SavedSearch]) -> R<()> {
+    let path = saved_searches_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("library_search: creating {}: {e}", parent.display()))?;
+    }
+    let value = json!({
+        "version": VERSION,
+        "searches": searches.iter().map(SavedSearch::to_json).collect::<Vec<_>>(),
+    });
+    crate::queue::save(
+        &path,
+        &serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?,
+    )
+}
+
+/// Resolves the library root one operation reads: the request's root, or
+/// the movie folder the settings name.
+fn resolve_root(input: &Value) -> R<PathBuf> {
+    if let Some(root) = input.get("root").filter(|value| !value.is_null()) {
+        let root = root
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or("The library search root must be a folder path")?;
+        let path = PathBuf::from(root);
+        if !path.is_dir() {
+            return Err(format!(
+                "library_search: the root {} is not a folder",
+                path.display()
+            ));
+        }
+        return Ok(path);
+    }
+    let configured = crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|settings| settings.get_text("disc.movie_folder").ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match configured {
+        Some(folder) => {
+            let path = PathBuf::from(folder);
+            if path.is_dir() {
+                Ok(path)
+            } else {
+                Err(format!(
+                    "library_search: the configured movie folder {} is not a folder; name one with root",
+                    path.display()
+                ))
+            }
+        }
+        None => Err(
+            "library_search: Name a library root first with root or the movie folder setting"
+                .to_owned(),
+        ),
+    }
+}
+
+/// Opens the catalog for one operation, scanning the root first when the
+/// request names one so the index never trails the library, then brings the
+/// persisted index in line with it incrementally.
+fn open_indexed_catalog(
+    input: &Value,
+    config: &Config,
+    force_rebuild: bool,
+) -> R<(Catalog, SearchIndex, SyncStats, PathBuf)> {
+    let root = resolve_root(input)?;
+    let catalog_dir = argument_dir(input, config)?;
+    let digest = match input.get("digest") {
+        None | Some(Value::Null) => config.digest_content,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err("The library search digest must be true or false.".into()),
+    };
+    let mut catalog = Catalog::open(&catalog_dir)?;
+    catalog
+        .scan(&root, &config.scan)
+        .map_err(|e| format!("library_search: scanning {}: {e}", root.display()))?;
+    if digest {
+        catalog
+            .digest_missing()
+            .map_err(|e| format!("library_search: digesting {}: {e}", root.display()))?;
+    }
+    catalog
+        .persist()
+        .map_err(|e| format!("library_search: persisting the catalog: {e}"))?;
+    let cache_path = catalog_dir.join(INDEX_CACHE_FILE);
+    let mut index = if force_rebuild {
+        SearchIndex::new()
+    } else {
+        SearchIndex::load_cache(&cache_path)?.unwrap_or_default()
+    };
+    let stats = index
+        .sync_with(&catalog)
+        .map_err(|e| format!("library_search: indexing {}: {e}", root.display()))?;
+    index
+        .save_cache(&cache_path)
+        .map_err(|e| format!("library_search: writing the search index: {e}"))?;
+    Ok((catalog, index, stats, catalog_dir))
+}
+
+/// One search result row, as the report carries it.
+fn result_json(doc: &SearchDoc) -> Value {
+    json!({
+        "path": doc.path,
+        "title": doc.title,
+        "format": doc.format,
+        "year": doc.year,
+        "people": doc.people,
+        "genre": doc.genre,
+        "collection": doc.collection,
+        "audio_languages": doc.audio_languages,
+        "subtitle_languages": doc.subtitle_languages,
+        "resolution": doc.resolution,
+        "codecs": doc.codecs,
+        "duration_seconds": doc.duration_seconds,
+        "size_bytes": doc.size_bytes,
+        "modified_ns": doc.modified_ns,
+        "digest": doc.digest,
+        "fingerprint": doc.fingerprint,
+        "duplicate": doc.duplicate,
+    })
+}
+
+/// The library search operation: one compound question over the whole media
+/// library, the same question the interface, the command line and the
+/// request surface all ask.
+///
+/// # Errors
+///
+/// Returns [`String`] when the request names an unknown field or action, an
+/// unreadable root or catalog, or a malformed query.
+pub fn operation(input: &Value, config: &Config) -> R<Value> {
+    let action = input
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "search".to_owned());
+    if !ACTIONS.contains(&action.as_str()) {
+        return Err(format!(
+            "Unknown library_search action {action:?}; use {}",
+            ACTIONS.join(", ")
+        ));
+    }
+    match action.as_str() {
+        "search" => search_operation(input, config),
+        "save" => save_operation(input),
+        "list_saved" => Ok(json!({
+            "action": "list_saved",
+            "path": saved_searches_path().display().to_string(),
+            "searches": load_saved_searches()?.iter().map(SavedSearch::to_json).collect::<Vec<_>>(),
+        })),
+        "delete_saved" => delete_saved_operation(input),
+        "index" | "reindex" => index_operation(input, config, action == "reindex"),
+        _ => unreachable!("the action membership check above covers every action"),
+    }
+}
+
+/// Runs one search: the saved search when the request names one, the
+/// request's own query otherwise, over a freshly synced index.
+fn search_operation(input: &Value, config: &Config) -> R<Value> {
+    let saved_name = input
+        .get("saved")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let (catalog, index, stats, catalog_dir) = open_indexed_catalog(input, config, false)?;
+    let mut query = match saved_name {
+        Some(name) => {
+            let searches = load_saved_searches()?;
+            let saved = searches
+                .iter()
+                .find(|saved| saved.name == name)
+                .ok_or_else(|| format!("library_search: no saved search named {name:?}"))?;
+            saved.query.overridden_by(input)?
+        }
+        None => SearchQuery::from_request(input)?,
+    };
+    if query.sort.is_empty() {
+        query.sort = default_sort();
+    }
+    let matches = index.search(&query);
+    let offset = query.offset.unwrap_or(0).min(matches.len());
+    let end = query
+        .limit
+        .map(|limit| (offset + limit).min(matches.len()))
+        .unwrap_or(matches.len());
+    let page: Vec<&SearchDoc> = matches[offset..end].iter().copied().collect();
+    Ok(json!({
+        "action": "search",
+        "root": resolve_root(input)?.display().to_string(),
+        "catalog_dir": catalog_dir.display().to_string(),
+        "saved": saved_name,
+        "query": query.to_json(),
+        "sort": query.sort.iter().map(SortSpec::to_json).collect::<Vec<_>>(),
+        "offset": offset,
+        "limit": query.limit,
+        "matched": matches.len(),
+        "returned": page.len(),
+        "total_indexed": index.len(),
+        "indexed_files": catalog.entries().len(),
+        "incremental": {
+            "added": stats.added,
+            "updated": stats.updated,
+            "removed": stats.removed,
+            "kept": stats.kept,
+        },
+        "indexed_fields": INDEXED_FIELDS,
+        "results": page.iter().map(|doc| result_json(doc)).collect::<Vec<_>>(),
+    }))
+}
+
+/// Saves one named search: the request's query, stored under the name the
+/// interface and the command line call it by.
+fn save_operation(input: &Value) -> R<Value> {
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or("library_search: A saved search needs a name")?;
+    if name.chars().count() > 120 {
+        return Err("library_search: A saved search name is too long".to_owned());
+    }
+    let query = SearchQuery::from_request(input)?;
+    let query_json = query.to_json();
+    let mut searches = load_saved_searches()?;
+    match searches.iter().position(|saved| saved.name == name) {
+        Some(index) => searches[index] = SavedSearch {
+            name: name.to_owned(),
+            query,
+        },
+        None => searches.push(SavedSearch {
+            name: name.to_owned(),
+            query,
+        }),
+    }
+    save_saved_searches(&searches)?;
+    Ok(json!({
+        "action": "save",
+        "name": name,
+        "path": saved_searches_path().display().to_string(),
+        "query": query_json,
+        "saved": searches.len(),
+    }))
+}
+
+/// Drops one named saved search.
+fn delete_saved_operation(input: &Value) -> R<Value> {
+    let name = input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or("library_search: A saved search needs a name")?;
+    let mut searches = load_saved_searches()?;
+    let before = searches.len();
+    searches.retain(|saved| saved.name != name);
+    if searches.len() == before {
+        return Err(format!("library_search: no saved search named {name:?}"));
+    }
+    save_saved_searches(&searches)?;
+    Ok(json!({
+        "action": "delete_saved",
+        "name": name,
+        "path": saved_searches_path().display().to_string(),
+        "saved": searches.len(),
+    }))
+}
+
+/// Reports or rebuilds the index: how many files it carries and what one
+/// incremental sync re-probed.
+fn index_operation(input: &Value, config: &Config, force_rebuild: bool) -> R<Value> {
+    let (_, index, stats, catalog_dir) = open_indexed_catalog(input, config, force_rebuild)?;
+    Ok(json!({
+        "action": if force_rebuild {"reindex"} else {"index"},
+        "root": resolve_root(input)?.display().to_string(),
+        "catalog_dir": catalog_dir.display().to_string(),
+        "documents": index.len(),
+        "generated_ns": index.generated_ns(),
+        "incremental": {
+            "added": stats.added,
+            "updated": stats.updated,
+            "removed": stats.removed,
+            "kept": stats.kept,
+        },
+        "indexed_fields": INDEXED_FIELDS,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library_catalog::ScanOptions;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("library-search-{tag}-{}", now_ns()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Writes real files into a fresh root and scans them into a catalog,
+    /// the way the product's own scan does.
+    fn scanned_catalog(root: &Path, files: &[(&str, &[u8])]) -> Catalog {
+        std::fs::create_dir_all(root).unwrap();
+        for (name, content) in files {
+            let path = root.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, content).unwrap();
+        }
+        let mut catalog = Catalog::open(&root.join(".catalog")).unwrap();
+        catalog
+            .scan(root, &ScanOptions::default())
+            .expect("the scan catalogs the written files");
+        catalog.persist().unwrap();
+        catalog
+    }
+
+    #[test]
+    fn index_builds_one_document_per_catalog_entry() {
+        let root = temp_dir("build");
+        let catalog = scanned_catalog(
+            &root,
+            &[
+                ("blade runner (2017).mkv", b"not really a mkv"),
+                ("dune (2021).mp4", b"not really a mp4"),
+            ],
+        );
+        let index = SearchIndex::build(&catalog).unwrap();
+        assert_eq!(index.len(), 2);
+        let doc = index
+            .all()
+            .find(|doc| doc.path.ends_with(".mkv"))
+            .expect("the mkv is indexed");
+        assert_eq!(doc.format, "movie");
+        assert_eq!(doc.year, Some(2017));
+        assert!(doc.size_bytes > 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn incremental_sync_reprobes_only_changed_files() {
+        let root = temp_dir("sync");
+        let catalog = scanned_catalog(
+            &root,
+            &[("a (2001).mkv", b"aaa"), ("b (2002).mkv", b"bb"), ("c.mkv", b"cc")],
+        );
+        let mut index = SearchIndex::build(&catalog).unwrap();
+        // Grow the library: one file changes, one file appears.
+        std::fs::write(root.join("b (2002).mkv"), b"bbbbbb").unwrap();
+        std::fs::write(root.join("d.mkv"), b"dddd").unwrap();
+        let mut grown = Catalog::open(&root.join(".catalog")).unwrap();
+        grown.scan(&root, &ScanOptions::default()).unwrap();
+        let stats = index.sync_with(&grown).unwrap();
+        assert_eq!(stats.added, 1, "the new file is added");
+        assert_eq!(stats.updated, 1, "the changed file is re-probed");
+        assert_eq!(stats.kept, 2, "the untouched files are kept");
+        assert_eq!(stats.removed, 0);
+        assert_eq!(index.len(), 4);
+        // An untouched library re-probes nothing.
+        let stats = index.sync_with(&grown).unwrap();
+        assert_eq!(stats.added, 0);
+        assert_eq!(stats.updated, 0);
+        assert_eq!(stats.removed, 0);
+        assert_eq!(stats.kept, 4);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sync_drops_files_the_catalog_no_longer_holds() {
+        let root = temp_dir("drop");
+        let catalog = scanned_catalog(&root, &[("a.mkv", b"aaa")]);
+        let mut index = SearchIndex::build(&catalog).unwrap();
+        std::fs::remove_file(root.join("a.mkv")).unwrap();
+        let mut shrunk = Catalog::open(&root.join(".catalog")).unwrap();
+        shrunk.scan(&root, &ScanOptions::default()).unwrap();
+        let stats = index.sync_with(&shrunk).unwrap();
+        assert_eq!(stats.removed, 1);
+        assert!(index.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn index_cache_round_trips() {
+        let root = temp_dir("cache");
+        let catalog = scanned_catalog(&root, &[("a (2001).mkv", b"aaa")]);
+        let index = SearchIndex::build(&catalog).unwrap();
+        let path = root.join(INDEX_CACHE_FILE);
+        index.save_cache(&path).unwrap();
+        let loaded = SearchIndex::load_cache(&path).unwrap().unwrap();
+        assert_eq!(loaded.len(), 1);
+        let original = index.all().next().unwrap();
+        let restored = loaded.all().next().unwrap();
+        assert_eq!(original, restored);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn text_query_matches_every_term_across_fields() {
+        let root = temp_dir("text");
+        let catalog = scanned_catalog(
+            &root,
+            &[
+                ("dune (2021) 2160.mkv", b"aaa"),
+                ("dune (2021) 1080.mkv", b"bbb"),
+            ],
+        );
+        let index = SearchIndex::build(&catalog).unwrap();
+        let query = SearchQuery {
+            text: Some("2160 dune".to_owned()),
+            ..SearchQuery::default()
+        };
+        let matches = index.search(&query);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].path.contains("2160"));
+        // A term no file carries matches nothing.
+        let query = SearchQuery {
+            text: Some("dune zombie".to_owned()),
+            ..SearchQuery::default()
+        };
+        assert!(index.search(&query).is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn compound_filters_are_all_required() {
+        let root = temp_dir("compound");
+        let catalog = scanned_catalog(
+            &root,
+            &[("a (2021).mkv", b"aaa"), ("b (1999).mkv", b"bbb")],
+        );
+        let index = SearchIndex::build(&catalog).unwrap();
+        let query = SearchQuery {
+            text: Some("mkv".to_owned()),
+            year_min: Some(2000),
+            year_max: Some(2030),
+            ..SearchQuery::default()
+        };
+        let matches = index.search(&query);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].path.contains("a (2021)"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn multi_field_sort_orders_the_matches() {
+        let root = temp_dir("sort");
+        let catalog = scanned_catalog(
+            &root,
+            &[
+                ("zeta (2001).mkv", b"aaa"),
+                ("alpha (2002).mkv", b"bbb"),
+                ("middle (2001).mkv", b"ccc"),
+            ],
+        );
+        let index = SearchIndex::build(&catalog).unwrap();
+        let query = SearchQuery {
+            sort: vec![
+                SortSpec {
+                    field: "year".to_owned(),
+                    desc: false,
+                },
+                SortSpec {
+                    field: "title".to_owned(),
+                    desc: false,
+                },
+            ],
+            ..SearchQuery::default()
+        };
+        let matches = index.search(&query);
+        let titles: Vec<&str> = matches.iter().map(|doc| doc.title.as_str()).collect();
+        assert_eq!(titles, vec!["middle (2001)", "zeta (2001)", "alpha (2002)"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sort_parsing_accepts_objects_and_strings() {
+        let object = SortSpec::from_json(&json!({"field": "year", "direction": "desc"})).unwrap();
+        assert_eq!(object.field, "year");
+        assert!(object.desc);
+        let colon = SortSpec::from_json(&json!("title:desc")).unwrap();
+        assert_eq!(colon.field, "title");
+        assert!(colon.desc);
+        let dash = SortSpec::from_json(&json!("size-asc")).unwrap();
+        assert_eq!(dash.field, "size");
+        assert!(!dash.desc);
+        assert!(SortSpec::from_json(&json!("nope")).is_err());
+        assert!(SortSpec::from_json(&json!("title:sideways")).is_err());
+    }
+
+    #[test]
+    fn resolution_filter_matches_heights_and_full_sizes() {
+        assert!(resolution_matches(Some("1920x1080"), "1080p"));
+        assert!(resolution_matches(Some("1920x1080"), "1080"));
+        assert!(resolution_matches(Some("3840x2160"), "2160"));
+        assert!(resolution_matches(Some("1920x1080"), "1920x1080"));
+        assert!(!resolution_matches(Some("1280x720"), "1080p"));
+        assert!(!resolution_matches(None, "1080p"));
+    }
+
+    #[test]
+    fn language_normalization_folds_names_to_codes() {
+        assert_eq!(normalize_language("English"), "eng");
+        assert_eq!(normalize_language("eng"), "eng");
+        assert_eq!(normalize_language("Spanish"), "spa");
+        assert_eq!(normalize_language("French"), "fre");
+        assert_eq!(normalize_language("unknown text"), "unknown text");
+    }
+
+    #[test]
+    fn duplicate_detection_groups_identical_content() {
+        let root = temp_dir("dupes");
+        let catalog = scanned_catalog(&root, &[("a.mkv", b"same"), ("b.mkv", b"same")]);
+        let mut digest_catalog = catalog;
+        // The scan fingerprints the identical files; take the digest step so
+        // the duplicate proof is the content digest, the catalog's own.
+        digest_catalog.digest_missing().unwrap();
+        let index = SearchIndex::build(&digest_catalog).unwrap();
+        assert!(index
+            .all()
+            .any(|doc| doc.path.ends_with("a.mkv") && doc.duplicate));
+        assert!(index
+            .all()
+            .any(|doc| doc.path.ends_with("b.mkv") && doc.duplicate));
+        let query = SearchQuery {
+            has_duplicate: Some(true),
+            ..SearchQuery::default()
+        };
+        assert_eq!(index.search(&query).len(), 2);
+        let query = SearchQuery {
+            has_duplicate: Some(false),
+            ..SearchQuery::default()
+        };
+        assert_eq!(index.search(&query).len(), 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn saved_searches_round_trip_through_the_file() {
+        let dir = temp_dir("saved");
+        std::env::set_var("DISC_LIBRARY_DATA", &dir);
+        let query = SearchQuery {
+            text: Some("dune".to_owned()),
+            format: Some("movie".to_owned()),
+            ..SearchQuery::default()
+        };
+        save_saved_searches(&[SavedSearch {
+            name: "Dune films".to_owned(),
+            query,
+        }])
+        .unwrap();
+        let loaded = load_saved_searches().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "Dune films");
+        assert_eq!(loaded[0].query.text.as_deref(), Some("dune"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn allowed_fields_cover_every_action() {
+        for action in ACTIONS {
+            let allowed = allowed_fields_for_action(action).unwrap();
+            assert!(allowed.contains(&"action"));
+        }
+        assert!(allowed_fields_for_action("nope").is_err());
+    }
+
+    #[test]
+    fn query_parsing_reads_flat_and_nested_filters() {
+        let flat = SearchQuery::from_request(&json!({
+            "query": "dune",
+            "format": "Movie",
+            "year_min": 2020,
+            "resolution": "2160p",
+            "audio_language": "English",
+            "sort": ["year:desc", {"field": "title", "direction": "asc"}],
+            "limit": 10,
+            "offset": 5
+        }))
+        .unwrap();
+        assert_eq!(flat.text.as_deref(), Some("dune"));
+        assert_eq!(flat.format.as_deref(), Some("movie"));
+        assert_eq!(flat.year_min, Some(2020));
+        assert_eq!(flat.audio_language.as_deref(), Some("english"));
+        assert_eq!(flat.sort.len(), 2);
+        assert!(flat.sort[0].desc);
+        assert_eq!(flat.limit, Some(10));
+        assert_eq!(flat.offset, Some(5));
+        let nested = SearchQuery::from_request(&json!({
+            "filters": {"codec": "hevc", "has_duplicate": true}
+        }))
+        .unwrap();
+        assert_eq!(nested.codec.as_deref(), Some("hevc"));
+        assert_eq!(nested.has_duplicate, Some(true));
+        assert!(SearchQuery::from_request(&json!({"year_min": 10, "year_max": 5})).is_err());
+        assert!(SearchQuery::from_request(&json!({"limit": -1})).is_err());
+    }
+
+    #[test]
+    fn operation_reports_the_index_without_a_query() {
+        let root = temp_dir("operation");
+        std::env::set_var("DISC_LIBRARY_DATA", &root);
+        let catalog_dir = root.join("catalog");
+        let config = Config {
+            catalog_dir: catalog_dir.clone(),
+            scan: ScanOptions::default(),
+            digest_content: false,
+        };
+        let report = operation(
+            &json!({"action": "index", "root": root.display().to_string()}),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(report["action"], "index");
+        assert_eq!(report["documents"], 0);
+        // The empty root indexes nothing and still answers honestly.
+        let empty = operation(
+            &json!({"action": "search", "root": root.display().to_string()}),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(empty["matched"], 0);
+        assert_eq!(empty["total_indexed"], 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

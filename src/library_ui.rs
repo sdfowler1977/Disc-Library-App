@@ -170,6 +170,9 @@ struct Librarian {
     probe_content: bool,
     catalog_json: DiscPlan,
     library_json: DiscPlan,
+    search_query: String,
+    search_json: DiscPlan,
+    search_view: bool,
 }
 impl App {
     fn sync_convert_output(&mut self) {
@@ -509,6 +512,7 @@ impl App {
             "stream-wish-title" => Some(&mut self.lib.stream_wish_title),
             "resync-src" => Some(&mut self.lib.resync_src),
             "resync-ref" => Some(&mut self.lib.resync_ref),
+            "library-search" => Some(&mut self.lib.search_query),
             _ => None,
         };
         if let Some(target) = direct_field {
@@ -1333,6 +1337,9 @@ impl App {
                     self.lib.field.clear();
                     self.lib.pos = 0;
                     self.lib.note.clear();
+                    self.lib.search_view = false;
+                    self.lib.search_json = DiscPlan::Null;
+                    self.lib.search_query.clear();
                 }
                 "library" | "library-refresh" => {
                     self.lib.library_view = true;
@@ -1412,14 +1419,39 @@ impl App {
                         "Recovered {recovered} save job(s) from the journal."
                     );
                 }
+                "library-search" => {
+                    let query = self.lib.search_query.trim().to_owned();
+                    self.lib.pos = 0;
+                    if query.is_empty() {
+                        self.lib.search_view = false;
+                        self.lib.search_json = DiscPlan::Null;
+                        self.lib.note = "Search cleared. Showing the catalog.".into();
+                        return Ok(());
+                    }
+                    let mut input = serde_json::json!({ "action": "search", "query": query });
+                    if let Some(root) = self.library_catalog_root() {
+                        input["root"] = root.display().to_string().into();
+                    }
+                    self.lib.search_json =
+                        crate::engine_cli::gui_operation("library_search", &input.to_string())?;
+                    self.lib.search_view = true;
+                    let matched = self.lib.search_json["matched"].as_u64().unwrap_or(0);
+                    self.lib.note = format!(
+                        "{matched} match(es) for {query:?}. The index updates incrementally on every search."
+                    );
+                }
                 _ => {}
             }
             return Ok(());
         }
-        if self.lib.library_view && matches!(k, "edit:library-dest" | "prev" | "next") {
+        if self.lib.library_view && matches!(k, "edit:library-dest" | "edit:library-search" | "prev" | "next") {
             match k {
                 "edit:library-dest" => {
                     self.lib.field = "library-dest".into();
+                    self.all = true;
+                }
+                "edit:library-search" => {
+                    self.lib.field = "library-search".into();
                     self.all = true;
                 }
                 "next" => self.lib.pos += self.lib.rows,
@@ -2881,6 +2913,26 @@ impl App {
                 &destination,
                 "Destination folder",
             );
+            let search_query = self.lib.search_query.clone();
+            self.disc_field(
+                c,
+                x,
+                t + 106,
+                span - 140,
+                "library-search",
+                &search_query,
+                "Search title, people, year, genre, collection, languages, resolution, codec, duration or path",
+            );
+            self.btn(
+                c,
+                right - 130,
+                t + 106,
+                130,
+                34,
+                "lib:library-search",
+                if self.lib.search_view { "Clear" } else { "Search" },
+                if self.lib.search_view { 0 } else { 1 },
+            );
             let (entry_count, exact, probable, journal_count) = if let Ok(view) = &library_view {
                 (
                     catalog.entries().len(),
@@ -2901,13 +2953,22 @@ impl App {
                 )
             };
             let missing_count = catalog.missing_entries().len();
+            let stats_line = if self.lib.search_view {
+                let matched = self.lib.search_json["matched"].as_u64().unwrap_or(0);
+                let indexed = self.lib.search_json["total_indexed"].as_u64().unwrap_or(0);
+                format!(
+                    "SEARCH   /   {matched} MATCH(ES) OF {indexed} INDEXED   /   {entry_count} CATALOGUED   /   {missing_count} MISSING"
+                )
+            } else {
+                format!(
+                    "{entry_count} CATALOGUED   /   {missing_count} MISSING   /   {exact} IDENTICAL CONTENT   /   {probable} MATCHING STRUCTURE   /   {journal_count} JOURNAL JOB(S)"
+                )
+            };
             c.txt(
                 x,
-                t + 112,
+                t + 148,
                 span,
-                &format!(
-                    "{entry_count} CATALOGUED   /   {missing_count} MISSING   /   {exact} IDENTICAL CONTENT   /   {probable} MATCHING STRUCTURE   /   {journal_count} JOURNAL JOB(S)"
-                ),
+                &stats_line,
                 13,
                 true,
                 CYAN,
@@ -3008,17 +3069,57 @@ impl App {
                     }
                 }
             }
+            if self.lib.search_view {
+                rows_text.clear();
+                if let Some(results) = self.lib.search_json["results"].as_array() {
+                    for row in results {
+                        let title = row["title"].as_str().unwrap_or("").to_owned();
+                        let path = row["path"].as_str().unwrap_or("").to_owned();
+                        let mut meta: Vec<String> = Vec::new();
+                        if let Some(format) = row["format"].as_str() {
+                            meta.push(format.to_owned());
+                        }
+                        if let Some(year) = row["year"].as_i64().filter(|year| *year > 0) {
+                            meta.push(year.to_string());
+                        }
+                        if let Some(resolution) =
+                            row["resolution"].as_str().filter(|text| !text.is_empty())
+                        {
+                            meta.push(resolution.to_owned());
+                        }
+                        if let Some(codecs) = row["codecs"].as_array() {
+                            for codec in codecs.iter().filter_map(|value| value.as_str()) {
+                                meta.push(codec.to_owned());
+                            }
+                        }
+                        let detail = if meta.is_empty() {
+                            path
+                        } else {
+                            format!("{path}   ·   {}", meta.join(" / "))
+                        };
+                        rows_text.push((
+                            title,
+                            detail,
+                            row["duplicate"].as_bool().unwrap_or(false),
+                        ));
+                    }
+                }
+            }
             let visual_rows = wrap_catalog_rows(&rows_text, span);
-            let rows = ((sh - 200) / 28).max(1) as usize;
+            let rows = ((sh - 236) / 28).max(1) as usize;
             self.lib.rows = rows;
             let pos = self.lib.pos.min(visual_rows.len().saturating_sub(1));
             self.lib.pos = pos;
             if visual_rows.is_empty() {
                 c.txt(
                     x,
-                    t + 150,
+                    t + 186,
                     span,
-                    "Nothing catalogued yet. Refresh the catalog to read the movie folder.",
+                    if self.lib.search_view {
+                        "No files match this search. Clear it to show the catalog."
+                    } else {
+                        "Nothing catalogued yet. Refresh the catalog to read the movie folder."
+                    },
                     17,
                     true,
                     WHITE,
@@ -3027,7 +3128,7 @@ impl App {
             for (idx, (left_t, right_t, flagged)) in
                 visual_rows.iter().enumerate().skip(pos).take(rows)
             {
-                let y = t + 142 + (idx - pos) as i32 * 28;
+                let y = t + 178 + (idx - pos) as i32 * 28;
                 c.txt(x, y + 3, span / 2 - 12, left_t, 14, true, WHITE);
                 c.txt(
                     x + span / 2,
@@ -4173,6 +4274,93 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
         assert!(joined.contains("keeps 2 file(s)"), "{joined}");
         assert!(joined.contains("proven by digest"), "{joined}");
     }
+}
+
+#[test]
+fn library_catalog_search_runs_through_the_engine_and_clears() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("library-catalog-search-ui");
+    let movies = data.path.join("Movies");
+    fs::create_dir_all(&movies).unwrap();
+    fs::write(movies.join("Dune.2021.mp4"), b"dune movie content").unwrap();
+    fs::write(movies.join("Arrival.2016.mp4"), b"arrival movie content").unwrap();
+
+    // The movie folder lives only in studio.json, the same way a real install
+    // carries it, so the catalog root and the search root resolve identically.
+    fs::write(
+        data.path.join("studio.json"),
+        serde_json::json!({
+            "overrides": {
+                "disc.movie_folder": movies.display().to_string(),
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut a = App::new(start(true));
+    assert_eq!(a.cfg.dest, movies.display().to_string());
+    a.action("lib:open").unwrap();
+    assert!(a.page == Page::Library);
+
+    // Opening the Library catalog scans the folder and exposes the search
+    // field and its button; before any search the button reads "Search".
+    a.action("lib:library").unwrap();
+    assert!(a.lib.library_view, "Library catalog view must open");
+    assert!(!a.lib.search_view, "no search view before a search runs");
+    let mut c = Canvas::new(1200, 750);
+    a.draw(&mut c);
+    for expected in ["lib:edit:library-search", "lib:library-search"] {
+        assert!(
+            a.hits.iter().any(|h| h.action == expected),
+            "missing Library catalog search control {expected}"
+        );
+    }
+
+    // Typing into the search field routes through the batch-text field into
+    // the librarian's query, then the search button runs the same engine the
+    // command line and the request surface use.
+    a.action("lib:edit:library-search").unwrap();
+    assert_eq!(a.lib.field, "library-search");
+    a.batch_text("dune");
+    assert_eq!(a.lib.search_query, "dune");
+    a.action("lib:library-search").unwrap();
+
+    assert!(a.lib.search_view, "the search view must open");
+    assert_eq!(a.lib.search_json["matched"].as_u64().unwrap_or(0), 1);
+    assert!(
+        a.lib.note.contains("1 match(es) for \"dune\""),
+        "unexpected search note: {}",
+        a.lib.note
+    );
+    let results = a.lib.search_json["results"]
+        .as_array()
+        .expect("the search report carries a results array");
+    assert_eq!(results.len(), 1);
+    let path = results[0]["path"].as_str().unwrap().to_lowercase();
+    assert!(path.contains("dune.2021.mp4"), "the Dune row must come back: {path}");
+
+    // After the search runs the button flips to "Clear" and the stats line
+    // reports the search instead of the catalog.
+    let mut c = Canvas::new(1200, 750);
+    a.draw(&mut c);
+    assert!(
+        a.hits.iter().any(|h| h.action == "lib:library-search"),
+        "the search button stays present while the search view is open"
+    );
+
+    // Clearing the field and running the button again returns the catalog.
+    a.action("lib:edit:library-search").unwrap();
+    a.batch_text("");
+    assert_eq!(a.lib.search_query, "");
+    a.action("lib:library-search").unwrap();
+    assert!(!a.lib.search_view, "the search view must close");
+    assert_eq!(a.lib.search_json, DiscPlan::Null);
+    assert!(
+        a.lib.note.contains("Search cleared. Showing the catalog."),
+        "unexpected clear note: {}",
+        a.lib.note
+    );
 }
 
 #[test]

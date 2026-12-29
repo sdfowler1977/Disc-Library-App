@@ -6586,6 +6586,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
+        "library_search",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
+        "{}",
+    ),
+    (
         "midi_control",
         "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
         "{}",
@@ -12024,6 +12029,37 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.default_sort",
+        "Default sort field for library searches",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("title".to_owned()),
+        Rule::Choice(&[
+            "title",
+            "year",
+            "size",
+            "duration",
+            "path",
+            "modified",
+            "format",
+            "resolution",
+            "genre",
+            "collection",
+        ]),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.saved_path",
+        "Library search saved-searches folder or file (empty for default)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
         BOTH_MODES,
         3,
     ));
