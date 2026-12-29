@@ -2658,6 +2658,9 @@ fn run(
         let _ = fresh.read_inputs();
         audio = Some(fresh);
     }
+    // The input container also exists for a video-only scene. Only an
+    // open device or application feed is expected to supply live samples.
+    let live_audio_input = applications.is_some() || audio.as_ref().is_some_and(AudioSource::has_input);
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
         backend.push_str(&note);
@@ -2922,7 +2925,7 @@ fn run(
                 frame.video_kind != super::encoder::PacketKind::Config && frame.packets_sent == 0,
             );
             let underruns = u64::from(
-                audio.is_some()
+                live_audio_input
                     && audio_dsp.channel_count > 0
                     && !frame.audio_scheduled
                     && stems.is_empty(),
@@ -8610,6 +8613,14 @@ struct AudioSource {
 }
 
 impl AudioSource {
+    fn has_input(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.linux_fallback_loopback.is_some() {
+            return true;
+        }
+        self.has_mic() || !self.loopback_sources.is_empty()
+    }
+
     fn has_mic(&self) -> bool {
         #[cfg(any(windows, target_os = "linux"))]
         {

@@ -5450,6 +5450,7 @@ mod ui_tests {
                 if view["warnings"]["active"].as_array().unwrap().iter()
                     .any(|warning| warning["metric"] == "render_ms") {
                     assert!(view["latest"]["memory_load_percent"].is_number());
+                    assert_eq!(view["audio_underruns"], 0, "video-only scene");
                     break;
                 }
             }

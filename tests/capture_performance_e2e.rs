@@ -921,6 +921,7 @@ fn the_served_capture_records_frames_and_a_summary_over_rpc() {
     let status = rpc_ok(&server, "capture_performance", json!({"action": "status"}));
     assert_eq!(status["operation"], "capture_performance");
     assert_eq!(status["active"], false);
+    assert_eq!(status["audio_underruns"], 0, "video-only recording");
     assert!(
         status["frames"].as_u64().unwrap_or(0) >= 1,
         "the served recording reports live frames: {status}"
