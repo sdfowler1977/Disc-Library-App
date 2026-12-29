@@ -114,6 +114,25 @@ fn halftone_frame_for_canvas(
         _preview_lease: Some(preview._lease),
     })
 }
+type PrivacyFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+fn privacy_frame_for_canvas(
+    preview: crate::privacy_pixelation::Preview,
+) -> Result<PrivacyFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
+    })
+}
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
     if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
     let scale = (c.px(w) as f64 / frame.width as f64)
@@ -6820,6 +6839,37 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines a privacy receipt is read as.
+fn format_privacy_pixelation_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("privacy") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let regions = report["regions"].as_u64().unwrap_or(0);
+    let active = report["active_regions"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Privacy masks  ·  {regions} regions  ·  {active} on the frames"),
+    );
+    let pixels = report["pixels"].as_u64().unwrap_or(0);
+    let masked = report["masked_pixels"].as_u64().unwrap_or(0);
+    let share = if pixels == 0 {
+        0.0
+    } else {
+        masked as f64 / pixels as f64 * 100.0
+    };
+    push_wrapped(
+        &mut lines,
+        format!("Hidden  ·  {masked} of {pixels} pixels  ·  {share:.1}%"),
+    );
+    let workers = report["workers"].as_u64().unwrap_or(0);
+    push_wrapped(&mut lines, format!("Workers  ·  {workers}"));
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -10640,6 +10690,12 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "privacy_pixelation" {
+            let lines = format_privacy_pixelation_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Privacy"));
+            }
+        }
         if kind == "caption_burn_in" {
             let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
@@ -11505,6 +11561,12 @@ struct OperationPanel {
     halftone_preview_key: String,
     halftone_preview_pending: String,
     halftone_preview_error: String,
+    privacy_frame: Option<PrivacyFrame>,
+    privacy_view: bool,
+    privacy_preview_rx: Option<Receiver<Result<PrivacyFrame, String>>>,
+    privacy_preview_key: String,
+    privacy_preview_pending: String,
+    privacy_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -11609,6 +11671,12 @@ impl Default for OperationPanel {
             halftone_preview_key: String::new(),
             halftone_preview_pending: String::new(),
             halftone_preview_error: String::new(),
+            privacy_frame: None,
+            privacy_view: false,
+            privacy_preview_rx: None,
+            privacy_preview_key: String::new(),
+            privacy_preview_pending: String::new(),
+            privacy_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -14256,6 +14324,11 @@ impl App {
         if key == "op:halftone-close" || key == "op:halftone-view" {
             self.operation.halftone_view =
                 key == "op:halftone-view" && self.operation.halftone_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:privacy-close" || key == "op:privacy-view" {
+            self.operation.privacy_view =
+                key == "op:privacy-view" && self.operation.privacy_frame.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -17030,6 +17103,71 @@ impl App {
             self.operation.halftone_frame = None;
             self.operation.halftone_view = false;
         }
+        if let Some(rx) = &self.operation.privacy_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.privacy_preview_rx = None;
+                if self.operation.privacy_preview_key == self.operation.privacy_preview_pending {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.privacy_frame = Some(frame);
+                            self.operation.privacy_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.privacy_frame = None;
+                            self.operation.privacy_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.privacy_preview_key.clear();
+                }
+            }
+        }
+        // The masks are previewed as the panel changes, so the picture the
+        // operation would write is on show before the operation runs.
+        let request = (self.operation.kind == "privacy_pixelation")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.privacy_preview_pending {
+                self.operation.privacy_frame = None;
+                self.operation.privacy_view = false;
+                self.operation.privacy_preview_error.clear();
+                self.operation.privacy_preview_pending = key.clone();
+            }
+            if self.operation.privacy_preview_rx.is_none()
+                && key != self.operation.privacy_preview_key
+            {
+                self.operation.privacy_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::privacy_preview(&value)
+                        .and_then(|preview| privacy_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.privacy_preview_rx = Some(rx),
+                    Err(e) => self.operation.privacy_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.privacy_preview_pending.clear();
+            self.operation.privacy_preview_key.clear();
+            self.operation.privacy_preview_error.clear();
+            self.operation.privacy_frame = None;
+            self.operation.privacy_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -17436,6 +17574,14 @@ impl App {
                 c.txt(x + 24, 107, width - 200, "Halftone screen", 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:halftone-close", "Back", 0);
+                return;
+            }
+        }
+        if self.operation.privacy_view && self.operation.kind == "privacy_pixelation" {
+            if let Some(frame) = &self.operation.privacy_frame {
+                c.txt(x + 24, 107, width - 200, "Privacy masks", 22, true, WHITE);
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:privacy-close", "Back", 0);
                 return;
             }
         }
@@ -19077,6 +19223,12 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.halftone_frame.is_some() { "op:halftone-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "privacy_pixelation" {
+            let label = if self.operation.privacy_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.privacy_frame.is_some() { "View masks" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.privacy_frame.is_some() { "op:privacy-view" } else { "" }, label, 0);
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -19354,6 +19506,9 @@ impl App {
             }
             if self.operation.kind == "halftone_print" && !self.operation.halftone_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.halftone_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "privacy_pixelation" && !self.operation.privacy_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.privacy_preview_error), 13, false, AMBER);
             }
             if self.operation.kind == "color_scopes" && self.operation.action == "grade"
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
@@ -31377,6 +31532,160 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_privacy_panel_previews_the_masks_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("privacy-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("masked.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for index in 0..64 {
+            let level = if index % 2 == 0 { 40 } else { 210 };
+            ppm.extend_from_slice(&[level, level, level]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:privacy_pixelation").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel offers every runtime control of the masks.
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:list:regions",
+            "op:toggle:invert",
+            "op:field:feather",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the panel does not carry {action}"
+            );
+        }
+
+        // The table of the masks holds the place and the effect of a region.
+        app.action("op:list:regions").unwrap();
+        for (name, value) in [
+            ("shape", "rectangle"),
+            ("x", "0.5"),
+            ("y", "0.5"),
+            ("width", "0.5"),
+            ("height", "0.5"),
+            ("effect", "fill"),
+            ("color", "#ff0000"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["regions"][0]["shape"], "rectangle");
+        assert_eq!(payload["regions"][0]["width"], 0.5);
+        assert_eq!(payload["regions"][0]["effect"], "fill");
+        assert_eq!(payload["regions"][0]["color"], "#ff0000");
+
+        // A source puts the live preview of the masks on show before the
+        // operation runs.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.privacy_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (frame_width, frame_height, frame_rgba) = {
+            let frame = app
+                .operation
+                .privacy_frame
+                .as_ref()
+                .unwrap_or_else(|| {
+                    panic!("the preview failed: {}", app.operation.privacy_preview_error)
+                });
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((frame_width, frame_height), (8, 8));
+        // The middle of the picture carries the fill of the region and the
+        // corner keeps the picture it had.
+        let middle = &frame_rgba[(3 * 8 + 3) * 4..(3 * 8 + 3) * 4 + 4];
+        assert_eq!(&middle[..3], &[255, 0, 0], "the preview carries no mask");
+        let corner = &frame_rgba[0..4];
+        assert_ne!(&corner[..3], &[255, 0, 0], "the preview masks the whole picture");
+        assert_eq!(corner[3], 255, "the preview is not opaque");
+
+        // The mask view opens over the panel and closes again.
+        app.action("op:privacy-view").unwrap();
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_PRIVACY_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Privacy masks");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:privacy-close"),
+            "the mask view does not close"
+        );
+        app.action("op:privacy-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.privacy_view);
+
+        // The operation writes the picture the preview showed.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(!app.operation.running, "the masks did not finish");
+        assert!(output.is_file(), "the masks wrote no picture");
+        let written = fs::read(&output).unwrap();
+        assert!(written.starts_with(b"P6\n"), "the masks wrote no PPM");
+        let body = written.splitn(4, |byte| *byte == b'\n').nth(3).unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(body.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        // The receipt reads as lines a person can read.
+        let (lines, _) = operation_result_lines(
+            "privacy_pixelation",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the privacy receipt formats readable lines");
+        assert!(lines[0].starts_with("Privacy"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Hidden")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // A source that is not there leaves the panel with the failure of the
+        // preview rather than with a stale mask.
+        app.action("op:field:source").unwrap();
+        app.input(data.path.join("missing.ppm").to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.privacy_preview_error.is_empty() && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            !app.operation.privacy_preview_error.is_empty(),
+            "the panel hides the failure of the preview"
+        );
+        assert!(
+            app.operation.privacy_frame.is_none(),
+            "the panel keeps a mask of a source that is not there"
         );
     }
 

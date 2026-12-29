@@ -1505,6 +1505,231 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
     Ok(result)
 }
 
+/// Hide the regions of a still picture or of every frame of a clip.
+///
+/// The input file is left alone. A clip keeps its audio, its timing, its
+/// resolution and its alpha, and a still keeps its resolution and its alpha
+/// where the container carries it.
+fn privacy_pixelation_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or("The privacy request must be a JSON object")?;
+    crate::privacy_pixelation::validate_request_object(fields)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let settings = crate::privacy_pixelation::Settings::from_json(x)?;
+    refuse_key_destination(output)?;
+    if is_still_source(source) {
+        privacy_pixelation_still(source, output, &settings, &policy)
+    } else {
+        privacy_pixelation_video(source, output, &settings, &policy, bitrate_kbps)
+    }
+}
+
+/// Hide the regions of a still picture and write the masked picture.
+fn privacy_pixelation_still(
+    source: &Path,
+    output: &Path,
+    settings: &crate::privacy_pixelation::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<Value> {
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let format = match out_ext.as_deref() {
+        Some("png") => "png",
+        Some("ppm") => "ppm",
+        other => {
+            return Err(format!(
+                "Privacy picture output must be a PNG or PPM file, not {}",
+                other.unwrap_or("a file without an extension")
+            ))
+        }
+    };
+    let file_len = fs::metadata(source)
+        .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?
+        .len();
+    let file_lease = reserve_picture_memory(
+        "Privacy",
+        policy,
+        file_len,
+        "source picture file",
+    )?;
+    let bytes = fs::read(source)
+        .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
+    let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+    drop(bytes);
+    drop(file_lease);
+    let width = frame.width;
+    let height = frame.height;
+    let count = width
+        .checked_mul(height)
+        .ok_or("Privacy picture dimensions overflow")?;
+    let rgba_bytes = count
+        .checked_mul(4)
+        .ok_or("Privacy picture byte count overflows")?;
+    let frame_lease = reserve_picture_memory(
+        "Privacy",
+        policy,
+        u64::try_from(rgba_bytes).map_err(|_| "Privacy picture byte count overflows")?,
+        "decoded RGBA picture",
+    )?;
+    let (red, green, blue) = frame.to_eight_bit();
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_bytes)
+        .map_err(|e| format!("Privacy could not allocate the RGBA picture: {e}"))?;
+    for index in 0..count {
+        rgba.push(red[index]);
+        rgba.push(green[index]);
+        rgba.push(blue[index]);
+        rgba.push(
+            frame
+                .alpha
+                .as_ref()
+                .map_or(255, |plane| (plane[index] >> 8) as u8),
+        );
+    }
+    drop(red);
+    drop(green);
+    drop(blue);
+    let alpha = frame.alpha.is_some();
+    let (masked, report) = crate::privacy_pixelation::apply_frame(
+        &rgba,
+        width,
+        height,
+        settings,
+        0,
+        30.0,
+        settings.workers,
+    )?;
+    drop(rgba);
+    if format == "png" {
+        let png = crate::color_scopes::encode_rgba8_png(width as u32, height as u32, &masked)?;
+        write_new(output, &png)?;
+    } else {
+        let mut row_rgb = vec![0u8; width * 3];
+        write_rgba_as_ppm_streaming(output, width as u32, height as u32, &masked, &mut row_rgb)?;
+    }
+    drop(masked);
+    drop(frame_lease);
+    Ok(json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": 1,
+        "format": "picture",
+        "container": format,
+        "alpha": alpha && format == "png",
+        "regions": settings.summary(),
+        "privacy": report.to_json(),
+    }))
+}
+
+/// Hide the regions of every frame of a clip and write the masked clip.
+fn privacy_pixelation_video(
+    source: &Path,
+    output: &Path,
+    settings: &crate::privacy_pixelation::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    bitrate_kbps: u32,
+) -> R<Value> {
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let container = match out_ext.as_deref() {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Privacy video output must be an MOV, MKV, or MP4 file".into()),
+    };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width = rgba_clip.width;
+    let height = rgba_clip.height;
+    let count = rgba_clip.frames.len();
+    let fps = rgba_clip.fps;
+    let fps_rate = if fps.1 == 0 {
+        0.0
+    } else {
+        f64::from(fps.0) / f64::from(fps.1)
+    };
+    let clip_bytes = u64::try_from(
+        width
+            .checked_mul(height)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(count))
+            .ok_or("Privacy RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Privacy RGBA clip size overflows")?;
+    let clip_lease = reserve_picture_memory(
+        "Privacy",
+        policy,
+        clip_bytes,
+        "decoded RGBA video clip",
+    )?;
+    let mut report = crate::privacy_pixelation::Report::default();
+    for (index, frame) in rgba_clip.frames.iter_mut().enumerate() {
+        let (masked, measured) = crate::privacy_pixelation::apply_frame(
+            frame,
+            width,
+            height,
+            settings,
+            index as u64,
+            fps_rate,
+            settings.workers,
+        )?;
+        report.pixels += measured.pixels;
+        report.masked_pixels += measured.masked_pixels;
+        report.workers = measured.workers;
+        *frame = masked;
+    }
+    report.regions = settings.regions.len();
+    report.active_regions = settings
+        .regions
+        .iter()
+        .filter(|region| {
+            (0..rgba_clip.frames.len() as u64).any(|frame| region.active_at(frame, fps_rate))
+        })
+        .count();
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
+    drop(clip_lease);
+    Ok(json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "alpha": alpha,
+        "fps": fps,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+        "regions": settings.summary(),
+        "privacy": report.to_json(),
+    }))
+}
+
 /// Screen a high-depth (10/12/16-bit) or HDR video clip frame-by-frame at full
 /// 16-bit precision without 8-bit truncation, writing a matching high-depth
 /// MOV, MKV, or MP4 container with staged atomic publication.
@@ -2177,6 +2402,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
     if name == "halftone_print" {
         return halftone_print_operation(source, output, x);
+    }
+    if name == crate::privacy_pixelation::OPERATION {
+        return privacy_pixelation_operation(source, output, x);
     }
     let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
     if name != "interchange_atoms" && !source_is_ppm {

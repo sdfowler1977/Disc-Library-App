@@ -1873,6 +1873,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "privacy_pixelation" => {
+            crate::privacy_pixelation::validate_request_object(fields)?;
+        }
         "audials_autotag" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -8047,6 +8050,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "privacy_pixelation" {
+        crate::privacy_pixelation::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -8606,6 +8612,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "premiere_ingest"
             | "bmp_sequence"
             | "halftone_print"
+            | "privacy_pixelation"
             | "psd_sequence"
             | "farbfeld_sequence"
             | "dds_sequence"
@@ -10018,7 +10025,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" => {
+        | "chroma_key" | "halftone_print" | "privacy_pixelation" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10361,6 +10368,14 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Hide the regions of the first frame of a source for the live preview of the
+/// privacy operation panel.
+pub(crate) fn privacy_preview(input: &Value) -> R<crate::privacy_pixelation::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::privacy_pixelation::preview(input)
 }
 
 pub(crate) fn queued_grade(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {

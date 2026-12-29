@@ -158,6 +158,48 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "privacy_pixelation" => {
+            props["invert"] = json!({"type":"boolean"});
+            props["feather"] = json!({"type":"number","minimum":0,"maximum":512});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            let keyframe_properties = json!({
+                "frame":{"type":"integer","minimum":0},
+                "x":{"type":"number","minimum":0,"maximum":1},
+                "y":{"type":"number","minimum":0,"maximum":1},
+                "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
+                "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
+                "rotation":{"type":"number","minimum":-360,"maximum":360},
+                "feather":{"type":"number","minimum":0,"maximum":512},
+                "block_size":{"type":"integer","minimum":1},
+                "blur_radius":{"type":"number","minimum":0,"maximum":512},
+                "color":{"type":"string","minLength":0,"maxLength":7},
+                "effect":{"type":"string","enum":["pixelate","blur","fill"]}
+            });
+            let region_properties = json!({
+                "shape":{"type":"string","enum":["rectangle","ellipse"]},
+                "x":{"type":"number","minimum":0,"maximum":1},
+                "y":{"type":"number","minimum":0,"maximum":1},
+                "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
+                "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
+                "rotation":{"type":"number","minimum":-360,"maximum":360},
+                "feather":{"type":"number","minimum":0,"maximum":512},
+                "effect":{"type":"string","enum":["pixelate","blur","fill"]},
+                "block_size":{"type":"integer","minimum":1},
+                "blur_radius":{"type":"number","minimum":0,"maximum":512},
+                "color":{"type":"string","minLength":0,"maxLength":7},
+                "invert":{"type":"boolean"},
+                "start_frame":{"type":"integer","minimum":0},
+                "end_frame":{"type":"integer","minimum":0},
+                "start_seconds":{"type":"number","minimum":0},
+                "end_seconds":{"type":"number","minimum":0},
+                "keyframes":{"type":"array","items":{"type":"object","properties":keyframe_properties,"required":["frame"]}}
+            });
+            props["regions"] = json!({
+                "type":"array",
+                "items":{"type":"object","properties":region_properties}
+            });
+        }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
             props["color_mode"] = json!({
