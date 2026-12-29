@@ -75,6 +75,17 @@ impl DiscMedium {
             return Self::open_image(raw_source);
         }
 
+        #[cfg(windows)]
+        if let Ok(resolved) = crate::watch_state::canonical(raw_source) {
+            if resolved.is_dir() {
+                let (kind, label) = detect_mounted_optical_drive(&resolved);
+                return Self::open_directory(&resolved, kind, label);
+            }
+            if resolved.is_file() {
+                return Self::open_image(&resolved);
+            }
+        }
+
         Err(format!("{} holds no disc structure", raw_source.display()))
     }
 

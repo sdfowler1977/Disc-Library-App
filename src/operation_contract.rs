@@ -16,6 +16,11 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "watch_state" => {
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -160,7 +165,7 @@ fn properties(name: &str, props: &mut Value) {
         }
         "privacy_pixelation" => {
             props["invert"] = json!({"type":"boolean"});
-            props["feather"] = json!({"type":"number","minimum":0,"maximum":512});
+            props["feather"] = json!({"type":"number","minimum":0});
             props["workers"] = json!({"type":"integer","minimum":0});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
             let keyframe_properties = json!({
@@ -170,9 +175,9 @@ fn properties(name: &str, props: &mut Value) {
                 "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
                 "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
                 "rotation":{"type":"number","minimum":-360,"maximum":360},
-                "feather":{"type":"number","minimum":0,"maximum":512},
+                "feather":{"type":"number","minimum":0},
                 "block_size":{"type":"integer","minimum":1},
-                "blur_radius":{"type":"number","minimum":0,"maximum":512},
+                "blur_radius":{"type":"number","minimum":0},
                 "color":{"type":"string","minLength":0,"maxLength":7},
                 "effect":{"type":"string","enum":["pixelate","blur","fill"]}
             });
@@ -183,10 +188,10 @@ fn properties(name: &str, props: &mut Value) {
                 "width":{"type":"number","exclusiveMinimum":0,"maximum":1},
                 "height":{"type":"number","exclusiveMinimum":0,"maximum":1},
                 "rotation":{"type":"number","minimum":-360,"maximum":360},
-                "feather":{"type":"number","minimum":0,"maximum":512},
+                "feather":{"type":"number","minimum":0},
                 "effect":{"type":"string","enum":["pixelate","blur","fill"]},
                 "block_size":{"type":"integer","minimum":1},
-                "blur_radius":{"type":"number","minimum":0,"maximum":512},
+                "blur_radius":{"type":"number","minimum":0},
                 "color":{"type":"string","minLength":0,"maxLength":7},
                 "invert":{"type":"boolean"},
                 "start_frame":{"type":"integer","minimum":0},
@@ -199,6 +204,21 @@ fn properties(name: &str, props: &mut Value) {
                 "type":"array",
                 "items":{"type":"object","properties":region_properties}
             });
+        }
+        "watercolor_effect" => {
+            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["palette_detail"] = json!({
+                "type":"integer",
+                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+            });
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
         }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
@@ -350,6 +370,10 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "rolling_shutter" => {
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
+        }
         "tiff_sequence_export" => {
             // A panel choice control answers with text and the command line
             // and RPC answer with a number, so both spellings are accepted.
@@ -439,7 +463,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "motion_graphics" {
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
         let defs = props["template"]
             .as_object_mut()
             .unwrap()

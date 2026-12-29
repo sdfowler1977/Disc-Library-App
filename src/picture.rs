@@ -554,6 +554,51 @@ fn read_ppm_token_stream<Rd: std::io::Read>(
     String::from_utf8(token).map_err(|e| e.to_string())
 }
 
+/// Open a binary P6 PPM file and parse only its header (8-bit peak 255 or
+/// 16-bit peak 65535), verifying the exact remaining pixel payload length
+/// without loading the file into RAM.
+fn open_ppm_stream_any_depth(path: &Path) -> R<(u32, u32, u8, std::io::BufReader<fs::File>)> {
+    let file = fs::File::open(path)
+        .map_err(|e| format!("The source at {} could not be read: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("The source at {} could not be read: {e}", path.display()))?
+        .len();
+    let mut reader = std::io::BufReader::new(file);
+    let mut offset = 0u64;
+    if read_ppm_token_stream(&mut reader, &mut offset)? != "P6" {
+        return Err("Only binary P6 PPM is supported".into());
+    }
+    let w = read_ppm_token_stream(&mut reader, &mut offset)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid width")?;
+    let h = read_ppm_token_stream(&mut reader, &mut offset)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid height")?;
+    let maxval = read_ppm_token_stream(&mut reader, &mut offset)?;
+    let (depth, bytes_per_sample) = match maxval.as_str() {
+        "255" => (8u8, 1u64),
+        "65535" => (16u8, 2u64),
+        other => {
+            return Err(format!(
+                "Only 8-bit (255) or 16-bit (65535) P6 PPM is supported, got maxval {other}"
+            ))
+        }
+    };
+    if w == 0 || h == 0 {
+        return Err("Empty picture".into());
+    }
+    let expected = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|n| n.checked_mul(3))
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or("Picture too large")?;
+    if file_len.saturating_sub(offset) != expected {
+        return Err("PPM pixel count mismatch".into());
+    }
+    Ok((w, h, depth, reader))
+}
+
 /// Open a binary P6 PPM file and parse only its header, verifying the exact
 /// remaining pixel payload length without loading the file into RAM.
 fn open_ppm_stream(path: &Path) -> R<(u32, u32, std::io::BufReader<fs::File>)> {
@@ -810,6 +855,7 @@ fn write_samples_as_ppm_streaming(
 /// Stream a 16-bit RGBA sample buffer to a newly created 16-bit P6 PPM file
 /// (`maxval = 65535`) using one reserved row buffer.
 fn write_samples16_as_ppm_streaming(
+    operation: &str,
     output: &Path,
     w: u32,
     h: u32,
@@ -819,11 +865,11 @@ fn write_samples16_as_ppm_streaming(
     let width = w as usize;
     let height = h as usize;
     let row_bytes = width.checked_mul(6).ok_or("16-bit PPM row width overflows")?;
-    let _row_lease = reserve_picture_memory("Halftone", policy, row_bytes as u64, "16-bit PPM output row buffer")?;
+    let _row_lease = reserve_picture_memory(operation, policy, row_bytes as u64, "16-bit PPM output row buffer")?;
     let mut row_rgb = Vec::new();
     row_rgb
         .try_reserve_exact(row_bytes)
-        .map_err(|e| format!("Halftone could not allocate 16-bit PPM row buffer: {e}"))?;
+        .map_err(|e| format!("{operation} could not allocate 16-bit PPM row buffer: {e}"))?;
     row_rgb.resize(row_bytes, 0);
 
     let file = fs::OpenOptions::new()
@@ -1188,6 +1234,160 @@ fn write_rgba_clip(
     }
 }
 
+/// A still picture read into memory for an operation.
+enum StillPicture {
+    /// The picture is held as eight bit red, green, blue and alpha bytes.
+    Bytes {
+        /// The width of the picture, in pixels.
+        width: u32,
+        /// The height of the picture, in pixels.
+        height: u32,
+        /// The pixels of the picture, red, green, blue and alpha each.
+        pixels: Vec<u8>,
+        /// Keeps the picture counted against the active resource policy.
+        _lease: crate::memory_budget::DispatchLease,
+    },
+    /// The picture is held as sixteen bit samples.
+    Samples {
+        /// The width of the picture, in pixels.
+        width: u32,
+        /// The height of the picture, in pixels.
+        height: u32,
+        /// The number of bits each colour channel of the picture carries.
+        depth: u8,
+        /// Whether the picture carries an alpha channel.
+        has_alpha: bool,
+        /// The colour primaries the picture was made with.
+        primaries: Option<u16>,
+        /// The transfer characteristic the picture was made with.
+        transfer: Option<u16>,
+        /// The pixels of the picture.
+        pixels: Vec<crate::video_filters::Sample16>,
+        /// Keeps the picture counted against the active resource policy.
+        _lease: crate::memory_budget::DispatchLease,
+    },
+}
+
+/// Read a still picture into memory for an operation.
+///
+/// A picture that holds eight bits per channel is read as eight bit pixels,
+/// and a picture that holds more is read as sixteen bit samples, so every bit
+/// the picture carries reaches the painting.
+fn read_still_picture(
+    source: &Path,
+    policy: &crate::memory_budget::BudgetPolicy,
+    label: &str,
+) -> R<StillPicture> {
+    let is_ppm_source = source
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
+    if is_ppm_source {
+        use std::io::Read;
+        let (w, h, mut reader) = open_ppm_stream(source)?;
+        let width = w as usize;
+        let height = h as usize;
+        let count = width
+            .checked_mul(height)
+            .ok_or("Picture dimensions overflow")?;
+        let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+        let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+        let total_bytes = u64::try_from(
+            rgba_bytes
+                .checked_add(row_bytes)
+                .ok_or("Picture buffer byte count overflows")?,
+        )
+        .map_err(|_| "Picture buffer byte count overflows")?;
+        let lease =
+            reserve_picture_memory(label, policy, total_bytes, "decoded RGBA picture buffer")?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(rgba_bytes)
+            .map_err(|e| format!("{label} could not allocate RGBA picture: {e}"))?;
+        pixels.resize(rgba_bytes, 0);
+        let mut row_rgb = Vec::new();
+        row_rgb
+            .try_reserve_exact(row_bytes)
+            .map_err(|e| format!("{label} could not allocate PPM row buffer: {e}"))?;
+        row_rgb.resize(row_bytes, 0);
+        for y in 0..height {
+            reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+            let dst_row = &mut pixels[y * width * 4..(y + 1) * width * 4];
+            for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+        }
+        return Ok(StillPicture::Bytes {
+            width: w,
+            height: h,
+            pixels,
+            _lease: lease,
+        });
+    }
+
+    // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before the
+    // read, convert to 16-bit samples under a reserved lease, and drop the
+    // source bytes and the decoded planes as soon as they are read.
+    let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+    let (w, h, depth, has_alpha, primaries, transfer, samples, lease) = {
+        let _file_lease =
+            reserve_picture_memory(label, policy, file_len, "source picture file")?;
+        let bytes = fs::read(source).map_err(|e| e.to_string())?;
+        let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+        drop(bytes);
+        drop(_file_lease);
+        let w = u32::try_from(frame.width)
+            .map_err(|_| "Picture width exceeds renderer range")?;
+        let h = u32::try_from(frame.height)
+            .map_err(|_| "Picture height exceeds renderer range")?;
+        let depth = frame.depth;
+        let has_alpha = frame.alpha.is_some();
+        let primaries = frame.primaries;
+        let transfer = frame.transfer;
+        let count = frame
+            .width
+            .checked_mul(frame.height)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = u64::try_from(
+            count
+                .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                .ok_or("16-bit picture byte count overflows")?,
+        )
+        .map_err(|_| "16-bit picture byte count overflows")?;
+        let lease = reserve_picture_memory(
+            label,
+            policy,
+            samples_bytes,
+            "16-bit still picture buffer",
+        )?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        for i in 0..count {
+            samples.push(crate::video_filters::Sample16 {
+                r: frame.red[i],
+                g: frame.green[i],
+                b: frame.blue[i],
+                a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
+            });
+        }
+        (w, h, depth, has_alpha, primaries, transfer, samples, lease)
+    };
+    Ok(StillPicture::Samples {
+        width: w,
+        height: h,
+        depth,
+        has_alpha,
+        primaries,
+        transfer,
+        pixels: samples,
+        _lease: lease,
+    })
+}
+
 /// Screen a picture through a halftone screen and write the result.
 fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let fields = x
@@ -1213,201 +1413,144 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
                 ))
             }
         };
-        let is_ppm_source = source
-            .extension()
-            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
-        if is_ppm_source {
-            use std::io::Read;
-            let (w, h, mut reader) = open_ppm_stream(source)?;
-            let width = w as usize;
-            let height = h as usize;
-            let count = width
-                .checked_mul(height)
-                .ok_or("Picture dimensions overflow")?;
-            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
-            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
-            let total_bytes = u64::try_from(
-                rgba_bytes
-                    .checked_add(row_bytes)
-                    .ok_or("Picture buffer byte count overflows")?,
-            )
-            .map_err(|_| "Picture buffer byte count overflows")?;
-            let _frame_lease =
-                reserve_picture_memory("Halftone", &policy, total_bytes, "decoded RGBA picture buffer")?;
-            let mut rgba = Vec::new();
-            rgba.try_reserve_exact(rgba_bytes)
-                .map_err(|e| format!("Halftone could not allocate RGBA picture: {e}"))?;
-            rgba.resize(rgba_bytes, 0);
-            let mut row_rgb = Vec::new();
-            row_rgb
-                .try_reserve_exact(row_bytes)
-                .map_err(|e| format!("Halftone could not allocate PPM row buffer: {e}"))?;
-            row_rgb.resize(row_bytes, 0);
-            for y in 0..height {
-                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
-                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
-                    dst[0] = src[0];
-                    dst[1] = src[1];
-                    dst[2] = src[2];
-                    dst[3] = 255;
+        match read_still_picture(source, &policy, "Halftone")? {
+            StillPicture::Bytes {
+                width: w,
+                height: h,
+                mut pixels,
+                _lease,
+            } => {
+                let report = crate::halftone_print::screen_bytes(
+                    &mut pixels,
+                    w as usize,
+                    h as usize,
+                    &settings,
+                    0,
+                    &policy,
+                )?;
+                if format == "png" {
+                    let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &pixels)?;
+                    write_new(output, &png_bytes)?;
+                    return Ok(json!({
+                        "output": output,
+                        "width": w,
+                        "height": h,
+                        "format": "png",
+                        "frames": 1,
+                        "alpha": true,
+                        "halftone": report.to_json(&settings),
+                    }));
                 }
+                let row_bytes = (w as usize)
+                    .checked_mul(3)
+                    .ok_or("PPM row width overflows")?;
+                let _row_lease = reserve_picture_memory(
+                    "Halftone",
+                    &policy,
+                    row_bytes as u64,
+                    "PPM output row buffer",
+                )?;
+                let mut row_rgb = Vec::new();
+                row_rgb
+                    .try_reserve_exact(row_bytes)
+                    .map_err(|e| format!("Halftone could not allocate PPM row buffer: {e}"))?;
+                row_rgb.resize(row_bytes, 0);
+                write_rgba_as_ppm_streaming(output, w, h, &pixels, &mut row_rgb)?;
+                let mut result = ppm_result(output, w, h);
+                result["alpha"] = json!(false);
+                result["halftone"] = report.to_json(&settings);
+                return Ok(result);
             }
-            let report = crate::halftone_print::screen_bytes(
-                &mut rgba,
-                width,
-                height,
-                &settings,
-                0,
-                &policy,
-            )?;
-            if format == "png" {
-                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
-                write_new(output, &png_bytes)?;
-                return Ok(json!({
-                    "output": output,
-                    "width": w,
-                    "height": h,
-                    "format": "png",
-                    "frames": 1,
-                    "alpha": true,
-                    "halftone": report.to_json(&settings),
-                }));
-            }
-            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
-            let mut result = ppm_result(output, w, h);
-            result["alpha"] = json!(false);
-            result["halftone"] = report.to_json(&settings);
-            return Ok(result);
-        }
-
-        // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before
-        // the read, convert to 16-bit samples under a reserved lease, and drop
-        // the source bytes and the decoded planes as soon as they are read.
-        let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
-        let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
-            let _file_lease = reserve_picture_memory("Halftone", &policy, file_len, "source picture file")?;
-            let bytes = fs::read(source).map_err(|e| e.to_string())?;
-            let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
-            drop(bytes);
-            drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
-            let source_depth = frame.depth;
-            let has_alpha = frame.alpha.is_some();
-            let primaries = frame.primaries;
-            let transfer = frame.transfer;
-            let count = frame
-                .width
-                .checked_mul(frame.height)
-                .ok_or("Picture dimensions overflow")?;
-            let samples_bytes = u64::try_from(
-                count
-                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
-                    .ok_or("16-bit picture byte count overflows")?,
-            )
-            .map_err(|_| "16-bit picture byte count overflows")?;
-            let samples_lease =
-                reserve_picture_memory("Halftone", &policy, samples_bytes, "16-bit still picture buffer")?;
-            let mut samples = Vec::new();
-            samples
-                .try_reserve_exact(count)
-                .map_err(|e| format!("Halftone could not allocate 16-bit picture: {e}"))?;
-            for i in 0..count {
-                samples.push(crate::video_filters::Sample16 {
-                    r: frame.red[i],
-                    g: frame.green[i],
-                    b: frame.blue[i],
-                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
-                });
-            }
-            (
-                w,
-                h,
-                source_depth,
+            StillPicture::Samples {
+                width: w,
+                height: h,
+                depth: source_depth,
                 has_alpha,
                 primaries,
                 transfer,
-                samples,
-                samples_lease,
-            )
-        };
-        let report = crate::halftone_print::screen_samples(
-            &mut samples,
-            w as usize,
-            h as usize,
-            &settings,
-            0,
-            &policy,
-        )?;
-        if format == "png" {
-            if source_depth > 8 {
-                let png_bytes = crate::color_scopes::encode_samples16_png(
-                    w,
-                    h,
-                    |i| {
-                        let s = samples[i];
-                        [s.r, s.g, s.b, s.a]
-                    },
-                    has_alpha,
-                    primaries,
-                    transfer,
+                pixels: mut samples,
+                _lease: samples_lease,
+            } => {
+                let report = crate::halftone_print::screen_samples(
+                    &mut samples,
+                    w as usize,
+                    h as usize,
+                    &settings,
+                    0,
+                    &policy,
                 )?;
+                if format == "png" {
+                    if source_depth > 8 {
+                        let png_bytes = crate::color_scopes::encode_samples16_png(
+                            w,
+                            h,
+                            |i| {
+                                let s = samples[i];
+                                [s.r, s.g, s.b, s.a]
+                            },
+                            has_alpha,
+                            primaries,
+                            transfer,
+                        )?;
+                        drop(samples);
+                        drop(samples_lease);
+                        write_new(output, &png_bytes)?;
+                        return Ok(json!({
+                            "output": output,
+                            "width": w,
+                            "height": h,
+                            "format": "png",
+                            "bit_depth": 16,
+                            "frames": 1,
+                            "alpha": has_alpha,
+                            "halftone": report.to_json(&settings),
+                        }));
+                    }
+                    let count = (w as usize) * (h as usize);
+                    let rgba_bytes = count
+                        .checked_mul(4)
+                        .ok_or("RGBA8 output byte count overflows")?;
+                    let _rgba_lease = reserve_picture_memory(
+                        "Halftone",
+                        &policy,
+                        rgba_bytes as u64,
+                        "RGBA8 PNG conversion buffer",
+                    )?;
+                    let mut rgba = Vec::new();
+                    rgba.try_reserve_exact(rgba_bytes)
+                        .map_err(|e| format!("Halftone could not allocate RGBA8 buffer: {e}"))?;
+                    for sample in &samples {
+                        rgba.extend_from_slice(&sample.to_rgba8());
+                    }
+                    drop(samples);
+                    drop(samples_lease);
+                    let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                    write_new(output, &png_bytes)?;
+                    return Ok(json!({
+                        "output": output,
+                        "width": w,
+                        "height": h,
+                        "format": "png",
+                        "bit_depth": 8,
+                        "frames": 1,
+                        "alpha": true,
+                        "halftone": report.to_json(&settings),
+                    }));
+                }
+                if source_depth > 8 {
+                    write_samples16_as_ppm_streaming("Halftone", output, w, h, &samples, &policy)?;
+                } else {
+                    write_samples_as_ppm_streaming("Halftone", output, w, h, &samples, &policy)?;
+                }
                 drop(samples);
                 drop(samples_lease);
-                write_new(output, &png_bytes)?;
-                return Ok(json!({
-                    "output": output,
-                    "width": w,
-                    "height": h,
-                    "format": "png",
-                    "bit_depth": 16,
-                    "frames": 1,
-                    "alpha": has_alpha,
-                    "halftone": report.to_json(&settings),
-                }));
+                let mut result = ppm_result(output, w, h);
+                result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
+                result["alpha"] = json!(false);
+                result["halftone"] = report.to_json(&settings);
+                return Ok(result);
             }
-            let count = (w as usize) * (h as usize);
-            let rgba_bytes = count
-                .checked_mul(4)
-                .ok_or("RGBA8 output byte count overflows")?;
-            let _rgba_lease =
-                reserve_picture_memory("Halftone", &policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
-            let mut rgba = Vec::new();
-            rgba.try_reserve_exact(rgba_bytes)
-                .map_err(|e| format!("Halftone could not allocate RGBA8 buffer: {e}"))?;
-            for sample in &samples {
-                rgba.extend_from_slice(&sample.to_rgba8());
-            }
-            drop(samples);
-            drop(samples_lease);
-            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
-            write_new(output, &png_bytes)?;
-            return Ok(json!({
-                "output": output,
-                "width": w,
-                "height": h,
-                "format": "png",
-                "bit_depth": 8,
-                "frames": 1,
-                "alpha": true,
-                "halftone": report.to_json(&settings),
-            }));
         }
-        if source_depth > 8 {
-            write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
-        } else {
-            write_samples_as_ppm_streaming("Halftone", output, w, h, &samples, &policy)?;
-        }
-        drop(samples);
-        drop(samples_lease);
-        let mut result = ppm_result(output, w, h);
-        result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
-        result["alpha"] = json!(false);
-        result["halftone"] = report.to_json(&settings);
-        return Ok(result);
     }
 
     let container = match out_ext.as_deref() {
@@ -1505,11 +1648,20 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
     Ok(result)
 }
 
+fn is_privacy_still_source(path: &Path) -> bool {
+    is_still_source(path)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("hdr") || e.eq_ignore_ascii_case("pic"))
+}
+
 /// Hide the regions of a still picture or of every frame of a clip.
 ///
-/// The input file is left alone. A clip keeps its audio, its timing, its
-/// resolution and its alpha, and a still keeps its resolution and its alpha
-/// where the container carries it.
+/// The input file is left alone. High-bit and HDR sources retain their full
+/// precision (16-bit PNG/PPM, linear float Radiance HDR, and 10/12/16-bit or
+/// HDR video). All frame and effect scratch memory is reserved in the active
+/// resource budget before decoding and allocation.
 fn privacy_pixelation_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let fields = x
         .as_object()
@@ -1519,14 +1671,178 @@ fn privacy_pixelation_operation(source: &Path, output: &Path, x: &Value) -> R<Va
     let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
     let settings = crate::privacy_pixelation::Settings::from_json(x)?;
     refuse_key_destination(output)?;
-    if is_still_source(source) {
+    if is_privacy_still_source(source) {
         privacy_pixelation_still(source, output, &settings, &policy)
     } else {
         privacy_pixelation_video(source, output, &settings, &policy, bitrate_kbps)
     }
 }
 
-/// Hide the regions of a still picture and write the masked picture.
+/// Write 16-bit masked samples into any supported still output format while
+/// accounting for every encoding buffer in `policy`.
+#[allow(clippy::too_many_arguments)]
+fn write_privacy_samples_still(
+    output: &Path,
+    format: &str,
+    w: u32,
+    h: u32,
+    source_depth: u8,
+    has_alpha: bool,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    samples: &[crate::video_filters::Sample16],
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<(u8, bool)> {
+    let is_hdr = matches!(transfer, Some(16 | 18)) || matches!(primaries, Some(9));
+    let keep_high_depth = source_depth > 8 || is_hdr;
+    let count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or("Privacy picture dimensions overflow")?;
+    match format {
+        "png" => {
+            if keep_high_depth {
+                let channels = if has_alpha { 4usize } else { 3usize };
+                let est_bytes = u64::try_from(
+                    count
+                        .checked_mul(channels)
+                        .and_then(|n| n.checked_mul(4))
+                        .ok_or("Privacy 16-bit PNG workspace overflows")?,
+                )
+                .map_err(|_| "Privacy 16-bit PNG workspace overflows")?;
+                let _enc_lease = reserve_picture_memory(
+                    "Privacy",
+                    policy,
+                    est_bytes,
+                    "16-bit PNG encode workspace",
+                )?;
+                let png = crate::color_scopes::encode_samples16_png(
+                    w,
+                    h,
+                    |i| {
+                        let s = samples[i];
+                        [s.r, s.g, s.b, s.a]
+                    },
+                    has_alpha,
+                    primaries,
+                    transfer,
+                )?;
+                write_new(output, &png)?;
+                Ok((16, has_alpha))
+            } else {
+                let rgba_bytes = count
+                    .checked_mul(4)
+                    .ok_or("Privacy RGBA8 output byte count overflows")?;
+                let mut rgba = crate::privacy_pixelation::BudgetedVec::with_capacity(
+                    rgba_bytes,
+                    policy,
+                    "RGBA8 PNG conversion buffer",
+                )?;
+                for sample in samples {
+                    rgba.data.extend_from_slice(&sample.to_rgba8());
+                }
+                let _enc_lease = reserve_picture_memory(
+                    "Privacy",
+                    policy,
+                    u64::try_from(rgba_bytes.saturating_mul(2))
+                        .map_err(|_| "Privacy PNG encode workspace overflows")?,
+                    "8-bit PNG encode workspace",
+                )?;
+                let png = crate::color_scopes::encode_rgba8_png(w, h, &rgba.data)?;
+                drop(rgba);
+                write_new(output, &png)?;
+                Ok((8, has_alpha))
+            }
+        }
+        "ppm" => {
+            if keep_high_depth {
+                write_samples16_as_ppm_streaming("Privacy", output, w, h, samples, policy)?;
+                Ok((16, false))
+            } else {
+                write_samples_as_ppm_streaming("Privacy", output, w, h, samples, policy)?;
+                Ok((8, false))
+            }
+        }
+        "hdr" | "pic" => {
+            let mut linear = crate::privacy_pixelation::BudgetedVec::with_capacity(
+                count,
+                policy,
+                "Radiance HDR conversion buffer",
+            )?;
+            for s in samples {
+                linear.data.push([
+                    f64::from(s.r) / 65535.0,
+                    f64::from(s.g) / 65535.0,
+                    f64::from(s.b) / 65535.0,
+                ]);
+            }
+            let encoded = crate::radiance_hdr::try_encode_frame(
+                &linear.data,
+                w,
+                h,
+                true,
+                1.0,
+                true,
+                None,
+            )?;
+            drop(linear);
+            write_new(output, encoded.as_bytes())?;
+            Ok((32, false))
+        }
+        "bmp" | "jpg" | "jpeg" => {
+            let plane_bytes = u64::try_from(
+                count
+                    .checked_mul(3)
+                    .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+                    .ok_or("Privacy output frame byte count overflows")?,
+            )
+            .map_err(|_| "Privacy output frame byte count overflows")?;
+            let _frame_lease =
+                reserve_picture_memory("Privacy", policy, plane_bytes, "still output frame")?;
+            let mut red = Vec::new();
+            let mut green = Vec::new();
+            let mut blue = Vec::new();
+            red.try_reserve_exact(count)
+                .map_err(|e| format!("Privacy could not allocate red plane: {e}"))?;
+            green
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Privacy could not allocate green plane: {e}"))?;
+            blue.try_reserve_exact(count)
+                .map_err(|e| format!("Privacy could not allocate blue plane: {e}"))?;
+            for s in samples {
+                if s.a == 65535 {
+                    red.push(s.r);
+                    green.push(s.g);
+                    blue.push(s.b);
+                } else {
+                    let level = f64::from(s.a) / 65535.0;
+                    red.push((f64::from(s.r) * level).round().clamp(0.0, 65535.0) as u16);
+                    green.push((f64::from(s.g) * level).round().clamp(0.0, 65535.0) as u16);
+                    blue.push((f64::from(s.b) * level).round().clamp(0.0, 65535.0) as u16);
+                }
+            }
+            let frame = crate::color_scopes::Frame {
+                width: w as usize,
+                height: h as usize,
+                red,
+                green,
+                blue,
+                depth: 8,
+                alpha: None,
+                primaries,
+                transfer,
+                matrix: None,
+            };
+            crate::color_scopes::write_picture(output, &frame)?;
+            Ok((8, false))
+        }
+        other => Err(format!(
+            "Privacy picture output must be a PNG, PPM, BMP, JPEG, or HDR file, not {other}"
+        )),
+    }
+}
+
+/// Hide the regions of a still picture and write the masked picture, reserving
+/// frame memory before decoding and preserving full 16-bit and HDR precision.
 fn privacy_pixelation_still(
     source: &Path,
     output: &Path,
@@ -1540,79 +1856,396 @@ fn privacy_pixelation_still(
     let format = match out_ext.as_deref() {
         Some("png") => "png",
         Some("ppm") => "ppm",
+        Some("bmp") => "bmp",
+        Some("jpg") => "jpg",
+        Some("jpeg") => "jpeg",
+        Some("hdr") => "hdr",
+        Some("pic") => "pic",
         other => {
             return Err(format!(
-                "Privacy picture output must be a PNG or PPM file, not {}",
+                "Privacy picture output must be a PNG, PPM, BMP, JPEG, or HDR file, not {}",
                 other.unwrap_or("a file without an extension")
             ))
         }
     };
+
+    // Radiance HDR linear floating-point path.
+    let src_ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let probed_hdr = crate::privacy_pixelation::probe_still_file_header(source)
+        .is_some_and(|header| header.is_hdr);
+    if matches!(src_ext.as_deref(), Some("hdr" | "pic")) || probed_hdr {
+        let file_len = fs::metadata(source)
+            .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?
+            .len();
+        let file_lease =
+            reserve_picture_memory("Privacy", policy, file_len, "source HDR picture file")?;
+        let bytes = fs::read(source)
+            .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
+        let decoded = crate::radiance_hdr::decode(&bytes)?;
+        drop(bytes);
+        drop(file_lease);
+        let width = decoded.width as usize;
+        let height = decoded.height as usize;
+        let (masked_hdr, report) = crate::privacy_pixelation::apply_frame_hdr_with_policy(
+            &decoded.pixels,
+            width,
+            height,
+            settings,
+            0,
+            30.0,
+            settings.workers,
+            policy,
+        )?;
+        let exposure = decoded.exposure;
+        let hdr_primaries = decoded.primaries;
+        drop(decoded);
+        if matches!(format, "hdr" | "pic") {
+            let encoded = crate::radiance_hdr::try_encode_frame(
+                &masked_hdr.data,
+                width as u32,
+                height as u32,
+                true,
+                exposure,
+                true,
+                hdr_primaries,
+            )?;
+            drop(masked_hdr);
+            write_new(output, encoded.as_bytes())?;
+            return Ok(json!({
+                "output": output,
+                "width": width,
+                "height": height,
+                "frames": 1,
+                "format": "picture",
+                "container": format,
+                "bit_depth": 32,
+                "hdr": true,
+                "alpha": false,
+                "regions": settings.summary(),
+                "privacy": report.to_json(),
+            }));
+        }
+        let count = width
+            .checked_mul(height)
+            .ok_or("Privacy HDR dimensions overflow")?;
+        let mut samples = crate::privacy_pixelation::BudgetedVec::with_capacity(
+            count,
+            policy,
+            "HDR to 16-bit conversion buffer",
+        )?;
+        for px in &masked_hdr.data {
+            let to16 = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            samples.data.push(crate::video_filters::Sample16 {
+                r: to16(px[0]),
+                g: to16(px[1]),
+                b: to16(px[2]),
+                a: 65535,
+            });
+        }
+        drop(masked_hdr);
+        let (out_depth, out_alpha) = write_privacy_samples_still(
+            output,
+            format,
+            width as u32,
+            height as u32,
+            16,
+            false,
+            None,
+            None,
+            &samples.data,
+            policy,
+        )?;
+        drop(samples);
+        return Ok(json!({
+            "output": output,
+            "width": width,
+            "height": height,
+            "frames": 1,
+            "format": "picture",
+            "container": format,
+            "bit_depth": out_depth,
+            "hdr": false,
+            "alpha": out_alpha,
+            "regions": settings.summary(),
+            "privacy": report.to_json(),
+        }));
+    }
+
+    // Streaming P6 PPM path (both 8-bit maxval=255 and 16-bit maxval=65535):
+    // parses only the header and reserves memory BEFORE reading pixel data.
+    if source
+        .extension()
+        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"))
+    {
+        use std::io::Read;
+        let (w, h, depth, mut reader) = open_ppm_stream_any_depth(source)?;
+        let width = w as usize;
+        let height = h as usize;
+        let count = width
+            .checked_mul(height)
+            .ok_or("Privacy picture dimensions overflow")?;
+        if depth == 8 {
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("Privacy RGBA byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("Privacy PPM row width overflows")?;
+            let mut rgba = crate::privacy_pixelation::BudgetedVec::filled(
+                rgba_bytes,
+                0u8,
+                policy,
+                "decoded 8-bit PPM picture",
+            )?;
+            let mut row_rgb = crate::privacy_pixelation::BudgetedVec::filled(
+                row_bytes,
+                0u8,
+                policy,
+                "8-bit PPM input row buffer",
+            )?;
+            for y in 0..height {
+                reader
+                    .read_exact(&mut row_rgb.data)
+                    .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
+                let dst_row = &mut rgba.data[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.data.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+            drop(row_rgb);
+            let (masked, report) = crate::privacy_pixelation::apply_frame_with_policy(
+                &rgba.data,
+                width,
+                height,
+                settings,
+                0,
+                30.0,
+                settings.workers,
+                policy,
+            )?;
+            drop(rgba);
+            let (out_depth, out_alpha) = if format == "png" {
+                let _enc_lease = reserve_picture_memory(
+                    "Privacy",
+                    policy,
+                    u64::try_from(rgba_bytes.saturating_mul(2))
+                        .map_err(|_| "Privacy PNG encode workspace overflows")?,
+                    "8-bit PNG encode workspace",
+                )?;
+                let png = crate::color_scopes::encode_rgba8_png(w, h, &masked.data)?;
+                write_new(output, &png)?;
+                (8u8, false)
+            } else if format == "ppm" {
+                let mut out_row = crate::privacy_pixelation::BudgetedVec::filled(
+                    row_bytes,
+                    0u8,
+                    policy,
+                    "8-bit PPM output row buffer",
+                )?;
+                write_rgba_as_ppm_streaming(output, w, h, &masked.data, &mut out_row.data)?;
+                (8u8, false)
+            } else {
+                let mut samples = crate::privacy_pixelation::BudgetedVec::with_capacity(
+                    count,
+                    policy,
+                    "8-bit to 16-bit conversion buffer",
+                )?;
+                for px in masked.data.chunks_exact(4) {
+                    samples.data.push(crate::video_filters::Sample16 {
+                        r: u16::from(px[0]) * 257,
+                        g: u16::from(px[1]) * 257,
+                        b: u16::from(px[2]) * 257,
+                        a: u16::from(px[3]) * 257,
+                    });
+                }
+                write_privacy_samples_still(
+                    output,
+                    format,
+                    w,
+                    h,
+                    8,
+                    false,
+                    None,
+                    None,
+                    &samples.data,
+                    policy,
+                )?
+            };
+            drop(masked);
+            return Ok(json!({
+                "output": output,
+                "width": width,
+                "height": height,
+                "frames": 1,
+                "format": "picture",
+                "container": format,
+                "bit_depth": out_depth,
+                "hdr": false,
+                "alpha": out_alpha,
+                "regions": settings.summary(),
+                "privacy": report.to_json(),
+            }));
+        }
+
+        // 16-bit P6 PPM (maxval = 65535): full 16-bit precision end-to-end.
+        let row_bytes = width
+            .checked_mul(6)
+            .ok_or("Privacy 16-bit PPM row width overflows")?;
+        let mut samples = crate::privacy_pixelation::BudgetedVec::with_capacity(
+            count,
+            policy,
+            "decoded 16-bit PPM picture",
+        )?;
+        let mut row_rgb = crate::privacy_pixelation::BudgetedVec::filled(
+            row_bytes,
+            0u8,
+            policy,
+            "16-bit PPM input row buffer",
+        )?;
+        for _ in 0..height {
+            reader
+                .read_exact(&mut row_rgb.data)
+                .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
+            for px in row_rgb.data.chunks_exact(6) {
+                samples.data.push(crate::video_filters::Sample16 {
+                    r: u16::from_be_bytes([px[0], px[1]]),
+                    g: u16::from_be_bytes([px[2], px[3]]),
+                    b: u16::from_be_bytes([px[4], px[5]]),
+                    a: 65535,
+                });
+            }
+        }
+        drop(row_rgb);
+        let (masked, report) = crate::privacy_pixelation::apply_frame_samples_with_policy(
+            &samples.data,
+            width,
+            height,
+            settings,
+            0,
+            30.0,
+            settings.workers,
+            16,
+            policy,
+        )?;
+        drop(samples);
+        let (out_depth, out_alpha) = write_privacy_samples_still(
+            output,
+            format,
+            w,
+            h,
+            16,
+            false,
+            None,
+            None,
+            &masked.data,
+            policy,
+        )?;
+        drop(masked);
+        return Ok(json!({
+            "output": output,
+            "width": width,
+            "height": height,
+            "frames": 1,
+            "format": "picture",
+            "container": format,
+            "bit_depth": out_depth,
+            "hdr": false,
+            "alpha": out_alpha,
+            "regions": settings.summary(),
+            "privacy": report.to_json(),
+        }));
+    }
+
+    // PNG / BMP / JPEG path: reserve file bytes before reading, probe header
+    // dimensions and reserve decoded working buffers BEFORE decoding pixels.
     let file_len = fs::metadata(source)
         .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?
         .len();
-    let file_lease = reserve_picture_memory(
-        "Privacy",
-        policy,
-        file_len,
-        "source picture file",
-    )?;
+    let file_lease = reserve_picture_memory("Privacy", policy, file_len, "source picture file")?;
     let bytes = fs::read(source)
         .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?;
+    let probed = crate::privacy_pixelation::probe_still_header(&bytes);
+    let pre_samples_lease = if let Some(header) = probed {
+        let count = header
+            .width
+            .checked_mul(header.height)
+            .ok_or("Privacy picture dimensions overflow")?;
+        let samples_bytes = u64::try_from(
+            count
+                .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                .ok_or("Privacy 16-bit picture byte count overflows")?,
+        )
+        .map_err(|_| "Privacy 16-bit picture byte count overflows")?;
+        Some(reserve_picture_memory(
+            "Privacy",
+            policy,
+            samples_bytes,
+            "16-bit working still picture",
+        )?)
+    } else {
+        None
+    };
     let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
     drop(bytes);
     drop(file_lease);
     let width = frame.width;
     let height = frame.height;
+    let w = u32::try_from(width).map_err(|_| "Privacy picture width exceeds renderer range")?;
+    let h = u32::try_from(height).map_err(|_| "Privacy picture height exceeds renderer range")?;
+    let source_depth = frame.depth;
+    let has_alpha = frame.alpha.is_some();
+    let primaries = frame.primaries;
+    let transfer = frame.transfer;
+    let is_hdr = matches!(transfer, Some(16 | 18)) || matches!(primaries, Some(9));
     let count = width
         .checked_mul(height)
         .ok_or("Privacy picture dimensions overflow")?;
-    let rgba_bytes = count
-        .checked_mul(4)
-        .ok_or("Privacy picture byte count overflows")?;
-    let frame_lease = reserve_picture_memory(
-        "Privacy",
+    drop(pre_samples_lease);
+    let mut samples = crate::privacy_pixelation::BudgetedVec::with_capacity(
+        count,
         policy,
-        u64::try_from(rgba_bytes).map_err(|_| "Privacy picture byte count overflows")?,
-        "decoded RGBA picture",
+        "16-bit still picture",
     )?;
-    let (red, green, blue) = frame.to_eight_bit();
-    let mut rgba = Vec::new();
-    rgba.try_reserve_exact(rgba_bytes)
-        .map_err(|e| format!("Privacy could not allocate the RGBA picture: {e}"))?;
     for index in 0..count {
-        rgba.push(red[index]);
-        rgba.push(green[index]);
-        rgba.push(blue[index]);
-        rgba.push(
-            frame
-                .alpha
-                .as_ref()
-                .map_or(255, |plane| (plane[index] >> 8) as u8),
-        );
+        samples.data.push(crate::video_filters::Sample16 {
+            r: frame.red[index],
+            g: frame.green[index],
+            b: frame.blue[index],
+            a: frame.alpha.as_ref().map_or(65535, |plane| plane[index]),
+        });
     }
-    drop(red);
-    drop(green);
-    drop(blue);
-    let alpha = frame.alpha.is_some();
-    let (masked, report) = crate::privacy_pixelation::apply_frame(
-        &rgba,
+    drop(frame);
+
+    let (masked, report) = crate::privacy_pixelation::apply_frame_samples_with_policy(
+        &samples.data,
         width,
         height,
         settings,
         0,
         30.0,
         settings.workers,
+        source_depth,
+        policy,
     )?;
-    drop(rgba);
-    if format == "png" {
-        let png = crate::color_scopes::encode_rgba8_png(width as u32, height as u32, &masked)?;
-        write_new(output, &png)?;
-    } else {
-        let mut row_rgb = vec![0u8; width * 3];
-        write_rgba_as_ppm_streaming(output, width as u32, height as u32, &masked, &mut row_rgb)?;
-    }
+    drop(samples);
+
+    let (out_depth, out_alpha) = write_privacy_samples_still(
+        output,
+        format,
+        w,
+        h,
+        source_depth,
+        has_alpha,
+        primaries,
+        transfer,
+        &masked.data,
+        policy,
+    )?;
     drop(masked);
-    drop(frame_lease);
     Ok(json!({
         "output": output,
         "width": width,
@@ -1620,13 +2253,114 @@ fn privacy_pixelation_still(
         "frames": 1,
         "format": "picture",
         "container": format,
-        "alpha": alpha && format == "png",
+        "bit_depth": out_depth,
+        "hdr": is_hdr,
+        "alpha": out_alpha,
         "regions": settings.summary(),
         "privacy": report.to_json(),
     }))
 }
 
+/// Mask every frame of a high-depth (10/12/16-bit) or HDR clip at full 16-bit
+/// precision through `high_depth_video`.
+struct PrivacyPainter<'a> {
+    settings: &'a crate::privacy_pixelation::Settings,
+    policy: &'a crate::memory_budget::BudgetPolicy,
+    fps_rate: f64,
+    bit_depth: u8,
+    report: crate::privacy_pixelation::Report,
+}
+
+impl ClipPainter for PrivacyPainter<'_> {
+    fn radius(&self) -> usize {
+        0
+    }
+
+    fn paint(
+        &mut self,
+        centre: &mut [crate::video_filters::Sample16],
+        _before: &[&[crate::video_filters::Sample16]],
+        _after: &[&[crate::video_filters::Sample16]],
+        width: usize,
+        height: usize,
+        index: usize,
+    ) -> R<()> {
+        let (masked, measured) = crate::privacy_pixelation::apply_frame_samples_with_policy(
+            centre,
+            width,
+            height,
+            self.settings,
+            index as u64,
+            self.fps_rate,
+            self.settings.workers,
+            self.bit_depth,
+            self.policy,
+        )?;
+        centre.copy_from_slice(&masked.data);
+        drop(masked);
+        self.report.merge(&measured);
+        Ok(())
+    }
+}
+
+/// Hide the regions of every frame of a high-depth or HDR clip at full 16-bit
+/// precision without 8-bit truncation.
+fn privacy_high_depth_video(
+    reader: crate::footage::PrecisionVideoReader,
+    output: &Path,
+    container: &str,
+    bitrate_kbps: u32,
+    settings: &crate::privacy_pixelation::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Value> {
+    let header = reader.header().clone();
+    let fps = header.fps;
+    let fps_rate = if fps.1 == 0 {
+        0.0
+    } else {
+        f64::from(fps.0) / f64::from(fps.1)
+    };
+    let is_hdr = header.color.is_hdr();
+    let frame_count = header.frame_count;
+    let mut painter = PrivacyPainter {
+        settings,
+        policy,
+        fps_rate,
+        bit_depth: header.bit_depth.max(8),
+        report: crate::privacy_pixelation::Report {
+            bit_depth: header.bit_depth.max(8),
+            precision: "u16",
+            ..crate::privacy_pixelation::Report::default()
+        },
+    };
+    let mut result = high_depth_video(
+        reader,
+        output,
+        container,
+        bitrate_kbps,
+        policy,
+        compressed_audio,
+        "Privacy",
+        &mut painter,
+    )?;
+    painter.report.regions = settings.regions.len();
+    painter.report.active_regions = settings
+        .regions
+        .iter()
+        .filter(|region| (0..frame_count as u64).any(|frame| region.active_at(frame, fps_rate)))
+        .count();
+    result["fps"] = json!(fps);
+    result["hdr"] = json!(is_hdr);
+    result["regions"] = settings.summary();
+    result["privacy"] = painter.report.to_json();
+    Ok(result)
+}
+
 /// Hide the regions of every frame of a clip and write the masked clip.
+///
+/// Probes clip metadata and reserves memory BEFORE decoding any pixel frames,
+/// routing 10/12/16-bit and HDR clips through full 16-bit streaming.
 fn privacy_pixelation_video(
     source: &Path,
     output: &Path,
@@ -1650,6 +2384,55 @@ fn privacy_pixelation_video(
         Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
         _ => None,
     };
+
+    // Probe clip geometry, bit depth, and color metadata BEFORE decoding a
+    // single frame.
+    let probed_header = crate::footage::probe_precision_header(source).ok();
+    if let Some(ref header) = probed_header {
+        if header.bit_depth > 8 || header.color.is_hdr() {
+            if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 1) {
+                return privacy_high_depth_video(
+                    reader,
+                    output,
+                    container,
+                    bitrate_kbps,
+                    settings,
+                    policy,
+                    compressed_audio.as_deref(),
+                );
+            }
+        }
+    }
+
+    // Reserve decoded RGBA clip + audio bytes BEFORE calling `read_rgba`.
+    let pre_clip_bytes = if let Some(ref header) = probed_header {
+        let video_bytes = u64::try_from(
+            header
+                .width
+                .checked_mul(header.height)
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_mul(header.frame_count))
+                .ok_or("Privacy RGBA clip size overflows")?,
+        )
+        .map_err(|_| "Privacy RGBA clip size overflows")?;
+        let audio_bytes = if compressed_audio.is_none() {
+            header.estimated_audio_bytes
+        } else {
+            0
+        };
+        video_bytes.saturating_add(audio_bytes)
+    } else {
+        fs::metadata(source)
+            .map_err(|e| format!("The source at {} could not be read: {e}", source.display()))?
+            .len()
+    };
+    let mut clip_lease = reserve_picture_memory(
+        "Privacy",
+        policy,
+        pre_clip_bytes,
+        "decoded RGBA video clip",
+    )?;
+
     let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
     if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
         return Err("Source has no video frames".into());
@@ -1663,7 +2446,7 @@ fn privacy_pixelation_video(
     } else {
         f64::from(fps.0) / f64::from(fps.1)
     };
-    let clip_bytes = u64::try_from(
+    let actual_clip_bytes = u64::try_from(
         width
             .checked_mul(height)
             .and_then(|n| n.checked_mul(4))
@@ -1671,15 +2454,21 @@ fn privacy_pixelation_video(
             .ok_or("Privacy RGBA clip size overflows")?,
     )
     .map_err(|_| "Privacy RGBA clip size overflows")?;
-    let clip_lease = reserve_picture_memory(
-        "Privacy",
-        policy,
-        clip_bytes,
-        "decoded RGBA video clip",
-    )?;
+    let actual_audio_bytes = u64::try_from(
+        rgba_clip
+            .audio
+            .iter()
+            .map(|track| track.samples.len().saturating_mul(std::mem::size_of::<f32>()))
+            .sum::<usize>(),
+    )
+    .unwrap_or(0);
+    clip_lease
+        .resize(policy, actual_clip_bytes.saturating_add(actual_audio_bytes))
+        .map_err(|err| format!("Privacy decoded RGBA video clip: {err}"))?;
+
     let mut report = crate::privacy_pixelation::Report::default();
     for (index, frame) in rgba_clip.frames.iter_mut().enumerate() {
-        let (masked, measured) = crate::privacy_pixelation::apply_frame(
+        let (masked, measured) = crate::privacy_pixelation::apply_frame_with_policy(
             frame,
             width,
             height,
@@ -1687,11 +2476,11 @@ fn privacy_pixelation_video(
             index as u64,
             fps_rate,
             settings.workers,
+            policy,
         )?;
-        report.pixels += measured.pixels;
-        report.masked_pixels += measured.masked_pixels;
-        report.workers = measured.workers;
-        *frame = masked;
+        report.merge(&measured);
+        let (masked_data, _masked_lease) = masked.into_parts();
+        *frame = masked_data;
     }
     report.regions = settings.regions.len();
     report.active_regions = settings
@@ -1721,6 +2510,8 @@ fn privacy_pixelation_video(
         "format": "video",
         "container": container,
         "codec": codec,
+        "bit_depth": 8,
+        "hdr": false,
         "alpha": alpha,
         "fps": fps,
         "audio_preserved": audio_preserved,
@@ -1730,17 +2521,434 @@ fn privacy_pixelation_video(
     }))
 }
 
-/// Screen a high-depth (10/12/16-bit) or HDR video clip frame-by-frame at full
+/// Paint a picture through a watercolour wash and write the result.
+fn watercolor_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or("The watercolour request must be a JSON object")?;
+    crate::watercolor_effect::validate_request_object(fields)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let settings = crate::watercolor_effect::Settings::from_json(x)?;
+    refuse_key_destination(output)?;
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if is_still_source(source) {
+        let format = match out_ext.as_deref() {
+            Some("png") => "png",
+            Some("ppm") => "ppm",
+            other => {
+                return Err(format!(
+                    "Watercolour picture output must be a PNG or PPM file, not {}",
+                    other.unwrap_or("a file without an extension")
+                ))
+            }
+        };
+        match read_still_picture(source, &policy, "Watercolour")? {
+            StillPicture::Bytes {
+                width: w,
+                height: h,
+                mut pixels,
+                _lease,
+            } => {
+                let report = watercolor_paint_bytes(
+                    &mut pixels,
+                    w as usize,
+                    h as usize,
+                    &settings,
+                    &policy,
+                )?;
+                if format == "png" {
+                    let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &pixels)?;
+                    write_new(output, &png_bytes)?;
+                    return Ok(json!({
+                        "output": output,
+                        "width": w,
+                        "height": h,
+                        "format": "png",
+                        "frames": 1,
+                        "alpha": true,
+                        "watercolor_effect": report.to_json(&settings),
+                    }));
+                }
+                let row_bytes = (w as usize)
+                    .checked_mul(3)
+                    .ok_or("PPM row width overflows")?;
+                let _row_lease = reserve_picture_memory(
+                    "Watercolour",
+                    &policy,
+                    row_bytes as u64,
+                    "PPM output row buffer",
+                )?;
+                let mut row_rgb = Vec::new();
+                row_rgb
+                    .try_reserve_exact(row_bytes)
+                    .map_err(|e| format!("Watercolour could not allocate PPM row buffer: {e}"))?;
+                row_rgb.resize(row_bytes, 0);
+                write_rgba_as_ppm_streaming(output, w, h, &pixels, &mut row_rgb)?;
+                let mut result = ppm_result(output, w, h);
+                result["alpha"] = json!(false);
+                result["watercolor_effect"] = report.to_json(&settings);
+                return Ok(result);
+            }
+            StillPicture::Samples {
+                width: w,
+                height: h,
+                depth: source_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                pixels: mut samples,
+                _lease: samples_lease,
+            } => {
+                let report = watercolor_paint_samples(
+                    &mut samples,
+                    w as usize,
+                    h as usize,
+                    &settings,
+                    &policy,
+                )?;
+                if format == "png" {
+                    if source_depth > 8 {
+                        let png_bytes = crate::color_scopes::encode_samples16_png(
+                            w,
+                            h,
+                            |i| {
+                                let s = samples[i];
+                                [s.r, s.g, s.b, s.a]
+                            },
+                            has_alpha,
+                            primaries,
+                            transfer,
+                        )?;
+                        drop(samples);
+                        drop(samples_lease);
+                        write_new(output, &png_bytes)?;
+                        return Ok(json!({
+                            "output": output,
+                            "width": w,
+                            "height": h,
+                            "format": "png",
+                            "bit_depth": 16,
+                            "frames": 1,
+                            "alpha": has_alpha,
+                            "watercolor_effect": report.to_json(&settings),
+                        }));
+                    }
+                    let count = (w as usize) * (h as usize);
+                    let rgba_bytes = count
+                        .checked_mul(4)
+                        .ok_or("RGBA8 output byte count overflows")?;
+                    let _rgba_lease = reserve_picture_memory(
+                        "Watercolour",
+                        &policy,
+                        rgba_bytes as u64,
+                        "RGBA8 PNG conversion buffer",
+                    )?;
+                    let mut rgba = Vec::new();
+                    rgba.try_reserve_exact(rgba_bytes)
+                        .map_err(|e| format!("Watercolour could not allocate RGBA8 buffer: {e}"))?;
+                    for sample in &samples {
+                        rgba.extend_from_slice(&sample.to_rgba8());
+                    }
+                    drop(samples);
+                    drop(samples_lease);
+                    let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+                    write_new(output, &png_bytes)?;
+                    return Ok(json!({
+                        "output": output,
+                        "width": w,
+                        "height": h,
+                        "format": "png",
+                        "bit_depth": 8,
+                        "frames": 1,
+                        "alpha": true,
+                        "watercolor_effect": report.to_json(&settings),
+                    }));
+                }
+                if source_depth > 8 {
+                    write_samples16_as_ppm_streaming("Watercolour", output, w, h, &samples, &policy)?;
+                } else {
+                    write_samples_as_ppm_streaming(
+                        "Watercolour",
+                        output,
+                        w,
+                        h,
+                        &samples,
+                        &policy,
+                    )?;
+                }
+                drop(samples);
+                drop(samples_lease);
+                let mut result = ppm_result(output, w, h);
+                result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
+                result["alpha"] = json!(false);
+                result["watercolor_effect"] = report.to_json(&settings);
+                return Ok(result);
+            }
+        }
+    }
+
+    let container = match out_ext.as_deref() {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Watercolour video output must be an MOV, MKV, or MP4 file".into()),
+    };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, 2) {
+        let header = reader.header();
+        if header.bit_depth > 8 || header.color.is_hdr() {
+            return watercolor_high_depth_video(
+                reader,
+                output,
+                container,
+                bitrate_kbps,
+                &settings,
+                &policy,
+                compressed_audio.as_deref(),
+            );
+        }
+    }
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width =
+        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let height =
+        u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
+    let count = rgba_clip.frames.len();
+    let radius = if settings.temporal_smooth > 0.0 {
+        crate::watercolor_effect::TEMPORAL_RADIUS
+    } else {
+        0
+    };
+    let clip_bytes = u64::try_from(
+        rgba_clip
+            .width
+            .checked_mul(rgba_clip.height)
+            .and_then(|n| n.checked_mul(4))
+            .and_then(|n| n.checked_mul(count))
+            .ok_or("Video RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Video RGBA clip size overflows")?;
+    // The frames behind the painted frame are kept as they came in, so the
+    // window of a frame is the same wherever the frame sits in the clip.
+    let frame_bytes = u64::try_from(
+        rgba_clip
+            .width
+            .checked_mul(rgba_clip.height)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("Video RGBA frame size overflows")?,
+    )
+    .map_err(|_| "Video RGBA frame size overflows")?;
+    let _clip_lease = reserve_picture_memory(
+        "Watercolour",
+        &policy,
+        clip_bytes.saturating_add(frame_bytes.saturating_mul(radius as u64)),
+        "decoded RGBA video clip",
+    )?;
+
+    // The palette is taken from the whole clip, so the washes of the clip do
+    // not change from one frame to the next.
+    let palette = {
+        let sampled: Vec<&[u8]> = rgba_clip.frames.iter().map(|frame| frame.as_slice()).collect();
+        crate::watercolor_effect::palette_for_frames(
+            &sampled,
+            rgba_clip.width,
+            rgba_clip.height,
+            &settings,
+        )
+    };
+    let paper = crate::watercolor_effect::Paper::generate(rgba_clip.width, rgba_clip.height)?;
+    let mut painter = crate::watercolor_effect::Painter::new(
+        settings,
+        palette,
+        paper,
+        rgba_clip.width,
+        rgba_clip.height,
+        &policy,
+    )?;
+    let kernel = crate::watercolor_effect::temporal_kernel(settings.temporal_smooth);
+    let mut report = crate::watercolor_effect::Report::default();
+    // The frames behind the painted frame are read from the clip as it came
+    // in, so the window of a frame is the same wherever the frame sits in
+    // the clip. The painted frame takes the place of the frame that was
+    // there, so the frames behind are kept aside as they came in.
+    let mut carried: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    for index in 0..count {
+        let high = (index + radius).min(count - 1);
+        // The frames are split so the painted frame can be written while the
+        // frames around it are read.
+        let (_, rest) = rgba_clip.frames.split_at_mut(index);
+        let (centre_frame, after_frames) = rest.split_first_mut().expect("the painted frame");
+        let after: Vec<&[u8]> = after_frames
+            .iter()
+            .take(high - index)
+            .map(|frame| frame.as_slice())
+            .collect();
+        let before: Vec<&[u8]> = carried.iter().map(|frame| frame.as_slice()).collect();
+        let original = if radius > 0 {
+            Some((*centre_frame).clone())
+        } else {
+            None
+        };
+        let measured = crate::watercolor_effect::paint_clip_frame_bytes(
+            &mut painter,
+            &kernel,
+            centre_frame,
+            &before,
+            &after,
+            rgba_clip.width,
+            rgba_clip.height,
+        )?;
+        if let Some(original) = original {
+            carried.push_back(original);
+            while carried.len() > radius {
+                carried.pop_front();
+            }
+        }
+        report.pixels += measured.pixels;
+        report.edge_pixels += measured.edge_pixels;
+    }
+    report.frames = count as u64;
+    report.palette_colours = painter.palette().len();
+    report.paper_mean = painter.paper().mean_tooth();
+    report.workers = painter.workers();
+
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
+    let mut result = json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "bit_depth": 8,
+        "alpha": alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+    });
+    result["watercolor_effect"] = report.to_json(&settings);
+    Ok(result)
+}
+
+/// Paint a picture of eight bit pixels and report what the painting measured.
+fn watercolor_paint_bytes(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    settings: &crate::watercolor_effect::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<crate::watercolor_effect::Report> {
+    let palette = crate::watercolor_effect::palette_for_bytes(pixels, width, height, settings);
+    let paper = crate::watercolor_effect::Paper::generate(width, height)?;
+    let mut painter =
+        crate::watercolor_effect::Painter::new(*settings, palette, paper, width, height, policy)?;
+    let measured = crate::watercolor_effect::paint_still_frame_bytes(
+        &mut painter,
+        pixels,
+        width,
+        height,
+    )?;
+    let mut report = crate::watercolor_effect::Report::default();
+    report.pixels = measured.pixels;
+    report.edge_pixels = measured.edge_pixels;
+    report.frames = 1;
+    report.palette_colours = painter.palette().len();
+    report.paper_mean = painter.paper().mean_tooth();
+    report.workers = painter.workers();
+    Ok(report)
+}
+
+/// Paint a picture of sixteen bit samples and report what the painting
+/// measured.
+fn watercolor_paint_samples(
+    samples: &mut [crate::video_filters::Sample16],
+    width: usize,
+    height: usize,
+    settings: &crate::watercolor_effect::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<crate::watercolor_effect::Report> {
+    let palette = crate::watercolor_effect::palette_for_samples(samples, width, height, settings);
+    let paper = crate::watercolor_effect::Paper::generate(width, height)?;
+    let mut painter =
+        crate::watercolor_effect::Painter::new(*settings, palette, paper, width, height, policy)?;
+    let measured =
+        crate::watercolor_effect::paint_still_frame(&mut painter, samples, width, height)?;
+    let mut report = crate::watercolor_effect::Report::default();
+    report.pixels = measured.pixels;
+    report.edge_pixels = measured.edge_pixels;
+    report.frames = 1;
+    report.palette_colours = painter.palette().len();
+    report.paper_mean = painter.paper().mean_tooth();
+    report.workers = painter.workers();
+    Ok(report)
+}
+
+/// A painter of the frames of a high-depth clip.
+///
+/// The painter is handed the frame being painted and the frames around it, so
+/// a painter that has to hold a clip steady can read the frames beside it.
+/// The frames around the painted frame are given oldest first.
+trait ClipPainter {
+    /// How many frames on each side of the painted frame the painter reads.
+    fn radius(&self) -> usize;
+    /// Prepare the painter for the clip it is about to paint.
+    fn prepare(
+        &mut self,
+        _reader: &mut crate::footage::PrecisionVideoReader,
+        _frame_count: usize,
+    ) -> R<()> {
+        Ok(())
+    }
+    /// Paint one frame of the clip.
+    fn paint(
+        &mut self,
+        centre: &mut [crate::video_filters::Sample16],
+        before: &[&[crate::video_filters::Sample16]],
+        after: &[&[crate::video_filters::Sample16]],
+        width: usize,
+        height: usize,
+        index: usize,
+    ) -> R<()>;
+}
+
+/// Paint a high-depth (10/12/16-bit) or HDR video clip frame-by-frame at full
 /// 16-bit precision without 8-bit truncation, writing a matching high-depth
 /// MOV, MKV, or MP4 container with staged atomic publication.
-fn halftone_high_depth_video(
+///
+/// The frames around the painted frame are held while the frame is painted, so
+/// a painter can read them. The window never holds more frames than the
+/// painter asked for.
+fn high_depth_video(
     mut reader: crate::footage::PrecisionVideoReader,
     output: &Path,
     container: &str,
     bitrate_kbps: u32,
-    settings: &crate::halftone_print::Settings,
     policy: &crate::memory_budget::BudgetPolicy,
     compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+    label: &str,
+    painter: &mut dyn ClipPainter,
 ) -> R<Value> {
     use crate::container_recording::{
         ContainerEncodeOptions, PrecisionMatroskaSink, RecordingAudioCodec, RecordingContainer,
@@ -1835,16 +3043,13 @@ fn halftone_high_depth_video(
             .ok_or("16-bit video frame byte size overflows")?,
     )
     .map_err(|_| "16-bit video frame byte size overflows")?;
+    let radius = painter.radius();
     let _frame_lease = reserve_picture_memory(
-        "Halftone",
+        label,
         policy,
-        sample_frame_bytes,
+        sample_frame_bytes.saturating_mul((2 * radius + 1) as u64),
         "16-bit high-depth video working frame",
     )?;
-    let mut samples = Vec::new();
-    samples
-        .try_reserve_exact(pixel_count)
-        .map_err(|e| format!("Halftone could not allocate 16-bit video frame: {e}"))?;
 
     let use_compressed_audio = container != "mkv"
         && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
@@ -1859,13 +3064,14 @@ fn halftone_high_depth_video(
     let file_name = output
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("halftone");
+        .unwrap_or("clip");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let staged_path = parent.join(format!(
-        ".{file_name}.halftone-stage-{}-{nanos}.{container}",
+        ".{file_name}.{}-stage-{}-{nanos}.{container}",
+        label.to_ascii_lowercase(),
         std::process::id()
     ));
     let _staged_guard = StagedOutput(staged_path.clone());
@@ -2015,42 +3221,64 @@ fn halftone_high_depth_video(
         }
     };
 
-    let mut halftone_report: Option<crate::halftone_print::Report> = None;
+    let mut window: Vec<Vec<crate::video_filters::Sample16>> = Vec::new();
+    let mut window_start = 0usize;
+    let mut next_load = 0usize;
     for frame_index in 0..frame_count {
-        let pframe = reader.load_frame(frame_index)?;
-        let pic_in = match pframe {
-            PrecisionFrame::Rgb16(pic) => pic,
-            PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
-        };
-        samples.clear();
-        let src_rgb = pic_in.pixels();
-        let src_alpha = pic_in.alpha();
-        for i in 0..pixel_count {
-            let c = src_rgb[i];
-            samples.push(crate::video_filters::Sample16 {
-                r: c.r,
-                g: c.g,
-                b: c.b,
-                a: src_alpha.map_or(65535, |plane| plane[i]),
-            });
+        // The frames that are no longer beside the painted frame are let go
+        // before the new ones are read, so the window never holds more frames
+        // than the painter asked for.
+        let keep_from = frame_index.saturating_sub(radius);
+        while window_start < keep_from && !window.is_empty() {
+            window.remove(0);
+            window_start += 1;
         }
-        drop(pic_in);
+        let wanted = (frame_index + radius).min(frame_count - 1);
+        while next_load <= wanted {
+            let pframe = reader.load_frame(next_load)?;
+            let pic_in = match pframe {
+                PrecisionFrame::Rgb16(pic) => pic,
+                PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
+            };
+            let src_rgb = pic_in.pixels();
+            let src_alpha = pic_in.alpha();
+            let mut frame_samples = Vec::with_capacity(pixel_count);
+            for i in 0..pixel_count {
+                let c = src_rgb[i];
+                frame_samples.push(crate::video_filters::Sample16 {
+                    r: c.r,
+                    g: c.g,
+                    b: c.b,
+                    a: src_alpha.map_or(65535, |plane| plane[i]),
+                });
+            }
+            drop(pic_in);
+            window.push(frame_samples);
+            next_load += 1;
+        }
 
-        let measured = crate::halftone_print::screen_samples(
-            &mut samples,
+        let centre_at = frame_index - window_start;
+        let (before, rest) = window.split_at_mut(centre_at);
+        let (centre_frame, after) = rest.split_first_mut().expect("the painted frame");
+        let before_refs: Vec<&[crate::video_filters::Sample16]> =
+            before.iter().map(|frame| frame.as_slice()).collect();
+        let after_refs: Vec<&[crate::video_filters::Sample16]> =
+            after.iter().map(|frame| frame.as_slice()).collect();
+        // The painted frame takes the place of the frame that was there, so
+        // the frame that was there is kept for the frames that come after it.
+        let original = if radius > 0 {
+            Some((*centre_frame).clone())
+        } else {
+            None
+        };
+        painter.paint(
+            centre_frame.as_mut_slice(),
+            &before_refs,
+            &after_refs,
             width,
             height,
-            settings,
-            frame_index as u64,
-            policy,
+            frame_index,
         )?;
-        halftone_report = Some(match halftone_report {
-            Some(mut into) => {
-                into.merge(&measured);
-                into
-            }
-            None => measured,
-        });
 
         let mut rgb_out = Vec::with_capacity(pixel_count);
         let mut alpha_out = if out_alpha {
@@ -2058,11 +3286,16 @@ fn halftone_high_depth_video(
         } else {
             None
         };
-        for s in &samples {
+        for s in centre_frame.iter() {
             rgb_out.push(Colour::new(s.r, s.g, s.b));
             if let Some(ref mut a) = alpha_out {
                 a.push(s.a);
             }
+        }
+        // The window keeps the frame as it came in, so the window of a frame
+        // is the same wherever the frame sits in the clip.
+        if let Some(original) = original {
+            centre_frame.as_mut_slice().copy_from_slice(&original);
         }
         let pic_out = Picture::with_alpha(width_u32, height_u32, rgb_out, alpha_out)
             .map_err(|e| e.to_string())?;
@@ -2200,9 +3433,222 @@ fn halftone_high_depth_video(
         "audio_preserved": audio_preserved,
         "bitrate_kbps": bitrate_kbps,
     });
-    if let Some(report) = &halftone_report {
-        result["halftone"] = report.to_json(settings);
+    Ok(result)
+}
+
+/// The halftone screen that paints the frames of a high-depth clip.
+struct HalftonePainter<'a> {
+    settings: &'a crate::halftone_print::Settings,
+    policy: &'a crate::memory_budget::BudgetPolicy,
+    report: crate::halftone_print::Report,
+}
+
+impl ClipPainter for HalftonePainter<'_> {
+    fn radius(&self) -> usize {
+        0
     }
+
+    fn paint(
+        &mut self,
+        centre: &mut [crate::video_filters::Sample16],
+        _before: &[&[crate::video_filters::Sample16]],
+        _after: &[&[crate::video_filters::Sample16]],
+        width: usize,
+        height: usize,
+        index: usize,
+    ) -> R<()> {
+        let measured = crate::halftone_print::screen_samples(
+            centre,
+            width,
+            height,
+            self.settings,
+            index as u64,
+            self.policy,
+        )?;
+        self.report.merge(&measured);
+        Ok(())
+    }
+}
+
+/// Screen a high-depth clip through a halftone screen and write the result.
+fn halftone_high_depth_video(
+    reader: crate::footage::PrecisionVideoReader,
+    output: &Path,
+    container: &str,
+    bitrate_kbps: u32,
+    settings: &crate::halftone_print::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Value> {
+    let mut painter = HalftonePainter {
+        settings,
+        policy,
+        report: crate::halftone_print::Report::default(),
+    };
+    let mut result = high_depth_video(
+        reader,
+        output,
+        container,
+        bitrate_kbps,
+        policy,
+        compressed_audio,
+        "Halftone",
+        &mut painter,
+    )?;
+    result["halftone"] = painter.report.to_json(settings);
+    Ok(result)
+}
+
+/// The watercolour painter that paints the frames of a high-depth clip.
+///
+/// The palette is taken from the whole clip before the first frame is
+/// painted, so the washes of the clip do not change from one frame to the
+/// next.
+struct WatercolourPainter {
+    settings: crate::watercolor_effect::Settings,
+    policy: crate::memory_budget::BudgetPolicy,
+    kernel: [f64; crate::watercolor_effect::TEMPORAL_RADIUS * 2 + 1],
+    painter: Option<crate::watercolor_effect::Painter>,
+    report: crate::watercolor_effect::Report,
+}
+
+impl WatercolourPainter {
+    /// How many frames of the clip are read for the palette.
+    const PALETTE_FRAMES: usize = 8;
+}
+
+impl ClipPainter for WatercolourPainter {
+    fn radius(&self) -> usize {
+        if self.settings.temporal_smooth > 0.0 {
+            crate::watercolor_effect::TEMPORAL_RADIUS
+        } else {
+            0
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        reader: &mut crate::footage::PrecisionVideoReader,
+        frame_count: usize,
+    ) -> R<()> {
+        let header = reader.header().clone();
+        let width = header.width;
+        let height = header.height;
+        let wanted = Self::PALETTE_FRAMES.min(frame_count.max(1));
+        let mut samples = Vec::new();
+        for step in 0..wanted {
+            let at = if wanted <= 1 {
+                0
+            } else {
+                step * (frame_count - 1) / (wanted - 1)
+            };
+            let pframe = reader.load_frame(at)?;
+            let picture = match pframe {
+                crate::footage::PrecisionFrame::Rgb16(pic) => pic,
+                crate::footage::PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
+            };
+            let mut rgb = Vec::with_capacity(width.saturating_mul(height) * 3);
+            for pixel in picture.pixels() {
+                rgb.push(f32::from(pixel.r) / 65535.0);
+                rgb.push(f32::from(pixel.g) / 65535.0);
+                rgb.push(f32::from(pixel.b) / 65535.0);
+            }
+            drop(picture);
+            samples.extend(crate::watercolor_effect::sample_frame(
+                &rgb,
+                (200_000 / wanted.max(1)).max(1),
+            ));
+        }
+        let palette = crate::watercolor_effect::derive_palette(&samples, self.settings.palette_detail);
+        let paper = crate::watercolor_effect::Paper::generate(width, height)?;
+        self.painter = Some(crate::watercolor_effect::Painter::new(
+            self.settings,
+            palette,
+            paper,
+            width,
+            height,
+            &self.policy,
+        )?);
+        Ok(())
+    }
+
+    fn paint(
+        &mut self,
+        centre: &mut [crate::video_filters::Sample16],
+        before: &[&[crate::video_filters::Sample16]],
+        after: &[&[crate::video_filters::Sample16]],
+        width: usize,
+        height: usize,
+        _index: usize,
+    ) -> R<()> {
+        let painter = self
+            .painter
+            .as_mut()
+            .ok_or("The watercolour painting was not prepared")?;
+        let measured = crate::watercolor_effect::paint_clip_frame(
+            painter,
+            &self.kernel,
+            centre,
+            before,
+            after,
+            width,
+            height,
+        )?;
+        self.report.pixels += measured.pixels;
+        self.report.edge_pixels += measured.edge_pixels;
+        Ok(())
+    }
+}
+
+/// Paint a high-depth clip through a watercolour wash and write the result.
+fn watercolor_high_depth_video(
+    mut reader: crate::footage::PrecisionVideoReader,
+    output: &Path,
+    container: &str,
+    bitrate_kbps: u32,
+    settings: &crate::watercolor_effect::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Value> {
+    let mut painter = WatercolourPainter {
+        settings: *settings,
+        policy: *policy,
+        kernel: crate::watercolor_effect::temporal_kernel(settings.temporal_smooth),
+        painter: None,
+        report: crate::watercolor_effect::Report::default(),
+    };
+    let frame_count = reader.header().frame_count;
+    painter.prepare(&mut reader, frame_count)?;
+    let palette_colours = painter
+        .painter
+        .as_ref()
+        .map(|painter| painter.palette().len())
+        .unwrap_or_default();
+    let paper_mean = painter
+        .painter
+        .as_ref()
+        .map(|painter| painter.paper().mean_tooth())
+        .unwrap_or_default();
+    let workers = painter
+        .painter
+        .as_ref()
+        .map(|painter| painter.workers())
+        .unwrap_or(1);
+    let mut result = high_depth_video(
+        reader,
+        output,
+        container,
+        bitrate_kbps,
+        policy,
+        compressed_audio,
+        "Watercolour",
+        &mut painter,
+    )?;
+    painter.report.frames = frame_count as u64;
+    painter.report.palette_colours = palette_colours;
+    painter.report.paper_mean = paper_mean;
+    painter.report.workers = workers;
+    result["watercolor_effect"] = painter.report.to_json(settings);
     Ok(result)
 }
 
@@ -2405,6 +3851,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
     if name == crate::privacy_pixelation::OPERATION {
         return privacy_pixelation_operation(source, output, x);
+    }
+    if name == "watercolor_effect" {
+        return watercolor_effect_operation(source, output, x);
     }
     let source_is_ppm = source.extension().is_none_or(|e| e == "ppm");
     if name != "interchange_atoms" && !source_is_ppm {

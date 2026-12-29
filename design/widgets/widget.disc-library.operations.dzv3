@@ -4,8 +4,58 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:aed1279416f9c8b2857fa1c5637c5d5e9b70941941f1d80bee8a4514f82ff4bb",
+  "content_digest": "sha256:bad598e9990598e7c6b6c83384b3a53dead3d3ce0b82af52fbc5826495a0a5c7",
   "controls": {
+    "rolling_shutter": {
+      "label": "Rolling shutter",
+      "actions": [
+        "analyze",
+        "correct",
+        "preview"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "correction_strength:float",
+        "wobble_strength:float",
+        "scan_direction:choice:auto|top_down|bottom_up",
+        "readout_ms:float",
+        "exposure_ms:float",
+        "smoothing_window:uint",
+        "search_radius:uint",
+        "shear_sample_rows:uint",
+        "analysis_height:uint",
+        "refinements:uint",
+        "border:choice:reflect|clamp|crop",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "frame:uint",
+        "timestamp_ms:float"
+
+      ]
+    },
+    "watch_state": {
+      "label": "Continue Watching",
+      "actions": [
+        "continue",
+        "library",
+        "history",
+        "resume",
+        "status",
+        "update",
+        "watched",
+        "unwatched",
+        "clear"
+      ],
+      "fields": [
+        "source:path",
+        "title:uint",
+        "position_ms:uint",
+        "threshold_percent:float"
+      ]
+    },
     "web_page": {
       "label": "Web page source",
       "actions": [
@@ -204,9 +254,26 @@
       "fields": [
         "source:path",
         "output:path",
-        "regions:list:shape.text|x.float|y.float|width.float|height.float|rotation.float|feather.float|effect.text|block_size.uint|blur_radius.float|color.text|invert.bool|start_frame.uint|end_frame.uint",
+        "regions:list:shape.text|x.float|y.float|width.float|height.float|rotation.float|feather.float|effect.text|block_size.uint|blur_radius.float|color.text|invert.bool|start_frame.uint|end_frame.uint|start_seconds.float|end_seconds.float",
+        "keyframes:list:region.uint|frame.uint|x.float|y.float|width.float|height.float|rotation.float|feather.float|block_size.uint|blur_radius.float|color.text|effect.text",
         "invert:bool",
         "feather:float",
+        "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "watercolor_effect": {
+      "label": "Watercolour painting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "wash_strength:float",
+        "edge_intensity:float",
+        "palette_detail:uint",
+        "paper_texture:float",
+        "blend:float",
+        "paper_color:text",
+        "temporal_smooth:float",
         "workers:uint",
         "bitrate_kbps:uint"
       ]
@@ -2879,6 +2946,42 @@
         "poster_name:text",
         "fanart_name:text",
         "banner_name:text"
+      ]
+    },
+    "library_search": {
+      "label": "Library search",
+      "actions": [
+        "search",
+        "save",
+        "list_saved",
+        "delete_saved",
+        "index",
+        "reindex"
+      ],
+      "fields": [
+        "root:path",
+        "directory:path",
+        "query:text",
+        "format:text",
+        "year_min:int",
+        "year_max:int",
+        "resolution:text",
+        "codec:text",
+        "audio_language:text",
+        "subtitle_language:text",
+        "genre:text",
+        "collection:text",
+        "person:text",
+        "min_duration_seconds:uint",
+        "max_duration_seconds:uint",
+        "has_duplicate:bool",
+        "sort:text",
+        "limit:uint",
+        "offset:uint",
+        "saved:text",
+        "name:text",
+        "digest:bool",
+        "workers:uint"
       ]
     },
     "radio_hub": {

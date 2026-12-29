@@ -19,8 +19,12 @@
 //! of the frame are then composed in parallel, so the pixels a worker writes
 //! are its own and no two workers write the same one.
 
+use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
+use crate::video_filters::Sample16;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
 
 type R<T> = Result<T, String>;
 
@@ -325,9 +329,9 @@ impl Settings {
 
     /// Whether the control set is within the range the engine can work with.
     pub fn validate(&self) -> R<()> {
-        if !(0.0..=512.0).contains(&self.feather) {
+        if !self.feather.is_finite() || self.feather < 0.0 {
             return Err(format!(
-                "feather carries {}, which is outside the pixels of 0 to 512",
+                "feather carries {}, which must be a finite non-negative pixel distance",
                 self.feather
             ));
         }
@@ -485,24 +489,18 @@ impl Region {
                 self.rotation
             ));
         }
-        if !(0.0..=512.0).contains(&self.feather) {
+        if !self.feather.is_finite() || self.feather < 0.0 {
             return Err(format!(
-                "region {index} feather carries {}, which is outside the pixels of 0 to 512",
+                "region {index} feather carries {}, which must be a finite non-negative pixel distance",
                 self.feather
             ));
         }
         if self.block_size == 0 {
             return Err(format!("region {index} block_size must be at least 1 pixel"));
         }
-        if self.block_size > 4096 {
+        if !self.blur_radius.is_finite() || self.blur_radius < 0.0 {
             return Err(format!(
-                "region {index} block_size carries {}, which is out of range",
-                self.block_size
-            ));
-        }
-        if !(0.0..=512.0).contains(&self.blur_radius) {
-            return Err(format!(
-                "region {index} blur_radius carries {}, which is outside the pixels of 0 to 512",
+                "region {index} blur_radius carries {}, which must be a finite non-negative pixel radius",
                 self.blur_radius
             ));
         }
@@ -519,6 +517,9 @@ impl Region {
                     "region {index} ends on {end} seconds, which is not after its start of {start}"
                 ));
             }
+        }
+        for (key_index, key) in self.keyframes.iter().enumerate() {
+            key.validate(index, key_index)?;
         }
         Ok(())
     }
@@ -677,6 +678,69 @@ impl Keyframe {
         }
         Ok(key)
     }
+
+    /// Validate that every optional field on a keyframe lies within valid
+    /// geometric and numeric bounds without arbitrary upper caps on feather,
+    /// blur radius, or block size.
+    pub fn validate(&self, region_index: usize, key_index: usize) -> R<()> {
+        if let Some(x) = self.x {
+            if !(0.0..=1.0).contains(&x) {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} x carries {x}, which is outside the share of 0 to 1"
+                ));
+            }
+        }
+        if let Some(y) = self.y {
+            if !(0.0..=1.0).contains(&y) {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} y carries {y}, which is outside the share of 0 to 1"
+                ));
+            }
+        }
+        if let Some(width) = self.width {
+            if !(0.0..=1.0).contains(&width) || width <= 0.0 {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} width carries {width}, which is outside the share of 0 to 1"
+                ));
+            }
+        }
+        if let Some(height) = self.height {
+            if !(0.0..=1.0).contains(&height) || height <= 0.0 {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} height carries {height}, which is outside the share of 0 to 1"
+                ));
+            }
+        }
+        if let Some(rotation) = self.rotation {
+            if !rotation.is_finite() || !(-360.0..=360.0).contains(&rotation) {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} rotation carries {rotation}, which is outside the degrees of -360 to 360"
+                ));
+            }
+        }
+        if let Some(feather) = self.feather {
+            if !feather.is_finite() || feather < 0.0 {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} feather carries {feather}, which must be a finite non-negative pixel distance"
+                ));
+            }
+        }
+        if let Some(block_size) = self.block_size {
+            if !block_size.is_finite() || block_size < 1.0 || block_size > f64::from(u32::MAX) {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} block_size must be at least 1 pixel"
+                ));
+            }
+        }
+        if let Some(blur_radius) = self.blur_radius {
+            if !blur_radius.is_finite() || blur_radius < 0.0 {
+                return Err(format!(
+                    "region {region_index} keyframe {key_index} blur_radius carries {blur_radius}, which must be a finite non-negative pixel radius"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The values of a region at one frame.
@@ -756,7 +820,7 @@ impl Placed {
 }
 
 /// What one pass over the frames measured.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Report {
     /// The pixels the engine read.
     pub pixels: u64,
@@ -766,11 +830,67 @@ pub struct Report {
     pub regions: usize,
     /// The regions that stood on the frames.
     pub active_regions: usize,
-    /// The workers the engine ran on.
+    /// The peak worker threads the engine actually spawned.
     pub workers: usize,
+    /// The worker count requested by the request or active policy before
+    /// clamping to available band work.
+    pub requested_workers: usize,
+    /// Measured wall-clock duration in milliseconds.
+    pub elapsed_ms: u128,
+    /// Processing channel bit depth (8, 10, 12, 16, or 32 for linear float HDR).
+    pub bit_depth: u8,
+    /// Processing precision identifier ("u8", "u16", or "f64_hdr").
+    pub precision: &'static str,
+    /// Execution device ("cpu").
+    pub device: &'static str,
+    /// Execution backend ("cpu_threads").
+    pub backend: &'static str,
+    /// Whether an accelerator fallback occurred.
+    pub fallback_used: bool,
+    /// Peak host bytes reserved for frame output and effect scratch buffers.
+    pub reserved_bytes: u64,
+}
+
+impl Default for Report {
+    fn default() -> Self {
+        Self {
+            pixels: 0,
+            masked_pixels: 0,
+            regions: 0,
+            active_regions: 0,
+            workers: 0,
+            requested_workers: 0,
+            elapsed_ms: 0,
+            bit_depth: 8,
+            precision: "u8",
+            device: "cpu",
+            backend: "cpu_threads",
+            fallback_used: false,
+            reserved_bytes: 0,
+        }
+    }
 }
 
 impl Report {
+    /// Fold one frame's measurement into a clip total.
+    pub fn merge(&mut self, other: &Report) {
+        self.pixels = self.pixels.saturating_add(other.pixels);
+        self.masked_pixels = self.masked_pixels.saturating_add(other.masked_pixels);
+        self.regions = self.regions.max(other.regions);
+        self.active_regions = self.active_regions.max(other.active_regions);
+        self.workers = self.workers.max(other.workers);
+        self.requested_workers = self.requested_workers.max(other.requested_workers);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
+        self.bit_depth = self.bit_depth.max(other.bit_depth);
+        if other.precision != "u8" || self.precision == "u8" {
+            self.precision = other.precision;
+        }
+        self.device = other.device;
+        self.backend = other.backend;
+        self.fallback_used |= other.fallback_used;
+        self.reserved_bytes = self.reserved_bytes.max(other.reserved_bytes);
+    }
+
     /// Write the measurement into the receipt of the operation.
     pub fn to_json(&self) -> Value {
         json!({
@@ -779,6 +899,14 @@ impl Report {
             "regions": self.regions,
             "active_regions": self.active_regions,
             "workers": self.workers,
+            "requested_workers": self.requested_workers,
+            "elapsed_ms": self.elapsed_ms,
+            "bit_depth": self.bit_depth,
+            "precision": self.precision,
+            "device": self.device,
+            "backend": self.backend,
+            "fallback_used": self.fallback_used,
+            "reserved_bytes": self.reserved_bytes,
         })
     }
 }
@@ -923,16 +1051,18 @@ pub fn validate_defaults(input: &Value) -> R<()> {
 
 /// How many bands a picture of `height` rows is worked in.
 ///
-/// Zero selects the runtime setting, and then the policy default. A worker
-/// count that is asked for is used as it stands: the bands a picture is split
-/// into never outnumber its rows, so the work is simply shared out over the
-/// workers that are left.
+/// Zero selects the policy default (using all available CPU cores in YOLO
+/// mode, or the configured parallel worker target otherwise). An explicit
+/// worker count is honored without artificial clamping.
 pub fn effective_workers(
     requested: usize,
-    policy: &crate::memory_budget::BudgetPolicy,
+    policy: &BudgetPolicy,
 ) -> usize {
     if requested > 0 {
         return requested;
+    }
+    if policy.mode.is_yolo() {
+        return policy.runtime_limits().cpu_cores.max(1);
     }
     if let Some(count) = crate::memory_budget::shared_parallel_encodes() {
         if count > 0 {
@@ -942,26 +1072,334 @@ pub fn effective_workers(
     crate::memory_budget::auto_parallel_encodes(policy.mode, policy.runtime_limits().cpu_cores)
 }
 
-/// The colours of the blocks of a frame, one colour for every block of the
-/// grid the blocks sit on.
-struct BlockMap {
-    /// The width and height of one block, in pixels.
-    block: u32,
-    /// The number of blocks across the frame.
-    cols: usize,
-    /// The colour of every block, in reading order.
-    colours: Vec<[u8; 3]>,
+/// A heap buffer whose byte capacity is reserved in the active R16 memory
+/// budget BEFORE allocation and released automatically on drop.
+pub struct BudgetedVec<T> {
+    pub data: Vec<T>,
+    pub lease: DispatchLease,
+    reserved_bytes: u64,
 }
 
-/// The blurred colour of every pixel of a frame.
+impl<T> BudgetedVec<T> {
+    /// Reserve memory under `policy` and allocate uninitialized capacity for
+    /// `count` elements.
+    pub fn with_capacity(count: usize, policy: &BudgetPolicy, purpose: &str) -> R<Self> {
+        let byte_count = |len: usize| {
+            len.checked_mul(std::mem::size_of::<T>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| format!("Privacy {purpose} byte count overflows"))
+        };
+        let bytes = byte_count(count)?;
+        let mut lease = reserve_dispatch(policy, bytes, None)
+            .map_err(|err| format!("Privacy {purpose} ({bytes} bytes): {err}"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(count)
+            .map_err(|err| format!("Privacy could not allocate {purpose}: {err}"))?;
+        let actual_bytes = byte_count(data.capacity())?;
+        lease
+            .resize(policy, actual_bytes)
+            .map_err(|err| format!("Privacy {purpose}: {err}"))?;
+        Ok(Self {
+            data,
+            lease,
+            reserved_bytes: actual_bytes,
+        })
+    }
+
+    /// Reserve memory under `policy` and allocate `count` elements initialized
+    /// to `value`.
+    pub fn filled(count: usize, value: T, policy: &BudgetPolicy, purpose: &str) -> R<Self>
+    where
+        T: Clone,
+    {
+        let mut buf = Self::with_capacity(count, policy, purpose)?;
+        buf.data.resize(count, value);
+        Ok(buf)
+    }
+
+    /// Reserve memory under `policy` and copy `slice` into a newly allocated
+    /// budgeted buffer.
+    pub fn from_slice(slice: &[T], policy: &BudgetPolicy, purpose: &str) -> R<Self>
+    where
+        T: Copy,
+    {
+        let mut buf = Self::with_capacity(slice.len(), policy, purpose)?;
+        buf.data.extend_from_slice(slice);
+        Ok(buf)
+    }
+
+    /// Bytes currently reserved for this buffer.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// Unwrap the underlying vector and live dispatch lease.
+    pub fn into_parts(self) -> (Vec<T>, DispatchLease) {
+        (self.data, self.lease)
+    }
+}
+
+/// Probed dimensions and bit depth of a still image header, obtained without
+/// decoding any pixels so callers can reserve memory before decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StillHeader {
+    pub width: usize,
+    pub height: usize,
+    pub depth: u8,
+    pub has_alpha: bool,
+    pub is_hdr: bool,
+}
+
+impl StillHeader {
+    /// Resident bytes required by `color_scopes::Frame` (3 or 4 `u16` planes).
+    pub fn decoded_frame_bytes(&self) -> R<u64> {
+        let count = self
+            .width
+            .checked_mul(self.height)
+            .ok_or("Privacy picture dimensions overflow")?;
+        let planes = if self.has_alpha { 4usize } else { 3usize };
+        let bytes = count
+            .checked_mul(planes)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+            .ok_or("Privacy picture byte count overflows")?;
+        u64::try_from(bytes).map_err(|_| "Privacy picture byte count overflows".into())
+    }
+}
+
+/// Probe the header of in-memory still picture bytes (PNG, P6 PPM, BMP, JPEG,
+/// or Radiance HDR) without decoding any pixels.
+pub fn probe_still_header(bytes: &[u8]) -> Option<StillHeader> {
+    // PNG: 8-byte signature + IHDR chunk.
+    if bytes.len() >= 29 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+        let bit_depth = bytes[24];
+        let color_type = bytes[25];
+        if width > 0 && height > 0 {
+            return Some(StillHeader {
+                width,
+                height,
+                depth: bit_depth.max(8),
+                has_alpha: matches!(color_type, 4 | 6),
+                is_hdr: false,
+            });
+        }
+    }
+    // Radiance HDR (#?RADIANCE / #?RGBE).
+    if bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE") {
+        let scan_len = bytes.len().min(65536);
+        let head = &bytes[..scan_len];
+        let mut pos = 0usize;
+        while pos < head.len() {
+            let line_end = head[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(head.len(), |off| pos + off);
+            let line = std::str::from_utf8(&head[pos..line_end])
+                .unwrap_or("")
+                .trim();
+            pos = (line_end + 1).min(head.len());
+            if line.is_empty() {
+                let res_end = head[pos..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(head.len(), |off| pos + off);
+                let res_line = std::str::from_utf8(&head[pos..res_end])
+                    .unwrap_or("")
+                    .trim();
+                let parts: Vec<&str> = res_line.split_whitespace().collect();
+                if parts.len() == 4 {
+                    let first = parts[1].parse::<usize>().ok();
+                    let second = parts[3].parse::<usize>().ok();
+                    let (width, height) = match (parts[0], parts[2], first, second) {
+                        ("-Y" | "+Y", "+X" | "-X", Some(h), Some(w)) => (w, h),
+                        ("+X" | "-X", "-Y" | "+Y", Some(w), Some(h)) => (w, h),
+                        _ => (0, 0),
+                    };
+                    if width > 0 && height > 0 {
+                        return Some(StillHeader {
+                            width,
+                            height,
+                            depth: 32,
+                            has_alpha: false,
+                            is_hdr: true,
+                        });
+                    }
+                }
+                break;
+            }
+        }
+    }
+    // Netpbm P6 PPM.
+    if bytes.len() >= 11 && bytes.starts_with(b"P6") && bytes[2].is_ascii_whitespace() {
+        let mut at = 2usize;
+        let mut tokens = Vec::with_capacity(3);
+        while tokens.len() < 3 && at < bytes.len() {
+            while at < bytes.len() {
+                if bytes[at] == b'#' {
+                    while at < bytes.len() && bytes[at] != b'\n' {
+                        at += 1;
+                    }
+                } else if bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            let start = at;
+            while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if start == at {
+                break;
+            }
+            tokens.push(std::str::from_utf8(&bytes[start..at]).ok()?);
+        }
+        if tokens.len() == 3 {
+            let width = tokens[0].parse::<usize>().ok()?;
+            let height = tokens[1].parse::<usize>().ok()?;
+            let peak = tokens[2].parse::<usize>().ok()?;
+            if width > 0 && height > 0 && (peak == 255 || peak == 65535) {
+                return Some(StillHeader {
+                    width,
+                    height,
+                    depth: if peak == 65535 { 16 } else { 8 },
+                    has_alpha: false,
+                    is_hdr: false,
+                });
+            }
+        }
+    }
+    // BMP.
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let dib_size = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+        let (width, height) = if dib_size == 12 {
+            (
+                u16::from_le_bytes([bytes[18], bytes[19]]) as usize,
+                u16::from_le_bytes([bytes[20], bytes[21]]) as usize,
+            )
+        } else if matches!(dib_size, 40 | 52 | 56 | 108 | 124) {
+            (
+                i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs()
+                    as usize,
+                i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs()
+                    as usize,
+            )
+        } else {
+            (0, 0)
+        };
+        if width > 0 && height > 0 {
+            return Some(StillHeader {
+                width,
+                height,
+                depth: 8,
+                has_alpha: false,
+                is_hdr: false,
+            });
+        }
+    }
+    // JPEG SOF marker.
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos + 4 <= bytes.len() {
+            while pos < bytes.len() && bytes[pos] != 0xFF {
+                pos += 1;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if pos + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            ) && seg_len >= 7
+            {
+                let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as usize;
+                let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as usize;
+                if width > 0 && height > 0 {
+                    return Some(StillHeader {
+                        width,
+                        height,
+                        depth: 8,
+                        has_alpha: false,
+                        is_hdr: false,
+                    });
+                }
+            }
+            pos += seg_len;
+        }
+    }
+    None
+}
+
+/// Probe the header of a still picture file by reading only its leading header
+/// bytes, so callers can reserve memory before loading or decoding the file.
+pub fn probe_still_file_header(path: &Path) -> Option<StillHeader> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 65536];
+    let n = file.read(&mut head).ok()?;
+    probe_still_header(&head[..n])
+}
+
+/// The colours of the blocks of an 8-bit frame, one colour for every block of
+/// the grid the blocks sit on.
+struct BlockMap {
+    block: u32,
+    cols: usize,
+    colours: BudgetedVec<[u8; 3]>,
+}
+
+/// The colours of the blocks of a 16-bit frame.
+struct BlockMap16 {
+    block: u32,
+    cols: usize,
+    colours: BudgetedVec<[u16; 3]>,
+}
+
+/// The colours of the blocks of a linear HDR float frame.
+struct BlockMapHdr {
+    block: u32,
+    cols: usize,
+    colours: BudgetedVec<[f64; 3]>,
+}
+
+/// The blurred colour of every pixel of an 8-bit frame.
 struct BlurPlane {
-    /// The colour of every pixel, red, green and blue each.
-    rgb: Vec<u8>,
+    rgb: BudgetedVec<u8>,
+}
+
+/// The blurred colour of every pixel of a 16-bit frame.
+struct BlurPlane16 {
+    rgb: BudgetedVec<u16>,
+}
+
+/// The blurred colour of every pixel of a linear HDR float frame.
+struct BlurPlaneHdr {
+    rgb: BudgetedVec<[f64; 3]>,
 }
 
 /// The bands a frame of `height` rows is worked in.
 ///
-/// Zero selects the policy default. Each band needs at least one row.
+/// Each band holds at least one row, so the number of bands never exceeds
+/// `height` or `workers`.
 fn band_ranges(height: usize, workers: usize) -> Vec<(usize, usize)> {
     let workers = workers.max(1).min(height.max(1));
     if height == 0 {
@@ -974,25 +1412,39 @@ fn band_ranges(height: usize, workers: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The colour of every block of the frame, read from the picture itself.
-fn block_map(source: &[u8], width: usize, height: usize, block: u32, workers: usize) -> BlockMap {
+/// The colour of every block of an 8-bit frame, with its allocation reserved
+/// before creation and actual worker bands counted truthfully.
+fn block_map(
+    source: &[u8],
+    width: usize,
+    height: usize,
+    block: u32,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BlockMap, usize)> {
     let block = block.max(1);
-    let cols = width.div_ceil(block as usize);
-    let rows = height.div_ceil(block as usize);
-    let mut colours = vec![[0u8; 3]; cols * rows];
-    let mut rest: &mut [[u8; 3]] = &mut colours;
+    let block_usize = block as usize;
+    let cols = width.div_ceil(block_usize);
+    let rows = height.div_ceil(block_usize);
+    let total_blocks = cols
+        .checked_mul(rows)
+        .ok_or("Privacy block map dimensions overflow")?;
+    let mut colours = BudgetedVec::filled(total_blocks, [0u8; 3], policy, "block map")?;
+    let bands = band_ranges(rows, workers);
+    let spawned = bands.len();
+    let mut rest: &mut [[u8; 3]] = &mut colours.data;
     std::thread::scope(|scope| {
-        for (top, bottom) in band_ranges(rows, workers) {
+        for (top, bottom) in bands {
             let (band, tail) = rest.split_at_mut((bottom - top) * cols);
             rest = tail;
             scope.spawn(move || {
                 for (offset, slot) in band.iter_mut().enumerate() {
                     let row = top + offset / cols;
                     let col = offset % cols;
-                    let y0 = row * block as usize;
-                    let y1 = ((row + 1) * block as usize).min(height);
-                    let x0 = col * block as usize;
-                    let x1 = ((col + 1) * block as usize).min(width);
+                    let y0 = row.saturating_mul(block_usize);
+                    let y1 = row.saturating_add(1).saturating_mul(block_usize).min(height);
+                    let x0 = col.saturating_mul(block_usize);
+                    let x1 = col.saturating_add(1).saturating_mul(block_usize).min(width);
                     let mut totals = [0u64; 3];
                     let mut count = 0u64;
                     for y in y0..y1 {
@@ -1016,99 +1468,658 @@ fn block_map(source: &[u8], width: usize, height: usize, block: u32, workers: us
             });
         }
     });
-    BlockMap {
-        block,
-        cols,
-        colours,
+    Ok((
+        BlockMap {
+            block,
+            cols,
+            colours,
+        },
+        spawned,
+    ))
+}
+
+/// The colour of every block of a 16-bit frame.
+fn block_map_samples16(
+    source: &[Sample16],
+    width: usize,
+    height: usize,
+    block: u32,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BlockMap16, usize)> {
+    let block = block.max(1);
+    let block_usize = block as usize;
+    let cols = width.div_ceil(block_usize);
+    let rows = height.div_ceil(block_usize);
+    let total_blocks = cols
+        .checked_mul(rows)
+        .ok_or("Privacy 16-bit block map dimensions overflow")?;
+    let mut colours = BudgetedVec::filled(total_blocks, [0u16; 3], policy, "16-bit block map")?;
+    let bands = band_ranges(rows, workers);
+    let spawned = bands.len();
+    let mut rest: &mut [[u16; 3]] = &mut colours.data;
+    std::thread::scope(|scope| {
+        for (top, bottom) in bands {
+            let (band, tail) = rest.split_at_mut((bottom - top) * cols);
+            rest = tail;
+            scope.spawn(move || {
+                for (offset, slot) in band.iter_mut().enumerate() {
+                    let row = top + offset / cols;
+                    let col = offset % cols;
+                    let y0 = row.saturating_mul(block_usize);
+                    let y1 = row.saturating_add(1).saturating_mul(block_usize).min(height);
+                    let x0 = col.saturating_mul(block_usize);
+                    let x1 = col.saturating_add(1).saturating_mul(block_usize).min(width);
+                    let mut totals = [0u64; 3];
+                    let mut count = 0u64;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let sample = source[y * width + x];
+                            totals[0] += u64::from(sample.r);
+                            totals[1] += u64::from(sample.g);
+                            totals[2] += u64::from(sample.b);
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        continue;
+                    }
+                    *slot = [
+                        (totals[0] / count) as u16,
+                        (totals[1] / count) as u16,
+                        (totals[2] / count) as u16,
+                    ];
+                }
+            });
+        }
+    });
+    Ok((
+        BlockMap16 {
+            block,
+            cols,
+            colours,
+        },
+        spawned,
+    ))
+}
+
+/// The colour of every block of a linear HDR float frame.
+fn block_map_hdr(
+    source: &[[f64; 3]],
+    width: usize,
+    height: usize,
+    block: u32,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BlockMapHdr, usize)> {
+    let block = block.max(1);
+    let block_usize = block as usize;
+    let cols = width.div_ceil(block_usize);
+    let rows = height.div_ceil(block_usize);
+    let total_blocks = cols
+        .checked_mul(rows)
+        .ok_or("Privacy HDR block map dimensions overflow")?;
+    let mut colours = BudgetedVec::filled(total_blocks, [0.0f64; 3], policy, "HDR block map")?;
+    let bands = band_ranges(rows, workers);
+    let spawned = bands.len();
+    let mut rest: &mut [[f64; 3]] = &mut colours.data;
+    std::thread::scope(|scope| {
+        for (top, bottom) in bands {
+            let (band, tail) = rest.split_at_mut((bottom - top) * cols);
+            rest = tail;
+            scope.spawn(move || {
+                for (offset, slot) in band.iter_mut().enumerate() {
+                    let row = top + offset / cols;
+                    let col = offset % cols;
+                    let y0 = row.saturating_mul(block_usize);
+                    let y1 = row.saturating_add(1).saturating_mul(block_usize).min(height);
+                    let x0 = col.saturating_mul(block_usize);
+                    let x1 = col.saturating_add(1).saturating_mul(block_usize).min(width);
+                    let mut totals = [0.0f64; 3];
+                    let mut count = 0u64;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let px = source[y * width + x];
+                            totals[0] += px[0];
+                            totals[1] += px[1];
+                            totals[2] += px[2];
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        continue;
+                    }
+                    let inv = 1.0 / count as f64;
+                    *slot = [totals[0] * inv, totals[1] * inv, totals[2] * inv];
+                }
+            });
+        }
+    });
+    Ok((
+        BlockMapHdr {
+            block,
+            cols,
+            colours,
+        },
+        spawned,
+    ))
+}
+
+/// Convert a floating-point blur radius to a clamped pixel span `<= limit`.
+/// Any radius `>= limit` covers the entire axis `[0..=limit]` for every pixel.
+fn clamped_blur_radius(radius: f64, axis_len: usize) -> usize {
+    if !radius.is_finite() || radius <= 0.0 || axis_len <= 1 {
+        return 0;
+    }
+    let max_span = axis_len - 1;
+    if radius >= max_span as f64 {
+        max_span
+    } else {
+        (radius.round() as usize).min(max_span)
     }
 }
 
-/// The blurred colour of every pixel of the frame, read from the picture
-/// itself.
-fn blur_plane(source: &[u8], width: usize, height: usize, radius: f64, workers: usize) -> BlurPlane {
-    let radius = radius.round().max(0.0) as usize;
-    let stride = width * 3;
-    let mut horizontal = vec![0u8; stride * height];
-    let mut rgb = vec![0u8; stride * height];
-    if radius == 0 {
+/// The blurred colour of every pixel of an 8-bit frame, computed in O(W*H)
+/// using exact integer sliding-window sums with all planes memory-reserved
+/// before allocation.
+fn blur_plane(
+    source: &[u8],
+    width: usize,
+    height: usize,
+    radius: f64,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BlurPlane, usize, u64)> {
+    let stride = width
+        .checked_mul(3)
+        .ok_or("Privacy blur stride overflows")?;
+    let plane_len = stride
+        .checked_mul(height)
+        .ok_or("Privacy blur plane size overflows")?;
+    let mut horizontal = BudgetedVec::filled(plane_len, 0u8, policy, "horizontal blur plane")?;
+    let mut rgb = BudgetedVec::filled(plane_len, 0u8, policy, "vertical blur plane")?;
+    let peak_bytes = horizontal
+        .reserved_bytes()
+        .saturating_add(rgb.reserved_bytes());
+    let rx = clamped_blur_radius(radius, width);
+    let ry = clamped_blur_radius(radius, height);
+    let mut spawned = 0usize;
+
+    if rx == 0 {
         for index in 0..width * height {
-            horizontal[index * 3..index * 3 + 3]
+            horizontal.data[index * 3..index * 3 + 3]
                 .copy_from_slice(&source[index * 4..index * 4 + 3]);
         }
     } else {
-        let mut rest: &mut [u8] = &mut horizontal;
+        let bands = band_ranges(height, workers);
+        spawned = spawned.max(bands.len());
+        let mut rest: &mut [u8] = &mut horizontal.data;
         std::thread::scope(|scope| {
-            for (top, bottom) in band_ranges(height, workers) {
+            for (top, bottom) in bands {
                 let (band, tail) = rest.split_at_mut((bottom - top) * stride);
                 rest = tail;
                 scope.spawn(move || {
                     for y in top..bottom {
-                        for x in 0..width {
-                            let mut totals = [0u64; 3];
-                            let mut count = 0u64;
-                            let first = x.saturating_sub(radius);
-                            let last = (x + radius).min(width - 1);
-                            for sx in first..=last {
-                                let index = (y * width + sx) * 4;
-                                totals[0] += u64::from(source[index]);
-                                totals[1] += u64::from(source[index + 1]);
-                                totals[2] += u64::from(source[index + 2]);
+                        let row_src = y * width;
+                        let row_dst = (y - top) * stride;
+                        let mut totals = [0u64; 3];
+                        let init_last = rx.min(width - 1);
+                        for sx in 0..=init_last {
+                            let idx = (row_src + sx) * 4;
+                            totals[0] += u64::from(source[idx]);
+                            totals[1] += u64::from(source[idx + 1]);
+                            totals[2] += u64::from(source[idx + 2]);
+                        }
+                        let mut count = (init_last + 1) as u64;
+                        band[row_dst] = (totals[0] / count) as u8;
+                        band[row_dst + 1] = (totals[1] / count) as u8;
+                        band[row_dst + 2] = (totals[2] / count) as u8;
+                        for x in 1..width {
+                            if x + rx < width {
+                                let idx = (row_src + x + rx) * 4;
+                                totals[0] += u64::from(source[idx]);
+                                totals[1] += u64::from(source[idx + 1]);
+                                totals[2] += u64::from(source[idx + 2]);
                                 count += 1;
                             }
-                            let target = (y * width + x) * 3;
-                            for channel in 0..3 {
-                                band[target - top * stride + channel] =
-                                    (totals[channel] / count.max(1)) as u8;
+                            if x > rx {
+                                let idx = (row_src + x - rx - 1) * 4;
+                                totals[0] -= u64::from(source[idx]);
+                                totals[1] -= u64::from(source[idx + 1]);
+                                totals[2] -= u64::from(source[idx + 2]);
+                                count -= 1;
                             }
+                            let dst = row_dst + x * 3;
+                            band[dst] = (totals[0] / count) as u8;
+                            band[dst + 1] = (totals[1] / count) as u8;
+                            band[dst + 2] = (totals[2] / count) as u8;
                         }
                     }
                 });
             }
         });
     }
-    if radius == 0 {
-        rgb.copy_from_slice(&horizontal);
+
+    if ry == 0 {
+        rgb.data.copy_from_slice(&horizontal.data);
     } else {
-        let horizontal = &horizontal;
-        let mut rest: &mut [u8] = &mut rgb;
+        let bands = band_ranges(height, workers);
+        spawned = spawned.max(bands.len());
+        let scratch_len = width
+            .checked_mul(bands.len())
+            .ok_or("Privacy vertical blur scratch overflows")?;
+        let mut col_totals_buf = BudgetedVec::filled(
+            scratch_len,
+            [0u64; 3],
+            policy,
+            "vertical blur running sums",
+        )?;
+        let peak_with_cols = peak_bytes.saturating_add(col_totals_buf.reserved_bytes());
+        let horiz: &[u8] = &horizontal.data;
+        let mut rest: &mut [u8] = &mut rgb.data;
+        let mut sums_rest: &mut [[u64; 3]] = &mut col_totals_buf.data;
         std::thread::scope(|scope| {
-            for (top, bottom) in band_ranges(height, workers) {
+            for (top, bottom) in bands {
                 let (band, tail) = rest.split_at_mut((bottom - top) * stride);
                 rest = tail;
+                let (col_totals, sums_tail) = sums_rest.split_at_mut(width);
+                sums_rest = sums_tail;
                 scope.spawn(move || {
-                    for y in top..bottom {
-                        let first = y.saturating_sub(radius);
-                        let last = (y + radius).min(height - 1);
+                    let init_first = top.saturating_sub(ry);
+                    let init_last = (top + ry).min(height - 1);
+                    for sy in init_first..=init_last {
+                        let row = &horiz[sy * stride..(sy + 1) * stride];
                         for x in 0..width {
-                            let mut totals = [0u64; 3];
-                            let mut count = 0u64;
-                            for sy in first..=last {
-                                let index = (sy * width + x) * 3;
-                                totals[0] += u64::from(horizontal[index]);
-                                totals[1] += u64::from(horizontal[index + 1]);
-                                totals[2] += u64::from(horizontal[index + 2]);
-                                count += 1;
+                            let off = x * 3;
+                            col_totals[x][0] += u64::from(row[off]);
+                            col_totals[x][1] += u64::from(row[off + 1]);
+                            col_totals[x][2] += u64::from(row[off + 2]);
+                        }
+                    }
+                    let mut count = (init_last - init_first + 1) as u64;
+                    for x in 0..width {
+                        let off = x * 3;
+                        band[off] = (col_totals[x][0] / count) as u8;
+                        band[off + 1] = (col_totals[x][1] / count) as u8;
+                        band[off + 2] = (col_totals[x][2] / count) as u8;
+                    }
+                    for y in (top + 1)..bottom {
+                        if y + ry < height {
+                            let add_row = &horiz[(y + ry) * stride..(y + ry + 1) * stride];
+                            for x in 0..width {
+                                let off = x * 3;
+                                col_totals[x][0] += u64::from(add_row[off]);
+                                col_totals[x][1] += u64::from(add_row[off + 1]);
+                                col_totals[x][2] += u64::from(add_row[off + 2]);
                             }
-                            let target = (y * width + x) * 3;
-                            for channel in 0..3 {
-                                band[target - top * stride + channel] =
-                                    (totals[channel] / count.max(1)) as u8;
+                            count += 1;
+                        }
+                        if y > ry {
+                            let sub_row = &horiz[(y - ry - 1) * stride..(y - ry) * stride];
+                            for x in 0..width {
+                                let off = x * 3;
+                                col_totals[x][0] -= u64::from(sub_row[off]);
+                                col_totals[x][1] -= u64::from(sub_row[off + 1]);
+                                col_totals[x][2] -= u64::from(sub_row[off + 2]);
                             }
+                            count -= 1;
+                        }
+                        let dst_row = &mut band[(y - top) * stride..(y - top + 1) * stride];
+                        for x in 0..width {
+                            let off = x * 3;
+                            dst_row[off] = (col_totals[x][0] / count) as u8;
+                            dst_row[off + 1] = (col_totals[x][1] / count) as u8;
+                            dst_row[off + 2] = (col_totals[x][2] / count) as u8;
                         }
                     }
                 });
             }
         });
+        drop(col_totals_buf);
+        drop(horizontal);
+        return Ok((BlurPlane { rgb }, spawned, peak_with_cols));
     }
-    BlurPlane { rgb }
+
+    drop(horizontal);
+    Ok((BlurPlane { rgb }, spawned, peak_bytes))
 }
 
-/// Hide the regions of one frame.
-///
-/// The picture is read once. The blocks and the blurs the regions need are
-/// prepared from that read, and the bands of the frame are then composed in
-/// parallel. The alpha of the picture is carried through untouched.
-pub fn apply_frame(
+/// The blurred colour of every pixel of a 16-bit frame, computed in O(W*H)
+/// using exact 64-bit integer sliding-window sums with all planes reserved
+/// before allocation.
+fn blur_plane_samples16(
+    source: &[Sample16],
+    width: usize,
+    height: usize,
+    radius: f64,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BlurPlane16, usize, u64)> {
+    let stride = width
+        .checked_mul(3)
+        .ok_or("Privacy 16-bit blur stride overflows")?;
+    let plane_len = stride
+        .checked_mul(height)
+        .ok_or("Privacy 16-bit blur plane size overflows")?;
+    let mut horizontal =
+        BudgetedVec::filled(plane_len, 0u16, policy, "16-bit horizontal blur plane")?;
+    let mut rgb = BudgetedVec::filled(plane_len, 0u16, policy, "16-bit vertical blur plane")?;
+    let peak_bytes = horizontal
+        .reserved_bytes()
+        .saturating_add(rgb.reserved_bytes());
+    let rx = clamped_blur_radius(radius, width);
+    let ry = clamped_blur_radius(radius, height);
+    let mut spawned = 0usize;
+
+    if rx == 0 {
+        for index in 0..width * height {
+            let s = source[index];
+            horizontal.data[index * 3] = s.r;
+            horizontal.data[index * 3 + 1] = s.g;
+            horizontal.data[index * 3 + 2] = s.b;
+        }
+    } else {
+        let bands = band_ranges(height, workers);
+        spawned = spawned.max(bands.len());
+        let mut rest: &mut [u16] = &mut horizontal.data;
+        std::thread::scope(|scope| {
+            for (top, bottom) in bands {
+                let (band, tail) = rest.split_at_mut((bottom - top) * stride);
+                rest = tail;
+                scope.spawn(move || {
+                    for y in top..bottom {
+                        let row_src = y * width;
+                        let row_dst = (y - top) * stride;
+                        let mut totals = [0u64; 3];
+                        let init_last = rx.min(width - 1);
+                        for sx in 0..=init_last {
+                            let s = source[row_src + sx];
+                            totals[0] += u64::from(s.r);
+                            totals[1] += u64::from(s.g);
+                            totals[2] += u64::from(s.b);
+                        }
+                        let mut count = (init_last + 1) as u64;
+                        band[row_dst] = (totals[0] / count) as u16;
+                        band[row_dst + 1] = (totals[1] / count) as u16;
+                        band[row_dst + 2] = (totals[2] / count) as u16;
+                        for x in 1..width {
+                            if x + rx < width {
+                                let s = source[row_src + x + rx];
+                                totals[0] += u64::from(s.r);
+                                totals[1] += u64::from(s.g);
+                                totals[2] += u64::from(s.b);
+                                count += 1;
+                            }
+                            if x > rx {
+                                let s = source[row_src + x - rx - 1];
+                                totals[0] -= u64::from(s.r);
+                                totals[1] -= u64::from(s.g);
+                                totals[2] -= u64::from(s.b);
+                                count -= 1;
+                            }
+                            let dst = row_dst + x * 3;
+                            band[dst] = (totals[0] / count) as u16;
+                            band[dst + 1] = (totals[1] / count) as u16;
+                            band[dst + 2] = (totals[2] / count) as u16;
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if ry == 0 {
+        rgb.data.copy_from_slice(&horizontal.data);
+    } else {
+        let bands = band_ranges(height, workers);
+        spawned = spawned.max(bands.len());
+        let scratch_len = width
+            .checked_mul(bands.len())
+            .ok_or("Privacy 16-bit vertical blur scratch overflows")?;
+        let mut col_totals_buf = BudgetedVec::filled(
+            scratch_len,
+            [0u64; 3],
+            policy,
+            "16-bit vertical blur running sums",
+        )?;
+        let peak_with_cols = peak_bytes.saturating_add(col_totals_buf.reserved_bytes());
+        let horiz: &[u16] = &horizontal.data;
+        let mut rest: &mut [u16] = &mut rgb.data;
+        let mut sums_rest: &mut [[u64; 3]] = &mut col_totals_buf.data;
+        std::thread::scope(|scope| {
+            for (top, bottom) in bands {
+                let (band, tail) = rest.split_at_mut((bottom - top) * stride);
+                rest = tail;
+                let (col_totals, sums_tail) = sums_rest.split_at_mut(width);
+                sums_rest = sums_tail;
+                scope.spawn(move || {
+                    let init_first = top.saturating_sub(ry);
+                    let init_last = (top + ry).min(height - 1);
+                    for sy in init_first..=init_last {
+                        let row = &horiz[sy * stride..(sy + 1) * stride];
+                        for x in 0..width {
+                            let off = x * 3;
+                            col_totals[x][0] += u64::from(row[off]);
+                            col_totals[x][1] += u64::from(row[off + 1]);
+                            col_totals[x][2] += u64::from(row[off + 2]);
+                        }
+                    }
+                    let mut count = (init_last - init_first + 1) as u64;
+                    for x in 0..width {
+                        let off = x * 3;
+                        band[off] = (col_totals[x][0] / count) as u16;
+                        band[off + 1] = (col_totals[x][1] / count) as u16;
+                        band[off + 2] = (col_totals[x][2] / count) as u16;
+                    }
+                    for y in (top + 1)..bottom {
+                        if y + ry < height {
+                            let add_row = &horiz[(y + ry) * stride..(y + ry + 1) * stride];
+                            for x in 0..width {
+                                let off = x * 3;
+                                col_totals[x][0] += u64::from(add_row[off]);
+                                col_totals[x][1] += u64::from(add_row[off + 1]);
+                                col_totals[x][2] += u64::from(add_row[off + 2]);
+                            }
+                            count += 1;
+                        }
+                        if y > ry {
+                            let sub_row = &horiz[(y - ry - 1) * stride..(y - ry) * stride];
+                            for x in 0..width {
+                                let off = x * 3;
+                                col_totals[x][0] -= u64::from(sub_row[off]);
+                                col_totals[x][1] -= u64::from(sub_row[off + 1]);
+                                col_totals[x][2] -= u64::from(sub_row[off + 2]);
+                            }
+                            count -= 1;
+                        }
+                        let dst_row = &mut band[(y - top) * stride..(y - top + 1) * stride];
+                        for x in 0..width {
+                            let off = x * 3;
+                            dst_row[off] = (col_totals[x][0] / count) as u16;
+                            dst_row[off + 1] = (col_totals[x][1] / count) as u16;
+                            dst_row[off + 2] = (col_totals[x][2] / count) as u16;
+                        }
+                    }
+                });
+            }
+        });
+        drop(col_totals_buf);
+        drop(horizontal);
+        return Ok((BlurPlane16 { rgb }, spawned, peak_with_cols));
+    }
+
+    drop(horizontal);
+    Ok((BlurPlane16 { rgb }, spawned, peak_bytes))
+}
+
+/// The blurred colour of every pixel of a linear HDR float frame, using
+/// cancellation-free additive block sums with all planes reserved before
+/// allocation.
+fn blur_plane_hdr(
+    source: &[[f64; 3]],
+    width: usize,
+    height: usize,
+    radius: f64,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BlurPlaneHdr, usize, u64)> {
+    const BLOCK: usize = 32;
+    let count = width
+        .checked_mul(height)
+        .ok_or("Privacy HDR blur dimensions overflow")?;
+    let mut horizontal =
+        BudgetedVec::filled(count, [0.0f64; 3], policy, "HDR horizontal blur plane")?;
+    let mut rgb = BudgetedVec::filled(count, [0.0f64; 3], policy, "HDR vertical blur plane")?;
+    let peak_bytes = horizontal
+        .reserved_bytes()
+        .saturating_add(rgb.reserved_bytes());
+    let rx = clamped_blur_radius(radius, width);
+    let ry = clamped_blur_radius(radius, height);
+    let mut spawned = 0usize;
+
+    if rx == 0 {
+        horizontal.data.copy_from_slice(source);
+    } else {
+        let bands = band_ranges(height, workers);
+        spawned = spawned.max(bands.len());
+        let mut rest: &mut [[f64; 3]] = &mut horizontal.data;
+        std::thread::scope(|scope| {
+            for (top, bottom) in bands {
+                let (band, tail) = rest.split_at_mut((bottom - top) * width);
+                rest = tail;
+                scope.spawn(move || {
+                    let block_count = width.div_ceil(BLOCK);
+                    let mut row_blocks = vec![[0.0f64; 3]; block_count];
+                    for y in top..bottom {
+                        let row = &source[y * width..(y + 1) * width];
+                        for (b_idx, slot) in row_blocks.iter_mut().enumerate() {
+                            let start = b_idx * BLOCK;
+                            let end = (start + BLOCK).min(width);
+                            let mut s = [0.0f64; 3];
+                            for px in &row[start..end] {
+                                s[0] += px[0];
+                                s[1] += px[1];
+                                s[2] += px[2];
+                            }
+                            *slot = s;
+                        }
+                        let dst_row = &mut band[(y - top) * width..(y - top + 1) * width];
+                        for x in 0..width {
+                            let first = x.saturating_sub(rx);
+                            let last = (x + rx).min(width - 1);
+                            let mut s = [0.0f64; 3];
+                            let mut pos = first;
+                            while pos <= last {
+                                if pos % BLOCK == 0 && pos + BLOCK - 1 <= last {
+                                    let blk = row_blocks[pos / BLOCK];
+                                    s[0] += blk[0];
+                                    s[1] += blk[1];
+                                    s[2] += blk[2];
+                                    pos += BLOCK;
+                                } else {
+                                    let px = row[pos];
+                                    s[0] += px[0];
+                                    s[1] += px[1];
+                                    s[2] += px[2];
+                                    pos += 1;
+                                }
+                            }
+                            let inv = 1.0 / (last - first + 1) as f64;
+                            dst_row[x] = [s[0] * inv, s[1] * inv, s[2] * inv];
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if ry == 0 {
+        rgb.data.copy_from_slice(&horizontal.data);
+    } else {
+        let bands = band_ranges(height, workers);
+        spawned = spawned.max(bands.len());
+        let block_rows = height.div_ceil(BLOCK);
+        let mut col_blocks = BudgetedVec::filled(
+            block_rows
+                .checked_mul(width)
+                .ok_or("Privacy HDR vertical blur block buffer overflows")?,
+            [0.0f64; 3],
+            policy,
+            "HDR vertical blur blocks",
+        )?;
+        let peak_with_blocks = peak_bytes.saturating_add(col_blocks.reserved_bytes());
+        let horiz: &[[f64; 3]] = &horizontal.data;
+        for b_row in 0..block_rows {
+            let y0 = b_row * BLOCK;
+            let y1 = (y0 + BLOCK).min(height);
+            let dst = &mut col_blocks.data[b_row * width..(b_row + 1) * width];
+            for sy in y0..y1 {
+                let row = &horiz[sy * width..(sy + 1) * width];
+                for x in 0..width {
+                    dst[x][0] += row[x][0];
+                    dst[x][1] += row[x][1];
+                    dst[x][2] += row[x][2];
+                }
+            }
+        }
+        let col_blocks_ref: &[[f64; 3]] = &col_blocks.data;
+        let mut rest: &mut [[f64; 3]] = &mut rgb.data;
+        std::thread::scope(|scope| {
+            for (top, bottom) in bands {
+                let (band, tail) = rest.split_at_mut((bottom - top) * width);
+                rest = tail;
+                scope.spawn(move || {
+                    for y in top..bottom {
+                        let first = y.saturating_sub(ry);
+                        let last = (y + ry).min(height - 1);
+                        let inv = 1.0 / (last - first + 1) as f64;
+                        let dst_row = &mut band[(y - top) * width..(y - top + 1) * width];
+                        for slot in dst_row.iter_mut() {
+                            *slot = [0.0; 3];
+                        }
+                        let mut sy = first;
+                        while sy <= last {
+                            if sy % BLOCK == 0 && sy + BLOCK - 1 <= last {
+                                let blk_row = &col_blocks_ref
+                                    [(sy / BLOCK) * width..(sy / BLOCK + 1) * width];
+                                for x in 0..width {
+                                    dst_row[x][0] += blk_row[x][0];
+                                    dst_row[x][1] += blk_row[x][1];
+                                    dst_row[x][2] += blk_row[x][2];
+                                }
+                                sy += BLOCK;
+                            } else {
+                                let row = &horiz[sy * width..(sy + 1) * width];
+                                for x in 0..width {
+                                    dst_row[x][0] += row[x][0];
+                                    dst_row[x][1] += row[x][1];
+                                    dst_row[x][2] += row[x][2];
+                                }
+                                sy += 1;
+                            }
+                        }
+                        for slot in dst_row.iter_mut() {
+                            slot[0] *= inv;
+                            slot[1] *= inv;
+                            slot[2] *= inv;
+                        }
+                    }
+                });
+            }
+        });
+        drop(col_blocks);
+        drop(horizontal);
+        return Ok((BlurPlaneHdr { rgb }, spawned, peak_with_blocks));
+    }
+
+    drop(horizontal);
+    Ok((BlurPlaneHdr { rgb }, spawned, peak_bytes))
+}
+
+/// Hide the regions of one 8-bit RGBA frame under the given memory budget
+/// policy, reserving every output and effect scratch allocation before
+/// allocating and reporting actual spawned workers truthfully.
+pub fn apply_frame_with_policy(
     source: &[u8],
     width: usize,
     height: usize,
@@ -1116,7 +2127,9 @@ pub fn apply_frame(
     frame: u64,
     fps: f64,
     workers: usize,
-) -> R<(Vec<u8>, Report)> {
+    policy: &BudgetPolicy,
+) -> R<(BudgetedVec<u8>, Report)> {
+    let started = Instant::now();
     let count = width
         .checked_mul(height)
         .ok_or("Privacy pixelation picture dimensions overflow")?;
@@ -1126,54 +2139,84 @@ pub fn apply_frame(
     if source.len() < bytes {
         return Err("Privacy pixelation needs a whole picture".into());
     }
-    let workers = effective_workers(
-        settings.workers.max(workers),
-        &crate::memory_budget::shared_system_policy(),
-    );
+    let requested_workers = effective_workers(settings.workers.max(workers), policy);
     let placed = settings.placed(frame, fps, width, height);
+    let mut dest = BudgetedVec::from_slice(&source[..bytes], policy, "output RGBA frame")?;
+    let mut live_bytes = dest.reserved_bytes();
+    let mut peak_bytes = live_bytes;
     let mut report = Report {
         pixels: count as u64,
         regions: settings.regions.len(),
         active_regions: placed.len(),
-        workers,
+        workers: 0,
+        requested_workers,
+        bit_depth: 8,
+        precision: "u8",
+        device: "cpu",
+        backend: "cpu_threads",
+        fallback_used: false,
+        reserved_bytes: peak_bytes,
         ..Report::default()
     };
     if placed.is_empty() {
-        return Ok((source[..bytes].to_vec(), report));
+        report.elapsed_ms = started.elapsed().as_millis();
+        return Ok((dest, report));
     }
 
-    // The blocks and the blurs the regions need are prepared once, so every
-    // worker reads the same picture and no worker reads another worker's
-    // work.
+    let mut max_spawned = 0usize;
     let mut blocks: BTreeMap<u32, BlockMap> = BTreeMap::new();
     let mut blurs: BTreeMap<u64, BlurPlane> = BTreeMap::new();
     for region in &placed {
         match region.effect.kind {
             EffectKind::Pixelate => {
-                blocks.entry(region.effect.block_size).or_insert_with(|| {
-                    block_map(source, width, height, region.effect.block_size, workers)
-                });
+                if !blocks.contains_key(&region.effect.block_size) {
+                    let (map, spawned) = block_map(
+                        source,
+                        width,
+                        height,
+                        region.effect.block_size,
+                        requested_workers,
+                        policy,
+                    )?;
+                    max_spawned = max_spawned.max(spawned);
+                    live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
+                    peak_bytes = peak_bytes.max(live_bytes);
+                    blocks.insert(region.effect.block_size, map);
+                }
             }
             EffectKind::Blur => {
                 let radius = region.effect.blur_radius.round().max(0.0) as u64;
-                blurs.entry(radius).or_insert_with(|| {
-                    blur_plane(source, width, height, region.effect.blur_radius, workers)
-                });
+                if !blurs.contains_key(&radius) {
+                    let (plane, spawned, blur_peak) = blur_plane(
+                        source,
+                        width,
+                        height,
+                        region.effect.blur_radius,
+                        requested_workers,
+                        policy,
+                    )?;
+                    max_spawned = max_spawned.max(spawned);
+                    peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
+                    live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
+                    peak_bytes = peak_bytes.max(live_bytes);
+                    blurs.insert(radius, plane);
+                }
             }
             EffectKind::Fill => {}
         }
     }
 
-    let mut dest = source[..bytes].to_vec();
     let masked = std::sync::atomic::AtomicU64::new(0);
     let stride = width * 4;
-    let placed = &placed;
-    let blocks = &blocks;
-    let blurs = &blurs;
-    let masked = &masked;
-    let mut rest: &mut [u8] = &mut dest;
+    let placed_ref = &placed;
+    let blocks_ref = &blocks;
+    let blurs_ref = &blurs;
+    let masked_ref = &masked;
+    let bands = band_ranges(height, requested_workers);
+    max_spawned = max_spawned.max(bands.len());
+    let mut rest: &mut [u8] = &mut dest.data;
     std::thread::scope(|scope| {
-        for (top, bottom) in band_ranges(height, workers) {
+        for (top, bottom) in bands {
             let (band, tail) = rest.split_at_mut((bottom - top) * stride);
             rest = tail;
             scope.spawn(move || {
@@ -1186,7 +2229,7 @@ pub fn apply_frame(
                             f64::from(source[index + 2]),
                         ];
                         let mut covered = false;
-                        for region in placed.iter() {
+                        for region in placed_ref.iter() {
                             let share = region.coverage(x, y);
                             if share <= 0.0 {
                                 continue;
@@ -1194,19 +2237,20 @@ pub fn apply_frame(
                             covered = true;
                             let effect = match region.effect.kind {
                                 EffectKind::Pixelate => {
-                                    let map = &blocks[&region.effect.block_size];
+                                    let map = &blocks_ref[&region.effect.block_size];
                                     let column = (x / map.block as usize).min(map.cols - 1);
-                                    let row = (y / map.block as usize).min(map.colours.len() / map.cols - 1);
-                                    map.colours[row * map.cols + column]
+                                    let row = (y / map.block as usize)
+                                        .min(map.colours.data.len() / map.cols - 1);
+                                    map.colours.data[row * map.cols + column]
                                 }
                                 EffectKind::Blur => {
                                     let radius = region.effect.blur_radius.round().max(0.0) as u64;
-                                    let plane = &blurs[&radius];
+                                    let plane = &blurs_ref[&radius];
                                     let at = (y * width + x) * 3;
                                     [
-                                        plane.rgb[at],
-                                        plane.rgb[at + 1],
-                                        plane.rgb[at + 2],
+                                        plane.rgb.data[at],
+                                        plane.rgb.data[at + 1],
+                                        plane.rgb.data[at + 2],
                                     ]
                                 }
                                 EffectKind::Fill => region.effect.colour,
@@ -1217,7 +2261,7 @@ pub fn apply_frame(
                             }
                         }
                         if covered {
-                            masked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            masked_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         let at = index - top * stride;
                         band[at] = colour[0].round().clamp(0.0, 255.0) as u8;
@@ -1230,6 +2274,342 @@ pub fn apply_frame(
         }
     });
     report.masked_pixels = masked.load(std::sync::atomic::Ordering::Relaxed);
+    report.workers = max_spawned;
+    report.reserved_bytes = peak_bytes;
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok((dest, report))
+}
+
+/// Hide the regions of one 8-bit RGBA frame using the shared system memory
+/// policy.
+pub fn apply_frame(
+    source: &[u8],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    frame: u64,
+    fps: f64,
+    workers: usize,
+) -> R<(Vec<u8>, Report)> {
+    let policy = crate::memory_budget::shared_system_policy();
+    let (buf, report) =
+        apply_frame_with_policy(source, width, height, settings, frame, fps, workers, &policy)?;
+    let (data, _lease) = buf.into_parts();
+    Ok((data, report))
+}
+
+/// Hide the regions of one 16-bit RGBA frame (`Sample16`) at full 16-bit
+/// precision without 8-bit truncation, reserving all output and effect scratch
+/// buffers before allocating.
+pub fn apply_frame_samples_with_policy(
+    source: &[Sample16],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    frame: u64,
+    fps: f64,
+    workers: usize,
+    bit_depth: u8,
+    policy: &BudgetPolicy,
+) -> R<(BudgetedVec<Sample16>, Report)> {
+    let started = Instant::now();
+    let count = width
+        .checked_mul(height)
+        .ok_or("Privacy pixelation picture dimensions overflow")?;
+    if source.len() < count {
+        return Err("Privacy pixelation needs a whole 16-bit picture".into());
+    }
+    let requested_workers = effective_workers(settings.workers.max(workers), policy);
+    let placed = settings.placed(frame, fps, width, height);
+    let mut dest =
+        BudgetedVec::from_slice(&source[..count], policy, "output 16-bit RGBA frame")?;
+    let mut live_bytes = dest.reserved_bytes();
+    let mut peak_bytes = live_bytes;
+    let mut report = Report {
+        pixels: count as u64,
+        regions: settings.regions.len(),
+        active_regions: placed.len(),
+        workers: 0,
+        requested_workers,
+        bit_depth: bit_depth.max(8),
+        precision: "u16",
+        device: "cpu",
+        backend: "cpu_threads",
+        fallback_used: false,
+        reserved_bytes: peak_bytes,
+        ..Report::default()
+    };
+    if placed.is_empty() {
+        report.elapsed_ms = started.elapsed().as_millis();
+        return Ok((dest, report));
+    }
+
+    let mut max_spawned = 0usize;
+    let mut blocks: BTreeMap<u32, BlockMap16> = BTreeMap::new();
+    let mut blurs: BTreeMap<u64, BlurPlane16> = BTreeMap::new();
+    for region in &placed {
+        match region.effect.kind {
+            EffectKind::Pixelate => {
+                if !blocks.contains_key(&region.effect.block_size) {
+                    let (map, spawned) = block_map_samples16(
+                        source,
+                        width,
+                        height,
+                        region.effect.block_size,
+                        requested_workers,
+                        policy,
+                    )?;
+                    max_spawned = max_spawned.max(spawned);
+                    live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
+                    peak_bytes = peak_bytes.max(live_bytes);
+                    blocks.insert(region.effect.block_size, map);
+                }
+            }
+            EffectKind::Blur => {
+                let radius = region.effect.blur_radius.round().max(0.0) as u64;
+                if !blurs.contains_key(&radius) {
+                    let (plane, spawned, blur_peak) = blur_plane_samples16(
+                        source,
+                        width,
+                        height,
+                        region.effect.blur_radius,
+                        requested_workers,
+                        policy,
+                    )?;
+                    max_spawned = max_spawned.max(spawned);
+                    peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
+                    live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
+                    peak_bytes = peak_bytes.max(live_bytes);
+                    blurs.insert(radius, plane);
+                }
+            }
+            EffectKind::Fill => {}
+        }
+    }
+
+    let masked = std::sync::atomic::AtomicU64::new(0);
+    let placed_ref = &placed;
+    let blocks_ref = &blocks;
+    let blurs_ref = &blurs;
+    let masked_ref = &masked;
+    let bands = band_ranges(height, requested_workers);
+    max_spawned = max_spawned.max(bands.len());
+    let mut rest: &mut [Sample16] = &mut dest.data;
+    std::thread::scope(|scope| {
+        for (top, bottom) in bands {
+            let (band, tail) = rest.split_at_mut((bottom - top) * width);
+            rest = tail;
+            scope.spawn(move || {
+                for y in top..bottom {
+                    for x in 0..width {
+                        let index = y * width + x;
+                        let s = source[index];
+                        let mut colour = [f64::from(s.r), f64::from(s.g), f64::from(s.b)];
+                        let mut covered = false;
+                        for region in placed_ref.iter() {
+                            let share = region.coverage(x, y);
+                            if share <= 0.0 {
+                                continue;
+                            }
+                            covered = true;
+                            let effect = match region.effect.kind {
+                                EffectKind::Pixelate => {
+                                    let map = &blocks_ref[&region.effect.block_size];
+                                    let column = (x / map.block as usize).min(map.cols - 1);
+                                    let row = (y / map.block as usize)
+                                        .min(map.colours.data.len() / map.cols - 1);
+                                    map.colours.data[row * map.cols + column]
+                                }
+                                EffectKind::Blur => {
+                                    let radius = region.effect.blur_radius.round().max(0.0) as u64;
+                                    let plane = &blurs_ref[&radius];
+                                    let at = index * 3;
+                                    [
+                                        plane.rgb.data[at],
+                                        plane.rgb.data[at + 1],
+                                        plane.rgb.data[at + 2],
+                                    ]
+                                }
+                                EffectKind::Fill => [
+                                    u16::from(region.effect.colour[0]) * 257,
+                                    u16::from(region.effect.colour[1]) * 257,
+                                    u16::from(region.effect.colour[2]) * 257,
+                                ],
+                            };
+                            for channel in 0..3 {
+                                colour[channel] +=
+                                    (f64::from(effect[channel]) - colour[channel]) * share;
+                            }
+                        }
+                        if covered {
+                            masked_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        band[index - top * width] = Sample16 {
+                            r: colour[0].round().clamp(0.0, 65535.0) as u16,
+                            g: colour[1].round().clamp(0.0, 65535.0) as u16,
+                            b: colour[2].round().clamp(0.0, 65535.0) as u16,
+                            a: s.a,
+                        };
+                    }
+                }
+            });
+        }
+    });
+    report.masked_pixels = masked.load(std::sync::atomic::Ordering::Relaxed);
+    report.workers = max_spawned;
+    report.reserved_bytes = peak_bytes;
+    report.elapsed_ms = started.elapsed().as_millis();
+    Ok((dest, report))
+}
+
+/// Hide the regions of a linear floating-point HDR frame (`[f64; 3]`),
+/// preserving scene-referred light values above 1.0 without clipping and
+/// reserving all output and effect scratch allocations before allocating.
+pub fn apply_frame_hdr_with_policy(
+    source: &[[f64; 3]],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    frame: u64,
+    fps: f64,
+    workers: usize,
+    policy: &BudgetPolicy,
+) -> R<(BudgetedVec<[f64; 3]>, Report)> {
+    let started = Instant::now();
+    let count = width
+        .checked_mul(height)
+        .ok_or("Privacy pixelation HDR picture dimensions overflow")?;
+    if source.len() < count {
+        return Err("Privacy pixelation needs a whole HDR picture".into());
+    }
+    let requested_workers = effective_workers(settings.workers.max(workers), policy);
+    let placed = settings.placed(frame, fps, width, height);
+    let mut dest =
+        BudgetedVec::from_slice(&source[..count], policy, "output linear HDR frame")?;
+    let mut live_bytes = dest.reserved_bytes();
+    let mut peak_bytes = live_bytes;
+    let mut report = Report {
+        pixels: count as u64,
+        regions: settings.regions.len(),
+        active_regions: placed.len(),
+        workers: 0,
+        requested_workers,
+        bit_depth: 32,
+        precision: "f64_hdr",
+        device: "cpu",
+        backend: "cpu_threads",
+        fallback_used: false,
+        reserved_bytes: peak_bytes,
+        ..Report::default()
+    };
+    if placed.is_empty() {
+        report.elapsed_ms = started.elapsed().as_millis();
+        return Ok((dest, report));
+    }
+
+    let mut max_spawned = 0usize;
+    let mut blocks: BTreeMap<u32, BlockMapHdr> = BTreeMap::new();
+    let mut blurs: BTreeMap<u64, BlurPlaneHdr> = BTreeMap::new();
+    for region in &placed {
+        match region.effect.kind {
+            EffectKind::Pixelate => {
+                if !blocks.contains_key(&region.effect.block_size) {
+                    let (map, spawned) = block_map_hdr(
+                        source,
+                        width,
+                        height,
+                        region.effect.block_size,
+                        requested_workers,
+                        policy,
+                    )?;
+                    max_spawned = max_spawned.max(spawned);
+                    live_bytes = live_bytes.saturating_add(map.colours.reserved_bytes());
+                    peak_bytes = peak_bytes.max(live_bytes);
+                    blocks.insert(region.effect.block_size, map);
+                }
+            }
+            EffectKind::Blur => {
+                let radius = region.effect.blur_radius.round().max(0.0) as u64;
+                if !blurs.contains_key(&radius) {
+                    let (plane, spawned, blur_peak) = blur_plane_hdr(
+                        source,
+                        width,
+                        height,
+                        region.effect.blur_radius,
+                        requested_workers,
+                        policy,
+                    )?;
+                    max_spawned = max_spawned.max(spawned);
+                    peak_bytes = peak_bytes.max(live_bytes.saturating_add(blur_peak));
+                    live_bytes = live_bytes.saturating_add(plane.rgb.reserved_bytes());
+                    peak_bytes = peak_bytes.max(live_bytes);
+                    blurs.insert(radius, plane);
+                }
+            }
+            EffectKind::Fill => {}
+        }
+    }
+
+    let masked = std::sync::atomic::AtomicU64::new(0);
+    let placed_ref = &placed;
+    let blocks_ref = &blocks;
+    let blurs_ref = &blurs;
+    let masked_ref = &masked;
+    let bands = band_ranges(height, requested_workers);
+    max_spawned = max_spawned.max(bands.len());
+    let mut rest: &mut [[f64; 3]] = &mut dest.data;
+    std::thread::scope(|scope| {
+        for (top, bottom) in bands {
+            let (band, tail) = rest.split_at_mut((bottom - top) * width);
+            rest = tail;
+            scope.spawn(move || {
+                for y in top..bottom {
+                    for x in 0..width {
+                        let index = y * width + x;
+                        let mut colour = source[index];
+                        let mut covered = false;
+                        for region in placed_ref.iter() {
+                            let share = region.coverage(x, y);
+                            if share <= 0.0 {
+                                continue;
+                            }
+                            covered = true;
+                            let effect = match region.effect.kind {
+                                EffectKind::Pixelate => {
+                                    let map = &blocks_ref[&region.effect.block_size];
+                                    let column = (x / map.block as usize).min(map.cols - 1);
+                                    let row = (y / map.block as usize)
+                                        .min(map.colours.data.len() / map.cols - 1);
+                                    map.colours.data[row * map.cols + column]
+                                }
+                                EffectKind::Blur => {
+                                    let radius = region.effect.blur_radius.round().max(0.0) as u64;
+                                    let plane = &blurs_ref[&radius];
+                                    plane.rgb.data[index]
+                                }
+                                EffectKind::Fill => [
+                                    f64::from(region.effect.colour[0]) / 255.0,
+                                    f64::from(region.effect.colour[1]) / 255.0,
+                                    f64::from(region.effect.colour[2]) / 255.0,
+                                ],
+                            };
+                            for channel in 0..3 {
+                                colour[channel] += (effect[channel] - colour[channel]) * share;
+                            }
+                        }
+                        if covered {
+                            masked_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        band[index - top * width] = colour;
+                    }
+                }
+            });
+        }
+    });
+    report.masked_pixels = masked.load(std::sync::atomic::Ordering::Relaxed);
+    report.workers = max_spawned;
+    report.reserved_bytes = peak_bytes;
+    report.elapsed_ms = started.elapsed().as_millis();
     Ok((dest, report))
 }
 
@@ -1243,11 +2623,14 @@ pub struct Preview {
     /// The pixels of the picture, red, green, blue and alpha each.
     pub rgba: Vec<u8>,
     /// Moves to the canvas along with the pixels.
-    pub(crate) _lease: crate::memory_budget::DispatchLease,
+    pub(crate) _lease: DispatchLease,
 }
 
 /// Hide the regions of the first frame of a source and return the picture the
 /// masks carry, for the live preview of the operation panel.
+///
+/// Dimensions are probed and output/working buffers are reserved in the active
+/// memory budget BEFORE decoding pixels.
 pub fn preview(request: &Value) -> R<Preview> {
     let settings = Settings::from_json(request)?;
     let source = request
@@ -1256,54 +2639,153 @@ pub fn preview(request: &Value) -> R<Preview> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or("The privacy preview needs a source picture")?;
+    let path = Path::new(source);
     let policy = crate::memory_budget::shared_system_policy();
+
+    // Probe source geometry BEFORE decoding pixels and pre-reserve the preview
+    // output RGBA buffer so Standard-mode limits reject oversized inputs
+    // before decoding.
+    let probed_dims = if let Some(header) = probe_still_file_header(path) {
+        Some((header.width, header.height, header.is_hdr))
+    } else if let Ok(info) = crate::media_pipeline::source::probe(path) {
+        if info.size.0 > 0 && info.size.1 > 0 {
+            Some((info.size.0 as usize, info.size.1 as usize, false))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pre_reserved_rgba = if let Some((w, h, _)) = probed_dims {
+        let rgba_bytes = w
+            .checked_mul(h)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("Privacy preview byte count overflows")?;
+        Some(reserve_dispatch(
+            &policy,
+            u64::try_from(rgba_bytes).map_err(|_| "Privacy preview byte count overflows")?,
+            None,
+        )
+        .map_err(|err| format!("Privacy preview output buffer ({rgba_bytes} bytes): {err}"))?)
+    } else {
+        None
+    };
+
+    if probed_dims.is_some_and(|(_, _, is_hdr)| is_hdr)
+        || path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("hdr") || e.eq_ignore_ascii_case("pic"))
+    {
+        let file_len = std::fs::metadata(path)
+            .map_err(|e| format!("The picture at {} could not be read: {e}", path.display()))?
+            .len();
+        let file_lease = reserve_dispatch(&policy, file_len, None)
+            .map_err(|err| format!("Privacy preview HDR source ({file_len} bytes): {err}"))?;
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("The picture at {} could not be read: {e}", path.display()))?;
+        let decoded = crate::radiance_hdr::decode(&bytes)?;
+        drop(bytes);
+        drop(file_lease);
+        let width = decoded.width as usize;
+        let height = decoded.height as usize;
+        let (masked_hdr, _) = apply_frame_hdr_with_policy(
+            &decoded.pixels,
+            width,
+            height,
+            &settings,
+            0,
+            30.0,
+            settings.workers,
+            &policy,
+        )?;
+        drop(decoded);
+        drop(pre_reserved_rgba);
+        let count = width
+            .checked_mul(height)
+            .ok_or("Privacy preview dimensions overflow")?;
+        let rgba_bytes = count
+            .checked_mul(4)
+            .ok_or("Privacy preview byte count overflows")?;
+        let mut out = BudgetedVec::with_capacity(rgba_bytes, &policy, "preview RGBA")?;
+        for px in &masked_hdr.data {
+            let tone = |v: f64| {
+                let mapped = (v.max(0.0) / (1.0 + v.max(0.0))).powf(1.0 / 2.2);
+                (mapped * 255.0).round().clamp(0.0, 255.0) as u8
+            };
+            out.data.push(tone(px[0]));
+            out.data.push(tone(px[1]));
+            out.data.push(tone(px[2]));
+            out.data.push(255);
+        }
+        drop(masked_hdr);
+        let (rgba, lease) = out.into_parts();
+        return Ok(Preview {
+            width,
+            height,
+            rgba,
+            _lease: lease,
+        });
+    }
+
     let decoded = crate::color_scopes::read_source(
-        std::path::Path::new(source),
+        path,
         crate::color_scopes::VideoSelection::Default,
-        false,
+        true,
     )?;
-    let width = decoded.frame.width as usize;
-    let height = decoded.frame.height as usize;
+    let width = decoded.frame.width;
+    let height = decoded.frame.height;
     let count = width
         .checked_mul(height)
         .ok_or("Privacy preview dimensions overflow")?;
-    let rgba_bytes = count
-        .checked_mul(4)
-        .ok_or("Privacy preview byte count overflows")?;
-    let lease = crate::memory_budget::reserve_dispatch(
-        &policy,
-        u64::try_from(rgba_bytes).map_err(|_| "Privacy preview byte count overflows")?,
-        None,
-    )
-    .map_err(|err| format!("Privacy preview: {err}"))?;
-    let mut rgba = Vec::new();
-    rgba.try_reserve_exact(rgba_bytes)
-        .map_err(|e| format!("Privacy preview could not allocate the picture: {e}"))?;
+    let plane_bytes = crate::color_scopes::frame_resident_bytes(&decoded.frame);
+    let plane_lease = reserve_dispatch(&policy, plane_bytes, None)
+        .map_err(|err| format!("Privacy preview source planes ({plane_bytes} bytes): {err}"))?;
+    let mut samples = BudgetedVec::with_capacity(count, &policy, "preview 16-bit samples")?;
     for index in 0..count {
-        rgba.push((decoded.frame.red[index] >> 8) as u8);
-        rgba.push((decoded.frame.green[index] >> 8) as u8);
-        rgba.push((decoded.frame.blue[index] >> 8) as u8);
-        rgba.push(
-            decoded
+        samples.data.push(Sample16 {
+            r: decoded.frame.red[index],
+            g: decoded.frame.green[index],
+            b: decoded.frame.blue[index],
+            a: decoded
                 .frame
                 .alpha
                 .as_ref()
-                .map_or(255, |plane| (plane[index] >> 8) as u8),
-        );
+                .map_or(65535, |plane| plane[index]),
+        });
     }
-    let (masked, _) = apply_frame(
-        &rgba,
+    let depth = decoded.frame.depth;
+    drop(decoded);
+    drop(plane_lease);
+
+    let (masked, _) = apply_frame_samples_with_policy(
+        &samples.data,
         width,
         height,
         &settings,
         0,
         30.0,
         settings.workers,
+        depth,
+        &policy,
     )?;
+    drop(samples);
+    drop(pre_reserved_rgba);
+
+    let rgba_bytes = count
+        .checked_mul(4)
+        .ok_or("Privacy preview byte count overflows")?;
+    let mut out = BudgetedVec::with_capacity(rgba_bytes, &policy, "preview RGBA")?;
+    for sample in &masked.data {
+        out.data.extend_from_slice(&sample.to_rgba8());
+    }
+    drop(masked);
+    let (rgba, lease) = out.into_parts();
     Ok(Preview {
         width,
         height,
-        rgba: masked,
+        rgba,
         _lease: lease,
     })
 }
@@ -1687,5 +3169,249 @@ mod tests {
         assert_eq!(list[0]["effect"], "blur");
         assert_eq!(list[1]["shape"], "rectangle");
         assert_eq!(list[1]["effect"], "fill");
+    }
+
+    #[test]
+    fn no_artificial_caps_on_feather_blur_radius_and_block_size() {
+        let request = json!({
+            "feather": 600.0,
+            "regions": [
+                {
+                    "shape": "rectangle",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 1.0,
+                    "height": 1.0,
+                    "effect": "pixelate",
+                    "block_size": 4097,
+                    "feather": 750.0,
+                    "keyframes": [
+                        {"frame": 0, "block_size": 5000, "blur_radius": 900.0, "feather": 800.0}
+                    ]
+                },
+                {
+                    "shape": "rectangle",
+                    "x": 0.5,
+                    "y": 0.5,
+                    "width": 1.0,
+                    "height": 1.0,
+                    "effect": "blur",
+                    "blur_radius": 600.0
+                }
+            ]
+        });
+        validate_defaults(&request).expect("large operational parameters must be accepted");
+        let settings = Settings::from_json(&request).expect("settings parse");
+        let (width, height) = (16usize, 12usize);
+        let mut picture = Vec::with_capacity(width * height * 4);
+        for y in 0..height {
+            for x in 0..width {
+                picture.extend_from_slice(&[((x * 16) % 256) as u8, ((y * 20) % 256) as u8, 100, 255]);
+            }
+        }
+        let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 2)
+            .expect("apply_frame with large block_size/blur_radius/feather succeeds");
+        assert_eq!(out.len(), picture.len());
+        assert_eq!(report.masked_pixels, (width * height) as u64);
+        // Full-frame blur with radius 600 on 16x12 averages the entire image uniformly.
+        let expected_r = out[0];
+        for px in out.chunks_exact(4) {
+            assert_eq!(px[0], expected_r);
+        }
+    }
+
+    #[test]
+    fn actual_workers_reported_truthfully_for_small_images_and_inactive_frames() {
+        let settings = settings_of(&json!({
+            "regions": [{
+                "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5, "effect": "fill", "color": "#ff0000"
+            }]
+        }))
+        .expect("settings");
+        // Image height is 4, requested workers is 16: only 4 bands can spawn.
+        let picture = flat_picture(16, 4, 20);
+        let (_, report) = apply_frame(&picture, 16, 4, &settings, 0, 30.0, 16).expect("mask");
+        assert_eq!(report.requested_workers, 16);
+        assert_eq!(report.workers, 4);
+        assert_eq!(report.device, "cpu");
+        assert_eq!(report.backend, "cpu_threads");
+        assert!(!report.fallback_used);
+        assert_eq!(report.bit_depth, 8);
+        assert_eq!(report.precision, "u8");
+        assert!(report.reserved_bytes >= (16 * 4 * 4) as u64);
+
+        // Inactive frame spawns 0 worker threads.
+        let ranged = settings_of(&json!({
+            "regions": [{
+                "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5,
+                "start_frame": 5, "end_frame": 10, "effect": "fill"
+            }]
+        }))
+        .expect("ranged");
+        let (_, inactive_report) =
+            apply_frame(&picture, 16, 4, &ranged, 0, 30.0, 8).expect("inactive");
+        assert_eq!(inactive_report.workers, 0);
+        assert_eq!(inactive_report.active_regions, 0);
+    }
+
+    #[test]
+    fn yolo_mode_uses_all_available_cores_and_explicit_workers_are_never_clamped() {
+        let cap = crate::memory_budget::MemoryCapacity::new(
+            32 * 1024 * 1024 * 1024,
+            16 * 1024 * 1024 * 1024,
+            0,
+            0,
+            false,
+        );
+        let std_policy =
+            BudgetPolicy::new(crate::memory_budget::ResourceMode::Standard, cap);
+        let yolo_policy =
+            BudgetPolicy::new(crate::memory_budget::ResourceMode::Yolo, cap);
+        let host_cores = yolo_policy.runtime_limits().cpu_cores.max(1);
+        assert_eq!(effective_workers(0, &yolo_policy), host_cores);
+        assert_eq!(effective_workers(32, &std_policy), 32);
+        assert_eq!(effective_workers(32, &yolo_policy), 32);
+    }
+
+    #[test]
+    fn sixteen_bit_samples_preserve_full_precision_through_pixelate_blur_and_fill() {
+        let policy = crate::memory_budget::shared_system_policy();
+        let (width, height) = (16usize, 16usize);
+        let mut source = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                source.push(Sample16 {
+                    r: 0x1200 + (x as u16) * 3,
+                    g: 0x3400 + (y as u16) * 5,
+                    b: 0x5678,
+                    a: 0x8045,
+                });
+            }
+        }
+        let settings = settings_of(&json!({
+            "regions": [{
+                "shape": "rectangle",
+                "x": 0.5,
+                "y": 0.5,
+                "width": 0.5,
+                "height": 0.5,
+                "effect": "pixelate",
+                "block_size": 4
+            }]
+        }))
+        .expect("settings");
+        let (out, report) = apply_frame_samples_with_policy(
+            &source, width, height, &settings, 0, 30.0, 2, 16, &policy,
+        )
+        .expect("16-bit mask");
+        assert_eq!(report.bit_depth, 16);
+        assert_eq!(report.precision, "u16");
+        // Unmasked corner preserves exact low-byte 16-bit precision & alpha.
+        assert_eq!(out.data[0], source[0]);
+        // Masked interior averages in 16-bit and keeps exact 16-bit alpha 0x8045.
+        let center = out.data[8 * width + 8];
+        assert_eq!(center.a, 0x8045);
+        assert_eq!(center.b, 0x5678);
+        assert_ne!(center.r & 0x00ff, center.r >> 8);
+    }
+
+    #[test]
+    fn linear_hdr_frame_preserves_values_above_one_without_clipping() {
+        let policy = crate::memory_budget::shared_system_policy();
+        let (width, height) = (8usize, 8usize);
+        let mut source = vec![[12.5f64, 4.25, 0.75]; width * height];
+        for x in 0..width {
+            source[4 * width + x] = [20.0, 8.0, 2.0];
+        }
+        let settings = settings_of(&json!({
+            "regions": [{
+                "shape": "rectangle",
+                "x": 0.5,
+                "y": 0.5,
+                "width": 0.5,
+                "height": 0.5,
+                "effect": "blur",
+                "blur_radius": 2.0
+            }]
+        }))
+        .expect("settings");
+        let (out, report) = apply_frame_hdr_with_policy(
+            &source, width, height, &settings, 0, 30.0, 2, &policy,
+        )
+        .expect("hdr blur");
+        assert_eq!(report.bit_depth, 32);
+        assert_eq!(report.precision, "f64_hdr");
+        assert!((out.data[0][0] - 12.5).abs() < 1e-9);
+        assert!(out.data[4 * width + 4][0] > 12.5 && out.data[4 * width + 4][0] < 20.0);
+    }
+
+    #[test]
+    fn memory_budget_refuses_oversized_frame_and_blur_scratch_before_allocation() {
+        let _lock = crate::overrides::test_env_lock();
+        let resident_system = {
+            let guard = crate::memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.status().resident_system
+        };
+        let baseline = resident_system
+            .saturating_add(crate::memory_budget::shared_dispatch_host_bytes());
+        // Give 2 MiB of headroom (far above any tiny sibling test, smaller than 4 MiB
+        // output or 1 MiB output + 1.5 MiB blur scratch).
+        let headroom = 2 * 1024 * 1024u64;
+        let ceiling_target = baseline.saturating_add(headroom);
+        let total = ceiling_target.saturating_mul(2);
+        let tight_cap = crate::memory_budget::MemoryCapacity::new(total, total, 0, 0, false);
+        let tight_policy =
+            BudgetPolicy::new(crate::memory_budget::ResourceMode::Standard, tight_cap);
+        let settings = settings_of(&json!({
+            "regions": [{
+                "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5,
+                "effect": "blur", "blur_radius": 4.0
+            }]
+        }))
+        .expect("settings");
+
+        // 1024x1024 RGBA8 output alone is 4 MiB > 2 MiB headroom.
+        let big = flat_picture(1024, 1024, 100);
+        let err = apply_frame_with_policy(&big, 1024, 1024, &settings, 0, 30.0, 2, &tight_policy)
+            .err()
+            .expect("tight budget must refuse before allocating output/blur buffers");
+        assert!(
+            err.to_ascii_lowercase().contains("budget")
+                || err.to_ascii_lowercase().contains("memory")
+                || err.to_ascii_lowercase().contains("limit")
+                || err.to_ascii_lowercase().contains("ceiling")
+                || err.to_ascii_lowercase().contains("standard"),
+            "unexpected budget refusal: {err}"
+        );
+        drop(big);
+
+        // 512x512 RGBA8 output is 1 MiB (fits in 2 MiB), but horizontal + vertical
+        // blur scratch planes add 1.5 MiB (total 2.5 MiB > 2 MiB) and must be refused.
+        let medium = flat_picture(512, 512, 100);
+        let blur_err =
+            apply_frame_with_policy(&medium, 512, 512, &settings, 0, 30.0, 1, &tight_policy)
+                .err()
+                .expect("blur scratch planes must be counted against memory budget");
+        assert!(
+            blur_err.contains("blur"),
+            "refusal should identify blur plane allocation: {blur_err}"
+        );
+    }
+
+    #[test]
+    fn still_header_probe_reads_dimensions_without_decoding() {
+        let ppm8 = b"P6\n32 24\n255\n";
+        let h8 = probe_still_header(ppm8).expect("ppm8 header");
+        assert_eq!((h8.width, h8.height, h8.depth, h8.is_hdr), (32, 24, 8, false));
+
+        let ppm16 = b"P6\n40 30\n65535\n";
+        let h16 = probe_still_header(ppm16).expect("ppm16 header");
+        assert_eq!((h16.width, h16.height, h16.depth, h16.is_hdr), (40, 30, 16, false));
+
+        let hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 12 +X 20\n";
+        let hhdr = probe_still_header(hdr).expect("hdr header");
+        assert_eq!((hhdr.width, hhdr.height, hhdr.depth, hhdr.is_hdr), (20, 12, 32, true));
     }
 }
