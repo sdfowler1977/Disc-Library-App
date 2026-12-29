@@ -27,7 +27,13 @@ pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
 pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     extern "C" {
-        fn renameat2(d1: i32, a: *const std::ffi::c_char, d2: i32, b: *const std::ffi::c_char, flags: u32) -> i32;
+        fn renameat2(
+            d1: i32,
+            a: *const std::ffi::c_char,
+            d2: i32,
+            b: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
     }
     let a = CString::new(part.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let b = CString::new(end.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
@@ -198,9 +204,8 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
     } else if let Some(home) = std::env::var_os("HOME") {
         dirs.push(PathBuf::from(home).join(".local/share"));
     }
-    let system = std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(|| {
-        std::ffi::OsString::from("/usr/local/share:/usr/share")
-    });
+    let system = std::env::var_os("XDG_DATA_DIRS")
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/local/share:/usr/share"));
     dirs.extend(std::env::split_paths(&system));
     dirs
 }
@@ -443,8 +448,8 @@ const _: () = {
 /// Snapshot all active Windows `(pid, parent_pid)` pairs via Toolhelp32.
 #[cfg(windows)]
 fn snapshot_process_parents() -> Result<Vec<(u32, u32)>, String> {
-    use core::ffi::c_void;
     use crate::win_kernel::CloseHandle;
+    use core::ffi::c_void;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -500,8 +505,8 @@ fn snapshot_process_parents() -> Result<Vec<(u32, u32)>, String> {
 /// in the tree rooted at `root_pid`.
 #[cfg(windows)]
 pub fn kill_process_group(root_pid: u32) {
-    use core::ffi::c_void;
     use crate::win_kernel::CloseHandle;
+    use core::ffi::c_void;
     use std::time::{Duration, Instant};
 
     if root_pid == 0 {
@@ -751,7 +756,7 @@ pub fn bind_child_to_parent_job(pid: u32) {
         }
         let mut info = ExtendedLimitInfo::default();
         info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        // SAFETY: JobObjectExtendedLimitInformation (9) matches ExtendedLimitInfo.
+                                         // SAFETY: JobObjectExtendedLimitInformation (9) matches ExtendedLimitInfo.
         let ok = unsafe {
             SetInformationJobObject(
                 h,
@@ -860,10 +865,16 @@ mod tests {
             assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 568);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwSize), 0);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID), 8);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID), 16);
+            assert_eq!(
+                core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID),
+                16
+            );
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID), 24);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads), 28);
-            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID), 32);
+            assert_eq!(
+                core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID),
+                32
+            );
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase), 36);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags), 40);
             assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile), 44);
@@ -966,7 +977,13 @@ mod tests {
             grandchild_handle: core::ptr::null_mut(),
         };
         let parent_pid = guard.parent.as_ref().unwrap().id();
-        let stdout = guard.parent.as_mut().unwrap().stdout.take().expect("piped stdout");
+        let stdout = guard
+            .parent
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("piped stdout");
         let mut reader = BufReader::new(stdout);
         let mut grandchild_pid = None;
         let mut line = String::new();
@@ -1027,15 +1044,90 @@ mod tests {
             WAIT_OBJECT_0,
             "grandchild process {grandchild_pid} remained alive after kill_process_group({parent_pid})"
         );
-        let parent_status = guard
-            .parent
-            .as_mut()
-            .unwrap()
-            .wait()
-            .expect("wait parent");
+        let parent_status = guard.parent.as_mut().unwrap().wait().expect("wait parent");
         assert!(
             !parent_status.success(),
             "parent process should have been terminated, got {parent_status}"
         );
+    }
+}
+
+/// Create an unnamed file in an already opened Linux output directory.
+#[cfg(target_os = "linux")]
+pub fn anonymous_part(dir: &std::fs::File) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    extern "C" {
+        fn openat(fd: i32, path: *const std::ffi::c_char, flags: i32, mode: u32) -> i32;
+    }
+    // O_TMPFILE | O_RDWR | O_CLOEXEC. The unnamed inode is inaccessible by a
+    // pathname until it is published, including to another writer in this dir.
+    let fd = unsafe {
+        openat(
+            dir.as_raw_fd(),
+            c".".as_ptr(),
+            0o20000000 | 2 | 0o2000000,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new owned descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Publish an unnamed file into an opened directory, refusing every existing
+/// entry including a dangling symbolic link. The link operation is atomic.
+#[cfg(target_os = "linux")]
+pub fn publish_anonymous_part(
+    part: &std::fs::File,
+    dir: &std::fs::File,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let target = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in output name"))?;
+    extern "C" {
+        fn linkat(
+            oldfd: i32,
+            old: *const std::ffi::c_char,
+            newfd: i32,
+            new: *const std::ffi::c_char,
+            flags: i32,
+        ) -> i32;
+    }
+    // AT_EMPTY_PATH links the open O_TMPFILE inode directly. If the kernel
+    // denies it, /proc/self/fd with AT_SYMLINK_FOLLOW is the documented path.
+    if unsafe {
+        linkat(
+            part.as_raw_fd(),
+            c"".as_ptr(),
+            dir.as_raw_fd(),
+            target.as_ptr(),
+            0x1000,
+        )
+    } == 0
+    {
+        return Ok(());
+    }
+    let first = std::io::Error::last_os_error();
+    if !matches!(first.raw_os_error(), Some(1 | 22 | 38 | 95)) {
+        return Err(first);
+    }
+    let source = std::ffi::CString::new(format!("/proc/self/fd/{}", part.as_raw_fd())).unwrap();
+    if unsafe {
+        linkat(
+            -100,
+            source.as_ptr(),
+            dir.as_raw_fd(),
+            target.as_ptr(),
+            0x400,
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }

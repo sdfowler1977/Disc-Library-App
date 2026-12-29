@@ -29,6 +29,12 @@ use crate::motion_graphics::{
     TextLayout,
 };
 
+mod picture;
+mod publication;
+mod resource;
+pub use picture::{decode_bmp, decode_picture, decode_png, Picture};
+pub use resource::{load_resource, resolve_reference};
+
 /// The result of a rendering step: either the value or the reason it failed.
 pub type R<T> = Result<T, String>;
 
@@ -49,7 +55,7 @@ pub const DEFAULT_WIDTH: u32 = 1280;
 pub const DEFAULT_HEIGHT: u32 = 720;
 
 /// The frame rate a page is redrawn at when its source does not say.
-pub const DEFAULT_FPS: u32 = 30;
+pub const DEFAULT_FPS: u64 = 30;
 
 /// The longest a network fetch waits before the source is refused.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,11 +98,11 @@ pub struct WebPageRequest {
     /// URL. A bare image path is drawn as a picture filling the layer.
     pub url: String,
     /// The width of the layer in pixels.
-    pub width: u32,
+    pub width: u64,
     /// The height of the layer in pixels.
-    pub height: u32,
+    pub height: u64,
     /// The frame rate the layer is redrawn at.
-    pub fps: u32,
+    pub fps: u64,
     /// CSS layered over the document's own stylesheet and its link elements.
     pub css: String,
     /// How often the document is re-read, in milliseconds. Zero draws once.
@@ -109,8 +115,8 @@ impl Default for WebPageRequest {
     fn default() -> Self {
         Self {
             url: String::new(),
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
+            width: u64::from(DEFAULT_WIDTH),
+            height: u64::from(DEFAULT_HEIGHT),
             fps: DEFAULT_FPS,
             css: String::new(),
             refresh_ms: 0,
@@ -140,10 +146,10 @@ impl WebPageRequest {
             url,
             ..Self::default()
         };
-        request.width = optional_u32(object, "width", DEFAULT_WIDTH, 1, 7680)?;
-        request.height = optional_u32(object, "height", DEFAULT_HEIGHT, 1, 4320)?;
-        request.fps = optional_u32(object, "fps", DEFAULT_FPS, 1, 240)?;
-        request.refresh_ms = optional_u64(object, "refresh_ms", 0, 0, 86_400_000)?;
+        request.width = optional_positive_u64(object, "width", u64::from(DEFAULT_WIDTH))?;
+        request.height = optional_positive_u64(object, "height", u64::from(DEFAULT_HEIGHT))?;
+        request.fps = optional_positive_u64(object, "fps", DEFAULT_FPS)?;
+        request.refresh_ms = optional_u64(object, "refresh_ms", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -222,23 +228,19 @@ pub fn scene_source_request(
     WebPageRequest::from_value(&Value::Object(object))
 }
 
-fn optional_u32(
+fn optional_positive_u64(
     object: &Map<String, Value>,
     key: &str,
-    fallback: u32,
-    low: u32,
-    high: u32,
-) -> R<u32> {
+    fallback: u64,
+) -> R<u64> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(fallback),
         Some(value) => {
             let parsed = value
                 .as_u64()
                 .ok_or_else(|| format!("A web page source {key} must be a whole number"))?;
-            let parsed = u32::try_from(parsed)
-                .map_err(|_| format!("A web page source {key} must fit in 32 bits"))?;
-            if parsed < low || parsed > high {
-                return Err(format!("A web page source {key} must lie between {low} and {high}"));
+            if parsed == 0 {
+                return Err(format!("A web page source {key} must be positive"));
             }
             Ok(parsed)
         }
@@ -249,8 +251,6 @@ fn optional_u64(
     object: &Map<String, Value>,
     key: &str,
     fallback: u64,
-    low: u64,
-    high: u64,
 ) -> R<u64> {
     match object.get(key) {
         None | Some(Value::Null) => Ok(fallback),
@@ -258,9 +258,6 @@ fn optional_u64(
             let parsed = value
                 .as_u64()
                 .ok_or_else(|| format!("A web page source {key} must be a whole number"))?;
-            if parsed < low || parsed > high {
-                return Err(format!("A web page source {key} must lie between {low} and {high}"));
-            }
             Ok(parsed)
         }
     }
@@ -2148,728 +2145,6 @@ fn unquote(text: &str) -> String {
         .to_string()
 }
 
-// ---------------------------------------------------------------------------
-// Pictures
-// ---------------------------------------------------------------------------
-
-/// One decoded picture.
-#[derive(Clone, Debug)]
-pub struct Picture {
-    pub width: u32,
-    pub height: u32,
-    /// The pixels, straight alpha, row by row.
-    pub pixels: Vec<Rgba>,
-}
-
-impl Picture {
-    /// The picture of one flat colour.
-    pub fn solid(width: u32, height: u32, color: Rgba) -> Self {
-        Self {
-            width,
-            height,
-            pixels: vec![color; width as usize * height as usize],
-        }
-    }
-
-    /// The share of the full scale one pixel carries, or zero outside the
-    /// picture.
-    pub fn sample(&self, x: u32, y: u32) -> Rgba {
-        if x >= self.width || y >= self.height {
-            return Rgba::transparent();
-        }
-        self.pixels[y as usize * self.width as usize + x as usize]
-    }
-}
-
-/// The bits of a compressed stream, read from the least significant end.
-struct BitReader<'a> {
-    data: &'a [u8],
-    position: usize,
-    held: u32,
-    held_bits: u32,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8], position: usize) -> Self {
-        Self {
-            data,
-            position,
-            held: 0,
-            held_bits: 0,
-        }
-    }
-
-    fn bits(&mut self, count: u32) -> R<u32> {
-        while self.held_bits < count {
-            let byte = *self
-                .data
-                .get(self.position)
-                .ok_or_else(|| "a compressed stream ends inside a code".to_string())?;
-            self.position += 1;
-            self.held |= u32::from(byte) << self.held_bits;
-            self.held_bits += 8;
-        }
-        let value = self.held & ((1u32 << count) - 1);
-        self.held >>= count;
-        self.held_bits -= count;
-        Ok(value)
-    }
-
-    fn align(&mut self) {
-        self.held = 0;
-        self.held_bits = 0;
-    }
-}
-
-/// One Huffman code, held as the run lengths and symbol order a canonical
-/// decode walks.
-struct HuffmanCode {
-    counts: Vec<u16>,
-    symbols: Vec<u16>,
-}
-
-impl HuffmanCode {
-    fn new(lengths: &[u8]) -> R<Self> {
-        let longest = lengths.iter().copied().max().unwrap_or(0);
-        let mut counts = vec![0u16; usize::from(longest) + 1];
-        for length in lengths {
-            if *length > 0 {
-                counts[usize::from(*length)] += 1;
-            }
-        }
-        let mut offsets = vec![0u16; counts.len() + 1];
-        for index in 1..counts.len() {
-            offsets[index] = offsets[index - 1] + counts[index - 1];
-        }
-        let total = usize::from(offsets[counts.len() - 1]) + usize::from(counts[counts.len() - 1]);
-        let mut symbols = vec![0u16; total];
-        for (symbol, length) in lengths.iter().enumerate() {
-            if *length > 0 {
-                let index = usize::from(offsets[usize::from(*length)]);
-                symbols[index] = symbol as u16;
-                offsets[usize::from(*length)] += 1;
-            }
-        }
-        Ok(Self { counts, symbols })
-    }
-
-    fn decode(&self, reader: &mut BitReader) -> R<u16> {
-        let mut code = 0i32;
-        let mut first = 0i32;
-        let mut index = 0i32;
-        for length in 1..self.counts.len() {
-            code |= reader.bits(1)? as i32;
-            let count = i32::from(self.counts[length]);
-            if code - first < count {
-                let symbol = usize::try_from(index + (code - first))
-                    .map_err(|_| "a compressed stream holds a broken code".to_string())?;
-                return self
-                    .symbols
-                    .get(symbol)
-                    .copied()
-                    .ok_or_else(|| "a compressed stream holds a broken code".to_string());
-            }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err("a compressed stream holds an unknown code".to_string())
-    }
-}
-
-/// The fixed literal and distance codes every compressed stream may use.
-fn fixed_codes() -> (HuffmanCode, HuffmanCode) {
-    let mut literal_lengths = vec![0u8; 288];
-    for (symbol, length) in literal_lengths.iter_mut().enumerate() {
-        *length = match symbol {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    let distance_lengths = vec![5u8; 30];
-    let literals = HuffmanCode::new(&literal_lengths)
-        .expect("the fixed literal code is always well formed");
-    let distances =
-        HuffmanCode::new(&distance_lengths).expect("the fixed distance code is well formed");
-    (literals, distances)
-}
-
-const LENGTH_BASE: [u32; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LENGTH_EXTRA: [u32; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DISTANCE_BASE: [u32; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DISTANCE_EXTRA: [u32; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-const CODE_LENGTH_ORDER: [usize; 19] = [
-    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-];
-
-/// Undo the zlib wrapper and the compressed blocks inside it.
-fn inflate(data: &[u8]) -> R<Vec<u8>> {
-    if data.len() < 2 {
-        return Err("a compressed stream is too short to inflate".to_string());
-    }
-    if data[0] >> 4 != 8 || (u16::from(data[0]) << 8 | u16::from(data[1])) % 31 != 0 {
-        return Err("a compressed stream does not carry a zlib header".to_string());
-    }
-    let mut reader = BitReader::new(data, 2);
-    let mut out = Vec::new();
-    loop {
-        let final_block = reader.bits(1)? == 1;
-        let kind = reader.bits(2)?;
-        match kind {
-            0 => {
-                reader.align();
-                if reader.position + 4 > data.len() {
-                    return Err("a stored block is cut short".to_string());
-                }
-                let length =
-                    u16::from_le_bytes([data[reader.position], data[reader.position + 1]]) as usize;
-                reader.position += 4;
-                if reader.position + length > data.len() {
-                    return Err("a stored block runs past the stream".to_string());
-                }
-                out.extend_from_slice(&data[reader.position..reader.position + length]);
-                reader.position += length;
-            }
-            1 => {
-                let (literals, distances) = fixed_codes();
-                inflate_block(&mut reader, &mut out, &literals, &distances)?;
-            }
-            2 => {
-                let (literals, distances) = read_dynamic_codes(&mut reader)?;
-                inflate_block(&mut reader, &mut out, &literals, &distances)?;
-            }
-            _ => return Err("a compressed block carries an unknown type".to_string()),
-        }
-        if final_block {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-fn read_dynamic_codes(reader: &mut BitReader) -> R<(HuffmanCode, HuffmanCode)> {
-    let literal_count = usize::try_from(reader.bits(5)? + 257)
-        .map_err(|_| "a code length table is cut short".to_string())?;
-    let distance_count = usize::try_from(reader.bits(5)? + 1)
-        .map_err(|_| "a code length table is cut short".to_string())?;
-    let code_count = usize::try_from(reader.bits(4)? + 4)
-        .map_err(|_| "a code length table is cut short".to_string())?;
-    let mut code_lengths = [0u8; 19];
-    for slot in 0..code_count {
-        let index = CODE_LENGTH_ORDER[slot];
-        code_lengths[index] = reader.bits(3)? as u8;
-    }
-    let code_order = HuffmanCode::new(&code_lengths)
-        .map_err(|_| "a code length table holds a broken code".to_string())?;
-    let mut lengths = vec![0u8; literal_count + distance_count];
-    let mut written = 0usize;
-    while written < lengths.len() {
-        let symbol = code_order.decode(reader)?;
-        match symbol {
-            0..=15 => {
-                lengths[written] = symbol as u8;
-                written += 1;
-            }
-            16 => {
-                if written == 0 {
-                    return Err("a code length table repeats before it holds a length".to_string());
-                }
-                let previous = lengths[written - 1];
-                let repeat = 3 + reader.bits(2)?;
-                for _ in 0..repeat {
-                    if written >= lengths.len() {
-                        break;
-                    }
-                    lengths[written] = previous;
-                    written += 1;
-                }
-            }
-            17 => {
-                let repeat = 3 + reader.bits(3)?;
-                written = (written + repeat as usize).min(lengths.len());
-            }
-            18 => {
-                let repeat = 11 + reader.bits(7)?;
-                written = (written + repeat as usize).min(lengths.len());
-            }
-            other => {
-                return Err(format!(
-                    "a code length table holds the unknown length code {other}"
-                ))
-            }
-        }
-    }
-    let literals = HuffmanCode::new(&lengths[..literal_count])
-        .map_err(|_| "a compressed stream holds a broken literal code".to_string())?;
-    let distances = HuffmanCode::new(&lengths[literal_count..])
-        .map_err(|_| "a compressed stream holds a broken distance code".to_string())?;
-    Ok((literals, distances))
-}
-
-fn inflate_block(
-    reader: &mut BitReader,
-    out: &mut Vec<u8>,
-    literals: &HuffmanCode,
-    distances: &HuffmanCode,
-) -> R<()> {
-    loop {
-        let symbol = literals.decode(reader)?;
-        match symbol {
-            0..=255 => out.push(symbol as u8),
-            256 => return Ok(()),
-            other => {
-                let index = usize::try_from(other - 257)
-                    .map_err(|_| "a compressed stream names an unknown length".to_string())?;
-                if index >= LENGTH_BASE.len() {
-                    return Err(format!(
-                        "a compressed stream names the length symbol {other}"
-                    ));
-                }
-                let length = LENGTH_BASE[index] + reader.bits(LENGTH_EXTRA[index])?;
-                let distance_symbol = distances.decode(reader)?;
-                let distance_index = usize::try_from(distance_symbol)
-                    .map_err(|_| "a compressed stream names an unknown distance".to_string())?;
-                if distance_index >= DISTANCE_BASE.len() {
-                    return Err(format!(
-                        "a compressed stream names the distance symbol {distance_symbol}"
-                    ));
-                }
-                let distance = DISTANCE_BASE[distance_index] + reader.bits(DISTANCE_EXTRA[distance_index])?;
-                let distance = usize::try_from(distance)
-                    .map_err(|_| "a compressed stream names an impossible distance".to_string())?;
-                if distance > out.len() {
-                    return Err("a compressed stream copies from before its own start".to_string());
-                }
-                let start = out.len() - distance;
-                for offset in 0..usize::try_from(length).map_err(|_| {
-                    "a compressed stream names an impossible length".to_string()
-                })? {
-                    let byte = out[start + offset];
-                    out.push(byte);
-                }
-            }
-        }
-    }
-}
-
-fn read_u32_be(bytes: &[u8], at: usize) -> u32 {
-    u32::from_be_bytes([
-        bytes[at],
-        bytes[at + 1],
-        bytes[at + 2],
-        bytes[at + 3],
-    ])
-}
-
-/// Undo the PNG signature, read its chunks, and turn its scanlines into one
-/// picture. Every filter this format carries is undone here.
-pub fn decode_png(bytes: &[u8]) -> R<Picture> {
-    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    if bytes.len() < 8 || bytes[..8] != SIGNATURE {
-        return Err("a PNG picture does not carry the PNG signature".to_string());
-    }
-    let mut position = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut depth = 0u8;
-    let mut color_type = 0u8;
-    let mut interlace = 0u8;
-    let mut palette: Vec<[u8; 4]> = Vec::new();
-    let mut transparency: Option<[u8; 4]> = None;
-    let mut compressed = Vec::new();
-    while position + 8 <= bytes.len() {
-        let length = read_u32_be(bytes, position) as usize;
-        let kind = &bytes[position + 4..position + 8];
-        let start = position + 8;
-        let end = start
-            .checked_add(length)
-            .ok_or_else(|| "a PNG chunk names an impossible length".to_string())?;
-        if end + 4 > bytes.len() {
-            return Err("a PNG chunk runs past the end of the file".to_string());
-        }
-        let data = &bytes[start..end];
-        match kind {
-            b"IHDR" => {
-                if length < 13 {
-                    return Err("a PNG header chunk is too short".to_string());
-                }
-                width = read_u32_be(data, 0);
-                height = read_u32_be(data, 4);
-                depth = data[8];
-                color_type = data[9];
-                interlace = data[12];
-            }
-            b"PLTE" => {
-                if length % 3 != 0 {
-                    return Err("a PNG palette does not hold whole entries".to_string());
-                }
-                palette = data
-                    .chunks_exact(3)
-                    .map(|entry| [entry[0], entry[1], entry[2], 255])
-                    .collect();
-            }
-            b"tRNS" => {
-                if color_type == 3 && !data.is_empty() {
-                    for (index, alpha) in data.iter().enumerate() {
-                        if let Some(entry) = palette.get_mut(index) {
-                            entry[3] = *alpha;
-                        }
-                    }
-                } else if color_type == 0 && length >= 2 {
-                    transparency = Some([
-                        data[0],
-                        data[0],
-                        data[0],
-                        if u16::from_be_bytes([data[0], data[1]]) == 0 {
-                            0
-                        } else {
-                            255
-                        },
-                    ]);
-                } else if color_type == 4 && length >= 2 {
-                    transparency = Some([0, 0, 0, data[1]]);
-                }
-            }
-            b"IDAT" => compressed.extend_from_slice(data),
-            _ => {}
-        }
-        position = end + 4;
-    }
-    if width == 0 || height == 0 {
-        return Err("a PNG picture names no pixels".to_string());
-    }
-    if interlace != 0 {
-        return Err(
-            "an interlaced PNG is not carried; save the picture without interlacing".to_string(),
-        );
-    }
-    if !matches!(depth, 8 | 16) {
-        return Err(format!(
-            "a PNG picture holds {depth}-bit samples and this renderer carries 8 and 16"
-        ));
-    }
-    let channels = match color_type {
-        0 => 1,
-        2 => 3,
-        3 => 1,
-        4 => 2,
-        6 => 4,
-        other => {
-            return Err(format!(
-                "a PNG picture carries colour type {other} and this renderer carries 0, 2, 3, 4 and 6"
-            ))
-        }
-    };
-    if compressed.is_empty() {
-        return Err("a PNG picture carries no image data".to_string());
-    }
-    let raw = inflate(&compressed)?;
-    let bytes_per_pixel = (channels as usize) * usize::from(depth) / 8;
-    let stride = (width as usize)
-        .checked_mul(bytes_per_pixel)
-        .ok_or_else(|| "a PNG picture names an impossible stride".to_string())?;
-    let row_length = stride + 1;
-    if raw.len() < row_length * height as usize {
-        return Err(format!(
-            "a PNG picture holds {} bytes and needs {} for {}x{} at {}-bit samples",
-            raw.len(),
-            row_length * height as usize,
-            width,
-            height,
-            depth
-        ));
-    }
-    let mut previous = vec![0u8; stride];
-    let mut current = vec![0u8; stride];
-    let mut pixels = vec![Rgba::transparent(); width as usize * height as usize];
-    for row in 0..height as usize {
-        let base = row * row_length;
-        let filter = raw[base];
-        current.fill(0);
-        current.copy_from_slice(&raw[base + 1..base + row_length]);
-        for index in 0..stride {
-            let left = if index >= bytes_per_pixel {
-                usize::from(current[index - bytes_per_pixel])
-            } else {
-                0
-            };
-            let up = usize::from(previous[index]);
-            let up_left = if index >= bytes_per_pixel {
-                usize::from(previous[index - bytes_per_pixel])
-            } else {
-                0
-            };
-            current[index] = match filter {
-                0 => current[index],
-                1 => current[index].wrapping_add(left as u8),
-                2 => current[index].wrapping_add(up as u8),
-                3 => current[index].wrapping_add(((left + up) / 2) as u8),
-                4 => {
-                    let paeth_left = left as i32 + up as i32 - up_left as i32;
-                    let left_distance = (paeth_left - left as i32).abs();
-                    let up_distance = (paeth_left - up as i32).abs();
-                    let corner_distance = (paeth_left - up_left as i32).abs();
-                    let predictor = if left_distance <= up_distance && left_distance <= corner_distance
-                    {
-                        left
-                    } else if up_distance <= corner_distance {
-                        up
-                    } else {
-                        up_left
-                    };
-                    current[index].wrapping_add(predictor as u8)
-                }
-                other => {
-                    return Err(format!("a PNG scanline carries the unknown filter {other}"))
-                }
-            };
-        }
-        previous.clone_from_slice(&current);
-        for column in 0..width as usize {
-            let sample = &current[column * bytes_per_pixel..(column + 1) * bytes_per_pixel];
-            let color = match color_type {
-                0 => {
-                    let gray = sample[0];
-                    let alpha = match transparency {
-                        Some([_, _, _, transparent]) if gray == transparency.map_or(0, |t| t[0]) => {
-                            transparent
-                        }
-                        _ => 255,
-                    };
-                    Rgba::new(gray, gray, gray, alpha)
-                }
-                2 => Rgba::new(sample[0], sample[1], sample[2], 255),
-                3 => {
-                    let index = usize::from(sample[0]);
-                    let entry = palette.get(index).copied().unwrap_or([0, 0, 0, 255]);
-                    Rgba::new(entry[0], entry[1], entry[2], entry[3])
-                }
-                4 => Rgba::new(sample[0], sample[0], sample[0], sample[1]),
-                _ => Rgba::new(sample[0], sample[1], sample[2], sample[3]),
-            };
-            let color = if depth == 16 {
-                // Sixteen-bit samples are held big endian; the high byte is the
-                // share the picture shows.
-                let mut widened = [0u8; 4];
-                for channel in 0..bytes_per_pixel.min(4) {
-                    widened[channel] = if channel % 2 == 0 {
-                        sample[channel]
-                    } else {
-                        0
-                    };
-                }
-                match color_type {
-                    0 => Rgba::new(widened[0], widened[0], widened[0], 255),
-                    2 => Rgba::new(widened[0], widened[1], widened[2], 255),
-                    4 => Rgba::new(widened[0], widened[0], widened[0], widened[1]),
-                    _ => Rgba::new(widened[0], widened[1], widened[2], widened[3]),
-                }
-            } else {
-                color
-            };
-            pixels[row * width as usize + column] = color;
-        }
-    }
-    Ok(Picture {
-        width,
-        height,
-        pixels,
-    })
-}
-
-/// Read an uncompressed Windows bitmap. The rows run bottom up and are padded
-/// to a whole number of four-byte words.
-pub fn decode_bmp(bytes: &[u8]) -> R<Picture> {
-    if bytes.len() < 54 || &bytes[..2] != b"BM" {
-        return Err("a bitmap does not carry the bitmap signature".to_string());
-    }
-    let data_offset = read_u32_le(bytes, 10) as usize;
-    let header_size = read_u32_le(bytes, 14);
-    if header_size < 40 {
-        return Err("a bitmap header is smaller than a core header".to_string());
-    }
-    let width = read_u32_le(bytes, 18) as i32;
-    let height = read_u32_le(bytes, 22);
-    // The plane count and the pixel depth are one word each in the file
-    // header; reading them as whole words would pull the depth into the
-    // plane count and the compression into the depth.
-    let planes = u16::from_le_bytes([bytes[26], bytes[27]]);
-    let bpp = u16::from_le_bytes([bytes[28], bytes[29]]);
-    let compression = read_u32_le(bytes, 30);
-    if width <= 0 || height == 0 {
-        return Err("a bitmap names no pixels".to_string());
-    }
-    if planes != 1 {
-        return Err(format!("a bitmap holds {planes} planes and this renderer carries one"));
-    }
-    if compression != 0 {
-        return Err(format!(
-            "a bitmap is compressed with type {compression} and this renderer carries uncompressed bitmaps"
-        ));
-    }
-    if bpp != 24 && bpp != 32 {
-        return Err(format!(
-            "a bitmap holds {bpp} bits per pixel and this renderer carries 24 and 32"
-        ));
-    }
-    let width = usize::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?;
-    let height = usize::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?;
-    let bytes_per_pixel = (bpp as usize) / 8;
-    let stride = (width * bytes_per_pixel + 3) / 4 * 4;
-    let mut pixels = vec![Rgba::transparent(); width * height];
-    for row in 0..height {
-        let source = height - 1 - row;
-        let base = data_offset + source * stride;
-        if base + stride > bytes.len() {
-            return Err("a bitmap runs past the end of the file".to_string());
-        }
-        for column in 0..width {
-            let at = base + column * bytes_per_pixel;
-            let color = if bytes_per_pixel == 3 {
-                Rgba::new(bytes[at + 2], bytes[at + 1], bytes[at], 255)
-            } else {
-                Rgba::new(bytes[at + 2], bytes[at + 1], bytes[at], bytes[at + 3])
-            };
-            pixels[row * width + column] = color;
-        }
-    }
-    Ok(Picture {
-        width: u32::try_from(width).map_err(|_| "a bitmap names an impossible width".to_string())?,
-        height: u32::try_from(height).map_err(|_| "a bitmap names an impossible height".to_string())?,
-        pixels,
-    })
-}
-
-fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
-/// Decode the picture a document or a source names, from the bytes it holds.
-pub fn decode_picture(bytes: &[u8]) -> R<Picture> {
-    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a] {
-        return decode_png(bytes);
-    }
-    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
-        return decode_bmp(bytes);
-    }
-    if bytes.len() >= 3 && bytes[..3] == [0xff, 0xd8, 0xff] {
-        return Err(
-            "a JPEG picture is not carried; save the picture as PNG or BMP".to_string(),
-        );
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Err(
-            "a GIF picture is not carried; save the picture as PNG or BMP".to_string(),
-        );
-    }
-    Err("the picture is neither a PNG nor an uncompressed bitmap".to_string())
-}
-
-// ---------------------------------------------------------------------------
-// Reaching a document, a picture or a sound
-// ---------------------------------------------------------------------------
-
-/// Resolve one reference a document writes against the document itself.
-pub fn resolve_reference(base: &str, reference: &str) -> String {
-    let reference = reference.trim();
-    if reference.is_empty() {
-        return base.to_string();
-    }
-    let lowered = reference.to_ascii_lowercase();
-    if lowered.starts_with("http://")
-        || lowered.starts_with("https://")
-        || lowered.starts_with("file://")
-        || lowered.starts_with("data:")
-    {
-        return reference.to_string();
-    }
-    if reference.starts_with('/') {
-        return match base.find("://") {
-            Some(scheme_end) => {
-                let rest = &base[scheme_end + 3..];
-                let end = rest.find('/').map(|stop| scheme_end + 3 + stop).unwrap_or(base.len());
-                format!("{}{reference}", &base[..end])
-            }
-            None => reference.to_string(),
-        };
-    }
-    if base.is_empty() {
-        return reference.to_string();
-    }
-    let base = base.trim_end_matches('/');
-    let parent = match base.rfind('/') {
-        Some(separator) => &base[..separator],
-        None => "",
-    };
-    format!("{parent}/{reference}")
-}
-
-/// Read the bytes one document, picture or sound names. A local path, a
-/// `file://` URL and an `http(s)://` URL all reach the same reader.
-pub fn load_resource(url: &str) -> R<Vec<u8>> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err("A web page source needs a url".to_string());
-    }
-    let lowered = trimmed.to_ascii_lowercase();
-    if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        return crate::stream_ingest::fetch_url(trimmed, &[], FETCH_TIMEOUT);
-    }
-    if let Some(path) = trimmed.strip_prefix("file://") {
-        let path = path.strip_prefix("localhost").unwrap_or(path);
-        if path.is_empty() {
-            return Err("A file URL names no path".to_string());
-        }
-        return std::fs::read(path).map_err(|error| format!("reading {path}: {error}"));
-    }
-    if lowered.starts_with("data:") {
-        let (_, body) = trimmed.split_once(',').ok_or_else(|| {
-            "A data URL carries no comma between its header and its bytes".to_string()
-        })?;
-        let header = &trimmed[..trimmed.len() - body.len() - 1];
-        if header.to_ascii_lowercase().contains(";base64") {
-            return decode_base64(body).ok_or_else(|| {
-                "A data URL holds bytes this renderer cannot read".to_string()
-            });
-        }
-        return Ok(body.as_bytes().to_vec());
-    }
-    std::fs::read(trimmed).map_err(|error| format!("reading {trimmed}: {error}"))
-}
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut accumulator = 0u32;
-    let mut held = 0u32;
-    let mut out = Vec::new();
-    for character in text.bytes() {
-        if character == b'=' {
-            break;
-        }
-        let value = ALPHABET.iter().position(|entry| *entry == character)? as u32;
-        accumulator = (accumulator << 6) | value;
-        held += 6;
-        if held >= 8 {
-            held -= 8;
-            out.push(((accumulator >> held) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
 /// The sound one `audio` or `video` element names, decoded to the samples the
 /// studio mixer carries.
 #[derive(Clone, Debug)]
@@ -2906,6 +2181,10 @@ impl PageAudio {
 /// reported rather than played as silence.
 pub fn load_audio(url: &str) -> R<PageAudio> {
     let bytes = load_resource(url)?;
+    decode_audio_bytes(url, &bytes)
+}
+
+fn decode_audio_bytes(url: &str, bytes: &[u8]) -> R<PageAudio> {
     let path = PathBuf::from(url.trim());
     let lowered = url.to_ascii_lowercase();
     let decoded = if lowered.ends_with(".flac") {
@@ -3680,7 +2959,7 @@ pub struct RenderedPage {
     /// The height the page was drawn at.
     pub height: u32,
     /// The frame rate the layer is drawn at.
-    pub fps: u32,
+    pub fps: u64,
     /// Whether the layer was drawn over what is behind it.
     pub transparent: bool,
     /// How often the document is re-read, in milliseconds.
@@ -3723,14 +3002,7 @@ impl RenderedPage {
     /// Write the picture as a portable pixmap, the lossless picture this
     /// renderer writes beside the pixels it composites.
     pub fn write_pixmap(&self, path: &Path) -> std::io::Result<()> {
-        let mut out = Vec::with_capacity(15 + self.bgra.len());
-        out.extend_from_slice(format!("P6\n{} {}\n255\n", self.width, self.height).as_bytes());
-        for chunk in self.bgra.chunks_exact(4) {
-            out.push(chunk[2]);
-            out.push(chunk[1]);
-            out.push(chunk[0]);
-        }
-        std::fs::write(path, out)
+        publication::write_pixmap(self, path)
     }
 }
 
@@ -3748,6 +3020,22 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
     if request.fps == 0 {
         return Err("A web page source must name a frame rate".to_string());
     }
+    u32::try_from(request.width).map_err(|_| "A web page width exceeds the renderer's pixel coordinates")?;
+    u32::try_from(request.height).map_err(|_| "A web page height exceeds the renderer's pixel coordinates")?;
+    let pixels = request.width
+        .checked_mul(request.height)
+        .ok_or("A web page surface size overflows")?;
+    let bytes = pixels
+        .checked_mul((std::mem::size_of::<Pixel>() as u64).saturating_mul(2) + 4)
+        .ok_or("A web page surface size overflows")?;
+    let policy = crate::memory_budget::shared_system_policy();
+    if bytes > policy.system_ceiling()
+        || (policy.capacity.system_available != 0 && bytes > policy.capacity.system_available)
+    {
+        return Err("A web page surface exceeds available memory".to_string());
+    }
+    usize::try_from(bytes).map_err(|_| "A web page surface size exceeds address space")?;
+    let _surface_reservation = crate::memory_budget::reserve_dispatch(&policy, bytes, None)?;
     let mut warnings = Vec::new();
     let mut last_bytes: Option<Vec<u8>> = None;
     let mut changes = 0usize;
@@ -3762,39 +3050,7 @@ pub fn render_with_refreshes(request: &WebPageRequest, refreshes: u64) -> R<Rend
         last_bytes = Some(bytes.clone());
         page = Some(draw_page(request, &bytes, &mut warnings)?);
     }
-    let mut page = page.unwrap_or_else(|| {
-        draw_page(request, &Vec::new(), &mut warnings).unwrap_or_else(|error| {
-            RenderedPage {
-                width: request.width,
-                height: request.height,
-                fps: request.fps,
-                transparent: request.transparent,
-                refresh_ms: request.refresh_ms,
-                refreshes: reads,
-                document_changes: changes,
-                bgra: vec![0; request.width as usize * request.height as usize * 4],
-                document: DocumentReport {
-                    source: request.url.clone(),
-                    kind: "empty".into(),
-                    title: String::new(),
-                    bytes: 0,
-                    elements: 0,
-                    stylesheets: 0,
-                    rules: 0,
-                    declarations: 0,
-                    boxes: 0,
-                    pictures: Vec::new(),
-                    media: Vec::new(),
-                    unknown_elements: Vec::new(),
-                    scripts: 0,
-                },
-                audio: None,
-                supported: SUPPORTED.iter().map(|entry| entry.to_string()).collect(),
-                unsupported: UNSUPPORTED.iter().map(|entry| entry.to_string()).collect(),
-                warnings: vec![error],
-            }
-        })
-    });
+    let mut page = page.ok_or("A web page source was not rendered")?;
     page.refreshes = reads;
     page.document_changes = changes;
     page.warnings.extend(warnings);
@@ -3806,8 +3062,10 @@ fn draw_page(
     bytes: &[u8],
     warnings: &mut Vec<String>,
 ) -> R<RenderedPage> {
-    let width = request.width;
-    let height = request.height;
+    let width = u32::try_from(request.width)
+        .map_err(|_| "A web page width exceeds the renderer's pixel coordinates")?;
+    let height = u32::try_from(request.height)
+        .map_err(|_| "A web page height exceeds the renderer's pixel coordinates")?;
     let surface = Surface::new(width, height)
         .map_err(|error| format!("the page surface could not be opened: {error}"))?;
     let options = RenderOptions::new(TOLERANCE, TOLERANCE)
@@ -3834,23 +3092,7 @@ fn draw_page(
             reason: String::new(),
         };
         pictures.insert(request.url.clone(), picture.clone());
-        picture_reports.push(report.clone());
-        let mut report_document = DocumentReport {
-            source: request.url.clone(),
-            kind: "picture".into(),
-            title: String::new(),
-            bytes: bytes.len(),
-            elements: 1,
-            stylesheets: 0,
-            rules: 0,
-            declarations: 0,
-            boxes: 1,
-            pictures: vec![report],
-            media: Vec::new(),
-            unknown_elements: Vec::new(),
-            scripts: 0,
-        };
-        let _ = &mut report_document;
+        picture_reports.push(report);
         Document {
             root: Element::new("#document"),
             title: String::new(),
@@ -3866,7 +3108,7 @@ fn draw_page(
     let mut stylesheets = document.stylesheets.clone();
     for href in document.stylesheet_hrefs.clone() {
         let resolved = resolve_reference(&request.url, &href);
-        match load_resource(&resolved) {
+        match resource::load_reference(&request.url, &resolved) {
             Ok(sheet) => stylesheets.push(String::from_utf8_lossy(&sheet).to_string()),
             Err(error) => warnings.push(format!("the stylesheet {resolved} was not read: {error}")),
         }
@@ -3910,7 +3152,8 @@ fn draw_page(
     }
     for (source, element, is_media) in wanted {
         if is_media {
-            match load_audio(&source) {
+            match resource::load_reference(&request.url, &source)
+                .and_then(|bytes| decode_audio_bytes(&source, &bytes)) {
                 Ok(decoded) => {
                     media_reports.push(MediaReport {
                         source: source.clone(),
@@ -3936,7 +3179,7 @@ fn draw_page(
             }
             continue;
         }
-        match load_resource(&source).and_then(|bytes| decode_picture(&bytes)) {
+        match resource::load_reference(&request.url, &source).and_then(|bytes| decode_picture(&bytes)) {
             Ok(picture) => {
                 pictures.insert(source.clone(), picture.clone());
                 picture_reports.push(PictureReport {
@@ -4015,7 +3258,11 @@ fn draw_page(
         paint_box(&mut painter, font, &page, 1.0);
     }
 
-    let mut bgra = Vec::with_capacity(surface.pixels().len() * 4);
+    let bgra_bytes = surface.pixels().len().checked_mul(4)
+        .ok_or("A web page pixel buffer size overflows")?;
+    let mut bgra = Vec::new();
+    bgra.try_reserve_exact(bgra_bytes)
+        .map_err(|error| format!("the page pixel buffer could not be allocated: {error}"))?;
     for pixel in surface.pixels() {
         let alpha = pixel.a;
         if alpha == 0 {
@@ -4163,9 +3410,8 @@ pub fn operation(value: &Value) -> R<Value> {
         "status" => Ok(status()),
         "inspect" => {
             let request = WebPageRequest::from_value(value)?;
-            let bytes = load_resource(&request.url)?;
             let page = render(&request)?;
-            let mut report = json!({
+            let report = json!({
                 "format": DOCUMENT_FORMAT,
                 "action": "inspect",
                 "source": page.document.source,
@@ -4197,21 +3443,24 @@ pub fn operation(value: &Value) -> R<Value> {
                 "unsupported": page.unsupported,
                 "warnings": page.warnings,
             });
-            if let Some(map) = report.as_object_mut() {
-                map.insert("bytes".into(), json!(bytes.len()));
-            }
             Ok(report)
         }
         "render" => {
             let request = WebPageRequest::from_value(value)?;
+            let output_path = match object.get("output") {
+                None => None,
+                Some(Value::String(path)) if !path.trim().is_empty() => Some(PathBuf::from(path)),
+                Some(Value::String(_)) => return Err("The web page output path must not be empty".into()),
+                Some(_) => return Err("The web page output must be a path".into()),
+            };
             let refreshes = match object.get("refreshes") {
                 None | Some(Value::Null) => 1u64,
                 Some(value) => {
                     let count = value
                         .as_u64()
                         .ok_or("The web page refresh count must be a whole number")?;
-                    if count == 0 || count > 600 {
-                        return Err("The web page refresh count must lie between 1 and 600".into());
+                    if count == 0 {
+                        return Err("The web page refresh count must be positive".into());
                     }
                     count
                 }
@@ -4263,8 +3512,7 @@ pub fn operation(value: &Value) -> R<Value> {
                 "unsupported": page.unsupported,
                 "warnings": page.warnings,
             });
-            if let Some(path) = object.get("output").and_then(Value::as_str) {
-                let path = PathBuf::from(path);
+            if let Some(path) = output_path {
                 page.write_pixmap(&path)
                     .map_err(|error| format!("writing {}: {error}", path.display()))?;
                 if let Some(map) = output.as_object_mut() {
@@ -4398,13 +3646,32 @@ mod tests {
     }
 
     #[test]
-    fn a_request_rejects_a_width_outside_its_range() {
+    fn a_request_accepts_positive_registry_values_without_artificial_caps() {
         let low = json!({ "url": "data:text/html,hi", "width": 0 });
         assert!(WebPageRequest::from_value(&low).is_err());
-        let high = json!({ "url": "data:text/html,hi", "width": 99_999 });
-        assert!(WebPageRequest::from_value(&high).is_err());
-        let good = json!({ "url": "data:text/html,hi", "width": 1024 });
-        assert!(WebPageRequest::from_value(&good).is_ok());
+        let large = json!({ "url": "data:text/html,hi", "width": 99_999,
+            "height": 50_000, "fps": 1000, "refresh_ms": 100_000_000 });
+        assert!(WebPageRequest::from_value(&large).is_ok());
+        let wide = json!({ "url": "data:text/html,hi", "width": i64::MAX,
+            "height": i64::MAX, "fps": i64::MAX, "refresh_ms": i64::MAX });
+        assert!(WebPageRequest::from_value(&wide).is_ok());
+        let negative = json!({ "url": "data:text/html,hi", "refresh_ms": -1 });
+        assert!(WebPageRequest::from_value(&negative).is_err());
+    }
+
+    #[test]
+    fn oversized_surface_fails_before_allocation() {
+        let request = WebPageRequest { url: "data:text/html,hi".into(),
+            width: i64::MAX as u64, height: 1, ..WebPageRequest::default() };
+        assert!(render(&request).is_err());
+    }
+
+    #[test]
+    fn invalid_output_is_rejected() {
+        for output in [json!(null), json!(42), json!(""), json!("  ")] {
+            let request = json!({ "action": "render", "url": "data:text/html,hi", "output": output });
+            assert!(operation(&request).is_err());
+        }
     }
 
     #[test]

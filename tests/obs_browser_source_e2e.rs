@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use disc_library::settings_registry::{SettingValue, SettingsRegistry};
 use disc_library::web_page::{
-    self, WebPageRequest, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, DOCUMENT_FORMAT,
-    OPERATION, SOURCE_KIND,
+    self, WebPageRequest, DEFAULT_FPS, DEFAULT_HEIGHT, DEFAULT_WIDTH, DOCUMENT_FORMAT, OPERATION,
+    SOURCE_KIND,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -154,7 +154,9 @@ fn the_status_action_reports_the_source_surface() {
     assert_eq!(status["defaults"]["transparent"], true);
     let supported = status["supported"].as_array().expect("a supported list");
     assert!(supported.len() >= 8, "the source names what it carries");
-    let unsupported = status["unsupported"].as_array().expect("an unsupported list");
+    let unsupported = status["unsupported"]
+        .as_array()
+        .expect("an unsupported list");
     assert!(
         unsupported.iter().any(|entry| entry
             .as_str()
@@ -194,7 +196,10 @@ fn a_local_document_renders_its_colours() {
     // The red canvas stands behind the box and fills the rest.
     assert_eq!(rendered.pixel(60, 60), [0, 0, 255, 255]);
     // The layout produced the body box and the panel box.
-    assert!(rendered.document.boxes >= 2, "the layout produced real boxes");
+    assert!(
+        rendered.document.boxes >= 2,
+        "the layout produced real boxes"
+    );
 
     // The operation reports the same page with its counts.
     let report = web_page::operation(&json!({
@@ -221,7 +226,10 @@ fn a_local_document_renders_its_colours() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the operation writes its pixmap");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     let header = String::from_utf8(pixmap[..13].to_vec()).expect("the header is text");
     assert!(header.starts_with("P6\n64 64\n"), "{header}");
@@ -292,7 +300,10 @@ fn custom_css_overrides_the_page() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the styled render writes");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     // The pixmap is red, green, blue per pixel after its header.
     let pixels = &pixmap[13..];
@@ -333,12 +344,19 @@ fn an_image_url_renders_as_a_picture() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the picture render writes");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     let pixels = &pixmap[13..];
-    let pixel = |x: u32, y: u32| [pixels[(y * 64 + x) as usize * 3],
-        pixels[(y * 64 + x) as usize * 3 + 1],
-        pixels[(y * 64 + x) as usize * 3 + 2]];
+    let pixel = |x: u32, y: u32| {
+        [
+            pixels[(y * 64 + x) as usize * 3],
+            pixels[(y * 64 + x) as usize * 3 + 1],
+            pixels[(y * 64 + x) as usize * 3 + 2],
+        ]
+    };
     // The top-left quadrant of the surface holds the red source pixel, the
     // bottom-right quadrant the white one.
     assert_eq!(pixel(16, 16), [255, 0, 0]);
@@ -439,7 +457,10 @@ fn the_refresh_re_reads_the_document() {
         "output": output.to_str().expect("the path is text")
     }))
     .expect("the second render writes");
-    assert_eq!(written["written"], output.to_str().expect("the path is text"));
+    assert_eq!(
+        written["written"],
+        output.to_str().expect("the path is text")
+    );
     let pixmap = std::fs::read(&output).expect("the pixmap is written");
     let pixels = &pixmap[13..];
     // The canvas is now blue: 0, 0, 255 in red, green, blue order.
@@ -457,8 +478,8 @@ fn a_scene_layer_builds_its_request_from_settings() {
     let request = web_page::scene_source_request(url, 64, 64, Some(&registry))
         .expect("the scene request is built");
     assert_eq!(request.url, url);
-    assert_eq!(request.width, DEFAULT_WIDTH as u32);
-    assert_eq!(request.height, DEFAULT_HEIGHT as u32);
+    assert_eq!(request.width, DEFAULT_WIDTH as u64);
+    assert_eq!(request.height, DEFAULT_HEIGHT as u64);
     assert_eq!(request.fps, DEFAULT_FPS);
     assert!(request.transparent);
 
@@ -484,13 +505,8 @@ fn a_scene_layer_builds_its_request_from_settings() {
         "height": 240,
         "fps": 60
     });
-    let request = web_page::scene_source_request(
-        &described.to_string(),
-        64,
-        64,
-        Some(&registry),
-    )
-    .expect("the described request is built");
+    let request = web_page::scene_source_request(&described.to_string(), 64, 64, Some(&registry))
+        .expect("the described request is built");
     assert_eq!(request.width, 320);
     assert_eq!(request.height, 240);
     assert_eq!(request.fps, 60);
@@ -526,15 +542,8 @@ fn invalid_requests_are_refused() {
     .expect_err("a missing document is refused");
     assert!(error.contains("nowhere"), "{error}");
 
-    // Geometry and rate outside their range.
-    for (field, value) in [
-        ("width", json!(0)),
-        ("width", json!(99_999)),
-        ("height", json!(0)),
-        ("fps", json!(0)),
-        ("fps", json!(999)),
-        ("refresh_ms", json!(86_400_001)),
-    ] {
+    // Zero is invalid; positive sizes and rates have no arbitrary ceiling.
+    for (field, value) in [("width", json!(0)), ("height", json!(0)), ("fps", json!(0))] {
         let error = web_page::operation(&json!({
             "action": "render",
             "url": "data:text/html,<body></body>",
@@ -552,14 +561,77 @@ fn invalid_requests_are_refused() {
     assert!(error.contains("refresh"), "{error}");
 
     // A request that is not an object at all.
-    let error = web_page::operation(&json!("a bare string"))
-        .expect_err("a non-object request is refused");
+    let error =
+        web_page::operation(&json!("a bare string")).expect_err("a non-object request is refused");
     assert!(error.contains("JSON object"), "{error}");
 
     // An action that is not text.
-    let error = web_page::operation(&json!({"action": 7}))
-        .expect_err("a numeric action is refused");
+    let error =
+        web_page::operation(&json!({"action": 7})).expect_err("a numeric action is refused");
     assert!(error.contains("text"), "{error}");
+}
+
+#[test]
+fn saved_values_above_former_caps_reach_the_renderer() {
+    let dir = scratch_dir("saved-large-values");
+    let page = write_bare_page(&dir);
+    let url = page.to_str().expect("the page path is text");
+    // Each render has only one long dimension, so this checks acceptance
+    // without making the test allocate an unnecessarily large frame.
+    for (field, value, width, height) in [("width", 7_681, 7_681, 1), ("height", 4_321, 1, 4_321)] {
+        let mut settings = SettingsRegistry::new();
+        settings
+            .set_user("web_page.width", SettingValue::Int(width as i64))
+            .unwrap();
+        settings
+            .set_user("web_page.height", SettingValue::Int(height as i64))
+            .unwrap();
+        let request = web_page::scene_source_request(url, 1, 1, Some(&settings)).unwrap();
+        assert_eq!(request.width, width, "saved {field}={value}");
+        assert_eq!(request.height, height, "saved {field}={value}");
+        let frame = web_page::render(&request).expect("saved geometry renders");
+        assert_eq!((frame.width, frame.height), (width as u32, height as u32));
+    }
+
+    let mut settings = SettingsRegistry::new();
+    settings
+        .set_user("web_page.width", SettingValue::Int(1))
+        .unwrap();
+    settings
+        .set_user("web_page.height", SettingValue::Int(1))
+        .unwrap();
+    settings
+        .set_user("web_page.fps", SettingValue::Int(241))
+        .unwrap();
+    settings
+        .set_user("web_page.refresh_ms", SettingValue::Int(86_400_001))
+        .unwrap();
+    let request = web_page::scene_source_request(url, 1, 1, Some(&settings)).unwrap();
+    assert_eq!(request.fps, 241);
+    assert_eq!(request.refresh_ms, 86_400_001);
+    web_page::render(&request).expect("saved rate and refresh render");
+
+    // The settings domain is signed 64-bit. Parsing a stored value must
+    // preserve that full domain even if a particular frame cannot be
+    // materialized within the host's available memory.
+    for key in [
+        "web_page.width",
+        "web_page.height",
+        "web_page.fps",
+        "web_page.refresh_ms",
+    ] {
+        let mut settings = SettingsRegistry::new();
+        settings.set_user(key, SettingValue::Int(i64::MAX)).unwrap();
+        let request = web_page::scene_source_request(url, 1, 1, Some(&settings))
+            .expect("the saved value can become a request");
+        let actual = match key {
+            "web_page.width" => request.width,
+            "web_page.height" => request.height,
+            "web_page.fps" => request.fps,
+            _ => request.refresh_ms,
+        };
+        assert_eq!(actual, i64::MAX as u64, "{key}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -595,7 +667,10 @@ fn the_settings_registry_holds_validated_web_page_settings() {
             .get_with_origin(key)
             .unwrap_or_else(|error| panic!("{key}: {error}"));
         assert_eq!(value, expected, "{key}");
-        assert_eq!(origin, disc_library::settings_registry::Origin::BuiltInDefault);
+        assert_eq!(
+            origin,
+            disc_library::settings_registry::Origin::BuiltInDefault
+        );
     }
     assert!(registry.descriptor("web_page.url").is_some());
     assert!(registry.descriptor("web_page.css").is_some());
@@ -621,7 +696,10 @@ fn the_settings_registry_holds_validated_web_page_settings() {
         .get_with_origin("web_page.width")
         .expect("the saved width is read");
     assert_eq!(value, SettingValue::Int(1920));
-    assert_eq!(origin, disc_library::settings_registry::Origin::UserOverride);
+    assert_eq!(
+        origin,
+        disc_library::settings_registry::Origin::UserOverride
+    );
 
     // An invalid value is refused by the registry, not by the operation.
     let error = registry
@@ -656,6 +734,33 @@ fn the_widget_declaration_carries_the_web_page_control() {
         .as_object()
         .expect("the operations widget carries a web page control");
     assert_eq!(control["label"], "Web page source");
+    let controls = document["controls"].as_object().expect("controls map");
+    for preserved in [
+        "timeline_edl",
+        "video_filters",
+        "capture_playbooks",
+        "multicam_sync",
+        "layout_scaling",
+        "vhs_calibration",
+        "vhs_restore",
+        "legacy_intake",
+        "restore_presets",
+        "captions",
+        "streaming_outputs",
+        "scene_collections",
+        "disc_mastering",
+        "live_chapter_markers",
+        "whep_studio",
+        "recording_pause",
+        "color_scopes",
+        "memory_budget",
+        "library_catalog",
+    ] {
+        assert!(
+            controls.contains_key(preserved),
+            "merged widget lost {preserved}"
+        );
+    }
     let actions: Vec<&str> = control["actions"]
         .as_array()
         .expect("an action list")
@@ -692,7 +797,72 @@ fn the_widget_declaration_carries_the_web_page_control() {
     map.remove("content_digest");
     let compact = serde_json::to_string(&document).expect("the document is compacted");
     let digest = format!("sha256:{:x}", Sha256::digest(compact.as_bytes()));
-    assert_eq!(declared, digest, "the declared digest covers the shipped document");
+    assert_eq!(
+        declared, digest,
+        "the declared digest covers the shipped document"
+    );
+}
+
+#[test]
+fn render_output_cannot_replace_files_or_escape_the_output_directory() {
+    let dir = scratch_dir("output-safety");
+    let page = write_bare_page(&dir);
+    let url = page.to_str().unwrap();
+    let existing = dir.join("existing.ppm");
+    std::fs::write(&existing, b"preserve this").unwrap();
+    let request = |path: &Path| {
+        json!({
+            "action": "render", "url": url, "width": 1, "height": 1,
+            "output": path.to_str().unwrap()
+        })
+    };
+    assert!(web_page::operation(&request(&existing)).is_err());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"preserve this");
+
+    let parent_target = dir
+        .parent()
+        .unwrap()
+        .join(format!("escape-{}.ppm", std::process::id()));
+    let traversed = dir.join("..").join(parent_target.file_name().unwrap());
+    assert!(web_page::operation(&request(&traversed)).is_err());
+    assert!(!parent_target.exists());
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.ppm");
+        std::os::unix::fs::symlink(&existing, &link).unwrap();
+        assert!(web_page::operation(&request(&link)).is_err());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"preserve this");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tray_ejection_uses_the_in_process_os_interface() {
+    // Drive ejection cannot be exercised safely in a deterministic test.
+    // Keep this narrow source-level contract alongside the public render tests.
+    let source = include_str!("../src/linux_drives.rs");
+    let eject = source
+        .split("pub fn eject(")
+        .nth(1)
+        .expect("eject function");
+    let eject = eject.split("\n#[test]").next().unwrap_or(eject);
+    assert!(eject.contains("disc_os_ffi::fs::eject_tray("));
+    assert!(!eject.contains("Command::new("));
+}
+
+#[test]
+fn high_precision_yuv_conversion_remains_available() {
+    use disc_library::media_pipeline::color::yuv420p_matrix_to_rgb16;
+    let y = [64u16, 512, 768, 940];
+    let u = [512u16];
+    let v = [512u16];
+    let (r, g, b) = yuv420p_matrix_to_rgb16(&y, &u, &v, 2, 2, 10, 9, false, Some(16))
+        .expect("10-bit BT.2020 with HDR transfer remains supported");
+    assert_eq!(r.len(), 4);
+    assert_eq!(g.len(), 4);
+    assert_eq!(b.len(), 4);
+    assert!(r[3] > r[0] && g[3] > g[0] && b[3] > b[0]);
 }
 
 // ---------------------------------------------------------------------------
@@ -752,10 +922,10 @@ impl Server {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-            .to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server accepts a connection");
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts a connection");
         stream
             .set_read_timeout(Some(Duration::from_secs(60)))
             .expect("the read timeout is set");
@@ -769,7 +939,9 @@ impl Server {
         )
         .expect("the request is written");
         let mut response = String::new();
-        stream.read_to_string(&mut response).expect("the response is read");
+        stream
+            .read_to_string(&mut response)
+            .expect("the response is read");
         let (_, json_body) = response
             .split_once("\r\n\r\n")
             .unwrap_or_else(|| panic!("the server sent no HTTP separator: {response}"));
@@ -779,7 +951,10 @@ impl Server {
 
     fn tool_call(&self, tool: &str, input: Value) -> Value {
         let result = self
-            .rpc("tools/call", json!({"name": tool, "arguments": {"input": input}}))
+            .rpc(
+                "tools/call",
+                json!({"name": tool, "arguments": {"input": input}}),
+            )
             .get("result")
             .cloned()
             .expect("a tool result");
@@ -855,11 +1030,7 @@ fn the_cli_draws_the_page_and_writes_its_pixmap() {
     });
     let run = run_cli(
         &home,
-        &[
-            "--web-page",
-            "render",
-            &action_request.to_string(),
-        ],
+        &["--web-page", "render", &action_request.to_string()],
     );
     assert!(
         run.status.success(),
@@ -871,13 +1042,15 @@ fn the_cli_draws_the_page_and_writes_its_pixmap() {
     assert_eq!(action["action"], "render");
     assert_eq!(action["width"], 64);
     let action_pixmap = std::fs::read(&action_output).expect("the action pixmap");
-    assert_eq!(action_pixmap, cli_pixmap, "the action form draws the same page");
+    assert_eq!(
+        action_pixmap, cli_pixmap,
+        "the action form draws the same page"
+    );
 
     // The status action needs no document.
     let run = run_cli(&home, &["--web-page", "{\"action\":\"status\"}"]);
     assert!(run.status.success());
-    let status: Value =
-        serde_json::from_slice(&run.stdout).expect("the status answers with JSON");
+    let status: Value = serde_json::from_slice(&run.stdout).expect("the status answers with JSON");
     assert_eq!(status["format"], DOCUMENT_FORMAT);
 }
 
@@ -896,7 +1069,10 @@ fn the_cli_refuses_invalid_input_with_a_nonzero_exit() {
     // A field the operation does not carry.
     let run = run_cli(
         &home,
-        &["--web-page", "{\"action\":\"render\",\"url\":\"x\",\"nonsense\":1}"],
+        &[
+            "--web-page",
+            "{\"action\":\"render\",\"url\":\"x\",\"nonsense\":1}",
+        ],
     );
     assert_eq!(run.status.code(), Some(1), "an unknown field fails");
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -914,7 +1090,10 @@ fn the_cli_refuses_invalid_input_with_a_nonzero_exit() {
     // A document that is not there.
     let run = run_cli(
         &home,
-        &["--web-page", "{\"action\":\"render\",\"url\":\"/nowhere/x.html\"}"],
+        &[
+            "--web-page",
+            "{\"action\":\"render\",\"url\":\"/nowhere/x.html\"}",
+        ],
     );
     assert_eq!(run.status.code(), Some(1), "a missing document fails");
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -929,11 +1108,8 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
     std::fs::create_dir_all(&home).expect("the home is created");
     // The settings file carries the MCP switch on its tenth line, exactly as
     // the saved settings of a running studio do.
-    std::fs::write(
-        home.join("settings"),
-        "\n\n\n\n\n\n\n\n\ntrue\n",
-    )
-    .expect("the settings file is written");
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n")
+        .expect("the settings file is written");
     let url = page.to_str().expect("the path is text");
 
     let port = pick_port();
@@ -946,6 +1122,10 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
         .iter()
         .find(|tool| tool["name"] == "web_page")
         .expect("the web page source is a served tool");
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "color_scopes"),
+        "the existing colour-scopes tool remains served"
+    );
     assert!(
         tool["description"]
             .as_str()
@@ -1003,10 +1183,16 @@ fn the_served_surface_draws_the_same_page_as_the_cli() {
         serde_json::from_slice(&run.stdout).expect("the command line answers with JSON");
     let mut served_compared = Value::Object(served.clone());
     served_compared["written"] = cli["written"].clone();
-    assert_eq!(served_compared, cli, "the served and command line reports agree");
+    assert_eq!(
+        served_compared, cli,
+        "the served and command line reports agree"
+    );
     let rpc_pixmap = std::fs::read(&rpc_output).expect("the served pixmap");
     let cli_pixmap = std::fs::read(&cli_output).expect("the command line pixmap");
-    assert_eq!(rpc_pixmap, cli_pixmap, "the served and command line pixmaps agree");
+    assert_eq!(
+        rpc_pixmap, cli_pixmap,
+        "the served and command line pixmaps agree"
+    );
 
     drop(server);
 }

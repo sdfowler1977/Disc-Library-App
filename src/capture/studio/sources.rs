@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    mpsc::{self, Receiver},
+    mpsc::{self, Receiver, TryRecvError},
     Arc,
 };
 use std::thread;
@@ -389,41 +389,51 @@ pub struct WebPageFrameSource {
     clock: Arc<AtomicU64>,
     picture: Frame,
     rendered_at: Instant,
+    pending: Option<Receiver<R<(Frame, Option<Vec<i16>>)>>>,
+    renderer: Arc<dyn Fn(&WebPageRequest, u64, bool) -> R<(Frame, Option<Vec<i16>>)> + Send + Sync>,
     audio: Option<Vec<i16>>,
+    audio_origin: u64,
     audio_at: u64,
 }
 
 impl WebPageFrameSource {
     /// Draw the page the request names and take up the frame source.
     pub fn open(request: WebPageRequest, clock: Arc<AtomicU64>) -> R<Self> {
-        let page = crate::web_page::render(&request)?;
-        let picture = Frame::from_bgra(
-            request.width,
-            request.height,
-            clock.load(Ordering::Relaxed),
-            page.bgra,
-        )?;
-        let audio = page.audio.as_ref().map(stereo_48k_pcm);
+        Self::open_with_renderer(request, clock, Arc::new(|request, pts, refresh| {
+            let page = crate::web_page::render(request)?;
+            if refresh && (page.document.pictures.iter().any(|picture| !picture.decoded)
+                || page.document.media.iter().any(|media| !media.decoded)
+                || page.warnings.iter().any(|warning| warning.contains("stylesheet") && warning.contains("not read"))) {
+                return Err("web page refresh has an unreadable resource".into());
+            }
+            let picture = Frame::from_bgra(page.width, page.height, pts, page.bgra)?;
+            Ok((picture, page.audio.as_ref().map(stereo_48k_pcm)))
+        }))
+    }
+
+    fn open_with_renderer(
+        request: WebPageRequest,
+        clock: Arc<AtomicU64>,
+        renderer: Arc<dyn Fn(&WebPageRequest, u64, bool) -> R<(Frame, Option<Vec<i16>>)> + Send + Sync>,
+    ) -> R<Self> {
+        // Initial open must still surface a bad URL or invalid document to the caller.
+        let initial_pts = clock.load(Ordering::Relaxed);
+        let (picture, audio) = renderer(&request, initial_pts, false)?;
         Ok(Self {
             request,
             clock,
             picture,
             rendered_at: Instant::now(),
+            pending: None,
+            renderer,
             audio,
-            audio_at: 0,
+            audio_origin: initial_pts,
+            audio_at: initial_pts,
         })
     }
 
-    fn rerender(&mut self) -> R<()> {
-        let page = crate::web_page::render(&self.request)?;
-        self.picture = Frame::from_bgra(
-            self.request.width,
-            self.request.height,
-            self.clock.load(Ordering::Relaxed),
-            page.bgra,
-        )?;
-        self.rendered_at = Instant::now();
-        let next = page.audio.as_ref().map(stereo_48k_pcm);
+    fn accept_refresh(&mut self, picture: Frame, next: Option<Vec<i16>>) {
+        self.picture = picture;
         let restart = match (&self.audio, &next) {
             (Some(old), Some(new)) => old != new,
             (None, Some(_)) => true,
@@ -431,34 +441,68 @@ impl WebPageFrameSource {
         };
         self.audio = next;
         if restart {
-            self.audio_at = 0;
+            self.audio_origin = self.clock.load(Ordering::Relaxed);
+            self.audio_at = self.audio_origin;
         }
-        Ok(())
+    }
+
+    fn poll_refresh(&mut self, now: Instant) {
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Ok(Ok((picture, audio))) => {
+                    self.accept_refresh(picture, audio);
+                    self.pending = None;
+                    self.rendered_at = now;
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                    // A transient fetch or decode failure is local to this source.
+                    self.pending = None;
+                    self.rendered_at = now;
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+        if self.request.refresh_ms == 0 || self.pending.is_some()
+            || now.saturating_duration_since(self.rendered_at)
+                < Duration::from_millis(self.request.refresh_ms)
+        {
+            return;
+        }
+        let request = self.request.clone();
+        let renderer = self.renderer.clone();
+        let pts = self.clock.load(Ordering::Relaxed);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        if thread::Builder::new().name("web-page-refresh".into()).spawn(move || {
+            let _ = sender.send(renderer(&request, pts, true));
+        }).is_ok() {
+            self.pending = Some(receiver);
+            self.rendered_at = now;
+        } else {
+            self.rendered_at = now;
+        }
     }
 }
 
 impl FrameSource for WebPageFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         let pts = self.clock.load(Ordering::Relaxed);
-        if self.request.refresh_ms > 0
-            && self.rendered_at.elapsed().as_millis() >= self.request.refresh_ms as u128
-        {
-            self.rerender()?;
-        }
+        self.poll_refresh(Instant::now());
         let mut frame = self.picture.clone();
         frame.pts_ms = pts;
         Ok(Some(frame))
     }
 
     fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
-        let Some(audio) = self.audio.clone() else {
+        let Some(audio) = self.audio.as_ref() else {
             return Ok(None);
         };
         if audio.is_empty() || pts_ms <= self.audio_at {
             return Ok(None);
         }
-        let start = ((self.audio_at * 48) / 1000 * 2).min(audio.len() as u64) as usize;
-        let end = ((pts_ms * 48) / 1000 * 2).min(audio.len() as u64) as usize;
+        let start = self.audio_at.saturating_sub(self.audio_origin)
+            .saturating_mul(96).min(audio.len() as u64) as usize;
+        let end = pts_ms.saturating_sub(self.audio_origin)
+            .saturating_mul(96).min(audio.len() as u64) as usize;
         self.audio_at = pts_ms;
         Ok(Some(super::super::analysis::AudioChunk {
             sample_rate: 48_000,
@@ -736,6 +780,100 @@ pub fn sdi_inventory() -> Vec<SdiDevice> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn page_source(refresh_ms: u64) -> WebPageFrameSource {
+        let request = WebPageRequest {
+            width: 2,
+            height: 2,
+            refresh_ms,
+            ..WebPageRequest::default()
+        };
+        WebPageFrameSource::open_with_renderer(
+            request,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(|_, _, _| Ok((Frame::solid([1, 2, 3, 255], 2, 2, 0), None))),
+        ).unwrap()
+    }
+
+    #[test]
+    fn web_page_blocked_refresh_keeps_frame_and_one_worker() {
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let calls = Arc::new(AtomicU64::new(0));
+        let worker_calls = calls.clone();
+        let mut source = WebPageFrameSource::open_with_renderer(
+            WebPageRequest { width: 2, height: 2, refresh_ms: 1, ..WebPageRequest::default() },
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(move |_, _, _| {
+                if worker_calls.fetch_add(1, Ordering::Relaxed) > 0 {
+                    entered_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                }
+                Ok((Frame::solid([1, 2, 3, 255], 2, 2, 0), None))
+            }),
+        ).unwrap();
+        let due = source.rendered_at + Duration::from_millis(1);
+        source.poll_refresh(due);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 0..3 {
+            assert_eq!(source.read_frame().unwrap().unwrap().pixel(0, 0), [1, 2, 3, 255]);
+            source.poll_refresh(due + Duration::from_secs(3600));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        release_tx.send(()).unwrap();
+        // Completion is communicated by the worker's existing channel, not a timer.
+        let result = source.pending.take().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn web_page_refresh_error_then_recovery_and_disabled_refresh() {
+        let mut source = page_source(100_000);
+        let base = source.rendered_at;
+        let (tx, rx) = mpsc::sync_channel(1);
+        source.pending = Some(rx);
+        tx.send(Err("temporary fetch error".into())).unwrap();
+        source.poll_refresh(base);
+        assert_eq!(source.read_frame().unwrap().unwrap().pixel(0, 0), [1, 2, 3, 255]);
+        assert!(source.pending.is_none());
+        let (tx, rx) = mpsc::sync_channel(1);
+        source.pending = Some(rx);
+        tx.send(Ok((Frame::solid([4, 5, 6, 255], 2, 2, 0), None))).unwrap();
+        source.poll_refresh(base);
+        assert_eq!(source.read_frame().unwrap().unwrap().pixel(0, 0), [4, 5, 6, 255]);
+
+        source.audio = Some((0..192).collect());
+        let first = source.take_audio(1).unwrap().unwrap();
+        assert_eq!(first.samples.len(), 96);
+        assert_eq!(first.samples[0], 0);
+        let second = source.take_audio(2).unwrap().unwrap();
+        assert_eq!(second.samples.len(), 96);
+        assert_eq!(second.samples[0], 96);
+
+        source.clock.store(10_000, Ordering::Relaxed);
+        source.accept_refresh(Frame::solid([7, 8, 9, 255], 2, 2, 0), Some((200..392).collect()));
+        let restarted = source.take_audio(10_001).unwrap().unwrap();
+        assert_eq!(restarted.samples.len(), 96);
+        assert_eq!(restarted.samples[0], 200);
+
+        let mut disabled = page_source(0);
+        disabled.poll_refresh(disabled.rendered_at + Duration::from_secs(86_400));
+        assert!(disabled.pending.is_none());
+        let mut large = page_source(u64::MAX);
+        large.poll_refresh(large.rendered_at + Duration::from_secs(86_400));
+        assert!(large.pending.is_none());
+    }
+
+    #[test]
+    fn web_page_initial_open_error_is_reported() {
+        let result = WebPageFrameSource::open_with_renderer(
+            WebPageRequest::default(),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(|_, _, _| Err("bad document".into())),
+        );
+        assert!(matches!(result, Err(message) if message == "bad document"));
+    }
 
     #[test]
     fn source_kind_names_round_trip() {

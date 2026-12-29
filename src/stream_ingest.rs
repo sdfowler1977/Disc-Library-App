@@ -6890,3 +6890,156 @@ http://127.0.0.1:18080/jazz.mp3\n";
         let _ = fs::remove_dir_all(&out_on);
     }
 }
+
+// Browser-source requests have a narrower network policy than stream capture.
+// Resolve once per hop and connect only to the validated address to avoid DNS rebinding.
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_private() || v.is_loopback() || v.is_link_local() || v.is_multicast()
+                || v.is_broadcast() || v.is_unspecified() || o[0] == 0 || o[0] >= 224
+                || o[0] == 10 || o[0] == 127 || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 169 && o[1] == 254) || (o[0] == 168 && o[1] == 63 && o[2] == 129 && o[3] == 16)
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && (o[1] == 0 || o[1] == 168))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113))
+        }
+        std::net::IpAddr::V6(v) => {
+            if let Some(mapped) = v.to_ipv4_mapped() { return public_ip(mapped.into()); }
+            let segments = v.segments();
+            // Global unicast only; exclude documentation range and IPv4 translation.
+            (segments[0] & 0xe000) == 0x2000 && !(segments[0] == 0x2001 && segments[1] == 0xdb8)
+                && segments[0] != 0x2002 && !(segments[0] == 0x2001 && segments[1] == 0)
+        }
+    }
+}
+
+fn validate_public_url(url: &str) -> R<(ParsedUrl, std::net::SocketAddr)> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') { return Err("Invalid web URL control or separator".into()); }
+    let parsed = ParsedUrl::parse(url)?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https") { return Err("Web URL must use HTTP or HTTPS".into()); }
+    let authority = url.split_once("://").unwrap().1.split('/').next().unwrap_or("");
+    if authority.chars().any(|c| matches!(c, '@' | '?' | '#')) || parsed.host.is_empty() || parsed.host.contains('%') {
+        return Err("Invalid web URL authority".into());
+    }
+    let host = parsed.host.trim_start_matches('[').trim_end_matches(']');
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':')) {
+        return Err("Invalid web URL hostname".into());
+    }
+    let addrs: Vec<_> = (host, parsed.port).to_socket_addrs()
+        .map_err(|e| format!("Resolve web host: {e}"))?.collect();
+    if addrs.is_empty() || addrs.iter().any(|addr| !public_ip(addr.ip())) {
+        return Err("Web host resolves to a non-public address".into());
+    }
+    Ok((parsed, addrs[0]))
+}
+
+fn read_web_reply<S: Read + Write>(mut stream: S, parsed: &ParsedUrl, timeout: Duration) -> R<(u16, Vec<(String, String)>, Vec<u8>)> {
+    let request = format!("GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n", parsed.path, parsed.host, parsed.port);
+    stream.write_all(request.as_bytes()).map_err(|e| format!("Web write: {e}"))?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let _ = timeout;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > 64 * 1024 * 1024 + 65_536 { return Err("Web response exceeded size limit".into()); }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            Err(e) => return Err(format!("Web read: {e}")),
+        }
+    }
+    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("Web response missing headers")?;
+    let header = std::str::from_utf8(&raw[..sep]).map_err(|_| "Invalid web response headers")?;
+    let mut lines = header.split("\r\n");
+    let status = lines.next().ok_or("Missing web status")?;
+    let code = status.split_whitespace().nth(1).and_then(|s| s.parse().ok()).ok_or("Invalid web status")?;
+    let mut headers = Vec::new();
+    for line in lines {
+        let (key, value) = line.split_once(':').ok_or("Invalid web header")?;
+        headers.push((key.trim().to_string(), value.trim().to_string()));
+    }
+    let body = &raw[sep + 4..];
+    if let Some((_, size)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
+        let size: usize = size.parse().map_err(|_| "Invalid web content length")?;
+        if body.len() != size { return Err("Incomplete web response body".into()); }
+    }
+    let chunked = headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked"));
+    let body = if chunked { decode_web_chunked(body)? } else { body.to_vec() };
+    Ok((code, headers, body))
+}
+
+fn decode_web_chunked(raw: &[u8]) -> R<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let end = raw[pos..].windows(2).position(|w| w == b"\r\n").ok_or("Incomplete chunk header")? + pos;
+        let size_text = std::str::from_utf8(&raw[pos..end]).map_err(|_| "Invalid chunk header")?
+            .split(';').next().unwrap_or("");
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| "Invalid chunk size")?;
+        pos = end + 2;
+        if size == 0 { return Ok(out); }
+        let data_end = pos.checked_add(size).ok_or("Chunk size overflow")?;
+        if raw.get(data_end..data_end + 2) != Some(b"\r\n") { return Err("Incomplete chunk body".into()); }
+        out.extend_from_slice(&raw[pos..data_end]);
+        pos = data_end + 2;
+    }
+}
+
+/// Public-address-only fetch for untrusted web documents and references.
+pub fn fetch_public_web_url(url: &str, timeout: Duration) -> R<Vec<u8>> {
+    let mut current = url.to_owned();
+    for _ in 0..6 {
+        let (parsed, addr) = validate_public_url(&current)?;
+        let response = if parsed.scheme == "https" {
+            let host = parsed.host.trim_start_matches('[').trim_end_matches(']');
+            let stream = disc_os_ffi::tls_http::TlsStream::connect_addr(host, addr, timeout, false)?;
+            read_web_reply(stream, &parsed, timeout)?
+        } else {
+            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("Web connect: {e}"))?;
+            stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+            stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+            read_web_reply(stream, &parsed, timeout)?
+        };
+        let (code, headers, body) = response;
+        if matches!(code, 301 | 302 | 303 | 307 | 308) {
+            let location = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                .map(|(_, v)| v.as_str()).ok_or("Redirect missing location")?;
+            if location.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\') { return Err("Invalid redirect URL".into()); }
+            let prefix = location.split('/').next().unwrap_or("").to_ascii_lowercase();
+            if prefix.contains(':') && prefix != "http:" && prefix != "https:" {
+                return Err("Redirect must use HTTP or HTTPS".into());
+            }
+            current = resolve_url(&current, location)?;
+            continue;
+        }
+        if !(200..300).contains(&code) { return Err(format!("HTTP {code} fetching {current}")); }
+        return Ok(body);
+    }
+    Err("Too many web redirects".into())
+}
+
+#[cfg(test)]
+mod web_resource_tests {
+    use super::*;
+    #[test]
+    fn reject_private_and_mapped_addresses() {
+        for ip in ["127.0.0.1", "10.1.2.3", "169.254.169.254", "168.63.129.16", "100.64.0.1", "192.168.0.1", "::1", "::ffff:127.0.0.1", "fe80::1", "2002:c0a8:101::1", "2001::1"] {
+            assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_ip("8.8.8.8".parse().unwrap()));
+        assert!(public_ip("192.1.2.3".parse().unwrap()));
+        assert!(validate_public_url("http://127.0.0.1/").is_err());
+        assert!(validate_public_url("http://[::ffff:127.0.0.1]/").is_err());
+    }
+    #[test]
+    fn reject_authority_and_request_injection() {
+        for url in ["http://127.0.0.1@public.example/", "http://public.example/\r\nHost: 127.0.0.1", "http://[fe80::1%25eth0]/"] {
+            assert!(validate_public_url(url).is_err());
+        }
+    }
+}

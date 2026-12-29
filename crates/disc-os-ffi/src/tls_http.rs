@@ -10,6 +10,7 @@
 //! answer timeout and the answer size the caller supplies.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 /// One encrypted request.
@@ -127,6 +128,33 @@ impl TlsStream {
         }
     }
 
+    /// Connect to a caller-selected address without resolving `host`. The
+    /// original host remains the TLS server name and certificate identity.
+    pub fn connect_addr(
+        host: &str,
+        addr: SocketAddr,
+        timeout: Duration,
+        low_latency: bool,
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                inner: win_schannel::SchannelStream::connect_addr(host, addr, timeout, low_latency)?,
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                inner: system_tls::LinuxTlsStream::connect_addr(host, addr, timeout, low_latency)?,
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (host, addr, timeout, low_latency);
+            Err("Native TLS stream is not available in this build".into())
+        }
+    }
+
     /// Gracefully send a TLS close_notify and shut down the send half of the
     /// underlying TCP connection.
     pub fn shutdown(&mut self) {
@@ -186,7 +214,7 @@ impl std::io::Write for TlsStream {
 mod win_schannel {
     use std::ffi::c_void;
     use std::io::{self, Read, Write};
-    use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+    use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
     use std::ptr;
     use std::time::Duration;
 
@@ -379,8 +407,18 @@ mod win_schannel {
                 .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
                 .next()
                 .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
+            Self::connect_addr(host, addr, timeout, low_latency)
+        }
+
+        pub(super) fn connect_addr(
+            host: &str,
+            addr: SocketAddr,
+            timeout: Duration,
+            low_latency: bool,
+        ) -> Result<Self, String> {
+            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
             let socket = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                .map_err(|e| format!("Could not reach {host} at {addr}: {e}"))?;
             let _ = socket.set_nodelay(low_latency);
             socket
                 .set_read_timeout(Some(timeout))
@@ -1793,8 +1831,18 @@ mod system_tls {
                 .map_err(|e| format!("Could not resolve {host}:{port}: {e}"))?
                 .next()
                 .ok_or_else(|| format!("The TLS endpoint {host}:{port} resolved to nothing"))?;
+            Self::connect_addr(host, addr, timeout, low_latency)
+        }
+
+        pub(super) fn connect_addr(
+            host: &str,
+            addr: std::net::SocketAddr,
+            timeout: std::time::Duration,
+            low_latency: bool,
+        ) -> Result<Self, String> {
+            let clean_host = host.trim_start_matches('[').trim_end_matches(']');
             let socket = TcpStream::connect_timeout(&addr, timeout)
-                .map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                .map_err(|e| format!("Could not reach {host} at {addr}: {e}"))?;
             let _ = socket.set_nodelay(low_latency);
             socket
                 .set_read_timeout(Some(timeout))
@@ -2191,6 +2239,38 @@ uOQh/4bg+gOCjA4E1MLI9yFJ
                 SSL_free(ssl);
                 SSL_CTX_free(context);
             }
+        }
+
+        #[test]
+        fn selected_address_keeps_the_hostname_as_the_tls_identity() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            for (host, valid) in [("localhost", true), ("wrong.example", false)] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let certificate = fixture.certificate();
+                let key = fixture.key();
+                let peer = thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    let method = unsafe { TLS_server_method() };
+                    let context = unsafe { SSL_CTX_new(method) };
+                    assert!(!context.is_null());
+                    let certificate = CString::new(certificate.to_str().unwrap()).unwrap();
+                    let key = CString::new(key.to_str().unwrap()).unwrap();
+                    assert_eq!(unsafe { SSL_CTX_use_certificate_chain_file(context, certificate.as_ptr()) }, 1);
+                    assert_eq!(unsafe { SSL_CTX_use_PrivateKey_file(context, key.as_ptr(), PEM_FILE) }, 1);
+                    let ssl = unsafe { SSL_new(context) };
+                    assert!(!ssl.is_null());
+                    assert_eq!(unsafe { SSL_set_fd(ssl, stream.as_raw_fd()) }, 1);
+                    let _ = unsafe { SSL_accept(ssl) };
+                    unsafe { SSL_free(ssl); SSL_CTX_free(context); }
+                });
+                let result = super::super::TlsStream::connect_addr(host, addr, Duration::from_secs(10), false);
+                assert_eq!(result.is_ok(), valid, "{host}: {:?}", result.err());
+                peer.join().unwrap();
+            }
+            std::env::remove_var("SSL_CERT_FILE");
         }
 
         #[test]
