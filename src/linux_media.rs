@@ -138,9 +138,10 @@ pub fn encode(
 /// Show the first pictures of a source.
 pub fn preview(
     source: &Path,
+    start_ms: u64,
     mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool,
 ) -> R<()> {
-    media_pipeline::preview_stream(source, &mut frame)
+    media_pipeline::preview_stream_from(source, start_ms, &mut frame)
 }
 
 /// Decoded preview audio: PCM sample count, peak level and recent level in dBFS (x10).
