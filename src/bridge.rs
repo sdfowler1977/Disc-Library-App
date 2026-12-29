@@ -8499,6 +8499,38 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "directory": {"type": "string"},
                     "digest": {"type": ["boolean", "null"]}
                 });
+            } else if name == "library_search" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["search", "save", "list_saved", "delete_saved", "index", "reindex"]},
+                    "root": {"type": "string"},
+                    "directory": {"type": "string"},
+                    "digest": {"type": ["boolean", "null"]},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "query": {"type": "string"},
+                    "text": {"type": "string"},
+                    "q": {"type": "string"},
+                    "filters": {"type": "object"},
+                    "format": {"type": "string"},
+                    "year_min": {"type": "integer"},
+                    "year_max": {"type": "integer"},
+                    "resolution": {"type": "string"},
+                    "codec": {"type": "string"},
+                    "audio_language": {"type": "string"},
+                    "subtitle_language": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "collection": {"type": "string"},
+                    "person": {"type": "string"},
+                    "min_duration_seconds": {"type": "integer", "minimum": 0},
+                    "max_duration_seconds": {"type": "integer", "minimum": 0},
+                    "has_duplicate": {"type": "boolean"},
+                    "sort": {"type": ["string", "array", "object"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                    "offset": {"type": "integer", "minimum": 0},
+                    "saved": {"type": "string"},
+                    "name": {"type": "string"}
+                });
             } else if name == "workload_scheduler" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12076,12 +12108,20 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "compute.parallel_encodes" {
+                    crate::overrides::remove_cli_override("parallel_encodes");
+                }
+                if key == "compute.io_chunk_bytes" {
+                    crate::overrides::remove_cli_override("io_chunk_bytes");
+                }
                 if key == "stream.max_fanout_frames" {
                     crate::overrides::remove_cli_override("stream_max_fanout_frames");
                 } else if key == "stream.max_buffer_frames" {
                     crate::overrides::remove_cli_override("stream_max_buffer_frames");
                 }
-                if key.starts_with("memory_budget.") {
+                if key.starts_with("memory_budget.")
+                    || matches!(key, "compute.parallel_encodes" | "compute.io_chunk_bytes")
+                {
                     crate::engine_cli::sync_memory_budget_settings()?;
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
@@ -15229,6 +15269,7 @@ mod tests {
     #[test]
     fn replay_save_accounts_snapshot_copy_bytes_and_honors_yolo_uncapped() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let _data = crate::overrides::TestDataDir::new("replay-save-copy-accounting");
         let out = replay_test_dir("copy-accounting");
         let studio = filled_replay_studio();

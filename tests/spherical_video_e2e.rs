@@ -1028,6 +1028,7 @@ fn spherical_budget_refusal_is_local_and_yolo_is_uncapped() {
         return;
     }
     use memory_budget::{apply_shared_config, BudgetConfig, Ceiling, ResourceMode};
+    let _budget_guard = memory_budget::SharedBudgetTestGuard::lock();
     let work = Work::new("budget");
     let source = plain_movie(&work, "input.mp4", 96, 64, 5);
     let output = work.file("movie.mp4");

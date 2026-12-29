@@ -3507,6 +3507,7 @@ mod tests {
         }
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let _restore = BudgetRestore(shared_config());
         let data = crate::overrides::TestDataDir::new("audio-only-mkv-streaming-budget");
 
@@ -3734,6 +3735,7 @@ mod tests {
         use disc_library::memory_budget::shared_ledger;
 
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = disc_library::memory_budget::shared_budget_test_lock();
         let data = crate::overrides::TestDataDir::new("flv-playability-recovery");
 
         let push_tag = |buf: &mut Vec<u8>, kind: u8, timestamp: u32, payload: &[u8]| {

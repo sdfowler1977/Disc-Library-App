@@ -1285,6 +1285,7 @@ mod tests {
 
     #[test]
     fn the_queue_releases_a_frame_once_the_clock_passes_it() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(100));
         assert!(buffer.push(0, 4, "first"));
         assert!(buffer.push(50, 4, "second"));
@@ -1301,6 +1302,7 @@ mod tests {
 
     #[test]
     fn the_queue_refuses_a_frame_that_is_not_newer() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(100));
         assert!(buffer.push(10, 4, "first"));
         assert!(!buffer.push(10, 4, "the same picture again"));
@@ -1310,6 +1312,7 @@ mod tests {
 
     #[test]
     fn the_queue_holds_only_the_frames_inside_the_delay_window() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(100));
         for step in 0..10u64 {
             buffer.push(step * 50, 4, step);
@@ -1322,6 +1325,7 @@ mod tests {
 
     #[test]
     fn a_shorter_delay_releases_the_frames_it_now_covers() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(500));
         buffer.push(0, 4, "first");
         buffer.push(100, 4, "second");
@@ -1336,6 +1340,7 @@ mod tests {
 
     #[test]
     fn a_source_that_outruns_the_compositor_does_not_pile_up() {
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(100));
         for step in 0..6u64 {
             buffer.push(step * 10, 4, step);
@@ -1462,6 +1467,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let _restore = Restore(memory_budget::shared_config());
         let _ = memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Standard,
@@ -1508,6 +1514,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let _restore = Restore(memory_budget::shared_config());
         let _ = memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Standard,
@@ -1543,6 +1550,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let _restore = Restore(memory_budget::shared_config());
         let _ = memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Yolo,
@@ -1584,6 +1592,7 @@ mod tests {
             }
         }
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let _restore = Restore(memory_budget::shared_config());
         let ceiling = 24 * 1024;
         let _ = memory_budget::apply_shared_config(BudgetConfig {
