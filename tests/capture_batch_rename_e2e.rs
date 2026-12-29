@@ -952,3 +952,312 @@ fn the_served_operation_reports_a_scoped_failure() {
     assert!(dir.join(FIRST).is_file());
     assert!(!dir.join("001 - Quiet Town.wav").exists());
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for audit blockers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_parent_traversal_item_is_refused_and_never_renamed_outside_library() {
+    let scratch = Scratch::new("traversal");
+    let data = scratch.data();
+    let dir = library(scratch.path());
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).expect("the nested folder is created");
+    let outside = scratch.path().join("runtime-traversal-outside.wav");
+    write_wav(&outside, &tone(520.0));
+    let outside_before = fs::read(&outside).expect("the outside wave reads");
+
+    for bad_item in [
+        "../runtime-traversal-outside.wav",
+        "..\\runtime-traversal-outside.wav",
+        "sub/../../runtime-traversal-outside.wav",
+        "sub/../01 - Quiet Town.wav",
+    ] {
+        for action in ["preview", "apply"] {
+            let message = cli_err(
+                &data,
+                action,
+                json!({
+                    "library_dir": dir.display().to_string(),
+                    "items": [bad_item],
+                    "name_template": "{sequence:03} - {title}",
+                }),
+            );
+            assert!(
+                message.contains("..") || message.contains("outside the library folder"),
+                "the {action} refusal for {bad_item:?} says why: {message}"
+            );
+        }
+    }
+
+    // Served MCP RPC also refuses traversal without breaking subsequent valid calls.
+    let server = Server::start(&data);
+    let rpc_err = server.call(
+        "capture_batch_rename",
+        json!({
+            "library_dir": dir.display().to_string(),
+            "items": ["../runtime-traversal-outside.wav"],
+            "name_template": "{sequence:03} - {title}",
+            "action": "apply",
+        }),
+    );
+    assert_eq!(
+        rpc_err["isError"],
+        json!(true),
+        "served RPC refuses traversal: {rpc_err}"
+    );
+
+    // The outside file is untouched and no renamed file escaped the library.
+    assert_eq!(
+        fs::read(&outside).expect("the outside wave still reads"),
+        outside_before
+    );
+    assert!(!scratch.path().join("001 - runtime-traversal-outside.wav").exists());
+    assert!(dir.join(FIRST).is_file());
+
+    // Scoped failure isolation: a legitimate call still works on the same server.
+    let status = server.call("capture_batch_rename", json!({ "action": "status" }));
+    assert_ne!(status["isError"], json!(true), "server remains healthy: {status}");
+}
+
+#[test]
+fn a_template_width_above_six_renders_applies_and_undoes_cleanly() {
+    let scratch = Scratch::new("width7");
+    let data = scratch.data();
+    let dir = library(scratch.path());
+    manifest(&dir);
+    let before = fs::read(dir.join(FIRST)).expect("the item reads");
+
+    let preview = cli_ok(
+        &data,
+        "preview",
+        json!({
+            "library_dir": dir.display().to_string(),
+            "items": [FIRST],
+            "name_template": "{sequence:07} - {title}",
+        }),
+    );
+    assert_eq!(preview["ready"], json!(1));
+    assert_eq!(preview["entries"][0]["to"], json!("0000001 - Quiet Town.wav"));
+
+    let applied = cli_ok(
+        &data,
+        "apply",
+        json!({
+            "library_dir": dir.display().to_string(),
+            "items": [FIRST],
+            "name_template": "{sequence:07} - {title}",
+        }),
+    );
+    assert_eq!(applied["applied"], json!(1));
+    assert_eq!(
+        fs::read(dir.join("0000001 - Quiet Town.wav")).expect("the renamed item reads"),
+        before
+    );
+
+    let undone = cli_ok(
+        &data,
+        "undo",
+        json!({ "library_dir": dir.display().to_string() }),
+    );
+    assert_eq!(undone["undone"], json!(true));
+    assert!(dir.join(FIRST).is_file());
+}
+
+#[test]
+fn a_journal_write_failure_rolls_back_files_manifest_catalog_and_queue() {
+    let scratch = Scratch::new("applyrollback");
+    let data = scratch.data();
+    let dir = library(scratch.path());
+    manifest(&dir);
+    let catalog_path = catalog(&data, &dir);
+    let job_path = queued_job(&data, &dir);
+
+    let first_before = fs::read(dir.join(FIRST)).expect("first wave reads");
+    let sidecar_before = fs::read(dir.join("01 - Quiet Town.cue")).expect("sidecar reads");
+    let manifest_before = fs::read(dir.join("capture-manifest.json")).expect("manifest reads");
+    let catalog_before = fs::read(&catalog_path).expect("catalog reads");
+    let job_before = fs::read(&job_path).expect("queued job reads");
+
+    // Block organizer_append_journal_batch by placing a regular file where the
+    // organizer's `libraries` directory must be created.
+    fs::write(data.join("libraries"), b"not-a-directory")
+        .expect("block libraries store creation");
+
+    let message = cli_err(
+        &data,
+        "apply",
+        json!({
+            "library_dir": dir.display().to_string(),
+            "items": [FIRST, SECOND],
+            "name_template": "{sequence:03} - {title}",
+            "catalog_path": catalog_path.display().to_string(),
+        }),
+    );
+    assert!(
+        !message.is_empty(),
+        "apply must report the journal persistence error"
+    );
+
+    // Every file, sidecar, manifest, catalog, and queued job must be fully restored.
+    assert!(dir.join(FIRST).is_file());
+    assert!(dir.join(SECOND).is_file());
+    assert!(dir.join("01 - Quiet Town.cue").is_file());
+    assert!(!dir.join("001 - Quiet Town.wav").exists());
+    assert!(!dir.join("002 - Bright Field.wav").exists());
+    assert!(!dir.join("001 - Quiet Town.cue").exists());
+    assert_eq!(fs::read(dir.join(FIRST)).expect("first wave reads"), first_before);
+    assert_eq!(
+        fs::read(dir.join("01 - Quiet Town.cue")).expect("sidecar reads"),
+        sidecar_before
+    );
+    assert_eq!(
+        fs::read(dir.join("capture-manifest.json")).expect("manifest reads"),
+        manifest_before,
+        "capture manifest must be rolled back when apply fails"
+    );
+    assert_eq!(
+        fs::read(&catalog_path).expect("catalog reads"),
+        catalog_before,
+        "media catalog must be rolled back when apply fails"
+    );
+    assert_eq!(
+        fs::read(&job_path).expect("queued job reads"),
+        job_before,
+        "queued job must be rolled back when apply fails"
+    );
+}
+
+#[test]
+fn an_undo_failure_rolls_back_files_manifests_and_journal() {
+    let scratch = Scratch::new("undorollback");
+    let data = scratch.data();
+    let dir = scratch.path().join("library");
+    let disc1 = dir.join("disc1");
+    let disc2 = dir.join("disc2");
+    fs::create_dir_all(&disc1).expect("disc1 created");
+    fs::create_dir_all(&disc2).expect("disc2 created");
+    write_wav(&disc1.join(FIRST), &tone(220.0));
+    fs::write(disc1.join("01 - Quiet Town.cue"), b"REM TITLE Quiet Town\n")
+        .expect("disc1 sidecar written");
+    write_wav(&disc2.join(SECOND), &tone(330.0));
+
+    let manifest1 = json!({
+        "version": 1,
+        "station": "Nightwave",
+        "segments": [{ "path": FIRST, "title": "Quiet Town", "track_number": 1 }]
+    });
+    let manifest2 = json!({
+        "version": 1,
+        "station": "Nightwave",
+        "segments": [{ "path": SECOND, "title": "Bright Field", "track_number": 2 }]
+    });
+    fs::write(
+        disc1.join("capture-manifest.json"),
+        serde_json::to_vec_pretty(&manifest1).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        disc2.join("capture-manifest.json"),
+        serde_json::to_vec_pretty(&manifest2).unwrap(),
+    )
+    .unwrap();
+
+    let applied = cli_ok(
+        &data,
+        "apply",
+        json!({
+            "library_dir": dir.display().to_string(),
+            "items": [format!("disc1/{FIRST}"), format!("disc2/{SECOND}")],
+            "name_template": "{sequence:03} - {title}",
+        }),
+    );
+    assert_eq!(applied["applied"], json!(2));
+    let journal_path = PathBuf::from(applied["journal_path"].as_str().unwrap());
+
+    let manifest1_post_apply = fs::read(disc1.join("capture-manifest.json")).unwrap();
+    let manifest2_post_apply = fs::read(disc2.join("capture-manifest.json")).unwrap();
+    let journal_post_apply = fs::read(&journal_path).unwrap();
+
+    // Case 1: Undo reverses entries in reverse order (disc2 first, then disc1).
+    // Replacing disc1's manifest with a directory lets disc2's manifest rewrite
+    // succeed and then forces a failure on disc1, verifying that disc2's already-
+    // rewritten manifest and all renamed files are rolled back together.
+    fs::remove_file(disc1.join("capture-manifest.json")).unwrap();
+    fs::create_dir(disc1.join("capture-manifest.json")).unwrap();
+    let err1 = cli_err(
+        &data,
+        "undo",
+        json!({ "library_dir": dir.display().to_string() }),
+    );
+    assert!(
+        err1.contains("Undo rolled back"),
+        "expected rollback message on manifest failure: {err1}"
+    );
+    // Both renamed files, sidecar, manifest 2 (already rewritten before failure),
+    // and the undo journal must remain at post-apply state.
+    assert!(disc1.join("001 - Quiet Town.wav").is_file());
+    assert!(disc1.join("001 - Quiet Town.cue").is_file());
+    assert!(disc2.join("002 - Bright Field.wav").is_file());
+    assert!(!disc1.join(FIRST).exists());
+    assert!(!disc2.join(SECOND).exists());
+    assert_eq!(
+        fs::read(disc2.join("capture-manifest.json")).unwrap(),
+        manifest2_post_apply,
+        "manifest 2 must be rolled back when manifest 1 fails later during undo"
+    );
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        journal_post_apply,
+        "undo journal must remain intact when undo fails"
+    );
+
+    // Restore manifest 1 so manifests succeed, then trigger a failure on catalog save
+    // AFTER the undo journal has been rewritten.
+    fs::remove_dir(disc1.join("capture-manifest.json")).unwrap();
+    fs::write(disc1.join("capture-manifest.json"), &manifest1_post_apply).unwrap();
+
+    let bad_catalog_dir = scratch.path().join("catalog-is-a-dir");
+    fs::create_dir_all(&bad_catalog_dir).unwrap();
+    let err2 = cli_err(
+        &data,
+        "undo",
+        json!({
+            "library_dir": dir.display().to_string(),
+            "catalog_path": bad_catalog_dir.display().to_string(),
+        }),
+    );
+    assert!(
+        err2.contains("Undo rolled back"),
+        "expected rollback message on catalog refresh failure: {err2}"
+    );
+    // Files, both manifests, AND the undo journal must all be restored to post-apply state.
+    assert!(disc1.join("001 - Quiet Town.wav").is_file());
+    assert!(disc1.join("001 - Quiet Town.cue").is_file());
+    assert!(disc2.join("002 - Bright Field.wav").is_file());
+    assert_eq!(
+        fs::read(disc1.join("capture-manifest.json")).unwrap(),
+        manifest1_post_apply
+    );
+    assert_eq!(
+        fs::read(disc2.join("capture-manifest.json")).unwrap(),
+        manifest2_post_apply
+    );
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        journal_post_apply,
+        "undo journal must be restored when later catalog refresh fails"
+    );
+
+    // Once the catalog path is valid again, the undo succeeds cleanly!
+    let undone = cli_ok(
+        &data,
+        "undo",
+        json!({ "library_dir": dir.display().to_string() }),
+    );
+    assert_eq!(undone["undone"], json!(true));
+    assert!(disc1.join(FIRST).is_file());
+    assert!(disc1.join("01 - Quiet Town.cue").is_file());
+    assert!(disc2.join(SECOND).is_file());
+}

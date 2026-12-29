@@ -957,6 +957,7 @@ pub fn organizer_journal_file(dir: &Path) -> PathBuf {
 /// Append one applied batch of renames to the undo journal of a directory.
 /// The batch becomes the one the undo action reverses.
 pub fn organizer_append_journal_batch(dir: &Path, batch: &[V]) -> R<()> {
+    let _guard = organizer_lock(dir)?;
     let store = organizer_store_for(dir);
     fs::create_dir_all(&store).msg()?;
     let mut journal = read_organizer_journal(dir)?;
@@ -1386,14 +1387,31 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
     }
 
     let mut reversed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut saved_files: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut snapshotted: HashSet<PathBuf> = HashSet::new();
     let mut restored_json = Vec::with_capacity(plan_pairs.len());
+    let rollback_undo = |reversed_pairs: &[(PathBuf, PathBuf)],
+                         saved_files: &[(PathBuf, Option<Vec<u8>>)]| {
+        for (path, prior) in saved_files.iter().rev() {
+            match prior {
+                Some(bytes) => {
+                    let _ = fs::write(path, bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        for (src, dst) in reversed_pairs.iter().rev() {
+            let _ = fs::rename(dst, src);
+        }
+    };
+
     // The sidecars move back first: they were renamed after the media, so
     // they are the last thing standing and the first thing to return.
     for (curr_path, orig_path) in plan_companions {
         if let Err(err) = fs::rename(&curr_path, &orig_path).msg() {
-            for (src, dst) in reversed_pairs.iter().rev() {
-                let _ = fs::rename(dst, src);
-            }
+            rollback_undo(&reversed_pairs, &saved_files);
             return Err(format!("Undo rolled back after failure: {err}"));
         }
         restored_json.push(json!({
@@ -1407,9 +1425,7 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
     }
     for (curr_path, orig_path, renamed_name, orig_name) in plan_pairs {
         if let Err(err) = fs::rename(&curr_path, &orig_path).msg() {
-            for (src, dst) in reversed_pairs.iter().rev() {
-                let _ = fs::rename(dst, src);
-            }
+            rollback_undo(&reversed_pairs, &saved_files);
             return Err(format!("Undo rolled back after failure: {err}"));
         }
         restored_json.push(json!({
@@ -1423,38 +1439,82 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
     // The capture manifest names the files it holds, so it has to name the
     // restored names again before the batch leaves the journal.
     for (manifest_path, edit_from, edit_to) in &plan_manifests {
-        let manifest = crate::audials_autotag::manifest::CaptureManifest::read(manifest_path)
-            .map_err(|error| {
-                for (src, dst) in reversed_pairs.iter().rev() {
-                    let _ = fs::rename(dst, src);
+        let manifest = match crate::audials_autotag::manifest::CaptureManifest::read(manifest_path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                rollback_undo(&reversed_pairs, &saved_files);
+                return Err(format!("Undo rolled back after failure: {error}"));
+            }
+        };
+        if !snapshotted.contains(manifest_path) {
+            match fs::read(manifest_path).msg() {
+                Ok(bytes) => {
+                    snapshotted.insert(manifest_path.clone());
+                    saved_files.push((manifest_path.clone(), Some(bytes)));
                 }
-                format!("Undo rolled back after failure: {error}")
-            })?;
+                Err(error) => {
+                    rollback_undo(&reversed_pairs, &saved_files);
+                    return Err(format!("Undo rolled back after failure: {error}"));
+                }
+            }
+        }
         let mut restored = manifest.clone();
         for segment in restored.segments.iter_mut() {
             if segment.path.as_deref() == Some(edit_to.as_str()) {
                 segment.path = Some(edit_from.clone());
             }
         }
-        if crate::audials_autotag::manifest::CaptureManifest::write(manifest_path, &restored).is_err() {
-            for (src, dst) in reversed_pairs.iter().rev() {
-                let _ = fs::rename(dst, src);
-            }
+        if let Err(error) =
+            crate::audials_autotag::manifest::CaptureManifest::write(manifest_path, &restored)
+        {
+            rollback_undo(&reversed_pairs, &saved_files);
             return Err(format!(
-                "Undo rolled back after failure: cannot restore the capture manifest {}",
+                "Undo rolled back after failure: cannot restore the capture manifest {}: {error}",
                 manifest_path.display()
             ));
         }
     }
 
+    let journal_path = organizer_journal_path(dir);
+    let prior_journal = match fs::read(&journal_path).msg() {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            rollback_undo(&reversed_pairs, &saved_files);
+            return Err(format!("Undo rolled back after failure: {error}"));
+        }
+    };
     journal.pop();
-    write_organizer_journal(dir, &journal)?;
+    if let Err(error) = write_organizer_journal(dir, &journal) {
+        rollback_undo(&reversed_pairs, &saved_files);
+        return Err(format!("Undo rolled back after failure: {error}"));
+    }
+    if !snapshotted.contains(&journal_path) {
+        snapshotted.insert(journal_path.clone());
+        saved_files.push((journal_path.clone(), prior_journal));
+    }
 
     let resolved_catalog = catalog_path
         .map(PathBuf::from)
         .or(batch_catalog)
         .unwrap_or_else(configured_catalog_path);
-    let refreshed = organizer_catalog_scan(dir, None, Some(&resolved_catalog), None)?;
+    let prior_catalog = if resolved_catalog.is_file() {
+        fs::read(&resolved_catalog).ok()
+    } else {
+        None
+    };
+    let refreshed = match organizer_catalog_scan(dir, None, Some(&resolved_catalog), None) {
+        Ok(refreshed) => refreshed,
+        Err(error) => {
+            if !snapshotted.contains(&resolved_catalog)
+                && (prior_catalog.is_some() || resolved_catalog.is_file())
+            {
+                snapshotted.insert(resolved_catalog.clone());
+                saved_files.push((resolved_catalog.clone(), prior_catalog));
+            }
+            rollback_undo(&reversed_pairs, &saved_files);
+            return Err(format!("Undo rolled back after failure: {error}"));
+        }
+    };
     Ok(json!({
         "directory": dir.display().to_string(),
         "undone": true,
