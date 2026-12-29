@@ -5432,7 +5432,7 @@ impl SoftwareAv1Decoder {
     /// Open from an already-parsed [`Av1DecodeSequence`] using the active
     /// runtime `MemoryPolicy` (Standard / Performance / uncapped YOLO).
     pub fn from_sequence(seq: Av1DecodeSequence) -> Result<Self, String> {
-        let shared = disc_library::memory_budget::shared_config()
+        let shared = disc_library::memory_budget::effective_config()
             .to_policy(disc_library::memory_budget::measure_cached());
         let policy = match shared.mode {
             disc_library::memory_budget::ResourceMode::Standard => super::types::MemoryPolicy::Standard,
