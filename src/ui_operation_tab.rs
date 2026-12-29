@@ -34919,7 +34919,18 @@ mod operation_tests {
         }
 
         // Verify VarDCT, progressive, runtime-configurable max_icc_profile_bytes,
-        // and accelerator controls wire end to end through the GUI.
+        // read_cache_frames, and accelerator controls wire end to end through the GUI.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:field:read_cache_frames"),
+            "the JPEG XL sequence export panel exposes read_cache_frames on page 3"
+        );
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
         let vardct_output = escaped_parent.join("out-vardct");
         app.operation.field_mut("output").unwrap().clear();
         app.action("op:field:output").unwrap();
@@ -34933,12 +34944,15 @@ mod operation_tests {
         app.input("90");
         app.action("op:field:max_icc_profile_bytes").unwrap();
         app.input("0");
+        app.action("op:field:read_cache_frames").unwrap();
+        app.input("6");
         app.action("op:choice:accelerator:simd").unwrap();
         let vardct_payload = app.operation.payload().unwrap();
         let vardct_json: serde_json::Value = serde_json::from_str(&vardct_payload).unwrap();
         assert_eq!(vardct_json["encoding_mode"], serde_json::json!("vardct"));
         assert_eq!(vardct_json["progressive"], serde_json::json!(true));
         assert_eq!(vardct_json["max_icc_profile_bytes"], serde_json::json!(0));
+        assert_eq!(vardct_json["read_cache_frames"], serde_json::json!(6));
         assert_eq!(vardct_json["accelerator"], serde_json::json!("simd"));
         let vardct_receipt =
             crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &vardct_payload)
@@ -34946,6 +34960,18 @@ mod operation_tests {
         assert_eq!(vardct_receipt["encoding_mode"], "vardct");
         assert_eq!(vardct_receipt["progressive"], true);
         assert_eq!(vardct_receipt["passes"], 3);
+        assert_eq!(vardct_receipt["read_cache_frames"], 6);
+        assert_eq!(vardct_receipt["requested_read_cache_frames"], 6);
+        let rc_bytes = vardct_receipt["reader_cache_memory_bytes"]
+            .as_u64()
+            .expect("reader_cache_memory_bytes reported");
+        let ret_bytes = vardct_receipt["returned_frame_memory_bytes"]
+            .as_u64()
+            .expect("returned_frame_memory_bytes reported");
+        let pw_bytes = vardct_receipt["per_worker_memory_bytes"]
+            .as_u64()
+            .expect("per_worker_memory_bytes reported");
+        assert!(rc_bytes > 0 && ret_bytes > 0 && pw_bytes > rc_bytes + ret_bytes);
         assert_eq!(vardct_receipt["icc_limit_uncapped"], true);
         assert_eq!(vardct_receipt["memory_admitted"], true);
         assert_eq!(vardct_receipt["frame_count"], 4);

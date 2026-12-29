@@ -71,6 +71,44 @@ const ICC_CMD_INSERT: u8 = 1;
 /// `max_icc_profile_bytes` (`0` = uncapped) and automatically uncapped in YOLO mode.
 pub const DEFAULT_MAX_ICC_PROFILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Minimum decoded frame cache capacity per `PrecisionVideoReader` (the reader
+/// retains at least 2 slots for lookback decoding).
+pub const MIN_READ_CACHE_FRAMES: usize = 2;
+
+/// Default per-reader frame cache capacity in Standard mode when
+/// `read_cache_frames` is `0` (automatic).
+pub const DEFAULT_STANDARD_READ_CACHE_FRAMES: usize = 4;
+
+/// Default per-reader frame cache capacity in Performance mode when
+/// `read_cache_frames` is `0` (automatic).
+pub const DEFAULT_PERFORMANCE_READ_CACHE_FRAMES: usize = 16;
+
+/// Minimum automatic per-reader frame cache capacity in YOLO mode; sources with
+/// more frames scale to the full clip without an artificial software cache cap.
+pub const DEFAULT_YOLO_MIN_READ_CACHE_FRAMES: usize = 32;
+
+/// Resolves the per-reader frame cache capacity from the requested setting,
+/// active memory policy, and clip frame count.
+///
+/// Positive explicit values are honored (floored at `MIN_READ_CACHE_FRAMES` to
+/// match `PrecisionVideoReader`). Zero selects automatically from the active
+/// Standard, Performance, or YOLO resource mode.
+pub fn resolve_read_cache_frames(
+    requested: usize,
+    policy: MemoryPolicy,
+    frame_count: usize,
+) -> usize {
+    if requested > 0 {
+        requested.max(MIN_READ_CACHE_FRAMES)
+    } else {
+        match policy {
+            MemoryPolicy::Standard => DEFAULT_STANDARD_READ_CACHE_FRAMES,
+            MemoryPolicy::Performance => DEFAULT_PERFORMANCE_READ_CACHE_FRAMES,
+            MemoryPolicy::Yolo => frame_count.max(DEFAULT_YOLO_MIN_READ_CACHE_FRAMES),
+        }
+    }
+}
+
 /// Default VarDCT quality when `encoding_mode = "vardct"` is requested without an explicit quality.
 pub const DEFAULT_VARDCT_QUALITY: u32 = 90;
 
@@ -4584,6 +4622,8 @@ pub struct SequenceOptions {
     pub passes: u32,
     /// Requested CPU worker count (`0` = automatic multicore default; explicit values honored without clamping).
     pub workers: usize,
+    /// Decoded frame cache capacity per video reader (`0` = automatic for active resource mode; positive values floor at 2).
+    pub read_cache_frames: usize,
     /// Whether existing output files may be replaced (`false` by default; refuses before writing).
     pub overwrite: bool,
     /// Lift software worker, memory, and ICC ceilings for this export.
@@ -4627,9 +4667,12 @@ pub struct SequenceReport {
     effective_progressive: bool,
     effective_passes: u32,
     workers: usize,
+    read_cache_frames: usize,
     yolo: bool,
     memory_mode: String,
     resident_ceiling_bytes: u64,
+    reader_cache_memory_bytes: u64,
+    returned_frame_memory_bytes: u64,
     per_worker_memory_bytes: u64,
     admitted_memory_bytes: u64,
     icc_limit_uncapped: bool,
@@ -4710,6 +4753,11 @@ impl SequenceReport {
         map.insert("hdr".into(), json!(is_hdr));
         map.insert("workers".into(), json!(self.workers));
         map.insert("requested_workers".into(), json!(self.options.workers));
+        map.insert("read_cache_frames".into(), json!(self.read_cache_frames));
+        map.insert(
+            "requested_read_cache_frames".into(),
+            json!(self.options.read_cache_frames),
+        );
         map.insert("overwrite".into(), json!(self.options.overwrite));
         map.insert("yolo".into(), json!(self.yolo));
         map.insert("memory_mode".into(), json!(self.memory_mode));
@@ -4717,6 +4765,14 @@ impl SequenceReport {
         map.insert(
             "resident_ceiling_bytes".into(),
             json!(self.resident_ceiling_bytes),
+        );
+        map.insert(
+            "reader_cache_memory_bytes".into(),
+            json!(self.reader_cache_memory_bytes),
+        );
+        map.insert(
+            "returned_frame_memory_bytes".into(),
+            json!(self.returned_frame_memory_bytes),
         );
         map.insert(
             "per_worker_memory_bytes".into(),
@@ -4876,27 +4932,74 @@ fn resolve_export_topology(
     (topology, effective_yolo, mode_label, local_budget)
 }
 
-/// Estimates per-worker resident working set in bytes for encoding one frame.
-fn estimate_per_worker_bytes(
+/// Breakdown of per-worker resident working set in bytes for encoding one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerWorkerMemoryEstimate {
+    /// Bytes for one decoded 16-bit frame (RGB16/RGBA16 or YUV16+alpha).
+    pub single_frame_bytes: u64,
+    /// Bytes retained by one `PrecisionVideoReader`'s frame cache (`read_cache_frames`
+    /// slots or full loaded clip for non-streaming formats) plus decode-group scratch.
+    pub reader_cache_bytes: u64,
+    /// Bytes for the cloned frame returned by `PrecisionVideoReader::load_frame` plus
+    /// simultaneous conversion / deinterleave staging copy buffers.
+    pub returned_frame_copy_bytes: u64,
+    /// Bytes for planar `u32` channels, encoded codestream output, and Modular/VarDCT scratch.
+    pub encoder_working_bytes: u64,
+    /// Total per-worker admitted resident bytes.
+    pub total_bytes: u64,
+}
+
+/// Estimates per-worker resident working set in bytes, accounting for:
+/// - each worker's pooled `PrecisionVideoReader` frame cache (`read_cache_frames`
+///   slots, or the full preloaded clip on non-streaming formats) + GOP decode group,
+/// - the cloned `PrecisionFrame` returned by `load_frame` + simultaneous conversion /
+///   deinterleave copy buffers, and
+/// - planar `u32` buffers, encoded codestream output, and Modular/VarDCT scratch.
+pub fn estimate_per_worker_memory(
     width: usize,
     height: usize,
     channels: usize,
     mode: ResolvedEncodingMode,
     progressive: bool,
-) -> u64 {
+    read_cache_frames: usize,
+    streaming_reader: bool,
+    loaded_reader_bytes: u64,
+    decode_group_bytes: u64,
+) -> PerWorkerMemoryEstimate {
     let pixels = (width as u64).saturating_mul(height as u64);
-    // Decoded RGB16 + alpha frame (`8` bytes/px) + planar `Picture` (`channels * 4`)
-    // + encoded codestream scratch (`channels * 2` bytes/px worst case + 64 KiB header).
-    let base = pixels
-        .saturating_mul(8 + (channels as u64) * 6)
+    let ch = (channels as u64).max(3);
+    // One decoded 16-bit frame: 6 B/px (RGB16/YUV444) or 8 B/px (RGBA16/YUVA444).
+    let single_frame_bytes = pixels.saturating_mul(ch * 2);
+
+    // Reader LRU frame cache: up to `read_cache_frames` decoded frames retained
+    // in each worker's reader, or all loaded frames on non-streaming formats,
+    // plus any codec decode-group scratch (e.g., HEVC GOP packets/pictures).
+    let cached_frames_bytes = (read_cache_frames.max(MIN_READ_CACHE_FRAMES) as u64)
+        .saturating_mul(single_frame_bytes);
+    let reader_cache_bytes = if streaming_reader {
+        cached_frames_bytes
+    } else {
+        loaded_reader_bytes.max(cached_frames_bytes)
+    }
+    .saturating_add(decode_group_bytes);
+
+    // `PrecisionVideoReader::load_frame` clones the decoded frame out of its cache
+    // (+1 frame) and YUV->RGB16 conversion (`to_picture16`) or `build_picture_accel`
+    // staging (`rgb16` + `alpha`) holds a simultaneous copy (+1 frame).
+    let returned_frame_copy_bytes = single_frame_bytes.saturating_mul(2);
+
+    // Planar `Picture` (`channels * 4` B/px) + encoded codestream scratch
+    // (`channels * 2` B/px worst case + 64 KiB header).
+    let planar_and_codestream = pixels
+        .saturating_mul(ch * 6)
         .saturating_add(64 * 1024);
     let mode_extra = match mode {
         ResolvedEncodingMode::Modular => {
             let tile_pixels = width.min(GROUP_DIM) as u64 * height.min(GROUP_DIM) as u64;
-            let tokens = tile_pixels.saturating_mul((channels as u64) * 4);
+            let tokens = tile_pixels.saturating_mul(ch * 4);
             if progressive {
                 // Haar Squeeze intermediate pyramid buffers (`i64` channels + residuals ~ 2x).
-                tokens.saturating_add(tile_pixels.saturating_mul((channels as u64) * 16))
+                tokens.saturating_add(tile_pixels.saturating_mul(ch * 16))
             } else {
                 tokens
             }
@@ -4911,7 +5014,19 @@ fn estimate_per_worker_bytes(
                 .saturating_add(padded_pixels.saturating_mul(24))
         }
     };
-    base.saturating_add(mode_extra).max(4096)
+    let encoder_working_bytes = planar_and_codestream.saturating_add(mode_extra);
+    let total_bytes = reader_cache_bytes
+        .saturating_add(returned_frame_copy_bytes)
+        .saturating_add(encoder_working_bytes)
+        .max(4096);
+
+    PerWorkerMemoryEstimate {
+        single_frame_bytes,
+        reader_cache_bytes,
+        returned_frame_copy_bytes,
+        encoder_working_bytes,
+        total_bytes,
+    }
 }
 
 /// Expands a name pattern into a file name while preserving all UTF-8 Unicode
@@ -5178,6 +5293,7 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
     let passes = passes_u64 as u32;
     let progressive = progressive_flag || passes >= 2;
     let workers = parse_optional_usize(request, "workers")?;
+    let read_cache_frames = parse_optional_usize(request, "read_cache_frames")?;
     let overwrite = parse_optional_bool(request, "overwrite")?;
     let yolo = parse_optional_bool(request, "yolo")?;
     let color_profile = parse_color_profile_name(request)?;
@@ -5219,6 +5335,7 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
         progressive,
         passes,
         workers,
+        read_cache_frames,
         overwrite,
         yolo,
         color_profile,
@@ -5347,14 +5464,28 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         return Err(format!("{OPERATION_NAME}: the frame step must not be zero"));
     }
 
-    let reader = crate::footage::PrecisionVideoReader::open(&options.source, 4)
+    let reader = crate::footage::PrecisionVideoReader::open(&options.source, MIN_READ_CACHE_FRAMES)
         .map_err(|error| format!("{}: {error}", options.source.display()))?;
-    let header = reader.header();
-    let width = header.width;
-    let height = header.height;
-    let frame_count = header.frame_count;
-    let header_bit_depth = header.bit_depth;
-    let source_alpha = header.has_alpha;
+    let (width, height, frame_count, header_bit_depth, source_alpha, streaming_reader, loaded_reader_bytes, decode_group_bytes) = {
+        let header = reader.header();
+        let streaming = reader.is_streaming();
+        let loaded = if streaming {
+            0
+        } else {
+            reader.cache_resident_bytes()
+        };
+        let decode_group = reader.decode_group_bytes()?;
+        (
+            header.width,
+            header.height,
+            header.frame_count,
+            header.bit_depth,
+            header.has_alpha,
+            streaming,
+            loaded,
+            decode_group,
+        )
+    };
     if width == 0 || height == 0 || frame_count == 0 {
         return Err(format!("{}: the source carries no picture", options.source.display()));
     }
@@ -5402,10 +5533,17 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         resolve_export_topology(options, jobs.len());
     let _local_budget_guard = local_budget.map(disc_library::memory_budget::enter_local_config);
 
+    let effective_read_cache_frames = resolve_read_cache_frames(
+        options.read_cache_frames,
+        topology.memory.policy,
+        frame_count,
+    );
+    let reader = reader.with_cache_capacity(effective_read_cache_frames);
+
     let (colour_profile, color_profile_label, color_source, tone_mapping, icc_limit_uncapped) =
         resolve_export_color(
             options,
-            header,
+            reader.header(),
             effective_yolo,
             topology.memory.resident_ceiling_bytes,
         )?;
@@ -5458,15 +5596,26 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         tone_mapping,
     };
 
-    // Estimate resident memory working set: retained ICC + job receipts + per-worker buffers.
+    // Estimate resident memory working set: retained ICC + job receipts + per-worker buffers
+    // (including each reader's frame cache, cloned returned frames, and encoder working set).
     let icc_retained = match &colour_profile {
         ColourProfile::Icc(bytes) => bytes.len() as u64,
         ColourProfile::Enumerated { .. } => 0,
     };
     let retained_bytes = icc_retained
         .saturating_add((jobs.len() as u64).saturating_mul(256));
-    let per_worker_bytes =
-        estimate_per_worker_bytes(width, height, channels, resolved_mode, effective_progressive);
+    let worker_mem = estimate_per_worker_memory(
+        width,
+        height,
+        channels,
+        resolved_mode,
+        effective_progressive,
+        effective_read_cache_frames,
+        streaming_reader,
+        loaded_reader_bytes,
+        decode_group_bytes,
+    );
+    let per_worker_bytes = worker_mem.total_bytes;
 
     // Pre-check R16 resident-memory admission BEFORE creating the output directory
     // so a refused request leaves zero filesystem side effects.
@@ -5513,8 +5662,11 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
             };
             if local_reader.is_none() {
                 local_reader = Some(
-                    crate::footage::PrecisionVideoReader::open(source_path, 4)
-                        .map_err(|error| format!("{}: {error}", source_path.display()))?,
+                    crate::footage::PrecisionVideoReader::open(
+                        source_path,
+                        effective_read_cache_frames,
+                    )
+                    .map_err(|error| format!("{}: {error}", source_path.display()))?,
                 );
             }
             let mut active_reader = local_reader.unwrap();
@@ -5525,21 +5677,23 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
                 let mut guard = reader_pool.lock().unwrap_or_else(|e| e.into_inner());
                 guard.push(active_reader);
             }
-            let frame = frame_result?;
-            let picture = match &frame {
-                crate::footage::PrecisionFrame::Rgb16(picture) => picture.clone(),
-                crate::footage::PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+            let jxl_picture = {
+                let frame = frame_result?;
+                let picture = match frame {
+                    crate::footage::PrecisionFrame::Rgb16(picture) => picture,
+                    crate::footage::PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+                };
+                build_picture_accel(
+                    &picture,
+                    source_alpha,
+                    channels,
+                    bit_depth,
+                    quantisation,
+                    &accel_plan,
+                    &accel_counters,
+                )
             };
-            let picture = build_picture_accel(
-                &picture,
-                source_alpha,
-                channels,
-                bit_depth,
-                quantisation,
-                &accel_plan,
-                &accel_counters,
-            );
-            let encoded = encode_with_accel(&picture, &coding, &accel_plan, &accel_counters)?;
+            let encoded = encode_with_accel(&jxl_picture, &coding, &accel_plan, &accel_counters)?;
             write_frame_bytes(&job.path, &encoded, overwrite)?;
             Ok(WrittenFrame {
                 index: job.index,
@@ -5608,9 +5762,12 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         effective_progressive,
         effective_passes,
         workers: receipt.threads.max(1),
+        read_cache_frames: effective_read_cache_frames,
         yolo: effective_yolo,
         memory_mode: memory_mode.to_owned(),
         resident_ceiling_bytes: admission.resident_ceiling_bytes,
+        reader_cache_memory_bytes: worker_mem.reader_cache_bytes,
+        returned_frame_memory_bytes: worker_mem.returned_frame_copy_bytes,
         per_worker_memory_bytes: admission.per_worker_bytes,
         admitted_memory_bytes: admission.admitted_bytes,
         icc_limit_uncapped,
@@ -7416,5 +7573,130 @@ mod tests {
         assert!(dir_err.contains("not a directory"), "{dir_err}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_cache_frames_parses_resolves_and_is_counted_with_returned_frames_in_admission() {
+        // Default request sets read_cache_frames = 0 (auto for active resource mode).
+        let default_opts = options_from_request(&json!({
+            "source": "in.mov",
+            "output": "out",
+        }))
+        .expect("default request parses");
+        assert_eq!(default_opts.read_cache_frames, 0);
+
+        // Explicit positive integer and numeric string parse cleanly.
+        let explicit = options_from_request(&json!({
+            "source": "in.mov",
+            "output": "out",
+            "read_cache_frames": 12,
+        }))
+        .expect("explicit read_cache_frames parses");
+        assert_eq!(explicit.read_cache_frames, 12);
+
+        let string_num = options_from_request(&json!({
+            "source": "in.mov",
+            "output": "out",
+            "read_cache_frames": "9",
+        }))
+        .expect("string read_cache_frames parses");
+        assert_eq!(string_num.read_cache_frames, 9);
+
+        // Negative or non-integer values are rejected with a scoped error.
+        let neg_err = options_from_request(&json!({
+            "source": "in.mov",
+            "output": "out",
+            "read_cache_frames": -2,
+        }))
+        .expect_err("negative read_cache_frames must fail");
+        assert!(neg_err.contains(OPERATION_NAME) && neg_err.contains("read_cache_frames"));
+
+        let str_err = options_from_request(&json!({
+            "source": "in.mov",
+            "output": "out",
+            "read_cache_frames": "many",
+        }))
+        .expect_err("invalid string read_cache_frames must fail");
+        assert!(str_err.contains(OPERATION_NAME) && str_err.contains("read_cache_frames"));
+
+        // Resource-mode resolution honors explicit values (floored at MIN_READ_CACHE_FRAMES)
+        // and adapts automatic mode across Standard, Performance, and YOLO.
+        assert_eq!(
+            resolve_read_cache_frames(0, MemoryPolicy::Standard, 100),
+            DEFAULT_STANDARD_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            resolve_read_cache_frames(0, MemoryPolicy::Performance, 100),
+            DEFAULT_PERFORMANCE_READ_CACHE_FRAMES
+        );
+        assert_eq!(resolve_read_cache_frames(0, MemoryPolicy::Yolo, 100), 100);
+        assert_eq!(
+            resolve_read_cache_frames(0, MemoryPolicy::Yolo, 4),
+            DEFAULT_YOLO_MIN_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            resolve_read_cache_frames(1, MemoryPolicy::Standard, 100),
+            MIN_READ_CACHE_FRAMES
+        );
+        assert_eq!(resolve_read_cache_frames(10, MemoryPolicy::Standard, 100), 10);
+
+        // Per-worker memory admission explicitly counts both the reader's cached frames
+        // and the cloned returned frame + simultaneous conversion/copy buffer.
+        let w = 3840usize;
+        let h = 2160usize;
+        let ch = 4usize; // 16-bit RGBA = 8 B/px
+        let one_frame = (w as u64) * (h as u64) * 8;
+        let est_2 = estimate_per_worker_memory(
+            w,
+            h,
+            ch,
+            ResolvedEncodingMode::Modular,
+            false,
+            2,
+            true,
+            0,
+            0,
+        );
+        let est_4 = estimate_per_worker_memory(
+            w,
+            h,
+            ch,
+            ResolvedEncodingMode::Modular,
+            false,
+            4,
+            true,
+            0,
+            0,
+        );
+        let est_8 = estimate_per_worker_memory(
+            w,
+            h,
+            ch,
+            ResolvedEncodingMode::Modular,
+            false,
+            8,
+            true,
+            0,
+            0,
+        );
+        assert_eq!(est_4.single_frame_bytes, one_frame);
+        assert_eq!(est_4.reader_cache_bytes, 4 * one_frame);
+        assert_eq!(est_4.returned_frame_copy_bytes, 2 * one_frame);
+        assert_eq!(est_4.total_bytes - est_2.total_bytes, 2 * one_frame);
+        assert_eq!(est_8.total_bytes - est_4.total_bytes, 4 * one_frame);
+        // Non-streaming Loaded reader retains the full clip plus decode group scratch.
+        let est_loaded = estimate_per_worker_memory(
+            w,
+            h,
+            ch,
+            ResolvedEncodingMode::Modular,
+            false,
+            4,
+            false,
+            10 * one_frame,
+            1_048_576,
+        );
+        assert_eq!(est_loaded.reader_cache_bytes, 10 * one_frame + 1_048_576);
+        assert!(est_loaded.total_bytes > est_4.total_bytes);
     }
 }

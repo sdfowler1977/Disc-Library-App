@@ -211,6 +211,11 @@ fn properties(name: &str, props: &mut Value) {
                 "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
             });
             props["workers"] = json!({"type":"integer","minimum":0});
+            props["read_cache_frames"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"
+            });
             props["overwrite"] = json!({
                 "type": "boolean",
                 "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"

@@ -73,6 +73,22 @@ mod footage {
             &self.header
         }
 
+        pub fn is_streaming(&self) -> bool {
+            true
+        }
+
+        pub fn cache_resident_bytes(&self) -> u64 {
+            0
+        }
+
+        pub fn decode_group_bytes(&self) -> Result<u64, String> {
+            Ok(0)
+        }
+
+        pub fn with_cache_capacity(self, _frames: usize) -> Self {
+            self
+        }
+
         pub fn load_frame(&mut self, _display_index: usize) -> Result<PrecisionFrame, String> {
             Err("the end-to-end harness never loads a frame through the stub".to_owned())
         }
@@ -710,6 +726,7 @@ fn the_served_surface_publishes_and_runs_the_operation() {
         "intensity_target",
         "accelerator",
         "workers",
+        "read_cache_frames",
         "overwrite",
         "yolo",
     ] {
@@ -725,6 +742,7 @@ fn the_served_surface_publishes_and_runs_the_operation() {
     assert_eq!(properties["icc_profile"]["type"], json!("string"));
     assert_eq!(properties["intensity_target"]["type"], json!("number"));
     assert_eq!(properties["workers"]["type"], json!("integer"));
+    assert_eq!(properties["read_cache_frames"]["type"], json!("integer"));
     assert_eq!(properties["overwrite"]["type"], json!("boolean"));
     assert_eq!(properties["yolo"]["type"], json!("boolean"));
     assert_eq!(
@@ -883,6 +901,7 @@ fn the_operations_widget_carries_the_jpeg_xl_control_and_a_valid_digest() {
         "intensity_target",
         "accelerator",
         "workers",
+        "read_cache_frames",
         "overwrite",
         "yolo",
     ] {
@@ -3010,4 +3029,229 @@ fn persisted_overwrite_setting_flows_into_cli_and_rpc_while_explicit_request_ove
 
 fn refusal_mentions_overwrite(text: &str) -> bool {
     text.contains("overwrite") && text.contains("frame_0000.jxl")
+}
+
+#[test]
+fn the_cli_settings_and_served_rpc_configure_read_cache_frames_and_account_for_cache_in_admission()
+{
+    let scratch = Scratch::new("read-cache-admission");
+    let root = scratch.path();
+    let data = scratch.data();
+    seed_settings(&data);
+
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let single_frame_bytes = u64::from(WIDTH) * u64::from(HEIGHT) * 8;
+
+    // 1. CLI explicit read_cache_frames (2 vs 10) flows into the reader and
+    //    linearly updates reader_cache_memory_bytes and per_worker_memory_bytes.
+    let out_2 = root.join("out-cache-2");
+    let r2 = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_2.to_string_lossy(),
+            "workers": 1,
+            "read_cache_frames": 2,
+        }),
+    );
+    assert_eq!(r2["frame_count"], json!(FRAMES));
+    assert_eq!(r2["read_cache_frames"], json!(2));
+    assert_eq!(r2["requested_read_cache_frames"], json!(2));
+    let rc2 = r2["reader_cache_memory_bytes"].as_u64().unwrap();
+    assert!(
+        rc2 >= 2 * single_frame_bytes,
+        "reader_cache_memory_bytes ({rc2}) must cover at least 2 cached frames ({})",
+        2 * single_frame_bytes
+    );
+    assert_eq!(r2["returned_frame_memory_bytes"], json!(2 * single_frame_bytes));
+
+    let out_10 = root.join("out-cache-10");
+    let r10 = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_10.to_string_lossy(),
+            "workers": 1,
+            "read_cache_frames": 10,
+        }),
+    );
+    assert_eq!(r10["frame_count"], json!(FRAMES));
+    assert_eq!(r10["read_cache_frames"], json!(10));
+    assert_eq!(r10["requested_read_cache_frames"], json!(10));
+    let rc10 = r10["reader_cache_memory_bytes"].as_u64().unwrap();
+    assert_eq!(
+        rc10 - rc2,
+        8 * single_frame_bytes,
+        "raising read_cache_frames by 8 must add 8 decoded frames to reader_cache_memory_bytes"
+    );
+    let pw2 = r2["per_worker_memory_bytes"].as_u64().unwrap();
+    let pw10 = r10["per_worker_memory_bytes"].as_u64().unwrap();
+    assert_eq!(
+        pw10 - pw2,
+        8 * single_frame_bytes,
+        "raising read_cache_frames by 8 must add 8 decoded frames to per-worker admission"
+    );
+
+    // 2. A tight memory_budget_bytes that admits read_cache_frames=2 refuses a
+    //    larger read_cache_frames cleanly before creating the output directory,
+    //    proving reader cache capacity is genuinely enforced by admission.
+    let tight_budget = pw2 + 4096;
+    let out_fit = root.join("out-fit");
+    let r_fit = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_fit.to_string_lossy(),
+            "workers": 1,
+            "read_cache_frames": 2,
+            "memory_budget_bytes": tight_budget,
+        }),
+    );
+    assert_eq!(r_fit["frame_count"], json!(FRAMES));
+
+    let out_over_cache = root.join("out-over-cache");
+    let over_err = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out_over_cache.to_string_lossy(),
+                "workers": 1,
+                "read_cache_frames": 64,
+                "memory_budget_bytes": tight_budget,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        over_err.contains("resident memory ceiling"),
+        "expected admission refusal for oversized reader cache: {over_err}"
+    );
+    assert!(
+        !out_over_cache.exists(),
+        "refused reader-cache admission must not create output directory"
+    );
+
+    // YOLO lifts the tight ceiling for the same large reader cache.
+    let out_yolo_cache = root.join("out-yolo-cache");
+    let r_yolo = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_yolo_cache.to_string_lossy(),
+            "workers": 1,
+            "read_cache_frames": 64,
+            "memory_budget_bytes": tight_budget,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(r_yolo["frame_count"], json!(FRAMES));
+    assert_eq!(r_yolo["read_cache_frames"], json!(64));
+    assert_eq!(r_yolo["yolo"], json!(true));
+
+    // 3. Invalid negative read_cache_frames is refused cleanly by CLI.
+    let out_bad_cli = root.join("out-bad-cache");
+    let bad_cli_err = cli_fails(
+        &data,
+        &[
+            "--jpeg-xl-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out_bad_cli.to_string_lossy(),
+                "read_cache_frames": -3,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        bad_cli_err.contains("read_cache_frames"),
+        "CLI refusal must name read_cache_frames: {bad_cli_err}"
+    );
+    assert!(!out_bad_cli.exists());
+
+    // 4. Persisted setting `jpeg_xl_sequence_export.read_cache_frames` flows into
+    //    CLI and served RPC, while explicit RPC values override it and invalid
+    //    RPC values remain locally scoped.
+    let set_out = command(
+        &data,
+        &["--settings-set", "jpeg_xl_sequence_export.read_cache_frames=7"],
+    )
+    .output()
+    .expect("settings-set runs");
+    assert!(
+        set_out.status.success(),
+        "settings-set succeeds: {}",
+        combined(&set_out)
+    );
+    let got_setting = cli_ok(
+        &data,
+        &["--settings-get", "jpeg_xl_sequence_export.read_cache_frames"],
+    );
+    assert_eq!(got_setting["value"], json!(7));
+
+    let out_inherited = root.join("out-inherited-cache");
+    let r_inh = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_inherited.to_string_lossy(),
+            "workers": 1,
+        }),
+    );
+    assert_eq!(r_inh["read_cache_frames"], json!(7));
+    assert_eq!(r_inh["requested_read_cache_frames"], json!(7));
+
+    let server = Server::start(&data);
+    let rpc_bad_out = root.join("rpc-bad-cache");
+    let rpc_bad = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": rpc_bad_out.to_string_lossy(),
+            "read_cache_frames": -5,
+        }),
+    );
+    let rpc_bad_text = answer_text(&rpc_bad);
+    assert!(
+        rpc_bad_text.contains("read_cache_frames"),
+        "RPC refusal must name read_cache_frames: {rpc_bad_text}"
+    );
+    assert!(!rpc_bad_out.exists());
+
+    // Served RPC inherits persisted setting (=7) when omitted.
+    let rpc_inh_out = root.join("rpc-inh-cache");
+    let rpc_inh = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": rpc_inh_out.to_string_lossy(),
+            "workers": 1,
+        }),
+    );
+    let rpc_inh_receipt: Value = serde_json::from_str(&answer_text(&rpc_inh)).unwrap();
+    assert_eq!(rpc_inh_receipt["frame_count"], json!(FRAMES));
+    assert_eq!(rpc_inh_receipt["read_cache_frames"], json!(7));
+
+    // Explicit RPC read_cache_frames (=12) overrides persisted setting.
+    let rpc_ovr_out = root.join("rpc-ovr-cache");
+    let rpc_ovr = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": rpc_ovr_out.to_string_lossy(),
+            "workers": 1,
+            "read_cache_frames": 12,
+        }),
+    );
+    let rpc_ovr_receipt: Value = serde_json::from_str(&answer_text(&rpc_ovr)).unwrap();
+    assert_eq!(rpc_ovr_receipt["frame_count"], json!(FRAMES));
+    assert_eq!(rpc_ovr_receipt["read_cache_frames"], json!(12));
+    let rc_ovr = rpc_ovr_receipt["reader_cache_memory_bytes"].as_u64().unwrap();
+    assert_eq!(
+        rc_ovr - rc2,
+        10 * single_frame_bytes,
+        "RPC read_cache_frames=12 must add 10 decoded frames over read_cache_frames=2"
+    );
 }

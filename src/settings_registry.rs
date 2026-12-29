@@ -6219,7 +6219,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "jpeg_xl_sequence_export",
-        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality, color_profile, icc_profile, intensity_target, overwrite, workers, yolo; quality 0 or absent is lossless; color_profile auto preserves source ICC/HDR; overwrite defaults to false; workers 0 is automatic multicore)",
+        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality, encoding_mode, progressive, passes, color_profile, icc_profile, max_icc_profile_bytes, memory_budget_bytes, intensity_target, accelerator, workers, read_cache_frames, overwrite, yolo; quality 0 or absent is lossless; color_profile auto preserves source ICC/HDR; read_cache_frames 0 follows active resource mode; overwrite defaults to false; workers 0 is automatic multicore)",
         "{}",
     ),
     (
@@ -7953,6 +7953,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::Count,
         SettingValue::Int(0),
         Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.read_cache_frames",
+        "Decoded frame cache capacity per video reader for JPEG XL sequence export (0 = automatic for active resource mode)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU64,
         BOTH_MODES,
         2,
     ));

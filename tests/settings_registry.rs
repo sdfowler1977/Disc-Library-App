@@ -2778,3 +2778,84 @@ fn jpeg_xl_sequence_export_overwrite_setting_defaults_false_and_round_trips() {
         .unwrap());
     assert!(registry.audit().is_empty());
 }
+
+#[test]
+fn jpeg_xl_sequence_export_read_cache_frames_setting_defaults_zero_and_round_trips() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(
+        registry
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .expect("jpeg_xl_sequence_export.read_cache_frames is registered"),
+        0
+    );
+    assert_eq!(
+        settings_registry::setting_category("jpeg_xl_sequence_export.read_cache_frames"),
+        "nle_color"
+    );
+
+    // Rejects negative and non-integer values cleanly.
+    assert!(registry
+        .set_user("jpeg_xl_sequence_export.read_cache_frames", SettingValue::Int(-1))
+        .is_err());
+    assert!(registry
+        .set_user(
+            "jpeg_xl_sequence_export.read_cache_frames",
+            SettingValue::Bool(true)
+        )
+        .is_err());
+
+    // Accepts non-negative integer updates and round-trips through JSON, RPC, and CLI.
+    registry
+        .set_user("jpeg_xl_sequence_export.read_cache_frames", SettingValue::Int(10))
+        .unwrap();
+    assert_eq!(
+        registry
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        10
+    );
+
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(
+        loaded
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        10
+    );
+
+    let mut via_rpc = SettingsRegistry::new();
+    let answered = rpc_dispatch(
+        &mut via_rpc,
+        r#"{"method": "settings.set", "key": "jpeg_xl_sequence_export.read_cache_frames", "value": 12}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        via_rpc
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        12
+    );
+
+    let mut via_cli = SettingsRegistry::new();
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "jpeg_xl_sequence_export.read_cache_frames=8".to_owned(),
+        ],
+        &mut via_cli,
+    ) {
+        CliOutcome::Set(view) => {
+            assert_eq!(view.value, SettingValue::Int(8));
+        }
+        other => panic!("expected CLI set success, got {other:?}"),
+    }
+    assert_eq!(
+        via_cli
+            .get_int("jpeg_xl_sequence_export.read_cache_frames")
+            .unwrap(),
+        8
+    );
+    assert!(registry.audit().is_empty());
+}
