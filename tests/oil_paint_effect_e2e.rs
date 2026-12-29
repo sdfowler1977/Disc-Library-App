@@ -1951,3 +1951,74 @@ fn extreme_worker_count_returns_scoped_error_without_panicking_and_preserves_ser
     );
     assert!(halftone_out.is_file());
 }
+
+#[test]
+fn small_picture_receipt_separates_requested_and_measured_workers_and_reports_executed_backend() {
+    let home = ScratchDir::new("measured-vs-requested-workers");
+    let source = home.join("small-4x4.ppm");
+    let width = 4usize;
+    let height = 4usize;
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+
+    let valid_cpu_backends = [
+        "cpu_scalar",
+        "cpu_sse42",
+        "cpu_avx2",
+        "cpu_avx512f",
+        "cpu_neon",
+        "cpu_sve",
+    ];
+
+    let cli_out = home.join("cli-4x4.ppm");
+    let cli_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_out,
+            "workers": 8,
+            "accelerator": "simd",
+        }),
+    );
+    assert!(cli_out.is_file());
+
+    let harness = ServeHarness::start(&home);
+    let rpc_out = home.join("rpc-4x4.ppm");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_out,
+        "workers": 8,
+        "accelerator": "simd",
+    }));
+    assert!(rpc_out.is_file());
+
+    for (surface, res) in [("cli", &cli_res), ("rpc", &rpc_res)] {
+        let oil = &res["oil_paint"];
+        let exec = &oil["execution"];
+        assert_eq!(oil["workers"], json!(8), "{surface}: top-level workers");
+        assert_eq!(
+            oil["requested_workers"],
+            json!(8),
+            "{surface}: requested_workers"
+        );
+        let measured = exec["workers"].as_u64().expect("measured execution.workers");
+        assert!(
+            (1..=height as u64).contains(&measured),
+            "{surface}: 4x4 picture must measure 1..={height} workers, got {measured}"
+        );
+        assert_eq!(
+            oil["measured_workers"],
+            json!(measured),
+            "{surface}: measured_workers must match execution.workers"
+        );
+        let selected = exec["selected"].as_str().expect("selected backend");
+        assert!(
+            valid_cpu_backends.contains(&selected),
+            "{surface}: executed backend {selected:?} must be an actually implemented kernel"
+        );
+        let device_name = exec["device_name"].as_str().expect("device_name");
+        assert!(
+            device_name.contains(&format!("{measured} threads")),
+            "{surface}: device_name ({device_name:?}) must reflect measured threads ({measured})"
+        );
+    }
+}

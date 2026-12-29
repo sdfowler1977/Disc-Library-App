@@ -6963,9 +6963,28 @@ fn format_oil_paint_lines(response: &OperationValue) -> Vec<String> {
             coverage * 100.0
         ),
     );
-    let workers = report["workers"].as_u64().unwrap_or(0);
+    let requested_workers = report["requested_workers"]
+        .as_u64()
+        .or_else(|| report["workers"].as_u64())
+        .unwrap_or(0);
+    let measured_workers = report
+        .pointer("/execution/workers")
+        .and_then(OperationValue::as_u64)
+        .or_else(|| report["measured_workers"].as_u64());
     let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
-    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(measured) = measured_workers {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Workers  ·  {measured} measured  ·  {requested_workers} requested  ·  {elapsed} ms"
+            ),
+        );
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!("Workers  ·  {requested_workers} requested  ·  {elapsed} ms"),
+        );
+    }
     if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
         let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
         let class = exec["device_class"].as_str().unwrap_or("cpu");
@@ -23697,6 +23716,7 @@ mod operation_tests {
                 "workers": 2,
                 "elapsed_ms": 5,
                 "execution": {
+                    "workers": 2,
                     "selected": "cpu_avx2",
                     "device_class": "cpu_vector",
                     "precision": "rgba8_f64",
@@ -23707,6 +23727,71 @@ mod operation_tests {
         assert!(
             lines.iter().any(|l| l.contains("cpu_avx2") && l.contains("cpu_vector")),
             "oil paint GUI summary must display vector execution backend: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("2 measured") && l.contains("2 requested")),
+            "oil paint GUI summary must separate measured and requested workers: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn oil_paint_effect_displays_measured_and_requested_workers_separately() {
+        let mut rgba = vec![120u8; 4 * 4 * 4];
+        let mut settings = crate::oil_paint::Settings::default();
+        settings.workers = 8;
+        settings.accelerator = crate::oil_paint::AcceleratorMode::Cpu;
+        let policy = crate::memory_budget::shared_system_policy();
+        let report =
+            crate::oil_paint::paint_bytes(&mut rgba, 4, 4, &settings, None, &policy).unwrap();
+        let measured = report.execution.workers;
+        assert!(
+            (1..=4).contains(&measured),
+            "4x4 picture must measure at most 4 workers, got {measured}"
+        );
+        assert_eq!(report.workers, 8);
+
+        let lines = format_oil_paint_lines(&serde_json::json!({
+            "output": "/tmp/painted-4x4.ppm",
+            "oil_paint": report.to_json(&settings),
+        }));
+        let worker_line = lines
+            .iter()
+            .find(|line| line.starts_with("Workers"))
+            .expect("oil paint GUI summary must include a Workers line");
+        assert!(
+            worker_line.contains(&format!("{measured} measured"))
+                && worker_line.contains("8 requested"),
+            "oil paint GUI must show measured ({measured}) and requested (8) workers separately: {worker_line:?}"
+        );
+        assert!(
+            !worker_line.contains("Workers  ·  8  ·"),
+            "oil paint GUI must not present requested workers as measured: {worker_line:?}"
+        );
+
+        let without_measured = format_oil_paint_lines(&serde_json::json!({
+            "oil_paint": {
+                "brush_size": 8,
+                "stroke_length": 24,
+                "detail": 0.35,
+                "blend": 0.85,
+                "directions": 24,
+                "strokes": 4,
+                "painted_pixels": 16,
+                "pixels": 16,
+                "coverage": 1.0,
+                "workers": 8,
+                "elapsed_ms": 1,
+            }
+        }));
+        let fallback_line = without_measured
+            .iter()
+            .find(|line| line.starts_with("Workers"))
+            .expect("oil paint GUI summary must include a Workers line without execution");
+        assert!(
+            fallback_line.contains("8 requested") && !fallback_line.contains("8 measured"),
+            "without execution.workers, GUI must still label top-level workers as requested: {fallback_line:?}"
         );
     }
 

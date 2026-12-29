@@ -624,7 +624,8 @@ pub struct Report {
     pub pixels: u64,
     /// The pixels the paint covered.
     pub painted_pixels: u64,
-    /// The workers the painting ran on.
+    /// The resolved worker count requested for the painting (see
+    /// `execution.workers` for the measured worker thread count).
     pub workers: usize,
     /// How long the painting took, in milliseconds.
     pub elapsed_ms: u128,
@@ -664,6 +665,8 @@ impl Report {
             "painted_pixels": self.painted_pixels,
             "coverage": self.painted_pixels as f64 / pixels,
             "workers": self.workers,
+            "requested_workers": self.workers,
+            "measured_workers": self.execution.workers,
             "elapsed_ms": self.elapsed_ms,
             "execution": self.execution.to_json(),
         })
@@ -999,15 +1002,8 @@ fn hardware_accelerators_disabled_reason() -> Option<&'static str> {
 
 fn simd_backend_rank(backend: &str) -> u8 {
     match backend {
-        "cpu_avx512f" => 14,
-        "cpu_avx2" => 13,
-        "cpu_sme2_sve2" => 10,
-        "cpu_sme2_sve" => 9,
-        "cpu_sme2_neon" => 8,
-        "cpu_sme_sve2" => 7,
-        "cpu_sme_sve" => 6,
-        "cpu_sme_neon" => 5,
-        "cpu_sve2" => 4,
+        "cpu_avx512f" => 5,
+        "cpu_avx2" => 4,
         "cpu_sve" => 3,
         "cpu_neon" => 2,
         "cpu_sse42" => 1,
@@ -1017,15 +1013,8 @@ fn simd_backend_rank(backend: &str) -> u8 {
 
 fn simd_rank_to_backend(rank: u8) -> &'static str {
     match rank {
-        14 => "cpu_avx512f",
-        13 => "cpu_avx2",
-        10 => "cpu_sme2_sve2",
-        9 => "cpu_sme2_sve",
-        8 => "cpu_sme2_neon",
-        7 => "cpu_sme_sve2",
-        6 => "cpu_sme_sve",
-        5 => "cpu_sme_neon",
-        4 => "cpu_sve2",
+        5 => "cpu_avx512f",
+        4 => "cpu_avx2",
         3 => "cpu_sve",
         2 => "cpu_neon",
         1 => "cpu_sse42",
@@ -1984,6 +1973,7 @@ pub fn paint<P: Picture + ?Sized>(
         } else {
             None
         };
+        report.workers = workers.max(1);
         report.elapsed_ms = started.elapsed().as_millis();
         report.execution = build_receipt(
             settings,
@@ -2756,19 +2746,8 @@ mod tests {
     }
 
     #[test]
-    fn simd_backend_rank_round_trips_all_arm_sve_sme_and_x86_tiers() {
-        let arm_tiers = [
-            "cpu_scalar",
-            "cpu_neon",
-            "cpu_sve",
-            "cpu_sve2",
-            "cpu_sme_neon",
-            "cpu_sme_sve",
-            "cpu_sme_sve2",
-            "cpu_sme2_neon",
-            "cpu_sme2_sve",
-            "cpu_sme2_sve2",
-        ];
+    fn simd_backend_rank_round_trips_only_implemented_arm_and_x86_tiers() {
+        let arm_tiers = ["cpu_scalar", "cpu_neon", "cpu_sve"];
         let mut prev_rank = None;
         for backend in arm_tiers {
             let rank = simd_backend_rank(backend);
@@ -2785,9 +2764,52 @@ mod tests {
             }
             prev_rank = Some(rank);
         }
+        // Unimplemented SVE2/SME names must never be promoted as executed tiers.
+        for phantom in [
+            "cpu_sve2",
+            "cpu_sme_neon",
+            "cpu_sme_sve",
+            "cpu_sme_sve2",
+            "cpu_sme2_neon",
+            "cpu_sme2_sve",
+            "cpu_sme2_sve2",
+        ] {
+            assert_eq!(
+                simd_rank_to_backend(simd_backend_rank(phantom)),
+                "cpu_scalar",
+                "unimplemented backend {phantom} must not map to a claimed vector tier"
+            );
+        }
         for backend in ["cpu_sse42", "cpu_avx2", "cpu_avx512f"] {
             let rank = simd_backend_rank(backend);
             assert_eq!(simd_rank_to_backend(rank), backend);
         }
+    }
+
+    #[test]
+    fn report_separates_requested_workers_from_measured_workers_on_small_pictures() {
+        let width = 4;
+        let height = 4;
+        let mut rgba = fixture(width, height);
+        let mut settings = settings_for(8);
+        settings.accelerator = AcceleratorMode::Cpu;
+        let report = paint_bytes(&mut rgba, width, height, &settings, None, &policy()).unwrap();
+        assert_eq!(report.workers, 8);
+        assert!(
+            report.execution.workers >= 1 && report.execution.workers <= height,
+            "4x4 picture cannot measure more workers than rows: {}",
+            report.execution.workers
+        );
+        let serialized = report.to_json(&settings);
+        assert_eq!(serialized["workers"], json!(8));
+        assert_eq!(serialized["requested_workers"], json!(8));
+        assert_eq!(
+            serialized["measured_workers"],
+            json!(report.execution.workers)
+        );
+        assert_eq!(
+            serialized["execution"]["workers"],
+            json!(report.execution.workers)
+        );
     }
 }

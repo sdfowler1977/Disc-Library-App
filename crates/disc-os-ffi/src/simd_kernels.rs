@@ -3104,30 +3104,21 @@ pub fn halftone_screen_span_rgba16(
 // 6. Oil-Paint Contour Analysis Kernels (Luma, Structure Tensor, Vertical Blur)
 // ===========================================================================
 
-/// Select the highest supported Arm64 vector/matrix backend for the oil-paint
-/// contour kernels from hardware/OS-reported ISA capabilities.
+/// Select the highest Arm64 kernel backend that the oil-paint contour
+/// kernels actually implement and execute for the given hardware/OS ISA
+/// capabilities.
+///
+/// Detected SVE2/SME/SME2 capabilities remain reported separately in
+/// [`detected_cpu_isa`]; this selector only names the kernel ISA tier whose
+/// instructions actually run (`cpu_sve`, `cpu_neon`, or `cpu_scalar`).
 pub fn select_oil_paint_arm_backend(
-    has_sme2: bool,
-    has_sme: bool,
-    has_sve2: bool,
+    _has_sme2: bool,
+    _has_sme: bool,
+    _has_sve2: bool,
     has_sve: bool,
     has_neon: bool,
 ) -> &'static str {
-    if has_sme2 && has_sve2 {
-        "cpu_sme2_sve2"
-    } else if has_sme2 && has_sve {
-        "cpu_sme2_sve"
-    } else if has_sme2 && has_neon {
-        "cpu_sme2_neon"
-    } else if has_sme && has_sve2 {
-        "cpu_sme_sve2"
-    } else if has_sme && has_sve {
-        "cpu_sme_sve"
-    } else if has_sme && has_neon {
-        "cpu_sme_neon"
-    } else if has_sve2 {
-        "cpu_sve2"
-    } else if has_sve {
+    if has_sve {
         "cpu_sve"
     } else if has_neon {
         "cpu_neon"
@@ -3374,12 +3365,6 @@ unsafe fn oil_paint_luma_row_sve(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) 
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve2")]
-unsafe fn oil_paint_luma_row_sve2(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
-    oil_paint_luma_row_sve(rgb, scale, out);
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn oil_paint_luma_row_neon(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
     use std::arch::aarch64::*;
@@ -3434,30 +3419,19 @@ pub fn oil_paint_luma_row(
         #[cfg(target_arch = "aarch64")]
         {
             if n >= 4 {
-                let (has_sme, has_sme2) = detect_arm_sme_os();
-                let has_sve2 = std::arch::is_aarch64_feature_detected!("sve2");
-                let has_sve = std::arch::is_aarch64_feature_detected!("sve");
-                let has_neon = std::arch::is_aarch64_feature_detected!("neon");
-                if has_sve2 {
-                    // SAFETY: SVE2 availability verified at runtime; `n <= rgb.len()` and `n <= out.len()`.
-                    unsafe {
-                        oil_paint_luma_row_sve2(&rgb[..n], scale, &mut out[..n]);
-                    }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, true, has_sve, has_neon);
-                }
-                if has_sve {
+                if std::arch::is_aarch64_feature_detected!("sve") {
                     // SAFETY: SVE availability verified at runtime; `n <= rgb.len()` and `n <= out.len()`.
                     unsafe {
                         oil_paint_luma_row_sve(&rgb[..n], scale, &mut out[..n]);
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, true, has_neon);
+                    return "cpu_sve";
                 }
-                if has_neon {
+                if std::arch::is_aarch64_feature_detected!("neon") {
                     // SAFETY: NEON availability verified at runtime; `n <= rgb.len()` and `n <= out.len()`.
                     unsafe {
                         oil_paint_luma_row_neon(&rgb[..n], scale, &mut out[..n]);
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, false, true);
+                    return "cpu_neon";
                 }
             }
         }
@@ -3750,20 +3724,6 @@ unsafe fn oil_paint_structure_tensor_interior_sve(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve2")]
-unsafe fn oil_paint_structure_tensor_interior_sve2(
-    width: usize,
-    upper: &[f32],
-    middle: &[f32],
-    lower: &[f32],
-    jxx: &mut [f32],
-    jxy: &mut [f32],
-    jyy: &mut [f32],
-) {
-    oil_paint_structure_tensor_interior_sve(width, upper, middle, lower, jxx, jxy, jyy);
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn oil_paint_structure_tensor_interior_neon(
     width: usize,
@@ -3844,36 +3804,23 @@ pub fn oil_paint_structure_tensor_row(
         #[cfg(target_arch = "aarch64")]
         {
             if interior >= 4 {
-                let (has_sme, has_sme2) = detect_arm_sme_os();
-                let has_sve2 = std::arch::is_aarch64_feature_detected!("sve2");
-                let has_sve = std::arch::is_aarch64_feature_detected!("sve");
-                let has_neon = std::arch::is_aarch64_feature_detected!("neon");
-                if has_sve2 {
-                    // SAFETY: SVE2 detected at runtime; all 6 slices have length >= `width` and `width >= 6`.
-                    unsafe {
-                        oil_paint_structure_tensor_interior_sve2(
-                            width, upper, middle, lower, jxx, jxy, jyy,
-                        );
-                    }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, true, has_sve, has_neon);
-                }
-                if has_sve {
+                if std::arch::is_aarch64_feature_detected!("sve") {
                     // SAFETY: SVE detected at runtime; all 6 slices have length >= `width` and `width >= 6`.
                     unsafe {
                         oil_paint_structure_tensor_interior_sve(
                             width, upper, middle, lower, jxx, jxy, jyy,
                         );
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, true, has_neon);
+                    return "cpu_sve";
                 }
-                if has_neon {
+                if std::arch::is_aarch64_feature_detected!("neon") {
                     // SAFETY: NEON detected at runtime; all 6 slices have length >= `width` and `width >= 6`.
                     unsafe {
                         oil_paint_structure_tensor_interior_neon(
                             width, upper, middle, lower, jxx, jxy, jyy,
                         );
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, false, true);
+                    return "cpu_neon";
                 }
             }
         }
@@ -4005,12 +3952,6 @@ unsafe fn oil_paint_row_add_sve(above: &[f32], source: &[f32], dst: &mut [f32]) 
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve2")]
-unsafe fn oil_paint_row_add_sve2(above: &[f32], source: &[f32], dst: &mut [f32]) {
-    oil_paint_row_add_sve(above, source, dst);
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn oil_paint_row_add_neon(above: &[f32], source: &[f32], dst: &mut [f32]) {
     use std::arch::aarch64::*;
@@ -4045,30 +3986,19 @@ pub fn oil_paint_row_add_f32(
         #[cfg(target_arch = "aarch64")]
         {
             if n >= 4 {
-                let (has_sme, has_sme2) = detect_arm_sme_os();
-                let has_sve2 = std::arch::is_aarch64_feature_detected!("sve2");
-                let has_sve = std::arch::is_aarch64_feature_detected!("sve");
-                let has_neon = std::arch::is_aarch64_feature_detected!("neon");
-                if has_sve2 {
-                    // SAFETY: SVE2 detected at runtime; slice lengths verified >= `n`.
-                    unsafe {
-                        oil_paint_row_add_sve2(&above[..n], &source[..n], &mut dst[..n]);
-                    }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, true, has_sve, has_neon);
-                }
-                if has_sve {
+                if std::arch::is_aarch64_feature_detected!("sve") {
                     // SAFETY: SVE detected at runtime; slice lengths verified >= `n`.
                     unsafe {
                         oil_paint_row_add_sve(&above[..n], &source[..n], &mut dst[..n]);
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, true, has_neon);
+                    return "cpu_sve";
                 }
-                if has_neon {
+                if std::arch::is_aarch64_feature_detected!("neon") {
                     // SAFETY: NEON detected at runtime; slice lengths verified >= `n`.
                     unsafe {
                         oil_paint_row_add_neon(&above[..n], &source[..n], &mut dst[..n]);
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, false, true);
+                    return "cpu_neon";
                 }
             }
         }
@@ -4288,17 +4218,6 @@ unsafe fn oil_paint_box_blur_row_sve(
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve2")]
-unsafe fn oil_paint_box_blur_row_sve2(
-    bottom: &[f32],
-    top_prev: Option<&[f32]>,
-    count: f32,
-    dst: &mut [f32],
-) {
-    oil_paint_box_blur_row_sve(bottom, top_prev, count, dst);
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn oil_paint_box_blur_row_neon(
     bottom: &[f32],
@@ -4360,30 +4279,19 @@ pub fn oil_paint_box_blur_row_f32(
         #[cfg(target_arch = "aarch64")]
         {
             if n >= 4 {
-                let (has_sme, has_sme2) = detect_arm_sme_os();
-                let has_sve2 = std::arch::is_aarch64_feature_detected!("sve2");
-                let has_sve = std::arch::is_aarch64_feature_detected!("sve");
-                let has_neon = std::arch::is_aarch64_feature_detected!("neon");
-                if has_sve2 {
-                    // SAFETY: SVE2 detected at runtime; all slices truncated to equal length `n`.
-                    unsafe {
-                        oil_paint_box_blur_row_sve2(bottom, top_prev, count, dst);
-                    }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, true, has_sve, has_neon);
-                }
-                if has_sve {
+                if std::arch::is_aarch64_feature_detected!("sve") {
                     // SAFETY: SVE detected at runtime; all slices truncated to equal length `n`.
                     unsafe {
                         oil_paint_box_blur_row_sve(bottom, top_prev, count, dst);
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, true, has_neon);
+                    return "cpu_sve";
                 }
-                if has_neon {
+                if std::arch::is_aarch64_feature_detected!("neon") {
                     // SAFETY: NEON detected at runtime; all slices truncated to equal length `n`.
                     unsafe {
                         oil_paint_box_blur_row_neon(bottom, top_prev, count, dst);
                     }
-                    return select_oil_paint_arm_backend(has_sme2, has_sme, false, false, true);
+                    return "cpu_neon";
                 }
             }
         }
@@ -4429,53 +4337,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oil_paint_arm_selector_covers_sme2_sme_sve2_sve_neon_and_scalar() {
-        assert_eq!(
-            select_oil_paint_arm_backend(true, true, true, true, true),
-            "cpu_sme2_sve2"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(true, true, false, true, true),
-            "cpu_sme2_sve"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(true, true, false, false, true),
-            "cpu_sme2_neon"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, true, true, true, true),
-            "cpu_sme_sve2"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, true, false, true, true),
-            "cpu_sme_sve"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, true, false, false, true),
-            "cpu_sme_neon"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, false, true, true, true),
-            "cpu_sve2"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, false, false, true, true),
-            "cpu_sve"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, false, false, false, true),
-            "cpu_neon"
-        );
-        assert_eq!(
-            select_oil_paint_arm_backend(false, false, false, false, false),
-            "cpu_scalar"
-        );
-        // Without any supported vector execution backend, SME flags must not claim
-        // an unexecuted vector tier.
-        assert_eq!(
-            select_oil_paint_arm_backend(true, true, false, false, false),
-            "cpu_scalar"
-        );
+    fn oil_paint_arm_selector_reports_only_executed_sve_neon_and_scalar_kernels() {
+        // Hosts advertising SVE2/SME/SME2 execute the base SVE kernel when SVE
+        // is present and must report `cpu_sve`, never an unexecuted SVE2/SME
+        // kernel name.
+        for (sme2, sme, sve2) in [
+            (true, true, true),
+            (true, true, false),
+            (false, true, true),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            assert_eq!(
+                select_oil_paint_arm_backend(sme2, sme, sve2, true, true),
+                "cpu_sve",
+                "SVE-capable host ({sme2}, {sme}, {sve2}) must report executed cpu_sve"
+            );
+            assert_eq!(
+                select_oil_paint_arm_backend(sme2, sme, sve2, true, false),
+                "cpu_sve",
+                "SVE-only host ({sme2}, {sme}, {sve2}) must report executed cpu_sve"
+            );
+            assert_eq!(
+                select_oil_paint_arm_backend(sme2, sme, sve2, false, true),
+                "cpu_neon",
+                "NEON host without base SVE ({sme2}, {sme}, {sve2}) must report executed cpu_neon"
+            );
+            assert_eq!(
+                select_oil_paint_arm_backend(sme2, sme, sve2, false, false),
+                "cpu_scalar",
+                "host without SVE or NEON ({sme2}, {sme}, {sve2}) must report cpu_scalar"
+            );
+        }
     }
 
     #[test]
