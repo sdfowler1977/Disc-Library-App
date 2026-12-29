@@ -33982,5 +33982,50 @@ mod operation_tests {
             "GUI probe result should display mode and budget: {}",
             app.operation.result
         );
+
+        // Verify GUI export accepts frame_digits=13 and rejects u32-overflowing frame_digits/fps/denominator.
+        app.action("op:action:export").unwrap();
+        let gui_bad_out = work_root.join("gui-overflow-out");
+        *app.operation.field_mut("source").unwrap() = ppm_path.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            gui_bad_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "{name}_{frame}.sgi".into());
+        for bad_field in ["frame_digits", "fps", "denominator"] {
+            app.operation.fields.remove("frame_digits");
+            app.operation.fields.remove("fps");
+            app.operation.fields.remove("denominator");
+            app.operation
+                .fields
+                .insert(bad_field.into(), "4294967297".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains(bad_field),
+                "GUI must reject overflowing {bad_field}, got {:?}",
+                app.operation.result
+            );
+            assert!(!gui_bad_out.exists(), "GUI overflow on {bad_field} must not create output_dir");
+        }
+        app.operation.fields.remove("fps");
+        app.operation.fields.remove("denominator");
+        app.operation
+            .fields
+            .insert("frame_digits".into(), "13".into());
+        let gui_out13 = work_root.join("gui-out-13");
+        *app.operation.field_mut("output_dir").unwrap() =
+            gui_out13.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let resp13 = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI frame_digits=13 export must succeed");
+        assert_eq!(
+            resp13["files"][0]["name"],
+            serde_json::json!("frame_0000000000001.sgi")
+        );
+        assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
     }
 }

@@ -7818,7 +7818,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "sgi_rgb_sequence.frame_digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
-        SettingValue::Int(4), Rule::BoundedInt { min: 1, max: 12 }, BOTH_MODES, 1,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
         "sgi_rgb_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,

@@ -1272,6 +1272,12 @@ fn the_served_surface_exports_and_probes_an_sgi_sequence() {
         json!(["auto", "standard", "performance", "yolo"])
     );
     assert_eq!(properties["memory_budget_bytes"]["type"], json!("integer"));
+    assert_eq!(properties["frame_digits"]["minimum"], json!(1));
+    assert_eq!(properties["frame_digits"]["maximum"], json!(u32::MAX));
+    assert_eq!(properties["fps"]["minimum"], json!(0));
+    assert_eq!(properties["fps"]["maximum"], json!(u32::MAX));
+    assert_eq!(properties["denominator"]["minimum"], json!(1));
+    assert_eq!(properties["denominator"]["maximum"], json!(u32::MAX));
     assert_eq!(properties["sources"]["type"], json!("object"));
 
     let answer = server.call(
@@ -2141,4 +2147,142 @@ fn rle_export_and_probe_enforce_exact_memory_budgets_and_report_true_peaks() {
     let parsed: Value = serde_json::from_str(text).expect("RPC JSON");
     assert_eq!(parsed["peak_resident_bytes"], json!(exact_pad_peak));
     assert_samples(&parsed, &[0x22 * 257, 0x88 * 257], "RPC exact-budget padded RLE probe");
+}
+
+#[test]
+fn frame_digits_above_twelve_exports_cleanly_and_narrowing_overflows_fail_across_cli_settings_and_rpc() {
+    let scratch = Scratch::new("frame-digits-and-narrowing");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // 1. CLI ordinary export with frame_digits=13 succeeds and writes a 13-digit filename.
+    let out13 = root.join("out-13");
+    let answer = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out13.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "frame_digits": 13,
+            "frame_start": 1,
+            "frame_end": 1,
+        }),
+    );
+    assert_eq!(answer["frames"], json!(1));
+    assert_eq!(file_names(&answer), vec!["source_0000000000001.sgi"]);
+    let sgi13 = out13.join("source_0000000000001.sgi");
+    assert!(sgi13.is_file(), "13-digit SGI frame must be written");
+    let probed13 = probe(&data, &sgi13);
+    assert_samples(&probed13, &expected_samples(1, 3, 8), "13-digit CLI export");
+
+    // 2. Settings registry accepts frame_digits=13 and drives an export with 13-digit padding.
+    let set13 = cli_ok(&data, &["--settings-set", "sgi_rgb_sequence.frame_digits=13"]);
+    assert_eq!(set13["key"], json!("sgi_rgb_sequence.frame_digits"));
+    let out_saved = root.join("out-saved-13");
+    let saved_answer = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": out_saved.to_string_lossy(),
+            "frame_start": 0,
+            "frame_end": 0,
+        }),
+    );
+    assert_eq!(
+        file_names(&saved_answer),
+        vec![
+            "source_0000000000001.sgi",
+            "source_0000000000002.sgi",
+            "source_0000000000003.sgi",
+        ]
+    );
+    let _ = cli_fails(&data, &["--settings-set", "sgi_rgb_sequence.frame_digits=4294967297"]);
+    let _ = cli_fails(&data, &["--settings-set", "sgi_rgb_sequence.frame_digits=0"]);
+    cli_ok(&data, &["--settings-set", "sgi_rgb_sequence.frame_digits=4"]);
+
+    // 3. CLI scoped failures: values > u32::MAX for frame_digits, fps, and denominator must
+    //    never wrap via unchecked `as u32` casts, and >255-byte expanded filenames fail cleanly.
+    for (label, field, value) in [
+        ("wrap-digits", "frame_digits", json!(4_294_967_297u64)),
+        ("zero-digits", "frame_digits", json!(0)),
+        ("over-255-digits", "frame_digits", json!(250)),
+        ("wrap-fps", "fps", json!(4_294_967_297u64)),
+        ("wrap-den", "denominator", json!(4_294_967_297u64)),
+    ] {
+        let bad_out = root.join(format!("cli-bad-{label}"));
+        let mut req = json!({
+            "source": source.to_string_lossy(),
+            "output_dir": bad_out.to_string_lossy(),
+            "frame_start": 0,
+            "frame_end": 0,
+        });
+        req[field] = value;
+        let err = cli_fails(&data, &["--sgi-rgb-sequence", &req.to_string()]);
+        assert!(
+            !err.is_empty(),
+            "{label} must report an error"
+        );
+        assert!(
+            !bad_out.exists(),
+            "{label} must fail before creating output_dir"
+        );
+    }
+
+    // 4. Served RPC refuses narrowing overflows cleanly and remains healthy for a subsequent
+    //    13-digit export and probe on the same server process.
+    let server = Server::start(&data);
+    for (id, field, value) in [
+        (41, "frame_digits", json!(4_294_967_297u64)),
+        (42, "fps", json!(4_294_967_297u64)),
+        (43, "denominator", json!(4_294_967_297u64)),
+    ] {
+        let bad_out = root.join(format!("rpc-bad-{field}"));
+        let mut args = json!({
+            "source": source.to_string_lossy(),
+            "output_dir": bad_out.to_string_lossy(),
+            "frame_start": 0,
+            "frame_end": 0,
+        });
+        args[field] = value;
+        let (status, resp) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": "sgi_rgb_sequence", "arguments": args},
+        }));
+        assert_eq!(status, 200);
+        assert!(
+            resp.get("error").is_some() || resp["result"]["isError"] == json!(true),
+            "RPC {field} overflow must return a scoped error: {resp}"
+        );
+        assert!(!bad_out.exists(), "RPC {field} overflow must not create output_dir");
+    }
+
+    let rpc_out13 = root.join("rpc-out-13");
+    let rpc_ok = server.call(
+        "sgi_rgb_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": rpc_out13.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "frame_digits": 13,
+            "frame_start": 2,
+            "frame_end": 2,
+        }),
+    );
+    let rpc_text = rpc_ok["content"][0]["text"].as_str().expect("RPC text");
+    let rpc_parsed: Value = serde_json::from_str(rpc_text).expect("RPC JSON");
+    assert_eq!(file_names(&rpc_parsed), vec!["source_0000000000001.sgi"]);
+    let rpc_sgi = rpc_out13.join("source_0000000000001.sgi");
+    let rpc_probe = server.call(
+        "sgi_rgb_sequence",
+        json!({ "action": "probe", "source": rpc_sgi.to_string_lossy() }),
+    );
+    let probe_text = rpc_probe["content"][0]["text"].as_str().expect("RPC probe text");
+    let probe_parsed: Value = serde_json::from_str(probe_text).expect("RPC probe JSON");
+    assert_samples(&probe_parsed, &expected_samples(2, 3, 8), "13-digit RPC export");
 }

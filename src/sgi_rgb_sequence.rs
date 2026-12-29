@@ -390,6 +390,16 @@ fn field_uint(fields: &Map<String, Value>, key: &str, default: u64) -> R<u64> {
     }
 }
 
+fn field_u32(fields: &Map<String, Value>, key: &str, default: u32) -> R<u32> {
+    let value = field_uint(fields, key, u64::from(default))?;
+    u32::try_from(value).map_err(|_| {
+        format!(
+            "the {key} value {value} exceeds the maximum supported value ({})",
+            u32::MAX
+        )
+    })
+}
+
 fn field_bool(fields: &Map<String, Value>, key: &str, default: bool) -> R<bool> {
     match fields.get(key) {
         None | Some(Value::Null) => Ok(default),
@@ -461,12 +471,9 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
     }
     config.name_pattern = field_text(fields, "name_pattern", DEFAULT_NAME_PATTERN)?;
     validate_output_file_name(&config.name_pattern, "name_pattern")?;
-    config.frame_digits = field_uint(fields, "frame_digits", DEFAULT_FRAME_DIGITS as u64)? as u32;
-    if !(1..=12).contains(&config.frame_digits) {
-        return Err(format!(
-            "the frame digits {} are not between 1 and 12",
-            config.frame_digits
-        ));
+    config.frame_digits = field_u32(fields, "frame_digits", DEFAULT_FRAME_DIGITS)?;
+    if config.frame_digits == 0 {
+        return Err("the frame_digits must be at least 1".to_owned());
     }
     config.start_number = field_uint(fields, "start_number", DEFAULT_START_NUMBER)?;
     config.frame_start = field_uint(fields, "frame_start", 0)?;
@@ -475,8 +482,8 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
     if config.frame_step == 0 {
         return Err("the frame step must be at least 1".to_owned());
     }
-    config.fps = field_uint(fields, "fps", 0)? as u32;
-    config.denominator = field_uint(fields, "denominator", 1)? as u32;
+    config.fps = field_u32(fields, "fps", 0)?;
+    config.denominator = field_u32(fields, "denominator", 1)?;
     if config.denominator == 0 {
         return Err("the frame rate denominator must not be zero".to_owned());
     }
@@ -2144,7 +2151,7 @@ fn stream_sgi_scanlines(
     if !meta.headered && meta.storage == STORAGE_RLE {
         file.seek(SeekFrom::Start(0))
             .map_err(|e| format!("{label}: {e}"))?;
-        let buf_cap = (meta.file_size as usize).clamp(1, 16_384);
+        let buf_cap = meta.file_size.clamp(1, 16_384) as usize;
         let mut reader = BufReader::with_capacity(buf_cap, file);
         let mut row_samples = Vec::with_capacity(width);
         for plane in 0..meta.channels {
@@ -2974,23 +2981,25 @@ impl TimelineStream {
 
 /// The frame of a source that a frame of the sequence falls on.
 fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32, u32)) -> u64 {
-    let numerator = sequence as u128 * u128::from(sequence_rate.1) * u128::from(source_rate.0);
+    let numerator = u128::from(sequence) * u128::from(sequence_rate.1) * u128::from(source_rate.0);
     let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
     if denominator == 0 {
         return 0;
     }
-    (numerator / denominator) as u64
+    u64::try_from(numerator / denominator).unwrap_or(u64::MAX)
 }
 
 /// The number of frames of the sequence that a source of the given length
 /// holds.
-fn frames_in_source(source_frames: u64, source_rate: (u32, u32), sequence_rate: (u32, u32)) -> u64 {
-    let numerator = source_frames as u128 * u128::from(source_rate.1) * u128::from(sequence_rate.0);
+fn frames_in_source(source_frames: u64, source_rate: (u32, u32), sequence_rate: (u32, u32)) -> R<u64> {
+    let numerator =
+        u128::from(source_frames) * u128::from(source_rate.1) * u128::from(sequence_rate.0);
     let denominator = u128::from(source_rate.0) * u128::from(sequence_rate.1);
     if denominator == 0 {
-        return 0;
+        return Ok(0);
     }
-    (numerator / denominator) as u64
+    u64::try_from(numerator / denominator)
+        .map_err(|_| "the resampled sequence frame count exceeds the supported 64-bit range".to_owned())
 }
 
 /// The first and the last frame of the sequence that are written.
@@ -3042,10 +3051,35 @@ fn headerless(name: &str) -> bool {
 /// The file name one frame of the sequence carries, guaranteed to stay inside `output_dir`.
 fn frame_file_name(config: &SequenceConfig, name: &str, number: u64, source_frame: u64) -> R<String> {
     validate_output_file_name(&config.name_pattern, "name_pattern")?;
-    let width = config.frame_digits as usize;
+    let width = usize::try_from(config.frame_digits)
+        .map_err(|_| format!("frame_digits {} exceeds the system's address range", config.frame_digits))?;
     let mut out = config.name_pattern.replace("{name}", name);
-    out = out.replace("{frame}", &format!("{number:0width$}"));
-    out = out.replace("{source_frame}", &format!("{source_frame:0width$}"));
+    let frame_occurrences = out.matches("{frame}").count();
+    if frame_occurrences > 0 {
+        let digits = number.to_string();
+        let expanded_len = digits.len().max(width);
+        if expanded_len > 255 || frame_occurrences.saturating_mul(expanded_len) > 255 {
+            return Err(format!(
+                "frame_digits {} expands {{frame}} beyond the 255-byte file name limit",
+                config.frame_digits
+            ));
+        }
+        let formatted = format!("{number:0width$}");
+        out = out.replace("{frame}", &formatted);
+    }
+    let source_frame_occurrences = out.matches("{source_frame}").count();
+    if source_frame_occurrences > 0 {
+        let digits = source_frame.to_string();
+        let expanded_len = digits.len().max(width);
+        if expanded_len > 255 || source_frame_occurrences.saturating_mul(expanded_len) > 255 {
+            return Err(format!(
+                "frame_digits {} expands {{source_frame}} beyond the 255-byte file name limit",
+                config.frame_digits
+            ));
+        }
+        let formatted = format!("{source_frame:0width$}");
+        out = out.replace("{source_frame}", &formatted);
+    }
     validate_output_file_name(&out, "expanded file name")?;
     if Path::new(&out).extension().is_none() {
         out.push_str(".sgi");
@@ -3649,7 +3683,7 @@ fn export_source_action(input: &Value) -> R<Value> {
                 (config.fps, config.denominator)
             };
             let available =
-                frames_in_source(header.frame_count as u64, source_rate, sequence_rate);
+                frames_in_source(header.frame_count as u64, source_rate, sequence_rate)?;
             let (first, last) = frame_range(&config, available)?;
             let selected_count = selection_count(&config, first, last);
             let (width, height) = (header.width as u32, header.height as u32);
@@ -5152,6 +5186,88 @@ mod tests {
         assert_eq!(pad_ok["samples"], json!([0x33 * 257, 0x77 * 257]));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frame_digits_above_twelve_succeeds_and_narrowing_overflows_are_rejected() {
+        // 13-digit and wider pads are valid filenames under the 255-byte filesystem limit.
+        for width in [13u32, 20, 240] {
+            let mut fields = Map::new();
+            fields.insert("frame_digits".into(), json!(width));
+            let config = config_from_request(&fields)
+                .unwrap_or_else(|e| panic!("frame_digits={width} must be accepted: {e}"));
+            assert_eq!(config.frame_digits, width);
+            let name = frame_file_name(&config, "source", 1, 0)
+                .unwrap_or_else(|e| panic!("width={width} filename should fit: {e}"));
+            assert_eq!(name, format!("source_{:0width$}.sgi", 1, width = width as usize));
+            assert!(name.len() <= 255);
+        }
+
+        // Exact 255-byte filename succeeds (`a_` + 249 digits + `.sgi` = 255), while 256 bytes fails.
+        let exact_cfg = SequenceConfig {
+            frame_digits: 249,
+            ..Default::default()
+        };
+        let exact_name = frame_file_name(&exact_cfg, "a", 7, 0).expect("255-byte name fits");
+        assert_eq!(exact_name.len(), 255);
+        let over_cfg = SequenceConfig {
+            frame_digits: 250,
+            ..Default::default()
+        };
+        let over_err = frame_file_name(&over_cfg, "a", 7, 0)
+            .expect_err("256-byte name must fail filesystem limit");
+        assert!(over_err.contains("255") || over_err.contains("longer"), "{over_err}");
+
+        // Huge in-range u32 frame_digits (e.g. u32::MAX) is refused before allocating when
+        // expanding `{frame}` or `{source_frame}`, and succeeds without allocation when no
+        // frame token appears in name_pattern.
+        let huge_token_cfg = SequenceConfig {
+            frame_digits: u32::MAX,
+            ..Default::default()
+        };
+        let huge_err = frame_file_name(&huge_token_cfg, "clip", 1, 0)
+            .expect_err("huge token expansion must fail 255-byte limit");
+        assert!(huge_err.contains("255"), "{huge_err}");
+        let huge_literal_cfg = SequenceConfig {
+            frame_digits: u32::MAX,
+            name_pattern: "still.sgi".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            frame_file_name(&huge_literal_cfg, "clip", 1, 0).expect("literal pattern succeeds"),
+            "still.sgi"
+        );
+
+        // frame_digits=0 is rejected.
+        let mut zero_fields = Map::new();
+        zero_fields.insert("frame_digits".into(), json!(0));
+        let zero_err = config_from_request(&zero_fields).expect_err("frame_digits=0 must fail");
+        assert!(zero_err.contains("at least 1"), "{zero_err}");
+
+        // Out-of-range u64 values for frame_digits, fps, and denominator must be rejected
+        // rather than silently wrapping via unchecked `as u32` casts.
+        for key in ["frame_digits", "fps", "denominator"] {
+            for bad in [
+                json!(u64::from(u32::MAX) + 1),
+                json!(u64::from(u32::MAX) + 2),
+                json!(u64::MAX),
+                json!("4294967297"),
+            ] {
+                let mut fields = Map::new();
+                fields.insert(key.into(), bad.clone());
+                let err = config_from_request(&fields)
+                    .expect_err(&format!("{key}={bad} must be rejected instead of wrapping"));
+                assert!(
+                    err.contains(key) && err.contains("4294967295"),
+                    "unexpected error for {key}={bad}: {err}"
+                );
+            }
+        }
+
+        // Resampled sequence length overflow returns an error rather than wrapping u128 -> u64.
+        let overflow_err = frames_in_source(u64::MAX / 2, (1, 1), (u32::MAX, 1))
+            .expect_err("u128 -> u64 overflow in frames_in_source must fail");
+        assert!(overflow_err.contains("64-bit"), "{overflow_err}");
     }
 
     #[test]

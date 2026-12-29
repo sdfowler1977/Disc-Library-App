@@ -152,6 +152,10 @@ fn properties(name: &str, props: &mut Value) {
             props["resource_mode"] =
                 json!({"type":"string","enum":["auto","standard","performance","yolo"]});
             props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+            props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["frame_step"] = json!({"type":"integer","minimum":1});
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }

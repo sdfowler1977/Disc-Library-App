@@ -2517,3 +2517,42 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
         u64::MAX
     );
 }
+
+#[test]
+fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
+    let mut registry = SettingsRegistry::new();
+
+    // Values wider than 12 up to u32::MAX are accepted cleanly.
+    for valid in [1i64, 13, 24, i64::from(u32::MAX)] {
+        registry
+            .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(i128::from(valid)))
+            .unwrap_or_else(|e| panic!("frame_digits={valid} must be accepted: {e}"));
+        assert_eq!(
+            registry.get_int("sgi_rgb_sequence.frame_digits").unwrap(),
+            valid
+        );
+    }
+
+    // Zero, negative, and out-of-range (> u32::MAX) values are rejected.
+    for invalid in [0i128, -1, i128::from(u32::MAX) + 1, i128::from(u32::MAX) + 2] {
+        assert!(
+            registry
+                .set_user("sgi_rgb_sequence.frame_digits", SettingValue::Int(invalid))
+                .is_err(),
+            "frame_digits={invalid} must be rejected"
+        );
+    }
+
+    // Descriptor upper bound reflects the 32-bit unsigned count, never an artificial cap of 12.
+    let desc = built_in_descriptors()
+        .into_iter()
+        .find(|d| d.key == "sgi_rgb_sequence.frame_digits")
+        .expect("sgi_rgb_sequence.frame_digits descriptor exists");
+    assert_eq!(
+        desc.upper_bound,
+        UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(i128::from(u32::MAX)),
+            quantity: "a 32-bit unsigned count",
+        }
+    );
+}
