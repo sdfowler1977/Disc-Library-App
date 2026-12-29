@@ -471,6 +471,62 @@ fn write_playable_rgba_mov_with_audio(
     writer.finish().unwrap();
 }
 
+/// Build a real playable 16-bit RGBA (`b64a`) QuickTime MOV clip with an AAC audio track.
+fn write_playable_b64a_mov_with_audio(
+    path: &Path,
+    width: u32,
+    height: u32,
+    frames_rgba16: &[Vec<[u16; 4]>],
+    fps: u32,
+) {
+    let aac = AacEncoder::new(48_000, 2, 128);
+    let mut writer = Mp4Writer::create_exclusive(
+        path,
+        width,
+        height,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("Mp4Writer b64a MOV");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(fps, 1).unwrap();
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    writer.set_video_sample_depth(0x0040);
+    let audio_track = writer.add_audio(AudioTrackSpec::aac(
+        "",
+        *b"und",
+        aac.sample_rate,
+        aac.channels,
+        aac.audio_specific_config(),
+    ));
+    for frame in frames_rgba16 {
+        let mut packed = Vec::with_capacity(frame.len() * 8);
+        for &[r, g, b, a] in frame {
+            // b64a stores big-endian ARGB16.
+            packed.extend_from_slice(&a.to_be_bytes());
+            packed.extend_from_slice(&r.to_be_bytes());
+            packed.extend_from_slice(&g.to_be_bytes());
+            packed.extend_from_slice(&b.to_be_bytes());
+        }
+        writer.write_video_sample(&packed, true).unwrap();
+    }
+    let total_samples = ((frames_rgba16.len() as u64 * 48_000) / u64::from(fps)).max(2048) as usize;
+    let padded = total_samples.div_ceil(1024) * 1024;
+    let mut pcm = Vec::with_capacity(padded * 2);
+    for i in 0..padded {
+        let t = i as f64 / 48_000.0;
+        let v = ((2.0 * std::f64::consts::PI * 660.0 * t).sin() * 9000.0) as i16;
+        pcm.push(v);
+        pcm.push(v);
+    }
+    for sample in aac.encode_pcm(&pcm, 0) {
+        writer.set_audio_frame_samples(audio_track, sample.samples_per_channel as u32);
+        writer.write_audio_sample(audio_track, &sample.data).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
 fn rgb_to_yuv420_planes(rgb: &[u8], w: usize, h: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     let mut y_plane = vec![0u8; w * h];
     let mut u_plane = vec![0u8; (w / 2) * (h / 2)];
@@ -911,4 +967,139 @@ fn scoped_failure_isolation_settings_registry_and_widget_diagnostics() {
     assert_eq!(ok_res["format"], "png");
     assert_eq!(ok_res["motion_blur"]["requested_workers"], 72);
     assert!(ok_out.is_file());
+}
+
+#[test]
+fn high_depth_video_configures_precision_reader_max_cached_frames_via_cli_settings_and_rpc() {
+    let home = ScratchDir::new("high-depth-cache");
+    let src_mov = home.join("still-bar-16bit.mov");
+    let width = 16usize;
+    let height = 8usize;
+    let mut frames = Vec::new();
+    for f in 0..3usize {
+        let bar_x = 6 + f * 2;
+        let mut frame = vec![[0u16, 0, 0, 65535]; width * height];
+        for y in 0..height {
+            frame[y * width + bar_x] = [60000, 30000, 15000, 65535];
+        }
+        frames.push(frame);
+    }
+    write_playable_b64a_mov_with_audio(&src_mov, width as u32, height as u32, &frames, 24);
+
+    // 1. Default Standard auto cache resolves to 2 frames on PrecisionVideoReader.
+    let out_auto = home.join("auto.mov");
+    let res_auto = cli_ok(
+        &home,
+        &json!({
+            "source": src_mov,
+            "output": out_auto,
+            "mode": "directional",
+            "strength": 4.0,
+            "angle": 0.0,
+            "shutter_angle": 360.0,
+            "samples": 5
+        }),
+    );
+    assert_eq!(res_auto["bit_depth"], 16);
+    assert_eq!(res_auto["codec"], "b64a");
+    assert_eq!(res_auto["audio_preserved"], true);
+    assert_eq!(res_auto["motion_blur"]["requested_max_cached_frames"], 0);
+    assert_eq!(res_auto["motion_blur"]["max_cached_frames"], 2);
+
+    // 2. Explicit CLI max_cached_frames is passed directly to PrecisionVideoReader.
+    let out_cli = home.join("cli-cache.mov");
+    let res_cli = cli_ok(
+        &home,
+        &json!({
+            "source": src_mov,
+            "output": out_cli,
+            "mode": "directional",
+            "strength": 4.0,
+            "angle": 0.0,
+            "shutter_angle": 360.0,
+            "samples": 5,
+            "max_cached_frames": 12
+        }),
+    );
+    assert_eq!(res_cli["motion_blur"]["requested_max_cached_frames"], 12);
+    assert_eq!(res_cli["motion_blur"]["max_cached_frames"], 12);
+
+    // Verify blurred 16-bit b64a pixels in frame 0 (bar at x=6 smeared over x=4..=8 -> 60000/5=12000).
+    let tracks = mp4::read_tracks(&out_cli).expect("read b64a output tracks");
+    let vtrack = tracks.iter().find(|t| t.is_video()).expect("video track");
+    let atrack = tracks.iter().find(|t| !t.is_video()).expect("audio track preserved");
+    assert_eq!((vtrack.width, vtrack.height, vtrack.sizes.len()), (16, 8, 3));
+    assert!(!atrack.sizes.is_empty());
+    let mut file = fs::File::open(&out_cli).unwrap();
+    let sample0 = mp4::read_sample(&mut file, vtrack, 0).unwrap();
+    assert_eq!(sample0.len(), width * height * 8);
+    let px = |x: usize, y: usize| -> [u16; 4] {
+        let off = (y * width + x) * 8;
+        let a = u16::from_be_bytes([sample0[off], sample0[off + 1]]);
+        let r = u16::from_be_bytes([sample0[off + 2], sample0[off + 3]]);
+        let g = u16::from_be_bytes([sample0[off + 4], sample0[off + 5]]);
+        let b = u16::from_be_bytes([sample0[off + 6], sample0[off + 7]]);
+        [r, g, b, a]
+    };
+    assert_eq!(px(6, 4), [12000, 6000, 3000, 65535]);
+    assert_eq!(px(4, 4), [12000, 6000, 3000, 65535]);
+    assert_eq!(px(8, 4), [12000, 6000, 3000, 65535]);
+    assert_eq!(px(3, 4), [0, 0, 0, 65535]);
+
+    // 3. Dedicated setting motion_blur.max_cached_frames is inherited by CLI and overridden explicitly.
+    let set_dotted = bin_cmd(&home)
+        .args(["--settings-set", "motion_blur.max_cached_frames=9"])
+        .output()
+        .unwrap();
+    assert!(
+        set_dotted.status.success(),
+        "settings-set motion_blur.max_cached_frames failed: {}",
+        String::from_utf8_lossy(&set_dotted.stderr)
+    );
+    let out_inherited = home.join("inherited-setting.mov");
+    let res_inherited = cli_ok(
+        &home,
+        &json!({
+            "source": src_mov,
+            "output": out_inherited,
+            "mode": "directional",
+            "strength": 4.0,
+            "samples": 5
+        }),
+    );
+    assert_eq!(res_inherited["motion_blur"]["requested_max_cached_frames"], 9);
+    assert_eq!(res_inherited["motion_blur"]["max_cached_frames"], 9);
+
+    // 4. Served RPC exposes max_cached_frames without an artificial cap, inherits settings,
+    //    honors explicit overrides, and scopes invalid max_cached_frames failures cleanly.
+    let server = ServeHarness::start(&home);
+    let tool = server.tool("motion_blur");
+    let cache_schema = &tool["inputSchema"]["properties"]["max_cached_frames"];
+    assert_eq!(cache_schema["type"], "integer");
+    assert_eq!(cache_schema["minimum"], 0);
+    assert!(
+        cache_schema.get("maximum").is_none(),
+        "motion_blur.max_cached_frames must not carry an artificial maximum"
+    );
+
+    let bad_rpc = server.call_err(json!({
+        "source": src_mov,
+        "output": home.join("bad-cache.mov"),
+        "max_cached_frames": -1
+    }));
+    assert!(!bad_rpc.is_empty());
+    assert!(!home.join("bad-cache.mov").exists());
+
+    let out_rpc = home.join("rpc-override.mov");
+    let res_rpc = server.call_ok(json!({
+        "source": src_mov,
+        "output": out_rpc,
+        "mode": "directional",
+        "strength": 4.0,
+        "samples": 5,
+        "max_cached_frames": 16
+    }));
+    assert_eq!(res_rpc["motion_blur"]["requested_max_cached_frames"], 16);
+    assert_eq!(res_rpc["motion_blur"]["max_cached_frames"], 16);
+    assert!(out_rpc.is_file());
 }

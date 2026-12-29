@@ -66,6 +66,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.lib.settings = Some(settings);
             a.page = Page::Library;
             a.adv_open = true;
+        } else if matches!(screen, "converter" | "converter-audio") {
+            a.open_converter_with(None);
+            if screen == "converter-audio" {
+                a.action("lib:convert-fmt:3")?;
+            }
         } else if screen=="library"{
             let settings=Shelves::load(std::path::Path::new(&a.cfg.dest));
             a.lib.plan=crate::library::scan(&settings,None,false).unwrap_or_default();
@@ -575,6 +580,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .hide_tray();
+    a.flush_watch();
     crate::broadcast_capture::stop_all_schedule_runners();
     let studio_result = a.mcp.shutdown_studio();
     if crate::output_projector::has_session_activity() {

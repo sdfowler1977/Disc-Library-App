@@ -39,8 +39,46 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "temporal_decay",
     "keyframes",
     "workers",
+    "max_cached_frames",
     "bitrate_kbps",
 ];
+
+/// Default reader frame cache capacity in Standard resource mode when
+/// `max_cached_frames` is automatic (`0`).
+pub const DEFAULT_STANDARD_MAX_CACHED_FRAMES: usize = 2;
+
+/// Default reader frame cache capacity in Performance resource mode when
+/// `max_cached_frames` is automatic (`0`).
+pub const DEFAULT_PERFORMANCE_MAX_CACHED_FRAMES: usize = 8;
+
+/// Minimum reader frame cache capacity in YOLO resource mode when
+/// `max_cached_frames` is automatic (`0`); sources with more frames cache
+/// every frame without an artificial software ceiling.
+pub const DEFAULT_YOLO_MIN_MAX_CACHED_FRAMES: usize = 32;
+
+/// Resolve `PrecisionVideoReader` `max_cached_frames` from the requested
+/// setting, active resource mode, and source frame count.
+///
+/// A positive configured count is honored directly (floored at 2 because
+/// `PrecisionVideoReader` keeps two slots for decode lookback). Zero selects
+/// automatically from the active resource mode: Standard uses 2 frames,
+/// Performance uses 8 frames, and YOLO scales to hold the full source without
+/// an artificial software cap.
+pub fn resolve_max_cached_frames(
+    requested: u64,
+    mode: ResourceMode,
+    frame_count: usize,
+) -> usize {
+    if requested > 0 {
+        usize::try_from(requested).unwrap_or(usize::MAX).max(2)
+    } else {
+        match mode {
+            ResourceMode::Standard => DEFAULT_STANDARD_MAX_CACHED_FRAMES,
+            ResourceMode::Performance => DEFAULT_PERFORMANCE_MAX_CACHED_FRAMES,
+            ResourceMode::Yolo => frame_count.max(DEFAULT_YOLO_MIN_MAX_CACHED_FRAMES),
+        }
+    }
+}
 
 /// Allowed fields on a single keyframe entry.
 const KEYFRAME_FIELDS: &[&str] = &["frame", "strength", "angle", "center_x", "center_y"];
@@ -184,6 +222,9 @@ pub struct Settings {
     pub keyframes: Vec<Keyframe>,
     /// Requested CPU worker count (`0` selects active resource policy default).
     pub workers: usize,
+    /// Requested `PrecisionVideoReader` frame cache capacity (`0` selects active
+    /// resource policy default).
+    pub max_cached_frames: u64,
 }
 
 impl Default for Settings {
@@ -203,6 +244,7 @@ impl Default for Settings {
             temporal_decay: 0.5,
             keyframes: Vec::new(),
             workers: 0,
+            max_cached_frames: 0,
         }
     }
 }
@@ -258,6 +300,11 @@ impl Settings {
                 .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
             s.workers = usize::try_from(n)
                 .map_err(|_| format!("workers carries {n}, which is out of range"))?;
+        }
+        if let Some(value) = request.get("max_cached_frames") {
+            s.max_cached_frames = value
+                .as_u64()
+                .ok_or_else(|| format!("max_cached_frames must be a whole number, got {value}"))?;
         }
         if let Some(value) = request.get("keyframes") {
             let list = value
@@ -565,6 +612,8 @@ pub struct Report {
     pub workers: usize,
     /// Explicitly requested worker count (`0` means auto).
     pub requested_workers: usize,
+    /// Effective `PrecisionVideoReader` frame cache capacity (`0` when unused).
+    pub max_cached_frames: usize,
     /// Sum of per-pixel normalized channel deltas (for mean calculation).
     pub delta_sum: f64,
     /// Maximum normalized channel delta across all pixels.
@@ -590,6 +639,7 @@ impl Report {
         self.keyframe_count = self.keyframe_count.max(other.keyframe_count);
         self.workers = self.workers.max(other.workers);
         self.requested_workers = self.requested_workers.max(other.requested_workers);
+        self.max_cached_frames = self.max_cached_frames.max(other.max_cached_frames);
         self.delta_sum += other.delta_sum;
         self.max_delta = self.max_delta.max(other.max_delta);
         self.elapsed_ms = self.elapsed_ms.saturating_add(other.elapsed_ms);
@@ -635,6 +685,8 @@ impl Report {
             "max_delta": self.max_delta,
             "workers": self.workers,
             "requested_workers": settings.workers,
+            "max_cached_frames": self.max_cached_frames,
+            "requested_max_cached_frames": settings.max_cached_frames,
             "elapsed_ms": self.elapsed_ms,
             "memory_mode": self.memory_mode,
             "resident_bytes": self.resident_bytes,
@@ -1093,6 +1145,7 @@ pub fn blur_rgba8_temporal_frame(
             keyframe_count: settings.keyframes.len(),
             workers: active_workers,
             requested_workers: settings.workers,
+            max_cached_frames: 0,
             delta_sum: 0.0,
             max_delta: 0.0,
             elapsed_ms: started.elapsed().as_millis(),
@@ -1138,6 +1191,7 @@ pub fn blur_rgba8_temporal_frame(
         keyframe_count: settings.keyframes.len(),
         workers: spawned.max(1),
         requested_workers: settings.workers,
+        max_cached_frames: 0,
         delta_sum,
         max_delta,
         elapsed_ms: started.elapsed().as_millis(),
@@ -1377,6 +1431,7 @@ pub fn blur_samples16_temporal_frame(
             keyframe_count: settings.keyframes.len(),
             workers: active_workers,
             requested_workers: settings.workers,
+            max_cached_frames: 0,
             delta_sum: 0.0,
             max_delta: 0.0,
             elapsed_ms: started.elapsed().as_millis(),
@@ -1429,6 +1484,7 @@ pub fn blur_samples16_temporal_frame(
         keyframe_count: settings.keyframes.len(),
         workers: spawned.max(1),
         requested_workers: settings.workers,
+        max_cached_frames: 0,
         delta_sum,
         max_delta,
         elapsed_ms: started.elapsed().as_millis(),
@@ -2027,5 +2083,41 @@ mod tests {
         assert_eq!(mid.g, 6554);
         assert_eq!(mid.b, 3277);
         assert_eq!(mid.a, 65535);
+    }
+
+    #[test]
+    fn max_cached_frames_resolution_and_validation_honor_resource_modes_without_caps() {
+        assert_eq!(
+            resolve_max_cached_frames(0, ResourceMode::Standard, 120),
+            DEFAULT_STANDARD_MAX_CACHED_FRAMES
+        );
+        assert_eq!(
+            resolve_max_cached_frames(0, ResourceMode::Performance, 120),
+            DEFAULT_PERFORMANCE_MAX_CACHED_FRAMES
+        );
+        assert_eq!(
+            resolve_max_cached_frames(0, ResourceMode::Yolo, 12),
+            DEFAULT_YOLO_MIN_MAX_CACHED_FRAMES
+        );
+        assert_eq!(resolve_max_cached_frames(0, ResourceMode::Yolo, 120), 120);
+        // Explicit positive values are honored directly (floored at 2 for decode lookback)
+        // with no artificial upper ceiling.
+        assert_eq!(resolve_max_cached_frames(1, ResourceMode::Standard, 10), 2);
+        assert_eq!(resolve_max_cached_frames(6, ResourceMode::Standard, 10), 6);
+        assert_eq!(resolve_max_cached_frames(256, ResourceMode::Standard, 10), 256);
+
+        let parsed = Settings::from_json(&json!({"max_cached_frames": 24})).unwrap();
+        assert_eq!(parsed.max_cached_frames, 24);
+        assert!(validate_defaults(&json!({"max_cached_frames": 12})).is_ok());
+        assert!(validate_defaults(&json!({"max_cached_frames": -1})).is_err());
+        assert!(validate_defaults(&json!({"max_cached_frames": "twelve"})).is_err());
+        assert!(Settings::from_json(&json!({"max_cached_frames": -5})).is_err());
+        assert!(Settings::from_json(&json!({"max_cached_frames": 3.5})).is_err());
+
+        let mut report = Report::default();
+        report.max_cached_frames = 24;
+        let serialized = report.to_json(&parsed);
+        assert_eq!(serialized["max_cached_frames"], 24);
+        assert_eq!(serialized["requested_max_cached_frames"], 24);
     }
 }

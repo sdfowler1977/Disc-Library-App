@@ -16,6 +16,11 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "watch_state" => {
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -169,6 +174,7 @@ fn properties(name: &str, props: &mut Value) {
             props["temporal_frames"] = json!({"type":"integer","minimum":1});
             props["temporal_decay"] = json!({"type":"number","minimum":0,"maximum":1});
             props["workers"] = json!({"type":"integer","minimum":0});
+            props["max_cached_frames"] = json!({"type":"integer","minimum":0});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["keyframes"]["items"] = json!({
                 "type": "object",
@@ -182,6 +188,21 @@ fn properties(name: &str, props: &mut Value) {
                     "center_y": {"type": "number"}
                 }
             });
+        }
+        "watercolor_effect" => {
+            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["palette_detail"] = json!({
+                "type":"integer",
+                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+            });
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
         }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
@@ -333,6 +354,10 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "rolling_shutter" => {
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
+        }
         "tiff_sequence_export" => {
             // A panel choice control answers with text and the command line
             // and RPC answer with a number, so both spellings are accepted.
@@ -422,7 +447,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "motion_graphics" {
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
         let defs = props["template"]
             .as_object_mut()
             .unwrap()
@@ -745,7 +773,14 @@ mod tests {
     fn motion_blur_contract_exposes_all_controls_without_artificial_caps() {
         let entry = direct("motion_blur", "", "{}");
         let props = &entry["inputSchema"]["properties"];
-        for key in ["workers", "samples", "strength", "shutter_angle", "temporal_frames"] {
+        for key in [
+            "workers",
+            "max_cached_frames",
+            "samples",
+            "strength",
+            "shutter_angle",
+            "temporal_frames",
+        ] {
             assert!(
                 props[key].get("maximum").is_none(),
                 "motion_blur.{key} must not carry an artificial maximum: {}",
@@ -774,6 +809,7 @@ mod tests {
                     {"frame": 12, "strength": 48.0, "angle": 90.0, "center_x": 0.8, "center_y": 0.5}
                 ],
                 "workers": 128,
+                "max_cached_frames": 256,
                 "bitrate_kbps": 12000
             }),
             false,
@@ -796,6 +832,15 @@ mod tests {
             )
             .is_err(),
             "contract must refuse temporal_frames == 0"
+        );
+        assert!(
+            check(
+                "motion_blur",
+                &json!({"source": "in.png", "output": "out.png", "max_cached_frames": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse negative max_cached_frames"
         );
     }
 }
