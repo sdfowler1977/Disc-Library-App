@@ -300,6 +300,16 @@ pub struct ExtraSettings {
     pub capture_audio_channels: String,
     // Row 93: Runtime capture - default audio track bitrate in kbps
     pub capture_audio_bitrate_kbps: String,
+    // Moved-media recovery: extra folders searched for a moved source
+    pub recovery_folders: String,
+    // Moved-media recovery: directory levels searched under each folder
+    pub recovery_search_depth: usize,
+    // Moved-media recovery: confirm candidates by full content digest
+    pub recovery_verify_digest: bool,
+    // Moved-media recovery: ceiling on candidate matches reported per item
+    pub recovery_max_matches: usize,
+    // Moved-media recovery: explicit scan worker count (0 defers to the resource mode)
+    pub recovery_workers: u32,
 }
 
 impl Default for ExtraSettings {
@@ -366,6 +376,11 @@ impl Default for ExtraSettings {
             capture_audio_hz: String::new(),
             capture_audio_channels: String::new(),
             capture_audio_bitrate_kbps: String::new(),
+            recovery_folders: String::new(),
+            recovery_search_depth: 4,
+            recovery_verify_digest: true,
+            recovery_max_matches: 16,
+            recovery_workers: 0,
         }
     }
 }
@@ -487,6 +502,15 @@ impl ExtraSettings {
                 "adv.capture_audio_hz" => self.capture_audio_hz = v.to_owned(),
                 "adv.capture_audio_channels" => self.capture_audio_channels = v.to_owned(),
                 "adv.capture_audio_bitrate_kbps" => self.capture_audio_bitrate_kbps = v.to_owned(),
+                "adv.media_recovery_folders" => self.recovery_folders = v.to_owned(),
+                "adv.media_recovery_search_depth" => {
+                    self.recovery_search_depth = v.parse().unwrap_or(4)
+                }
+                "adv.media_recovery_verify_digest" => self.recovery_verify_digest = parse_truthy(v),
+                "adv.media_recovery_max_matches" => {
+                    self.recovery_max_matches = v.parse().unwrap_or(16)
+                }
+                "adv.media_recovery_workers" => self.recovery_workers = v.parse().unwrap_or(0),
                 "compute.parallel_encodes" => self.parallel_encodes = v.parse::<u32>().ok(),
                 "compute.threads" => self.threads = v.parse::<u32>().ok(),
                 // The cap.* capture rows fold into the unified settings file verbatim; an
@@ -612,6 +636,19 @@ impl ExtraSettings {
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
         push_str(&mut out, "adv.capture_audio_channels", &self.capture_audio_channels);
         push_str(&mut out, "adv.capture_audio_bitrate_kbps", &self.capture_audio_bitrate_kbps);
+        push_str(&mut out, "adv.media_recovery_folders", &self.recovery_folders);
+        if self.recovery_search_depth != 4 {
+            out.push_str(&format!("adv.media_recovery_search_depth={}\n", self.recovery_search_depth));
+        }
+        if !self.recovery_verify_digest {
+            out.push_str("adv.media_recovery_verify_digest=false\n");
+        }
+        if self.recovery_max_matches != 16 {
+            out.push_str(&format!("adv.media_recovery_max_matches={}\n", self.recovery_max_matches));
+        }
+        if self.recovery_workers != 0 {
+            out.push_str(&format!("adv.media_recovery_workers={}\n", self.recovery_workers));
+        }
         out
     }
 }
@@ -958,6 +995,14 @@ pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
         "adv.accelerator_tile" => value.parse::<usize>().is_ok_and(|n| n > 0),
         "adv.accelerator_halo" => value.parse::<usize>().is_ok(),
         "adv.accelerator_budget_ms" => value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0),
+        "adv.media_recovery_folders" => !value.contains(['\n', '\r', '\0']),
+        "adv.media_recovery_search_depth" => value.parse::<usize>().is_ok(),
+        "adv.media_recovery_verify_digest" => {
+            parse_truthy(value)
+                || matches!(value.trim(), "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF")
+        }
+        "adv.media_recovery_max_matches" => value.parse::<usize>().is_ok(),
+        "adv.media_recovery_workers" => value.parse::<u32>().is_ok(),
         _ => return Err(format!("Unknown accelerator setting: {key}")),
     };
     if !valid { return Err(format!("Invalid {key} value: {value:?}")); }
@@ -1867,6 +1912,11 @@ mod tests {
             capture_audio_hz: "48000".into(),
             capture_audio_channels: "2".into(),
             capture_audio_bitrate_kbps: "256".into(),
+            recovery_folders: "C:\\media;C:\\backup".into(),
+            recovery_search_depth: 6,
+            recovery_verify_digest: false,
+            recovery_max_matches: 24,
+            recovery_workers: 2,
         };
         let text = full.serialize_lines();
         let mut loaded = ExtraSettings::default();
@@ -2075,6 +2125,11 @@ mod tests {
             capture_audio_hz: "48000".into(),
             capture_audio_channels: "2".into(),
             capture_audio_bitrate_kbps: "256".into(),
+            recovery_folders: String::new(),
+            recovery_search_depth: 4,
+            recovery_verify_digest: true,
+            recovery_max_matches: 16,
+            recovery_workers: 0,
         };
 
         // CLI overrides win over GUI & env for every key

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:339d319c42e95527e77f641063e35afcc8a42e56226f8e4af35914f1f20d49f2",
+  "content_digest": "sha256:bf28a9a08bb47fc49cc8663c6dbdad0a6a6352ffcc251bedecba35ac578f17d2",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -726,6 +726,32 @@
         "digits:uint",
         "overwrite:bool",
         "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "jpeg_xl_sequence_export": {
+      "label": "JPEG XL sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "name:text",
+        "first_frame:uint",
+        "last_frame:uint",
+        "frame_step:uint",
+        "bit_depth:choice:0|8|10|12|16",
+        "quality:uint",
+        "encoding_mode:choice:auto|modular|vardct",
+        "progressive:bool",
+        "passes:uint",
+        "color_profile:choice:auto|srgb|bt709|display_p3|p3_pq|bt2020_sdr|bt2020_pq|bt2020_hlg|linear_srgb|linear_bt2020",
+        "icc_profile:path",
+        "max_icc_profile_bytes:uint",
+        "memory_budget_bytes:uint",
+        "intensity_target:float",
+        "accelerator:choice:auto|gpu|simd|cpu",
+        "workers:uint",
+        "read_cache_frames:uint",
+        "overwrite:bool",
         "yolo:bool"
       ]
     },
