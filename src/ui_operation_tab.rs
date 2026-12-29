@@ -3470,14 +3470,27 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
     let seconds = |value: f64| format!("{value:.2} s");
     match response["action"].as_str().unwrap_or("") {
         "status" => {
+            let incompatible = response["incompatible_records"].as_u64().unwrap_or(0);
+            let limit_text = |value: u64| {
+                if value == 0 {
+                    "unlimited".to_owned()
+                } else {
+                    value.to_string()
+                }
+            };
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Fingerprint index: {}  ·  {} record(s){}",
+                    "Fingerprint index: {}  ·  {} record(s){}{}",
                     response["index_path"].as_str().unwrap_or(""),
                     response["records"].as_u64().unwrap_or(0),
                     if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
                         format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if incompatible > 0 {
+                        format!("  ·  {incompatible} incompatible (reindex required)")
                     } else {
                         String::new()
                     },
@@ -3486,11 +3499,13 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Threshold {}  ·  minimum overlap {}  ·  window {} / hop {} samples  ·  workers {}  ·  subfolders {}",
+                    "Threshold {}  ·  minimum overlap {}  ·  window {} / hop {} samples  ·  peaks/frame {}  ·  times/hash {}  ·  workers {}  ·  subfolders {}",
                     format!("{:.1}%", response["threshold_percent"].as_f64().unwrap_or(0.0)),
                     seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
                     response["fft_size"].as_u64().unwrap_or(0),
                     response["hop_samples"].as_u64().unwrap_or(0),
+                    limit_text(response["max_peaks_per_frame"].as_u64().unwrap_or(0)),
+                    limit_text(response["max_times_per_hash"].as_u64().unwrap_or(0)),
                     response["workers"].as_u64().unwrap_or(0),
                     if response["recursive"].as_bool().unwrap_or(true) { "on" } else { "off" },
                 ),
@@ -3509,12 +3524,18 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             );
         }
         "scan" => {
+            let reindexed = response["reindexed"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Scan: {} file(s)  ·  {} indexed  ·  {} failed  ·  {} record(s) in {}",
+                    "Scan: {} file(s)  ·  {} indexed{}  ·  {} failed  ·  {} record(s) in {}",
                     response["scanned"].as_u64().unwrap_or(0),
                     response["indexed"].as_u64().unwrap_or(0),
+                    if reindexed > 0 {
+                        format!("  ·  {reindexed} reindexed")
+                    } else {
+                        String::new()
+                    },
                     response["failed"].as_u64().unwrap_or(0),
                     response["records"].as_u64().unwrap_or(0),
                     response["index_path"].as_str().unwrap_or(""),
@@ -3604,10 +3625,12 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         "index" => {
+            let incompatible = response["incompatible_records"].as_u64().unwrap_or(0);
+            let reindexed = response["reindexed"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Index {}: {} record(s){}{}",
+                    "Index {}: {} record(s){}{}{}{}",
                     response["index_path"].as_str().unwrap_or(""),
                     response["records"].as_array().map_or(0, |rows| rows.len()),
                     if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
@@ -3615,8 +3638,18 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     } else {
                         String::new()
                     },
+                    if incompatible > 0 {
+                        format!("  ·  {incompatible} incompatible")
+                    } else {
+                        String::new()
+                    },
                     if response["removed"].as_u64().unwrap_or(0) > 0 {
                         format!("  ·  {} pruned", response["removed"].as_u64().unwrap_or(0))
+                    } else {
+                        String::new()
+                    },
+                    if reindexed > 0 {
+                        format!("  ·  {reindexed} reindexed")
                     } else {
                         String::new()
                     },
@@ -14640,7 +14673,7 @@ impl App {
             }
             if value == "audio_fingerprint" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
-                for (key, fallback) in [("recursive", true), ("prune", false)] {
+                for (key, fallback) in [("recursive", true), ("prune", false), ("reindex", false)] {
                     self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
             }
@@ -17969,6 +18002,7 @@ impl App {
                         match key {
                             "recursive" => "Include subfolders".to_owned(),
                             "prune" => "Drop missing records".to_owned(),
+                            "reindex" => "Reindex incompatible".to_owned(),
                             _ => key.replace('_', " "),
                         },
                         if enabled { "On" } else { "Off" },
@@ -18517,6 +18551,20 @@ impl App {
                         "label" => "Session label",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "audio_fingerprint" {
+                    match key {
+                        "source" => "Source audio or media file",
+                        "sources" => "Sources (comma-separated paths)",
+                        "index_path" => "Index file (.jsonl)",
+                        "threshold_percent" => "Match threshold (%)",
+                        "min_match_seconds" => "Minimum overlap (s)",
+                        "fft_size" => "FFT window (samples)",
+                        "hop_samples" => "Frame hop (samples)",
+                        "max_peaks_per_frame" => "Max peaks/frame (0 for unlimited)",
+                        "max_times_per_hash" => "Max times/hash (0 for unlimited)",
+                        "workers" => "Workers (0 for all cores)",
+                        _ => key,
+                    }.replace('_', " ")
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -34744,5 +34792,170 @@ mod operation_tests {
                 .expect("GUI recovers after folder enumeration errors");
             assert_eq!(recovered["action"], serde_json::json!("status"));
         }
+    }
+
+    #[test]
+    fn audio_fingerprint_panel_exposes_limits_and_index_compatibility() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("audio-fingerprint-gui-limits");
+
+        // Verify operations widget declaration digest and audio_fingerprint fields.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+
+        let af_fields = widget_doc["controls"]["audio_fingerprint"]["fields"]
+            .as_array()
+            .expect("audio_fingerprint fields");
+        for expected in [
+            "max_peaks_per_frame:uint",
+            "max_times_per_hash:uint",
+            "reindex:bool",
+        ] {
+            assert!(
+                af_fields.iter().any(|f| f.as_str() == Some(expected)),
+                "widget declaration must expose {expected}: {af_fields:?}"
+            );
+        }
+
+        // Formatter surfaces unlimited limits, incompatibility notice, and reindex count.
+        let status_lines = format_audio_fingerprint_lines(&serde_json::json!({
+            "action": "status",
+            "index_path": "idx.jsonl",
+            "records": 2,
+            "skipped_records": 0,
+            "incompatible_records": 2,
+            "threshold_percent": 40.0,
+            "min_match_seconds": 3.0,
+            "fft_size": 4096,
+            "hop_samples": 4096,
+            "max_peaks_per_frame": 0,
+            "max_times_per_hash": 0,
+            "workers": 0,
+            "recursive": true,
+        }));
+        assert!(
+            status_lines.iter().any(|l| l.contains("2 incompatible (reindex required)")),
+            "status formatter reports incompatible records: {status_lines:?}"
+        );
+        let status_joined = status_lines.join(" ");
+        assert!(
+            status_joined.contains("peaks/frame unlimited")
+                && status_joined.contains("times/hash unlimited"),
+            "status formatter reports unlimited limits: {status_lines:?}"
+        );
+
+        // Write two real PCM WAV files (rich harmonic tone + gain-scaled copy).
+        let write_rich_wav = |path: &std::path::Path, gain: f32| {
+            let sample_rate = 16_000u32;
+            let frames = sample_rate as usize * 6;
+            let data_len = (frames * 2) as u32;
+            let freqs = [
+                240.0, 440.0, 680.0, 960.0, 1280.0, 1650.0, 2060.0,
+                2520.0, 3030.0, 3590.0, 4210.0, 4890.0,
+            ];
+            let mut wav = Vec::with_capacity(44 + frames * 2);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            for i in 0..frames {
+                let t = i as f64 / sample_rate as f64;
+                let mut s = 0.0f64;
+                for (k, &hz) in freqs.iter().enumerate() {
+                    s += (std::f64::consts::TAU * hz * t).sin() * (0.04 + 0.004 * (freqs.len() - k) as f64);
+                }
+                let q = ((s as f32 * gain).clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                wav.extend_from_slice(&q.to_le_bytes());
+            }
+            fs::write(path, &wav).unwrap();
+        };
+        let orig = data.path.join("orig.wav");
+        let copy = data.path.join("copy.wav");
+        let index_path = data.path.join("gui-index.jsonl");
+        write_rich_wav(&orig, 1.0);
+        write_rich_wav(&copy, 0.35);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_fingerprint").unwrap();
+
+        // 1. Fingerprint in GUI with max_peaks_per_frame=2 vs 0 (unlimited).
+        app.action("op:action:fingerprint").unwrap();
+        app.operation.source = orig.to_string_lossy().into_owned();
+        app.operation.fields.insert("max_peaks_per_frame".into(), "2".into());
+        execute(&mut app, &mut canvas);
+        let fp_2 = app.operation.last_response.clone().expect("GUI fingerprint at cap 2");
+        app.operation.fields.insert("max_peaks_per_frame".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let fp_all = app.operation.last_response.clone().expect("GUI fingerprint unlimited");
+        assert!(
+            fp_all["peak_count"].as_u64().unwrap() > fp_2["peak_count"].as_u64().unwrap(),
+            "GUI max_peaks_per_frame=0 retains more peaks than 2: {fp_2} vs {fp_all}"
+        );
+
+        // 2. Scan at hop_samples=1024, then match at hop_samples=4096 -> incompatibility error.
+        app.action("op:action:scan").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("sources".into(), orig.to_string_lossy().into_owned());
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "1024".into());
+        execute(&mut app, &mut canvas);
+        let scan_resp = app.operation.last_response.clone().expect("GUI scan succeeds");
+        assert_eq!(scan_resp["indexed"], serde_json::json!(1));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("incompatible"),
+            "GUI match with mismatched hop_samples must report incompatibility, got {:?}",
+            app.operation.result
+        );
+
+        // 3. Reindex via GUI index action with reindex toggle, then match succeeds.
+        app.action("op:action:index").unwrap();
+        app.operation.source.clear();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.action("op:toggle:reindex").unwrap();
+        execute(&mut app, &mut canvas);
+        let idx_resp = app.operation.last_response.clone().expect("GUI reindex succeeds");
+        assert_eq!(idx_resp["reindexed"], serde_json::json!(1));
+        assert_eq!(idx_resp["compatible"], serde_json::json!(true));
+
+        app.action("op:action:match").unwrap();
+        app.operation.source = copy.to_string_lossy().into_owned();
+        app.operation.fields.clear();
+        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
+        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert("max_times_per_hash".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let match_resp = app.operation.last_response.clone().expect("GUI match succeeds after reindex");
+        assert_eq!(match_resp["matched"], serde_json::json!(1));
+        assert_eq!(match_resp["max_times_per_hash"], serde_json::json!(0));
     }
 }

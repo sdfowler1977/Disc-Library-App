@@ -435,6 +435,10 @@ fn status_reports_the_settings_and_the_index() {
     assert_eq!(status["min_match_seconds"], json!(3.0));
     assert_eq!(status["fft_size"], json!(4096));
     assert_eq!(status["hop_samples"], json!(1024));
+    assert_eq!(status["max_peaks_per_frame"], json!(8));
+    assert_eq!(status["max_times_per_hash"], json!(8));
+    assert_eq!(status["compatible"], json!(true));
+    assert_eq!(status["incompatible_records"], json!(0));
     assert_eq!(status["workers"], json!(0));
     assert_eq!(status["recursive"], json!(true));
     assert_eq!(status["format"], json!("audio-fingerprint.constellation"));
@@ -979,9 +983,12 @@ fn served_mcp_carries_the_operation() {
     assert_eq!(schema["properties"]["min_match_seconds"]["minimum"], json!(0));
     assert_eq!(schema["properties"]["fft_size"]["minimum"], json!(256));
     assert_eq!(schema["properties"]["hop_samples"]["minimum"], json!(1));
+    assert_eq!(schema["properties"]["max_peaks_per_frame"]["minimum"], json!(0));
+    assert_eq!(schema["properties"]["max_times_per_hash"]["minimum"], json!(0));
     assert_eq!(schema["properties"]["workers"]["minimum"], json!(0));
     assert_eq!(schema["properties"]["recursive"]["type"], json!("boolean"));
     assert_eq!(schema["properties"]["prune"]["type"], json!("boolean"));
+    assert_eq!(schema["properties"]["reindex"]["type"], json!("boolean"));
     assert_eq!(schema["properties"]["sources"]["type"], json!("array"));
     assert_eq!(schema["properties"]["sources"]["minItems"], 1);
 
@@ -1380,4 +1387,274 @@ fn folder_enumeration_errors_surface_through_cli_and_served_rpc() {
         );
         assert_eq!(healthy_cli["matched"], json!(1));
     }
+}
+
+#[test]
+fn index_incompatibility_and_reindex_across_cli_settings_and_mcp() {
+    let fixtures = Fixtures::build("index-compat-e2e");
+    let data = &fixtures.data;
+
+    // 1. Scan original performance at hop_samples=1024 and verify match at 1024.
+    let scanned = fingerprint_ok(
+        data,
+        &json!({
+            "action": "scan",
+            "sources": [fixtures.original.display().to_string()],
+            "index_path": fixtures.index.display().to_string(),
+            "hop_samples": 1024,
+        }),
+    );
+    assert_eq!(scanned["indexed"], json!(1));
+    assert_eq!(scanned["analysis"]["hop_samples"], json!(1024));
+    assert_eq!(scanned["analysis"]["fft_size"], json!(4096));
+    assert_eq!(scanned["analysis"]["max_peaks_per_frame"], json!(8));
+
+    let matched_1024 = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "hop_samples": 1024,
+        }),
+    );
+    assert_eq!(matched_1024["matched"], json!(1));
+
+    // 2. Changing hop_samples to 4096 without reindexing reports incompatibility
+    //    in status and fails match on CLI and served MCP instead of silently
+    //    returning zero matches.
+    let status_4096 = fingerprint_ok(
+        data,
+        &json!({
+            "action": "status",
+            "index_path": fixtures.index.display().to_string(),
+            "hop_samples": 4096,
+        }),
+    );
+    assert_eq!(status_4096["compatible"], json!(false));
+    assert_eq!(status_4096["incompatible_records"], json!(1));
+    assert_eq!(status_4096["index_analysis"]["hop_samples"], json!(1024));
+
+    let cli_incompat = fingerprint_fails(
+        data,
+        &json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "hop_samples": 4096,
+        }),
+    );
+    assert!(
+        cli_incompat.contains("incompatible") && cli_incompat.contains("hop_samples=1024"),
+        "CLI mismatch error explains stored vs requested config: {cli_incompat}"
+    );
+
+    // Changing saved settings via --settings-set triggers the same protection.
+    settings_set(data, "audio_fingerprint.hop_samples=4096");
+    let server = Server::start(data);
+    let mcp_incompat = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(mcp_incompat["isError"], json!(true), "{mcp_incompat}");
+    let mcp_msg = mcp_incompat["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        mcp_msg.contains("incompatible") && mcp_msg.contains("hop_samples=4096"),
+        "MCP mismatch error explains incompatibility: {mcp_msg}"
+    );
+
+    // Scoped failure isolation: matching with explicit hop_samples=1024 still works.
+    let mcp_1024 = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+            "hop_samples": 1024,
+        }),
+    );
+    assert_eq!(mcp_1024["isError"], json!(false), "{mcp_1024}");
+    assert_eq!(mcp_1024["structuredContent"]["matched"], json!(1));
+
+    // 3. Reindexing under the saved hop_samples=4096 makes the index compatible
+    //    and restores matching over both MCP and CLI.
+    let mcp_reindex = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "index",
+            "index_path": fixtures.index.display().to_string(),
+            "reindex": true,
+        }),
+    );
+    assert_eq!(mcp_reindex["isError"], json!(false), "{mcp_reindex}");
+    assert_eq!(mcp_reindex["structuredContent"]["reindexed"], json!(1));
+    assert_eq!(mcp_reindex["structuredContent"]["compatible"], json!(true));
+
+    let mcp_match_4096 = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": fixtures.gained.display().to_string(),
+            "index_path": fixtures.index.display().to_string(),
+        }),
+    );
+    assert_eq!(mcp_match_4096["isError"], json!(false), "{mcp_match_4096}");
+    assert_eq!(mcp_match_4096["structuredContent"]["matched"], json!(1));
+    let gain_entry = find_match(&mcp_match_4096["structuredContent"], "performance.wav");
+    assert!(confidence_of(gain_entry) >= 80.0);
+}
+
+#[test]
+fn peak_and_hash_limits_configurable_via_settings_cli_and_mcp() {
+    let fixtures = Fixtures::build("limits-e2e");
+    let data = &fixtures.data;
+
+    // Synthesize a 14-tone harmonic WAV so varying max_peaks_per_frame visibly
+    // changes peak_count and hash_count on real decoded PCM audio.
+    let freqs = [
+        220.0, 410.0, 650.0, 920.0, 1230.0, 1580.0, 1970.0,
+        2410.0, 2890.0, 3420.0, 4010.0, 4650.0, 5350.0, 6110.0,
+    ];
+    let frames = 6 * RATE as usize;
+    let mut rich = vec![0.0f32; frames];
+    for (i, slot) in rich.iter_mut().enumerate() {
+        let t = i as f64 / RATE as f64;
+        let mut acc = 0.0f64;
+        for (k, &hz) in freqs.iter().enumerate() {
+            let amp = 0.045 + 0.004 * (freqs.len() - k) as f64;
+            acc += (std::f64::consts::TAU * hz * t).sin() * amp;
+        }
+        *slot = acc as f32;
+    }
+    let rich_wav = fixtures.root.join("rich-harmonics.wav");
+    write_wav(&rich_wav, RATE, &rich);
+
+    // Settings round-trip and negative-value refusals for both new parameters.
+    settings_set(data, "audio_fingerprint.max_peaks_per_frame=16");
+    settings_set(data, "audio_fingerprint.max_times_per_hash=0");
+    assert_eq!(
+        settings_get(data, "audio_fingerprint.max_peaks_per_frame")["value"],
+        json!(16)
+    );
+    assert_eq!(
+        settings_get(data, "audio_fingerprint.max_times_per_hash")["value"],
+        json!(0)
+    );
+    let status = fingerprint_ok(data, &json!({"action": "status"}));
+    assert_eq!(status["max_peaks_per_frame"], json!(16));
+    assert_eq!(status["max_times_per_hash"], json!(0));
+
+    let neg_peaks = cli_fails(data, &["--settings-set", "audio_fingerprint.max_peaks_per_frame=-1"]);
+    assert!(!neg_peaks.trim().is_empty());
+    let neg_times = cli_fails(data, &["--settings-set", "audio_fingerprint.max_times_per_hash=-1"]);
+    assert!(!neg_times.trim().is_empty());
+    let bad_cli_peaks = fingerprint_fails(data, &json!({"action": "status", "max_peaks_per_frame": -2}));
+    assert!(bad_cli_peaks.contains("peaks"));
+    let bad_cli_times = fingerprint_fails(data, &json!({"action": "status", "max_times_per_hash": -2}));
+    assert!(bad_cli_times.contains("times"));
+
+    // Compare CLI and MCP fingerprint counts across cap=2, cap=8, and 0 (unlimited).
+    let fp_2 = fingerprint_ok(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": rich_wav.display().to_string(),
+            "max_peaks_per_frame": 2,
+        }),
+    );
+    let fp_8 = fingerprint_ok(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": rich_wav.display().to_string(),
+            "max_peaks_per_frame": 8,
+        }),
+    );
+    let fp_unlimited = fingerprint_ok(
+        data,
+        &json!({
+            "action": "fingerprint",
+            "source": rich_wav.display().to_string(),
+            "max_peaks_per_frame": 0,
+        }),
+    );
+    assert!(
+        fp_2["peak_count"].as_u64().unwrap() < fp_8["peak_count"].as_u64().unwrap()
+            && fp_8["peak_count"].as_u64().unwrap() < fp_unlimited["peak_count"].as_u64().unwrap(),
+        "peaks should grow across 2/8/unlimited: {fp_2} / {fp_8} / {fp_unlimited}"
+    );
+    assert!(
+        fp_2["hash_count"].as_u64().unwrap() < fp_8["hash_count"].as_u64().unwrap()
+            && fp_8["hash_count"].as_u64().unwrap() < fp_unlimited["hash_count"].as_u64().unwrap(),
+        "hashes should grow across 2/8/unlimited: {fp_2} / {fp_8} / {fp_unlimited}"
+    );
+
+    // Repeating-chord recording: 11 seconds of a steady chord followed by 1
+    // second of a distinct ending chord. Matching the tail [8s..12s] as the
+    // query against the full recording tests per-hash occurrence retention:
+    // with max_times_per_hash=2 only the first ~0.13s of chord occurrences are
+    // kept in the reference, whereas max_times_per_hash=0 (unlimited) retains
+    // the occurrences at [8s..11s] as well, raising agreements and aligning at
+    // -8.0s over both CLI and served MCP.
+    let chord_frames = 12 * RATE as usize;
+    let switch_at = 11 * RATE as usize;
+    let chord: Vec<f32> = (0..chord_frames)
+        .map(|i| {
+            let t = i as f64 / RATE as f64;
+            if i < switch_at {
+                ((std::f64::consts::TAU * 440.0 * t).sin() * 0.55
+                    + (std::f64::consts::TAU * 1320.0 * t).sin() * 0.25) as f32
+            } else {
+                ((std::f64::consts::TAU * 660.0 * t).sin() * 0.45
+                    + (std::f64::consts::TAU * 990.0 * t).sin() * 0.25
+                    + (std::f64::consts::TAU * 1760.0 * t).sin() * 0.20) as f32
+            }
+        })
+        .collect();
+    let long_chord = fixtures.root.join("repeating-chord.wav");
+    let tail_chord = fixtures.root.join("repeating-chord-tail.wav");
+    write_wav(&long_chord, RATE, &chord);
+    write_wav(&tail_chord, RATE, &chord[8 * RATE as usize..]);
+
+    let capped_match = fingerprint_ok(
+        data,
+        &json!({
+            "action": "match",
+            "source": tail_chord.display().to_string(),
+            "sources": [long_chord.display().to_string()],
+            "max_times_per_hash": 2,
+            "min_match_seconds": 0.0,
+        }),
+    );
+    let capped_entry = find_match(&capped_match, "repeating-chord.wav");
+
+    let server = Server::start(data);
+    let unlimited_mcp = server.call(
+        "audio_fingerprint",
+        json!({
+            "action": "match",
+            "source": tail_chord.display().to_string(),
+            "sources": [long_chord.display().to_string()],
+            "max_times_per_hash": 0,
+            "min_match_seconds": 0.0,
+        }),
+    );
+    assert_eq!(unlimited_mcp["isError"], json!(false), "{unlimited_mcp}");
+    assert_eq!(unlimited_mcp["structuredContent"]["max_times_per_hash"], json!(0));
+    let unlimited_entry = find_match(&unlimited_mcp["structuredContent"], "repeating-chord.wav");
+    assert_eq!(unlimited_entry["matched"], json!(true), "{unlimited_entry}");
+    assert!(
+        between(offset_of(unlimited_entry), -8.25, -7.75),
+        "unlimited occurrences align the tail at -8s: {unlimited_entry}"
+    );
+    assert!(
+        confidence_of(unlimited_entry) > confidence_of(capped_entry)
+            || unlimited_entry["agreements"].as_u64().unwrap()
+                > capped_entry["agreements"].as_u64().unwrap(),
+        "unlimited max_times_per_hash retains more agreeing evidence than cap=2: capped={capped_entry}, unlimited={unlimited_entry}"
+    );
 }

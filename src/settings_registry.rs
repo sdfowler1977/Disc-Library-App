@@ -6419,8 +6419,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "audio_fingerprint",
-        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, index_path, threshold_percent, min_match_seconds, fft_size, hop_samples, workers, recursive, prune)",
-        r#"{"threshold_percent":40.0,"min_match_seconds":3.0,"fft_size":4096,"hop_samples":1024,"workers":0,"recursive":true}"#,
+        "Acoustic fingerprint matching across files and folders after re-encoding, gain change or trimming (status, fingerprint, scan, match, index; source, sources, index_path, threshold_percent, min_match_seconds, fft_size, hop_samples, max_peaks_per_frame, max_times_per_hash, workers, recursive, prune, reindex)",
+        r#"{"threshold_percent":40.0,"min_match_seconds":3.0,"fft_size":4096,"hop_samples":1024,"max_peaks_per_frame":8,"max_times_per_hash":8,"workers":0,"recursive":true}"#,
     ),
     (
         "cd_rip",
@@ -9408,6 +9408,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Int(1024),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_peaks_per_frame",
+        "Maximum spectral peaks kept per frame, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_fingerprint.max_times_per_hash",
+        "Maximum anchor occurrences kept per hash during alignment, zero for unlimited",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));

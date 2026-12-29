@@ -9911,9 +9911,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "min_match_seconds": {"type": "number", "minimum": 0},
                     "fft_size": {"type": "integer", "minimum": 256},
                     "hop_samples": {"type": "integer", "minimum": 1},
+                    "max_peaks_per_frame": {"type": "integer", "minimum": 0},
+                    "max_times_per_hash": {"type": "integer", "minimum": 0},
                     "workers": {"type": "integer", "minimum": 0},
                     "recursive": {"type": "boolean"},
                     "prune": {"type": "boolean"},
+                    "reindex": {"type": "boolean"},
                     "input": {"type": ["object", "string"]},
                 });
                 entry["inputSchema"]["required"] = json!([]);

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:71d9501c840420de6644fc62cf6da9cd603880b7ed183689364881e3f9a1b463",
+  "content_digest": "sha256:80faeb4f0aa9e4ec15b8fb11f5d47492d0a55b2376d7a28024754ece80b3abf3",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -3135,7 +3135,7 @@
       "label": "Acoustic fingerprint",
       "description": "Find matching recordings across files and folders after re-encoding, gain change or trimming.",
       "actions": ["status", "fingerprint", "scan", "match", "index"],
-      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "fft_size:uint", "hop_samples:uint", "workers:uint", "recursive:bool", "prune:bool"]
+      "fields": ["source:path", "sources:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
     },
     "autopilot": {
       "label": "Autopilot",

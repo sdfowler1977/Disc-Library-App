@@ -40,6 +40,12 @@ pub const DEFAULT_HOP_SAMPLES: i64 = 1024;
 pub const DEFAULT_THRESHOLD_PERCENT: f64 = 40.0;
 /// The overlap seconds a match must keep unless the user sets another.
 pub const DEFAULT_MIN_MATCH_SECONDS: f64 = 3.0;
+/// The strongest peaks one frame contributes unless the user sets another
+/// (0 retains every detected spectral peak without truncation).
+pub const DEFAULT_MAX_PEAKS_PER_FRAME: i64 = 8;
+/// The anchor times kept per hash on each alignment side unless the user sets
+/// another (0 retains every occurrence without truncation).
+pub const DEFAULT_MAX_TIMES_PER_HASH: i64 = 8;
 
 /// The fixed analysis rate every fingerprint is computed at. Each file is
 /// resampled to it before the transform, so a copy of one performance placed
@@ -55,6 +61,8 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "index_path",
     "fft_size",
     "hop_samples",
+    "max_peaks_per_frame",
+    "max_times_per_hash",
     "workers",
     "recursive",
 ];
@@ -79,11 +87,6 @@ const RELATIVE_FLOOR: f64 = 0.30;
 /// average, in bins.
 const PEAK_NEIGHBOURS: usize = 2;
 const FLOOR_WINDOW_BINS: usize = 16;
-/// The strongest peaks one frame contributes. Keeping the count low makes the
-/// constellation tonal-dominated: the loud pitch peaks survive a re-encode or a
-/// resample, while the weak peaks between them do not, so a sparse set agrees
-/// across copies instead of being diluted by peaks that drift apart.
-const MAX_PEAKS_PER_FRAME: usize = 8;
 /// How many frames ahead each peak is paired, and the frame distances the
 /// pairing uses. A constant frame distance keeps the time distance in the
 /// hash stable across copies.
@@ -98,23 +101,104 @@ const FREQUENCY_BINS_PER_BUCKET: usize = 32;
 const HASH_DT_HZ: f64 = 16.0;
 /// The offset grid matching votes on: one step per 1/64 of a second.
 const OFFSET_HZ: f64 = 64.0;
-/// The anchor times kept per hash on each side, so a chord repeated through
-/// a song cannot blow the comparison up.
-const MAX_TIMES_PER_HASH: usize = 8;
 
 // ---------------------------------------------------------------------------
 // The operation settings
 // ---------------------------------------------------------------------------
 
+/// The analysis parameters that determine the hashes stored inside an index
+/// record. Two fingerprints are only comparable when they share the same
+/// analysis configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnalysisConfig {
+    pub analysis_sample_rate: u32,
+    pub fft_size: usize,
+    pub hop_samples: usize,
+    pub max_peaks_per_frame: usize,
+}
+
+impl AnalysisConfig {
+    pub fn from_settings(settings: &MatchSettings) -> Self {
+        Self {
+            analysis_sample_rate: ANALYSIS_SAMPLE_RATE,
+            fft_size: settings.fft_size,
+            hop_samples: settings.hop_samples,
+            max_peaks_per_frame: settings.max_peaks_per_frame,
+        }
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "analysis_sample_rate": self.analysis_sample_rate,
+            "fft_size": self.fft_size,
+            "hop_samples": self.hop_samples,
+            "max_peaks_per_frame": self.max_peaks_per_frame,
+        })
+    }
+
+    fn from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or("the record analysis configuration must be an object")?;
+        let sample_rate_raw = obj
+            .get("analysis_sample_rate")
+            .and_then(Value::as_u64)
+            .ok_or("the record analysis_sample_rate must be a positive integer")?;
+        if sample_rate_raw == 0 || sample_rate_raw > u32::MAX as u64 {
+            return Err("the record analysis_sample_rate is out of range".into());
+        }
+        let fft_raw = obj
+            .get("fft_size")
+            .and_then(Value::as_i64)
+            .ok_or("the record fft_size must be a power of two")?;
+        let fft_size = valid_fft_size(fft_raw)?;
+        let hop_raw = obj
+            .get("hop_samples")
+            .and_then(Value::as_i64)
+            .ok_or("the record hop_samples must be a positive integer")?;
+        if hop_raw < 1 {
+            return Err("the record hop_samples must be at least one".into());
+        }
+        let peaks_raw = obj
+            .get("max_peaks_per_frame")
+            .and_then(Value::as_i64)
+            .ok_or("the record max_peaks_per_frame must be zero or more")?;
+        if peaks_raw < 0 {
+            return Err("the record max_peaks_per_frame must be zero or more".into());
+        }
+        Ok(Self {
+            analysis_sample_rate: sample_rate_raw as u32,
+            fft_size,
+            hop_samples: hop_raw as usize,
+            max_peaks_per_frame: peaks_raw as usize,
+        })
+    }
+
+    fn describe(self) -> String {
+        let peaks = if self.max_peaks_per_frame == 0 {
+            "unlimited".to_owned()
+        } else {
+            self.max_peaks_per_frame.to_string()
+        };
+        format!(
+            "analysis_sample_rate={}, fft_size={}, hop_samples={}, max_peaks_per_frame={}",
+            self.analysis_sample_rate, self.fft_size, self.hop_samples, peaks
+        )
+    }
+}
+
 /// The runtime settings one matching session runs at. Every operational
 /// parameter is user-configurable through the CLI, the served RPC and the
 /// UI; nothing here is a ceiling the program invented.
+#[derive(Clone)]
 pub struct MatchSettings {
     pub threshold_percent: f64,
     pub min_match_seconds: f64,
     pub index_path: PathBuf,
     pub fft_size: usize,
     pub hop_samples: usize,
+    pub max_peaks_per_frame: usize,
+    pub max_times_per_hash: usize,
     pub workers: usize,
     pub recursive: bool,
 }
@@ -127,6 +211,8 @@ impl Default for MatchSettings {
             index_path: default_index_path(),
             fft_size: DEFAULT_FFT_SIZE as usize,
             hop_samples: DEFAULT_HOP_SAMPLES as usize,
+            max_peaks_per_frame: DEFAULT_MAX_PEAKS_PER_FRAME as usize,
+            max_times_per_hash: DEFAULT_MAX_TIMES_PER_HASH as usize,
             workers: 0,
             recursive: true,
         }
@@ -189,6 +275,24 @@ fn settings_from_request(fields: &Map<String, Value>) -> Result<MatchSettings, S
         }
         settings.hop_samples = value as usize;
     }
+    if let Some(raw) = fields.get("max_peaks_per_frame").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The maximum peaks per frame must be zero or more")?;
+        if value < 0 {
+            return Err("The maximum peaks per frame must be zero or more".into());
+        }
+        settings.max_peaks_per_frame = value as usize;
+    }
+    if let Some(raw) = fields.get("max_times_per_hash").filter(|v| !v.is_null()) {
+        let value = raw
+            .as_i64()
+            .ok_or("The maximum times per hash must be zero or more")?;
+        if value < 0 {
+            return Err("The maximum times per hash must be zero or more".into());
+        }
+        settings.max_times_per_hash = value as usize;
+    }
     if let Some(raw) = fields.get("workers").filter(|v| !v.is_null()) {
         let value = raw
             .as_i64()
@@ -225,7 +329,13 @@ pub fn validate_default_field(field: &str, value: Value) -> Result<(), String> {
     let mut fields = Map::new();
     fields.insert(field.to_owned(), value.clone());
     match field {
-        "threshold_percent" | "min_match_seconds" | "fft_size" | "hop_samples" | "workers" => {
+        "threshold_percent"
+        | "min_match_seconds"
+        | "fft_size"
+        | "hop_samples"
+        | "max_peaks_per_frame"
+        | "max_times_per_hash"
+        | "workers" => {
             settings_from_request(&fields)?;
         }
         "recursive" => {
@@ -270,6 +380,8 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<String>, String> {
         "index_path".to_owned(),
         "fft_size".to_owned(),
         "hop_samples".to_owned(),
+        "max_peaks_per_frame".to_owned(),
+        "max_times_per_hash".to_owned(),
         "workers".to_owned(),
         "recursive".to_owned(),
     ];
@@ -282,6 +394,7 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<String>, String> {
         }
         "index" => {
             allowed.push("prune".to_owned());
+            allowed.push("reindex".to_owned());
         }
         other => return Err(format!("Unknown audio_fingerprint action {other}")),
     }
@@ -305,6 +418,14 @@ pub fn validate_policy(request: &Value) -> Result<(), String> {
         }
     }
     settings_from_request(fields)?;
+    if let Some(raw) = fields.get("prune").filter(|v| !v.is_null()) {
+        raw.as_bool()
+            .ok_or("The prune switch must be true or false")?;
+    }
+    if let Some(raw) = fields.get("reindex").filter(|v| !v.is_null()) {
+        raw.as_bool()
+            .ok_or("The reindex switch must be true or false")?;
+    }
     if let Some(raw_sources) = fields.get("sources").filter(|v| !v.is_null()) {
         let list = raw_sources
             .as_array()
@@ -428,8 +549,14 @@ fn pack_hash(f1: u64, f2: u64, dt_bucket: u64) -> u64 {
 }
 
 /// The spectral peaks of one magnitude spectrum: local maxima that stand
-/// above a relative floor, strongest first.
-fn frame_peaks(mag: &[f64], sample_rate: u32, fft_size: usize) -> Vec<(usize, f64)> {
+/// above a relative floor, strongest first. When `max_peaks_per_frame` is
+/// zero, every qualifying peak is retained without truncation.
+fn frame_peaks(
+    mag: &[f64],
+    sample_rate: u32,
+    fft_size: usize,
+    max_peaks_per_frame: usize,
+) -> Vec<(usize, f64)> {
     let half = mag.len() / 2;
     let hz_per_bin = sample_rate as f64 / fft_size as f64;
     let lo = ((MIN_FREQ_HZ / hz_per_bin).ceil() as usize).clamp(2, half.saturating_sub(4));
@@ -455,12 +582,20 @@ fn frame_peaks(mag: &[f64], sample_rate: u32, fft_size: usize) -> Vec<(usize, f6
         }
     }
     peaks.sort_by(|left, right| right.1.total_cmp(&left.1).then(left.0.cmp(&right.0)));
-    peaks.truncate(MAX_PEAKS_PER_FRAME);
+    if max_peaks_per_frame > 0 {
+        peaks.truncate(max_peaks_per_frame);
+    }
     peaks
 }
 
 /// Compute the fingerprint of one mono channel at its input sample rate.
-pub fn fingerprint_sound(samples: &[f32], sample_rate: u32, fft_size: usize, hop: usize) -> Fingerprint {
+pub fn fingerprint_sound(
+    samples: &[f32],
+    sample_rate: u32,
+    fft_size: usize,
+    hop: usize,
+    max_peaks_per_frame: usize,
+) -> Fingerprint {
     let duration = if sample_rate == 0 {
         0.0
     } else {
@@ -486,7 +621,7 @@ pub fn fingerprint_sound(samples: &[f32], sample_rate: u32, fft_size: usize, hop
             .zip(im.iter())
             .map(|(r, i)| (r * r + i * i).sqrt())
             .collect();
-        let peaks = frame_peaks(&mag, sample_rate, fft_size);
+        let peaks = frame_peaks(&mag, sample_rate, fft_size, max_peaks_per_frame);
         peak_count += peaks.len();
         frames.push(peaks);
         start += hop;
@@ -561,8 +696,13 @@ fn fingerprint_file(
     }
     let analysis =
         disc_library::audio_codecs::resample_f32(&samples, 1, sample_rate, ANALYSIS_SAMPLE_RATE);
-    let mut fingerprint =
-        fingerprint_sound(&analysis, ANALYSIS_SAMPLE_RATE, settings.fft_size, settings.hop_samples);
+    let mut fingerprint = fingerprint_sound(
+        &analysis,
+        ANALYSIS_SAMPLE_RATE,
+        settings.fft_size,
+        settings.hop_samples,
+        settings.max_peaks_per_frame,
+    );
     fingerprint.sample_rate = sample_rate;
     if fingerprint.anchors.is_empty() {
         return Err(format!(
@@ -584,12 +724,13 @@ struct IndexRecord {
     sample_rate: u32,
     duration_seconds: f64,
     peak_count: usize,
+    analysis_config: Option<AnalysisConfig>,
     fingerprint: Fingerprint,
 }
 
 impl IndexRecord {
     fn to_json(&self) -> Value {
-        json!({
+        let mut entry = json!({
             "format": FORMAT_MARKER,
             "path": self.path.to_string_lossy(),
             "sample_rate": self.sample_rate,
@@ -602,7 +743,11 @@ impl IndexRecord {
                 .iter()
                 .map(|(hash, time)| json!([hash, time]))
                 .collect::<Vec<Value>>(),
-        })
+        });
+        if let Some(config) = self.analysis_config {
+            entry["analysis"] = config.to_json();
+        }
+        entry
     }
 
     fn from_json(value: &Value) -> Result<IndexRecord, String> {
@@ -615,6 +760,10 @@ impl IndexRecord {
         let sample_rate = value["sample_rate"].as_u64().unwrap_or(0) as u32;
         let duration_seconds = value["duration_seconds"].as_f64().unwrap_or(0.0);
         let peak_count = value["peak_count"].as_u64().unwrap_or(0) as usize;
+        let analysis_config = match value.get("analysis") {
+            None | Some(Value::Null) => None,
+            Some(raw) => Some(AnalysisConfig::from_json(raw)?),
+        };
         let entries = value["fingerprints"].as_array().ok_or("the record carries no fingerprints")?;
         let mut anchors = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -628,6 +777,7 @@ impl IndexRecord {
             sample_rate,
             duration_seconds,
             peak_count,
+            analysis_config,
             fingerprint: Fingerprint {
                 sample_rate,
                 duration_seconds,
@@ -635,6 +785,59 @@ impl IndexRecord {
                 anchors,
             },
         })
+    }
+}
+
+/// Summarize the analysis configuration shared by every record in an index,
+/// or `Null` when the index is empty, legacy, or mixed.
+fn index_analysis_summary(records: &[IndexRecord]) -> Value {
+    let Some(first) = records.first().and_then(|record| record.analysis_config) else {
+        return Value::Null;
+    };
+    if records.iter().all(|record| record.analysis_config == Some(first)) {
+        first.to_json()
+    } else {
+        Value::Null
+    }
+}
+
+/// Describe why an index cannot be matched under `expected` without reindexing,
+/// or `None` when every record matches `expected`.
+fn index_incompatibility_error(
+    index_path: &Path,
+    records: &[IndexRecord],
+    expected: AnalysisConfig,
+) -> Option<String> {
+    let incompatible: Vec<Option<AnalysisConfig>> = records
+        .iter()
+        .filter(|record| record.analysis_config != Some(expected))
+        .map(|record| record.analysis_config)
+        .collect();
+    if incompatible.is_empty() {
+        return None;
+    }
+    let count = incompatible.len();
+    let first = incompatible[0];
+    if incompatible.iter().all(|cfg| *cfg == first) {
+        match first {
+            Some(recorded) => Some(format!(
+                "Index {} has {count} incompatible record(s) indexed with {}, which does not match the current settings ({}). Reindex with action \"index\" (reindex: true), re-scan the sources, or match with matching settings.",
+                index_path.display(),
+                recorded.describe(),
+                expected.describe()
+            )),
+            None => Some(format!(
+                "Index {} has {count} incompatible record(s) without saved analysis configuration; current settings require {}. Reindex with action \"index\" (reindex: true) or re-scan the sources.",
+                index_path.display(),
+                expected.describe()
+            )),
+        }
+    } else {
+        Some(format!(
+            "Index {} has {count} incompatible record(s) whose analysis configuration does not match the current settings ({}). Reindex with action \"index\" (reindex: true) or re-scan the sources.",
+            index_path.display(),
+            expected.describe()
+        ))
     }
 }
 
@@ -703,18 +906,18 @@ pub struct Alignment {
     pub matched: bool,
 }
 
-fn align(query: &Fingerprint, reference: &Fingerprint) -> Alignment {
+fn align(query: &Fingerprint, reference: &Fingerprint, max_times_per_hash: usize) -> Alignment {
     let mut reference_by_hash: HashMap<u64, Vec<f64>> = HashMap::new();
     for (hash, time) in &reference.anchors {
         let entry = reference_by_hash.entry(*hash).or_default();
-        if entry.len() < MAX_TIMES_PER_HASH {
+        if max_times_per_hash == 0 || entry.len() < max_times_per_hash {
             entry.push(*time);
         }
     }
     let mut query_by_hash: HashMap<u64, Vec<f64>> = HashMap::new();
     for (hash, time) in &query.anchors {
         let entry = query_by_hash.entry(*hash).or_default();
-        if entry.len() < MAX_TIMES_PER_HASH {
+        if max_times_per_hash == 0 || entry.len() < max_times_per_hash {
             entry.push(*time);
         }
     }
@@ -911,15 +1114,26 @@ pub fn operation(x: &Value) -> Result<Value, String> {
 
 fn status_report(settings: &MatchSettings) -> Result<Value, String> {
     let (records, skipped) = read_index(&settings.index_path)?;
+    let expected = AnalysisConfig::from_settings(settings);
+    let incompatible = records
+        .iter()
+        .filter(|record| record.analysis_config != Some(expected))
+        .count();
+    let index_analysis = index_analysis_summary(&records);
     Ok(json!({
         "action": "status",
         "index_path": settings.index_path.to_string_lossy(),
         "records": records.len(),
         "skipped_records": skipped,
+        "incompatible_records": incompatible,
+        "compatible": incompatible == 0,
+        "index_analysis": index_analysis,
         "threshold_percent": settings.threshold_percent,
         "min_match_seconds": settings.min_match_seconds,
         "fft_size": settings.fft_size,
         "hop_samples": settings.hop_samples,
+        "max_peaks_per_frame": settings.max_peaks_per_frame,
+        "max_times_per_hash": settings.max_times_per_hash,
         "workers": settings.workers,
         "recursive": settings.recursive,
         "format": FORMAT_MARKER,
@@ -936,6 +1150,7 @@ fn fingerprint_action(fields: &Map<String, Value>, settings: &MatchSettings) -> 
         "duration_seconds": fingerprint.duration_seconds,
         "peak_count": fingerprint.peak_count,
         "hash_count": fingerprint.anchors.len(),
+        "analysis": AnalysisConfig::from_settings(settings).to_json(),
     }))
 }
 
@@ -958,6 +1173,7 @@ where
     }
     let files = expand_inputs_with(&inputs, settings.recursive, read_dir)?;
     let (mut records, skipped_records) = read_index(&settings.index_path)?;
+    let expected = AnalysisConfig::from_settings(settings);
     let mut results = Vec::with_capacity(files.len());
     // The scans run on the bounded worker pool; the index is written once,
     // in the stable input order, so two scans of one folder cannot race.
@@ -972,6 +1188,7 @@ where
                     sample_rate: fingerprint.sample_rate,
                     duration_seconds: fingerprint.duration_seconds,
                     peak_count: fingerprint.peak_count,
+                    analysis_config: Some(expected),
                     fingerprint: fingerprint.clone(),
                 });
                 results.push(json!({
@@ -995,6 +1212,49 @@ where
             }
         }
     }
+    // Keep the index internally consistent when settings changed since earlier
+    // records were written: reindex any remaining incompatible records under
+    // the current analysis settings before persisting, or refuse without
+    // modifying the index if any existing record cannot be reindexed.
+    let stale_indices: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.analysis_config != Some(expected))
+        .map(|(idx, _)| idx)
+        .collect();
+    let mut reindexed = 0usize;
+    if !stale_indices.is_empty() {
+        let stale_paths: Vec<PathBuf> = stale_indices
+            .iter()
+            .map(|&idx| records[idx].path.clone())
+            .collect();
+        let reindex_outcomes = scan_files(&stale_paths, settings);
+        for (&idx, outcome) in stale_indices.iter().zip(reindex_outcomes) {
+            match outcome {
+                Ok((fingerprint, canonical)) => {
+                    records[idx] = IndexRecord {
+                        path: canonical,
+                        sample_rate: fingerprint.sample_rate,
+                        duration_seconds: fingerprint.duration_seconds,
+                        peak_count: fingerprint.peak_count,
+                        analysis_config: Some(expected),
+                        fingerprint,
+                    };
+                    reindexed += 1;
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Index {} has {} existing incompatible record(s) that could not be reindexed under {} (failed on {}: {}). Prune missing records with action \"index\" (prune: true) or use a separate index_path.",
+                        settings.index_path.display(),
+                        stale_indices.len(),
+                        expected.describe(),
+                        records[idx].path.display(),
+                        error
+                    ));
+                }
+            }
+        }
+    }
     write_index(&settings.index_path, &records)?;
     let indexed = results
         .iter()
@@ -1005,9 +1265,11 @@ where
         "index_path": settings.index_path.to_string_lossy(),
         "scanned": results.len(),
         "indexed": indexed,
+        "reindexed": reindexed,
         "failed": results.len() - indexed,
         "records": records.len(),
         "skipped_records": skipped_records,
+        "analysis": expected.to_json(),
         "results": results,
     }))
 }
@@ -1054,15 +1316,7 @@ fn scan_files(
     let mut handles = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let owned: Vec<PathBuf> = chunk.to_vec();
-        let settings = MatchSettings {
-            threshold_percent: settings.threshold_percent,
-            min_match_seconds: settings.min_match_seconds,
-            index_path: settings.index_path.clone(),
-            fft_size: settings.fft_size,
-            hop_samples: settings.hop_samples,
-            workers: settings.workers,
-            recursive: settings.recursive,
-        };
+        let settings = settings.clone();
         handles.push(std::thread::spawn(move || {
             owned
                 .iter()
@@ -1138,6 +1392,10 @@ where
     } else {
         let (records, skipped) = read_index(&settings.index_path)?;
         skipped_records = skipped;
+        let expected = AnalysisConfig::from_settings(settings);
+        if let Some(incompat) = index_incompatibility_error(&settings.index_path, &records, expected) {
+            return Err(incompat);
+        }
         records
             .into_iter()
             .filter(|record| record.path != query_path)
@@ -1160,7 +1418,7 @@ where
     }
     let mut alignments: Vec<Alignment> = Vec::new();
     for (path, reference) in &candidates {
-        let mut alignment = align(&query, reference);
+        let mut alignment = align(&query, reference, settings.max_times_per_hash);
         alignment.path = path.clone();
         alignment.matched = alignment.confidence_percent >= settings.threshold_percent
             && alignment.overlap_seconds >= settings.min_match_seconds;
@@ -1198,21 +1456,67 @@ where
         "matched": match_count,
         "threshold_percent": settings.threshold_percent,
         "min_match_seconds": settings.min_match_seconds,
+        "max_peaks_per_frame": settings.max_peaks_per_frame,
+        "max_times_per_hash": settings.max_times_per_hash,
+        "analysis": AnalysisConfig::from_settings(settings).to_json(),
     }))
 }
 
 fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result<Value, String> {
     let (mut records, skipped) = read_index(&settings.index_path)?;
+    let expected = AnalysisConfig::from_settings(settings);
     let prune = field_bool(fields, "prune").unwrap_or(false);
+    let reindex = field_bool(fields, "reindex").unwrap_or(false);
     let mut removed = 0usize;
     if prune {
         let before = records.len();
         records.retain(|record| record.path.exists());
         removed = before - records.len();
-        if removed > 0 {
-            write_index(&settings.index_path, &records)?;
+    }
+    let mut reindexed = 0usize;
+    if reindex {
+        let stale_indices: Vec<usize> = records
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.analysis_config != Some(expected))
+            .map(|(idx, _)| idx)
+            .collect();
+        if !stale_indices.is_empty() {
+            let stale_paths: Vec<PathBuf> = stale_indices
+                .iter()
+                .map(|&idx| records[idx].path.clone())
+                .collect();
+            let outcomes = scan_files(&stale_paths, settings);
+            for (&idx, outcome) in stale_indices.iter().zip(outcomes) {
+                match outcome {
+                    Ok((fingerprint, canonical)) => {
+                        records[idx] = IndexRecord {
+                            path: canonical,
+                            sample_rate: fingerprint.sample_rate,
+                            duration_seconds: fingerprint.duration_seconds,
+                            peak_count: fingerprint.peak_count,
+                            analysis_config: Some(expected),
+                            fingerprint,
+                        };
+                        reindexed += 1;
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "Failed to reindex {}: {error}",
+                            records[idx].path.display()
+                        ));
+                    }
+                }
+            }
         }
     }
+    if removed > 0 || reindexed > 0 {
+        write_index(&settings.index_path, &records)?;
+    }
+    let incompatible = records
+        .iter()
+        .filter(|record| record.analysis_config != Some(expected))
+        .count();
     let entries: Vec<Value> = records
         .iter()
         .map(|record| {
@@ -1221,6 +1525,8 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
                 "sample_rate": record.sample_rate,
                 "duration_seconds": record.duration_seconds,
                 "hash_count": record.fingerprint.anchors.len(),
+                "analysis": record.analysis_config.map(AnalysisConfig::to_json).unwrap_or(Value::Null),
+                "compatible": record.analysis_config == Some(expected),
             })
         })
         .collect();
@@ -1229,7 +1535,10 @@ fn index_action(fields: &Map<String, Value>, settings: &MatchSettings) -> Result
         "index_path": settings.index_path.to_string_lossy(),
         "records": entries,
         "skipped_records": skipped,
+        "incompatible_records": incompatible,
+        "compatible": incompatible == 0,
         "removed": removed,
+        "reindexed": reindexed,
     }))
 }
 
@@ -1362,6 +1671,7 @@ mod tests {
             ANALYSIS_SAMPLE_RATE,
             DEFAULT_FFT_SIZE as usize,
             DEFAULT_HOP_SAMPLES as usize,
+            DEFAULT_MAX_PEAKS_PER_FRAME as usize,
         );
         assert!(fp_base.peak_count > 50);
         assert!(fp_base.anchors.len() > 50);
@@ -1373,8 +1683,9 @@ mod tests {
             ANALYSIS_SAMPLE_RATE,
             DEFAULT_FFT_SIZE as usize,
             DEFAULT_HOP_SAMPLES as usize,
+            DEFAULT_MAX_PEAKS_PER_FRAME as usize,
         );
-        let gain_align = align(&fp_base, &fp_gain);
+        let gain_align = align(&fp_base, &fp_gain, DEFAULT_MAX_TIMES_PER_HASH as usize);
         assert!(gain_align.confidence_percent >= 80.0, "gain confidence: {}", gain_align.confidence_percent);
         assert!(gain_align.offset_seconds.abs() <= 0.05);
         assert!(gain_align.overlap_seconds >= 9.5);
@@ -1386,8 +1697,9 @@ mod tests {
             ANALYSIS_SAMPLE_RATE,
             DEFAULT_FFT_SIZE as usize,
             DEFAULT_HOP_SAMPLES as usize,
+            DEFAULT_MAX_PEAKS_PER_FRAME as usize,
         );
-        let trim_align = align(&fp_base, &fp_trim);
+        let trim_align = align(&fp_base, &fp_trim, DEFAULT_MAX_TIMES_PER_HASH as usize);
         assert!(trim_align.confidence_percent >= 40.0, "trim confidence: {}", trim_align.confidence_percent);
         assert!((trim_align.offset_seconds - 2.0).abs() <= 0.15, "trim offset: {}", trim_align.offset_seconds);
         assert!((trim_align.overlap_seconds - 4.0).abs() <= 0.25, "trim overlap: {}", trim_align.overlap_seconds);
@@ -1398,8 +1710,9 @@ mod tests {
             ANALYSIS_SAMPLE_RATE,
             DEFAULT_FFT_SIZE as usize,
             DEFAULT_HOP_SAMPLES as usize,
+            DEFAULT_MAX_PEAKS_PER_FRAME as usize,
         );
-        let noise_align = align(&fp_base, &fp_noise);
+        let noise_align = align(&fp_base, &fp_noise, DEFAULT_MAX_TIMES_PER_HASH as usize);
         assert!(noise_align.confidence_percent < DEFAULT_THRESHOLD_PERCENT);
 
         let silent = vec![0.0f32; ANALYSIS_SAMPLE_RATE as usize * 2];
@@ -1408,6 +1721,7 @@ mod tests {
             ANALYSIS_SAMPLE_RATE,
             DEFAULT_FFT_SIZE as usize,
             DEFAULT_HOP_SAMPLES as usize,
+            DEFAULT_MAX_PEAKS_PER_FRAME as usize,
         );
         assert_eq!(fp_silent.peak_count, 0);
         assert!(fp_silent.anchors.is_empty());
@@ -1459,11 +1773,13 @@ mod tests {
             peak_count: 12,
             anchors: vec![(100, 0.25), (200, 0.5)],
         };
+        let default_cfg = AnalysisConfig::from_settings(&MatchSettings::default());
         let record = IndexRecord {
             path: dir.join("clip.wav"),
             sample_rate: 44_100,
             duration_seconds: 5.0,
             peak_count: 12,
+            analysis_config: Some(default_cfg),
             fingerprint: sample_fp,
         };
         write_index(&valid_index, &[record]).expect("write index");
@@ -1474,6 +1790,7 @@ mod tests {
 
         let (records, skipped) = read_index(&valid_index).expect("read valid index with skips");
         assert_eq!(records.len(), 1);
+        assert_eq!(records[0].analysis_config, Some(default_cfg));
         assert_eq!(records[0].fingerprint.anchors, vec![(100, 0.25), (200, 0.5)]);
         assert_eq!(skipped, 2);
 
@@ -1583,12 +1900,23 @@ mod tests {
         assert!(validate_default_field("fft_size", json!(3000)).is_err());
         assert!(validate_default_field("fft_size", json!("4096")).is_err());
         assert!(validate_default_field("hop_samples", json!(0)).is_err());
+        assert!(validate_default_field("max_peaks_per_frame", json!(0)).is_ok());
+        assert!(validate_default_field("max_peaks_per_frame", json!(32)).is_ok());
+        assert!(validate_default_field("max_peaks_per_frame", json!(-1)).is_err());
+        assert!(validate_default_field("max_peaks_per_frame", json!("all")).is_err());
+        assert!(validate_default_field("max_times_per_hash", json!(0)).is_ok());
+        assert!(validate_default_field("max_times_per_hash", json!(64)).is_ok());
+        assert!(validate_default_field("max_times_per_hash", json!(-1)).is_err());
+        assert!(validate_default_field("max_times_per_hash", json!("all")).is_err());
         assert!(validate_default_field("workers", json!(-1)).is_err());
         assert!(validate_default_field("recursive", json!("yes")).is_err());
         assert!(validate_default_field("index_path", json!(42)).is_err());
         assert!(validate_default_field("bogus", json!(1)).is_err());
 
         assert!(validate_policy(&json!({"action": "status"})).is_ok());
+        assert!(validate_policy(&json!({"action": "index", "reindex": true})).is_ok());
+        assert!(validate_policy(&json!({"action": "index", "reindex": "yes"})).is_err());
+        assert!(validate_policy(&json!({"action": "status", "reindex": true})).is_err());
         assert!(validate_policy(&json!({"action": "match"})).is_err());
         assert!(validate_policy(&json!({"action": "scan"})).is_err());
         assert!(validate_policy(&json!({"action": "scan", "sources": []})).is_err());
@@ -1812,5 +2140,269 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_persists_analysis_config_detects_incompatibility_and_reindexes() {
+        let dir = test_dir("index-compat");
+        let samples = tone_signal(16_000, 10);
+        let gained: Vec<f32> = samples.iter().map(|s| s * 0.35).collect();
+        let orig_wav = dir.join("performance.wav");
+        let gain_wav = dir.join("performance-gain.wav");
+        let other_wav = dir.join("performance-other.wav");
+        write_pcm16_wav(&orig_wav, 16_000, &samples);
+        write_pcm16_wav(&gain_wav, 16_000, &gained);
+        write_pcm16_wav(&other_wav, 16_000, &gained);
+        let index = dir.join("index.jsonl");
+
+        // Scan at hop_samples=1024 and confirm persisted analysis metadata.
+        let scanned = operation(&json!({
+            "action": "scan",
+            "sources": [orig_wav.to_string_lossy()],
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 1024,
+        }))
+        .expect("scan at 1024 succeeds");
+        assert_eq!(scanned["indexed"], json!(1));
+        assert_eq!(scanned["reindexed"], json!(0));
+        assert_eq!(scanned["analysis"]["hop_samples"], json!(1024));
+        assert_eq!(scanned["analysis"]["fft_size"], json!(4096));
+        assert_eq!(scanned["analysis"]["max_peaks_per_frame"], json!(8));
+
+        let line: Value = serde_json::from_str(
+            std::fs::read_to_string(&index)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(line["analysis"]["analysis_sample_rate"], json!(ANALYSIS_SAMPLE_RATE));
+        assert_eq!(line["analysis"]["fft_size"], json!(4096));
+        assert_eq!(line["analysis"]["hop_samples"], json!(1024));
+        assert_eq!(line["analysis"]["max_peaks_per_frame"], json!(8));
+
+        // Matching at the same analysis settings succeeds (including when only
+        // alignment-time max_times_per_hash changes).
+        let matched = operation(&json!({
+            "action": "match",
+            "source": gain_wav.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 1024,
+            "max_times_per_hash": 0,
+        }))
+        .expect("match at same analysis config succeeds even when max_times_per_hash changes");
+        assert_eq!(matched["matched"], json!(1));
+
+        // Status at different hop_samples reports incompatibility without failing.
+        let mismatch_status = operation(&json!({
+            "action": "status",
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 4096,
+        }))
+        .expect("status reports incompatibility");
+        assert_eq!(mismatch_status["compatible"], json!(false));
+        assert_eq!(mismatch_status["incompatible_records"], json!(1));
+        assert_eq!(mismatch_status["index_analysis"]["hop_samples"], json!(1024));
+
+        // Match at different hop_samples, fft_size, or max_peaks_per_frame
+        // refuses instead of returning a silent false negative.
+        for changed in [
+            json!({"hop_samples": 4096}),
+            json!({"fft_size": 2048}),
+            json!({"max_peaks_per_frame": 16}),
+            json!({"max_peaks_per_frame": 0}),
+        ] {
+            let mut req = json!({
+                "action": "match",
+                "source": gain_wav.to_string_lossy(),
+                "index_path": index.to_string_lossy(),
+            });
+            for (k, v) in changed.as_object().unwrap() {
+                req[k] = v.clone();
+            }
+            let err = operation(&req).expect_err("mismatched analysis settings must fail match");
+            assert!(
+                err.contains("incompatible") && err.contains("reindex"),
+                "incompatibility error explains cause and fix: {err}"
+            );
+        }
+
+        // Explicit reindex under hop_samples=4096 updates the index and restores matching.
+        let reindexed = operation(&json!({
+            "action": "index",
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 4096,
+            "reindex": true,
+        }))
+        .expect("index reindex succeeds");
+        assert_eq!(reindexed["reindexed"], json!(1));
+        assert_eq!(reindexed["incompatible_records"], json!(0));
+        assert_eq!(reindexed["compatible"], json!(true));
+
+        let matched_4096 = operation(&json!({
+            "action": "match",
+            "source": gain_wav.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 4096,
+        }))
+        .expect("match at 4096 succeeds after reindex");
+        assert_eq!(matched_4096["matched"], json!(1));
+
+        // Scanning another file into the same index under hop_samples=2048
+        // automatically reindexes the earlier record so the index stays uniform.
+        let rescanned = operation(&json!({
+            "action": "scan",
+            "sources": [other_wav.to_string_lossy()],
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 2048,
+        }))
+        .expect("scan with changed settings reindexes existing compatible sources");
+        assert_eq!(rescanned["indexed"], json!(1));
+        assert_eq!(rescanned["reindexed"], json!(1));
+        assert_eq!(rescanned["records"], json!(2));
+
+        let matched_2048 = operation(&json!({
+            "action": "match",
+            "source": gain_wav.to_string_lossy(),
+            "index_path": index.to_string_lossy(),
+            "hop_samples": 2048,
+        }))
+        .expect("match at 2048 succeeds against both reindexed records");
+        assert_eq!(matched_2048["matched"], json!(2));
+
+        // A legacy index record without an `analysis` object is flagged as
+        // incompatible rather than silently trusted.
+        let legacy_index = dir.join("legacy.jsonl");
+        let legacy_line = json!({
+            "format": FORMAT_MARKER,
+            "path": orig_wav.to_string_lossy(),
+            "sample_rate": 16_000,
+            "duration_seconds": 10.0,
+            "peak_count": 10,
+            "hash_count": 1,
+            "fingerprints": [[42, 0.5]],
+        });
+        std::fs::write(&legacy_index, format!("{legacy_line}\n")).unwrap();
+        let legacy_err = operation(&json!({
+            "action": "match",
+            "source": gain_wav.to_string_lossy(),
+            "index_path": legacy_index.to_string_lossy(),
+        }))
+        .expect_err("legacy record without analysis config must report incompatibility");
+        assert!(
+            legacy_err.contains("without saved analysis configuration"),
+            "legacy error explains missing analysis config: {legacy_err}"
+        );
+
+        // Reindexing the legacy index upgrades it cleanly.
+        let upgraded = operation(&json!({
+            "action": "index",
+            "index_path": legacy_index.to_string_lossy(),
+            "reindex": true,
+        }))
+        .expect("legacy index upgrades via reindex");
+        assert_eq!(upgraded["reindexed"], json!(1));
+        assert_eq!(upgraded["compatible"], json!(true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_peaks_per_frame_and_max_times_per_hash_are_runtime_configurable() {
+        // Multi-harmonic signal with 14 well-separated tones per frame so
+        // frame peak caps of 2, 8, and 0 (unlimited) produce strictly increasing
+        // peak and anchor counts.
+        let sr = ANALYSIS_SAMPLE_RATE;
+        let len = sr as usize * 4;
+        let freqs = [
+            220.0, 410.0, 650.0, 920.0, 1230.0, 1580.0, 1970.0,
+            2410.0, 2890.0, 3420.0, 4010.0, 4650.0, 5350.0, 6110.0,
+        ];
+        let mut rich = vec![0.0f32; len];
+        for (i, slot) in rich.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            let mut acc = 0.0f64;
+            for (k, &hz) in freqs.iter().enumerate() {
+                let amp = 0.05 + 0.004 * (freqs.len() - k) as f64;
+                acc += (std::f64::consts::TAU * hz * t).sin() * amp;
+            }
+            *slot = acc as f32;
+        }
+
+        let fp_2 = fingerprint_sound(&rich, sr, 4096, 1024, 2);
+        let fp_8 = fingerprint_sound(&rich, sr, 4096, 1024, 8);
+        let fp_all = fingerprint_sound(&rich, sr, 4096, 1024, 0);
+        assert!(
+            fp_2.peak_count < fp_8.peak_count && fp_8.peak_count < fp_all.peak_count,
+            "peak counts should increase with limit: 2={}, 8={}, unlimited={}",
+            fp_2.peak_count,
+            fp_8.peak_count,
+            fp_all.peak_count
+        );
+        assert!(
+            fp_2.anchors.len() < fp_8.anchors.len() && fp_8.anchors.len() < fp_all.anchors.len(),
+            "anchor counts should increase with limit: 2={}, 8={}, unlimited={}",
+            fp_2.anchors.len(),
+            fp_8.anchors.len(),
+            fp_all.anchors.len()
+        );
+
+        // Alignment occurrence retention: reference carries 16 occurrences of the
+        // same hashes (0..15 s), while the query matches specifically at offset
+        // -12.0 s (reference time 12.0..15.0). With max_times_per_hash = 8 the
+        // later occurrences are truncated; with 16 or 0 (unlimited) they align.
+        let mut ref_anchors = Vec::new();
+        for step in 0..16 {
+            let t = step as f64;
+            for h in 1u64..=6 {
+                ref_anchors.push((h, t));
+            }
+        }
+        let mut query_anchors = Vec::new();
+        for step in 0..4 {
+            let t = step as f64;
+            for h in 1u64..=6 {
+                query_anchors.push((h, t + 0.0));
+            }
+        }
+        // Add a single unique anchor at reference t=12.0 / query t=0.0 to break
+        // ties specifically at offset -12.0s when the repeated hashes also vote
+        // at -12.0s.
+        ref_anchors.push((999, 12.0));
+        query_anchors.push((999, 0.0));
+        let reference = Fingerprint {
+            sample_rate: sr,
+            duration_seconds: 20.0,
+            peak_count: ref_anchors.len(),
+            anchors: ref_anchors,
+        };
+        let query = Fingerprint {
+            sample_rate: sr,
+            duration_seconds: 4.0,
+            peak_count: query_anchors.len(),
+            anchors: query_anchors,
+        };
+
+        let capped = align(&query, &reference, 8);
+        assert!(
+            (capped.offset_seconds - (-12.0)).abs() > 0.5 || capped.agreements < 7,
+            "capped alignment must not retain occurrences past 8: offset={}, agreements={}",
+            capped.offset_seconds,
+            capped.agreements
+        );
+
+        for limit in [16usize, 0usize] {
+            let retained = align(&query, &reference, limit);
+            assert!(
+                (retained.offset_seconds - (-12.0)).abs() < 1e-6,
+                "limit={limit} should align at -12.0s, got {}",
+                retained.offset_seconds
+            );
+            assert_eq!(
+                retained.agreements, 7,
+                "limit={limit} should agree on all 7 hashes"
+            );
+        }
     }
 }
