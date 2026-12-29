@@ -508,6 +508,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_reverb"
                 | "surround_upmix"
                 | "library_export"
+                | "library_search"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
@@ -645,6 +646,50 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
             }
+            "dds_sequence" => {
+                props["compression"] = json!({
+                    "type":"string",
+                    "enum":[
+                        "uncompressed_rgba",
+                        "uncompressed_rgba16",
+                        "uncompressed_rgba16f",
+                        "bc1",
+                        "bc2",
+                        "bc3",
+                        "bc4",
+                        "bc5",
+                        "bc6",
+                        "bc7"
+                    ]
+                });
+                props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+                props["alpha"] =
+                    json!({"type":"string","enum":["source","opaque","premultiplied"]});
+                props["import_codec"] = json!({
+                    "type":"string",
+                    "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+                });
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0});
+                props["read_cache_frames"] = json!({"type":"integer","minimum":0});
+                props["memory_budget_mb"] = json!({"type":"integer","minimum":0});
+                props["folder"] = json!({"type":"string"});
+                props["output"] = json!({"type":"string"});
+            }
+            "sgi_rgb_sequence" => {
+                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["resource_mode"] =
+                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+                props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["frame_step"] = json!({"type":"integer","minimum":1});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
             "cineon_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
@@ -761,6 +806,14 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["apply"] = json!({"type":"boolean"});
                 props["undo"] = json!({"type":"boolean"});
                 props["directory"] = json!({"type":"string"});
+            }
+            "audio_visualization" => {
+                // The title is optional: an empty title falls back to the
+                // source file name, so the saved default may carry none.
+                props["title"]["minLength"] = json!(0);
+                props["fft_size"]["minimum"] = json!(64);
+                props["h264_crf"]["maximum"] = json!(51);
+                props["audio_track"]["minimum"] = json!(1);
             }
             "capture_studio_widgets" => {
                 props["state"] = json!({"type":"object"});
@@ -1121,7 +1174,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
     let folded: &[&str] = match name {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
-        "library_catalog" | "whep_studio" => &["action"],
+        "library_catalog" | "whep_studio" | "library_search" => &["action"],
         "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
