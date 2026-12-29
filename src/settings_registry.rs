@@ -6108,6 +6108,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
+    (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (

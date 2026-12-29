@@ -496,6 +496,16 @@ pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
 /// 8-bit RGBA PNG (`color_type = 6`) with zero metadata, reserving working
 /// buffers under the active system memory policy before allocation.
 pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>> {
+    encode_rgba8_png_cicp_direct(w, h, rgba, None, None)
+}
+
+pub(super) fn encode_rgba8_png_cicp_direct(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+) -> R<Vec<u8>> {
     let width = w as usize;
     let height = h as usize;
     let count = width
@@ -546,9 +556,14 @@ pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>>
     }
     let compressed = zlib_compress_fixed(&raw);
     drop(raw);
+    let extra = if primaries.is_some() || transfer.is_some() {
+        80
+    } else {
+        64
+    };
     let out_len = compressed
         .len()
-        .checked_add(64)
+        .checked_add(extra)
         .ok_or("PNG output size overflows")?;
     let mut out = Vec::new();
     out.try_reserve_exact(out_len)
@@ -560,6 +575,13 @@ pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>>
     ihdr[8] = 8;
     ihdr[9] = 6;
     png_chunk(&mut out, b"IHDR", &ihdr);
+    if primaries.is_some() || transfer.is_some() {
+        let p = u8::try_from(primaries.unwrap_or(2))
+            .map_err(|_| "PNG cICP primaries exceed byte range")?;
+        let t = u8::try_from(transfer.unwrap_or(2))
+            .map_err(|_| "PNG cICP transfer exceed byte range")?;
+        png_chunk(&mut out, b"cICP", &[p, t, 0, 1]);
+    }
     png_chunk(&mut out, b"IDAT", &compressed);
     png_chunk(&mut out, b"IEND", &[]);
     Ok(out)
