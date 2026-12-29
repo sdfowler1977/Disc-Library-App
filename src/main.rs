@@ -42,6 +42,7 @@ mod oil_paint;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
+mod surround_upmix;
 mod clip_color_match;
 mod command;
 pub use disc_library::content_match;
