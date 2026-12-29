@@ -288,11 +288,19 @@ pub fn dispatch_shortcut(
         }
         Engine::new(profile)?
     };
+    let pressed = input["pressed"].as_bool().unwrap_or(true);
+    if !pressed {
+        for binding in &engine.profile().bindings {
+            if binding.stroke == stroke && matches!(binding.operation, Operation::PushToTalk { .. }) {
+                engine.restore_active_push_to_talk(binding.stroke.clone());
+            }
+        }
+    }
     let mut results = Vec::new();
     let mut failure = None;
     let stopped = std::cell::Cell::new(false);
     engine.dispatch(
-        &KeyEvent { pressed: input["pressed"].as_bool().unwrap_or(true), stroke },
+        &KeyEvent { pressed, stroke },
         &mut |operation| {
             if !stopped.get() {
                 match hotkey_macros::ExpandedAction::try_from(operation).and_then(&mut act) {

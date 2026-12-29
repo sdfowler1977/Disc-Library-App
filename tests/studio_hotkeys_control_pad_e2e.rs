@@ -1855,3 +1855,343 @@ fn direct_pad_commands_pass_mcp_schema_and_drive_live_studio() {
     );
     assert_eq!(still_works["studio_sync"]["bound"][0]["studio"]["result"]["muted"], json!(false));
 }
+
+#[test]
+fn unmatched_push_to_talk_release_does_not_change_audio_state() {
+    let scratch = Scratch::new("ptt-unmatched-release");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.push_to_talk=f13"])["value"],
+        json!("f13")
+    );
+
+    let server = LiveServer::start(scratch.path());
+    let conn = scratch.path().join("studio.conn");
+    fs::write(
+        &conn,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+    let conn_str = conn.to_str().unwrap();
+
+    let switched = server.ok(
+        "source_switch",
+        json!({"kind": "media", "id": media_str, "layer": "unmatched_ptt_media"}),
+    );
+    assert!(switched["layers"].is_array());
+
+    let track_muted = |server: &LiveServer, track: u64| -> bool {
+        let status = server.ok("studio_status", json!({}));
+        status["audio_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track"] == json!(track))
+            .unwrap()["muted"]
+            .as_bool()
+            .unwrap()
+    };
+
+    // Fresh runtime: track 1 starts unmuted. An unmatched built-in release via
+    // hotkey_macros or studio_hotkey must return matched=false and leave track 1 unmuted.
+    assert!(!track_muted(&server, 1));
+    let stray = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(stray["matched"], json!(false), "unmatched built-in release must not match: {stray}");
+    assert_eq!(stray["actions_run"], json!(0));
+    assert!(!track_muted(&server, 1), "unmatched built-in release must not mute track 1");
+
+    let stray_studio = server.ok("studio_hotkey", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(stray_studio["matched"], json!(false), "{stray_studio}");
+    assert_eq!(stray_studio["actions_run"], json!(0));
+    assert!(!track_muted(&server, 1));
+
+    // Built-in chord: unmatched exact and bare releases leave track 1 unmuted.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.push_to_talk", "value": "control+f15"}))["value"],
+        json!("control+f15")
+    );
+    for stroke in ["control+f15", "f15"] {
+        let res = server.ok("hotkey_macros", json!({"stroke": stroke, "pressed": false}));
+        assert_eq!(res["matched"], json!(false), "unmatched {stroke} release: {res}");
+        assert!(!track_muted(&server, 1));
+    }
+
+    // Direct push_to_talk_end without an active push-to-talk must preserve current audio state.
+    let direct_unmuted = server.ok("push_to_talk_end", json!({"source": "1"}));
+    assert_eq!(direct_unmuted["muted"], json!(false), "{direct_unmuted}");
+    assert!(!track_muted(&server, 1));
+
+    let cli_unmuted = scratch.cli(&[
+        "--studio",
+        conn_str,
+        "push_to_talk_end",
+        &json!({"source": media_str}).to_string(),
+    ]);
+    assert_eq!(cli_unmuted["track"], json!(2));
+    assert_eq!(cli_unmuted["muted"], json!(false), "{cli_unmuted}");
+    assert!(!track_muted(&server, 2));
+
+    // Loaded profile bindings: unmatched exact releases leave tracks unmuted,
+    // and duplicate releases after a matched cycle are no-ops.
+    let profile = scratch.path().join("unmatched-ptt-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "f13", "operation": {"kind": "push_to_talk", "source": "1"}},
+                {"stroke": "control+f14", "operation": {"kind": "push_to_talk", "source": "2"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        server.ok(
+            "hotkey_profile_load",
+            json!({"path": profile.to_str().unwrap(), "persist": false})
+        )["loaded"],
+        json!(true)
+    );
+
+    let stray_prof = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(stray_prof["matched"], json!(false), "{stray_prof}");
+    assert!(!track_muted(&server, 1));
+
+    let stray_chord = server.ok("hotkey_macros", json!({"stroke": "control+f14", "pressed": false}));
+    assert_eq!(stray_chord["matched"], json!(false), "{stray_chord}");
+    assert!(!track_muted(&server, 2));
+
+    // Inline bindings payload: unmatched release leaves unmuted track 2 unchanged.
+    let inline_bindings = json!({"f18": {"kind": "push_to_talk", "source": "2"}});
+    let stray_inline = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f18", "pressed": false, "bindings": inline_bindings}),
+    );
+    assert_eq!(stray_inline["matched"], json!(false), "{stray_inline}");
+    assert_eq!(stray_inline["actions_run"], json!(0));
+    assert!(!track_muted(&server, 2));
+}
+
+#[test]
+fn disabling_hotkeys_while_push_to_talk_held_restores_audio_state_on_release() {
+    let scratch = Scratch::new("ptt-disable-while-held");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.push_to_talk=f13"])["value"],
+        json!("f13")
+    );
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.mute_master=f16"])["value"],
+        json!("f16")
+    );
+
+    let server = LiveServer::start(scratch.path());
+    let conn = scratch.path().join("studio.conn");
+    fs::write(
+        &conn,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+    let conn_str = conn.to_str().unwrap();
+
+    let switched = server.ok(
+        "source_switch",
+        json!({"kind": "media", "id": media_str, "layer": "disable_ptt_media"}),
+    );
+    assert!(switched["layers"].is_array());
+
+    let track_muted = |server: &LiveServer, track: u64| -> bool {
+        let status = server.ok("studio_status", json!({}));
+        status["audio_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track"] == json!(track))
+            .unwrap()["muted"]
+            .as_bool()
+            .unwrap()
+    };
+
+    // 1. Built-in push_to_talk on initially muted track 1: press -> disable -> release restores muted=true.
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    let pressed = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}));
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["builtin_action"], json!("push_to_talk"));
+    assert!(!track_muted(&server, 1));
+
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": false}))["value"],
+        json!(false)
+    );
+
+    // New hotkey presses remain disabled while push-to-talk is held.
+    let blocked_other = server.ok("hotkey_macros", json!({"stroke": "f16", "pressed": true}));
+    assert_eq!(blocked_other["matched"], json!(false));
+    assert_eq!(blocked_other["enabled"], json!(false));
+    assert!(!track_muted(&server, 1));
+
+    // Releasing the held push-to-talk unwinds it and restores muted=true.
+    let released = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(
+        released["matched"],
+        json!(true),
+        "held built-in PTT release must unwind even when hotkeys are disabled: {released}"
+    );
+    assert_ne!(released["enabled"], json!(false));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    // Subsequent press or stray release while still disabled stays blocked.
+    let blocked_again = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}));
+    assert_eq!(blocked_again["matched"], json!(false));
+    assert_eq!(blocked_again["enabled"], json!(false));
+    let blocked_stray = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(blocked_stray["matched"], json!(false));
+    assert_eq!(blocked_stray["enabled"], json!(false));
+    assert!(track_muted(&server, 1));
+
+    // 2. Built-in push_to_talk on initially unmuted track 1, disabled via CLI --settings-set.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": true}))["value"],
+        json!(true)
+    );
+    assert_eq!(server.ok("unmute_source", json!({"source": "1"}))["muted"], json!(false));
+    let pressed = server.ok("studio_hotkey", json!({"stroke": "f13", "pressed": true}));
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(
+        scratch.cli(&["--settings-set", "hotkeys.enabled=false"])["value"],
+        json!(false)
+    );
+    let released = scratch.cli(&[
+        "--studio",
+        conn_str,
+        "studio_hotkey",
+        &json!({"stroke": "f13", "pressed": false}).to_string(),
+    ]);
+    assert_eq!(released["matched"], json!(true), "{released}");
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["muted"], json!(false));
+    assert!(!track_muted(&server, 1));
+
+    // 3. Built-in chord with modifier-first release after disabling hotkeys.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": true}))["value"],
+        json!(true)
+    );
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.push_to_talk", "value": "control+f15"}))["value"],
+        json!("control+f15")
+    );
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "control+f15", "pressed": true}))["matched"],
+        json!(true)
+    );
+    assert!(!track_muted(&server, 1));
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": false}))["value"],
+        json!(false)
+    );
+    let released = server.ok("hotkey_macros", json!({"stroke": "f15", "pressed": false}));
+    assert_eq!(released["matched"], json!(true), "{released}");
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    // 4. Loaded profile bindings (exact + modifier-first release on track 2) after disabling hotkeys.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": true}))["value"],
+        json!(true)
+    );
+    let profile = scratch.path().join("disable-ptt-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "f13", "operation": {"kind": "push_to_talk", "source": "1"}},
+                {"stroke": "control+f14", "operation": {"kind": "push_to_talk", "source": "2"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        server.ok(
+            "hotkey_profile_load",
+            json!({"path": profile.to_str().unwrap(), "persist": false})
+        )["loaded"],
+        json!(true)
+    );
+
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    assert_eq!(server.ok("mute_source", json!({"source": "2"}))["muted"], json!(true));
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}))["matched"],
+        json!(true)
+    );
+    assert_eq!(
+        server.ok("hotkey_macros", json!({"stroke": "control+f14", "pressed": true}))["matched"],
+        json!(true)
+    );
+    assert!(!track_muted(&server, 1));
+    assert!(!track_muted(&server, 2));
+
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": false}))["value"],
+        json!(false)
+    );
+    let rel1 = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(rel1["matched"], json!(true), "{rel1}");
+    assert_eq!(rel1["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+
+    let rel2 = server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": false}));
+    assert_eq!(rel2["matched"], json!(true), "{rel2}");
+    assert_eq!(rel2["stroke"], json!("control+f14"));
+    assert_eq!(rel2["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 2));
+
+    // 5. Inline bindings payload after disabling hotkeys.
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": true}))["value"],
+        json!(true)
+    );
+    let inline_bindings = json!({"f18": {"kind": "push_to_talk", "source": "2"}});
+    assert_eq!(server.ok("mute_source", json!({"source": "2"}))["muted"], json!(true));
+    assert_eq!(
+        server.ok(
+            "hotkey_macros",
+            json!({"stroke": "f18", "pressed": true, "bindings": inline_bindings})
+        )["matched"],
+        json!(true)
+    );
+    assert!(!track_muted(&server, 2));
+    assert_eq!(
+        server.ok("settings_set", json!({"key": "hotkeys.enabled", "value": false}))["value"],
+        json!(false)
+    );
+    let blocked_inline = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f18", "pressed": true, "bindings": inline_bindings}),
+    );
+    assert_eq!(blocked_inline["matched"], json!(false));
+    assert_eq!(blocked_inline["enabled"], json!(false));
+    let rel_inline = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "f18", "pressed": false, "bindings": inline_bindings}),
+    );
+    assert_eq!(rel_inline["matched"], json!(true), "{rel_inline}");
+    assert_eq!(rel_inline["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 2));
+}

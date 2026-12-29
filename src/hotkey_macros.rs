@@ -1146,9 +1146,10 @@ impl Engine {
 
     /// Deliver one key event. A press that matches a binding applies the
     /// bound operation - running a named macro through the macro library, or
-    /// applying a direct operation - and reports the hit. A release ends a
-    /// matching push-to-talk binding (including when modifiers were released
-    /// before the primary key), and otherwise reports no hit.
+    /// applying a direct operation - and reports the hit. A release ends an
+    /// active push-to-talk binding (matching either the exact bound stroke or
+    /// a modifier-first release of its primary key), and otherwise reports no
+    /// hit.
     pub fn dispatch(
         &self,
         event: &KeyEvent,
@@ -1156,26 +1157,34 @@ impl Engine {
         wait: &mut dyn FnMut(u64),
     ) -> Result<Option<HotkeyHit>, String> {
         if !event.pressed {
-            // Exact match: the release stroke equals the bound push-to-talk stroke.
-            for binding in &self.profile.bindings {
-                if binding.stroke == event.stroke {
-                    if let Operation::PushToTalk { source } = &binding.operation {
-                        {
-                            let mut active = self
-                                .active_push_to_talk
-                                .lock()
-                                .unwrap_or_else(|poison| poison.into_inner());
-                            active.retain(|entry| entry != &binding.stroke);
+            // Exact match: the release stroke equals an active bound
+            // push-to-talk stroke. An unmatched release must not fire.
+            let exact_active = {
+                let mut active = self
+                    .active_push_to_talk
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if let Some(pos) = active.iter().position(|entry| entry == &event.stroke) {
+                    active.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            };
+            if exact_active {
+                for binding in &self.profile.bindings {
+                    if binding.stroke == event.stroke {
+                        if let Operation::PushToTalk { source } = &binding.operation {
+                            let operation = Operation::PushToTalkEnd {
+                                source: source.clone(),
+                            };
+                            let hit = HotkeyHit {
+                                stroke: binding.stroke.clone(),
+                                operation: operation.clone(),
+                            };
+                            act(operation);
+                            return Ok(Some(hit));
                         }
-                        let operation = Operation::PushToTalkEnd {
-                            source: source.clone(),
-                        };
-                        let hit = HotkeyHit {
-                            stroke: binding.stroke.clone(),
-                            operation: operation.clone(),
-                        };
-                        act(operation);
-                        return Ok(Some(hit));
                     }
                 }
             }

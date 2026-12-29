@@ -1224,3 +1224,79 @@ fn matches_active_push_to_talk_release_tracks_exact_and_modifier_first_state() {
     assert!(!eng.matches_active_push_to_talk_release(&stroke("control+f14")));
     assert!(!eng.matches_active_push_to_talk_release(&stroke("f14")));
 }
+
+#[test]
+fn unmatched_push_to_talk_release_does_not_fire() {
+    let profile = Profile {
+        bindings: vec![
+            Binding {
+                stroke: stroke("f13"),
+                operation: Operation::PushToTalk {
+                    source: Some("1".to_owned()),
+                },
+            },
+            Binding {
+                stroke: stroke("control+f14"),
+                operation: Operation::PushToTalk {
+                    source: Some("2".to_owned()),
+                },
+            },
+        ],
+        ..Default::default()
+    };
+    let eng = engine(profile);
+
+    let run = |pressed: bool, text: &str| {
+        let mut ops = Vec::new();
+        let hit = eng
+            .dispatch(
+                &KeyEvent {
+                    pressed,
+                    stroke: stroke(text),
+                },
+                &mut |operation| ops.push(operation),
+                &mut |_| {},
+            )
+            .unwrap();
+        (hit, ops)
+    };
+
+    // Exact-stroke releases with no active push-to-talk must not match or emit.
+    let (hit, ops) = run(false, "f13");
+    assert!(hit.is_none());
+    assert!(ops.is_empty());
+
+    let (hit, ops) = run(false, "control+f14");
+    assert!(hit.is_none());
+    assert!(ops.is_empty());
+
+    // Normal press -> release fires once; a second duplicate release must be a no-op.
+    let (hit, ops) = run(true, "f13");
+    assert_eq!(hit.unwrap().stroke, stroke("f13"));
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalk {
+            source: Some("1".to_owned()),
+        }]
+    );
+
+    let (hit, ops) = run(false, "f13");
+    assert_eq!(hit.unwrap().stroke, stroke("f13"));
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalkEnd {
+            source: Some("1".to_owned()),
+        }]
+    );
+
+    let (hit, ops) = run(false, "f13");
+    assert!(hit.is_none());
+    assert!(ops.is_empty());
+
+    // Canceling an active push-to-talk prevents a subsequent exact release from firing.
+    let (_, _) = run(true, "control+f14");
+    eng.cancel_active_push_to_talk(&stroke("control+f14"));
+    let (hit, ops) = run(false, "control+f14");
+    assert!(hit.is_none());
+    assert!(ops.is_empty());
+}

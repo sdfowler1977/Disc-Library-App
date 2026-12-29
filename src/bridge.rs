@@ -4858,8 +4858,8 @@ impl Studio {
         let (result, event) = {
             let mut st = self.lock();
             let track = resolve_audio_source_track(&st, source)?;
-            let _ = audio_track(&mut st, track)?;
-            let restore = st.ptt_mute_before.get(&track).copied().unwrap_or(true);
+            let current_muted = audio_track(&mut st, track)?.muted;
+            let restore = st.ptt_mute_before.get(&track).copied().unwrap_or(current_muted);
             self.apply_audio_mute_locked(&mut st, track, Some(restore), None)?
         };
         self.evaluate_event_playbooks(&event);
@@ -6145,10 +6145,10 @@ impl Studio {
                 builtin_active_ptt_release,
             )
         };
-        if !enabled {
+        let is_active_ptt_release = profile_active_ptt_release || builtin_active_ptt_release;
+        if !enabled && !is_active_ptt_release {
             return Ok(json!({"matched": false, "enabled": false, "actions_run": 0, "results": []}));
         }
-        let is_active_ptt_release = profile_active_ptt_release || builtin_active_ptt_release;
         if let Some(focused) = context.get("focused").and_then(V::as_bool) {
             let allowed_policy = match focus_policy.as_str() {
                 "focused" => focused,
@@ -6310,31 +6310,17 @@ impl Studio {
                 "results": results,
             }));
         }
-        // A release ends a built-in push-to-talk the same way it ends a
-        // profile binding: exact match or modifier-first release of the active
-        // built-in push-to-talk stroke returns the program bus to its prior
-        // mute state.
+        // A release ends an active built-in push-to-talk the same way it ends
+        // an active profile binding: exact match or modifier-first release of
+        // the held built-in push-to-talk stroke returns the program bus to its
+        // prior mute state. An unmatched release must not touch audio state.
         if !event.pressed {
             let matched_stroke = {
                 let st = self.lock();
                 st.active_builtin_ptt_stroke
                     .as_ref()
-                    .filter(|active| active.key() == event.stroke.key())
+                    .filter(|active| **active == event.stroke || active.key() == event.stroke.key())
                     .cloned()
-                    .or_else(|| {
-                        builtin_hotkeys
-                            .iter()
-                            .find(|(action_id, _)| *action_id == "push_to_talk")
-                            .and_then(|(_, stroke_text)| {
-                                if stroke_text.trim().is_empty() {
-                                    None
-                                } else {
-                                    crate::hotkey_macros::KeyStroke::parse(stroke_text)
-                                        .ok()
-                                        .filter(|parsed| *parsed == event.stroke)
-                                }
-                            })
-                    })
             };
             if let Some(matched_stroke) = matched_stroke {
                 let res = self.execute_expanded_action(
@@ -11940,6 +11926,22 @@ impl App for Desktop {
                         x,
                     );
                 }
+                let pressed = x["pressed"].as_bool().unwrap_or(true);
+                let is_active_ptt_release = self.studio.inline_shortcut_releases_active_ptt(x);
+                let enabled = self
+                    .studio
+                    .lock()
+                    .limits
+                    .get_bool("hotkeys.enabled")
+                    .unwrap_or(true);
+                if !enabled && !is_active_ptt_release {
+                    return Ok(json!({
+                        "matched": false,
+                        "enabled": false,
+                        "actions_run": 0,
+                        "results": [],
+                    }));
+                }
                 if let Some(focused) = x.get("focused").and_then(V::as_bool) {
                     let (focus_policy, focus_behavior) = {
                         let st = self.studio.lock();
@@ -11962,7 +11964,6 @@ impl App for Desktop {
                         "disable_when_focused" => !focused,
                         _ => true,
                     };
-                    let is_active_ptt_release = self.studio.inline_shortcut_releases_active_ptt(x);
                     if (!allowed_policy || !allowed_behavior) && !is_active_ptt_release {
                         return Ok(json!({
                             "matched": false,
@@ -11974,6 +11975,10 @@ impl App for Desktop {
                             "results": [],
                         }));
                     }
+                }
+                if !pressed && !is_active_ptt_release {
+                    crate::dispatch_shortcut(x, |_| Ok(V::Null))?;
+                    return Ok(json!({"matched": false, "actions_run": 0, "results": []}));
                 }
                 let actions = self.studio.run_atomic_sequence(|created_files| {
                     crate::dispatch_shortcut(x, |operation| {
