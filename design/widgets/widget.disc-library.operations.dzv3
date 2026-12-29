@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2f4ab2d253d8c74e253b472201c7ceb2f84abfd138e1c3c3bfb85f682d95876f",
+  "content_digest": "sha256:144b72ea47810323096cff2986fb29ea6ee97720533b98eb4c2d60a1a724f88c",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1465,6 +1465,25 @@
         "limiter_attack_ms:float",
         "limiter_release_ms:float",
         "limiter_lookahead_ms:float"
+      ]
+    },
+    "spoken_language": {
+      "label": "Spoken language reading",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "track:uint",
+        "report:path",
+        "minimum_confidence:float",
+        "analysis_seconds:float",
+        "window_seconds:float",
+        "window_hop_seconds:float",
+        "min_speech_seconds:float",
+        "min_speech_share:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "preferred_languages:text",
+        "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged"
       ]
     },
     "loudness_normalizer": {

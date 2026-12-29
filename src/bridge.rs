@@ -10909,6 +10909,34 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
+            } else if name == "spoken_language" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1}
+                    },
+                    "track": {"type": "integer", "minimum": 0},
+                    "report": {"type": "string"},
+                    "minimum_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "analysis_seconds": {"type": "number", "minimum": 0.0},
+                    "window_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "window_hop_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_share": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "resource_mode": {
+                        "type": "string",
+                        "enum": ["auto", "standard", "performance", "yolo"]
+                    },
+                    "preferred_languages": {"type": "string"},
+                    "mismatch_policy": {
+                        "type": "string",
+                        "enum": ["preserve_all", "prefer_detected", "keep_tagged"]
+                    }
+                });
             } else if name == "audio_ducking" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
