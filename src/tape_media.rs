@@ -301,7 +301,7 @@ pub fn write_bytes_exclusive(output: &Path, bytes: &[u8]) -> R<()> {
 /// Verify an in-memory buffer request against the active R16 resource mode
 /// (`Standard`, `Performance`, or unbounded `YOLO`).
 pub fn check_tape_allocation_budget(bytes_needed: u64, context: &str) -> R<()> {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     if !policy.bounded() {
         return Ok(());
     }

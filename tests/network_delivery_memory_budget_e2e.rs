@@ -922,7 +922,10 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
     assert_eq!(uncapped["status"]["ceiling_bytes"], Value::Null);
     assert_eq!(uncapped["status"]["ceiling_source"], json!("configured"));
-    assert_eq!(uncapped["status"]["system_ceiling"], json!(u64::MAX));
+    assert_eq!(uncapped["status"]["mode"], "Performance");
+    assert_eq!(uncapped["status"]["mode_clamped"], true);
+    let measured = uncapped["status"]["measured"]["system_total"].as_u64().unwrap();
+    assert_eq!(uncapped["status"]["system_ceiling"], measured - 8192);
     let automatic = cli_ok(
         &data,
         &["--memory-budget", r#"{"action":"ceiling","ceiling_bytes":0}"#],
@@ -966,6 +969,87 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     assert!(failed.contains("names no byte count"), "{failed}");
     let failed = cli_fails(&data, &["--memory-budget", r#"{"action":"ceiling"}"#], &[]);
     assert!(failed.contains("names no byte count"), "{failed}");
+}
+
+#[test]
+fn served_cancellation_releases_reservations_and_job_identity() {
+    let scratch = Scratch::new("dispatch-cancellation");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    let server = Server::start(&data);
+    server.handshake();
+    let headroom = || server.call("memory_budget", json!({"action":"status"}))["headroom_system"]
+        .as_u64().unwrap();
+    let before = headroom();
+    std::thread::scope(|scope| {
+        let active = scope.spawn(|| server.fails("accel_kernels", json!({
+            "action":"dispatch", "job_id":37, "width":2048, "height":2048,
+            "tile_width":1, "tile_height":1, "kernel":"lanczos3"
+        })));
+        let start = std::time::Instant::now();
+        while headroom() == before {
+            assert!(!active.is_finished() && start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = server.call("accel_kernels", json!({"action":"cancel","job_id":37}));
+        assert_eq!(result["cancellation_requested"], true);
+        assert!(active.join().unwrap().contains("cancelled"));
+    });
+    assert_eq!(headroom(), before);
+    let retry = server.call("accel_kernels", json!({
+        "action":"dispatch","job_id":37,"width":9,"height":9,
+        "tile_width":1,"tile_height":1,"kernel":"nearest","receipt_offset":256
+    }));
+    assert_eq!(retry["receipt"]["dispatches"][0]["id"], 256);
+    assert_eq!(retry["receipt"]["next_offset"], Value::Null);
+}
+
+#[test]
+fn served_resizes_and_tile_admission_share_committed_residency() {
+    let scratch = Scratch::new("resident-resize");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    let server = Server::start(&data);
+    server.handshake();
+    let dispatch = json!({"action":"dispatch","width":9,"height":9,"kernel":"nearest"});
+    let footprint = server.call("accel_kernels", dispatch.clone())["receipt"]["working_set_bytes"]
+        .as_u64()
+        .unwrap();
+    server.call(
+        "memory_budget",
+        json!({"action":"configure","mode":"standard","ceiling_bytes":1000}),
+    );
+    let load = |name: &str, bytes: u64| json!({"action":"load","name":name,"system_bytes":bytes});
+    assert_eq!(
+        server.call("memory_budget", load("sample", 500))["resident_system"],
+        500
+    );
+    for name in ["sample", "other"] {
+        let err: Value =
+            serde_json::from_str(&server.fails("memory_budget", load(name, 2000))).unwrap();
+        assert_eq!(err["evicted"], json!([]));
+        let now = server.call("memory_budget", json!({"action":"status"}));
+        assert_eq!(now["modules"][0]["name"], "sample");
+        assert_eq!(now["resident_system"], 500);
+        assert!(server
+            .fails("accel_kernels", dispatch.clone())
+            .contains("ceiling"));
+    }
+    let ceiling = |bytes: u64| json!({"action":"ceiling","ceiling_bytes":bytes});
+    server.call("memory_budget", ceiling(footprint + 500));
+    assert_eq!(
+        server.call("accel_kernels", dispatch.clone())["receipt"]["deterministic"],
+        true
+    );
+    server.call("memory_budget", load("sample", 501));
+    assert!(server
+        .fails("accel_kernels", dispatch.clone())
+        .contains("ceiling"));
+    server.call("memory_budget", load("sample", 500));
+    assert_eq!(
+        server.call("accel_kernels", dispatch)["receipt"]["output"]["bytes"],
+        324
+    );
 }
 
 #[test]
@@ -1066,8 +1150,19 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     assert_eq!(reserved["status"]["reserve_bytes"], json!(8192));
     let uncapped = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": null }));
     assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
-    assert_eq!(uncapped["status"]["system_ceiling"], json!(u64::MAX));
-    let automatic = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": 0 }));
+    assert_eq!(uncapped["status"]["mode"], "Standard");
+    assert_eq!(uncapped["status"]["mode_clamped"], true);
+    assert_eq!(
+        uncapped["status"]["system_ceiling"],
+        uncapped["status"]["measured"]["system_total"]
+            .as_u64()
+            .unwrap()
+            / 2
+    );
+    let automatic = server.call(
+        "memory_budget",
+        json!({ "action": "ceiling", "ceiling_bytes": 0 }),
+    );
     assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
     let policy = server.call("memory_budget", json!({ "action": "policy", "mode": "performance" }));
     assert_eq!(policy["mode"], json!("Performance"));
@@ -2358,6 +2453,8 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
             "height": {"type": "integer"},
             "kernel": {"type": "string"},
             "tile_width": {"type": "integer"},
+            "receipt_offset": {"type": "integer"},
+            "job_id": {"type": "integer"},
             "tile_height": {"type": "integer"}
         })
     );
