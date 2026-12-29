@@ -933,9 +933,10 @@ fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
 }
 
 /// Strip global memory-budget CLI flags (`--memory-budget-mode MODE`,
-/// `--memory-budget-mode=MODE`, `--yolo`, and `--parallel-encodes N` /
-/// `--parallel-encodes=N`) from `args`, validate them strictly, and record the
-/// chosen values as CLI overrides.
+/// `--memory-budget-mode=MODE`, `--yolo`, `--parallel-encodes N` /
+/// `--parallel-encodes=N`, and `--io-chunk-bytes N` / `--io-chunk-bytes=N`)
+/// from `args`, validate them strictly, and record the chosen values as CLI
+/// overrides.
 pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> {
     let mut clean = Vec::with_capacity(args.len());
     if let Some(first) = args.first() {
@@ -943,6 +944,7 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
     }
     let mut chosen: Option<(String, crate::memory_budget::ResourceMode)> = None;
     let mut chosen_parallel: Option<u32> = None;
+    let mut chosen_io_chunk: Option<usize> = None;
     let mut record = |flag: &str, mode: crate::memory_budget::ResourceMode| -> R<()> {
         if let Some((prev_flag, prev_mode)) = &chosen {
             if *prev_mode != mode {
@@ -962,6 +964,15 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         }
         trimmed.parse::<u32>().map_err(|_| {
             format!("Invalid --parallel-encodes value {raw:?} (expected a non-negative integer)")
+        })
+    };
+    let parse_io_chunk = |raw: &str| -> R<usize> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Missing --io-chunk-bytes value (expected a non-negative integer)".into());
+        }
+        trimmed.parse::<usize>().map_err(|_| {
+            format!("Invalid --io-chunk-bytes value {raw:?} (expected a non-negative integer)")
         })
     };
     let mut i = 1usize;
@@ -997,6 +1008,16 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         } else if let Some(value) = token.strip_prefix("--parallel-encodes=") {
             chosen_parallel = Some(parse_parallel(value)?);
             i += 1;
+        } else if token == "--io-chunk-bytes" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --io-chunk-bytes value (expected a non-negative integer)")?;
+            chosen_io_chunk = Some(parse_io_chunk(value)?);
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--io-chunk-bytes=") {
+            chosen_io_chunk = Some(parse_io_chunk(value)?);
+            i += 1;
         } else {
             clean.push(token.clone());
             i += 1;
@@ -1012,7 +1033,14 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
             &count.to_string(),
         );
     }
-    if chosen.is_some() || chosen_parallel.is_some() {
+    if let Some(bytes) = chosen_io_chunk {
+        crate::overrides::set_cli_override(
+            "io_chunk_bytes",
+            "--io-chunk-bytes",
+            &bytes.to_string(),
+        );
+    }
+    if chosen.is_some() || chosen_parallel.is_some() || chosen_io_chunk.is_some() {
         let _ = sync_memory_budget_settings();
     }
     Ok(clean)
@@ -1356,6 +1384,7 @@ fn runtime_limits_json(limits: &crate::memory_budget::RuntimeLimits) -> Value {
 /// The telemetry of one memory budget as the CLI reports it.
 pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value {
     json!({
+        "conversion": crate::conversion_resources::Profile::current(crate::memory_budget::shared_config()).description(),
         "mode": status.mode.label(),
         "ceiling": status.ceiling.label(),
         "ceiling_source": match status.ceiling_source {
@@ -4069,6 +4098,49 @@ fn sync_parallel_encodes_setting() {
     crate::memory_budget::set_shared_parallel_encodes(None);
 }
 
+/// Sync runtime `compute.io_chunk_bytes` from CLI, environment, or studio.json
+/// registry into [`crate::memory_budget`].
+fn sync_io_chunk_bytes_setting() {
+    let parse_positive = |raw: &str| -> Option<Option<usize>> {
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| (n > 0).then_some(n))
+    };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("io_chunk_bytes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+            return;
+        }
+    }
+    if let Ok(raw) = std::env::var("DISC_IO_CHUNK_BYTES") {
+        if !raw.trim().is_empty() {
+            if let Some(parsed) = parse_positive(&raw) {
+                crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+                return;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("compute.io_chunk_bytes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+            return;
+        }
+    }
+    if let Ok(settings) = runtime_settings() {
+        if let Ok((val, origin)) = settings.get_with_origin("compute.io_chunk_bytes") {
+            if origin != crate::settings_registry::Origin::BuiltInDefault {
+                if let Some(n) = val.as_int() {
+                    let parsed = (n > 0).then_some(n as usize);
+                    crate::memory_budget::set_shared_io_chunk_bytes(parsed);
+                    return;
+                }
+            }
+        }
+    }
+    crate::memory_budget::set_shared_io_chunk_bytes(None);
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
@@ -4076,6 +4148,7 @@ fn sync_parallel_encodes_setting() {
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
     sync_preview_decode_chunk_setting();
     sync_parallel_encodes_setting();
+    sync_io_chunk_bytes_setting();
     let parsed = read_memory_budget_settings()?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
@@ -7090,7 +7163,7 @@ pub fn help() -> String {
     let mut lines = String::from(
         "Disc Library\n\
          --drives | --scan ROOT | --probe FILE | --import SOURCE MOVIES\n\
-         --convert INPUT OUTPUT [--lossless] [--height N] [--upscale-mode auto|fast|temporal_ai|deep_ai] [--bit-depth 16|24] [--loudness -16|-23|off] [--audio-restore off|broadcast|tape] [--split-chapters] [--title T] [--artist A] [--album B] [--year Y] [--audio-track N] [--audio-bitrate KBPS] [--format mp4|mkv|mov|flac|wav|m4a|ac3|srt]\n\
+         --convert INPUT OUTPUT [--memory-budget-mode standard|performance|yolo | --yolo] [--lossless] [--height N] [--upscale-mode auto|fast|temporal_ai|deep_ai] [--bit-depth 16|24] [--loudness -16|-23|off] [--audio-restore off|broadcast|tape] [--split-chapters] [--title T] [--artist A] [--album B] [--year Y] [--audio-track N] [--audio-bitrate KBPS] [--format mp4|mkv|mov|flac|wav|m4a|ac3|srt]\n\
          --dvd-nav ROOT | --dvd-nav --menu ROOT OUTPUT.png [selected|activated|plain] [BUTTON] [MILLIS] [TITLE_SET] [MENU]\n\
          --dvd-nav --subpicture PACKET PALETTE OUTPUT\n\
          --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}'\n\
@@ -13027,7 +13100,12 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if is_daemon_endpoint_setting(final_row.key) {
                 save_daemon_setting_to_config(final_row.key, &final_row.value)?;
             }
-            if final_row.key.starts_with("memory_budget.") {
+            if final_row.key.starts_with("memory_budget.")
+                || matches!(
+                    final_row.key,
+                    "compute.parallel_encodes" | "compute.io_chunk_bytes"
+                )
+            {
                 sync_memory_budget_settings()?;
             }
             if final_row.key.starts_with("hardware_decode.") {

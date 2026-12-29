@@ -381,8 +381,8 @@ struct ThreadPool {
 }
 
 impl ThreadPool {
-    fn new(workers: usize) -> Arc<Self> {
-        let pool = Arc::new(Self {
+    fn empty(workers: usize) -> Arc<Self> {
+        Arc::new(Self {
             submit_lock: Mutex::new(()),
             generation: AtomicU64::new(0),
             ctx: AtomicUsize::new(0),
@@ -394,7 +394,11 @@ impl ThreadPool {
             sleepers: AtomicUsize::new(0),
             done_waiting: AtomicUsize::new(0),
             workers,
-        });
+        })
+    }
+
+    fn new(workers: usize) -> Arc<Self> {
+        let pool = Self::empty(workers);
         for index in 0..workers {
             let worker_pool = Arc::clone(&pool);
             std::thread::Builder::new()
@@ -602,6 +606,11 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
         }
         seen_generation = generation;
         let ctx_ptr = pool.ctx.load(Ordering::Acquire);
+        // A conversion owns a finite pool. Its owner publishes an empty
+        // generation after the last completed barrier and joins the threads.
+        if ctx_ptr == 0 {
+            return;
+        }
         let ctx = unsafe { &*(ctx_ptr as *const JobCtx) };
         let _finish_guard = FinishGuard(&pool);
         let _nested = NestedJobGuard::enter();
@@ -708,6 +717,182 @@ impl<T> SyncPtr<T> {
     }
 }
 
+/// Reuse the media worker implementation without occupying the shared pool
+/// or creating threads on every block, frame, and transform. A failed spawn
+/// tears down the partial pool before the caller takes over the work.
+struct ConversionPool {
+    pool: Arc<ThreadPool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl ConversionPool {
+    fn start(workers: usize) -> Option<Self> {
+        let mut group = Self {
+            pool: ThreadPool::empty(workers),
+            threads: Vec::with_capacity(workers),
+        };
+        for lane in 1..=workers {
+            let pool = group.pool.clone();
+            let thread = std::thread::Builder::new()
+                .name("conversion".into())
+                .spawn(move || worker_loop(pool, lane))
+                .ok()?;
+            group.threads.push(thread);
+        }
+        Some(group)
+    }
+}
+
+impl Drop for ConversionPool {
+    fn drop(&mut self) {
+        {
+            let _guard = self.pool.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.pool.ctx.store(0, Ordering::Release);
+            self.pool.generation.fetch_add(1, Ordering::SeqCst);
+            self.pool.sleep_cv.notify_all();
+        }
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A conversion can schedule the same logical work (including exactly the
+/// same codec slice boundaries) with fewer active CPUs. The scope belongs to
+/// the calling job. Capture, disc and unrelated threads keep their own pool.
+#[derive(Clone)]
+pub struct ConversionSchedule {
+    pub workers: usize,
+    pub io_bytes: usize,
+    pub device_slots: usize,
+    pub device_start: usize,
+    pub memory_bytes: u64,
+    pub tile_devices: Arc<OnceLock<Vec<String>>>,
+    pool: Arc<OnceLock<Option<ConversionPool>>>,
+    participants: Arc<AtomicUsize>,
+    largest_transfer: Arc<AtomicUsize>,
+}
+
+thread_local! {
+    static CONVERSION: std::cell::RefCell<Option<ConversionSchedule>> = const { std::cell::RefCell::new(None) };
+}
+
+impl ConversionSchedule {
+    pub fn new(workers: usize, io_bytes: usize) -> Self {
+        Self {
+            workers: workers.max(1),
+            io_bytes: io_bytes.max(1),
+            device_slots: workers.max(1),
+            device_start: 0,
+            memory_bytes: u64::MAX,
+            tile_devices: Arc::default(),
+            pool: Arc::default(),
+            participants: Arc::default(),
+            largest_transfer: Arc::default(),
+        }
+    }
+
+    pub fn current() -> Option<Self> {
+        CONVERSION.with_borrow(Clone::clone)
+    }
+
+    pub fn run<T>(&self, work: impl FnOnce() -> T) -> T {
+        struct Reset(Option<ConversionSchedule>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONVERSION.set(self.0.take());
+            }
+        }
+        let _reset = Reset(CONVERSION.replace(Some(self.clone())));
+        work()
+    }
+
+    pub fn observed_workers(&self) -> usize {
+        self.participants.load(Ordering::Relaxed)
+    }
+
+    pub fn observed_transfer(&self) -> usize {
+        self.largest_transfer.load(Ordering::Relaxed)
+    }
+
+    pub fn record_transfer(&self, bytes: usize) {
+        self.largest_transfer.fetch_max(bytes, Ordering::Relaxed);
+    }
+
+    /// Partition only the compatible devices already selected by the model
+    /// backend. A single explicitly selected device stays pinned.
+    pub fn assign_devices<T>(&self, devices: &mut Vec<T>) {
+        if devices.len() > 1 {
+            let offset = self.device_start % devices.len();
+            devices.rotate_left(offset);
+            devices.truncate(self.device_slots);
+        }
+    }
+
+    pub fn tile_device(&self, stripe: usize) -> Option<String> {
+        let devices = self.tile_devices.get()?;
+        (!devices.is_empty()).then(|| devices[stripe % devices.len()].clone())
+    }
+
+    /// Run one window, collecting each result at its logical index.
+    pub fn ordered<T: Send + Sync>(&self, tasks: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let slots: Vec<OnceLock<T>> = (0..tasks).map(|_| OnceLock::new()).collect();
+        let work = |i: usize| {
+            slots[i].get_or_init(|| f(i));
+        };
+        if NESTED_JOB.with(Cell::get) {
+            (0..tasks).for_each(work);
+        } else {
+            let _ = self.dispatch(tasks, work);
+        }
+        slots
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("completed stripe"))
+            .collect()
+    }
+
+    fn dispatch(&self, tasks: usize, f: impl Fn(usize) + Sync) -> usize {
+        let width = self.workers.min(tasks);
+        if width == 0 {
+            return 0;
+        }
+        if width == 1 {
+            let _nested = NestedJobGuard::enter();
+            (0..tasks).for_each(f);
+            self.participants.fetch_max(1, Ordering::Relaxed);
+            return 1;
+        }
+        let group = self
+            .pool
+            .get_or_init(|| ConversionPool::start(self.workers - 1));
+        if let Some(group) = group {
+            let submit = group
+                .pool
+                .submit_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (panic_payload, participated) = group.pool.run_locked(width, width, |lane| {
+                self.run(|| {
+                    for index in (lane..tasks).step_by(width) {
+                        f(index);
+                    }
+                })
+            });
+            drop(submit);
+            if let Some(payload) = panic_payload {
+                std::panic::resume_unwind(payload);
+            }
+            self.participants.fetch_max(participated, Ordering::Relaxed);
+            participated
+        } else {
+            let _nested = NestedJobGuard::enter();
+            (0..tasks).for_each(f);
+            self.participants.fetch_max(1, Ordering::Relaxed);
+            1
+        }
+    }
+}
+
 /// Maximum number of threads that will participate in a `parallel_for`
 /// dispatch from the current thread (1 when nested or single-core).
 pub fn active_pool_threads(tasks: usize) -> usize {
@@ -716,6 +901,9 @@ pub fn active_pool_threads(tasks: usize) -> usize {
     }
     if tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
         return 1;
+    }
+    if let Some(schedule) = ConversionSchedule::current() {
+        return tasks.min(schedule.workers.max(1));
     }
     let p = active_pool();
     if p.workers == 0 {
@@ -727,12 +915,22 @@ pub fn active_pool_threads(tasks: usize) -> usize {
 
 /// Run `tasks` independent indexed jobs across the worker pool.
 pub fn parallel_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
-    active_pool().run(tasks, f);
+    let _ = parallel_for_measured(tasks, f);
 }
 
 /// Run `tasks` independent indexed jobs across the worker pool and return the
 /// measured number of distinct OS threads that executed at least one task.
 pub fn parallel_for_measured<F: Fn(usize) + Sync>(tasks: usize, f: F) -> usize {
+    if tasks == 0 {
+        return 0;
+    }
+    if NESTED_JOB.with(Cell::get) {
+        (0..tasks).for_each(f);
+        return 1;
+    }
+    if let Some(schedule) = ConversionSchedule::current() {
+        return schedule.dispatch(tasks, f);
+    }
     active_pool().run_measured(tasks, f)
 }
 
