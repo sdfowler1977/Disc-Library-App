@@ -76,6 +76,12 @@ struct App {
     di: usize,
     seen: HashSet<String>,
     jobs: Vec<Job>,
+    moved_media: Vec<crate::moved_media::RecoveryRecord>,
+    moved_media_open: bool,
+    moved_media_message: String,
+    moved_media_busy: Arc<AtomicBool>,
+    moved_media_result: Arc<std::sync::Mutex<Option<R<serde_json::Value>>>>,
+    moved_media_scroll: usize,
     last_sync: Instant,
     menu_next: bool,
     rx: Receiver<Job>,
@@ -357,6 +363,8 @@ struct App {
     test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
     #[cfg(test)]
     test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_moved_media_picker: Option<Box<dyn FnMut(bool, &str) -> Option<PathBuf>>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -466,6 +474,12 @@ impl App {
             di: 0,
             seen: Default::default(),
             jobs,
+            moved_media: Vec::new(),
+            moved_media_open: false,
+            moved_media_message: String::new(),
+            moved_media_busy: Arc::new(AtomicBool::new(false)),
+            moved_media_result: Arc::new(std::sync::Mutex::new(None)),
+            moved_media_scroll: 0,
             last_sync: Instant::now(),
             menu_next: false,
             rx,
@@ -694,6 +708,8 @@ impl App {
             test_before_poll_reconcile_stop: None,
             #[cfg(test)]
             test_before_guided_reconcile_stop: None,
+            #[cfg(test)]
+            test_moved_media_picker: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into();
@@ -710,6 +726,7 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.refresh_midi_state();
+        a.reload_moved_media();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -1652,6 +1669,7 @@ impl App {
                 }
                 change=true;
             }
+            self.moved_media_poll();
         }
         if self.lib.waiting.is_none() && self.cfg.auto && self.edit == self.cfg && self.cfg.validate().is_ok() {
             for d in self.drives.clone() {
@@ -3534,6 +3552,26 @@ impl App {
         c.fill_rect(left + 1, yy + 47, wide - 2, 1, LINE);
         c.icon(ax + 8, yy + 24, "queue", CYAN);
         c.txt(ax + 28, yy + 11, 180, "Import queue", 16, true, WHITE);
+        let mm_missing = self
+            .moved_media
+            .iter()
+            .filter(|r| r.state == crate::moved_media::RecoveryState::Missing)
+            .count();
+        let mm_label = if mm_missing > 0 {
+            format!("Recover  {mm_missing}")
+        } else {
+            "Recover".to_string()
+        };
+        self.btn(
+            c,
+            left + wide - 580,
+            yy + 9,
+            130,
+            30,
+            "mm:open",
+            &mm_label,
+            if mm_missing > 0 { 2 } else { 0 },
+        );
         let review = self
             .jobs
             .iter()
@@ -3759,7 +3797,9 @@ impl App {
         if !is_full_page && self.page != Page::Main {
             self.overlay(c, w, h)
         }
-        if self.pb_open {
+        if self.moved_media_open {
+            self.draw_moved_media_panel(c, w, h)
+        } else if self.pb_open {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
@@ -10063,6 +10103,421 @@ audio_mute track=3 mute=true
         assert!(
             app.preview_thumbnails.is_none(),
             "player must reject stale thumbnails after the source changes"
+        );
+    }
+
+    #[test]
+    fn moved_media_gui_relinks_donor_folder_with_folder_picker() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-donor-relink");
+        let library = data.path.join("library");
+        let incoming = data.path.join("incoming");
+        let donor_orig = incoming.join("donor_disc");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(donor_orig.join("VIDEO_TS")).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 110,
+        });
+        let primary_clip = incoming.join("primary.mpg");
+        fs::write(&primary_clip, &media_bytes).unwrap();
+        fs::write(donor_orig.join("VIDEO_TS/VTS_01_1.VOB"), &media_bytes).unwrap();
+        let batch_clip = incoming.join("queued.mpg");
+        fs::write(&batch_clip, &media_bytes).unwrap();
+
+        // Persist a movie job with a repair donor folder, and a batch file item.
+        let job_id = "1700000000099-1";
+        let job_dir = data.path.join("cache").join(job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        let job_lines = [
+            "Repair Movie".to_owned(),
+            String::new(),
+            primary_clip.display().to_string(),
+            String::new(),
+            String::new(),
+            "Queued".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            "0".to_owned(),
+            String::new(),
+            String::new(),
+            donor_orig.display().to_string(),
+        ];
+        fs::write(job_dir.join("job"), job_lines.join("\n")).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let batch_item = bq.enqueue_file("Queued Clip", &batch_clip).unwrap();
+        let batch_record_id = format!("batch:{}", batch_item.id);
+        let donor_record_id = format!("movie:{job_id}{}", crate::moved_media::DONOR_SUFFIX);
+
+        let mut cfg = Config::load();
+        cfg.dest = library.display().to_string();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&cfg);
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let initial = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(initial.present, 3);
+
+        // Move both the repair donor folder and the batch clip into the library.
+        let donor_moved = library.join("relocated_donor_disc");
+        let batch_moved = library.join("relocated_queued.mpg");
+        fs::rename(&donor_orig, &donor_moved).unwrap();
+        fs::rename(&batch_clip, &batch_moved).unwrap();
+
+        let after_move = crate::moved_media::scan(&mut store, &policy).unwrap();
+        assert_eq!(after_move.missing, 2);
+
+        // Open the moved-media recovery panel in the real GUI App and draw it.
+        let mut app = App::new(start(true));
+        app.cfg.dest = library.display().to_string();
+        app.action("mm:open").unwrap();
+        assert!(app.moved_media_open);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        let donor_action = format!("mm:relink:{donor_record_id}");
+        let batch_action = format!("mm:relink:{batch_record_id}");
+        assert!(
+            app.hits.iter().any(|h| h.action == donor_action),
+            "recovery panel must render a Relink button for the repair donor folder"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == batch_action),
+            "recovery panel must render a Relink button for the batch file item"
+        );
+
+        // Capture the folder flag and dialog title requested by the GUI picker.
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(bool, String)>::new()));
+        let recorded_cb = recorded.clone();
+        let donor_target = donor_moved.clone();
+        let batch_target = batch_moved.clone();
+        app.test_moved_media_picker = Some(Box::new(move |folder, title| {
+            recorded_cb
+                .lock()
+                .unwrap()
+                .push((folder, title.to_owned()));
+            if folder {
+                Some(donor_target.clone())
+            } else {
+                Some(batch_target.clone())
+            }
+        }));
+
+        // Relink the repair donor folder via the GUI action path.
+        app.action(&donor_action).unwrap();
+        // Relink the file item via the GUI action path.
+        app.action(&batch_action).unwrap();
+
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].0,
+            "relinking a donor folder must open the folder picker (folder=true), got {:?}",
+            calls[0]
+        );
+        assert!(
+            !calls[1].0,
+            "relinking a file item must open the file picker (folder=false), got {:?}",
+            calls[1]
+        );
+
+        // Verify persisted movie job donor path and recovery ledger state.
+        let reloaded_job = crate::queue::load_job(job_id).unwrap();
+        assert_eq!(
+            reloaded_job.donor.as_deref().and_then(|p| p.canonicalize().ok()),
+            Some(donor_moved.canonicalize().unwrap()),
+            "movie job donor path must be updated to the moved donor folder"
+        );
+        let reloaded_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let donor_rec = reloaded_store.record(&donor_record_id).unwrap();
+        assert_eq!(donor_rec.state, crate::moved_media::RecoveryState::Linked);
+        assert!(donor_rec.identity.is_folder);
+        assert!(donor_rec.identity.digest.is_some());
+        let panel_donor = app
+            .moved_media
+            .iter()
+            .find(|r| r.id == donor_record_id)
+            .expect("relinked donor remains visible in the recovery panel");
+        assert_eq!(panel_donor.state, crate::moved_media::RecoveryState::Linked);
+    }
+
+    #[test]
+    fn moved_media_gui_recovery_settings_wire_to_effective_scanner_store() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-settings");
+        let incoming = data.path.join("incoming");
+        let extra_archive = data.path.join("extra_archive");
+        let deep_dir = extra_archive.join("d1/d2/d3/d4/d5/d6");
+        fs::create_dir_all(&incoming).unwrap();
+        fs::create_dir_all(&deep_dir).unwrap();
+
+        let media_bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 320,
+            height: 240,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 6,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 105,
+        });
+        let original = incoming.join("deep_clip.mpg");
+        fs::write(&original, &media_bytes).unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Deep Clip", &original).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        // Initial scan observes the present clip before it is moved.
+        let mut init_store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let init_policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(
+            crate::moved_media::scan(&mut init_store, &init_policy)
+                .unwrap()
+                .present,
+            1
+        );
+
+        // Move clip 6 levels deep inside an extra recovery folder (outside dest/watch/ai).
+        let moved = deep_dir.join("deep_clip.mpg");
+        fs::rename(&original, &moved).unwrap();
+
+        let mut app = App::new(start(true));
+        app.action(&format!(
+            "cfg:set:media_recovery.folders:{}",
+            extra_archive.display()
+        ))
+        .unwrap();
+        app.action("cfg:set:media_recovery.search_depth:7").unwrap();
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            false
+        );
+        assert!(!Config::load().extra.recovery_verify_digest);
+        app.action("cfg:toggle:media_recovery.verify_digest").unwrap();
+        app.action("cfg:set:media_recovery.max_matches:24").unwrap();
+        app.action("cfg:set:media_recovery.workers:3").unwrap();
+
+        // Scoped failure: invalid depth 0 is refused and leaves valid settings intact.
+        assert!(app.action("cfg:set:media_recovery.search_depth:0").is_err());
+
+        // Effective persisted config read by the scanner must match all 5 GUI settings.
+        let persisted = Config::load();
+        assert_eq!(
+            persisted.extra.recovery_folders,
+            extra_archive.display().to_string()
+        );
+        assert_eq!(persisted.extra.recovery_search_depth, 7);
+        assert!(persisted.extra.recovery_verify_digest);
+        assert_eq!(persisted.extra.recovery_max_matches, 24);
+        assert_eq!(persisted.extra.recovery_workers, 3);
+        assert_eq!(app.cfg.extra.recovery_folders, persisted.extra.recovery_folders);
+        assert_eq!(app.cfg.extra.recovery_search_depth, 7);
+
+        // Trigger the GUI background scan and wait for completion.
+        app.action("mm:open").unwrap();
+        app.action("mm:scan").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.moved_media_busy.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GUI recovery scan did not finish in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        app.moved_media_poll();
+
+        // The scan must have used the GUI-configured folder and depth 7 to find the clip.
+        let store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let rec = store.record(&record_id).unwrap();
+        assert_eq!(rec.state, crate::moved_media::RecoveryState::Missing);
+        assert!(
+            rec.matches.iter().any(|m| {
+                m.path.canonicalize().ok() == moved.canonicalize().ok()
+                    && m.grade == crate::moved_media::MatchGrade::Identical
+            }),
+            "GUI recovery scan must find deeply nested moved clip using GUI settings: {rec:?}"
+        );
+
+        // A freshly created App (simulating restart) must load all 5 effective values.
+        let mut restarted = App::new(start(true));
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_text("media_recovery.folders")
+                .unwrap(),
+            extra_archive.display().to_string()
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_bool("media_recovery.verify_digest")
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.max_matches")
+                .unwrap(),
+            24
+        );
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.workers")
+                .unwrap(),
+            3
+        );
+
+        // Clearing one recovery setting restores its default in both GUI and effective store.
+        restarted.action("cfg:clear:media_recovery.search_depth").unwrap();
+        assert_eq!(
+            restarted
+                .studio_settings
+                .get_int("media_recovery.search_depth")
+                .unwrap(),
+            crate::moved_media::DEFAULT_SEARCH_DEPTH as i64
+        );
+        assert_eq!(
+            Config::load().extra.recovery_search_depth,
+            crate::moved_media::DEFAULT_SEARCH_DEPTH
+        );
+    }
+
+    #[test]
+    fn moved_media_gui_blocks_item_actions_while_scan_is_busy() {
+        use disc_library::media_pipeline::mpeg2::{
+            generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect,
+        };
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mm-gui-busy-guard");
+        let incoming = data.path.join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        let clip_path = incoming.join("busy.mpg");
+        fs::write(
+            &clip_path,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 320,
+                height: 240,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 6,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 95,
+            }),
+        )
+        .unwrap();
+
+        let mut bq = crate::batch_queue::BatchQueue::open(
+            &crate::batch_queue::BatchQueue::default_path(),
+        )
+        .unwrap();
+        let item = bq.enqueue_file("Busy Clip", &clip_path).unwrap();
+        let record_id = format!("batch:{}", item.id);
+
+        let mut store = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        let policy = crate::moved_media::RecoveryPolicy::from_config(&Config::load());
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().present, 1);
+        fs::remove_file(&clip_path).unwrap();
+        assert_eq!(crate::moved_media::scan(&mut store, &policy).unwrap().missing, 1);
+
+        let mut app = App::new(start(true));
+        app.action("mm:open").unwrap();
+        app.moved_media_busy.store(true, Ordering::Release);
+
+        let mut canvas = Canvas::new(1280, 800);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        for blocked in [
+            "mm:scan".to_owned(),
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            assert!(
+                !app.hits.iter().any(|h| h.action == blocked),
+                "button {blocked} must be disabled while recovery scan is running"
+            );
+        }
+
+        for cmd in [
+            format!("mm:relink:{record_id}"),
+            format!("mm:retry:{record_id}"),
+            format!("mm:skip:{record_id}"),
+            format!("mm:remove:{record_id}"),
+        ] {
+            let err = app.action(&cmd).unwrap_err();
+            assert!(
+                err.contains("Wait for the recovery scan to finish"),
+                "busy guard error for {cmd}: {err}"
+            );
+        }
+
+        // Record stays Missing while blocked.
+        let still_missing = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            still_missing.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Missing
+        );
+
+        // Once the scan finishes, item controls re-enable and execute normally.
+        app.moved_media_busy.store(false, Ordering::Release);
+        app.draw_moved_media_panel(&mut canvas, 1280, 800);
+        assert!(app.hits.iter().any(|h| h.action == format!("mm:skip:{record_id}")));
+        app.action(&format!("mm:skip:{record_id}")).unwrap();
+        let skipped = crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        )
+        .unwrap();
+        assert_eq!(
+            skipped.record(&record_id).unwrap().state,
+            crate::moved_media::RecoveryState::Skipped
         );
     }
 }
