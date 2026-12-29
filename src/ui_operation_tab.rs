@@ -6988,6 +6988,14 @@ fn format_posterize_effect_lines(response: &OperationValue) -> Vec<String> {
         &mut lines,
         format!("Timeline  ·  {active} of {frames} frames reduced"),
     );
+    if let Some(keyframes) = report["keyframes"].as_array() {
+        if !keyframes.is_empty() {
+            push_wrapped(
+                &mut lines,
+                format!("Keyframes  ·  {} on the timeline", keyframes.len()),
+            );
+        }
+    }
     let pixels = report["pixels"].as_u64().unwrap_or(0);
     let changed = report["changed_pixels"].as_u64().unwrap_or(0);
     let share = if pixels == 0 {

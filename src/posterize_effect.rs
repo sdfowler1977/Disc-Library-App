@@ -815,6 +815,11 @@ impl Report {
             "levels": settings.levels,
             "dither": settings.dither.key(),
             "strength": settings.strength,
+            "keyframes": settings
+                .keyframes
+                .iter()
+                .map(Keyframe::to_json)
+                .collect::<Vec<Value>>(),
             "frames": self.frames,
             "active_frames": self.active_frames,
             "pixels": self.pixels,
@@ -1431,5 +1436,54 @@ mod tests {
             Some(DitherMode::FloydSteinberg)
         );
         assert_eq!(DitherMode::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn the_preview_shows_the_picture_before_and_after_the_effect() {
+        let dir = std::env::temp_dir().join(format!(
+            "posterize-effect-preview-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|span| span.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("picture.png");
+        let tones = [0u8, 64, 128, 192, 255, 32, 96, 160];
+        let mut rgba = Vec::with_capacity(tones.len() * 4);
+        for tone in tones {
+            rgba.extend_from_slice(&[tone, tone, tone, 255]);
+        }
+        let png = crate::color_scopes::encode_rgba8_png(4, 2, &rgba).unwrap();
+        std::fs::write(&source, &png).unwrap();
+
+        let request = json!({
+            "source": source.to_string_lossy(),
+            "levels": 2,
+            "dither": "none",
+        });
+        let preview = preview(&request).unwrap();
+        assert_eq!(preview.width, 4);
+        assert_eq!(preview.height, 2);
+        assert_eq!(preview.before.len(), 4 * 2 * 4);
+        assert_eq!(preview.after.len(), 4 * 2 * 4);
+        assert_eq!(
+            &preview.before[..4],
+            &[0, 0, 0, 255],
+            "the picture before is the picture as it was read"
+        );
+        assert_ne!(
+            preview.before, preview.after,
+            "the preview shows the effect on the picture"
+        );
+        for index in (0..preview.after.len()).step_by(4) {
+            assert!(
+                preview.after[index] == 0 || preview.after[index] == 255,
+                "the picture after is on the two step ladder"
+            );
+            assert_eq!(preview.after[index + 3], 255, "alpha is never touched");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

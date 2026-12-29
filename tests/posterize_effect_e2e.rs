@@ -1363,6 +1363,17 @@ fn the_keyframes_carry_the_ladder_over_the_timeline() {
     assert_eq!(result["posterize"]["active_frames"], json!(5));
     assert!(output.is_file());
 
+    // The receipt carries the ladder over the timeline it ran.
+    let receipted = result["posterize"]["keyframes"]
+        .as_array()
+        .expect("the receipt carries the keyframes");
+    assert_eq!(receipted.len(), 2);
+    assert_eq!(receipted[0]["time_ms"], json!(0));
+    assert_eq!(receipted[0]["levels"], json!(2));
+    assert_eq!(receipted[0]["easing"], json!("linear"));
+    assert_eq!(receipted[1]["time_ms"], json!(160));
+    assert_eq!(receipted[1]["levels"], json!(8));
+
     // The active range holds the effect to the frames it names.
     let ranged = home.join("ranged.mov");
     let result = cli_ok(
