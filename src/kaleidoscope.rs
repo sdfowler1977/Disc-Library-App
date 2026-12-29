@@ -1228,17 +1228,9 @@ pub fn transform_bytes(
     settings.validate()?;
     let started = Instant::now();
     if width == 0 || height == 0 {
-        return Ok(Report {
-            pixels: 0,
-            frames: 1,
-            out_of_bounds_pixels: 0,
-            workers: 0,
-            elapsed_ms: started.elapsed().as_millis(),
-            memory_mode: memory_mode_label(policy),
-            precision: "rgba8_f64".to_owned(),
-            first_frame: Some(params),
-            last_frame: Some(params),
-        });
+        return Err(format!(
+            "Kaleidoscope requires non-zero image dimensions, got {width}x{height}"
+        ));
     }
     let expected_pixels = width
         .checked_mul(height)
@@ -1358,17 +1350,9 @@ pub fn transform_samples(
     settings.validate()?;
     let started = Instant::now();
     if width == 0 || height == 0 {
-        return Ok(Report {
-            pixels: 0,
-            frames: 1,
-            out_of_bounds_pixels: 0,
-            workers: 0,
-            elapsed_ms: started.elapsed().as_millis(),
-            memory_mode: memory_mode_label(policy),
-            precision: "rgba16_f64".to_owned(),
-            first_frame: Some(params),
-            last_frame: Some(params),
-        });
+        return Err(format!(
+            "Kaleidoscope requires non-zero image dimensions, got {width}x{height}"
+        ));
     }
     let expected_pixels = width
         .checked_mul(height)
@@ -1849,5 +1833,70 @@ mod tests {
         .expect_err("tight memory ceiling must refuse");
         assert!(err.contains("Kaleidoscope"), "{err}");
         assert_eq!(img, original, "refusal must not mutate source buffer");
+    }
+
+    #[test]
+    fn zero_sized_images_return_errors_without_mutating_buffers() {
+        let settings = Settings::default();
+        let params = settings.evaluate_at(0, (30, 1));
+        let budget = policy();
+
+        for (width, height) in [(0usize, 0usize), (0, 1), (1, 0), (0, 8), (8, 0)] {
+            let mut empty_bytes: Vec<u8> = Vec::new();
+            let err = transform_bytes(&mut empty_bytes, width, height, &settings, params, &budget)
+                .expect_err("transform_bytes must reject zero-sized image");
+            assert!(
+                err.contains(&format!("{width}x{height}")),
+                "expected dimensions {width}x{height} in error: {err}"
+            );
+
+            let sentinel_bytes = vec![11u8, 22, 33, 44];
+            let mut non_empty_bytes = sentinel_bytes.clone();
+            let err =
+                transform_bytes(&mut non_empty_bytes, width, height, &settings, params, &budget)
+                    .expect_err("transform_bytes must reject zero-sized image with non-empty slice");
+            assert!(
+                err.contains(&format!("{width}x{height}")),
+                "expected dimensions {width}x{height} in error: {err}"
+            );
+            assert_eq!(
+                non_empty_bytes, sentinel_bytes,
+                "zero-size refusal must not mutate RGBA8 buffer"
+            );
+
+            let mut empty_samples: Vec<Sample16> = Vec::new();
+            let err =
+                transform_samples(&mut empty_samples, width, height, &settings, params, &budget)
+                    .expect_err("transform_samples must reject zero-sized image");
+            assert!(
+                err.contains(&format!("{width}x{height}")),
+                "expected dimensions {width}x{height} in error: {err}"
+            );
+
+            let sentinel_samples = vec![Sample16 {
+                r: 100,
+                g: 200,
+                b: 300,
+                a: 400,
+            }];
+            let mut non_empty_samples = sentinel_samples.clone();
+            let err = transform_samples(
+                &mut non_empty_samples,
+                width,
+                height,
+                &settings,
+                params,
+                &budget,
+            )
+            .expect_err("transform_samples must reject zero-sized image with non-empty slice");
+            assert!(
+                err.contains(&format!("{width}x{height}")),
+                "expected dimensions {width}x{height} in error: {err}"
+            );
+            assert_eq!(
+                non_empty_samples, sentinel_samples,
+                "zero-size refusal must not mutate Sample16 buffer"
+            );
+        }
     }
 }

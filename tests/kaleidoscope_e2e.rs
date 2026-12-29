@@ -1199,3 +1199,42 @@ fn operations_widget_declaration_and_widget_diagnostics_pass() {
         String::from_utf8_lossy(&diag.stderr)
     );
 }
+
+#[test]
+fn public_core_apis_reject_zero_sized_images() {
+    let settings = disc_library::kaleidoscope::Settings::default();
+    let params = settings.evaluate_at(0, (30, 1));
+    let policy = disc_library::memory_budget::shared_system_policy();
+
+    for (width, height) in [(0usize, 0usize), (0, 1), (1, 0)] {
+        let mut rgba = Vec::<u8>::new();
+        let err = disc_library::kaleidoscope::transform_bytes(
+            &mut rgba,
+            width,
+            height,
+            &settings,
+            params,
+            &policy,
+        )
+        .expect_err("public transform_bytes must return Err for zero-sized image");
+        assert!(
+            err.contains(&format!("{width}x{height}")),
+            "unexpected transform_bytes error: {err}"
+        );
+
+        let mut samples = Vec::<disc_library::video_filters::Sample16>::new();
+        let err = disc_library::kaleidoscope::transform_samples(
+            &mut samples,
+            width,
+            height,
+            &settings,
+            params,
+            &policy,
+        )
+        .expect_err("public transform_samples must return Err for zero-sized image");
+        assert!(
+            err.contains(&format!("{width}x{height}")),
+            "unexpected transform_samples error: {err}"
+        );
+    }
+}
