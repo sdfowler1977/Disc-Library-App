@@ -209,7 +209,8 @@ pub(crate) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
 // PNG decoder & encoder (RFC 1950 + RFC 1951 + ISO/IEC 15948, zero metadata)
 // ---------------------------------------------------------------------------
 
-fn crc32(data: &[u8]) -> u32 {
+/// IEEE 802.3 CRC-32 checksum shared by PNG chunks and RFC 1952 gzip streams.
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -224,7 +225,9 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn adler32(data: &[u8]) -> u32 {
+/// The Adler-32 checksum a zlib stream carries. The farbfeld sequence writer
+/// reuses it so one checksum serves every stream this crate writes.
+pub(crate) fn adler32(data: &[u8]) -> u32 {
     let mut a = 1u32;
     let mut b = 0u32;
     for &byte in data {
@@ -900,7 +903,10 @@ fn dynamic_huffman_tables(
     ))
 }
 
-fn zlib_decompress(data: &[u8], expected_len: usize) -> R<Vec<u8>> {
+/// Expands a zlib stream to exactly `expected_len` bytes, checking the header,
+/// the block types, the length and the Adler-32 checksum. The farbfeld sequence
+/// reader reuses it so one inflater serves every stream this crate reads.
+pub(crate) fn zlib_decompress(data: &[u8], expected_len: usize) -> R<Vec<u8>> {
     if data.len() < 6 {
         return Err("Truncated PNG zlib stream".into());
     }

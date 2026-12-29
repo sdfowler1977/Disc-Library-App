@@ -343,6 +343,11 @@ impl Default for BasicSettings {
     }
 }
 
+/// Default consecutive commercial-ad frames required before live ad-skip enters an ad break.
+pub const DEFAULT_AD_SKIP_ENTER_FRAMES: u64 = 6;
+/// Default consecutive active-video frames required before live ad-skip resumes recording.
+pub const DEFAULT_AD_SKIP_RESUME_FRAMES: u64 = 4;
+
 /// Studio, streaming and device choices for the Studio mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudioSettings {
@@ -407,6 +412,18 @@ pub struct StudioSettings {
     pub sdi_key_fill_max_skew_ms: u64,
     /// Key/fill timestamp synchronization policy (`align`, `strict`, `nearest`).
     pub sdi_key_fill_sync_policy: String,
+    /// Consecutive `CommercialAd` frames required to enter a live ad break (any positive count).
+    pub ad_skip_enter_frames: u64,
+    /// Consecutive `ActiveVideo` frames required to exit a live ad break (any positive count).
+    pub ad_skip_resume_frames: u64,
+    /// True when `ad_skip_enter_frames` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_enter_frames_explicit: bool,
+    /// True when `ad_skip_resume_frames` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_resume_frames_explicit: bool,
+    /// Runtime-configurable thresholds for live frame and commercial classification.
+    pub ad_skip_analysis: super::analysis::FrameAnalysisConfig,
+    /// True when `ad_skip_analysis` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_analysis_explicit: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -447,6 +464,12 @@ impl Default for StudioSettings {
             sdi_yolo: false,
             sdi_key_fill_max_skew_ms: 0,
             sdi_key_fill_sync_policy: "align".to_owned(),
+            ad_skip_enter_frames: DEFAULT_AD_SKIP_ENTER_FRAMES,
+            ad_skip_resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
+            ad_skip_enter_frames_explicit: false,
+            ad_skip_resume_frames_explicit: false,
+            ad_skip_analysis: super::analysis::FrameAnalysisConfig::default(),
+            ad_skip_analysis_explicit: false,
             audio_tracks: Vec::new(),
         }
     }
@@ -646,6 +669,14 @@ impl EngineSettings {
                 a.sdi_key_fill_sync_policy
             ));
         }
+        out.push_str(&format!("cap.adv.ad_skip_enter_frames={}\n", a.ad_skip_enter_frames));
+        out.push_str(&format!("cap.adv.ad_skip_resume_frames={}\n", a.ad_skip_resume_frames));
+        for &(setting_key, ..) in &super::analysis::FrameAnalysisConfig::SPECS {
+            let field = setting_key.trim_start_matches("capture.");
+            if let Some(val) = a.ad_skip_analysis.get_field(setting_key) {
+                out.push_str(&format!("cap.adv.{field}={val}\n"));
+            }
+        }
         if !a.audio_tracks.is_empty() {
             let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
@@ -775,8 +806,25 @@ impl EngineSettings {
                 "cap.adv.sdi_key_fill_sync_policy" => {
                     self.studio.sdi_key_fill_sync_policy = v.to_owned()
                 }
+                "cap.adv.ad_skip_enter_frames" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.studio.ad_skip_enter_frames = n;
+                    }
+                }
+                "cap.adv.ad_skip_resume_frames" => {
+                    if let Ok(n) = v.parse::<u64>() {
+                        self.studio.ad_skip_resume_frames = n;
+                    }
+                }
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
-                _ => {}
+                other => {
+                    if let Some(field) = other.strip_prefix("cap.adv.ad_skip_") {
+                        let setting_key = format!("capture.ad_skip_{field}");
+                        if let Ok(n) = v.parse::<i64>() {
+                            let _ = self.studio.ad_skip_analysis.set_field(&setting_key, n);
+                        }
+                    }
+                }
             }
         }
     }
@@ -822,6 +870,13 @@ impl EngineSettings {
         if self.studio.audio_bitrate_kbps == 0 {
             return Err("The audio bitrate must be positive".into());
         }
+        if self.studio.ad_skip_enter_frames == 0 {
+            return Err("The ad-skip enter debounce frame count must be positive".into());
+        }
+        if self.studio.ad_skip_resume_frames == 0 {
+            return Err("The ad-skip resume debounce frame count must be positive".into());
+        }
+        self.studio.ad_skip_analysis.validate()?;
         if let Some((_, _, w, h)) = self.basic.capture_region {
             if w == 0 || h == 0 {
                 return Err("The capture region must have positive width and height".into());
