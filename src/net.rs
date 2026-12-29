@@ -746,7 +746,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["source_path"] = json!({"type":"string"});
                 props["passphrase"] = json!({"type":"string","writeOnly":true,"minLength":0});
             }
-            "multicam_sync" | "scene_transitions" | "time_remap" => {
+            "multicam_sync" | "scene_transitions" | "time_remap" | "frame_interpolation" => {
                 if name == "time_remap" {
                     enrich_time_remap_properties(props);
                 }
