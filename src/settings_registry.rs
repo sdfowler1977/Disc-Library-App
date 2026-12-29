@@ -6091,6 +6091,15 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 
+/// The standing settings of the beat and tempo analyzer: the document the
+/// operation starts from when a request names none of them, and the shape
+/// [`crate::beat_analysis`] reads and validates.
+pub const BEAT_ANALYSIS_DEFAULTS_JSON: &str = concat!(
+    r#"{"beats_per_bar":4,"sensitivity":1.0,"split_format":"pcm16","split_mode":"beats","#,
+    r#""tempo_change_tolerance_percent":5,"tempo_max_bpm":220,"tempo_min_bpm":40,"#,
+    r#""tempo_window_seconds":5.0,"window_ms":46.0,"workers":0,"write_bpm_tag":false}"#
+);
+
 /// The standing thresholds of the scene-cut detector: the document the
 /// operation starts from when a request names none of them, and the shape
 /// [`crate::scene_cut`] reads and validates. The detector module re-exports
@@ -6200,6 +6209,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "contact_sheet",
         "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
+        "{}",
+    ),
+    (
+        "adaptive_stream_export",
+        "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
         "{}",
     ),
     (
@@ -6417,6 +6431,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "desktop_audio_loopback",
         "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
+    ),
+    (
+        "beat_analysis",
+        "Music beat and tempo analysis (analyze, export, split; input, output, overwrite, sensitivity, tempo_min_bpm, tempo_max_bpm, window_ms, beats_per_bar, tempo_window_seconds, tempo_change_tolerance_percent, split_mode, split_format, write_bpm_tag, workers)",
+        BEAT_ANALYSIS_DEFAULTS_JSON,
     ),
     (
         "scene_cut",
@@ -8392,6 +8411,119 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The beat and tempo analyzer's own settings. Every one of them is a
+    // setting the user can hold, so each one is registered here and read by
+    // the operation, and each default is the value the analyzer ships with.
+    entries.push(descriptor(
+        "beat_analysis.beats_per_bar",
+        "Beats in one bar of the detected music",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 64 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.sensitivity",
+        "Onset detection sensitivity (higher reads quieter onsets)",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(1.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.split_format",
+        "Sample encoding of split audio segments (pcm16 or float32)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("pcm16".into()),
+        Rule::Choice(&["pcm16", "float32"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.split_mode",
+        "Split boundary source (beats or bars)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("beats".into()),
+        Rule::Choice(&["beats", "bars"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_change_tolerance_percent",
+        "Percent two neighbouring tempo estimates may differ and stay one run",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(5),
+        Rule::BoundedInt { min: 0, max: 100 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_max_bpm",
+        "Upper tempo bound of the search",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(220),
+        Rule::BoundedInt { min: 1, max: 10000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_min_bpm",
+        "Lower tempo bound of the search",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(40),
+        Rule::BoundedInt { min: 1, max: 10000 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.tempo_window_seconds",
+        "Seconds of audio each tempo estimate covers",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(5.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.window_ms",
+        "Spectral analysis window in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(46.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.workers",
+        "Worker threads the detector runs on, zero for every core",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "beat_analysis.write_bpm_tag",
+        "Write a BPM sidecar tag next to the source",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
         Rule::Boolean,
         BOTH_MODES,
         1,
