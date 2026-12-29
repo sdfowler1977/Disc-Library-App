@@ -16,7 +16,7 @@
 //! through the shared `studio.json` settings registry under the command-line,
 //! environment, configuration and GUI precedence the product holds.
 
-use crate::dazzle_monitor_picker as picker;
+use crate::monitor_picker as picker;
 use crate::disc::R;
 use crate::screen_capture::basic::display_bounds_are_physical;
 use crate::screen_capture::config::MonitorFocus;
@@ -33,6 +33,10 @@ pub const REGION_KEY: &str = "capture.region";
 pub const REGION_MODE_KEY: &str = "capture.region_mode";
 /// The registry key that holds the DPI-aware framing switch.
 pub const DPI_FRAMING_KEY: &str = "capture.dpi_framing";
+/// The registry key that holds the runtime-selectable window capture method.
+pub const WINDOW_METHOD_KEY: &str = "capture.window_method";
+/// The registry key that holds the cursor capture on/off switch.
+pub const CAPTURE_CURSOR_KEY: &str = "capture.capture_cursor";
 
 /// The environment variable that carries the capture source.
 pub const SOURCE_ENV: &str = "DISC_CAPTURE_SOURCE";
@@ -42,12 +46,21 @@ pub const REGION_ENV: &str = "DISC_CAPTURE_REGION";
 pub const REGION_MODE_ENV: &str = "DISC_CAPTURE_REGION_MODE";
 /// The environment variable that carries the DPI-aware framing switch.
 pub const DPI_FRAMING_ENV: &str = "DISC_CAPTURE_DPI_FRAMING";
+/// The environment variable that carries the window capture method.
+pub const WINDOW_METHOD_ENV: &str = "DISC_CAPTURE_WINDOW_METHOD";
+/// The environment variable that carries the cursor capture on/off switch.
+pub const CAPTURE_CURSOR_ENV: &str = "DISC_CAPTURE_CURSOR";
 
-/// Whether `key` is one of the four capture selection/framing registry keys.
+/// Whether `key` is one of the six capture selection/framing/method/cursor registry keys.
 pub fn is_capture_setting_key(key: &str) -> bool {
     matches!(
         key,
-        SOURCE_KEY | REGION_KEY | REGION_MODE_KEY | DPI_FRAMING_KEY
+        SOURCE_KEY
+            | REGION_KEY
+            | REGION_MODE_KEY
+            | DPI_FRAMING_KEY
+            | WINDOW_METHOD_KEY
+            | CAPTURE_CURSOR_KEY
     )
 }
 
@@ -1041,6 +1054,110 @@ pub fn grab_frame(grab: &CaptureRect) -> R<GrabbedFrame> {
     })
 }
 
+/// Grab one rectangle of the live desktop honoring `WindowCaptureOptions`.
+pub fn grab_frame_with_options(
+    grab: &CaptureRect,
+    options: devices::WindowCaptureOptions,
+) -> R<(GrabbedFrame, devices::WindowCaptureMethod, Option<String>)> {
+    let captured = devices::capture_region_bgra_with_options(*grab, options)?;
+    if captured.bgra.len() != captured.width * captured.height * 4 {
+        return Err(format!(
+            "The grab returned {} bytes for a {}x{} picture",
+            captured.bgra.len(),
+            captured.width,
+            captured.height
+        ));
+    }
+    Ok((
+        GrabbedFrame {
+            width: captured.width as u32,
+            height: captured.height as u32,
+            bgra: captured.bgra,
+        },
+        captured.method_used,
+        captured.fallback_reason,
+    ))
+}
+
+fn crop_grabbed_frame(frame: &GrabbedFrame, crop: &picker::Crop) -> R<GrabbedFrame> {
+    let x0 = (crop.left.max(0) as u32).min(frame.width);
+    let y0 = (crop.top.max(0) as u32).min(frame.height);
+    let w = (crop.width().min(frame.width.saturating_sub(x0))) & !1;
+    let h = (crop.height().min(frame.height.saturating_sub(y0))) & !1;
+    if w < 2 || h < 2 {
+        return Err("Cropped window frame collapsed below 2x2".to_owned());
+    }
+    let src_w = frame.width as usize;
+    let dst_w = w as usize;
+    let dst_h = h as usize;
+    let mut bgra = vec![0u8; dst_w * dst_h * 4];
+    for row in 0..dst_h {
+        let src_off = ((y0 as usize + row) * src_w + x0 as usize) * 4;
+        let dst_off = row * dst_w * 4;
+        bgra[dst_off..dst_off + dst_w * 4]
+            .copy_from_slice(&frame.bgra[src_off..src_off + dst_w * 4]);
+    }
+    Ok(GrabbedFrame {
+        width: w,
+        height: h,
+        bgra,
+    })
+}
+
+/// Grab the resolved selection (window or display/region) honoring the chosen
+/// `WindowCaptureMethod` and `capture_cursor` option.
+pub fn grab_selection_frame_with_options(
+    resolved: &ResolvedCapture,
+    from_layout: bool,
+    options: devices::WindowCaptureOptions,
+) -> R<(GrabbedFrame, devices::WindowCaptureMethod, Option<String>)> {
+    if !from_layout {
+        if let SourceSelection::Window(id) = resolved.selection {
+            let captured = devices::capture_window_bgra_with_options(id, None, options)?;
+            let mut frame = GrabbedFrame {
+                width: captured.width as u32,
+                height: captured.height as u32,
+                bgra: captured.bgra,
+            };
+            if let Some(crop) = resolved.crop {
+                frame = crop_grabbed_frame(&frame, &crop)?;
+            }
+            return Ok((frame, captured.method_used, captured.fallback_reason));
+        }
+    }
+    let allow_partial_clip = resolved.selection.is_window();
+    if from_layout {
+        let live = list_displays();
+        let live_bounds: Vec<picker::Bounds> = live
+            .iter()
+            .filter_map(|d| d.picker(true).physical())
+            .collect();
+        let live_union = union_bounds(&live_bounds)
+            .map_err(|_| "No live display is available for capture".to_owned())?;
+        if !rect_contained_in(&resolved.grab, &live_union) {
+            return Err(format!(
+                "Layout capture region ({},{},{}x{}) lies outside the live desktop ({},{},{}x{})",
+                resolved.grab.x,
+                resolved.grab.y,
+                resolved.grab.width,
+                resolved.grab.height,
+                live_union.x,
+                live_union.y,
+                live_union.width,
+                live_union.height
+            ));
+        }
+    }
+    let (frame, method_used, fallback_reason) = grab_frame_with_options(&resolved.grab, options)?;
+    devices::validate_framebuffer_coverage(
+        resolved.grab,
+        frame.width as usize,
+        frame.height as usize,
+        allow_partial_clip,
+    )?;
+    Ok((frame, method_used, fallback_reason))
+}
+
 fn rect_contained_in(inner: &CaptureRect, outer: &picker::Bounds) -> bool {
     let in_l = i64::from(inner.x);
     let in_t = i64::from(inner.y);
@@ -1198,6 +1315,21 @@ pub fn write_capture_output(path: &Path, frame: &GrabbedFrame, screen: &str) -> 
     Ok(format.name())
 }
 
+pub(crate) fn jpeg_basis() -> [[f64; 8]; 8] {
+    let mut cos = [[0.0f64; 8]; 8];
+    for u in 0..8 {
+        let alpha = if u == 0 {
+            (1.0f64 / 8.0).sqrt()
+        } else {
+            0.5
+        };
+        for x in 0..8 {
+            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
+        }
+    }
+    cos
+}
+
 /// Encode top-down BGRA as a genuine 24-bit uncompressed Windows BMP.
 fn encode_bmp(frame: &GrabbedFrame) -> Vec<u8> {
     let w = frame.width as usize;
@@ -1268,7 +1400,7 @@ fn write_single_frame_mp4(path: &Path, frame: &GrabbedFrame) -> R<()> {
         }
     }
     let (y_plane, u_plane, v_plane) = rgb24_to_yuv420p(&rgb, w, h)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::new(w, h, 30, 8_000);
     let (compressed, _) = encoder.encode_yuv420p(&topology, &y_plane, &u_plane, &v_plane, 0, true);
     let result = (|| -> R<()> {
@@ -1288,7 +1420,7 @@ fn write_single_frame_mp4(path: &Path, frame: &GrabbedFrame) -> R<()> {
 // Genuine baseline YCbCr 4:4:4 JPEG encoder (ISO/IEC 10918-1 Annex K)
 // ---------------------------------------------------------------------------
 
-const JPEG_ZIGZAG: [usize; 64] = [
+pub(crate) const JPEG_ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
     20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
     59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
@@ -1488,7 +1620,7 @@ fn encode_jpeg_block(
 }
 
 /// Encode top-down BGRA as a genuine baseline YCbCr 4:4:4 JFIF JPEG.
-fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
+pub(crate) fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let q_lum = scaled_quant_zigzag(&JPEG_STD_LUM_QUANT, 90);
@@ -1498,18 +1630,7 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
     let ac_lum = build_huffman_codes(&JPEG_AC_LUM_BITS, &JPEG_AC_LUM_VALS);
     let ac_chr = build_huffman_codes(&JPEG_AC_CHR_BITS, &JPEG_AC_CHR_VALS);
 
-    let mut cos = [[0.0f64; 8]; 8];
-    for u in 0..8 {
-        let alpha = if u == 0 {
-            (1.0f64 / 8.0).sqrt()
-        } else {
-            0.5
-        };
-        for x in 0..8 {
-            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
-        }
-    }
-
+    let cos = jpeg_basis();
     let mut out = Vec::with_capacity((w * h).max(1024));
     // SOI
     out.extend_from_slice(&[0xFF, 0xD8]);
@@ -1711,14 +1832,33 @@ pub struct CaptureSettings {
     pub region_mode: RegionMode,
     /// Whether the DPI-aware framing stands.
     pub dpi_framing: bool,
+    /// The runtime-selectable window/display capture method.
+    pub window_method: devices::WindowCaptureMethod,
+    /// Whether the mouse cursor is included in captured pixels.
+    pub capture_cursor: bool,
     /// The layer each setting came from: `cli`, `environment`, `config`,
     /// `gui` or `default`.
-    pub origins: [(&'static str, &'static str); 4],
+    pub origins: [(&'static str, &'static str); 6],
 }
 
 impl CaptureSettings {
+    /// The capture method and cursor capture options as a bundled struct.
+    pub fn capture_options(&self) -> devices::WindowCaptureOptions {
+        devices::WindowCaptureOptions {
+            method: self.window_method,
+            capture_cursor: self.capture_cursor,
+        }
+    }
+
     /// The settings as the JSON a served session reports them.
     pub fn to_json(&self) -> V {
+        let available: Vec<&str> = devices::WindowCaptureMethod::available_for_platform()
+            .iter()
+            .map(|m| m.as_str())
+            .collect();
+        let (effective_method, method_fallback) = self
+            .window_method
+            .resolve_for_target(self.source.is_window());
         json!({
             "source": self.source.serialize(),
             "source_is_window": self.source.is_window(),
@@ -1729,6 +1869,13 @@ impl CaptureSettings {
             "region_mode_origin": self.origins[2].1,
             "dpi_framing": self.dpi_framing,
             "dpi_framing_origin": self.origins[3].1,
+            "window_method": self.window_method.as_str(),
+            "effective_window_method": effective_method.as_str(),
+            "window_method_fallback_reason": method_fallback,
+            "window_method_origin": self.origins[4].1,
+            "capture_cursor": self.capture_cursor,
+            "capture_cursor_origin": self.origins[5].1,
+            "available_window_methods": available,
         })
     }
 }
@@ -1752,6 +1899,8 @@ fn env_names(key: &str) -> Option<[&'static str; 2]> {
         REGION_KEY => Some([REGION_ENV, "DISC_LIBRARY_CAPTURE_REGION"]),
         REGION_MODE_KEY => Some([REGION_MODE_ENV, "DISC_LIBRARY_CAPTURE_REGION_MODE"]),
         DPI_FRAMING_KEY => Some([DPI_FRAMING_ENV, "DISC_LIBRARY_CAPTURE_DPI_FRAMING"]),
+        WINDOW_METHOD_KEY => Some([WINDOW_METHOD_ENV, "DISC_LIBRARY_CAPTURE_WINDOW_METHOD"]),
+        CAPTURE_CURSOR_KEY => Some([CAPTURE_CURSOR_ENV, "DISC_LIBRARY_CAPTURE_CURSOR"]),
         _ => None,
     }
 }
@@ -1810,16 +1959,27 @@ pub fn load_capture_settings(registry: &SettingsRegistry) -> R<CaptureSettings> 
     let (framing, framing_origin) = capture_setting(registry, DPI_FRAMING_KEY);
     let dpi_framing = framing.as_bool().unwrap_or(true);
 
+    let (window_method_val, window_method_origin) = capture_setting(registry, WINDOW_METHOD_KEY);
+    let window_method_text = window_method_val.as_text().unwrap_or("auto").to_owned();
+    let window_method = devices::WindowCaptureMethod::parse(&window_method_text)?;
+
+    let (cursor_val, cursor_origin) = capture_setting(registry, CAPTURE_CURSOR_KEY);
+    let capture_cursor = cursor_val.as_bool().unwrap_or(true);
+
     Ok(CaptureSettings {
         source,
         region,
         region_mode,
         dpi_framing,
+        window_method,
+        capture_cursor,
         origins: [
             (SOURCE_KEY, source_origin),
             (REGION_KEY, region_origin),
             (REGION_MODE_KEY, mode_origin),
             (DPI_FRAMING_KEY, framing_origin),
+            (WINDOW_METHOD_KEY, window_method_origin),
+            (CAPTURE_CURSOR_KEY, cursor_origin),
         ],
     })
 }
@@ -1853,6 +2013,12 @@ pub fn validate_capture_setting(
             Ok(SettingValue::Text(mode.as_str().to_owned()))
         }
         DPI_FRAMING_KEY => settings_registry::parse_text_value(ValueType::Bool, text)
+            .map_err(|e| format!("'{key}' refuses '{text}': {e}")),
+        WINDOW_METHOD_KEY => {
+            let method = devices::WindowCaptureMethod::parse(text)?;
+            Ok(SettingValue::Text(method.as_str().to_owned()))
+        }
+        CAPTURE_CURSOR_KEY => settings_registry::parse_text_value(ValueType::Bool, text)
             .map_err(|e| format!("'{key}' refuses '{text}': {e}")),
         _ => Err(format!("'{key}' is not a capture setting")),
     }
@@ -2019,6 +2185,14 @@ pub struct CaptureOutcome {
     pub resolved: ResolvedCapture,
     /// The detection that framed the region, when the AI region stood.
     pub detection: Option<RegionDetection>,
+    /// The capture method that was requested.
+    pub method_requested: devices::WindowCaptureMethod,
+    /// The capture method that actually produced the frame.
+    pub method_used: devices::WindowCaptureMethod,
+    /// Whether mouse cursor capture was enabled.
+    pub capture_cursor: bool,
+    /// When a requested method had to fall back, the truthful reason.
+    pub fallback_reason: Option<String>,
 }
 
 /// Run one capture using either a layout description file or the live desktop,
@@ -2030,6 +2204,24 @@ pub fn capture_one_shot_with_layout(
     out: &Path,
     dpi_framing: bool,
     layout: Option<&Path>,
+) -> R<CaptureOutcome> {
+    let options = load_registry()
+        .ok()
+        .and_then(|reg| load_capture_settings(&reg).ok())
+        .map(|s| s.capture_options())
+        .unwrap_or_default();
+    capture_one_shot_with_options(selection, region, ai_region, out, dpi_framing, layout, options)
+}
+
+/// Run one capture with explicit `WindowCaptureOptions` (`method` and `capture_cursor`).
+pub fn capture_one_shot_with_options(
+    selection: &SourceSelection,
+    region: Option<(i32, i32, u32, u32)>,
+    ai_region: bool,
+    out: &Path,
+    dpi_framing: bool,
+    layout: Option<&Path>,
+    options: devices::WindowCaptureOptions,
 ) -> R<CaptureOutcome> {
     // Reject unsupported output extensions upfront so no file is created on failure.
     let _ = CaptureOutputFormat::from_path(out)?;
@@ -2043,11 +2235,10 @@ pub fn capture_one_shot_with_layout(
         Vec::new()
     };
     let from_layout = layout.is_some();
-    let allow_partial_clip = selection.is_window();
     let mut resolved = resolve_selection(selection, &displays, &windows, region, dpi_framing)?;
     let mut detection = None;
     if resolved.crop.is_none() && ai_region {
-        let frame = grab_frame_for_desktop(&resolved.grab, from_layout, allow_partial_clip)?;
+        let (frame, _, _) = grab_selection_frame_with_options(&resolved, from_layout, options)?;
         detection = Some(detect_region(&frame, true)?);
         let proposed = detection.as_ref().unwrap().proposed;
         let grab = CaptureRect::new(
@@ -2061,7 +2252,8 @@ pub fn capture_one_shot_with_layout(
         resolved.width = grab.width;
         resolved.height = grab.height;
     }
-    let frame = grab_frame_for_desktop(&resolved.grab, from_layout, allow_partial_clip)?;
+    let (frame, method_used, fallback_reason) =
+        grab_selection_frame_with_options(&resolved, from_layout, options)?;
     resolved.width = frame.width;
     resolved.height = frame.height;
     resolved.grab.width = frame.width;
@@ -2084,6 +2276,10 @@ pub fn capture_one_shot_with_layout(
         format,
         resolved,
         detection,
+        method_requested: options.method,
+        method_used,
+        capture_cursor: options.capture_cursor,
+        fallback_reason,
     })
 }
 
@@ -2265,14 +2461,23 @@ pub fn cli_list_windows(a: &[String]) -> R<String> {
 }
 
 /// `--capture-display`: capture the selection (explicit CLI spec or saved
-/// `capture.source`) with explicit or saved region, region mode, DPI framing
-/// and optional `--layout`, writing genuine bytes for the requested extension.
+/// `capture.source`) with explicit or saved region, region mode, DPI framing,
+/// window capture method, cursor capture on/off, and optional `--layout`,
+/// writing genuine bytes for the requested extension.
 pub fn cli_capture(a: &[String]) -> R<String> {
     let parsed = parse_cli_flags(
         "--capture-display",
         a.get(2..).unwrap_or(&[]),
-        &["--ai-region"],
-        &["--out", "--region", "--dpi-framing", "--layout"],
+        &["--ai-region", "--json"],
+        &[
+            "--out",
+            "--region",
+            "--dpi-framing",
+            "--window-method",
+            "--capture-window-method",
+            "--capture-cursor",
+            "--layout",
+        ],
         1,
     )?;
     let out = parsed
@@ -2300,15 +2505,52 @@ pub fn cli_capture(a: &[String]) -> R<String> {
         Some(raw) => parse_dpi_framing_flag(Some(raw), &registry)?,
         None => saved.dpi_framing,
     };
+    let window_method = match parsed
+        .value("--window-method")
+        .or_else(|| parsed.value("--capture-window-method"))
+    {
+        Some(raw) => devices::WindowCaptureMethod::parse(raw)?,
+        None => saved.window_method,
+    };
+    let capture_cursor = match parsed.value("--capture-cursor") {
+        Some(raw) => settings_registry::parse_text_value(ValueType::Bool, raw)
+            .and_then(|v| {
+                v.as_bool()
+                    .ok_or_else(|| "the value must be true or false".to_owned())
+            })
+            .map_err(|e| format!("--capture-cursor refuses '{raw}': {e}"))?,
+        None => saved.capture_cursor,
+    };
+    let options = devices::WindowCaptureOptions {
+        method: window_method,
+        capture_cursor,
+    };
     let layout_path = parsed.value("--layout").map(Path::new);
-    let outcome = capture_one_shot_with_layout(
+    let outcome = capture_one_shot_with_options(
         &selection,
         region,
         ai_region,
         Path::new(out),
         dpi_framing,
         layout_path,
+        options,
     )?;
+    if parsed.has("--json") {
+        return Ok(json!({
+            "out": outcome.out.display().to_string(),
+            "format": outcome.format,
+            "width": outcome.resolved.width,
+            "height": outcome.resolved.height,
+            "dpi_framing": dpi_framing,
+            "method_requested": outcome.method_requested.as_str(),
+            "method_used": outcome.method_used.as_str(),
+            "capture_cursor": outcome.capture_cursor,
+            "fallback_reason": outcome.fallback_reason,
+            "resolved": outcome.resolved.to_json(),
+            "detection": outcome.detection.as_ref().map(|d| d.to_json()),
+        })
+        .to_string());
+    }
     let displays = match layout_path {
         Some(path) => read_layout(path)?,
         None => list_displays(),
@@ -2319,13 +2561,18 @@ pub fn cli_capture(a: &[String]) -> R<String> {
         Vec::new()
     };
     let mut summary = format!(
-        "Captured {} at {}x{} ({}) -> {}",
+        "Captured {} at {}x{} ({}, method={}, cursor={}) -> {}",
         outcome.resolved.selection.label(&displays, &windows),
         outcome.resolved.width,
         outcome.resolved.height,
         outcome.format,
+        outcome.method_used.as_str(),
+        if outcome.capture_cursor { "on" } else { "off" },
         outcome.out.display()
     );
+    if let Some(reason) = &outcome.fallback_reason {
+        summary.push_str(&format!(" (fallback: {reason})"));
+    }
     if let Some(detection) = &outcome.detection {
         summary.push_str(&format!(
             " (AI region: {}, proposed {})",
@@ -2376,17 +2623,20 @@ pub fn cli_detect_region(a: &[String]) -> R<String> {
     Ok(detection.to_json().to_string())
 }
 
-/// `--capture-source`, `--capture-region`, `--capture-region-mode` and
-/// `--capture-dpi-framing`: validate and persist one or more simultaneously
-/// submitted capture settings atomically, rejecting any unknown trailing flags
-/// or out-of-bounds region without mutating `studio.json`.
+/// `--capture-source`, `--capture-region`, `--capture-region-mode`,
+/// `--capture-dpi-framing`, `--capture-window-method`, and `--capture-cursor`:
+/// validate and persist one or more simultaneously submitted capture settings
+/// atomically, rejecting any unknown trailing flags or out-of-bounds region
+/// without mutating `studio.json`.
 pub fn cli_set_setting_args(key: &str, a: &[String]) -> R<String> {
     let command = a.get(1).map(String::as_str).unwrap_or(key);
-    const COMPANION_FLAGS: [(&str, &str); 4] = [
+    const COMPANION_FLAGS: [(&str, &str); 6] = [
         ("--capture-source", SOURCE_KEY),
         ("--capture-region", REGION_KEY),
         ("--capture-region-mode", REGION_MODE_KEY),
         ("--capture-dpi-framing", DPI_FRAMING_KEY),
+        ("--capture-window-method", WINDOW_METHOD_KEY),
+        ("--capture-cursor", CAPTURE_CURSOR_KEY),
     ];
     let mut allowed_values: Vec<&str> = vec!["--layout"];
     for &(flag, flag_key) in &COMPANION_FLAGS {

@@ -1,6 +1,5 @@
 [package]
 name="disc-library"
-version="0.4.41"
 edition="2021"
 default-run="disc-library"
 license-file = "LICENSE"
@@ -11,7 +10,8 @@ lto="thin"
 
 [dependencies]
 serde={version="1",features=["derive"]}
-serde_json="1"
+# Preserve measurements across the extra JSON parse in served operations.
+serde_json={version="1",features=["float_roundtrip"]}
 base64="0.22"
 sha2="0.10"
 getrandom="0.3"

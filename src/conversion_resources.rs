@@ -27,6 +27,22 @@ pub struct Profile {
 
 impl Profile {
     fn plan(policy: BudgetPolicy, resident: u64, cores: usize) -> Self {
+        Self::plan_with_overrides(
+            policy,
+            resident,
+            cores,
+            memory_budget::shared_parallel_encodes(),
+            memory_budget::shared_io_chunk_bytes(),
+        )
+    }
+
+    fn plan_with_overrides(
+        policy: BudgetPolicy,
+        resident: u64,
+        cores: usize,
+        parallel_encodes: Option<usize>,
+        io_chunk_bytes: Option<usize>,
+    ) -> Self {
         let mode = policy.mode;
         let cores = cores.max(1);
         let ceiling = policy.system_ceiling();
@@ -41,11 +57,30 @@ impl Profile {
             };
             ceiling.saturating_sub(resident).min(free)
         };
-        let limits = policy.runtime_limits();
+        let auto_standard_workers = cores
+            .div_ceil(4)
+            .max(if cores > 1 { 2 } else { 1 })
+            .min(memory_budget::auto_parallel_encodes(
+                ResourceMode::Standard,
+                cores,
+            ));
+        let auto_performance_workers = (cores - cores / 4).max(1);
+        let default_io = memory_budget::delivery_chunk_bytes(&policy, 1 << 20);
         let (workers, io_bytes) = match mode {
-            ResourceMode::Standard => (cores.div_ceil(4).min(limits.parallel_encodes), 64 << 10),
-            ResourceMode::Performance => (cores - cores / 4, limits.io_chunk_bytes),
-            ResourceMode::Yolo => (cores, limits.io_chunk_bytes),
+            ResourceMode::Standard => (
+                parallel_encodes.unwrap_or(auto_standard_workers).max(1),
+                io_chunk_bytes.unwrap_or(64 << 10).max(1),
+            ),
+            ResourceMode::Performance => (
+                parallel_encodes.unwrap_or(auto_performance_workers).max(1),
+                io_chunk_bytes.unwrap_or(default_io).max(1),
+            ),
+            ResourceMode::Yolo => (
+                parallel_encodes.map_or(cores, |n| n.max(cores)).max(1),
+                io_chunk_bytes
+                    .map_or(default_io, |n| n.max(default_io))
+                    .max(1),
+            ),
         };
         Self {
             mode,
@@ -95,7 +130,11 @@ impl Profile {
             self.headroom = self.headroom.saturating_sub(*busy);
         }
         let remaining = self.headroom.saturating_sub(fixed);
-        let transfer = bytes.max(1).min(self.io_bytes as u64);
+        let transfer = if self.mode.is_yolo() {
+            self.io_bytes as u64
+        } else {
+            bytes.max(1).min(self.io_bytes as u64)
+        };
         self.io_bytes = transfer.min((remaining.saturating_sub(WORKSPACE) / 2).max(1)) as usize;
         let streams = self.io_bytes as u64 * 2;
         let slots = remaining.saturating_sub(streams) / WORKSPACE;
@@ -271,9 +310,11 @@ mod tests {
     #[test]
     fn conversion_profiles_respect_measured_pressure_and_unified_accounting() {
         let _lock = crate::overrides::test_env_lock();
+        let saved_workers = memory_budget::set_shared_parallel_encodes(None);
+        let saved_io = memory_budget::set_shared_io_chunk_bytes(None);
         let capacity = MemoryCapacity::new(32 << 30, 12 << 30, 0, 0, true);
         let standard = Profile::plan(BudgetPolicy::new(ResourceMode::Standard, capacity), 0, 16);
-        assert_eq!((standard.workers, standard.ceiling), (2, 16 << 30));
+        assert_eq!((standard.workers, standard.ceiling, standard.io_bytes), (4, 16 << 30, 64 << 10));
         let performance = Profile::plan(
             BudgetPolicy::new(ResourceMode::Performance, capacity),
             0,
@@ -281,6 +322,7 @@ mod tests {
         );
         assert_eq!(performance.workers, 12);
         assert_eq!(performance.headroom, 10 << 30);
+        assert_eq!(performance.io_bytes, 1 << 20);
         let pressure = MemoryCapacity {
             system_available: (2 << 30) + (4 << 20),
             ..capacity
@@ -304,11 +346,60 @@ mod tests {
             memory_budget::YOLO_DELIVERY_CHUNK_BYTES
         );
         assert_eq!(full.profile.headroom, u64::MAX);
+        memory_budget::set_shared_parallel_encodes(saved_workers);
+        memory_budget::set_shared_io_chunk_bytes(saved_io);
+    }
+
+    #[test]
+    fn conversion_profiles_honor_configured_workers_and_io_while_keeping_yolo_uncapped() {
+        let _lock = crate::overrides::test_env_lock();
+        let saved_workers = memory_budget::set_shared_parallel_encodes(Some(1));
+        let saved_io = memory_budget::set_shared_io_chunk_bytes(Some(256 << 10));
+        let capacity = MemoryCapacity::new(32 << 30, 16 << 30, 0, 0, false);
+
+        // Regression: compute.parallel_encodes=1 and compute.io_chunk_bytes must
+        // govern both Standard and Performance conversions instead of being ignored.
+        let perf = Profile::plan(BudgetPolicy::new(ResourceMode::Performance, capacity), 0, 8);
+        assert_eq!(perf.workers, 1);
+        assert_eq!(perf.io_bytes, 256 << 10);
+        let perf_job = perf.admit(0, 16, 4 << 20).unwrap();
+        assert_eq!(perf_job.schedule.workers, 1);
+        assert_eq!(perf_job.schedule.io_bytes, 256 << 10);
+
+        let std_one = Profile::plan(BudgetPolicy::new(ResourceMode::Standard, capacity), 0, 8);
+        assert_eq!(std_one.workers, 1);
+        assert_eq!(std_one.io_bytes, 256 << 10);
+
+        // Explicit higher worker count is also respected in Standard and Performance.
+        memory_budget::set_shared_parallel_encodes(Some(5));
+        let std_five = Profile::plan(BudgetPolicy::new(ResourceMode::Standard, capacity), 0, 8);
+        assert_eq!(std_five.workers, 5);
+        let perf_five = Profile::plan(BudgetPolicy::new(ResourceMode::Performance, capacity), 0, 8);
+        assert_eq!(perf_five.workers, 5);
+
+        // YOLO lifts software worker and I/O caps so all resources remain usable even
+        // when lower limits are configured for Standard/Performance.
+        memory_budget::set_shared_parallel_encodes(Some(1));
+        memory_budget::set_shared_io_chunk_bytes(Some(16 << 10));
+        let yolo = Profile::plan(BudgetPolicy::new(ResourceMode::Yolo, capacity), 0, 8);
+        assert_eq!(yolo.workers, 8);
+        assert_eq!(yolo.io_bytes, memory_budget::YOLO_DELIVERY_CHUNK_BYTES);
+        let yolo_job = yolo.admit(0, 16, 32 << 20).unwrap();
+        assert_eq!(yolo_job.schedule.workers, 8);
+        assert_eq!(
+            yolo_job.schedule.io_bytes,
+            memory_budget::YOLO_DELIVERY_CHUNK_BYTES
+        );
+
+        memory_budget::set_shared_parallel_encodes(saved_workers);
+        memory_budget::set_shared_io_chunk_bytes(saved_io);
     }
 
     #[test]
     fn conversion_profiles_partition_eligible_devices_and_preserve_pins() {
         let _lock = crate::overrides::test_env_lock();
+        let saved_workers = memory_budget::set_shared_parallel_encodes(None);
+        let saved_io = memory_budget::set_shared_io_chunk_bytes(None);
         let capacity = MemoryCapacity::new(32 << 30, 12 << 30, 0, 0, false);
         for (mode, count) in [
             (ResourceMode::Standard, 1),
@@ -326,6 +417,8 @@ mod tests {
             job.schedule.assign_devices(&mut pinned);
             assert_eq!(pinned, [4]);
         }
+        memory_budget::set_shared_parallel_encodes(saved_workers);
+        memory_budget::set_shared_io_chunk_bytes(saved_io);
     }
 
     #[test]

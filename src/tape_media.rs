@@ -5,7 +5,7 @@
 //! AAC / PCM audio extraction, and H.264 + multi-track MP4 muxing run in
 //! self-owned Rust with no external programs and no unsafe code.
 
-use crate::disc::R;
+type R<T> = Result<T, String>;
 use crate::legacy_intake;
 use crate::media_pipeline::{
     aac::{self, AacEncoder, AacPcmStream},
@@ -301,7 +301,7 @@ pub fn write_bytes_exclusive(output: &Path, bytes: &[u8]) -> R<()> {
 /// Verify an in-memory buffer request against the active R16 resource mode
 /// (`Standard`, `Performance`, or unbounded `YOLO`).
 pub fn check_tape_allocation_budget(bytes_needed: u64, context: &str) -> R<()> {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     if !policy.bounded() {
         return Ok(());
     }
@@ -1457,7 +1457,7 @@ fn dv_audio_12to16(sample: u16) -> i16 {
 /// Extract PCM audio track(s) from one IEC 61834 DV25 frame.
 /// Returns one interleaved stereo `Vec<f32>` per stereo track (1 track for 16-bit,
 /// up to 2 tracks for 12-bit 4ch) plus sample rate.
-fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f32>>)> {
+pub(crate) fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f32>>)> {
     let num_seqs = if pal { 12 } else { 10 };
     if frame.len() < num_seqs * DV_SEQ_BYTES {
         return None;
@@ -3211,6 +3211,19 @@ pub fn write_mp4_output(
     frames: &[(&[u8], &[u8], &[u8])],
     audio_tracks: &[PreservedAudio],
 ) -> R<Vec<WrittenAudioTrack>> {
+    write_scaled_mp4_output(output, (width, height), (width, height), fps, frames, audio_tracks, None)
+}
+
+/// Keep only the current resampled picture resident, even for long captures.
+pub fn write_scaled_mp4_output(
+    output: &Path,
+    source: (usize, usize),
+    (width, height): (usize, usize),
+    fps: (u32, u32),
+    frames: &[(&[u8], &[u8], &[u8])],
+    audio_tracks: &[PreservedAudio],
+    requested_rate: Option<u32>,
+) -> R<Vec<WrittenAudioTrack>> {
     if frames.is_empty() {
         return Err("Cannot write an MP4 output with no pictures".into());
     }
@@ -3226,8 +3239,9 @@ pub fn write_mp4_output(
         / 2500)
         .max(1500)
         .min(u64::from(u32::MAX)) as u32;
+    let bitrate_kbps = requested_rate.unwrap_or(bitrate_kbps);
     validate_new_output_path(output, None)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width,
         height,
@@ -3363,6 +3377,15 @@ pub fn write_mp4_output(
     for (i, &(y, u, v)) in frames.iter().enumerate() {
         let keyframe = i % 30 == 0;
         let pts_us = ((i as u128) * 1_000_000 * u128::from(fps_den) / u128::from(fps_num)) as u64;
+        let scaled;
+        let (y, u, v) = if source != (width, height) {
+            use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
+            scaled = rescale_yuv420p(&topology, Resampler::Lanczos, y, u, v,
+                source.0, source.1, width, height);
+            (&scaled.0[..], &scaled.1[..], &scaled.2[..])
+        } else {
+            (y, u, v)
+        };
         let (encoded, _) = encoder.encode_yuv420p(&topology, y, u, v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
     }

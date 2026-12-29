@@ -1437,7 +1437,7 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
     let controls = ops["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 48,
-        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio, got {}",
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio + color_scopes, got {}",
         controls.len()
     );
     for expected in [
@@ -1462,6 +1462,7 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
         "live_chapter_markers",
         "recording_pause",
         "whep_studio",
+        "color_scopes",
     ] {
         assert!(
             controls.contains_key(expected),
@@ -3920,6 +3921,80 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
     let cal_out = cwd.join("sample_cal.disctape");
     let res_out = cwd.join("sample_res.disctape");
 
+    // 0. Directly prove runtime declaration loaders do not gate on absent or
+    // corrupted `content_digest` bookkeeping hashes by stripping and mutating
+    // the actual embedded declaration documents before runtime loading.
+    {
+        let mutate_digest = |src: &str, stale: bool| -> String {
+            let mut doc: serde_json::Value = serde_json::from_str(src).unwrap();
+            let map = doc.as_object_mut().unwrap();
+            if stale {
+                map.insert(
+                    "content_digest".to_owned(),
+                    json!("sha256:0000000000000000000000000000000000000000000000000000000000000000"),
+                );
+            } else {
+                map.remove("content_digest");
+            }
+            serde_json::to_string(&doc).unwrap()
+        };
+
+        for stale in [false, true] {
+            let cs_src = mutate_digest(
+                disc_library::capture_studio_widgets::CAPTURE_STUDIO_SOURCE,
+                stale,
+            );
+            disc_library::capture_studio_widgets::validate_declaration_runtime(
+                &cs_src,
+                disc_library::capture_studio_widgets::CAPTURE_STUDIO_WIDGET,
+                &disc_library::capture_studio_widgets::CAPTURE_STUDIO_COMMANDS,
+            )
+            .expect("capture studio runtime loader must not gate on declaration digest");
+
+            let picker_src = mutate_digest(disc_library::monitor_picker::DECLARATION, stale);
+            disc_library::monitor_picker::validate_source_runtime(&picker_src)
+                .expect("monitor picker runtime loader must not gate on declaration digest");
+
+            let hdr_src = mutate_digest(
+                disc_library::hdr_replay_widgets::HDR_TONEMAP_SOURCE,
+                stale,
+            );
+            disc_library::hdr_replay_widgets::parse_declaration_runtime(
+                &hdr_src,
+                disc_library::hdr_replay_widgets::HDR_TONEMAP_WIDGET_ID,
+            )
+            .expect("hdr tonemap runtime loader must not gate on declaration digest");
+
+            let mixer_src = mutate_digest(
+                disc_library::studio_mixer_widgets::AUDIO_MIXER_SOURCE,
+                stale,
+            );
+            disc_library::studio_mixer_widgets::parse_declaration_runtime(
+                &mixer_src,
+                disc_library::studio_mixer_widgets::AUDIO_MIXER_WIDGET_ID,
+            )
+            .expect("studio mixer runtime loader must not gate on declaration digest");
+
+            let mut scale_doc = disc_library::scaling_widgets::load_widget(
+                disc_library::scaling_widgets::DISPLAY_SCALE_WIDGET_PATH,
+            )
+            .unwrap();
+            if stale {
+                scale_doc["content_digest"] =
+                    json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+            } else {
+                scale_doc.as_object_mut().unwrap().remove("content_digest");
+            }
+            disc_library::scaling_widgets::validate_widget_runtime(
+                &scale_doc,
+                disc_library::scaling_widgets::DISPLAY_SCALE_WIDGET_ID,
+                &disc_library::scaling_widgets::DISPLAY_SCALE_ACTIONS,
+                disc_library::scaling_widgets::DISPLAY_SCALE_DATA_CONTRACT,
+            )
+            .expect("display scale runtime validator must not gate on declaration digest");
+        }
+    }
+
     // 1. Ordinary positional & JSON CLI executions succeed from the isolated
     // working directory with stale/missing bookkeeping digests present.
     let cal_pos = Command::new(env!("CARGO_BIN_EXE_disc-library"))
@@ -4011,7 +4086,8 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
     assert!(is_error, "missing source must fail locally: {failed}");
     assert!(!bad_out.exists());
 
-    // Unrelated operation immediately succeeds on the same live server.
+    // Unrelated connected operations (memory_budget, capture_studio_widgets,
+    // codec_widgets, layout_scaling) immediately succeed on the same live server.
     let healthy = mcp_rpc(
         &addr,
         &key,
@@ -4025,6 +4101,25 @@ fn artifact_free_execution_and_scoped_failure_isolation() {
         healthy["error"].is_null() && healthy["isError"] != json!(true),
         "scoped failure must not degrade server readiness: {healthy}"
     );
+    for (tool_name, args) in [
+        ("capture_studio_widgets", json!({})),
+        ("codec_widgets", json!({})),
+        ("layout_scaling", json!({ "action": "profile" })),
+    ] {
+        let resp = mcp_rpc(
+            &addr,
+            &key,
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": args
+            }),
+        );
+        assert!(
+            resp["error"].is_null() && resp["isError"] != json!(true),
+            "connected tool {tool_name} must succeed without closure-gate refusal: {resp}"
+        );
+    }
     let good_out = cwd.join("mcp_ok_cal.disctape");
     let cal_ok = mcp_rpc(
         &addr,

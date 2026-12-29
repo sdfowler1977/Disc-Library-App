@@ -18,12 +18,12 @@ use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
 use crate::media_pipeline::types::MemoryPolicy;
 
 fn active_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_policy().mode {
+    let policy = match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
     };
-    ComputeTopology::discover(policy, false)
+    ComputeTopology::discover(policy, crate::overrides::accelerators_enabled())
 }
 use std::collections::VecDeque;
 use std::io::Read;
@@ -58,7 +58,7 @@ const LOUDNESS_OFFSET: f64 = -0.691;
 const OVERSAMPLE_PHASES: usize = 8;
 
 /// How many taps one interpolation phase carries on each side of centre.
-const OVERSAMPLE_HALF: usize = 16;
+pub(crate) const OVERSAMPLE_HALF: usize = 16;
 
 /// The window shape used to keep the interpolation taps well behaved.
 const OVERSAMPLE_WINDOW: f64 = 8.5;
@@ -67,7 +67,7 @@ const OVERSAMPLE_WINDOW: f64 = 8.5;
 const OVERSAMPLE_RADIUS: f64 = 17.0;
 
 /// Guard factor (-0.13 dB) for the 8x polyphase true-peak limiter.
-const LIMITER_GUARD: f64 = 0.985;
+pub(crate) const LIMITER_GUARD: f64 = 0.985;
 
 /// The length of one loudness block, in tenths of a second.
 const BLOCK_TENTHS: usize = 4;
@@ -232,6 +232,8 @@ impl ChannelLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Soundtrack {
     pub sample_rate: u32,
+    /// Significant bits of integer PCM at decode, retained through retiming.
+    pub source_pcm_bits: Option<u16>,
     pub channels: usize,
     pub samples: Vec<f32>,
     pub language: [u8; 3],
@@ -242,6 +244,7 @@ impl Soundtrack {
     pub fn new(sample_rate: u32, channels: usize, samples: Vec<f32>) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
+            source_pcm_bits: None,
             channels: channels.max(1),
             samples,
             language: *b"und",
@@ -289,7 +292,7 @@ impl Soundtrack {
 
 /// One second-order filter section held in direct form one.
 #[derive(Debug, Clone)]
-struct Section {
+pub(crate) struct Section {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -302,7 +305,7 @@ struct Section {
 }
 
 impl Section {
-    fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+    pub(crate) fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
         Self {
             b0,
             b1,
@@ -316,8 +319,24 @@ impl Section {
         }
     }
 
+    /// A two-pole low-pass at the given cutoff.
+    pub(crate) fn low_pass(cutoff: f64, sample_rate: f64) -> Self {
+        let angle = TWO_PI * cutoff / sample_rate;
+        let cosine = angle.cos();
+        let alpha = angle.sin() / (2.0 * HALF_POWER);
+        let share = (1.0 - cosine) / 2.0;
+        let scale = 1.0 + alpha;
+        Self::new(
+            share / scale,
+            2.0 * share / scale,
+            share / scale,
+            -2.0 * cosine / scale,
+            (1.0 - alpha) / scale,
+        )
+    }
+
     /// A two-pole high-pass at the given cutoff.
-    fn high_pass(cutoff: f64, sample_rate: f64) -> Self {
+    pub(crate) fn high_pass(cutoff: f64, sample_rate: f64) -> Self {
         let angle = TWO_PI * cutoff / sample_rate;
         let cosine = angle.cos();
         let alpha = angle.sin() / (2.0 * HALF_POWER);
@@ -333,7 +352,7 @@ impl Section {
     }
 
     /// A section that lifts or cuts a band around the cutoff.
-    fn peaking(cutoff: f64, resonance: f64, gain: f64, sample_rate: f64) -> Self {
+    pub(crate) fn peaking(cutoff: f64, resonance: f64, gain: f64, sample_rate: f64) -> Self {
         let angle = TWO_PI * cutoff / sample_rate;
         let cosine = angle.cos();
         let alpha = angle.sin() / (2.0 * resonance);
@@ -349,7 +368,7 @@ impl Section {
     }
 
     /// A narrow cut centred on the cutoff.
-    fn notch(cutoff: f64, resonance: f64, sample_rate: f64) -> Self {
+    pub(crate) fn notch(cutoff: f64, resonance: f64, sample_rate: f64) -> Self {
         let angle = TWO_PI * cutoff / sample_rate;
         let cosine = angle.cos();
         let alpha = angle.sin() / (2.0 * resonance);
@@ -363,7 +382,7 @@ impl Section {
         )
     }
 
-    fn process(&mut self, x: f64) -> f64 {
+    pub(crate) fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
             - self.a2 * self.y2;
         self.x2 = self.x1;
@@ -442,7 +461,7 @@ fn bessel_zero(x: f64) -> f64 {
 }
 
 /// The eight interpolation phases of a windowed sinc interpolation kernel.
-fn interpolation_phases() -> Vec<Vec<f64>> {
+pub(crate) fn interpolation_phases() -> Vec<Vec<f64>> {
     let scale = bessel_zero(OVERSAMPLE_WINDOW);
     let width = 2 * OVERSAMPLE_HALF + 1;
     let mut phases = Vec::with_capacity(OVERSAMPLE_PHASES);
@@ -1376,45 +1395,152 @@ fn clean_up(track: &Soundtrack, settings: &SpeechCleanup) -> Soundtrack {
     Soundtrack::from_channels(track.sample_rate, cleaned)
 }
 
-fn clean_channel(samples: &[f32], sample_rate: u32, settings: &SpeechCleanup) -> Vec<f32> {
-    let rate = f64::from(sample_rate);
-    let mut rumble = (settings.rumble_cutoff > 0.0)
-        .then(|| Section::high_pass(settings.rumble_cutoff, rate));
-    let mut hum = None;
-    if settings.hum_frequency > 0.0 {
-        let mut sections = Vec::new();
-        for harmonic in 1..=settings.hum_harmonics.max(1) {
-            let frequency = settings.hum_frequency * harmonic as f64;
-            if frequency < rate / 2.0 {
-                sections.push(Section::notch(
+/// The tone shaping speech clean-up applies before anything else touches a
+/// soundtrack: rumble removal, the hum notches and the presence lift.
+///
+/// The chain is held apart from the rest of the clean-up so that another
+/// operation which needs the same shaping - a derivation that lifts speech
+/// into a new track, say - reuses one implementation instead of rebuilding
+/// the same sections a second time.
+pub(crate) struct SpeechFrontEnd {
+    rumble: Option<Section>,
+    hum: Vec<Section>,
+    presence: Option<Section>,
+}
+
+/// Exact number of harmonics of `hum_frequency` that sit strictly below the
+/// Nyquist frequency of `sample_rate`, capped only by the requested count.
+pub(crate) fn hum_harmonics_below_nyquist(
+    hum_frequency: f64,
+    hum_harmonics: usize,
+    sample_rate: u32,
+) -> usize {
+    if !(hum_frequency > 0.0 && hum_frequency.is_finite()) || sample_rate == 0 {
+        return 0;
+    }
+    let nyquist = f64::from(sample_rate) / 2.0;
+    if !(hum_frequency < nyquist) {
+        return 0;
+    }
+    let requested = hum_harmonics.max(1);
+    let ratio = nyquist / hum_frequency;
+    if !ratio.is_finite() || ratio >= requested as f64 {
+        let mut count = requested;
+        if count > 0 && !(hum_frequency * (count as f64) < nyquist) {
+            count -= 1;
+        }
+        return count;
+    }
+    let mut below = ratio.floor() as usize;
+    for _ in 0..4 {
+        if below > 0 && !(hum_frequency * (below as f64) < nyquist) {
+            below -= 1;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..4 {
+        if below < requested && hum_frequency * ((below as f64) + 1.0) < nyquist {
+            below += 1;
+        } else {
+            break;
+        }
+    }
+    requested.min(below)
+}
+
+impl SpeechFrontEnd {
+    pub(crate) fn new(settings: &SpeechCleanup, sample_rate: u32) -> Self {
+        let rate = f64::from(sample_rate);
+        let rumble = (settings.rumble_cutoff > 0.0 && settings.rumble_cutoff < rate / 2.0)
+            .then(|| Section::high_pass(settings.rumble_cutoff, rate));
+        let mut hum = Vec::new();
+        if settings.hum_frequency > 0.0 && settings.hum_frequency.is_finite() {
+            let nyquist = rate / 2.0;
+            for harmonic in 1..=settings.hum_harmonics.max(1) {
+                let frequency = settings.hum_frequency * harmonic as f64;
+                if !(frequency < nyquist) {
+                    break;
+                }
+                hum.push(Section::notch(
                     frequency,
                     settings.hum_resonance.max(0.1),
                     rate,
                 ));
             }
         }
-        hum = (!sections.is_empty()).then_some(sections);
+        let presence = (settings.presence_frequency > 0.0
+            && settings.presence_frequency < rate / 2.0
+            && settings.presence_gain != 0.0)
+            .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+        Self {
+            rumble,
+            hum,
+            presence,
+        }
     }
-    let mut presence = (settings.presence_frequency > 0.0 && settings.presence_gain != 0.0)
-        .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+
+    pub(crate) fn try_new(settings: &SpeechCleanup, sample_rate: u32) -> Result<Self, String> {
+        let rate = f64::from(sample_rate);
+        let nyquist = rate / 2.0;
+        let rumble = (settings.rumble_cutoff > 0.0 && settings.rumble_cutoff < nyquist)
+            .then(|| Section::high_pass(settings.rumble_cutoff, rate));
+        let count = hum_harmonics_below_nyquist(
+            settings.hum_frequency,
+            settings.hum_harmonics,
+            sample_rate,
+        );
+        let mut hum = Vec::new();
+        hum.try_reserve_exact(count)
+            .map_err(|e| format!("Hum notch allocation failed ({count} harmonics): {e}"))?;
+        for harmonic in 1..=count {
+            let frequency = settings.hum_frequency * harmonic as f64;
+            if !(frequency < nyquist) {
+                break;
+            }
+            hum.push(Section::notch(
+                frequency,
+                settings.hum_resonance.max(0.1),
+                rate,
+            ));
+        }
+        let presence = (settings.presence_frequency > 0.0
+            && settings.presence_frequency < nyquist
+            && settings.presence_gain != 0.0)
+            .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+        Ok(Self {
+            rumble,
+            hum,
+            presence,
+        })
+    }
+
+    /// Push one sample through the shaping and get the shaped sample back.
+    pub(crate) fn process(&mut self, sample: f64) -> f64 {
+        let mut sample = sample;
+        if let Some(section) = self.rumble.as_mut() {
+            sample = section.process(sample);
+        }
+        for section in self.hum.iter_mut() {
+            sample = section.process(sample);
+        }
+        if let Some(section) = self.presence.as_mut() {
+            sample = section.process(sample);
+        }
+        sample
+    }
+}
+
+fn clean_channel(samples: &[f32], sample_rate: u32, settings: &SpeechCleanup) -> Vec<f32> {
+    let rate = f64::from(sample_rate);
+    let mut front = SpeechFrontEnd::new(settings, sample_rate);
     let mut gate = (settings.gate_threshold > 0.0).then(|| Gate::new(settings, rate));
     let mut out: Vec<f32> = samples.to_vec();
     if settings.click_threshold > 0.0 {
         de_click(&mut out, settings.click_threshold);
     }
     for value in out.iter_mut() {
-        let mut sample = f64::from(*value);
-        if let Some(section) = rumble.as_mut() {
-            sample = section.process(sample);
-        }
-        if let Some(sections) = hum.as_mut() {
-            for section in sections.iter_mut() {
-                sample = section.process(sample);
-            }
-        }
-        if let Some(section) = presence.as_mut() {
-            sample = section.process(sample);
-        }
+        let mut sample = front.process(f64::from(*value));
         if let Some(gate) = gate.as_mut() {
             sample = gate.process(sample);
         }
@@ -1765,7 +1891,7 @@ fn channel_mask(channels: usize) -> u32 {
     }
 }
 
-/// Read a wave file.
+/// Read a wave file (standard 32-bit RIFF WAVE or EBU Tech 3306 RF64 WAVE).
 pub fn read_wave(path: &Path) -> R<Soundtrack> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     decode_wave(&bytes)
@@ -1775,22 +1901,36 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
     let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+    let is_rf64 = &header[0..4] == b"RF64";
+    if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
     let mut format: Option<(u16, usize, u32, u16)> = None;
-    let mut sound = None;
+    let mut sound: Option<&[u8]> = None;
+    let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
         if reader.read_exact(&mut chunk).is_err() {
             break;
         }
-        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+        let raw_size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let size_u64 = if is_rf64 && &chunk[0..4] == b"data" && raw_size == u32::MAX {
+            ds64_data_size.ok_or("The RF64 wave file carries no ds64 size for its data chunk")?
+        } else {
+            u64::from(raw_size)
+        };
+        let size = usize::try_from(size_u64)
+            .map_err(|_| "The wave chunk size exceeds host addressable memory")?;
         let start = reader.position() as usize;
         let end = start.checked_add(size).ok_or("Invalid wave chunk size")?;
         let body = bytes.get(start..end).ok_or("Truncated wave chunk")?;
         reader.set_position(end as u64);
         match &chunk[0..4] {
+            b"ds64" if body.len() >= 28 => {
+                ds64_data_size = Some(u64::from_le_bytes([
+                    body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
+                ]));
+            }
             b"fmt " => format = Some(parse_format(body)?),
             b"data" => sound = Some(body),
             _ => {}
@@ -1803,6 +1943,167 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
     let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
     let body = sound.ok_or("The wave file carries no sound")?;
     decode_samples(body, channels, rate, bits, code)
+}
+
+/// Stream at most `max_frames` frames from a WAV file without reading the full
+/// file or allocating decoded samples for the full `data` chunk.
+/// Returns `(soundtrack, total_bytes_read_from_disk)`.
+pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)> {
+    use std::io::{Seek, SeekFrom};
+
+    if max_frames == 0 {
+        return Err("Bounded wave read requires max_frames > 0".into());
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut bytes_read = 0u64;
+    let mut header = [0u8; 12];
+    take(&mut file, &mut header)?;
+    bytes_read += 12;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err("The file is not a wave file".into());
+    }
+    let mut format: Option<(u16, usize, u32, u16)> = None;
+    let mut data_span: Option<(u64, u64)> = None;
+    loop {
+        let mut chunk = [0u8; 8];
+        if file.read_exact(&mut chunk).is_err() {
+            break;
+        }
+        bytes_read += 8;
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        let pad = size & 1;
+        match &chunk[0..4] {
+            b"fmt " => {
+                if size > 64 * 1024 {
+                    return Err("The wave format chunk is unexpectedly large".into());
+                }
+                let mut body = vec![0u8; size as usize];
+                take(&mut file, &mut body)?;
+                bytes_read += size;
+                format = Some(parse_format(&body)?);
+                if pad == 1 {
+                    let _ = file.seek(SeekFrom::Current(1));
+                }
+            }
+            b"data" => {
+                let offset = file
+                    .stream_position()
+                    .map_err(|e| format!("Failed to locate wave data chunk: {e}"))?;
+                data_span = Some((offset, size));
+                if format.is_some() {
+                    break;
+                }
+                file.seek(SeekFrom::Current((size + pad) as i64))
+                    .map_err(|e| format!("The wave file is truncated: {e}"))?;
+            }
+            _ => {
+                file.seek(SeekFrom::Current((size + pad) as i64))
+                    .map_err(|e| format!("The wave file is truncated: {e}"))?;
+            }
+        }
+        if format.is_some() && data_span.is_some() {
+            break;
+        }
+    }
+    let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
+    let (data_offset, data_size) = data_span.ok_or("The wave file carries no sound")?;
+    if channels == 0 {
+        return Err("The wave file carries no channels".into());
+    }
+    let stride = wave_sample_stride(code, bits)?;
+    let frame_bytes = stride
+        .checked_mul(channels)
+        .ok_or("Wave frame size overflow")?;
+    let available_frames = (data_size / frame_bytes as u64) as usize;
+    let target_frames = available_frames.min(max_frames);
+    if target_frames == 0 {
+        return Err("The wave file carries no sound".into());
+    }
+    file.seek(SeekFrom::Start(data_offset))
+        .map_err(|e| format!("Failed to seek wave data: {e}"))?;
+    let mut samples = Vec::with_capacity(
+        target_frames
+            .checked_mul(channels)
+            .ok_or("Wave sample buffer overflow")?,
+    );
+    let chunk_frames = (65_536 / frame_bytes).max(1).min(4096);
+    let mut buf = vec![0u8; chunk_frames * frame_bytes];
+    let mut remaining = target_frames;
+    while remaining > 0 {
+        let take_frames = remaining.min(chunk_frames);
+        let need_bytes = take_frames * frame_bytes;
+        take(&mut file, &mut buf[..need_bytes])?;
+        bytes_read += need_bytes as u64;
+        decode_samples_into(&buf[..need_bytes], channels, bits, code, stride, &mut samples);
+        remaining -= take_frames;
+    }
+    Ok((Soundtrack::new(rate, channels, samples), bytes_read))
+}
+
+fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
+    match (code, bits) {
+        (1, 8) => Ok(1),
+        (1, 16) => Ok(2),
+        (1, 24) => Ok(3),
+        (1, 32) => Ok(4),
+        (3, 32) => Ok(4),
+        (3, 64) => Ok(8),
+        _ => Err(format!(
+            "The wave file holds an encoding this module does not read: {code}/{bits}"
+        )),
+    }
+}
+
+fn decode_samples_into(
+    body: &[u8],
+    channels: usize,
+    bits: u16,
+    code: u16,
+    stride: usize,
+    out: &mut Vec<f32>,
+) {
+    let frames = body.len() / (stride * channels);
+    for frame in 0..frames {
+        for channel in 0..channels {
+            let at = (frame * channels + channel) * stride;
+            let sample = match (code, bits) {
+                (1, 8) => (f32::from(body[at]) - 128.0) / 128.0,
+                (1, 16) => f32::from(i16::from_le_bytes([body[at], body[at + 1]])) / 32768.0,
+                (1, 24) => {
+                    let raw = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], 0]);
+                    let value = if raw & 0x80_0000 != 0 {
+                        (raw | 0xFF00_0000) as i32
+                    } else {
+                        raw as i32
+                    };
+                    value as f32 / 8388608.0
+                }
+                (1, 32) => i32::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                ]) as f32
+                    / 2147483648.0,
+                (3, 32) => {
+                    f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
+                }
+                (3, 64) => f64::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                    body[at + 4],
+                    body[at + 5],
+                    body[at + 6],
+                    body[at + 7],
+                ]) as f32,
+                _ => 0.0,
+            };
+            out.push(sample);
+        }
+    }
 }
 
 fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {

@@ -5,6 +5,19 @@
 //! pad produced, the edge the sharpen mask lifted, the order the filters
 //! ran in, the picture the mask left behind.
 
+// The keying engine and the memory budget are the real production modules,
+// pulled in by path because the filter chain reaches into them. Their helpers
+// serve the binary build and the compositor, which this compilation of the
+// chain does not carry, so the dead-code lint is scoped off for them here.
+#[allow(dead_code)]
+#[path = "../src/memory_budget.rs"]
+pub mod memory_budget;
+
+#[allow(dead_code)]
+#[path = "../src/chroma_key.rs"]
+mod chroma_key;
+
+#[allow(dead_code)]
 #[path = "../src/video_filters.rs"]
 mod video_filters;
 

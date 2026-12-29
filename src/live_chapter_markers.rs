@@ -1410,6 +1410,36 @@ fn iso_box_file(file: &mut File, at: u64, limit: u64) -> R<(u64, u64, [u8; 4])> 
     }
 }
 
+/// Clear private identifiers emitted by the platform muxer in a newly
+/// recorded file. Equal-sized padding preserves all media and chunk offsets.
+/// Imported inputs still go through the strict provenance checks unchanged.
+#[cfg(windows)]
+pub fn clear_recording_identifiers(path: &Path) -> R<()> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut at = 0;
+    while at < len {
+        let (header, size, tag) = iso_box_file(&mut file, at, len)?;
+        if size > len - at {
+            return Err("A recording box extends past end of file".to_owned());
+        }
+        if &tag == b"uuid" {
+            // The header reader leaves the cursor at the payload. Clear the
+            // identifier and its data before changing the box type.
+            std::io::copy(&mut std::io::repeat(0).take(size - header), &mut file)
+                .map_err(|e| e.to_string())?;
+            file.seek(SeekFrom::Start(at + 4)).map_err(|e| e.to_string())?;
+            file.write_all(b"free").map_err(|e| e.to_string())?;
+        }
+        at += size;
+    }
+    Ok(())
+}
+
 /// Find the first child box tagged `wanted` inside `[start, end)` of `file`,
 /// returning `(box_start, payload_start, payload_end)`.
 fn find_box_file(

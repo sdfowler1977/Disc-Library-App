@@ -2,7 +2,7 @@
 //! PNG output for --snapshot captures, with screen and capture-time metadata.
 use std::io::Write;
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut c = 0xffff_ffffu32;
     for &b in data {
         c ^= b as u32;
@@ -100,6 +100,31 @@ pub fn encode(w: usize, h: usize, pixels: &[u32], texts: &[(&str, String)]) -> V
         t.extend(text(v).into_bytes());
         chunk(&mut out, b"tEXt", &t);
     }
+    chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// Encode top-down straight-alpha 16-bit RGBA pixels (`rgba16.len() == w * h * 4`)
+/// as a true 16-bit PNG (bit depth 16, color type 6 RGBA) preserving full 10/12/16-bit precision.
+pub fn encode_rgba16(w: usize, h: usize, rgba16: &[u16]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(h * (1 + w * 8));
+    for y in 0..h {
+        raw.push(0);
+        let row_start = y * w * 4;
+        for x in 0..w {
+            let p = row_start + x * 4;
+            for ch in 0..4 {
+                raw.extend_from_slice(&rgba16[p + ch].to_be_bytes());
+            }
+        }
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend((w as u32).to_be_bytes());
+    ihdr.extend((h as u32).to_be_bytes());
+    ihdr.extend([16, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
     chunk(&mut out, b"IDAT", &zlib_stored(&raw));
     chunk(&mut out, b"IEND", &[]);
     out
