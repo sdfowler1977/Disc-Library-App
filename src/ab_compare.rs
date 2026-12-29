@@ -1,6 +1,6 @@
-//! The A/B comparison view: side-by-side, split, difference, and heatmap
-//! comparison of two real media inputs with picture quality metrics, built
-//! entirely on the product's own decoders and writers.
+//! The A/B comparison view: a Premiere-style comparison of two real media
+//! inputs with picture quality metrics, built entirely on the product's own
+//! decoders and writers.
 //!
 //! Inputs are still images (PNG or BMP, decoded by the in-tree readers below)
 //! or video streams (MP4, MKV, MOV, AVI, MPEG and friends, decoded by
@@ -133,10 +133,10 @@ impl<'a> Inflate<'a> {
     /// bit position, so a stored block must read its bytes from the stream.
     fn align(&mut self) {
         let drop = self.count % 8;
+        self.cache >>= drop;
         self.count -= drop;
         self.pos -= (self.count / 8) as usize;
         self.count = 0;
-        self.cache = 0;
     }
 }
 
@@ -669,18 +669,11 @@ fn peek_head(path: &Path) -> R<Vec<u8>> {
         return Err(format!("{}: expected a regular media file", path.display()));
     }
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut head = [0u8; 576];
-    let mut filled = 0usize;
-    while filled < head.len() {
-        let count = file
-            .read(&mut head[filled..])
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if count == 0 {
-            break;
-        }
-        filled += count;
-    }
-    Ok(head[..filled].to_vec())
+    let mut head = [0u8; 16];
+    let count = file
+        .read(&mut head)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(head[..count].to_vec())
 }
 
 /// Read one comparison input: a PNG or BMP still image, or a video stream
@@ -768,171 +761,60 @@ fn load_input(path: &Path) -> R<LoadedInput> {
                 path.display()
             ));
         }
-    }
-
-    let is_ts = crate::media_pipeline::transport::packet_layout(&head).is_some();
-    let is_ebml = head.len() >= 4 && head[..4] == [0x1A, 0x45, 0xDF, 0xA3];
-    let is_isobmff = !is_ts
-        && head.len() >= 8
-        && (&head[4..8] == b"ftyp"
-            || (matches!(
-                &head[4..8],
-                b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"
-            ) && {
-                let first_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
-                first_size == 1 || first_size >= 8 || (&head[4..8] == b"mdat" && first_size == 0)
-            }));
-    let is_avi = head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI ";
-    let is_flv = head.len() >= 4 && &head[..4] == b"FLV\x01";
-    let has_flv_sig = head.len() >= 3 && &head[..3] == b"FLV";
-
-    if is_ts && !matches!(ext.as_deref(), Some("ts" | "m2ts" | "mts" | "m2t")) {
-        return Err(format!(
-            "{}: input carries MPEG-TS data, which contradicts its file extension",
-            path.display()
-        ));
-    }
-    if is_isobmff
-        && !matches!(
-            ext.as_deref(),
-            Some("mp4" | "m4v" | "mov" | "fmp4" | "hybrid_mp4")
-        )
-    {
-        return Err(format!(
-            "{}: input carries ISO BMFF data, which contradicts its file extension",
-            path.display()
-        ));
-    }
-    if is_ebml && !matches!(ext.as_deref(), Some("mkv" | "webm")) {
-        return Err(format!(
-            "{}: input carries Matroska/EBML data, which contradicts its file extension",
-            path.display()
-        ));
-    }
-    if is_avi && !matches!(ext.as_deref(), Some("avi")) {
-        return Err(format!(
-            "{}: input carries AVI data, which contradicts its file extension",
-            path.display()
-        ));
-    }
-    if has_flv_sig && !matches!(ext.as_deref(), Some("flv")) {
-        return Err(format!(
-            "{}: input carries FLV data, which contradicts its file extension",
-            path.display()
-        ));
-    }
-
-    match ext.as_deref() {
-        Some("ts" | "m2ts" | "mts" | "m2t") if !is_ts => {
+        let is_ebml = head.len() >= 4 && head[..4] == [0x1A, 0x45, 0xDF, 0xA3];
+        let is_isobmff = head.len() >= 8 && &head[4..8] == b"ftyp";
+        let is_avi = head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI ";
+        if is_ebml && matches!(ext_str, "mp4" | "m4v" | "mov" | "fmp4" | "hybrid_mp4" | "avi") {
             return Err(format!(
-                "{}: file carries an MPEG-TS extension without transport stream sync headers",
+                "{}: input carries Matroska/EBML data, which contradicts its .{ext_str} extension",
                 path.display()
             ));
         }
-        Some("mp4" | "m4v" | "mov" | "fmp4" | "hybrid_mp4") if !is_isobmff => {
+        if is_isobmff && matches!(ext_str, "mkv" | "webm" | "avi") {
             return Err(format!(
-                "{}: file carries an ISO BMFF extension without ISO BMFF container headers",
+                "{}: input carries ISO BMFF data, which contradicts its .{ext_str} extension",
                 path.display()
             ));
         }
-        Some("mkv" | "webm") if !is_ebml => {
+        if is_avi && matches!(ext_str, "mp4" | "m4v" | "mov" | "mkv" | "webm") {
             return Err(format!(
-                "{}: file carries a Matroska/WebM extension without EBML container headers",
+                "{}: input carries AVI data, which contradicts its .{ext_str} extension",
                 path.display()
             ));
         }
-        Some("avi") if !is_avi => {
-            return Err(format!(
-                "{}: file carries an .avi extension without RIFF AVI container headers",
-                path.display()
-            ));
-        }
-        Some("flv") if !is_flv => {
-            return Err(format!(
-                "{}: file carries an .flv extension without FLV container headers",
-                path.display()
-            ));
-        }
-        _ => {}
     }
-
     let clip = crate::footage::read(path)?;
-    loaded_from_raw_frames(path, clip.width, clip.height, Some(clip.fps), &clip.frames)
-}
-
-fn loaded_from_raw_frames(
-    path: &Path,
-    width: usize,
-    height: usize,
-    fps: Option<(u32, u32)>,
-    raw_frames: &[Vec<u8>],
-) -> R<LoadedInput> {
-    if raw_frames.is_empty() {
+    if clip.frames.is_empty() {
         return Err(format!("{}: the video holds no decodable frames", path.display()));
     }
-    let expected = width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or_else(|| format!("{}: decoded video dimensions overflow", path.display()))?;
-    let mut frames = Vec::with_capacity(raw_frames.len());
-    for frame in raw_frames {
-        if frame.len() != expected {
-            return Err(format!(
-                "{}: decoded video frame holds {} bytes, expected {}",
-                path.display(),
-                frame.len(),
-                expected
-            ));
-        }
-        frames.push(Frame::new(width, height, frame.clone()).to_even());
-    }
-    let padded_width = frames[0].width;
-    let padded_height = frames[0].height;
+    let frames = clip
+        .frames
+        .iter()
+        .map(|frame| Frame::new(clip.width, clip.height, frame.clone()).to_even())
+        .collect();
     Ok(LoadedInput {
         path: path.to_path_buf(),
-        width: padded_width,
-        height: padded_height,
-        fps,
+        width: clip.width,
+        height: clip.height,
+        fps: Some(clip.fps),
         frames,
     })
 }
 
-fn memory_policy_for(
-    mode: crate::memory_budget::ResourceMode,
-) -> crate::media_pipeline::types::MemoryPolicy {
-    match mode {
-        crate::memory_budget::ResourceMode::Standard => {
-            crate::media_pipeline::types::MemoryPolicy::Standard
-        }
-        crate::memory_budget::ResourceMode::Performance => {
-            crate::media_pipeline::types::MemoryPolicy::Performance
-        }
-        crate::memory_budget::ResourceMode::Yolo => {
-            crate::media_pipeline::types::MemoryPolicy::Yolo
-        }
-    }
-}
-
-fn active_topology() -> crate::media_pipeline::compute::ComputeTopology {
-    let policy = memory_policy_for(crate::memory_budget::shared_policy().mode);
-    crate::media_pipeline::compute::ComputeTopology::discover(policy, false)
-}
-
 /// Bring the second input onto the first input's geometry with the product's
 /// own bicubic resampler, so pictures of different sizes still compare.
-fn scale_frame(
-    source: &Frame,
-    width: usize,
-    height: usize,
-    topology: &crate::media_pipeline::compute::ComputeTopology,
-) -> R<Frame> {
+fn scale_frame(source: &Frame, width: usize, height: usize) -> R<Frame> {
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        crate::media_pipeline::types::MemoryPolicy::Standard,
+        false,
+    );
     let (y, u, v) = crate::media_pipeline::color::rgb24_to_yuv420p(
         &source.rgb,
         source.width,
         source.height,
     )?;
     let (y, u, v) = crate::media_pipeline::scale::rescale_yuv420p(
-        topology,
+        &topology,
         crate::media_pipeline::scale::Resampler::Bicubic,
         &y,
         &u,
@@ -1708,40 +1590,25 @@ pub fn operation(input: &Value) -> R<Value> {
         return Err("The two inputs hold no frames in common".into());
     }
 
-    let topology = active_topology();
-
     // Bring the second input onto the first input's geometry so the pictures
-    // compare pixel for pixel. Resampling schedules across CPU cores via
-    // `topology` and the shared worker pool.
+    // compare pixel for pixel.
     let mut second_frames: Vec<Frame> = Vec::with_capacity(frames);
     for index in 0..frames {
         let frame = &second.frames[index];
         if frame.width == first.width && frame.height == first.height {
             second_frames.push(frame.clone());
         } else {
-            second_frames.push(scale_frame(frame, first.width, first.height, &topology)?);
+            second_frames.push(scale_frame(frame, first.width, first.height)?);
         }
     }
 
-    let indices: Vec<usize> = (0..frames).collect();
-    let (evaluated, _receipt) = crate::media_pipeline::compute::parallel_map(
-        &topology,
-        "ab_compare_frames",
-        &indices,
-        |&index| {
-            let a = &first.frames[index];
-            let b = &second_frames[index];
-            (
-                compare_frames(a, b),
-                render_comparison(&mode, a, b, split_ratio, gain),
-            )
-        },
-    );
     let mut all_metrics: Vec<FrameMetrics> = Vec::with_capacity(frames);
     let mut comparisons: Vec<Frame> = Vec::with_capacity(frames);
-    for (metrics, comparison) in evaluated {
-        all_metrics.push(metrics);
-        comparisons.push(comparison);
+    for index in 0..frames {
+        let a = &first.frames[index];
+        let b = &second_frames[index];
+        all_metrics.push(compare_frames(a, b));
+        comparisons.push(render_comparison(&mode, a, b, split_ratio, gain));
     }
 
     let aggregate = aggregate_json(&all_metrics);
@@ -1833,129 +1700,6 @@ mod tests {
                 !name.starts_with(".ab_compare."),
                 "staged temp file left behind after rollback: {name}"
             );
-        }
-    }
-
-    #[test]
-    fn decode_png_handles_multi_block_stored_deflate_and_snapshot_output() {
-        for (width, height) in [(256usize, 256usize), (320usize, 120usize)] {
-            let mut pixels = Vec::with_capacity(width * height);
-            let mut expected_rgb = Vec::with_capacity(width * height * 3);
-            for y in 0..height {
-                for x in 0..width {
-                    let r = ((x * 5 + y * 3) & 0xFF) as u8;
-                    let g = ((y * 7 + x) & 0xFF) as u8;
-                    let b = ((x ^ (y * 2)) & 0xFF) as u8;
-                    pixels.push(((r as u32) << 16) | ((g as u32) << 8) | b as u32);
-                    expected_rgb.extend_from_slice(&[r, g, b]);
-                }
-            }
-            let encoded = crate::snapshot_png::encode(width, height, &pixels, &[]);
-            assert!(
-                encoded.len() > 65_535,
-                "{width}x{height} stored PNG must span multiple deflate blocks"
-            );
-            let decoded = decode_png(&encoded).expect("multi-block stored PNG must decode");
-            assert_eq!(decoded.width, width);
-            assert_eq!(decoded.height, height);
-            assert_eq!(decoded.rgb, expected_rgb);
-        }
-    }
-
-    #[test]
-    fn inflate_raw_handles_multiple_consecutive_stored_blocks() {
-        let block_a = vec![0xA5u8; 70];
-        let block_b = vec![0x3Cu8; 50];
-        let block_c = vec![0x7Eu8; 19];
-        let mut stream = Vec::new();
-        for (index, block) in [&block_a, &block_b, &block_c].iter().enumerate() {
-            let is_final = index == 2;
-            stream.push(if is_final { 0x01 } else { 0x00 });
-            let len = block.len() as u16;
-            stream.extend_from_slice(&len.to_le_bytes());
-            stream.extend_from_slice(&(!len).to_le_bytes());
-            stream.extend_from_slice(block);
-        }
-        let inflated = inflate_raw(&stream).expect("multi-block stored deflate stream must inflate");
-        let mut expected = Vec::new();
-        expected.extend_from_slice(&block_a);
-        expected.extend_from_slice(&block_b);
-        expected.extend_from_slice(&block_c);
-        assert_eq!(inflated, expected);
-    }
-
-    #[test]
-    fn loaded_from_raw_frames_matches_even_padded_odd_dimensions() {
-        let raw = vec![128u8; 17 * 13 * 3];
-        let loaded = loaded_from_raw_frames(
-            Path::new("odd_sample.m2v"),
-            17,
-            13,
-            Some((25, 1)),
-            &[raw],
-        )
-        .expect("odd-dimension clip pads cleanly");
-        assert_eq!(loaded.width, 18);
-        assert_eq!(loaded.height, 14);
-        assert_eq!(loaded.frames[0].width, loaded.width);
-        assert_eq!(loaded.frames[0].height, loaded.height);
-    }
-
-    #[test]
-    fn memory_policy_mapping_respects_all_r16_modes() {
-        use crate::media_pipeline::types::MemoryPolicy;
-        use crate::memory_budget::ResourceMode;
-        assert_eq!(
-            memory_policy_for(ResourceMode::Standard),
-            MemoryPolicy::Standard
-        );
-        assert_eq!(
-            memory_policy_for(ResourceMode::Performance),
-            MemoryPolicy::Performance
-        );
-        assert_eq!(memory_policy_for(ResourceMode::Yolo), MemoryPolicy::Yolo);
-    }
-
-    #[test]
-    fn parallel_frame_evaluation_is_deterministic_across_frames() {
-        let mut frames_a = Vec::new();
-        let mut frames_b = Vec::new();
-        for f in 0..8usize {
-            let mut rgb_a = vec![0u8; 32 * 32 * 3];
-            let mut rgb_b = vec![0u8; 32 * 32 * 3];
-            for p in 0..32 * 32 {
-                let base = ((p + f * 17) & 0x7F) as u8;
-                rgb_a[p * 3] = base;
-                rgb_a[p * 3 + 1] = base.wrapping_add(10);
-                rgb_a[p * 3 + 2] = base.wrapping_add(20);
-                rgb_b[p * 3] = base + (f as u8 + 1) * 4;
-                rgb_b[p * 3 + 1] = base.wrapping_add(10);
-                rgb_b[p * 3 + 2] = base.wrapping_add(20);
-            }
-            frames_a.push(Frame::new(32, 32, rgb_a));
-            frames_b.push(Frame::new(32, 32, rgb_b));
-        }
-
-        let topology = active_topology();
-        let indices: Vec<usize> = (0..frames_a.len()).collect();
-        let (parallel, _) = crate::media_pipeline::compute::parallel_map(
-            &topology,
-            "ab_compare_frames",
-            &indices,
-            |&i| {
-                (
-                    compare_frames(&frames_a[i], &frames_b[i]),
-                    render_comparison("heatmap", &frames_a[i], &frames_b[i], 0.5, 3.0),
-                )
-            },
-        );
-        for (i, (par_m, par_f)) in parallel.iter().enumerate() {
-            let seq_m = compare_frames(&frames_a[i], &frames_b[i]);
-            let seq_f = render_comparison("heatmap", &frames_a[i], &frames_b[i], 0.5, 3.0);
-            assert_eq!(par_m.max_delta, seq_m.max_delta);
-            assert_eq!(par_m.mse.to_bits(), seq_m.mse.to_bits());
-            assert_eq!(par_m.ssim.to_bits(), seq_m.ssim.to_bits());
-            assert_eq!(par_f.rgb, seq_f.rgb);
         }
     }
 }

@@ -93,7 +93,6 @@ extern "system" {
     fn GetForegroundWindow() -> H;
     fn SetFocus(w: H) -> H;
     fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
-    fn SetWindowPos(w: H, after: H, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
     fn RegisterHotKey(w: H, id: i32, modifiers: u32, vk: u32) -> i32;
     fn UnregisterHotKey(w: H, id: i32) -> i32;
@@ -625,28 +624,5 @@ pub fn draw_text(dc: H, s: &[u16], r: &mut Rect, flags: u32) {
     // SAFETY: s is a NUL-terminated UTF-16 buffer and r is a valid writable Rect.
     unsafe {
         DrawTextW(dc, s.as_ptr(), -1, r, flags);
-    }
-}
-/// Resize a top-level Win32 window so its client area matches `cw x ch` pixels.
-pub fn set_window_size(w: H, cw: i32, ch: i32, style: u32) {
-    if w == 0 || cw <= 0 || ch <= 0 {
-        return;
-    }
-    let mut r = Rect { l: 0, t: 0, r: cw, b: ch };
-    // SAFETY: r is a valid writable Rect; SetWindowPos resizes without moving or changing z-order.
-    unsafe {
-        AdjustWindowRect(&mut r, style, 0);
-        let swp_nomove = 0x0002;
-        let swp_nozorder = 0x0004;
-        let swp_noactivate = 0x0010;
-        SetWindowPos(
-            w,
-            0,
-            0,
-            0,
-            r.r - r.l,
-            r.b - r.t,
-            swp_nomove | swp_nozorder | swp_noactivate,
-        );
     }
 }

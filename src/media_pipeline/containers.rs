@@ -209,7 +209,6 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
 
     let mut position = 0u64;
     let mut saw_header = false;
-    let mut saw_segment = false;
     while position < reader.length {
         let Some((id, after_id)) = read_ebml_id(&mut reader, position)? else {
             break;
@@ -218,34 +217,24 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
             break;
         };
         if id == 0x1A45_DFA3 {
-            // The EBML header must carry a finite size within the file.
-            let Some(size) = size else {
-                return Err("Matroska EBML header has an invalid unknown length".into());
-            };
-            let Some(next_pos) = data_start.checked_add(size) else {
-                return Err("Matroska EBML header size overflows".into());
-            };
-            if next_pos > reader.length {
-                return Err("Matroska EBML header extends past end of file".into());
-            }
+            // The header of the file says what the file is.
             saw_header = true;
-            position = next_pos;
-            continue;
-        }
-        if id != 0x1853_8067 {
             position = match size {
-                Some(size) => match data_start.checked_add(size) {
-                    Some(next_pos) if next_pos <= reader.length => next_pos,
-                    _ => break,
-                },
+                Some(size) => data_start + size,
                 None => break,
             };
             continue;
         }
-        saw_segment = true;
+        if id != 0x1853_8067 {
+            position = match size {
+                Some(size) => data_start + size,
+                None => break,
+            };
+            continue;
+        }
         // The segment holds the information and the tracks.
         let segment_end = match size {
-            Some(size) => data_start.saturating_add(size).min(reader.length),
+            Some(size) => data_start + size,
             None => reader.length,
         };
         let mut child = data_start;
@@ -256,41 +245,28 @@ pub fn probe_matroska_detail(path: &Path) -> R<MatroskaDetail> {
             let Some((child_size, child_data)) = read_ebml_size(&mut reader, after_child)? else {
                 break;
             };
-            let count = child_size.unwrap_or(0);
-            if matches!(child_id, 0x1549_A966 | 0x1654_AE6B)
-                && child_data
-                    .checked_add(count)
-                    .is_none_or(|end_pos| end_pos > reader.length)
-            {
-                return Err("Matroska metadata element extends past end of file".into());
-            }
+            let count = child_size.unwrap_or(0) as usize;
             match child_id {
                 0x1549_A966 => {
-                    let payload = reader.read_at(child_data, count as usize)?;
+                    let payload = reader.read_at(child_data, count)?;
                     read_matroska_info(&payload, &mut timestamp_scale, &mut duration);
                 }
                 0x1654_AE6B => {
-                    let payload = reader.read_at(child_data, count as usize)?;
+                    let payload = reader.read_at(child_data, count)?;
                     read_matroska_tracks(&payload, &mut tracks, &mut default_duration);
                 }
                 _ => {}
             }
             child = match child_size {
-                Some(size) => match child_data.checked_add(size) {
-                    Some(next_pos) => next_pos,
-                    None => break,
-                },
+                Some(size) => child_data + size,
                 None => break,
             };
         }
         break;
     }
 
-    if !saw_header || !saw_segment {
-        return Err("The file is not a valid Matroska container".into());
-    }
-    if (tracks.width == 0 || tracks.height == 0) && tracks.audio == 0 {
-        return Err("Matroska container carries no decodable video or audio tracks".into());
+    if !saw_header {
+        return Err("The file is not a Matroska file".into());
     }
     if tracks.fps == 0 && default_duration > 0 {
         tracks.fps = ((1_000_000_000u64 + default_duration / 2) / default_duration) as u32;
@@ -997,10 +973,7 @@ pub fn probe_asf(path: &Path) -> R<Info> {
         return Err("The file is not a WMV file".into());
     }
     let object_size = u64::from_le_bytes(header[16..24].try_into().unwrap_or([0; 8]));
-    if object_size < 30 || object_size > reader.length {
-        return Err("The ASF header object is truncated or corrupt".into());
-    }
-    let end = object_size;
+    let end = object_size.min(reader.length);
     let mut width = 0u32;
     let mut height = 0u32;
     let mut duration = 0u64;
@@ -1014,16 +987,12 @@ pub fn probe_asf(path: &Path) -> R<Info> {
             break;
         }
         let size = u64::from_le_bytes(object[16..24].try_into().unwrap_or([0; 8]));
-        if size < 24 {
-            return Err("The ASF header contains an invalid child object size".into());
-        }
-        let Some(payload_end) = position.checked_add(size) else {
-            return Err("The ASF child object size overflows".into());
-        };
-        if payload_end > end {
-            return Err("The ASF child object extends past the header boundary".into());
-        }
         let payload_start = position + 24;
+        let payload_end = if size >= 24 {
+            position + size
+        } else {
+            end
+        };
         if &object[..16] == ASF_FILE_PROPERTIES {
             let payload = reader.read_at(payload_start, 56)?;
             if payload.len() >= 56 {
@@ -1054,11 +1023,10 @@ pub fn probe_asf(path: &Path) -> R<Info> {
                 }
             }
         }
-        position = payload_end;
-    }
-
-    if (width == 0 || height == 0) && audio == 0 {
-        return Err("ASF container carries no valid video or audio streams".into());
+        if size == 0 {
+            break;
+        }
+        position = payload_end.max(position + 24);
     }
 
     let ticks = duration.saturating_sub(preroll.saturating_mul(10_000)).max(0);

@@ -1027,28 +1027,13 @@ impl App {
         replay_armed: bool,
         container: &str,
     ) {
-        let pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
-        let paused = pause
-            .as_ref()
-            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
-        let badge = if paused {
-            format!(
-                "PAUSED {}",
-                pause
-                    .as_ref()
-                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
-                    .unwrap_or_else(|| "00:00".into())
-            )
-        } else {
-            container.replace('_', " ").to_uppercase()
-        };
         let body = c.dock_pane(
             x,
             y,
             w,
             h,
             "TRANSITIONS & BROADCAST CONTROLS",
-            &badge,
+            &container.replace('_', " ").to_uppercase(),
             CYAN,
         );
         let ix = x + 10;
@@ -1110,27 +1095,15 @@ impl App {
             if streaming { "Stop Streaming" } else { "Start Streaming" },
             if streaming { 4 } else { 0 },
         );
-        let pause_w = 62;
-        let record_w = (bw - pause_w - 6).max(42);
         self.btn(
             c,
             ix + bw + 8,
             ty,
-            record_w,
+            bw,
             bh,
             "capture_toggle",
             if recording { "Stop Recording" } else { "Start Recording" },
             if recording { 4 } else { 1 },
-        );
-        self.btn(
-            c,
-            ix + bw + 8 + record_w + 6,
-            ty,
-            pause_w,
-            bh,
-            "capture_pause_toggle",
-            if paused { "Resume" } else { "Pause" },
-            if paused { 2 } else { 0 },
         );
 
         self.btn(

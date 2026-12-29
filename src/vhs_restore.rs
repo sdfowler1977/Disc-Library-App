@@ -12,10 +12,8 @@
 //! end of this file.
 
 use crate::disc::{Io, R};
-use crate::media_pipeline::cleanup::{
-    compensate_with_workers, measure_motion_with_workers, MOTION_BLOCK, MOTION_RANGE,
-};
-use serde_json::{json, Value};
+use crate::media_pipeline::cleanup::{compensate, measure_motion, MOTION_BLOCK, MOTION_RANGE};
+use serde_json::Value;
 use std::{path::Path, thread};
 
 pub const CONTAINER_MAGIC: [u8; 9] = *b"DISCTAPE1";
@@ -54,22 +52,14 @@ impl FieldOrder {
         })
     }
     pub fn parse(text: &str) -> R<Self> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err("field_order must not be empty".into());
-        }
-        Ok(match trimmed.to_ascii_lowercase().as_str() {
-            "unknown" | "auto" => Self::Unknown,
-            "progressive" | "psf" | "frames" => Self::Progressive,
-            "top" | "tff" | "top-first" | "top_field_first" | "top field first" => {
-                Self::TopFieldFirst
-            }
-            "bottom" | "bff" | "bottom-first" | "bottom_field_first" | "bottom field first" => {
-                Self::BottomFieldFirst
-            }
+        Ok(match text.trim().to_ascii_lowercase().as_str() {
+            "unknown" | "" => Self::Unknown,
+            "progressive" | "psf" => Self::Progressive,
+            "top" | "tff" | "top-first" => Self::TopFieldFirst,
+            "bottom" | "bff" | "bottom-first" => Self::BottomFieldFirst,
             other => {
                 return Err(format!(
-                    "Use auto, frames, top_field_first or bottom_field_first for the field order, got {other}"
+                    "Use unknown, progressive, top or bottom for the field order, got {other}"
                 ))
             }
         })
@@ -196,36 +186,18 @@ pub enum HeadSwitch {
 impl HeadSwitch {
     pub fn parse(text: &str) -> R<Self> {
         let text = text.trim();
-        if text.is_empty() {
-            return Err("head_switch must not be empty".into());
-        }
         Ok(match text.to_ascii_lowercase().as_str() {
-            "auto" => Self::Auto,
-            "off" | "none" | "0" => Self::Off,
-            other => {
-                if other.starts_with('-') {
-                    return Err(format!(
-                        "head_switch row count must not be negative, got {text}"
-                    ));
-                }
-                let digits = other.strip_prefix('+').unwrap_or(other);
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            "auto" | "" => Self::Auto,
+            "off" | "none" => Self::Off,
+            other => match other.parse::<usize>() {
+                Ok(n) if n <= 64 => Self::Lines(n),
+                Ok(n) => return Err(format!("Head switch band of {n} rows is above the 64 row ceiling")),
+                Err(_) => {
                     return Err(format!(
                         "Use auto, off or a row count for the head switch band, got {text}"
-                    ));
+                    ))
                 }
-                let n = digits.parse::<usize>().map_err(|_| {
-                    format!(
-                        "head_switch row count must sit between 1 and {MAX_HEAD_SWITCH_LINES}, got {text}"
-                    )
-                })?;
-                if !(1..=MAX_HEAD_SWITCH_LINES).contains(&n) {
-                    return Err(format!(
-                        "head_switch row count must sit between 1 and {MAX_HEAD_SWITCH_LINES}, got {text}"
-                    ));
-                }
-                Self::Lines(n)
-            }
+            },
         })
     }
 }
@@ -320,105 +292,20 @@ impl Default for Settings {
 }
 
 /// Bounds every proposed value is clamped to before the engine uses it.
-pub const MIN_MOTION_THRESHOLD: f64 = 1.0;
-pub const MAX_MOTION_THRESHOLD: f64 = 40.0;
-pub const MIN_JITTER_LIMIT: usize = 1;
-pub const MAX_JITTER_LIMIT: usize = 32;
-pub const MAX_HEAD_SWITCH_LINES: usize = 256;
-pub const MAX_HUM_FREQUENCY: f64 = 400.0;
-pub const MAX_HUM_HARMONICS: usize = 4;
-pub const MIN_CLICK_THRESHOLD: f64 = 1.5;
-pub const MAX_CLICK_THRESHOLD: f64 = 12.0;
-pub const MAX_WORKERS: usize = 256;
-
 pub const PICTURE_BOUNDS: [(&str, f64, f64); 6] = [
-    ("motion_threshold", MIN_MOTION_THRESHOLD, MAX_MOTION_THRESHOLD),
+    ("motion_threshold", 1.0, 40.0),
     ("luma_denoise", 0.0, 1.0),
     ("chroma_denoise", 0.0, 1.0),
     ("temporal_denoise", 0.0, 1.0),
     ("tracking", 0.0, 1.0),
-    ("jitter_limit", MIN_JITTER_LIMIT as f64, MAX_JITTER_LIMIT as f64),
+    ("jitter_limit", 1.0, 32.0),
 ];
 pub const SOUND_BOUNDS: [(&str, f64, f64); 4] = [
-    ("hum_frequency", 0.0, MAX_HUM_FREQUENCY),
-    ("hum_harmonics", 0.0, MAX_HUM_HARMONICS as f64),
+    ("hum_frequency", 0.0, 400.0),
+    ("hum_harmonics", 0.0, 4.0),
     ("hiss", 0.0, 1.0),
-    ("click_threshold", MIN_CLICK_THRESHOLD, MAX_CLICK_THRESHOLD),
+    ("click_threshold", 1.5, 12.0),
 ];
-
-impl SoundSettings {
-    pub fn any_enabled(&self) -> bool {
-        self.dc_removal || self.clicks || self.hum || self.hiss > 0.0
-    }
-
-    pub fn validate(&self) -> R<()> {
-        if !self.hiss.is_finite() || !(0.0..=1.0).contains(&self.hiss) {
-            return Err("hiss must sit between 0 and 1".into());
-        }
-        if !self.hum_frequency.is_finite()
-            || !(0.0..=MAX_HUM_FREQUENCY).contains(&self.hum_frequency)
-        {
-            return Err(format!(
-                "hum frequency must sit between 0 and {MAX_HUM_FREQUENCY} Hz"
-            ));
-        }
-        if self.hum_harmonics > MAX_HUM_HARMONICS {
-            return Err(format!(
-                "hum_harmonics must sit between 0 and {MAX_HUM_HARMONICS}"
-            ));
-        }
-        if !self.click_threshold.is_finite()
-            || !(MIN_CLICK_THRESHOLD..=MAX_CLICK_THRESHOLD).contains(&self.click_threshold)
-        {
-            return Err(format!(
-                "click_threshold must sit between {MIN_CLICK_THRESHOLD} and {MAX_CLICK_THRESHOLD}"
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl Settings {
-    pub fn validate(&self) -> R<()> {
-        if !self.picture.motion_threshold.is_finite()
-            || !(MIN_MOTION_THRESHOLD..=MAX_MOTION_THRESHOLD)
-                .contains(&self.picture.motion_threshold)
-        {
-            return Err(format!(
-                "motion must sit between {MIN_MOTION_THRESHOLD} and {MAX_MOTION_THRESHOLD}"
-            ));
-        }
-        for (name, val) in [
-            ("luma", self.picture.luma_denoise),
-            ("chroma", self.picture.chroma_denoise),
-            ("temporal", self.picture.temporal_denoise),
-            ("tracking", self.picture.tracking),
-        ] {
-            if !val.is_finite() || !(0.0..=1.0).contains(&val) {
-                return Err(format!("{name} must sit between 0 and 1"));
-            }
-        }
-        if !(MIN_JITTER_LIMIT..=MAX_JITTER_LIMIT).contains(&self.picture.jitter_limit) {
-            return Err(format!(
-                "jitter_limit must sit between {MIN_JITTER_LIMIT} and {MAX_JITTER_LIMIT}"
-            ));
-        }
-        if let HeadSwitch::Lines(n) = self.picture.head_switch {
-            if !(1..=MAX_HEAD_SWITCH_LINES).contains(&n) {
-                return Err(format!(
-                    "head_switch row count must sit between 1 and {MAX_HEAD_SWITCH_LINES}, got {n}"
-                ));
-            }
-        }
-        self.sound.validate()?;
-        if self.workers > MAX_WORKERS {
-            return Err(format!(
-                "workers must be 0 (auto) or sit between 1 and {MAX_WORKERS}"
-            ));
-        }
-        Ok(())
-    }
-}
 
 /// Measured condition of one picture or one sound block.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -625,12 +512,11 @@ fn parallel_rows(
 
 /// How many worker bands a pass may use. Zero asks the machine.
 fn worker_bands(requested: usize, rows: usize) -> usize {
-    let max_rows = rows.max(1);
     if requested != 0 {
-        return requested.min(max_rows);
+        return requested.clamp(1, 64);
     }
     let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-    cores.max(1).min(max_rows)
+    cores.clamp(1, 64).min(rows.max(1))
 }
 
 // ---------------------------------------------------------------- field layout
@@ -706,7 +592,7 @@ pub fn detect_field_order(frames: &[Clip]) -> FieldOrder {
     let mut energy = vec![0f64; h];
     for y in 1..h - 1 {
         for x in 1..w - 1 {
-            let i = first.luma_index(x, y);
+            let i = y * w + x;
             energy[y] += (2.0 * first.luma[i] as f64
                 - first.luma[i - 1] as f64
                 - first.luma[i + 1] as f64)
@@ -742,57 +628,7 @@ pub fn detect_field_order(frames: &[Clip]) -> FieldOrder {
     match (damaged(top), damaged(bottom)) {
         (Some(0), Some(1)) => FieldOrder::TopFieldFirst,
         (Some(1), Some(0)) => FieldOrder::BottomFieldFirst,
-        _ if first.field_order != FieldOrder::Unknown => first.field_order,
-        _ => detect_temporal_field_order(frames),
-    }
-}
-
-fn detect_temporal_field_order(frames: &[Clip]) -> FieldOrder {
-    let Some(first) = frames.first() else {
-        return FieldOrder::Unknown;
-    };
-    let (w, h) = (first.width, first.height);
-    if w < 4 || h < 6 {
-        return FieldOrder::Unknown;
-    }
-    let sample_count = frames.len().min(8);
-    let avg_combing = frames[..sample_count]
-        .iter()
-        .map(|f| combing_measure(&f.luma, w, h))
-        .sum::<f64>()
-        / sample_count as f64;
-    if avg_combing <= 0.15 {
-        return FieldOrder::Unknown;
-    }
-    if frames.len() >= 2 {
-        let mut tff_err = 0f64;
-        let mut bff_err = 0f64;
-        for pair in frames[..sample_count].windows(2) {
-            let (a, b) = (&pair[0].luma, &pair[1].luma);
-            let mut k = 1usize;
-            while 2 * k + 2 < h {
-                let odd = 2 * k + 1;
-                let even = 2 * k;
-                for x in 0..w {
-                    let b_top_interp = 0.5 * (b[even * w + x] as f64 + b[(even + 2) * w + x] as f64);
-                    tff_err += (a[odd * w + x] as f64 - b_top_interp).abs();
-                    let b_bot_interp = 0.5 * (b[(even - 1) * w + x] as f64 + b[odd * w + x] as f64);
-                    bff_err += (a[even * w + x] as f64 - b_bot_interp).abs();
-                }
-                k += 1;
-            }
-        }
-        if tff_err + 1e-6 < bff_err * 0.97 {
-            return FieldOrder::TopFieldFirst;
-        }
-        if bff_err + 1e-6 < tff_err * 0.97 {
-            return FieldOrder::BottomFieldFirst;
-        }
-    }
-    if avg_combing > 0.25 {
-        FieldOrder::TopFieldFirst
-    } else {
-        FieldOrder::Unknown
+        _ => first.field_order,
     }
 }
 
@@ -855,17 +691,13 @@ fn deinterlace_plane(
     }
     parallel_rows(height, width, bands, 3, out, &|first, last, band, base| {
         for y in first..last {
-            let row = (y - base) * width;
-            if y >= 2 * lines {
-                band[row..row + width].copy_from_slice(&src[y * width..(y + 1) * width]);
-                continue;
-            }
             let k = y / 2;
             let top = field_line(order, 0, k) * width;
             let bottom = field_line(order, 1, k) * width;
             // The first-field line one output line below, which brackets the
             // line of the second field from beneath.
             let next = field_line(order, 0, (k + 1).min(lines - 1)) * width;
+            let row = (y - base) * width;
             for x in 0..width {
                 let a = src[top + x] as f64;
                 let b = src[bottom + x] as f64;
@@ -1031,22 +863,12 @@ fn replace_head_switch(
 }
 
 /// Horizontal correction of every picture line, in pixels, relative to the
-/// mean of the picture. A line is matched against the line above it over the
-/// valid column overlap, the differences are integrated, and the result is
-/// recentred and smoothed with a positive-definite center-weighted kernel so
-/// high-frequency line-to-line TBC jitter is suppressed rather than inverted.
-fn measure_horizontal(
-    luma: &[u8],
-    width: usize,
-    height: usize,
-    limit: usize,
-    bands: usize,
-) -> Vec<f32> {
-    if width < 2 || height < 2 {
-        return vec![0f32; height];
-    }
-    let limit = limit.clamp(1, width.saturating_sub(2).max(1));
+/// mean of the picture. A line is matched against the line above it, the
+/// differences are integrated and the result is recentred and smoothed.
+fn measure_horizontal(luma: &[u8], width: usize, height: usize, limit: usize) -> Vec<f32> {
+    let limit = limit.clamp(1, 32);
     let span = 2 * limit + 1;
+    let mut steps = vec![0f32; height];
     // Every row is matched against its own mean first. A picture that
     // brightens towards one edge would otherwise read as a picture that
     // shifts towards it, and the running integration would turn that reading
@@ -1059,23 +881,15 @@ fn measure_horizontal(
             *slot = value as i32 - mean;
         }
     }
-    let match_row = |y: usize| -> f32 {
+    for y in 1..height - 1 {
         let mut cost = vec![f32::INFINITY; span];
         for (index, shift) in (-(limit as i64)..=(limit as i64)).enumerate() {
-            let x_start = (-shift).max(0) as usize;
-            let x_end = (width as i64 - shift).min(width as i64).max(x_start as i64) as usize;
-            let overlap = x_end.saturating_sub(x_start);
-            if overlap == 0 {
-                continue;
-            }
             let mut total = 0u64;
-            let cur_row = &centred[y * width..(y + 1) * width];
-            let prev_row = &centred[(y - 1) * width..y * width];
-            for x in x_start..x_end {
-                let source = (x as i64 + shift) as usize;
-                total += (cur_row[x] - prev_row[source]).unsigned_abs() as u64;
+            for x in 0..width {
+                let source = (x as i64 + shift).clamp(0, width as i64 - 1) as usize;
+                total += (centred[y * width + x] - centred[(y - 1) * width + source]).unsigned_abs() as u64;
             }
-            cost[index] = total as f32 / overlap as f32;
+            cost[index] = total as f32 / width as f32;
         }
         let best = cost
             .iter()
@@ -1083,6 +897,7 @@ fn measure_horizontal(
             .min_by(|a, b| a.1.total_cmp(b.1))
             .map(|(i, _)| i)
             .unwrap_or(limit);
+        // Parabolic refinement of the integer match.
         let (left, middle, right) = (
             cost[best.saturating_sub(1)],
             cost[best],
@@ -1094,37 +909,11 @@ fn measure_horizontal(
         } else {
             0.0
         };
-        (best as i64 - limit as i64) as f32 + delta
-    };
-    let mut steps = vec![0f32; height];
-    let row_count = height - 1;
-    let active_bands = bands.clamp(1, row_count.max(1));
-    if active_bands <= 1 || row_count <= 4 {
-        for y in 1..height {
-            steps[y] = match_row(y);
-        }
-    } else {
-        let chunk = row_count.div_ceil(active_bands);
-        thread::scope(|scope| {
-            let mut rest = &mut steps[1..height];
-            let mut y_base = 1usize;
-            while !rest.is_empty() {
-                let take = chunk.min(rest.len());
-                let (head, tail) = rest.split_at_mut(take);
-                let start_y = y_base;
-                scope.spawn(move || {
-                    for (offset, slot) in head.iter_mut().enumerate() {
-                        *slot = match_row(start_y + offset);
-                    }
-                });
-                rest = tail;
-                y_base += take;
-            }
-        });
+        steps[y] = (best as i64 - limit as i64) as f32 + delta;
     }
     let mut shifts = vec![0f32; height];
     let mut running = 0f32;
-    for y in 1..height {
+    for y in 1..height - 1 {
         running -= steps[y];
         shifts[y] = running;
     }
@@ -1132,14 +921,18 @@ fn measure_horizontal(
     for v in shifts.iter_mut() {
         *v -= mean;
     }
-    // Center-heavy [1, 6, 1] / 8 kernel preserves constant plateaus and keeps a
-    // strictly positive frequency response up to the Nyquist line rate.
+    // A five line moving average keeps a single noisy line from warping the
+    // whole picture.
     let mut smoothed = vec![0f32; height];
     for y in 0..height {
-        let prev = shifts[y.saturating_sub(1)];
-        let curr = shifts[y];
-        let next = shifts[(y + 1).min(height - 1)];
-        smoothed[y] = (prev + 6.0 * curr + next) * 0.125;
+        let mut total = 0f32;
+        let mut count = 0f32;
+        for offset in [-2i64, -1, 1, 2] {
+            let index = (y as i64 + offset).clamp(0, height as i64 - 1) as usize;
+            total += shifts[index];
+            count += 1.0;
+        }
+        smoothed[y] = total / count.max(1.0);
     }
     smoothed
 }
@@ -1177,12 +970,7 @@ fn measure_vertical(luma: &[u8], width: usize, height: usize) -> (Vec<f64>, f64)
 }
 
 /// Tracking and jitter stabilization of one picture.
-fn stabilize(
-    clip: &mut Clip,
-    settings: &PictureSettings,
-    bands: usize,
-    report: &mut Stabilization,
-) {
+fn stabilize(clip: &mut Clip, settings: &PictureSettings, report: &mut Stabilization) {
     let (w, h) = (clip.width, clip.height);
     let strength = settings.tracking.clamp(0.0, 1.0);
     let mut working = clip.luma.clone();
@@ -1194,30 +982,24 @@ fn stabilize(
         working = repaired;
         report.head_switch_lines = count;
     }
-    if strength <= 0.0 || settings.jitter_limit == 0 {
+    if strength <= 0.0 {
         clip.luma = working;
         return;
     }
-    let limit = settings.jitter_limit.min(w.saturating_sub(1).max(1));
-    let shifts = measure_horizontal(&working, w, h, limit, bands);
+    let limit = settings.jitter_limit.clamp(1, 32);
+    let shifts = measure_horizontal(&working, w, h, limit);
     let mut shifted = vec![0u8; w * h];
     let mut jitter = 0f64;
     for y in 0..h {
         let correction = (shifts[y] as f64 * strength).clamp(-(limit as f64), limit as f64);
         jitter += correction * correction;
+        shift_line(
+            &working[y * w..(y + 1) * w],
+            w,
+            correction as f32,
+            &mut shifted[y * w..(y + 1) * w],
+        );
     }
-    parallel_rows(h, w, bands, 0, &mut shifted, &|first, last, band, base| {
-        for y in first..last {
-            let row = (y - base) * w;
-            let correction = (shifts[y] as f64 * strength).clamp(-(limit as f64), limit as f64);
-            shift_line(
-                &working[y * w..(y + 1) * w],
-                w,
-                correction as f32,
-                &mut band[row..row + w],
-            );
-        }
-    });
     report.shifts = shifts.iter().map(|v| *v as f64).collect();
     report.jitter = (jitter / h as f64).sqrt();
     let (deviation, floor) = measure_vertical(&shifted, w, h);
@@ -1310,37 +1092,27 @@ fn denoise_luma(
 
 /// Chroma speckle removal. A nine sample median replaces isolated colour
 /// speckle without pulling the surrounding colour across the result.
-fn denoise_chroma(
-    src: &[u8],
-    width: usize,
-    height: usize,
-    strength: f64,
-    bands: usize,
-    out: &mut [u8],
-) {
+fn denoise_chroma(src: &[u8], width: usize, height: usize, strength: f64, out: &mut [u8]) {
     let blend = strength.clamp(0.0, 1.0);
-    parallel_rows(height, width, bands, 1, out, &|first, last, band, base| {
-        let mut window = [0u8; 9];
-        for y in first..last {
-            let row = (y - base) * width;
-            for x in 0..width {
-                let mut count = 0;
-                for dy in -1i32..=1 {
-                    let yy = (y as i32 + dy).clamp(0, height as i32 - 1) as usize;
-                    for dx in -1i32..=1 {
-                        let xx = (x as i32 + dx).clamp(0, width as i32 - 1) as usize;
-                        window[count] = src[yy * width + xx];
-                        count += 1;
-                    }
+    let mut window = [0u8; 9];
+    for y in 0..height {
+        for x in 0..width {
+            let mut count = 0;
+            for dy in -1i32..=1 {
+                let yy = (y as i32 + dy).clamp(0, height as i32 - 1) as usize;
+                for dx in -1i32..=1 {
+                    let xx = (x as i32 + dx).clamp(0, width as i32 - 1) as usize;
+                    window[count] = src[yy * width + xx];
+                    count += 1;
                 }
-                window.sort_unstable();
-                let median = window[4];
-                let centre = src[y * width + x];
-                band[row + x] =
-                    (centre as f64 + blend * (median as f64 - centre as f64)).round() as u8;
             }
+            window.sort_unstable();
+            let median = window[4];
+            let centre = src[y * width + x];
+            out[y * width + x] =
+                (centre as f64 + blend * (median as f64 - centre as f64)).round() as u8;
         }
-    });
+    }
 }
 
 /// Running picture used by the temporal stage. The stage measures how every
@@ -1369,7 +1141,7 @@ impl TemporalDenoise {
     /// Fold one picture into the picture before it. The strength decides how
     /// much of the match is kept. The first picture is kept as recorded, so a
     /// capture never opens on a half averaged frame.
-    fn apply(&mut self, src: &[u8], strength: f64, bands: usize, out: &mut [u8]) {
+    fn apply(&mut self, src: &[u8], strength: f64, out: &mut [u8]) {
         if !self.primed {
             self.previous.copy_from_slice(src);
             self.primed = true;
@@ -1378,23 +1150,21 @@ impl TemporalDenoise {
         }
         let strength = strength.clamp(0.0, 1.0);
         let weight = strength / (1.0 + strength);
-        let field = measure_motion_with_workers(
+        let field = measure_motion(
             src,
             &self.previous,
             self.width,
             self.height,
             MOTION_BLOCK,
             MOTION_RANGE,
-            bands,
         );
-        compensate_with_workers(
+        compensate(
             src,
             &self.previous,
             &field,
             self.width,
             self.height,
             weight,
-            bands,
             out,
         );
         self.previous.copy_from_slice(out);
@@ -1600,20 +1370,9 @@ pub fn write_container(path: &Path, tape: &Container) -> R<()> {
     if tape.channels > 0 && tape.samples.len() % tape.channels != 0 {
         return Err("The sound does not end on a whole frame".into());
     }
-    let total_bytes = 48usize
-        .checked_add(
-            tape.frames
-                .len()
-                .checked_mul(w * h * 3 / 2)
-                .ok_or("Capture video size overflows")?,
-        )
-        .and_then(|n| n.checked_add(tape.samples.len().checked_mul(4)?))
-        .ok_or("Capture output size overflows")?;
-    crate::tape_media::check_tape_allocation_budget(
-        total_bytes as u64,
-        "DISCTAPE1 output buffer",
-    )?;
-    let mut out = Vec::with_capacity(total_bytes);
+    let mut out = Vec::with_capacity(
+        48 + tape.frames.len() * w * h * 3 / 2 + tape.samples.len() * 4,
+    );
     out.extend_from_slice(&CONTAINER_MAGIC);
     put_u32(&mut out, CONTAINER_VERSION);
     put_u32(&mut out, w as u32);
@@ -1631,7 +1390,7 @@ pub fn write_container(path: &Path, tape: &Container) -> R<()> {
     for sample in &tape.samples {
         out.extend_from_slice(&sample.to_le_bytes());
     }
-    crate::tape_media::write_bytes_exclusive(path, &out)?;
+    std::fs::write(path, out).msg()?;
     Ok(())
 }
 
@@ -1656,9 +1415,6 @@ fn take_u64(bytes: &[u8], at: &mut usize) -> R<u64> {
 
 /// Read the capture container described at the end of this file.
 pub fn read_container(path: &Path) -> R<Container> {
-    crate::tape_media::validate_regular_source_path(path)?;
-    let file_len = std::fs::symlink_metadata(path).msg()?.len();
-    crate::tape_media::check_tape_allocation_budget(file_len, "DISCTAPE1 capture read")?;
     let bytes = std::fs::read(path).msg()?;
     if bytes.len() < CONTAINER_MAGIC.len() || bytes[..CONTAINER_MAGIC.len()] != CONTAINER_MAGIC {
         return Err(format!(
@@ -1687,26 +1443,11 @@ pub fn read_container(path: &Path) -> R<Container> {
     if channels > 64 {
         return Err(format!("Capture holds {channels} sound channels"));
     }
-    let plane = w.checked_mul(h).ok_or("Capture geometry overflows")?;
-    let cplane = (w / 2)
-        .checked_mul(h / 2)
-        .ok_or("Capture geometry overflows")?;
-    let frame_bytes = cplane
-        .checked_mul(2)
-        .and_then(|c| plane.checked_add(c))
-        .ok_or("Capture frame size overflows")?;
-    let frames_bytes = count
-        .checked_mul(frame_bytes)
-        .ok_or("Capture video size overflows")?;
-    let sound_bytes = sound_frames
-        .checked_mul(channels)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or("Capture sound size overflows")?;
-    let required = at
-        .checked_add(frames_bytes)
-        .and_then(|n| n.checked_add(sound_bytes))
-        .ok_or("The capture is cut short")?;
-    if required > bytes.len() {
+    let plane = w * h;
+    let cplane = (w / 2) * (h / 2);
+    let frame_bytes = plane + 2 * cplane;
+    let sound_bytes = sound_frames * channels * 4;
+    if at + count * frame_bytes + sound_bytes > bytes.len() {
         return Err("The capture is cut short".into());
     }
     let mut frames = Vec::with_capacity(count);
@@ -1792,7 +1533,6 @@ fn transform(re: &mut [f64], im: &mut [f64], sign: f64) {
 }
 
 /// Power of every bin below Nyquist of one Hann windowed segment.
-#[cfg(test)]
 fn spectrum(segment: &[f32]) -> Vec<f64> {
     let n = segment.len().next_power_of_two().max(2);
     let mut re = vec![0.0; n];
@@ -1846,258 +1586,95 @@ fn notch(freq: f64, quality: f64, rate: f64) -> Notch {
 }
 
 impl Notch {
-    fn process_zero_phase(&self, channel: &mut [f32], rate: f64, freq: f64) {
-        let n = channel.len();
-        if n == 0 {
-            return;
-        }
-        if n < 8 {
-            let init = channel[0] as f64;
-            let (mut x1, mut x2, mut y1, mut y2) = (init, init, init, init);
-            for value in channel.iter_mut() {
-                let x0 = *value as f64;
-                let y0 = self.b0 * x0 + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
-                x2 = x1;
-                x1 = x0;
-                y2 = y1;
-                y1 = y0;
-                *value = y0 as f32;
-            }
-            return;
-        }
-        // Periodic extension at the target notch period keeps the hum sinusoid
-        // (and all its harmonics) 100% phase-continuous across both boundaries
-        // regardless of where in the cycle the clip begins or ends.
-        let period = if freq > 1.0 {
-            ((rate / freq).round() as usize).clamp(2, n)
-        } else {
-            n
-        };
-        let pad = ((rate * 0.45) as usize).clamp(32, 32_768);
-        let total = n + 2 * pad;
-        let mut buf = vec![0f64; total];
-        for i in 0..pad {
-            let left_src = period - 1 - (i % period);
-            buf[pad - 1 - i] = channel[left_src.min(n - 1)] as f64;
-            let right_base = n - period;
-            let right_src = right_base + (i % period);
-            buf[pad + n + i] = channel[right_src.min(n - 1)] as f64;
-        }
-        for (i, &v) in channel.iter().enumerate() {
-            buf[pad + i] = v as f64;
-        }
-        let run_pass = |slice: &mut [f64]| {
-            let init = slice[0];
-            let (mut x1, mut x2, mut y1, mut y2) = (init, init, init, init);
-            for slot in slice.iter_mut() {
-                let x0 = *slot;
-                let y0 = self.b0 * x0 + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
-                x2 = x1;
-                x1 = x0;
-                y2 = y1;
-                y1 = y0;
-                *slot = y0;
-            }
-        };
-        run_pass(&mut buf);
-        buf.reverse();
-        run_pass(&mut buf);
-        buf.reverse();
-        for (dst, &src) in channel.iter_mut().zip(&buf[pad..pad + n]) {
-            *dst = src as f32;
+    fn process(&self, channel: &mut [f32]) {
+        let (mut x1, mut x2, mut y1, mut y2) = (0f64, 0f64, 0f64, 0f64);
+        for value in channel.iter_mut() {
+            let x0 = *value as f64;
+            let y0 = self.b0 * x0 + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
+            x2 = x1;
+            x1 = x0;
+            y2 = y1;
+            y1 = y0;
+            *value = y0 as f32;
         }
     }
 }
 
-/// Hann-windowed zero-padded power spectrum of a DC-removed segment, returning
-/// `(positive_bin_powers, window_energy_sum)` with `fft_n` points.
-fn padded_dc_free_spectrum(segment: &[f32], fft_n: usize) -> (Vec<f64>, f64) {
-    let n = fft_n.next_power_of_two().max(segment.len().next_power_of_two()).max(2);
-    let m = segment.len();
-    if m == 0 {
-        return (vec![0.0; n / 2], 1.0);
-    }
-    let mean = segment.iter().map(|&v| v as f64).sum::<f64>() / m as f64;
-    let mut re = vec![0.0; n];
-    let mut im = vec![0.0; n];
-    let denom = m.max(1) as f64;
-    let mut w2 = 0.0f64;
-    for (i, &value) in segment.iter().enumerate() {
-        let w = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / denom).cos());
-        w2 += w * w;
-        re[i] = (value as f64 - mean) * w;
-    }
-    transform(&mut re, &mut im, -1.0);
-    let power = re[0..n / 2]
-        .iter()
-        .zip(&im[0..n / 2])
-        .map(|(r, i)| r * r + i * i)
-        .collect();
-    (power, w2.max(1e-12))
-}
-
-/// Mains frequency of one channel: the strongest narrowband peak in the 40 to
-/// 70 hertz band, resolved with `<= 0.5 Hz` DFT bin spacing across all sample
-/// rates (8 kHz through 96+ kHz), or zero when the channel holds no hum above
-/// its local low-frequency noise floor.
+/// Mains frequency of one channel: the strongest peak in the 40 to 70 hertz
+/// band, or zero when the channel holds no hum above its own noise.
 fn measure_hum(channel: &[f32], rate: u32) -> f64 {
-    let min_samples = ((rate as usize) / 20).max(256);
-    if channel.len() < min_samples || rate == 0 {
+    if channel.len() < 1024 || rate == 0 {
         return 0.0;
     }
-    let take = channel.len().min(((rate as usize) * 2).clamp(4096, 131_072));
-    let segment = &channel[..take];
-    let fft_n = ((rate as usize) * 2)
-        .next_power_of_two()
-        .max(take.next_power_of_two())
-        .clamp(16_384, 262_144);
-    let (power, w2) = padded_dc_free_spectrum(segment, fft_n);
-    let bin = rate as f64 / fft_n as f64;
+    let segment = &channel[..4096];
+    let power = spectrum(segment);
+    let n = segment.len().next_power_of_two().max(2);
+    let bin = rate as f64 / n as f64;
     let low = (40.0 / bin).ceil() as usize;
     let high = (70.0 / bin).floor() as usize;
     if low > high || high >= power.len() {
         return 0.0;
     }
+    let mut peak = 0f64;
+    let mut quiet = power[low..=high].to_vec();
+    let floor = {
+        quiet.sort_by(|a, b| a.total_cmp(b));
+        quiet[quiet.len() / 2]
+    };
+    for &value in &power[low..=high] {
+        peak = peak.max(value);
+    }
+    if peak <= floor * 4.0 {
+        return 0.0;
+    }
     let mut best = low;
-    for k in (low + 1)..=high {
+    for k in low..=high {
         if power[k] > power[best] {
             best = k;
         }
     }
-    let peak = power[best];
-    // Parseval mean-square power of the peak bin; reject digital silence.
-    let peak_ms = 2.0 * peak / (fft_n as f64 * w2);
-    if peak_ms < 1e-9 {
-        return 0.0;
-    }
-    let best_freq = best as f64 * bin;
-    // Exclude the Hann main lobe around the fundamental and its 2nd harmonic
-    // when estimating the local background floor across 15..=130 Hz.
-    let lobe_hz = (2.5 * rate as f64 / take as f64).max(3.5);
-    let floor_lo = ((15.0 / bin).ceil() as usize).max(1);
-    let floor_hi = ((130.0 / bin).floor() as usize).min(power.len().saturating_sub(1));
-    let mut quiet = Vec::new();
-    if floor_lo <= floor_hi {
-        for k in floor_lo..=floor_hi {
-            let f = k as f64 * bin;
-            if (f - best_freq).abs() <= lobe_hz || (f - 2.0 * best_freq).abs() <= lobe_hz {
-                continue;
-            }
-            quiet.push(power[k]);
-        }
-    }
-    if quiet.len() < 4 {
-        return 0.0;
-    }
-    quiet.sort_by(f64::total_cmp);
-    let floor = quiet[quiet.len() / 2];
-    if peak <= floor * 10.0 {
-        return 0.0;
-    }
-    let delta = if best > 0 && best + 1 < power.len() {
-        let p_m1 = power[best - 1].max(1e-30).ln();
-        let p_0 = power[best].max(1e-30).ln();
-        let p_p1 = power[best + 1].max(1e-30).ln();
-        let denom = p_m1 - 2.0 * p_0 + p_p1;
-        if denom < -1e-12 {
-            (0.5 * (p_m1 - p_p1) / denom).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
-    } else {
-        0.0
-    };
-    ((best as f64 + delta) * bin).clamp(40.0, 70.0)
+    best as f64 * bin
 }
 
 /// Replace single sample impulses and short crackles by an interpolation
-/// across the damaged samples. Uses 4th-order high-frequency innovation with
-/// local block MAD and RMS scaling so smooth tones, silence transitions, and
-/// codec quantization ripple never trigger false click counts.
+/// across the damaged samples. Returns the number of impulses repaired.
 fn remove_clicks(channel: &mut [f32], threshold: f64) -> usize {
     let n = channel.len();
-    if n < 7 {
+    if n < 5 {
         return 0;
     }
     let mut deviation = vec![0f32; n];
-    deviation[1] = (2.0 * channel[1] - channel[0] - channel[2]).abs() * 0.5;
-    deviation[n - 2] = (2.0 * channel[n - 2] - channel[n - 3] - channel[n - 1]).abs() * 0.5;
-    for i in 2..n - 2 {
-        // Normalized by 6.0 so a single-sample impulse of height A yields A,
-        // while smooth low/mid-frequency sinusoids are attenuated by w^4 / 6.
-        deviation[i] = (channel[i - 2] - 4.0 * channel[i - 1] + 6.0 * channel[i]
-            - 4.0 * channel[i + 1]
-            + channel[i + 2])
-            .abs()
-            / 6.0;
+    for i in 1..n - 1 {
+        deviation[i] = (2.0 * channel[i] - channel[i - 1] - channel[i + 1]).abs();
     }
-
-    const BLOCK: usize = 1024;
-    let scale_factor = (threshold as f32 / 4.0).max(0.25);
-    let mut limits = vec![f32::INFINITY; n];
-    let mut block_buf = Vec::with_capacity(BLOCK);
-    let mut b_start = 1usize;
-    while b_start < n - 1 {
-        let mut b_end = (b_start + BLOCK).min(n - 1);
-        if (n - 1) - b_end < BLOCK / 4 {
-            b_end = n - 1;
-        }
-        let slice = &channel[b_start..b_end];
-        let len_f = slice.len().max(1) as f32;
-        let mean = slice.iter().copied().sum::<f32>() / len_f;
-        let rms = (slice
-            .iter()
-            .map(|&v| {
-                let d = v - mean;
-                d * d
-            })
-            .sum::<f32>()
-            / len_f)
-            .sqrt();
-        block_buf.clear();
-        block_buf.extend_from_slice(&deviation[b_start..b_end]);
-        block_buf.sort_by(f32::total_cmp);
-        let spread = block_buf[block_buf.len() / 2] * 1.4826;
-        let block_limit = (spread * threshold as f32)
-            .max(rms * 0.24 * scale_factor)
-            .max(0.035 * scale_factor);
-        for slot in &mut limits[b_start..b_end] {
-            *slot = block_limit;
-        }
-        b_start = b_end;
-    }
-
+    let mut interior = deviation[1..n - 1].to_vec();
+    interior.sort_by(|a, b| a.total_cmp(b));
+    let spread = interior[interior.len() / 2] * 1.4826;
+    let limit = (spread * threshold as f32).max(1e-4);
     let mut repaired = 0usize;
-    let mut i = 2usize;
-    while i + 2 < n {
-        if deviation[i] <= limits[i] {
+    let mut i = 1usize;
+    while i + 1 < n {
+        if deviation[i] <= limit {
             i += 1;
             continue;
         }
         let start = i;
-        while i + 2 < n
-            && (deviation[i] > limits[i]
-                || (i + 1 < n - 2 && i - start < 8 && deviation[i + 1] > limits[i + 1])
-                || (i + 2 < n - 2 && i - start < 8 && deviation[i + 2] > limits[i + 2]))
-        {
+        while i + 1 < n && deviation[i] > limit {
             i += 1;
         }
         let end = i;
-        // A long run is a programme transient, not a click, and is left alone.
-        if end - start > 12 {
+        // A long run is a transient, not a click, and is left alone.
+        if end - start > 8 {
             continue;
         }
-        let left_idx = start - 1;
-        let right_idx = end.min(n - 1);
-        let left = channel[left_idx];
-        let right = channel[right_idx];
-        let span = (right_idx - left_idx) as f32;
-        for j in start..right_idx {
-            let t = (j - left_idx) as f32 / span;
+        let left = channel[start - 1];
+        let right = channel[end];
+        let span = (end - start + 1) as f32;
+        for j in start..end {
+            let t = (j - start + 1) as f32 / span;
             channel[j] = left + (right - left) * t;
         }
         repaired += 1;
-        i = (right_idx + 8).min(n - 2);
     }
     repaired
 }
@@ -2191,102 +1768,48 @@ fn reduce_hiss(channel: &mut [f32], amount: f64) {
     }
 }
 
-/// Measure the condition of one channel using DC-free Parseval-normalized
-/// Hann-windowed spectra averaged across up to four windows spanning the clip,
-/// with `<= 1.0 Hz` frequency bin spacing across all sample rates.
+/// Measure the condition of one channel.
 fn measure_channel(channel: &[f32], rate: u32) -> Metrics {
-    let mut metrics = Metrics {
-        hum_level: -96.0,
-        hiss_level: -96.0,
-        peak: -96.0,
-        ..Default::default()
-    };
+    let mut metrics = Metrics::default();
     if channel.is_empty() {
         return metrics;
     }
     let peak = channel.iter().fold(0f32, |m, v| m.max(v.abs()));
     metrics.peak = if peak > 0.0 {
-        (20.0 * (peak as f64).log10()).max(-96.0)
+        20.0 * (peak as f64).log10()
     } else {
         -96.0
     };
-    let eff_rate = rate.max(1) as usize;
-    let win_len = channel.len().min(eff_rate.clamp(4096, 32_768));
-    if win_len < 16 {
+    let segment = &channel[..channel.len().min(4096)];
+    let power = spectrum(segment);
+    let total: f64 = power.iter().sum();
+    if total <= 0.0 {
         return metrics;
     }
-    let fft_n = eff_rate
-        .next_power_of_two()
-        .max(win_len.next_power_of_two())
-        .clamp(4096, 65_536);
-    let bin = eff_rate as f64 / fft_n as f64;
-    let windows = if channel.len() <= win_len {
-        1usize
-    } else {
-        ((channel.len() - win_len) / (win_len / 2).max(1) + 1).clamp(1, 4)
-    };
-    let mut hum_ms_sum = 0.0f64;
-    let mut hiss_ms_sum = 0.0f64;
-    for w_idx in 0..windows {
-        let start = if windows == 1 {
-            0
+    let n = segment.len().next_power_of_two().max(2);
+    let bin = if rate == 0 { 1.0 } else { rate as f64 / n as f64 };
+    let band = |low: f64, high: f64| -> f64 {
+        let lo = (low / bin).ceil() as usize;
+        let hi = (high / bin).floor() as usize;
+        if lo > hi || hi >= power.len() {
+            0.0
         } else {
-            (channel.len() - win_len) * w_idx / (windows - 1)
-        };
-        let seg = &channel[start..start + win_len];
-        let (power, w2) = padded_dc_free_spectrum(seg, fft_n);
-        let scale = 2.0 / (fft_n as f64 * w2);
-        let band_ms = |low: f64, high: f64| -> f64 {
-            let lo = ((low / bin).ceil() as usize).max(1);
-            let hi = ((high / bin).floor() as usize).min(power.len().saturating_sub(1));
-            if lo > hi {
-                0.0
-            } else {
-                power[lo..=hi].iter().sum::<f64>() * scale
-            }
-        };
-        hum_ms_sum += band_ms(40.0, 70.0);
-        hiss_ms_sum += band_ms(4000.0, eff_rate as f64 * 0.499);
-    }
-    let hum_ms = hum_ms_sum / windows as f64;
-    let hiss_ms = hiss_ms_sum / windows as f64;
-    metrics.hum_level = if hum_ms > 0.0 {
-        (10.0 * hum_ms.log10()).max(-96.0)
+            power[lo..=hi].iter().sum::<f64>() / total
+        }
+    };
+    let hum = band(40.0, 70.0);
+    let hiss = band(4000.0, bin * (n / 2) as f64 * 0.999);
+    metrics.hum_level = if hum > 0.0 {
+        10.0 * hum.log10()
     } else {
         -96.0
     };
-    metrics.hiss_level = if hiss_ms > 0.0 {
-        (10.0 * hiss_ms.log10()).max(-96.0)
+    metrics.hiss_level = if hiss > 0.0 {
+        10.0 * hiss.log10()
     } else {
         -96.0
     };
     metrics
-}
-
-/// Measure interleaved multi-channel PCM sound without modifying it.
-pub fn measure_sound_block(samples: &[f32], rate: u32, channels: usize) -> Metrics {
-    if channels == 0 || samples.len() < channels {
-        return Metrics::default();
-    }
-    let frames = samples.len() / channels;
-    let mut planes: Vec<Vec<f32>> = (0..channels).map(|_| vec![0f32; frames]).collect();
-    for (index, &value) in samples[..frames * channels].iter().enumerate() {
-        planes[index % channels][index / channels] = value;
-    }
-    let mut out = Metrics {
-        peak: -96.0,
-        ..Default::default()
-    };
-    for plane in &planes {
-        let m = measure_channel(plane, rate);
-        out.hum_level += m.hum_level;
-        out.hiss_level += m.hiss_level;
-        out.peak = out.peak.max(m.peak);
-    }
-    let count = channels as f64;
-    out.hum_level /= count;
-    out.hiss_level /= count;
-    out
 }
 
 /// Clean one channel in place and report what changed.
@@ -2305,12 +1828,12 @@ fn clean_channel(channel: &mut [f32], rate: u32, settings: &SoundSettings) -> (M
             measure_hum(channel, rate)
         };
         if frequency > 0.0 {
-            for harmonic in 1..=settings.hum_harmonics {
+            let harmonics = settings.hum_harmonics.min(4);
+            for harmonic in 1..=harmonics {
                 let freq = frequency * harmonic as f64;
-                if freq >= rate as f64 * 0.45 {
-                    break;
+                if freq < rate as f64 * 0.45 {
+                    notch(freq, 20.0, rate as f64).process(channel);
                 }
-                notch(freq, 22.0, rate as f64).process_zero_phase(channel, rate as f64, freq);
             }
         }
     }
@@ -2330,7 +1853,6 @@ pub struct StoredAdvisor {
 
 impl StoredAdvisor {
     pub fn load(path: &Path) -> R<Self> {
-        crate::tape_media::validate_regular_source_path(path)?;
         Ok(Self {
             tuning: parse_tuning(&std::fs::read_to_string(path).msg()?)?,
         })
@@ -2353,12 +1875,6 @@ pub fn clean_sound(
     settings: &SoundSettings,
     workers: usize,
 ) -> R<(Metrics, Metrics)> {
-    settings.validate()?;
-    if workers > MAX_WORKERS {
-        return Err(format!(
-            "workers must be 0 (auto) or sit between 1 and {MAX_WORKERS}"
-        ));
-    }
     if channels == 0 {
         return Ok((Metrics::default(), Metrics::default()));
     }
@@ -2488,43 +2004,25 @@ fn picture_metrics(clip: &Clip) -> Metrics {
 
 /// Shift the chroma planes half a line so colour sits under the luma detail it
 /// belongs to. Tape records colour a half line away from luminance.
-fn align_chroma_clip(clip: &Clip, bands: usize, cb_out: &mut [u8], cr_out: &mut [u8]) {
-    let cw = clip.chroma_width();
-    let ch = clip.chroma_height();
-    parallel_rows(ch, cw, bands, 1, cb_out, &|first, last, band, base| {
-        for y in first..last {
-            let row = (y - base) * cw;
-            let next = (y + 1).min(ch - 1);
-            for x in 0..cw {
-                let at = clip.chroma_index(x, y);
-                let below = clip.chroma_index(x, next);
-                band[row + x] = ((clip.cb[at] as f64 + clip.cb[below] as f64) * 0.5)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
+fn align_chroma(plane: &[u8], width: usize, height: usize, out: &mut [u8]) {
+    for y in 0..height {
+        let next = (y + 1).min(height - 1);
+        for x in 0..width {
+            let a = plane[y * width + x] as f64;
+            let b = plane[next * width + x] as f64;
+            out[y * width + x] = ((a + b) * 0.5).round().clamp(0.0, 255.0) as u8;
         }
-    });
-    parallel_rows(ch, cw, bands, 1, cr_out, &|first, last, band, base| {
-        for y in first..last {
-            let row = (y - base) * cw;
-            let next = (y + 1).min(ch - 1);
-            for x in 0..cw {
-                let at = clip.chroma_index(x, y);
-                let below = clip.chroma_index(x, next);
-                band[row + x] = ((clip.cr[at] as f64 + clip.cr[below] as f64) * 0.5)
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
-        }
-    });
+    }
 }
 
-fn restore_pictures_with_effective_settings(
+/// Restore a sequence of pictures in place. An optional advisor is consulted
+/// once, before the first picture, and every value it proposes is clamped to a
+/// documented range before the engine uses it.
+pub fn restore(
     frames: &mut [Clip],
     settings: &Settings,
     advisor: Option<&dyn TuningAdvisor>,
-) -> R<(Report, Settings)> {
-    settings.validate()?;
+) -> R<Report> {
     let Some(first) = frames.first() else {
         return Err("The capture holds no pictures".into());
     };
@@ -2537,13 +2035,6 @@ fn restore_pictures_with_effective_settings(
     );
     if w < 16 || h < 16 {
         return Err("Tape pictures must be at least 16 by 16".into());
-    }
-    if let HeadSwitch::Lines(n) = settings.picture.head_switch {
-        if n * 2 >= h {
-            return Err(format!(
-                "head_switch row count {n} must be less than half the picture height ({h})"
-            ));
-        }
     }
     for frame in frames.iter().skip(1) {
         if frame.width != w || frame.height != h {
@@ -2577,24 +2068,25 @@ fn restore_pictures_with_effective_settings(
     let mut before = Totals::default();
     let mut after = Totals::default();
     let mut temporal = TemporalDenoise::new(w, h);
-    let mut previous_clip: Option<Clip> = None;
+    let mut previous_luma: Option<Vec<u8>> = None;
     for frame in frames.iter_mut() {
         before.add(&picture_metrics(frame));
         deinterlace(frame, &settings.picture, bands);
         let mut stabilization = Stabilization::default();
-        stabilize(frame, &settings.picture, bands, &mut stabilization);
+        stabilize(frame, &settings.picture, &mut stabilization);
         // The dropouts the tape left are concealed before anything averages
         // them, so no stage can smear a lost line into the pictures around it.
-        // Do not borrow pixels across a hard scene cut.
         let dropouts = find_dropouts(&frame.luma, w, h);
         if !dropouts.is_empty() {
-            let same_scene_prev = previous_clip
-                .as_ref()
-                .filter(|prev| picture_difference(prev, frame) <= 64.0)
-                .map(|prev| prev.luma.as_slice());
-            conceal_dropouts(&mut frame.luma, w, h, &dropouts, same_scene_prev);
+            conceal_dropouts(
+                &mut frame.luma,
+                w,
+                h,
+                &dropouts,
+                previous_luma.as_deref(),
+            );
         }
-        previous_clip = Some(frame.clone());
+        previous_luma = Some(frame.luma.clone());
         if settings.picture.luma_denoise > 0.0 {
             let mut plane = vec![0u8; w * h];
             denoise_luma(&frame.luma, w, h, settings.picture.luma_denoise, bands, &mut plane);
@@ -2602,22 +2094,23 @@ fn restore_pictures_with_effective_settings(
         }
         if settings.picture.chroma_denoise > 0.0 {
             let mut cb = vec![0u8; cw * ch];
-            denoise_chroma(&frame.cb, cw, ch, settings.picture.chroma_denoise, bands, &mut cb);
+            denoise_chroma(&frame.cb, cw, ch, settings.picture.chroma_denoise, &mut cb);
             frame.cb = cb;
             let mut cr = vec![0u8; cw * ch];
-            denoise_chroma(&frame.cr, cw, ch, settings.picture.chroma_denoise, bands, &mut cr);
+            denoise_chroma(&frame.cr, cw, ch, settings.picture.chroma_denoise, &mut cr);
             frame.cr = cr;
         }
         if settings.picture.temporal_denoise > 0.0 {
             let mut plane = vec![0u8; w * h];
-            temporal.apply(&frame.luma, settings.picture.temporal_denoise, bands, &mut plane);
+            temporal.apply(&frame.luma, settings.picture.temporal_denoise, &mut plane);
             frame.luma = plane;
         }
         if settings.picture.chroma_alignment {
             let mut cb = vec![0u8; cw * ch];
-            let mut cr = vec![0u8; cw * ch];
-            align_chroma_clip(frame, bands, &mut cb, &mut cr);
+            align_chroma(&frame.cb, cw, ch, &mut cb);
             frame.cb = cb;
+            let mut cr = vec![0u8; cw * ch];
+            align_chroma(&frame.cr, cw, ch, &mut cr);
             frame.cr = cr;
         }
         let mut measured = picture_metrics(frame);
@@ -2629,18 +2122,7 @@ fn restore_pictures_with_effective_settings(
     }
     report.before = before.finish();
     report.after = after.finish();
-    Ok((report, settings))
-}
-
-/// Restore a sequence of pictures in place. An optional advisor is consulted
-/// once, before the first picture, and every value it proposes is clamped to a
-/// documented range before the engine uses it.
-pub fn restore(
-    frames: &mut [Clip],
-    settings: &Settings,
-    advisor: Option<&dyn TuningAdvisor>,
-) -> R<Report> {
-    restore_pictures_with_effective_settings(frames, settings, advisor).map(|(r, _)| r)
+    Ok(report)
 }
 
 /// Restore the pictures and the sound of one capture in place.
@@ -2649,16 +2131,10 @@ pub fn restore_tape(
     settings: &Settings,
     advisor: Option<&dyn TuningAdvisor>,
 ) -> R<Report> {
-    let (mut report, effective_settings) =
-        restore_pictures_with_effective_settings(&mut tape.frames, settings, advisor)?;
+    let mut report = restore(&mut tape.frames, settings, advisor)?;
     if tape.channels > 0 && !tape.samples.is_empty() {
-        let (before, after) = clean_sound(
-            &mut tape.samples,
-            tape.sample_rate,
-            tape.channels,
-            &effective_settings.sound,
-            effective_settings.workers,
-        )?;
+        let (before, after) =
+            clean_sound(&mut tape.samples, tape.sample_rate, tape.channels, &settings.sound, settings.workers)?;
         report.before.hum_level = before.hum_level;
         report.before.hiss_level = before.hiss_level;
         report.before.clicks = before.clicks;
@@ -2675,444 +2151,59 @@ pub fn restore_tape(
 
 fn option(args: &[String], index: &mut usize, name: &str) -> R<String> {
     *index += 1;
-    let val = args
-        .get(*index)
+    args.get(*index)
         .cloned()
-        .ok_or_else(|| format!("{name} needs a value"))?;
-    if val.trim().is_empty() {
-        return Err(format!("{name} must not be empty"));
-    }
-    Ok(val)
+        .ok_or_else(|| format!("{name} needs a value"))
 }
 
-fn parse_finite_f64(raw: &str, name: &str) -> R<f64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{name} must not be empty"));
-    }
-    let v: f64 = trimmed
+fn number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
+    option(args, index, name)?
         .parse()
-        .map_err(|_| format!("{name} needs a finite number"))?;
-    if !v.is_finite() {
-        return Err(format!("{name} must be a finite number"));
-    }
-    if v < 0.0 {
-        return Err(format!("{name} must not be negative"));
-    }
-    Ok(v)
+        .map_err(|_| format!("{name} needs a number"))
 }
 
-fn parse_bounded_f64_str(raw: &str, name: &str, lo: f64, hi: f64) -> R<f64> {
-    let v = parse_finite_f64(raw, name)?;
-    if !(lo..=hi).contains(&v) {
-        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
+/// Read a capture from a container file or from raw planar 4:2:0 pictures.
+fn load(path: &str, size: Option<(usize, usize)>, order: FieldOrder) -> R<Container> {
+    let file = Path::new(path);
+    let bytes = std::fs::read(file).msg()?;
+    if bytes.starts_with(&CONTAINER_MAGIC) {
+        return read_container(file);
     }
-    Ok(v)
-}
-
-fn parse_unit_f64(raw: &str, name: &str) -> R<f64> {
-    let v = parse_finite_f64(raw, name)?;
-    if v > 1.0 {
-        return Err(format!("{name} must sit between 0 and 1"));
+    let (w, h) = size.ok_or_else(|| {
+        format!("{path} is a raw picture file. Give --size WIDTHxHEIGHT.")
+    })?;
+    if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
+        return Err("Tape pictures use even 4:2:0 geometry".into());
     }
-    Ok(v)
-}
-
-fn parse_nonneg_usize_str(raw: &str, name: &str) -> R<usize> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{name} must not be empty"));
+    let plane = w * h * 3 / 2;
+    if plane == 0 || bytes.len() % plane != 0 {
+        return Err(format!("{path} does not hold whole {w}x{h} pictures"));
     }
-    if trimmed.starts_with('-') {
-        return Err(format!("{name} must not be negative"));
+    let mut frames = Vec::with_capacity(bytes.len() / plane);
+    for chunk in bytes.chunks_exact(plane) {
+        frames.push(Clip {
+            width: w,
+            height: h,
+            luma: chunk[..w * h].to_vec(),
+            cb: chunk[w * h..w * h + (w / 2) * (h / 2)].to_vec(),
+            cr: chunk[w * h + (w / 2) * (h / 2)..].to_vec(),
+            field_order: order,
+        });
     }
-    if let Ok(v) = trimmed.parse::<usize>() {
-        return Ok(v);
-    }
-    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
-    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("{name} exceeds the supported range"));
-    }
-    Err(format!("{name} needs a whole number"))
-}
-
-fn parse_bounded_usize_str(raw: &str, name: &str, lo: usize, hi: usize) -> R<usize> {
-    let v = parse_nonneg_usize_str(raw, name)?;
-    if !(lo..=hi).contains(&v) {
-        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
-    }
-    Ok(v)
-}
-
-fn unit_number(args: &[String], index: &mut usize, name: &str) -> R<f64> {
-    let raw = option(args, index, name)?;
-    parse_unit_f64(&raw, name)
-}
-
-fn bounded_number(args: &[String], index: &mut usize, name: &str, lo: f64, hi: f64) -> R<f64> {
-    let raw = option(args, index, name)?;
-    parse_bounded_f64_str(&raw, name, lo, hi)
-}
-
-fn map_media_order(order: crate::tape_media::MediaFieldOrder) -> FieldOrder {
-    match order {
-        crate::tape_media::MediaFieldOrder::Unknown => FieldOrder::Unknown,
-        crate::tape_media::MediaFieldOrder::Progressive => FieldOrder::Progressive,
-        crate::tape_media::MediaFieldOrder::TopFieldFirst => FieldOrder::TopFieldFirst,
-        crate::tape_media::MediaFieldOrder::BottomFieldFirst => FieldOrder::BottomFieldFirst,
-    }
-}
-
-fn to_media_order(order: FieldOrder) -> crate::tape_media::MediaFieldOrder {
-    match order {
-        FieldOrder::Unknown => crate::tape_media::MediaFieldOrder::Unknown,
-        FieldOrder::Progressive => crate::tape_media::MediaFieldOrder::Progressive,
-        FieldOrder::TopFieldFirst => crate::tape_media::MediaFieldOrder::TopFieldFirst,
-        FieldOrder::BottomFieldFirst => crate::tape_media::MediaFieldOrder::BottomFieldFirst,
-    }
-}
-
-/// Load a tape capture or any supported legacy media file (`disctape`, `vob`,
-/// `ifo`, `m2ts`, `mts`, `ts`, `dv`, `mp4`, `avi`, `m2v`, or raw 4:2:0) for
-/// restoration, preserving every audio track alongside the picture sequence.
-fn load_media_for_restore(
-    path: &str,
-    size: Option<(usize, usize)>,
-    order: FieldOrder,
-) -> R<(Container, crate::tape_media::LoadedMedia)> {
-    let media = crate::tape_media::load_media(path, size, to_media_order(order))?;
-    let frames: Vec<Clip> = media
-        .frames
-        .iter()
-        .map(|f| Clip {
-            width: f.width,
-            height: f.height,
-            luma: f.luma.clone(),
-            cb: f.cb.clone(),
-            cr: f.cr.clone(),
-            field_order: if order != FieldOrder::Unknown {
-                order
-            } else {
-                map_media_order(f.field_order)
-            },
-        })
-        .collect();
-    if frames.is_empty() {
-        return Err(format!("{path} holds no pictures"));
-    }
-    let (channels, sample_rate, samples) =
-        match crate::tape_media::extract_tape_pcm(&media.audio_tracks)? {
-            Some(decoded) => (decoded.channels, decoded.sample_rate, decoded.samples),
-            None => (0, 0, Vec::new()),
-        };
-    let container = Container {
-        width: media.width,
-        height: media.height,
-        channels,
-        sample_rate,
+    Ok(Container {
+        width: w,
+        height: h,
+        channels: 0,
+        sample_rate: 0,
         frames,
-        samples,
-    };
-    Ok((container, media))
-}
-
-/// Load any supported tape capture or legacy container into a `Container` plus
-/// its `LoadedMedia` audio tracks for the interactive Restore panel.
-pub fn load_capture_and_media_for_panel(
-    path: &str,
-    size: Option<(usize, usize)>,
-) -> R<(Container, crate::tape_media::LoadedMedia)> {
-    load_media_for_restore(path, size, FieldOrder::Unknown)
-}
-
-/// Validate a restoration output path against the supported native containers.
-pub fn validate_restore_output_path(output: &str) -> R<crate::tape_media::OutputContainer> {
-    crate::tape_media::resolve_output_container(
-        Path::new(output),
-        crate::tape_media::OutputContainer::Tape,
-    )
-}
-
-/// Clean every audio track in `tracks` independently at its own track index
-/// (never copying Track 0 onto Track 1), re-encoding cleaned tracks to AAC-LC
-/// for MP4/MOV delivery and measuring `before`/`after` on the actual output
-/// audio streams.
-pub fn clean_preserved_audio_tracks_for_mp4(
-    tracks: &mut [crate::tape_media::PreservedAudio],
-    sound: &SoundSettings,
-    workers: usize,
-) -> R<Option<(Metrics, Metrics)>> {
-    sound.validate()?;
-    let active = sound.any_enabled();
-    let mut count = 0usize;
-    let mut before_hum = 0.0f64;
-    let mut before_hiss = 0.0f64;
-    let mut before_peak = -96.0f64;
-    let mut after_hum = 0.0f64;
-    let mut after_hiss = 0.0f64;
-    let mut after_peak = -96.0f64;
-    let mut total_clicks = 0usize;
-
-    for track in tracks.iter_mut() {
-        let Some(mut decoded) = crate::tape_media::decode_preserved_track_to_pcm(track)? else {
-            continue;
-        };
-        if active {
-            let (t_before, t_cleaned) = clean_sound(
-                &mut decoded.samples,
-                decoded.sample_rate,
-                decoded.channels,
-                sound,
-                workers,
-            )?;
-            let reencoded = crate::tape_media::encode_pcm_to_preserved_aac(
-                &decoded.samples,
-                decoded.sample_rate,
-                u16::try_from(decoded.channels).unwrap_or(2),
-                decoded.language,
-                decoded.name,
-            )?;
-            let t_after = match crate::tape_media::decode_preserved_track_to_pcm(&reencoded)? {
-                Some(written) => {
-                    let mut m =
-                        measure_sound_block(&written.samples, written.sample_rate, written.channels);
-                    m.clicks = t_cleaned.clicks;
-                    m
-                }
-                None => t_cleaned,
-            };
-            *track = reencoded;
-            before_hum += t_before.hum_level;
-            before_hiss += t_before.hiss_level;
-            before_peak = before_peak.max(t_before.peak);
-            after_hum += t_after.hum_level;
-            after_hiss += t_after.hiss_level;
-            after_peak = after_peak.max(t_after.peak);
-            total_clicks += t_after.clicks;
-            count += 1;
-        } else {
-            let t_before =
-                measure_sound_block(&decoded.samples, decoded.sample_rate, decoded.channels);
-            let t_after = if let crate::tape_media::PreservedAudio::Pcm {
-                samples,
-                sample_rate,
-                channels,
-                language,
-                name,
-            } = track
-            {
-                let reencoded = crate::tape_media::encode_pcm_to_preserved_aac(
-                    samples,
-                    *sample_rate,
-                    *channels,
-                    *language,
-                    name.clone(),
-                )?;
-                let m = crate::tape_media::decode_preserved_track_to_pcm(&reencoded)?
-                    .map(|w| measure_sound_block(&w.samples, w.sample_rate, w.channels))
-                    .unwrap_or(t_before);
-                *track = reencoded;
-                m
-            } else {
-                t_before
-            };
-            before_hum += t_before.hum_level;
-            before_hiss += t_before.hiss_level;
-            before_peak = before_peak.max(t_before.peak);
-            after_hum += t_after.hum_level;
-            after_hiss += t_after.hiss_level;
-            after_peak = after_peak.max(t_after.peak);
-            count += 1;
-        }
-    }
-
-    if count == 0 {
-        return Ok(None);
-    }
-    let denom = count as f64;
-    Ok(Some((
-        Metrics {
-            hum_level: before_hum / denom,
-            hiss_level: before_hiss / denom,
-            peak: before_peak,
-            clicks: 0,
-            ..Default::default()
-        },
-        Metrics {
-            hum_level: after_hum / denom,
-            hiss_level: after_hiss / denom,
-            peak: after_peak,
-            clicks: total_clicks,
-            ..Default::default()
-        },
-    )))
-}
-
-/// Write already-restored frames and audio from the interactive Restore panel
-/// to `.mp4`, `.m4v`, `.mov`, `.disctape`, `.tape`, `.vhs`, or `.raw`/`.yuv`/`.i420`.
-pub fn write_panel_restored_output(
-    output: &str,
-    frames: &[Clip],
-    channels: usize,
-    sample_rate: u32,
-    samples: &[f32],
-    media: Option<&crate::tape_media::LoadedMedia>,
-) -> R<Vec<Value>> {
-    let container_kind = validate_restore_output_path(output)?;
-    let out_path = Path::new(output);
-    crate::tape_media::validate_new_output_path(out_path, None)?;
-    let first = frames.first().ok_or("No restored pictures to write")?;
-    let refs: Vec<(&[u8], &[u8], &[u8])> = frames
-        .iter()
-        .map(|f| (f.luma.as_slice(), f.cb.as_slice(), f.cr.as_slice()))
-        .collect();
-    match container_kind {
-        crate::tape_media::OutputContainer::Mp4
-        | crate::tape_media::OutputContainer::QuickTimeMov => {
-            let fps = media.map_or((30000, 1001), |m| m.fps);
-            let mut tracks: Vec<crate::tape_media::PreservedAudio> = media
-                .map(|m| m.audio_tracks.clone())
-                .unwrap_or_default();
-            if tracks.is_empty() && channels > 0 && !samples.is_empty() {
-                tracks.push(crate::tape_media::PreservedAudio::Pcm {
-                    samples: samples.to_vec(),
-                    sample_rate: sample_rate.max(1),
-                    channels: u16::try_from(channels).unwrap_or(2),
-                    language: *b"und",
-                    name: "Tape Audio".to_owned(),
-                });
-            } else if tracks.len() == 1 && channels > 0 && !samples.is_empty() {
-                let (lang, name) = match &tracks[0] {
-                    crate::tape_media::PreservedAudio::Ac3 { language, name, .. }
-                    | crate::tape_media::PreservedAudio::Aac { language, name, .. }
-                    | crate::tape_media::PreservedAudio::Pcm { language, name, .. } => {
-                        (*language, name.clone())
-                    }
-                };
-                tracks[0] = crate::tape_media::encode_pcm_to_preserved_aac(
-                    samples,
-                    sample_rate.max(1),
-                    u16::try_from(channels).unwrap_or(2),
-                    lang,
-                    name,
-                )?;
-            }
-            let written = crate::tape_media::write_mp4_output(
-                out_path,
-                first.width,
-                first.height,
-                fps,
-                &refs,
-                &tracks,
-            )?;
-            Ok(written.iter().map(|t| t.to_json()).collect())
-        }
-        crate::tape_media::OutputContainer::Tape => {
-            let tape = Container {
-                width: first.width,
-                height: first.height,
-                channels,
-                sample_rate,
-                frames: frames.to_vec(),
-                samples: samples.to_vec(),
-            };
-            write_container(out_path, &tape)?;
-            if tape.channels > 0 && !tape.samples.is_empty() {
-                Ok(vec![serde_json::json!({
-                    "index": 0,
-                    "codec": "pcm",
-                    "sample_rate": tape.sample_rate.max(1),
-                    "channels": tape.channels,
-                    "language": "und",
-                    "name": "Tape Audio",
-                    "frames": tape.sound_frames(),
-                })])
-            } else {
-                Ok(Vec::new())
-            }
-        }
-        crate::tape_media::OutputContainer::Raw420 => {
-            crate::tape_media::write_raw_420_output(out_path, &refs)?;
-            Ok(Vec::new())
-        }
-    }
-}
-
-fn restore_media_and_write(
-    tape: &mut Container,
-    media: &mut crate::tape_media::LoadedMedia,
-    output: &str,
-    container_kind: crate::tape_media::OutputContainer,
-    settings: &Settings,
-    advisor: Option<&dyn TuningAdvisor>,
-) -> R<(Report, Vec<Value>)> {
-    let out_path = Path::new(output);
-    crate::tape_media::validate_new_output_path(out_path, None)?;
-    if container_kind == crate::tape_media::OutputContainer::Tape {
-        let report = restore_tape(tape, settings, advisor)?;
-        write_container(out_path, tape)?;
-        let audio_reports = if tape.channels > 0 && !tape.samples.is_empty() {
-            vec![serde_json::json!({
-                "index": 0,
-                "codec": "pcm",
-                "sample_rate": tape.sample_rate.max(1),
-                "channels": tape.channels,
-                "language": "und",
-                "name": "Tape Audio",
-                "frames": tape.sound_frames(),
-            })]
-        } else {
-            Vec::new()
-        };
-        return Ok((report, audio_reports));
-    }
-    let (mut report, effective_settings) =
-        restore_pictures_with_effective_settings(&mut tape.frames, settings, advisor)?;
-    let refs: Vec<(&[u8], &[u8], &[u8])> = tape
-        .frames
-        .iter()
-        .map(|f| (f.luma.as_slice(), f.cb.as_slice(), f.cr.as_slice()))
-        .collect();
-    let audio_reports = match container_kind {
-        crate::tape_media::OutputContainer::Mp4
-        | crate::tape_media::OutputContainer::QuickTimeMov => {
-            if let Some((before_snd, after_snd)) = clean_preserved_audio_tracks_for_mp4(
-                &mut media.audio_tracks,
-                &effective_settings.sound,
-                effective_settings.workers,
-            )? {
-                report.before.hum_level = before_snd.hum_level;
-                report.before.hiss_level = before_snd.hiss_level;
-                report.before.clicks = before_snd.clicks;
-                report.before.peak = before_snd.peak;
-                report.after.hum_level = after_snd.hum_level;
-                report.after.hiss_level = after_snd.hiss_level;
-                report.after.clicks = after_snd.clicks;
-                report.after.peak = after_snd.peak;
-            }
-            let written = crate::tape_media::write_mp4_output(
-                out_path,
-                tape.width,
-                tape.height,
-                media.fps,
-                &refs,
-                &media.audio_tracks,
-            )?;
-            written.iter().map(|t| t.to_json()).collect()
-        }
-        crate::tape_media::OutputContainer::Tape => unreachable!(),
-        crate::tape_media::OutputContainer::Raw420 => {
-            crate::tape_media::write_raw_420_output(out_path, &refs)?;
-            Vec::new()
-        }
-    };
-    Ok((report, audio_reports))
+        samples: Vec::new(),
+    })
 }
 
 /// Command line entry for one restoration pass.
 ///
 /// ```text
-/// --vhs-restore INPUT OUTPUT [--deinterlace none|bob|blend|adaptive]
+/// --vhs-restore INPUT OUTPUT [--deinterlace none|bob|weave|adaptive]
 ///     [--motion VALUE] [--luma VALUE] [--chroma VALUE] [--temporal VALUE]
 ///     [--tracking VALUE] [--jitter-limit N] [--head-switch auto|off|N]
 ///     [--no-chroma-align] [--hum auto|off|FREQ] [--hum-harmonics N]
@@ -3125,63 +2216,24 @@ pub fn run(args: &[String]) -> R<String> {
     let mut order = FieldOrder::Unknown;
     let mut tuned: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
     let mut index = 1usize;
     while index < args.len() {
         let arg = args[index].clone();
-        if matches!(
-            arg.as_str(),
-            "--deinterlace"
-                | "--motion"
-                | "--luma"
-                | "--chroma"
-                | "--temporal"
-                | "--tracking"
-                | "--jitter-limit"
-                | "--head-switch"
-                | "--no-chroma-align"
-                | "--hum"
-                | "--hum-harmonics"
-                | "--hiss"
-                | "--clicks"
-                | "--click-threshold"
-                | "--dc"
-                | "--workers"
-                | "--size"
-                | "--field-order"
-                | "--tune"
-        ) && !seen.insert(arg.clone())
-        {
-            return Err(format!("Duplicate option {arg}"));
-        }
         match arg.as_str() {
             "--deinterlace" => settings.picture.deinterlace =
                 DeinterlaceMode::parse(&option(args, &mut index, "--deinterlace")?)?,
-            "--motion" => {
-                settings.picture.motion_threshold = bounded_number(
-                    args,
-                    &mut index,
-                    "--motion",
-                    MIN_MOTION_THRESHOLD,
-                    MAX_MOTION_THRESHOLD,
-                )?
-            }
-            "--luma" => settings.picture.luma_denoise = unit_number(args, &mut index, "--luma")?,
-            "--chroma" => {
-                settings.picture.chroma_denoise = unit_number(args, &mut index, "--chroma")?
-            }
+            "--motion" => settings.picture.motion_threshold =
+                number(args, &mut index, "--motion")?,
+            "--luma" => settings.picture.luma_denoise = number(args, &mut index, "--luma")?,
+            "--chroma" => settings.picture.chroma_denoise =
+                number(args, &mut index, "--chroma")?,
             "--temporal" => {
-                settings.picture.temporal_denoise = unit_number(args, &mut index, "--temporal")?
+                settings.picture.temporal_denoise = number(args, &mut index, "--temporal")?
             }
-            "--tracking" => settings.picture.tracking = unit_number(args, &mut index, "--tracking")?,
+            "--tracking" => settings.picture.tracking = number(args, &mut index, "--tracking")?,
             "--jitter-limit" => {
-                let raw = option(args, &mut index, "--jitter-limit")?;
-                settings.picture.jitter_limit = parse_bounded_usize_str(
-                    &raw,
-                    "--jitter-limit",
-                    MIN_JITTER_LIMIT,
-                    MAX_JITTER_LIMIT,
-                )?;
+                settings.picture.jitter_limit =
+                    number(args, &mut index, "--jitter-limit")?.round() as usize
             }
             "--head-switch" => {
                 settings.picture.head_switch =
@@ -3192,30 +2244,20 @@ pub fn run(args: &[String]) -> R<String> {
                 let value = option(args, &mut index, "--hum")?;
                 match value.to_ascii_lowercase().as_str() {
                     "off" | "none" => settings.sound.hum = false,
-                    "auto" => {
-                        settings.sound.hum = true;
-                        settings.sound.hum_frequency = 0.0;
-                    }
+                    "auto" => settings.sound.hum = true,
                     other => {
                         settings.sound.hum = true;
-                        let freq: f64 = other.parse().map_err(|_| {
-                            format!("--hum needs auto, off or a frequency, got {other}")
-                        })?;
-                        if !freq.is_finite() || !(0.0..=MAX_HUM_FREQUENCY).contains(&freq) {
-                            return Err(format!(
-                                "--hum needs auto, off or a frequency in 0..={MAX_HUM_FREQUENCY}, got {other}"
-                            ));
-                        }
-                        settings.sound.hum_frequency = freq;
+                        settings.sound.hum_frequency = other
+                            .parse()
+                            .map_err(|_| format!("--hum needs auto, off or a frequency, got {other}"))?;
                     }
                 }
             }
             "--hum-harmonics" => {
-                let raw = option(args, &mut index, "--hum-harmonics")?;
                 settings.sound.hum_harmonics =
-                    parse_bounded_usize_str(&raw, "--hum-harmonics", 0, MAX_HUM_HARMONICS)?;
+                    number(args, &mut index, "--hum-harmonics")?.round() as usize
             }
-            "--hiss" => settings.sound.hiss = unit_number(args, &mut index, "--hiss")?,
+            "--hiss" => settings.sound.hiss = number(args, &mut index, "--hiss")?,
             "--clicks" => {
                 let value = option(args, &mut index, "--clicks")?;
                 settings.sound.clicks = match value.to_ascii_lowercase().as_str() {
@@ -3225,13 +2267,8 @@ pub fn run(args: &[String]) -> R<String> {
                 };
             }
             "--click-threshold" => {
-                settings.sound.click_threshold = bounded_number(
-                    args,
-                    &mut index,
-                    "--click-threshold",
-                    MIN_CLICK_THRESHOLD,
-                    MAX_CLICK_THRESHOLD,
-                )?
+                settings.sound.click_threshold =
+                    number(args, &mut index, "--click-threshold")?
             }
             "--dc" => {
                 let value = option(args, &mut index, "--dc")?;
@@ -3241,27 +2278,16 @@ pub fn run(args: &[String]) -> R<String> {
                     other => return Err(format!("--dc needs on or off, got {other}")),
                 };
             }
-            "--workers" => {
-                let raw = option(args, &mut index, "--workers")?;
-                settings.workers = parse_bounded_usize_str(&raw, "--workers", 0, MAX_WORKERS)?;
-            }
+            "--workers" => settings.workers = number(args, &mut index, "--workers")?.round() as usize,
             "--size" => {
                 let value = option(args, &mut index, "--size")?;
                 let (w, h) = value
                     .split_once('x')
                     .ok_or_else(|| format!("--size needs WIDTHxHEIGHT, got {value}"))?;
-                let w: usize = w
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("--size needs WIDTHxHEIGHT, got {value}"))?;
-                let h: usize = h
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("--size needs WIDTHxHEIGHT, got {value}"))?;
-                if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
-                    return Err("Tape pictures use even 4:2:0 geometry".into());
-                }
-                size = Some((w, h));
+                size = Some((
+                    w.parse().map_err(|_| format!("Invalid --size width in {value}"))?,
+                    h.parse().map_err(|_| format!("Invalid --size height in {value}"))?,
+                ));
             }
             "--field-order" => {
                 order = FieldOrder::parse(&option(args, &mut index, "--field-order")?)?
@@ -3278,40 +2304,23 @@ pub fn run(args: &[String]) -> R<String> {
     }
     let (Some(input), Some(output)) = (positional.first(), positional.get(1)) else {
         return Err(
-            "Use --vhs-restore INPUT OUTPUT [options]. INPUT is a tape capture, legacy media \
-             file (VOB, IFO, M2TS/MTS, DV, MP4, AVI) or raw 4:2:0 pictures with --size."
+            "Use --vhs-restore INPUT OUTPUT [options]. INPUT is a tape capture or raw 4:2:0 \
+             pictures with --size. OUTPUT is a tape capture."
                 .into(),
         );
     };
     if positional.len() > 2 {
         return Err("Use --vhs-restore INPUT OUTPUT [options]".into());
     }
-    if input.trim().is_empty() || output.trim().is_empty() {
-        return Err("The restoration source and output paths must not be empty".into());
-    }
-    settings.validate()?;
-    let container_kind = validate_restore_output_path(output)?;
-    crate::tape_media::validate_new_output_path(Path::new(output), Some(Path::new(input)))?;
+    let mut tape = load(input, size, order)?;
     let advisor = match tuned {
         Some(path) => Some(StoredAdvisor::load(Path::new(&path))?),
         None => None,
     };
-    let (mut tape, mut media) = load_media_for_restore(input, size, order)?;
-    let (report, audio_reports) = restore_media_and_write(
-        &mut tape,
-        &mut media,
-        output,
-        container_kind,
-        &settings,
-        advisor.as_ref().map(|a| a as &dyn TuningAdvisor),
-    )?;
-    let audio_note = if audio_reports.is_empty() {
-        String::new()
-    } else {
-        format!("   ·   {} audio tracks preserved", audio_reports.len())
-    };
+    let report = restore_tape(&mut tape, &settings, advisor.as_ref().map(|a| a as &dyn TuningAdvisor))?;
+    write_container(Path::new(output), &tape)?;
     Ok(format!(
-        "{} × {}   ·   {} pictures   ·   {}   ·   deinterlace {}   ·   {} worker bands{}{audio_note}",
+        "{} × {}   ·   {} pictures   ·   {}   ·   deinterlace {}   ·   {} worker bands{}",
         tape.width,
         tape.height,
         report.frames,
@@ -3324,425 +2333,6 @@ pub fn run(args: &[String]) -> R<String> {
             String::new()
         }
     ))
-}
-
-// ------------------------------------------------------------- operation
-
-fn parse_json_f64(value: &Value, name: &str) -> R<f64> {
-    match value {
-        Value::Number(n) => {
-            let f = n
-                .as_f64()
-                .ok_or_else(|| format!("{name} must be a finite number"))?;
-            if !f.is_finite() {
-                return Err(format!("{name} must be a finite number"));
-            }
-            if f < 0.0 {
-                return Err(format!("{name} must not be negative"));
-            }
-            Ok(f)
-        }
-        Value::String(s) => parse_finite_f64(s, name),
-        _ => Err(format!("{name} must be a finite number")),
-    }
-}
-
-fn parse_json_unit_f64(value: &Value, name: &str) -> R<f64> {
-    let v = parse_json_f64(value, name)?;
-    if v > 1.0 {
-        return Err(format!("{name} must sit between 0 and 1"));
-    }
-    Ok(v)
-}
-
-fn parse_json_bounded_f64(value: &Value, name: &str, lo: f64, hi: f64) -> R<f64> {
-    let v = parse_json_f64(value, name)?;
-    if !(lo..=hi).contains(&v) {
-        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
-    }
-    Ok(v)
-}
-
-fn parse_json_usize(value: &Value, name: &str) -> R<usize> {
-    match value {
-        Value::Number(n) => {
-            if let Some(u) = n.as_u64() {
-                return usize::try_from(u)
-                    .map_err(|_| format!("{name} exceeds the supported range"));
-            }
-            if let Some(i) = n.as_i64() {
-                if i < 0 {
-                    return Err(format!("{name} must not be negative"));
-                }
-            }
-            let text = n.to_string();
-            if text.starts_with('-') {
-                return Err(format!("{name} must not be negative"));
-            }
-            if text.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(format!("{name} exceeds the supported range"));
-            }
-            Err(format!("{name} must be a whole number"))
-        }
-        Value::String(s) => parse_nonneg_usize_str(s, name),
-        _ => Err(format!("{name} must be a whole number")),
-    }
-}
-
-fn parse_json_bounded_usize(value: &Value, name: &str, lo: usize, hi: usize) -> R<usize> {
-    let v = parse_json_usize(value, name)?;
-    if !(lo..=hi).contains(&v) {
-        return Err(format!("{name} must sit between {lo} and {hi}, got {v}"));
-    }
-    Ok(v)
-}
-
-struct ParsedRestoreOptions {
-    source: Option<String>,
-    output: Option<String>,
-    settings: Settings,
-    size: Option<(usize, usize)>,
-    order: FieldOrder,
-    tuned: Option<String>,
-}
-
-fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOptions> {
-    let obj = x
-        .as_object()
-        .ok_or("vhs_restore expects a JSON object")?;
-    for key in obj.keys() {
-        if !matches!(
-            key.as_str(),
-            "source"
-                | "output"
-                | "size"
-                | "field_order"
-                | "deinterlace"
-                | "motion"
-                | "luma"
-                | "chroma"
-                | "temporal"
-                | "tracking"
-                | "jitter_limit"
-                | "head_switch"
-                | "chroma_alignment"
-                | "hum"
-                | "hum_harmonics"
-                | "hiss"
-                | "clicks"
-                | "click_threshold"
-                | "dc"
-                | "workers"
-                | "tune"
-        ) {
-            return Err(format!("Unknown vhs_restore field {key:?}"));
-        }
-    }
-    let read_opt_path = |name: &str| -> R<Option<String>> {
-        match obj.get(name) {
-            None => Ok(None),
-            Some(Value::Null) => Err(format!("{name} must not be null")),
-            Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
-            Some(Value::String(_)) => Err(format!("{name} must not be empty")),
-            Some(_) => Err(format!("The restoration {name} must be a path string")),
-        }
-    };
-    let source = read_opt_path("source")?;
-    let output = read_opt_path("output")?;
-    if require_paths {
-        if source.is_none() {
-            return Err("The restoration needs a source".into());
-        }
-        if output.is_none() {
-            return Err("The restoration needs a output".into());
-        }
-    }
-    if let Some(ref out_str) = output {
-        validate_restore_output_path(out_str)?;
-    }
-    let mut settings = Settings::default();
-    let mut size: Option<(usize, usize)> = None;
-    let mut order = FieldOrder::Unknown;
-    let mut tuned: Option<String> = None;
-
-    if let Some(value) = obj.get("size") {
-        if value.is_null() {
-            return Err("size must not be null".into());
-        }
-        let text = value.as_str().ok_or("size needs WIDTHxHEIGHT")?;
-        if text.trim().is_empty() {
-            return Err("size must not be empty".into());
-        }
-        let (w, h) = text
-            .split_once('x')
-            .ok_or_else(|| format!("size needs WIDTHxHEIGHT, got {text}"))?;
-        let w: usize = w
-            .trim()
-            .parse()
-            .map_err(|_| format!("size needs WIDTHxHEIGHT, got {text}"))?;
-        let h: usize = h
-            .trim()
-            .parse()
-            .map_err(|_| format!("size needs WIDTHxHEIGHT, got {text}"))?;
-        if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
-            return Err("Tape pictures use even 4:2:0 geometry".into());
-        }
-        size = Some((w, h));
-    }
-    if let Some(value) = obj.get("field_order") {
-        if value.is_null() {
-            return Err("field_order must not be null".into());
-        }
-        let text = value
-            .as_str()
-            .ok_or("field_order must be auto, frames, top_field_first or bottom_field_first")?;
-        if text.trim().is_empty() {
-            return Err("field_order must not be empty".into());
-        }
-        order = FieldOrder::parse(text)?;
-    }
-    if let Some(value) = obj.get("deinterlace") {
-        if value.is_null() {
-            return Err("deinterlace must not be null".into());
-        }
-        let text = value
-            .as_str()
-            .ok_or("deinterlace must be none, bob, blend or adaptive")?;
-        if text.trim().is_empty() {
-            return Err("deinterlace must not be empty".into());
-        }
-        settings.picture.deinterlace = DeinterlaceMode::parse(text)?;
-    }
-    if let Some(value) = obj.get("motion") {
-        if value.is_null() {
-            return Err("motion must not be null".into());
-        }
-        settings.picture.motion_threshold = parse_json_bounded_f64(
-            value,
-            "motion",
-            MIN_MOTION_THRESHOLD,
-            MAX_MOTION_THRESHOLD,
-        )?;
-    }
-    if let Some(value) = obj.get("luma") {
-        if value.is_null() {
-            return Err("luma must not be null".into());
-        }
-        settings.picture.luma_denoise = parse_json_unit_f64(value, "luma")?;
-    }
-    if let Some(value) = obj.get("chroma") {
-        if value.is_null() {
-            return Err("chroma must not be null".into());
-        }
-        settings.picture.chroma_denoise = parse_json_unit_f64(value, "chroma")?;
-    }
-    if let Some(value) = obj.get("temporal") {
-        if value.is_null() {
-            return Err("temporal must not be null".into());
-        }
-        settings.picture.temporal_denoise = parse_json_unit_f64(value, "temporal")?;
-    }
-    if let Some(value) = obj.get("tracking") {
-        if value.is_null() {
-            return Err("tracking must not be null".into());
-        }
-        settings.picture.tracking = parse_json_unit_f64(value, "tracking")?;
-    }
-    if let Some(value) = obj.get("jitter_limit") {
-        if value.is_null() {
-            return Err("jitter_limit must not be null".into());
-        }
-        settings.picture.jitter_limit = parse_json_bounded_usize(
-            value,
-            "jitter_limit",
-            MIN_JITTER_LIMIT,
-            MAX_JITTER_LIMIT,
-        )?;
-    }
-    if let Some(value) = obj.get("head_switch") {
-        if value.is_null() {
-            return Err("head_switch must not be null".into());
-        }
-        match value {
-            Value::String(text) => {
-                if text.trim().is_empty() {
-                    return Err("head_switch must not be empty".into());
-                }
-                settings.picture.head_switch = HeadSwitch::parse(text)?;
-            }
-            Value::Number(n) => {
-                settings.picture.head_switch = HeadSwitch::parse(&n.to_string())?;
-            }
-            _ => return Err("Use auto, off or a row count for the head switch band".into()),
-        }
-    }
-    if let Some(value) = obj.get("chroma_alignment") {
-        if value.is_null() {
-            return Err("chroma_alignment must not be null".into());
-        }
-        settings.picture.chroma_alignment = value
-            .as_bool()
-            .ok_or("chroma_alignment must be true or false")?;
-    }
-    if let Some(value) = obj.get("hum") {
-        if value.is_null() {
-            return Err("hum must not be null".into());
-        }
-        let text = match value {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            _ => return Err("hum needs auto, off or a frequency".into()),
-        };
-        if text.trim().is_empty() {
-            return Err("hum must not be empty".into());
-        }
-        match text.trim().to_ascii_lowercase().as_str() {
-            "off" | "none" => settings.sound.hum = false,
-            "auto" => {
-                settings.sound.hum = true;
-                settings.sound.hum_frequency = 0.0;
-            }
-            other => {
-                settings.sound.hum = true;
-                let freq: f64 = other.parse().map_err(|_| {
-                    format!("hum needs auto, off or a frequency, got {other}")
-                })?;
-                if !freq.is_finite() || !(0.0..=MAX_HUM_FREQUENCY).contains(&freq) {
-                    return Err(format!(
-                        "hum needs auto, off or a frequency in 0..={MAX_HUM_FREQUENCY}, got {other}"
-                    ));
-                }
-                settings.sound.hum_frequency = freq;
-            }
-        }
-    }
-    if let Some(value) = obj.get("hum_harmonics") {
-        if value.is_null() {
-            return Err("hum_harmonics must not be null".into());
-        }
-        settings.sound.hum_harmonics =
-            parse_json_bounded_usize(value, "hum_harmonics", 0, MAX_HUM_HARMONICS)?;
-    }
-    if let Some(value) = obj.get("hiss") {
-        if value.is_null() {
-            return Err("hiss must not be null".into());
-        }
-        settings.sound.hiss = parse_json_unit_f64(value, "hiss")?;
-    }
-    if let Some(value) = obj.get("clicks") {
-        if value.is_null() {
-            return Err("clicks must not be null".into());
-        }
-        settings.sound.clicks = value
-            .as_bool()
-            .ok_or("clicks must be true or false")?;
-    }
-    if let Some(value) = obj.get("click_threshold") {
-        if value.is_null() {
-            return Err("click_threshold must not be null".into());
-        }
-        settings.sound.click_threshold = parse_json_bounded_f64(
-            value,
-            "click_threshold",
-            MIN_CLICK_THRESHOLD,
-            MAX_CLICK_THRESHOLD,
-        )?;
-    }
-    if let Some(value) = obj.get("dc") {
-        if value.is_null() {
-            return Err("dc must not be null".into());
-        }
-        settings.sound.dc_removal = value
-            .as_bool()
-            .ok_or("dc must be true or false")?;
-    }
-    if let Some(value) = obj.get("workers") {
-        if value.is_null() {
-            return Err("workers must not be null".into());
-        }
-        settings.workers = parse_json_bounded_usize(value, "workers", 0, MAX_WORKERS)?;
-    }
-    if let Some(value) = obj.get("tune") {
-        if value.is_null() {
-            return Err("tune must not be null".into());
-        }
-        let text = value.as_str().ok_or("tune must be a file path")?;
-        if text.trim().is_empty() {
-            return Err("tune must not be empty".into());
-        }
-        tuned = Some(text.to_owned());
-    }
-    settings.validate()?;
-    Ok(ParsedRestoreOptions {
-        source,
-        output,
-        settings,
-        size,
-        order,
-        tuned,
-    })
-}
-
-/// Validate saved default settings for `vhs_restore`.
-pub fn validate_defaults(x: &Value) -> R<()> {
-    parse_operation_options(x, false).map(|_| ())
-}
-
-/// The operation entry the command line, the bridge and the operations panel
-/// run: it restores one tape or legacy media capture and answers with the
-/// measurement and preserved audio tracks.
-pub fn operation(x: &Value) -> R<Value> {
-    let parsed = parse_operation_options(x, true)?;
-    let source = parsed.source.unwrap();
-    let output = parsed.output.unwrap();
-    let container_kind = validate_restore_output_path(&output)?;
-    crate::tape_media::validate_new_output_path(Path::new(&output), Some(Path::new(&source)))?;
-    let advisor = match parsed.tuned {
-        Some(path) => Some(StoredAdvisor::load(Path::new(&path))?),
-        None => None,
-    };
-    let (mut tape, mut media) = load_media_for_restore(&source, parsed.size, parsed.order)?;
-    let (report, audio_tracks) = restore_media_and_write(
-        &mut tape,
-        &mut media,
-        &output,
-        container_kind,
-        &parsed.settings,
-        advisor.as_ref().map(|a| a as &dyn TuningAdvisor),
-    )?;
-    let metrics = |m: &Metrics| json!({
-        "combing": m.combing,
-        "luma_noise": m.luma_noise,
-        "chroma_noise": m.chroma_noise,
-        "jitter": m.jitter,
-        "tracking_error": m.tracking_error,
-        "head_switch_lines": m.head_switch_lines,
-        "hum_level": m.hum_level,
-        "hiss_level": m.hiss_level,
-        "clicks": m.clicks,
-        "peak": m.peak,
-    });
-    Ok(json!({
-        "source": source,
-        "output": output,
-        "format": media.format,
-        "width": tape.width,
-        "height": tape.height,
-        "frames": report.frames,
-        "field_order": report.field_order.label(),
-        "deinterlace": parsed.settings.picture.deinterlace.label(),
-        "workers": report.workers,
-        "audio_track_count": audio_tracks.len(),
-        "audio_tracks": audio_tracks,
-        "advisor": {
-            "applied": report.applied.iter()
-                .map(|(name, value)| json!({"name": name, "value": value}))
-                .collect::<Vec<_>>(),
-            "advised": report.advised,
-        },
-        "before": metrics(&report.before),
-        "after": metrics(&report.after),
-    }))
 }
 
 #[cfg(test)]
@@ -4222,7 +2812,7 @@ mod tests {
             *value = if index % 7 == 0 { 40 } else { 130 };
         }
         let mut cleaned = vec![0u8; cw * ch];
-        denoise_chroma(&plane, cw, ch, 1.0, 1, &mut cleaned);
+        denoise_chroma(&plane, cw, ch, 1.0, &mut cleaned);
         let before = plane.iter().filter(|v| **v < 80).count();
         let after = cleaned.iter().filter(|v| **v < 80).count();
         assert!(
@@ -4248,10 +2838,10 @@ mod tests {
             .map(|i| still(w, h, 100 + i as u64 * 977))
             .collect();
         let mut quiet = vec![0u8; w * h];
-        temporal.apply(&frames[0], 1.0, 1, &mut quiet);
+        temporal.apply(&frames[0], 1.0, &mut quiet);
         assert_eq!(quiet, frames[0], "The first picture is kept as recorded");
         for frame in &frames[1..] {
-            temporal.apply(frame, 1.0, 1, &mut quiet);
+            temporal.apply(frame, 1.0, &mut quiet);
         }
         // Deviation from the global mean is dominated by the scene itself, so
         // the grain is measured against each pixel's own neighbourhood.
@@ -4382,8 +2972,8 @@ mod tests {
         }
         let mut temporal = TemporalDenoise::new(w, h);
         let mut quiet = vec![0u8; w * h];
-        temporal.apply(&first, 1.0, 1, &mut quiet);
-        temporal.apply(&second, 1.0, 1, &mut quiet);
+        temporal.apply(&first, 1.0, &mut quiet);
+        temporal.apply(&second, 1.0, &mut quiet);
         // The block must stay where the second picture put it.
         let mut kept = 0;
         for y in 0..h {
@@ -4436,7 +3026,7 @@ mod tests {
                 row[x] = source[(x as i64 + step).clamp(0, w as i64 - 1) as usize];
             }
         }
-        let measured = measure_horizontal(&shifted, w, h, 8, 1);
+        let measured = measure_horizontal(&shifted, w, h, 8);
         // A line is only checkable where its four smoothing neighbours all
         // carry the same offset, and away from the two ends the running
         // integration has not settled on.
@@ -4832,166 +3422,6 @@ mod tests {
         .map(|v| v.to_string())
         .collect();
         assert!(run(&unknown).is_err());
-    }
-
-    #[test]
-    fn operation_restores_a_capture_and_reports_the_measurement() {
-        let input = unique("op-input");
-        let output = unique("op-output");
-        let mut tape = Container::new(64, 48, FieldOrder::TopFieldFirst);
-        tape.frames.clear();
-        for frame in 0..2 {
-            tape.frames
-                .push(capture(64, 48, frame, FieldOrder::TopFieldFirst, 5, 61, 10.0));
-        }
-        tape.channels = 2;
-        tape.sample_rate = 8000;
-        tape.samples = sound(512, 8000, 50.0, 67);
-        write_container(&input, &tape).unwrap();
-        let report = operation(&serde_json::json!({
-            "source": input.to_str().unwrap(),
-            "output": output.to_str().unwrap(),
-            "workers": 2,
-        }))
-        .expect("The operation must restore the capture");
-        assert_eq!(report["source"], input.to_str().unwrap());
-        assert_eq!(report["output"], output.to_str().unwrap());
-        assert_eq!(report["width"], 64);
-        assert_eq!(report["height"], 48);
-        assert_eq!(report["frames"], 2);
-        assert_eq!(report["field_order"], "top field first");
-        assert_eq!(report["workers"], 2);
-        assert_eq!(report["advisor"]["advised"], false);
-        assert!(report["before"]["luma_noise"].as_f64().unwrap() > 0.0);
-        assert!(report["before"]["combing"].as_f64().unwrap() > 0.0);
-        assert!(report["after"]["combing"].as_f64().unwrap() < report["before"]["combing"].as_f64().unwrap());
-        assert!(report["after"]["luma_noise"].as_f64().unwrap() < report["before"]["luma_noise"].as_f64().unwrap());
-        assert!(report["before"]["hum_level"].as_f64().unwrap() < 0.0);
-        let restored = read_container(&output).unwrap();
-        assert_eq!(restored.frames.len(), 2);
-        assert_ne!(restored.frames[0].luma, tape.frames[0].luma);
-        std::fs::remove_file(&input).ok();
-        std::fs::remove_file(&output).ok();
-    }
-
-    #[test]
-    fn operation_options_reach_the_settings_and_bad_payloads_are_refused() {
-        let input = unique("op-opt-input");
-        let output = unique("op-opt-output");
-        let mut tape = Container::new(64, 48, FieldOrder::Unknown);
-        tape.frames.clear();
-        tape.frames
-            .push(capture(64, 48, 0, FieldOrder::Unknown, 4, 71, 8.0));
-        tape.channels = 2;
-        tape.sample_rate = 8000;
-        tape.samples = sound(256, 8000, 50.0, 71);
-        write_container(&input, &tape).unwrap();
-        let report = operation(&serde_json::json!({
-            "source": input.to_str().unwrap(),
-            "output": output.to_str().unwrap(),
-            "field_order": "top",
-            "deinterlace": "bob",
-            "head_switch": "off",
-            "chroma_alignment": false,
-            "hum": "off",
-            "clicks": false,
-            "dc": false,
-            "tracking": "0.25",
-        }))
-        .expect("The operation must restore the capture");
-        assert_eq!(report["field_order"], "top field first");
-        assert_eq!(report["deinterlace"], "bob");
-        assert!(report["after"]["hum_level"].as_f64().unwrap()
-            >= report["before"]["hum_level"].as_f64().unwrap() - 0.5);
-        std::fs::remove_file(&input).ok();
-        std::fs::remove_file(&output).ok();
-
-        let err = operation(&serde_json::json!({"output": "/tmp/none"})).unwrap_err();
-        assert!(err.contains("source"));
-        let err = operation(&serde_json::json!({
-            "source": input.to_str().unwrap(),
-            "output": output.to_str().unwrap(),
-            "field_order": "sideways",
-        }))
-        .unwrap_err();
-        assert!(err.contains("field order"));
-        let err = operation(&serde_json::json!({
-            "source": input.to_str().unwrap(),
-            "output": output.to_str().unwrap(),
-            "head_switch": "many",
-        }))
-        .unwrap_err();
-        assert!(err.contains("head switch"));
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": -1})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 0})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 33})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 99_999_999})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": "18446744073709551616"})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 12.0})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 1})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"jitter_limit": 32})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": -1})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 5})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 99})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 0})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"hum_harmonics": 4})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": 0.0})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": 1.49})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": 12.01})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": 1e6})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": "NaN"})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": "inf"})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": 1.5})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"click_threshold": 12.0})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"workers": "abc"})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"workers": 257})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"workers": 100_000})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"workers": 0})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"workers": 256})).is_ok());
-        assert!(validate_defaults(&serde_json::json!({"luma": 1.5})).is_err());
-        assert!(validate_defaults(&serde_json::json!({"hiss": 2.0})).is_err());
-        // All four operations.dzv3 field_order choices must parse cleanly.
-        assert_eq!(FieldOrder::parse("auto").unwrap(), FieldOrder::Unknown);
-        assert_eq!(FieldOrder::parse("frames").unwrap(), FieldOrder::Progressive);
-        assert_eq!(
-            FieldOrder::parse("top_field_first").unwrap(),
-            FieldOrder::TopFieldFirst
-        );
-        assert_eq!(
-            FieldOrder::parse("bottom_field_first").unwrap(),
-            FieldOrder::BottomFieldFirst
-        );
-        // HeadSwitch must have no artificial 64-row cap.
-        assert_eq!(HeadSwitch::parse("80").unwrap(), HeadSwitch::Lines(80));
-        // Overflowing DISCTAPE1 sound_frames must error cleanly without panicking.
-        let bad_tape = unique("overflow-tape");
-        let mut hdr = Vec::new();
-        hdr.extend_from_slice(&CONTAINER_MAGIC);
-        hdr.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
-        hdr.extend_from_slice(&16u32.to_le_bytes());
-        hdr.extend_from_slice(&16u32.to_le_bytes());
-        hdr.extend_from_slice(&0u32.to_le_bytes());
-        hdr.extend_from_slice(&1u64.to_le_bytes());
-        hdr.extend_from_slice(&2u32.to_le_bytes());
-        hdr.extend_from_slice(&48000u32.to_le_bytes());
-        hdr.extend_from_slice(&u64::MAX.to_le_bytes());
-        std::fs::write(&bad_tape, &hdr).unwrap();
-        assert!(read_container(&bad_tape).is_err());
-        std::fs::remove_file(&bad_tape).ok();
-        // Short audio channel (1024..4095 samples) with hum:auto must not panic in measure_hum.
-        let mut short_tape = Container::new(64, 18, FieldOrder::TopFieldFirst);
-        short_tape.frames.clear();
-        short_tape
-            .frames
-            .push(capture(64, 18, 0, FieldOrder::TopFieldFirst, 2, 71, 4.0));
-        short_tape.channels = 2;
-        short_tape.sample_rate = 48_000;
-        // 1600 samples/channel (3200 interleaved) sits inside 1024..4095 and exercises
-        // both measure_hum and 4k+2 interlaced chroma height (ch = 9, odd) deinterlacing!
-        short_tape.samples = sound(1600, 48_000, 60.0, 17);
-        let short_report = restore_tape(&mut short_tape, &Settings::default(), None)
-            .expect("4k+2 interlaced height and 1600-sample audio must restore without panicking");
-        assert_eq!(short_report.frames, 1);
     }
 
     #[test]

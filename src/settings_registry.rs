@@ -489,26 +489,6 @@ pub fn validate_compute_device(
     }
 }
 
-/// Validates a `layout.scale_preference` string: either `"auto"` (case-insensitive,
-/// no surrounding whitespace) or a finite decimal layout scale in `0.5..=8.0`.
-pub fn validate_layout_scale_preference(text: &str) -> Result<(), String> {
-    if text.is_empty() || text.trim() != text {
-        return Err("scale_preference must not be empty or blank".to_owned());
-    }
-    if text.eq_ignore_ascii_case("auto") {
-        return Ok(());
-    }
-    let scale: f64 = text.parse().map_err(|_| {
-        format!("scale_preference {text:?} must be \"auto\" or a number between 0.5 and 8.0")
-    })?;
-    if !scale.is_finite() || !(0.5..=8.0).contains(&scale) {
-        return Err(format!(
-            "scale_preference {text:?} must be between 0.5 and 8.0"
-        ));
-    }
-    Ok(())
-}
-
 /// The rule a value has to satisfy. Every rule names a floor or a physical
 /// fact; none of them names a ceiling the program invented.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -543,12 +523,6 @@ pub enum Rule {
     /// `npu:<id>`, `gpu:<id>`, `directml:<id>`, `vulkan:<id>`, uncapped
     /// `cuda:<n>`), validated against live discovery.
     ComputeDevice,
-    /// Layout scale preference: `"auto"` or a finite scale in `0.5..=8.0`.
-    LayoutScalePreference,
-    /// Reported display DPI within the supported 50%..400% range (`48.0..=384.0`).
-    DisplayDpi,
-    /// Whole-pixel window, display, or margin extent within `min..=max`.
-    PixelExtent { min: u32, max: u32 },
     /// A free name, an address or a path.
     Text,
 }
@@ -569,8 +543,8 @@ impl Rule {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
                 }
-                SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 => {
-                    Err("the value must be a finite number larger than zero".to_owned())
+                SettingValue::Float(v) if *v <= 0.0 => {
+                    Err("the value must be larger than zero".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -587,8 +561,8 @@ impl Rule {
                 SettingValue::Int(v) if *v < 0 => {
                     Err("the value must not be below zero".to_owned())
                 }
-                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 => {
-                    Err("the value must be a finite number of zero or more".to_owned())
+                SettingValue::Float(v) if *v < 0.0 => {
+                    Err("the value must not be below zero".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -619,13 +593,13 @@ impl Rule {
                 _ => Ok(()),
             },
             Rule::Fraction => match value {
-                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 1.0 => {
+                SettingValue::Float(v) if *v < 0.0 || *v > 1.0 => {
                     Err("the fraction must be between zero and one".to_owned())
                 }
                 _ => Ok(()),
             },
             Rule::SoundLevel => match value {
-                SettingValue::Float(v) if !v.is_finite() || *v > 0.0 => {
+                SettingValue::Float(v) if *v > 0.0 => {
                     Err("the level must not be above full scale".to_owned())
                 }
                 _ => Ok(()),
@@ -653,24 +627,6 @@ impl Rule {
                     "unknown compute device {name:?}; choose cpu, auto, or a discovered available device id"
                 )),
                 None => Err("the value must be a name".to_owned()),
-            },
-            Rule::LayoutScalePreference => match value.as_text() {
-                Some(text) => validate_layout_scale_preference(text),
-                None => Err(
-                    "scale_preference must be \"auto\" or a number between 0.5 and 8.0".to_owned(),
-                ),
-            },
-            Rule::DisplayDpi => match value {
-                SettingValue::Float(v) if !v.is_finite() || *v < 48.0 || *v > 384.0 => {
-                    Err("display_dpi must be a finite number between 48 and 384".to_owned())
-                }
-                _ => Ok(()),
-            },
-            Rule::PixelExtent { min, max } => match value {
-                SettingValue::Int(v) if *v < i64::from(*min) || *v > i64::from(*max) => {
-                    Err(format!("the pixel count must be between {min} and {max}"))
-                }
-                _ => Ok(()),
             },
             Rule::Text => Ok(()),
         }
@@ -954,18 +910,6 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PositiveU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
-        },
-        Rule::LayoutScalePreference => UpperBound::PhysicalMaximum {
-            value: SettingValue::Float(8.0),
-            quantity: "the display-scale contract layout scale range",
-        },
-        Rule::DisplayDpi => UpperBound::PhysicalMaximum {
-            value: SettingValue::Float(384.0),
-            quantity: "the display-scale contract DPI range",
-        },
-        Rule::PixelExtent { max, .. } => UpperBound::PhysicalMaximum {
-            value: SettingValue::Int(i64::from(*max)),
-            quantity: "the supported physical window and display coordinate extent",
         },
         _ => UpperBound::Unbounded,
     }
@@ -2933,10 +2877,8 @@ pub fn parse_text_value(kind: ValueType, text: &str) -> Result<SettingValue, Str
         ValueType::Float => text
             .trim()
             .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
             .map(SettingValue::Float)
-            .ok_or_else(|| "the value must be a finite number".to_owned()),
+            .map_err(|_| "the value must be a number".to_owned()),
         ValueType::Text => Ok(SettingValue::Text(text.to_owned())),
     }
 }
@@ -3181,7 +3123,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "ab_compare",
-        "A/B Comparison (side-by-side, split, difference and heatmap picture comparison with quality metrics)",
+        "A/B Comparison (Premiere-style side-by-side, split, difference and heatmap picture comparison with quality metrics)",
         r#"{"mode":"side_by_side","split_ratio":0.5,"difference_gain":1.0,"metrics":false}"#,
     ),
     (
@@ -3216,19 +3158,9 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"cut"},"widget.disc-library.stream-deck-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
     ),
     (
-        "layout_scaling",
-        "Display scale profile, layout metrics, typography ladder and keyboard focus order (action, displays)",
-        "{}",
-    ),
-    (
         "motion_graphics",
         "Timeline composition (timed layers, animation or template)",
         "{}",
-    ),
-    (
-        "recording_pause",
-        "Pause, resume, toggle or inspect a live recording (action, connection)",
-        r#"{}"#,
     ),
     (
         "audio_restoration",
@@ -3289,26 +3221,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "codec_widgets",
         "Codec telemetry and HDR colour widgets (state, commands)",
         "{}",
-    ),
-    (
-        "vhs_calibration",
-        "Tape calibration (source, output, size, levels, setup, border, chroma, delay limit, reference, crop border)",
-        r#"{}"#,
-    ),
-    (
-        "vhs_restore",
-        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, hum, hiss, clicks, dc)",
-        r#"{}"#,
-    ),
-    (
-        "legacy_intake",
-        "Legacy tape survey and demux (source or sources)",
-        r#"{}"#,
-    ),
-    (
-        "restore_presets",
-        "Restoration preset catalog and plan (preset, width, height, target, ask)",
-        r#"{}"#,
     ),
 ];
 
@@ -3478,70 +3390,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Rule::NonNegative,
             BOTH_MODES,
             1,
-        ));
-    }
-    // The layout scaling preferences. Every one of them is a field of the
-    // `layout_scaling` operation and the live GUI scaling pipeline, so the
-    // CLI, the Operations panel, the live window/canvas and the RPC bridge
-    // all read the values the user persisted here.
-    entries.push(descriptor(
-        "layout.scale_preference",
-        "Layout scale (auto follows the display report)",
-        ValueType::Text,
-        Unit::None,
-        SettingValue::Text("auto".to_owned()),
-        Rule::LayoutScalePreference,
-        BOTH_MODES,
-        2,
-    ));
-    entries.push(descriptor(
-        "layout.display_dpi",
-        "Display resolution the layout scales from",
-        ValueType::Float,
-        Unit::None,
-        SettingValue::Float(96.0),
-        Rule::DisplayDpi,
-        BOTH_MODES,
-        2,
-    ));
-    for (key, label, value, rule) in [
-        (
-            "layout.window_width",
-            "Window width in logical pixels",
-            1200,
-            Rule::PixelExtent {
-                min: 640,
-                max: 16_384,
-            },
-        ),
-        (
-            "layout.window_height",
-            "Window height in logical pixels",
-            750,
-            Rule::PixelExtent {
-                min: 480,
-                max: 16_384,
-            },
-        ),
-        (
-            "layout.margin",
-            "Margin a fit leaves around the window",
-            24,
-            Rule::PixelExtent {
-                min: 1,
-                max: 512,
-            },
-        ),
-    ] {
-        entries.push(descriptor(
-            key,
-            label,
-            ValueType::Int,
-            Unit::Pixels,
-            SettingValue::Int(value),
-            rule,
-            BOTH_MODES,
-            2,
         ));
     }
     for &(key, label, defaults) in OPERATIONS {
@@ -4026,7 +3874,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.auto_record_when_streaming", "Record automatically when streaming", false),
         ("studio.keep_recording_when_stream_stops", "Keep recording when stream stops", true),
         ("studio.snapping_enabled", "Snap sources to canvas guides", true),
-        ("recording.pause_enabled", "Allow pausing and resuming a recording", true),
         ("stream.auto_reconnect", "Reconnect automatically on drop", true),
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
@@ -4158,9 +4005,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
-        ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
-        ("hotkeys.resume_record", "Hotkey: Resume recording", "Ctrl+Alt+P"),
-        ("hotkeys.toggle_record_pause", "Hotkey: Toggle recording pause", "Ctrl+Alt+Shift+P"),
         ("hotkeys.start_stream", "Hotkey: Start streaming", "Ctrl+Shift+L"),
         ("hotkeys.stop_stream", "Hotkey: Stop streaming", "Ctrl+Shift+K"),
         ("hotkeys.save_replay", "Hotkey: Save replay clip", "Ctrl+Shift+B"),
@@ -4219,7 +4063,6 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("studio.")
         || key.starts_with("pro.")
         || key.starts_with("replay.")
-        || key.starts_with("recording.")
         || key.starts_with("hotkeys.")
         || key.starts_with("playbooks.")
         || key.starts_with("automation.")

@@ -811,31 +811,10 @@ pub(crate) fn measure_motion(
     block: usize,
     range: i32,
 ) -> MotionField {
-    measure_motion_with_workers(current, reference, width, height, block, range, 0)
-}
-
-pub(crate) fn measure_motion_with_workers(
-    current: &[u8],
-    reference: &[u8],
-    width: usize,
-    height: usize,
-    block: usize,
-    range: i32,
-    workers: usize,
-) -> MotionField {
     let block = block.clamp(2, MOTION_MAX_BLOCK);
     let range = range.clamp(1, 16);
     let across = width.div_ceil(block);
     let down = height.div_ceil(block);
-    let bands = if workers != 0 {
-        workers.min(down.max(1))
-    } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .max(1)
-            .min(down.max(1))
-    };
     let total = across * down;
     let mut found: Vec<Found> = Vec::with_capacity(total);
     found.resize(
@@ -847,16 +826,10 @@ pub(crate) fn measure_motion_with_workers(
             standing: 0.0,
         },
     );
-    let rows_per_band = down.div_ceil(bands.max(1));
     let found_ptr = SyncPtr(found.as_mut_ptr());
-    parallel_for(bands.max(1), move |band| {
-        let by_start = band * rows_per_band;
-        let by_end = (by_start + rows_per_band).min(down);
-        let span = by_end.saturating_sub(by_start);
+    parallel_for(down, move |by| {
         let mut scratch = MotionScratch::new(block);
-        for offset in 0..span * across {
-            let by = by_start + offset / across;
-            let bx = offset % across;
+        for bx in 0..across {
             let entry = search_block(
                 current,
                 reference,
@@ -1082,14 +1055,13 @@ fn sub_residual(
 /// that did not match is left out entirely, and inside a block that did match
 /// a sub-block that did not match is left out on its own, so a moving edge is
 /// never averaged with the place it came from and stays sharp.
-pub(crate) fn compensate_with_workers(
+pub(crate) fn compensate(
     current: &[u8],
     reference: &[u8],
     field: &MotionField,
     width: usize,
     height: usize,
     weight: f64,
-    workers: usize,
     out: &mut [u8],
 ) {
     let weight = weight.clamp(0.0, 1.0) as f32;
@@ -1097,70 +1069,59 @@ pub(crate) fn compensate_with_workers(
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
     let limit = field.limit;
+    // A sub-block is held to a little more than the limit of the block it sits
+    // in, because a block can match as a whole while one part of it has moved.
+    // The part that moved is the part that is left out of the average.
     let sub_limit = limit + 4.0;
-    let bands = if workers != 0 {
-        workers.min(field.down.max(1))
-    } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .max(1)
-            .min(field.down.max(1))
-    };
     let across = field.across;
     let down = field.down;
     let motions: &[Motion] = &field.motion;
     let out_ptr = SyncPtr(out.as_mut_ptr());
     let max_x = width.saturating_sub(1) as i32;
     let max_y = height.saturating_sub(1) as i32;
-    let rows_per_band = down.div_ceil(bands.max(1));
-    parallel_for(bands.max(1), move |band| {
-        let by_start = band * rows_per_band;
-        let by_end = (by_start + rows_per_band).min(down);
+    parallel_for(down, move |by| {
         let mut used = [false; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)
             * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
-        for by in by_start..by_end {
-            for bx in 0..across {
-                let motion = motions[by * across + bx];
-                let origin_x = bx * block;
-                let origin_y = by * block;
-                for slot in 0..parts * parts {
-                    used[slot] = motion.matched
-                        && sub_residual(
-                            current,
-                            reference,
-                            width,
-                            height,
-                            origin_x + (slot % parts) * sub,
-                            origin_y + (slot / parts) * sub,
-                            motion.dx,
-                            motion.dy,
-                            sub,
-                        ) <= sub_limit;
+        for bx in 0..across {
+            let motion = motions[by * across + bx];
+            let origin_x = bx * block;
+            let origin_y = by * block;
+            for slot in 0..parts * parts {
+                used[slot] = motion.matched
+                    && sub_residual(
+                        current,
+                        reference,
+                        width,
+                        height,
+                        origin_x + (slot % parts) * sub,
+                        origin_y + (slot / parts) * sub,
+                        motion.dx,
+                        motion.dy,
+                        sub,
+                    ) <= sub_limit;
+            }
+            for row in 0..block {
+                let y = origin_y + row;
+                if y >= height {
+                    break;
                 }
-                for row in 0..block {
-                    let y = origin_y + row;
-                    if y >= height {
+                for column in 0..block {
+                    let x = origin_x + column;
+                    if x >= width {
                         break;
                     }
-                    for column in 0..block {
-                        let x = origin_x + column;
-                        if x >= width {
-                            break;
-                        }
-                        let index = y * width + x;
-                        let value = current[index];
-                        let result = if used[(row / sub) * parts + column / sub] {
-                            let mx = (x as i32 + motion.dx).clamp(0, max_x) as usize;
-                            let my = (y as i32 + motion.dy).clamp(0, max_y) as usize;
-                            let matched = reference[my * width + mx];
-                            (value as f32 + (matched as f32 - value as f32) * weight).round() as u8
-                        } else {
-                            value
-                        };
-                        unsafe {
-                            *out_ptr.offset(index) = result;
-                        }
+                    let index = y * width + x;
+                    let value = current[index];
+                    let result = if used[(row / sub) * parts + column / sub] {
+                        let mx = (x as i32 + motion.dx).clamp(0, max_x) as usize;
+                        let my = (y as i32 + motion.dy).clamp(0, max_y) as usize;
+                        let matched = reference[my * width + mx];
+                        (value as f32 + (matched as f32 - value as f32) * weight).round() as u8
+                    } else {
+                        value
+                    };
+                    unsafe {
+                        *out_ptr.offset(index) = result;
                     }
                 }
             }
@@ -2500,7 +2461,7 @@ mod tests {
         }
         let field = measure_motion(&current, &reference, w, h, MOTION_BLOCK, MOTION_RANGE);
         let mut compensated = current.clone();
-        compensate_with_workers(&current, &reference, &field, w, h, 1.0, 0, &mut compensated);
+        compensate(&current, &reference, &field, w, h, 1.0, &mut compensated);
 
         let mut left_out = 0;
         for by in 0..field.down {

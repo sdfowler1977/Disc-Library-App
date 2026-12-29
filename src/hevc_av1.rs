@@ -755,7 +755,7 @@ pub fn parse_sequence_parameter_set(nal: &[u8]) -> Result<SequenceParameterSet, 
     }
     let _temporal_mvp = bits.u(1)?;
     let _strong_intra_smoothing = bits.u(1)?;
-    let colour = if bits.more_rbsp_data() && bits.u(1)? == 1 {
+    let colour = if bits.u(1)? == 1 {
         parse_video_information(&mut bits)?
     } else {
         None

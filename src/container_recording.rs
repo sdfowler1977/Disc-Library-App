@@ -1201,7 +1201,6 @@ pub struct ContainerMediaSink {
     vfr_total_us: u64,
     last_hevc_sample: Option<Vec<u8>>,
     last_bgra: Option<Vec<u8>>,
-    force_keyframe_next: bool,
 }
 
 impl ContainerMediaSink {
@@ -1422,16 +1421,7 @@ impl ContainerMediaSink {
             vfr_total_us: 0,
             last_hevc_sample: None,
             last_bgra: None,
-            force_keyframe_next: false,
         })
-    }
-
-    /// Require the next encoded video picture to be a keyframe.
-    ///
-    /// A resume after a pause calls this so the decoder can seek to the
-    /// resumed span and the resumed pictures never reference dropped ones.
-    pub fn request_keyframe(&mut self) {
-        self.force_keyframe_next = true;
     }
 
     fn open_backend(
@@ -1663,8 +1653,7 @@ impl ContainerMediaSink {
 
         let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
-        let force_idr = self.segment_frames == 0 || self.force_keyframe_next;
-        self.force_keyframe_next = false;
+        let force_idr = self.segment_frames == 0;
 
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
@@ -1792,8 +1781,7 @@ impl ContainerMediaSink {
         };
         let duration_90k = ((u128::from(clamped_dur_us) * 90_000 + 500_000) / 1_000_000)
             .clamp(1, u128::from(u32::MAX)) as u32;
-        let force_idr = self.segment_frames == 0 || self.force_keyframe_next;
-        self.force_keyframe_next = false;
+        let force_idr = self.segment_frames == 0;
 
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {

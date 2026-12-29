@@ -27,34 +27,9 @@ pub mod mp4;
 pub mod ac3;
 #[path = "../src/media_pipeline/transport.rs"]
 pub mod transport;
-#[path = "../src/media_pipeline/mpeg2.rs"]
-pub mod mpeg2;
-#[path = "../src/media_pipeline/source.rs"]
-pub mod source;
-#[path = "../src/media_pipeline/containers.rs"]
-pub mod containers;
-#[path = "../src/media_pipeline/ps.rs"]
-pub mod ps;
-#[path = "../src/media_pipeline/legacy.rs"]
-pub mod legacy;
-#[path = "../src/media_pipeline/profile.rs"]
-pub mod profile;
-#[path = "../src/media_pipeline/analysis.rs"]
-pub mod analysis;
 
 mod media_pipeline {
-    pub(crate) use crate::{aac, ac3, analysis, compute, h264, mp4, mpeg2, types};
-    #[cfg(test)]
-    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("scratch");
-        dir
-    }
+    pub(crate) use crate::{aac, compute, h264, types};
 }
 
 use serde_json::{json, Value};

@@ -99,40 +99,6 @@ impl Canvas {
         self.fill_rect(x, y, 1, h, color);
         self.fill_rect(x + w - 1, y, 1, h, color);
     }
-    /// DPI-scaled keyboard focus indicator whose physical thickness matches
-    /// `LayoutMetrics::at(self.scale).focus_ring`.
-    pub fn focus_ring(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
-        let metrics = crate::layout_scaling::LayoutMetrics::at(self.scale);
-        let region = crate::layout_scaling::Region {
-            x: self.px(x),
-            y: self.px(y),
-            width: self.px(w),
-            height: self.px(h),
-        };
-        let outer = crate::layout_scaling::focus_ring(region, &metrics);
-        let t = metrics.focus_ring.max(2);
-        let x0 = outer.x.max(0);
-        let y0 = outer.y.max(0);
-        let x1 = (outer.x + outer.width).min(self.w);
-        let y1 = (outer.y + outer.height).min(self.h);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let width = self.w;
-        let data = self.data();
-        for py in y0..y1 {
-            let on_tb = py < y0 + t || py >= y1 - t;
-            let row_start = (py * width) as usize;
-            if on_tb {
-                data[row_start + x0 as usize..row_start + x1 as usize].fill(color);
-            } else {
-                let lx1 = (x0 + t).min(x1);
-                let rx0 = (x1 - t).max(x0);
-                data[row_start + x0 as usize..row_start + lx1 as usize].fill(color);
-                data[row_start + rx0 as usize..row_start + x1 as usize].fill(color);
-            }
-        }
-    }
     /// Recessed track that holds flush segmented controls without blocky pills.
     pub fn seg_track(&mut self, x: i32, y: i32, w: i32, h: i32) {
         self.panel(x, y, w, h, 4, FIELD, LINE);

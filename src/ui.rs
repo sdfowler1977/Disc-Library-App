@@ -24,7 +24,6 @@ enum Page {
     Capture,
     Settings,
     Operations,
-    Restore,
 }
 #[derive(Default)]
 struct Hit {
@@ -118,9 +117,6 @@ struct App {
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     operation: OperationPanel,
-    /// The tape restoration panel carries: the legacy intake source, the
-    /// restoration preset plan and the VHS restoration settings.
-    restore: RestorePanel,
     /// The capture studio widget's live state: the source selector, the
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
@@ -310,7 +306,6 @@ impl App {
             accel_probe_started: HashSet::new(),
             serve: None,
             operation: OperationPanel::default(),
-            restore: RestorePanel::default(),
             capture_studio,
             stream_deck,
             cs_frame_rate_buf,
@@ -408,7 +403,6 @@ impl App {
             || (self.page == Page::Settings
                 && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
             || (self.page == Page::Capture && !self.cap_editing.is_empty())
-            || (self.page == Page::Restore && !self.restore.editing.is_empty())
             || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
             || (self.pb_open && !self.pb_editing.is_empty())
             || (self.hk_open && !self.hk_editing.is_empty())
@@ -675,7 +669,6 @@ impl App {
             self.edit = c;
             if let Ok(reg) = crate::engine_cli::runtime_settings() {
                 self.studio_settings = reg;
-                self.sync_window_scale();
             }
             self.status = "Encoding preferences updated by paired harness.".into();
             change = true
@@ -936,26 +929,6 @@ impl App {
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
     }
-    fn layout_target(&self) -> crate::layout_scaling::GuiLayoutTarget {
-        crate::engine_cli::gui_layout_target_for(&self.studio_settings)
-    }
-    fn create_canvas(&self) -> Canvas {
-        let target = self.layout_target();
-        Canvas::new_scaled(
-            target.physical_width as i32,
-            target.physical_height as i32,
-            target.scale,
-        )
-    }
-    fn sync_window_scale(&self) {
-        let target = self.layout_target();
-        resize_window(
-            self.win,
-            target.physical_width,
-            target.physical_height,
-            target.physical_margin,
-        );
-    }
     fn hit(&mut self, c: &mut Canvas, x: i32, y: i32, w: i32, h: i32, key: &str) -> bool {
         if key.is_empty() || self.locked(key) {
             return false;
@@ -969,7 +942,7 @@ impl App {
             action: key.into(),
         });
         if self.focus == n {
-            c.focus_ring(x, y, w, h, CYAN);
+            c.panel(x - 3, y - 3, w + 6, h + 6, 10, 0x142539, CYAN)
         }
         self.at() == Some(n) || self.focus == n
     }
@@ -1141,8 +1114,8 @@ impl App {
         )
     }
     fn draw(&mut self, c: &mut Canvas) {
-        let w = (c.w as f32 / c.scale + 1e-4) as i32;
-        let h = (c.h as f32 / c.scale + 1e-4) as i32;
+        let w = (c.w as f32 / c.scale) as i32;
+        let h = (c.h as f32 / c.scale) as i32;
         let left = 18;
         let wide = w - left * 2;
         let header_h = 48;
@@ -1151,10 +1124,7 @@ impl App {
         let professional = self.is_professional();
         // The Settings / Live Config panel moved off the main page into its own Settings tab, so
         // the main body (drive + import queue) now uses the full width instead of leaving a gap.
-        let is_full_page = matches!(
-            self.page,
-            Page::Settings | Page::Capture | Page::Operations | Page::Restore
-        );
+        let is_full_page = matches!(self.page, Page::Settings | Page::Capture | Page::Operations);
         let page_id = match self.page {
             Page::Main | Page::Quality => design::PAGE_IMPORT,
             Page::Connections => design::PAGE_CONNECTIONS,
@@ -1164,7 +1134,6 @@ impl App {
             Page::Capture => design::PAGE_PREVIEW,
             Page::Settings => design::PAGE_SETTINGS,
             Page::Operations => design::PAGE_OPERATIONS,
-            Page::Restore => design::PAGE_RESTORE,
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
@@ -1202,29 +1171,9 @@ impl App {
                 self.tab_btn(c, 337, 6, 64, 42, "settings_page", "Settings", self.page == Page::Settings, false);
                 self.tab_btn(c, 401, 6, 76, 42, "operations_page", "Operations", self.page == Page::Operations, false);
             }
-            let roomy = w >= 1000;
-            let util_w = if roomy { 258 } else { 216 };
-            let util_x = w - util_w;
+            let util_x = w - 216;
             let mode_w = (util_x - 490).clamp(206, 248);
             let mode_x = util_x - mode_w - 6;
-            if mode_x - 66 > 486 {
-                let badge_col = if recording_or_streaming {
-                    RED
-                } else if active > 0 {
-                    CYAN
-                } else {
-                    GREEN
-                };
-                let badge_txt = if recording_or_streaming {
-                    "ON AIR".to_owned()
-                } else if active > 0 {
-                    format!("{active} ACTIVE")
-                } else {
-                    "READY".to_owned()
-                };
-                c.dot(mode_x - 66, 24, 4, badge_col);
-                c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
-            }
             c.seg_track(mode_x, 9, mode_w, 30);
             let basic_w = (mode_w * 43) / 100;
             self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
@@ -1240,51 +1189,27 @@ impl App {
                 false,
             );
             c.fill_rect(util_x - 3, 11, 1, 26, LINE);
-            if roomy {
-                self.btn(c, util_x, 10, 66, 28, "disc_log", "Disc log", 3);
-                self.btn(
-                    c,
-                    util_x + 70,
-                    10,
-                    90,
-                    28,
-                    "connections",
-                    design::CONNECTIONS,
-                    if self.page == Page::Connections { 2 } else { 3 },
-                );
-                self.btn(
-                    c,
-                    util_x + 164,
-                    10,
-                    90,
-                    28,
-                    "destination",
-                    "Movie folder",
-                    if self.cfg.dest.is_empty() { 3 } else { 0 },
-                );
-            } else {
-                self.btn(c, util_x, 10, 58, 28, "disc_log", "Disc log", 3);
-                self.btn(
-                    c,
-                    util_x + 62,
-                    10,
-                    74,
-                    28,
-                    "connections",
-                    design::CONNECTIONS,
-                    if self.page == Page::Connections { 2 } else { 3 },
-                );
-                self.btn(
-                    c,
-                    util_x + 140,
-                    10,
-                    70,
-                    28,
-                    "destination",
-                    "Movie folder",
-                    if self.cfg.dest.is_empty() { 3 } else { 0 },
-                );
-            }
+            self.btn(c, util_x, 10, 58, 28, "disc_log", "Disc log", 3);
+            self.btn(
+                c,
+                util_x + 62,
+                10,
+                74,
+                28,
+                "connections",
+                design::CONNECTIONS,
+                if self.page == Page::Connections { 2 } else { 3 },
+            );
+            self.btn(
+                c,
+                util_x + 140,
+                10,
+                70,
+                28,
+                "destination",
+                "Movie folder",
+                if self.cfg.dest.is_empty() { 3 } else { 0 },
+            );
         } else {
             let brand_hot = self.hit(c, 8, 6, 158, 36, "nav_home");
             c.disc(25, 24, 13, false);
@@ -1531,16 +1456,6 @@ impl App {
             "Stream URL",
             0,
         );
-        self.btn(
-            c,
-            ax + 690,
-            top + 158,
-            124,
-            38,
-            "restore_page",
-            "Tape restore",
-            0,
-        );
         let yy = top + 236;
         c.panel(left, yy, wide, bottom - yy, 6, PANEL, LINE);
         c.fill_rect(left + 1, yy + 1, wide - 2, 46, PANEL_HEAD);
@@ -1732,8 +1647,6 @@ impl App {
             self.draw_settings_tab(c, w, h);
         } else if self.page == Page::Operations {
             self.draw_operations_tab(c, w, h);
-        } else if self.page == Page::Restore {
-            self.draw_restore_tab(c, w, h);
         } else if self.page == Page::Capture {
             if professional {
                 self.draw_pro_studio_workspace(c, w, h);
@@ -1781,7 +1694,6 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
-include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
@@ -2122,295 +2034,6 @@ mod ui_tests {
         }
         let mut c = Canvas::new(1200, 750);
         a.draw(&mut c);
-    }
-
-    #[test]
-    fn the_restore_page_is_reached_and_loads_restores_captures() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("restore-entry");
-        let mut a = App::new(start(true));
-        let mut c = Canvas::new(1200, 750);
-        a.page = Page::Main;
-        a.draw(&mut c);
-        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
-        assert!(
-            keys.contains(&"restore_page"),
-            "The import page carries no tape restore control"
-        );
-        a.action("restore_page").unwrap();
-        assert!(matches!(a.page, Page::Restore));
-        a.draw(&mut c);
-        let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
-        for k in [
-            "restore:mode:intake",
-            "restore:mode:presets",
-            "restore:mode:restore",
-            "restore:intake:source",
-            "restore:intake:survey",
-        ] {
-            assert!(
-                keys.contains(&k),
-                "The restore page is missing the control {k}"
-            );
-        }
-        // Create a real DISCTAPE1 capture, load it on the Restore tab, and run restoration.
-        let tape_path = data.path.join("sample.disctape");
-        let mut tape = crate::vhs_restore::Container::new(
-            64,
-            48,
-            crate::vhs_restore::FieldOrder::TopFieldFirst,
-        );
-        tape.frames.clear();
-        for f in 0..2 {
-            let mut clip = crate::vhs_restore::Clip::new(
-                64,
-                48,
-                crate::vhs_restore::FieldOrder::TopFieldFirst,
-            );
-            for y in 0..48 {
-                for x in 0..64 {
-                    clip.luma[y * 64 + x] =
-                        if (x / 8 + y + f) % 2 == 0 { 160 } else { 80 };
-                }
-            }
-            tape.frames.push(clip);
-        }
-        tape.channels = 2;
-        tape.sample_rate = 48_000;
-        tape.samples = (0..2400)
-            .map(|i| ((i as f32 * 0.05).sin()) * 0.4)
-            .collect();
-        crate::vhs_restore::write_container(&tape_path, &tape).unwrap();
-        a.action("restore:mode:presets").unwrap();
-        a.action("restore:presets:select:0").unwrap();
-        a.action("restore:presets:field:width").unwrap();
-        assert!(
-            a.is_text_input_focused(),
-            "Restore tab text input must report focused to suppress global hotkeys"
-        );
-        a.input("bad");
-        a.action("restore:presets:plan").unwrap();
-        assert!(
-            matches!(a.page, Page::Restore) && a.restore.plan_result.contains("not a number"),
-            "Invalid preset width must stay on Restore page and display error, got: {}",
-            a.restore.plan_result
-        );
-        a.restore.width.clear();
-        a.input("720");
-        a.action("restore:presets:field:height").unwrap();
-        a.input("480");
-        a.action("restore:presets:plan").unwrap();
-        a.action("restore:presets:export").unwrap();
-        assert!(
-            a.restore.plan_result.contains("Preset:") && a.restore.plan_result.contains("720x480 ->"),
-            "restore_export_plan must show preset id and geometry, got: {}",
-            a.restore.plan_result
-        );
-
-        a.action("restore:mode:restore").unwrap();
-        a.draw(&mut c);
-        let vhs_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
-        assert!(
-            vhs_keys.contains(&"restore:vhs:output") && vhs_keys.contains(&"restore:vhs:save"),
-            "Page::Restore VHS view must expose output field and Save Restored Media action: {vhs_keys:?}"
-        );
-        // Selecting field_order before loading must carry forward into loaded frames.
-        a.action("restore:vhs:option:field_order:bottom").unwrap();
-        a.action("restore:vhs:source").unwrap();
-        assert!(a.is_text_input_focused());
-        a.input(tape_path.to_str().unwrap());
-        a.action("restore:vhs:load").unwrap();
-        assert_eq!(
-            a.restore.vhs.frames().len(),
-            2,
-            "restore_load must actually populate frames in VhsRestoreSurface"
-        );
-        assert_eq!(
-            a.restore.vhs.frames()[0].field_order,
-            crate::vhs_restore::FieldOrder::BottomFieldFirst,
-            "pre-selected field_order must apply when capture is loaded"
-        );
-        a.action("restore:vhs:restore").unwrap();
-        assert!(
-            a.restore.vhs_result.contains("2 pictures"),
-            "restore_run must produce a real report, got: {}",
-            a.restore.vhs_result
-        );
-
-        // Unsupported output extension must be refused without creating a bogus file.
-        let bad_mkv = data.path.join("bogus.mkv");
-        a.action("restore:vhs:output").unwrap();
-        assert!(a.is_text_input_focused());
-        a.input(bad_mkv.to_str().unwrap());
-        a.action("restore:vhs:save").unwrap();
-        assert!(
-            a.restore.vhs_result.contains("Unsupported output"),
-            "GUI must refuse unsupported extension, got: {}",
-            a.restore.vhs_result
-        );
-        assert!(
-            !bad_mkv.exists(),
-            "Unsupported extension must not write a bogus file"
-        );
-
-        // Save Restored Media writes real .disctape preserving cleaned audio.
-        let saved_tape = data.path.join("gui_restored.disctape");
-        a.restore.capture_output.clear();
-        a.action("restore:vhs:output").unwrap();
-        a.input(saved_tape.to_str().unwrap());
-        a.action("restore:vhs:save").unwrap();
-        assert!(
-            a.restore.vhs_result.contains("Saved restored media"),
-            "GUI Save Restored Media must confirm saved file, got: {}",
-            a.restore.vhs_result
-        );
-        let read_back = crate::vhs_restore::read_container(&saved_tape).unwrap();
-        assert_eq!(read_back.frames.len(), 2);
-        assert_eq!(read_back.channels, 2);
-        assert_eq!(read_back.sample_rate, 48_000);
-        assert_eq!(read_back.sound_frames(), 1200);
-
-        // Save Restored Media also writes real QuickTime .mov (`ftypqt  `) and .mp4 (`ftypisom`).
-        let saved_mov = data.path.join("gui_restored.mov");
-        a.restore.capture_output.clear();
-        a.action("restore:vhs:output").unwrap();
-        a.input(saved_mov.to_str().unwrap());
-        a.action("restore:vhs:save").unwrap();
-        let mov_bytes = std::fs::read(&saved_mov).unwrap();
-        assert_eq!(&mov_bytes[4..12], b"ftypqt  ");
-
-        // Destructive file-safety on GUI Save Restored Media: refuse existing file overwrite and source == output.
-        a.action("restore:vhs:save").unwrap();
-        assert!(
-            a.restore.vhs_result.contains("Refusing to overwrite"),
-            "GUI must refuse existing output overwrite, got: {}",
-            a.restore.vhs_result
-        );
-        a.restore.capture_output.clear();
-        a.action("restore:vhs:output").unwrap();
-        a.input(tape_path.to_str().unwrap());
-        a.action("restore:vhs:save").unwrap();
-        assert!(
-            a.restore.vhs_result.contains("Refusing to overwrite"),
-            "GUI must refuse source == output clobber, got: {}",
-            a.restore.vhs_result
-        );
-
-        // Stale cached Plan must be cleared when invalid width/height/target is submitted.
-        a.action("restore:mode:presets").unwrap();
-        a.restore.width.clear();
-        a.action("restore:presets:field:width").unwrap();
-        a.input("not_a_num");
-        a.action("restore:presets:plan").unwrap();
-        assert!(a.restore.plan_result.contains("not a number"));
-        a.action("restore:presets:export").unwrap();
-        assert!(
-            a.restore.plan_result.contains("no plan to export"),
-            "Stale plan must not remain exportable after invalid width: {}",
-            a.restore.plan_result
-        );
-
-        // Full Calibrate mode parity on Page::Restore.
-        a.action("restore:mode:calibrate").unwrap();
-        a.draw(&mut c);
-        let cal_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
-        for k in [
-            "restore:cal:source",
-            "restore:cal:output",
-            "restore:cal:size",
-            "restore:cal:reference",
-            "restore:cal:setup",
-            "restore:cal:delay_limit",
-            "restore:cal:run",
-        ] {
-            assert!(cal_keys.contains(&k), "Missing calibrate control {k}");
-        }
-        let cal_gui_out = data.path.join("gui_calibrated.mp4");
-        a.action("restore:cal:source").unwrap();
-        a.input(tape_path.to_str().unwrap());
-        a.action("restore:cal:output").unwrap();
-        a.input(cal_gui_out.to_str().unwrap());
-        a.action("restore:cal:ref:bars").unwrap();
-        a.action("restore:cal:levels:full").unwrap();
-        a.restore.cal_delay_limit.clear();
-        a.action("restore:cal:delay_limit").unwrap();
-        a.input("24");
-        a.action("restore:cal:run").unwrap();
-        assert!(
-            a.restore.cal_result.contains("Calibrated 64x48") && cal_gui_out.exists(),
-            "Calibrate mode on Page::Restore must calibrate and write output, got: {}",
-            a.restore.cal_result
-        );
-        // Re-running on existing output refuses overwrite.
-        a.action("restore:cal:run").unwrap();
-        assert!(
-            a.restore.cal_result.contains("Refusing to overwrite"),
-            "Calibrate mode must refuse overwrite, got: {}",
-            a.restore.cal_result
-        );
-
-        // Full Picture & Sound sub-page control parity on Page::Restore.
-        a.action("restore:mode:restore").unwrap();
-        a.action("restore:vhs:tab:picture").unwrap();
-        a.draw(&mut c);
-        let pic_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
-        for k in [
-            "restore:vhs:field:motion",
-            "restore:vhs:field:luma",
-            "restore:vhs:field:chroma",
-            "restore:vhs:field:temporal",
-            "restore:vhs:field:tracking",
-            "restore:vhs:field:jitter_limit",
-            "restore:vhs:field:workers",
-            "restore:vhs:field:tune",
-        ] {
-            assert!(pic_keys.contains(&k), "Missing picture sub-tab control {k}");
-        }
-        a.restore.vhs_motion_text = 10.0f64.to_string();
-        a.restore.vhs_luma_text = 0.4f64.to_string();
-        a.restore.vhs_chroma_text = 0.5f64.to_string();
-        a.restore.vhs_temporal_text = 0.3f64.to_string();
-        a.restore.vhs_tracking_text = 0.8f64.to_string();
-        a.restore.vhs_jitter_limit_text = "12".into();
-        a.restore.vhs_workers_text = "2".into();
-        let tune_file = data.path.join("advisor.json");
-        std::fs::write(&tune_file, serde_json::json!({"hiss": 0.4}).to_string()).unwrap();
-        a.restore.vhs_tune = tune_file.to_str().unwrap().to_owned();
-
-        a.action("restore:vhs:tab:sound").unwrap();
-        a.draw(&mut c);
-        let snd_keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
-        for k in [
-            "restore:vhs:field:hum",
-            "restore:vhs:option:hum_harmonics:3",
-            "restore:vhs:field:hiss",
-            "restore:vhs:field:click_threshold",
-            "restore:vhs:option:clicks:on",
-            "restore:vhs:option:dc:on",
-        ] {
-            assert!(snd_keys.contains(&k), "Missing sound sub-tab control {k}");
-        }
-        a.action("restore:vhs:option:hum:60").unwrap();
-        a.action("restore:vhs:option:hum_harmonics:3").unwrap();
-        a.restore.vhs_hiss_text = 0.35f64.to_string();
-        a.restore.vhs_click_threshold_text = 4.5f64.to_string();
-        a.restore.vhs_head_switch_text = "4".into();
-
-        let tuned_out = data.path.join("gui_tuned.mp4");
-        a.restore.capture_output = tuned_out.to_str().unwrap().to_owned();
-        a.action("restore:vhs:restore").unwrap();
-        assert!(
-            a.restore.vhs_result.contains("advisor contributed")
-                && a.restore.vhs.settings().picture.jitter_limit == 12
-                && a.restore.vhs.settings().sound.hum_harmonics == 3,
-            "Deep picture/sound/tune settings must take effect: {}",
-            a.restore.vhs_result
-        );
-        a.action("restore:vhs:save").unwrap();
-        assert!(tuned_out.exists(), "Tuned MP4 must be written");
-
-        a.action("close").unwrap();
-        assert!(matches!(a.page, Page::Main));
     }
 
     #[test]
@@ -4021,71 +3644,6 @@ audio_mute track=3 mute=true
         a.action("lib:catalog-undo").unwrap();
         assert!(movies.join("SubA/Stalker 1979 1080p x264.mkv").exists());
         assert!(!movies.join("SubA/Stalker - (1979).mkv").exists());
-    }
-
-    #[test]
-    fn gui_canvas_scales_rendered_dimensions_controls_and_pixels() {
-        let _env_lock = crate::overrides::test_env_lock();
-        let _data = crate::overrides::TestDataDir::new("gui-actual-scaling");
-
-        let mut a = App::new(start(true));
-        a.studio_settings
-            .set_user("layout.display_dpi", crate::settings_registry::SettingValue::Float(96.0))
-            .unwrap();
-        a.studio_settings
-            .set_user(
-                "layout.scale_preference",
-                crate::settings_registry::SettingValue::Text("auto".into()),
-            )
-            .unwrap();
-        let mut c100 = a.create_canvas();
-        a.draw(&mut c100);
-        assert_eq!((c100.w, c100.h), (1200, 750));
-        assert!((c100.scale - 1.0).abs() < 1e-4);
-        let (hit_w, hit_h) = {
-            let hit_100 = a.hits.first().expect("at least one hit control");
-            (hit_100.w, hit_100.h)
-        };
-        let px_w_100 = c100.px(hit_w);
-        let px_h_100 = c100.px(hit_h);
-        let non_bg_100 = c100.data().iter().filter(|&&px| px != BG).count();
-        assert!(non_bg_100 > 1000);
-
-        // Pinning scale preference to 2 doubles physical canvas size, scale factor,
-        // hit-target pixel dimensions, and rendered non-background pixel coverage.
-        a.studio_settings
-            .set_user(
-                "layout.scale_preference",
-                crate::settings_registry::SettingValue::Text("2".into()),
-            )
-            .unwrap();
-        let mut c200 = a.create_canvas();
-        a.draw(&mut c200);
-        assert_eq!((c200.w, c200.h), (2400, 1500));
-        assert!((c200.scale - 2.0).abs() < 1e-4);
-        assert_eq!(c200.px(hit_w), px_w_100 * 2);
-        assert_eq!(c200.px(hit_h), px_h_100 * 2);
-        let non_bg_200 = c200.data().iter().filter(|&&px| px != BG).count();
-        assert!(
-            non_bg_200 > non_bg_100 * 3,
-            "2x scaled render must paint ~4x pixels (1x={non_bg_100}, 2x={non_bg_200})"
-        );
-
-        // Returning to auto with 144 DPI renders at 150% (1800x1125).
-        a.studio_settings
-            .set_user(
-                "layout.scale_preference",
-                crate::settings_registry::SettingValue::Text("auto".into()),
-            )
-            .unwrap();
-        a.studio_settings
-            .set_user("layout.display_dpi", crate::settings_registry::SettingValue::Float(144.0))
-            .unwrap();
-        let mut c150 = a.create_canvas();
-        a.draw(&mut c150);
-        assert_eq!((c150.w, c150.h), (1800, 1125));
-        assert!((c150.scale - 1.5).abs() < 1e-4);
-        assert!(c150.px(hit_h) > px_h_100);
     }
 }
 
