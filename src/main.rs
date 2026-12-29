@@ -145,6 +145,7 @@ mod captions_operation;
 mod midi_control_operation;
 mod edit;
 mod sound;
+mod frame_interpolation;
 mod spectral_audio_editor;
 mod picture;
 mod render;

@@ -5798,6 +5798,9 @@ pub fn validate_descriptor_value(
     if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
         crate::premiere_ingest::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = descriptor.key.strip_prefix("frame_interpolation.") {
+        crate::frame_interpolation::validate_default_field(field, value.to_json())?;
+    }
     Ok(())
 }
 
@@ -6114,6 +6117,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "time_remap",
         "Time remap (source or source_path, output, speed, direction, ramp_shape, speed_points, segments, interpolation, refinements, search_radius, window_radius, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, target_fps, cfr, bit_depth, chroma, preserve_alpha, audio_mode, audio_resync, audio_sync_offset_ms, sync_reference, accelerator)",
         r#"{"speed":1}"#,
+    ),
+    (
+        "frame_interpolation",
+        "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
+        r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":0}"#,
     ),
     (
         "ab_compare",
@@ -6881,6 +6889,65 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "frame_interpolation.scene_cut_threshold", "Normalized luma change that protects a scene cut", ValueType::Float, Unit::Ratio,
+        SettingValue::Float(0.2), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        ("frame_interpolation.refinements", "Motion refinements"),
+        ("frame_interpolation.search_radius", "Motion search radius"),
+        ("frame_interpolation.window_radius", "Motion window radius"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(if key.ends_with("refinements") { 4 } else { 0 }),
+            Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "frame_interpolation.workers", "Motion workers (zero selects the mode default)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    for (key, label, default, choices) in [
+        ("frame_interpolation.accelerator", "Compute route for frame interpolation", "auto", & ["auto", "gpu", "npu", "cpu"][..]),
+        ("frame_interpolation.container", "Video output container", "auto", & ["auto", "mp4", "hybrid_mp4", "fmp4", "mov", "mkv", "webm", "avi", "ts", "flv"][..]),
+        ("frame_interpolation.video_codec", "Video output codec", "auto", & ["auto", "h264", "h264_intra", "hevc_intra", "v210", "yuv16", "rgba16", "vp8"][..]),
+        ("frame_interpolation.audio_codec", "Audio output codec", "auto", & ["auto", "aac", "pcm", "flac", "alac", "ac3", "vorbis"][..]),
+        ("frame_interpolation.rate_control", "Bitrate control mode", "vbr_1pass", & ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"][..]),
+        ("frame_interpolation.bit_depth", "Output bit depth", "auto", & ["auto", "8", "10", "12", "16"][..]),
+        ("frame_interpolation.chroma", "Output chroma subsampling", "auto", & ["auto", "420", "422", "444"][..]),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Text, Unit::Choice,
+            SettingValue::Text(default.into()), Rule::Choice(choices), BOTH_MODES, 2,
+        ));
+    }
+    for (key, label, default, rule) in [
+        ("frame_interpolation.bitrate_kbps", "Target video bitrate", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.max_bitrate_kbps", "Maximum video bitrate", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.qp", "Constant quantizer level", 18, Rule::BoundedInt { min: 0, max: 51 }),
+        ("frame_interpolation.passes", "Rate-control encoding passes", 1, Rule::BoundedInt { min: 1, max: 2 }),
+        ("frame_interpolation.keyframe_interval", "Keyframe interval (zero selects the encoder default)", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.audio_bitrate_kbps", "Audio bitrate (automatic when zero)", 0, Rule::NonNegativeU32),
+        ("frame_interpolation.audio_bit_depth", "Audio bit depth (automatic when zero)", 0, Rule::NonNegativeU32),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), rule, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "frame_interpolation.crf", "Constant rate factor", ValueType::Float, Unit::Level,
+        SettingValue::Float(18.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "frame_interpolation.preserve_alpha", "Preserve source alpha when supported", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
@@ -12227,6 +12294,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "frame_interpolation"
+        || key.starts_with("frame_interpolation.")
         || key == "ab_compare"
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"

@@ -10,6 +10,7 @@ pub(super) fn properties(name: &str, props: &mut Value) {
             | "mixer_widgets"
             | "audio_restoration"
             | "time_remap"
+            | "frame_interpolation"
             | "multicam_sync"
             | "scene_transitions"
     ) {
@@ -108,6 +109,34 @@ pub(super) fn properties(name: &str, props: &mut Value) {
         }
         "time_remap" => {
             crate::net::enrich_time_remap_properties(props);
+        }
+        "frame_interpolation" => {
+            for (key, schema) in [
+                ("target_fps", json!({"type":["number","string"],"minimum":0})),
+                ("scene_cut_threshold", json!({"type":"number","minimum":0,"maximum":1})),
+                ("refinements", json!({"type":"integer","minimum":0})),
+                ("search_radius", json!({"type":"integer","minimum":0})),
+                ("window_radius", json!({"type":"integer","minimum":0})),
+                ("workers", json!({"type":"integer","minimum":0})),
+                ("accelerator", json!({"type":"string","enum":["auto","gpu","npu","cpu"]})),
+                ("container", json!({"type":"string","enum":["auto","mp4","hybrid_mp4","fmp4","mov","mkv","webm","avi","ts","flv"]})),
+                ("video_codec", json!({"type":"string","enum":["auto","h264","h264_intra","hevc_intra","v210","yuv16","rgba16","vp8"]})),
+                ("audio_codec", json!({"type":"string","enum":["auto","aac","pcm","flac","alac","ac3","vorbis"]})),
+                ("rate_control", json!({"type":"string","enum":["vbr_1pass","vbr_2pass","cbr","cqp","crf","lossless"]})),
+                ("bitrate_kbps", json!({"type":"integer","minimum":0})),
+                ("max_bitrate_kbps", json!({"type":"integer","minimum":0})),
+                ("qp", json!({"type":"integer","minimum":0,"maximum":51})),
+                ("crf", json!({"type":"number","minimum":0,"maximum":51})),
+                ("passes", json!({"type":"integer","minimum":1,"maximum":2})),
+                ("keyframe_interval", json!({"type":"integer","minimum":0})),
+                ("bit_depth", json!({"type":["string","integer"],"enum":["auto","8","10","12","16",8,10,12,16]})),
+                ("chroma", json!({"type":"string","enum":["auto","420","422","444"]})),
+                ("preserve_alpha", json!({"type":"boolean"})),
+                ("audio_bitrate_kbps", json!({"type":"integer","minimum":0})),
+                ("audio_bit_depth", json!({"type":["string","integer"],"enum":["auto",0,16,24]})),
+            ] {
+                fields.insert(key.into(), schema);
+            }
         }
         "multicam_sync" => {
             fields.insert("second".into(), json!({"type":"string"}));

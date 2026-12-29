@@ -9423,6 +9423,33 @@ fn operation_result_lines(
             }
             return Some((lines, "Details"));
         }
+        if kind == "frame_interpolation" {
+            let mut lines = Vec::new();
+            if let Some(frames) = resp["video_frames"].as_u64() {
+                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+            }
+            if let Some(source_frames) = resp["source_frames"].as_u64() {
+                let generated = resp["generated_frames"].as_u64().unwrap_or_default();
+                lines.push(format!("{source_frames} source frames   ·   {generated} generated"));
+            }
+            if let Some(detail) = resp["frame_interpolation"].as_object() {
+                let numerator = detail["target_fps_num"].as_u64().unwrap_or_default();
+                let denominator = detail["target_fps_den"].as_u64().unwrap_or(1).max(1);
+                if numerator > 0 {
+                    lines.push(format!("Target rate   {numerator} / {denominator} fps"));
+                }
+                if let Some(threshold) = detail["scene_cut_threshold"].as_f64() {
+                    lines.push(format!("Scene cut threshold   {threshold:.2}"));
+                }
+            }
+            if let Some(frames) = resp["audio_frames"].as_u64() {
+                lines.push(format!("{frames} audio frames   ·   audio kept in sync"));
+            }
+            if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("Output   {output}"));
+            }
+            return Some((lines, "Details"));
+        }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
             if !lines.is_empty() {
