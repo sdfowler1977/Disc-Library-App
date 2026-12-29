@@ -2011,6 +2011,23 @@ fn register_scene_sources(
                     );
                 }
             }
+            SourceKind::Slideshow => {
+                // A deck keeps its place across a scene refresh, so the
+                // running deck is not restarted when the scene changes.
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let deck = super::slideshow::load_deck(&id)?;
+                session.registry_mut().register(
+                    &id,
+                    Box::new(super::slideshow::SlideshowSource::new(
+                        deck,
+                        clock.clone(),
+                        width,
+                        height,
+                    )),
+                );
+            }
             SourceKind::Srt if is_active => {
                 // A scene refresh can reference the same running listener.
                 // Keep its socket and decoder state across layer changes.

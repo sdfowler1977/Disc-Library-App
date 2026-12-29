@@ -27,6 +27,8 @@
 
 #[path = "studio/sources.rs"]
 pub mod sources;
+#[path = "studio/slideshow.rs"]
+pub mod slideshow;
 #[path = "studio/filters.rs"]
 pub mod filters;
 #[path = "studio/scene.rs"]

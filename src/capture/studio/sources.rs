@@ -48,6 +48,8 @@ pub enum SourceKind {
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
     WhepStream,
+    /// A deck of still pictures shown in order.
+    Slideshow,
 }
 
 impl SourceKind {
@@ -64,6 +66,7 @@ impl SourceKind {
             SourceKind::Srt => "srt",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
+            SourceKind::Slideshow => "slideshow",
         }
     }
 
@@ -79,6 +82,7 @@ impl SourceKind {
             "srt" => SourceKind::Srt,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
+            "slideshow" => SourceKind::Slideshow,
             _ => return None,
         })
     }

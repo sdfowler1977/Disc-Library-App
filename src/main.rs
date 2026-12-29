@@ -110,6 +110,7 @@ mod sound;
 mod picture;
 mod render;
 mod playback;
+mod image_decode;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
 mod dvd_nav;

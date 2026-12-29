@@ -83,10 +83,10 @@ pub const ACTIONS: [&str; 7] = [
 
 /// One RGBA picture the projector composes.
 #[derive(Clone, Debug, PartialEq)]
-struct Frame {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
+pub(crate) struct Frame {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
 }
 
 impl Frame {
@@ -750,7 +750,7 @@ fn inflate(data: &[u8], budget_bytes: usize) -> R<Vec<u8>> {
 }
 
 /// Decode PNG bytes into an RGBA frame.
-fn decode_png(data: &[u8]) -> R<Frame> {
+pub(crate) fn decode_png(data: &[u8]) -> R<Frame> {
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return Err("projector picture is not a PNG".to_owned());
     }
@@ -1108,7 +1108,7 @@ fn paeth_predictor(left: u32, up: u32, up_left: u32) -> u32 {
 // PPM reading
 // ---------------------------------------------------------------------------
 
-fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
+pub(crate) fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
     fn is_ppm_ws(byte: u8) -> bool {
         matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
     }
@@ -1262,7 +1262,7 @@ fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
 
 const BMP_HEADER: usize = 54;
 
-fn decode_bmp_bytes(data: &[u8], path: &Path) -> R<Frame> {
+pub(crate) fn decode_bmp_bytes(data: &[u8], path: &Path) -> R<Frame> {
     if data.len() < BMP_HEADER {
         return Err(format!("{}: BMP header is truncated", path.display()));
     }
