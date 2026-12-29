@@ -885,6 +885,51 @@ fn shared_ledger_cell() -> &'static OnceLock<Mutex<ResidencyLedger>> {
     &LEDGER
 }
 
+/// Process-wide test synchronization lock for tests across modules and
+/// targets that mutate the shared R16 budget configuration or assert on exact
+/// shared residency-ledger totals and entries under default parallel execution.
+///
+/// Lock hierarchy: tests that also mutate environment variables via
+/// `overrides::test_env_lock()` must acquire `test_env_lock()` BEFORE calling
+/// `shared_budget_test_lock()` or [`SharedBudgetTestGuard::lock`].
+#[doc(hidden)]
+pub fn shared_budget_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII test guard that serializes access to the process-wide R16 memory
+/// budget via [`shared_budget_test_lock`], snapshots the active shared
+/// configuration and `parallel_encodes` override after acquiring the lock, and
+/// restores both on drop while still holding the lock.
+#[doc(hidden)]
+pub struct SharedBudgetTestGuard {
+    previous_config: BudgetConfig,
+    previous_parallel_encodes: Option<usize>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl SharedBudgetTestGuard {
+    pub fn lock() -> Self {
+        let lock = shared_budget_test_lock();
+        Self {
+            previous_config: shared_config(),
+            previous_parallel_encodes: shared_parallel_encodes(),
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for SharedBudgetTestGuard {
+    fn drop(&mut self) {
+        set_shared_parallel_encodes(self.previous_parallel_encodes);
+        let _ = apply_shared_config(self.previous_config);
+    }
+}
+
 fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
     if fresh.accelerator_total > 0 {
         MemoryCapacity {
@@ -3517,6 +3562,7 @@ mod tests {
 
     #[test]
     fn yolo_mode_lifts_all_ceilings_and_runtime_caps_and_standard_restores_half() {
+        let _budget_guard = SharedBudgetTestGuard::lock();
         assert_eq!(ResourceMode::parse("yolo"), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::parse("  YOLO "), Some(ResourceMode::Yolo));
         assert_eq!(ResourceMode::Yolo.label(), "YOLO");
@@ -3697,6 +3743,7 @@ mod tests {
 
     #[test]
     fn local_budget_override_isolates_thread_from_shared_state() {
+        let _budget_lock = shared_budget_test_lock();
         let saved = shared_config();
         let tight = BudgetConfig {
             mode: ResourceMode::Standard,
@@ -3753,5 +3800,133 @@ mod tests {
         assert_eq!(budget_config_epoch(), epoch_before);
 
         apply_shared_config(saved);
+    }
+
+    #[test]
+    fn shared_budget_test_lock_serializes_concurrent_ledger_access_across_threads() {
+        use std::sync::{Arc, Barrier};
+
+        let threads = 4usize;
+        let rounds = 4usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let active_holders = Arc::new(AtomicUsize::new(0));
+        let peak_holders = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            let active_holders = Arc::clone(&active_holders);
+            let peak_holders = Arc::clone(&peak_holders);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..rounds {
+                    let _lock = shared_budget_test_lock();
+                    struct ActiveHolder<'a>(&'a AtomicUsize);
+                    impl Drop for ActiveHolder<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let now = active_holders.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _active = ActiveHolder(&active_holders);
+                    peak_holders.fetch_max(now, Ordering::SeqCst);
+                    assert_eq!(now, 1, "shared_budget_test_lock must never allow overlap");
+
+                    let baseline = shared_status().resident_system;
+                    let chunk = 32 * 1024u64;
+                    let _local = enter_local_config(BudgetConfig {
+                        mode: ResourceMode::Standard,
+                        ceiling: Ceiling::Bytes(baseline + chunk),
+                        reserve: None,
+                    });
+                    let scope = format!("test:shared_lock_{tid}_{round}");
+                    let lease = BudgetLease::reserve(&scope, chunk, false)
+                        .expect("exact-fit reservation must succeed under shared test lock");
+                    assert!(
+                        BudgetLease::reserve("test:shared_lock_overflow", 1, false).is_err(),
+                        "exact-fit reservation must consume remaining headroom"
+                    );
+                    std::thread::yield_now();
+                    drop(lease);
+                    assert_eq!(
+                        shared_status().resident_system,
+                        baseline,
+                        "dropping lease under shared lock must restore baseline cleanly"
+                    );
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("worker thread must succeed");
+        }
+        assert_eq!(peak_holders.load(Ordering::SeqCst), 1);
+        assert_eq!(active_holders.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn shared_budget_test_guard_serializes_config_mutations_and_restores_under_lock() {
+        use std::sync::{Arc, Barrier};
+
+        // First establish a known baseline under the lock.
+        let baseline_guard = SharedBudgetTestGuard::lock();
+        let baseline_cfg = shared_config();
+        let baseline_pe = shared_parallel_encodes();
+        drop(baseline_guard);
+
+        let threads = 4usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for round in 0..3usize {
+                    let _guard = SharedBudgetTestGuard::lock();
+                    assert_eq!(
+                        shared_config(),
+                        baseline_cfg,
+                        "prior thread must restore shared_config before releasing lock"
+                    );
+                    assert_eq!(
+                        shared_parallel_encodes(),
+                        baseline_pe,
+                        "prior thread must restore parallel_encodes before releasing lock"
+                    );
+
+                    let custom = BudgetConfig {
+                        mode: if (tid + round) % 2 == 0 {
+                            ResourceMode::Standard
+                        } else {
+                            ResourceMode::Yolo
+                        },
+                        ceiling: Ceiling::Bytes(((tid + 1) * (round + 1) * 64 * 1024) as u64),
+                        reserve: Some(0),
+                    };
+                    let custom_pe = Some(tid + round + 2);
+                    let _ = apply_shared_config(custom);
+                    let _ = set_shared_parallel_encodes(custom_pe);
+                    std::thread::yield_now();
+
+                    assert_eq!(
+                        shared_config(),
+                        custom,
+                        "no concurrent mutator may overwrite shared_config while guard is held"
+                    );
+                    assert_eq!(
+                        shared_parallel_encodes(),
+                        custom_pe,
+                        "no concurrent mutator may overwrite parallel_encodes while guard is held"
+                    );
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().expect("guard worker thread must succeed");
+        }
+        let _verify = SharedBudgetTestGuard::lock();
+        assert_eq!(shared_config(), baseline_cfg);
+        assert_eq!(shared_parallel_encodes(), baseline_pe);
     }
 }
