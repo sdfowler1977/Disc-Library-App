@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:fb7563f24612c87ad67d841af40fbb9d94266f674217045bbbae387a94c83117",
+  "content_digest": "sha256:de381527f81d0e03e660888ca8e53d3a2fd76246292df0c60eb36e88efcf5d5e",
   "controls": {
     "web_page": {
       "label": "Web page source",

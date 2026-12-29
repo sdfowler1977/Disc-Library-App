@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use crate::media_pipeline::mkv;
 use crate::media_pipeline::mp4;
 use crate::media_pipeline::transport::{Codec, TsDemuxer};
 use crate::pgs_subtitles::PgsAssembler;
@@ -52,6 +53,8 @@ pub enum SourceKind {
     ProgramStream,
     /// A transport stream carrying disc presentation graphics.
     TransportStream,
+    /// A Matroska container carrying presentation graphics or VobSub tracks.
+    Matroska,
     /// A movie file carrying a subtitle track of its own.
     Movie,
 }
@@ -65,6 +68,7 @@ impl SourceKind {
             SourceKind::Idx => "vobsub-index",
             SourceKind::ProgramStream => "mpeg-program-stream",
             SourceKind::TransportStream => "mpeg-transport-stream",
+            SourceKind::Matroska => "matroska-subtitle-track",
             SourceKind::Movie => "movie-subtitle-track",
         }
     }
@@ -81,6 +85,12 @@ pub struct Source {
 
 /// Read the image subtitles a file holds.
 pub fn read(path: &Path) -> Result<Source, String> {
+    read_with_track_language(path, "")
+}
+
+/// Read the image subtitles a file holds, preferring a subtitle track whose
+/// language matches `track_language` when non-empty.
+pub fn read_with_track_language(path: &Path, track_language: &str) -> Result<Source, String> {
     let name = path
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -90,7 +100,8 @@ pub fn read(path: &Path) -> Result<Source, String> {
         "sub" => read_sub(path),
         "idx" => read_idx(path),
         "ts" | "m2ts" => read_transport(path),
-        "mp4" | "m4v" | "mov" => read_movie(path),
+        "mkv" | "mks" | "mka" => read_mkv(path, track_language),
+        "mp4" | "m4v" | "mov" => read_movie(path, track_language),
         _ => read_program_stream(path),
     }
 }
@@ -270,24 +281,155 @@ fn read_transport(path: &Path) -> Result<Source, String> {
     })
 }
 
+/// Compare a track's 3-letter ISO-639-2 language tag against a requested filter.
+fn track_language_matches(track_lang: &[u8; 3], wanted: &str) -> bool {
+    let wanted = wanted.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return true;
+    }
+    let tag = std::str::from_utf8(track_lang)
+        .unwrap_or("")
+        .trim_matches(char::from(0))
+        .trim()
+        .to_ascii_lowercase();
+    tag == wanted
+}
+
+/// Read a Matroska container carrying Blu-ray PGS (`S_HDMV/PGS`) or VobSub
+/// (`S_VOBSUB`) image subtitle tracks.
+fn read_mkv(path: &Path, track_language: &str) -> Result<Source, String> {
+    let meta = mkv::read_mkv_metadata(path)
+        .map_err(|error| format!("Cannot read the tracks of {}: {error}", path.display()))?;
+    let image_tracks: Vec<&mkv::MkvDemuxTrack> = meta
+        .tracks
+        .iter()
+        .filter(|track| {
+            track.track_type == 17
+                && (track.codec_id == "S_HDMV/PGS" || track.codec_id == "S_VOBSUB")
+        })
+        .collect();
+    if image_tracks.is_empty() {
+        return Err(format!("{} holds no image subtitle track", path.display()));
+    }
+    let chosen = image_tracks
+        .iter()
+        .copied()
+        .find(|track| track_language_matches(&track.language, track_language))
+        .ok_or_else(|| {
+            format!(
+                "{} holds no image subtitle track for language {}",
+                path.display(),
+                track_language.trim()
+            )
+        })?;
+    let target_track_number = chosen.track_number;
+    let is_pgs = chosen.codec_id == "S_HDMV/PGS";
+
+    let mut assembler = PgsAssembler::default();
+    let mut frames = Vec::new();
+    mkv::stream_mkv_blocks(path, |_meta, blk| {
+        if blk.track_number != target_track_number {
+            return Ok(true);
+        }
+        for frame in &blk.frames {
+            if is_pgs {
+                if frame.starts_with(b"PG") && frame.len() >= 10 {
+                    for set in presentation_graphics_sets(frame) {
+                        assembler.push_pes_payload(set.pts_ms, &set.raw_segments);
+                    }
+                } else {
+                    assembler.push_pes_payload(blk.pts_ms, frame);
+                }
+            } else {
+                if frame.len() < 10 {
+                    continue;
+                }
+                let pictures = dvd_spu_parse(frame)
+                    .map_err(|error| format!("Cannot read a subpicture: {error}"))?;
+                let dur_ms = blk.duration_ms.unwrap_or(2_000).max(1);
+                for picture in pictures {
+                    let mut out = frame_from_picture(&picture, Some(frame.to_vec()));
+                    let rel_start = picture.start_ms;
+                    let rel_end = picture.end_ms;
+                    out.start_ms = blk.pts_ms.saturating_add(rel_start);
+                    out.end_ms = if rel_end > rel_start {
+                        blk.pts_ms.saturating_add(rel_end)
+                    } else {
+                        out.start_ms.saturating_add(dur_ms)
+                    };
+                    frames.push(out);
+                }
+            }
+        }
+        Ok(true)
+    })
+    .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+
+    if is_pgs {
+        let sets = assembler.finish();
+        frames = presentation_graphics_frames(&sets);
+    }
+    Ok(Source {
+        kind: SourceKind::Matroska,
+        frames,
+    })
+}
+
 /// Read a movie file that carries a subtitle track of its own.
-fn read_movie(path: &Path) -> Result<Source, String> {
+fn read_movie(path: &Path, track_language: &str) -> Result<Source, String> {
     let tracks = mp4::read_tracks(path)
         .map_err(|error| format!("Cannot read the tracks of {}: {error}", path.display()))?;
-    let subtitle = tracks
+    let image_tracks: Vec<&mp4::Mp4Track> = tracks
         .iter()
-        .find(|track| track.is_subtitle())
-        .ok_or_else(|| format!("{} holds no subtitle track", path.display()))?;
+        .filter(|track| &track.handler == b"subp" || track.codec == "mp4s")
+        .collect();
+    let candidate_tracks: Vec<&mp4::Mp4Track> = if !image_tracks.is_empty() {
+        image_tracks
+    } else {
+        tracks.iter().filter(|track| track.is_subtitle()).collect()
+    };
+    if candidate_tracks.is_empty() {
+        return Err(format!("{} holds no subtitle track", path.display()));
+    }
+    let subtitle = candidate_tracks
+        .into_iter()
+        .find(|track| track_language_matches(&track.language, track_language))
+        .ok_or_else(|| {
+            format!(
+                "{} holds no subtitle track for language {}",
+                path.display(),
+                track_language.trim()
+            )
+        })?;
+    let timeline = subtitle
+        .presentation_timeline()
+        .map_err(|error| format!("Cannot read subtitle timing in {}: {error}", path.display()))?;
+    let timescale = u64::from(subtitle.timescale.max(1));
     let mut file = std::fs::File::open(path)
         .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let mut frames = Vec::new();
-    for index in 0..subtitle.sizes.len() {
-        let sample = mp4::read_sample(&mut file, subtitle, index)
+    for entry in &timeline.samples {
+        let sample = mp4::read_sample(&mut file, subtitle, entry.decode_index)
             .map_err(|error| format!("Cannot read a subtitle sample: {error}"))?;
+        if sample.len() < 10 {
+            // Skip empty gap/clear samples emitted between timed subpictures.
+            continue;
+        }
+        let sample_pts_ms = entry.pts.saturating_mul(1_000) / timescale;
+        let sample_dur_ms = entry.duration.saturating_mul(1_000) / timescale;
         let pictures = dvd_spu_parse(&sample)
             .map_err(|error| format!("Cannot read a subpicture: {error}"))?;
         for picture in pictures {
-            frames.push(frame_from_picture(&picture, Some(sample.clone())));
+            let mut frame = frame_from_picture(&picture, Some(sample.clone()));
+            let rel_start = picture.start_ms;
+            let rel_end = picture.end_ms;
+            frame.start_ms = sample_pts_ms.saturating_add(rel_start);
+            frame.end_ms = if rel_end > rel_start {
+                sample_pts_ms.saturating_add(rel_end)
+            } else {
+                frame.start_ms.saturating_add(sample_dur_ms.max(1))
+            };
+            frames.push(frame);
         }
     }
     Ok(Source {
@@ -312,9 +454,19 @@ fn read_presentation_graphics(path: &Path, data: &[u8]) -> Result<Source, String
 /// The display sets of a presentation-sequence file that holds disc
 /// presentation graphics.
 ///
-/// Every segment of the file carries the time it is shown for, so the sets are
-/// cut where one display set ends and the next begins.
+/// Supports both the standard 13-byte Blu-ray `.sup` segment header
+/// (`"PG"` + 4-byte PTS + 4-byte DTS + 1-byte type + 2-byte length) and the
+/// compact 9-byte header without DTS.
 fn presentation_graphics_sets(data: &[u8]) -> Vec<crate::pgs_subtitles::PgsDisplaySet> {
+    use crate::pgs_subtitles::{
+        PGS_SEG_END, PGS_SEG_ODS, PGS_SEG_PCS, PGS_SEG_PDS, PGS_SEG_WDS,
+    };
+    let is_seg = |b: u8| {
+        matches!(
+            b,
+            PGS_SEG_PDS | PGS_SEG_ODS | PGS_SEG_PCS | PGS_SEG_WDS | PGS_SEG_END
+        )
+    };
     let mut assembler = PgsAssembler::default();
     let mut at = 0usize;
     while at + 9 <= data.len() {
@@ -324,10 +476,26 @@ fn presentation_graphics_sets(data: &[u8]) -> Vec<crate::pgs_subtitles::PgsDispl
         }
         let ticks = u32::from_be_bytes([data[at + 2], data[at + 3], data[at + 4], data[at + 5]]);
         let pts_ms = u64::from(ticks) * 1_000 / 90;
-        let size = u16::from_be_bytes([data[at + 7], data[at + 8]]) as usize;
-        let end = (at + 9 + size).min(data.len());
-        assembler.push_pes_payload(pts_ms, &data[at + 6..end]);
-        at = end;
+        // Prefer standard 13-byte Blu-ray .sup header (PG + PTS + DTS + type + len).
+        if at + 13 <= data.len() && is_seg(data[at + 10]) {
+            let size = u16::from_be_bytes([data[at + 11], data[at + 12]]) as usize;
+            let end = at + 13 + size;
+            if end <= data.len()
+                && (end == data.len() || (end + 2 <= data.len() && &data[end..end + 2] == b"PG"))
+            {
+                assembler.push_pes_payload(pts_ms, &data[at + 10..end]);
+                at = end;
+                continue;
+            }
+        }
+        if is_seg(data[at + 6]) {
+            let size = u16::from_be_bytes([data[at + 7], data[at + 8]]) as usize;
+            let end = (at + 9 + size).min(data.len());
+            assembler.push_pes_payload(pts_ms, &data[at + 6..end]);
+            at = end;
+            continue;
+        }
+        at += 2;
     }
     assembler.finish()
 }
@@ -341,7 +509,7 @@ fn presentation_graphics_frames(
         .map(|cue| Frame {
             start_ms: cue.pts_ms,
             end_ms: cue.pts_ms + cue.duration_ms,
-            forced: false,
+            forced: cue.forced,
             width: cue.width,
             height: cue.height,
             ink: cue.coverage,
