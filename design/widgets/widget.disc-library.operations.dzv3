@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:acc429d55bb0f09b171c1385a22914aab7a47e9f21077ce56a2c49e82359a6fa",
+  "content_digest": "sha256:711289fe04e789b7cdb2157286507b1a12f62f07fc1c7ba0a3f8e4af936d4f2f",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -626,6 +626,37 @@
         "start_number:uint",
         "digits:uint",
         "overwrite:bool",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "dds_sequence": {
+      "label": "DDS texture sequence",
+      "actions": [
+        "export",
+        "import",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "folder:path",
+        "output:path",
+        "compression:choice:uncompressed_rgba|uncompressed_rgba16|uncompressed_rgba16f|bc1|bc2|bc3|bc4|bc5|bc6|bc7",
+        "header:choice:classic|dx10",
+        "mipmaps:bool",
+        "alpha:choice:source|opaque|premultiplied",
+        "import_codec:choice:auto|uncompressed_rgba|prores_4444|prores_4444_xq|h264",
+        "bitrate_kbps:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "read_cache_frames:uint",
+        "memory_budget_mb:uint",
         "workers:uint",
         "yolo:bool"
       ]
