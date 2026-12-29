@@ -3874,6 +3874,112 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The panel lines of one beat and tempo analysis: the source, the detected
+/// tempo with its confidence, the onset, beat and downbeat counts, every
+/// tempo run and change, and the files an export or split wrote.
+fn format_beat_analysis_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Analyzed: {input}"));
+    }
+    let tempo = match response["tempo_bpm"].as_f64() {
+        Some(bpm) => format!("{bpm:.2} BPM"),
+        None => "no tempo found".to_owned(),
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{tempo}  ·  confidence {:.2}  ·  {} onsets  ·  {} beats  ·  {} downbeats",
+            response["tempo_confidence"].as_f64().unwrap_or(0.0),
+            response["onset_count"].as_u64().unwrap_or(0),
+            response["beat_count"].as_u64().unwrap_or(0),
+            response["downbeat_count"].as_u64().unwrap_or(0),
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{:.1}s at {} Hz / {} ch",
+            response["duration_seconds"].as_f64().unwrap_or(0.0),
+            response["sample_rate"].as_u64().unwrap_or(0),
+            response["channels"].as_u64().unwrap_or(0),
+        ),
+    );
+    if let Some(runs) = response["tempo_runs"].as_array() {
+        for run in runs {
+            let index = run["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Tempo run {index}: {:.2} BPM  ·  {:.1}s - {:.1}s  ·  {} onsets",
+                    run["bpm"].as_f64().unwrap_or(0.0),
+                    run["start_seconds"].as_f64().unwrap_or(0.0),
+                    run["end_seconds"].as_f64().unwrap_or(0.0),
+                    run["onset_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    if let Some(changes) = response["tempo_changes"].as_array() {
+        for change in changes {
+            let index = change["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Tempo change {index}: {:.2} -> {:.2} BPM at {:.1}s",
+                    change["from_bpm"].as_f64().unwrap_or(0.0),
+                    change["to_bpm"].as_f64().unwrap_or(0.0),
+                    change["at_seconds"].as_f64().unwrap_or(0.0),
+                ),
+            );
+        }
+    }
+    if let Some(sidecar) = response["bpm_sidecar"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("BPM tag: {sidecar}"));
+    }
+    if let Some(files) = response["files"].as_array() {
+        let mode = response["split_mode"].as_str().unwrap_or("beats");
+        let format = response["split_format"].as_str().unwrap_or("pcm16");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Split by {mode} as {format}: {} segment(s)",
+                files.len()
+            ),
+        );
+        for file in files {
+            let index = file["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Segment {index}: {}  ·  {:.1}s - {:.1}s  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["start_seconds"].as_f64().unwrap_or(0.0),
+                    file["end_seconds"].as_f64().unwrap_or(0.0),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    if let Some(exports) = response["exports"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!("{} export(s) written", exports.len()),
+        );
+        for file in exports {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Wrote {}  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
 /// The lines the music video ripper's own report is read as.
 fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -5449,6 +5555,51 @@ fn format_tiff_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_tga_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(24);
+    let storage = if response["rle"].as_bool().unwrap_or(false) {
+        "run-length"
+    } else {
+        "raw"
+    };
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {depth}-bit Targa {storage}"
+    ));
+    let origin = response["origin"].as_str().unwrap_or("bottom_left");
+    let order = response["order"].as_str().unwrap_or("left_right");
+    let alpha = response["alpha"].as_str().unwrap_or("keep");
+    lines.push(format!(
+        "Origin {origin} · order {order} · alpha {alpha}"
+    ));
+    if response["yolo"].as_bool().unwrap_or(false) {
+        lines.push("Memory and worker budgets lifted".to_owned());
+    }
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+    lines.push(format!("{workers} workers · {bytes} bytes written"));
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first["path"].as_str().unwrap_or_default();
+                let last = last["path"].as_str().unwrap_or_default();
+                if !first.is_empty() && !last.is_empty() {
+                    if first == last {
+                        push_wrapped(&mut lines, format!("File: {first}"));
+                    } else {
+                        push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("export");
@@ -5495,6 +5646,157 @@ fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String>
                 }
             }
             _ => {}
+        }
+    }
+    lines
+}
+
+fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let sampling = response["sampling"].as_str().unwrap_or("interval");
+    let frames = response["sampled_frames"].as_u64().unwrap_or(0);
+    let sheets = response["sheets"].as_u64().unwrap_or(0);
+    let width = response["sheet_width"].as_u64().unwrap_or(0);
+    let height = response["sheet_height"].as_u64().unwrap_or(0);
+    let thumb_w = response["thumbnail_width"].as_u64().unwrap_or(0);
+    let thumb_h = response["thumbnail_height"].as_u64().unwrap_or(0);
+    let rows = response["rows"].as_u64().unwrap_or(0);
+    let columns = response["columns"].as_u64().unwrap_or(0);
+    let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+    let sheet_word = if sheets == 1 { "sheet" } else { "sheets" };
+    lines.push(format!(
+        "{frames} frames on {sheets} {sheet_word} · {width} x {height} {format}"
+    ));
+    let mut details = format!(
+        "{rows} x {columns} grid · {thumb_w} x {thumb_h} thumbnails · {sampling} sampling"
+    );
+    if let Some(workers) = response["workers"].as_u64() {
+        details.push_str(&format!(" · workers {workers}"));
+    }
+    lines.push(details);
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    push_wrapped(&mut lines, format!("File: {first}"));
+                } else {
+                    push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+fn format_adaptive_stream_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("export");
+    match action {
+        "inspect" => {
+            let container = response["container"].as_str().unwrap_or("unknown");
+            let duration = response["duration_us"].as_u64().unwrap_or(0);
+            lines.push(format!("Source {container}   ·   {:.2} seconds", duration as f64 / 1_000_000.0));
+            if let Some(video) = response["video"].as_object() {
+                let width = video["width"].as_u64().unwrap_or(0);
+                let height = video["height"].as_u64().unwrap_or(0);
+                let num = video["fps_numerator"].as_u64().unwrap_or(0);
+                let den = video["fps_denominator"].as_u64().unwrap_or(1).max(1);
+                let pictures = video["pictures"].as_u64().unwrap_or(0);
+                lines.push(format!(
+                    "{width} x {height}   ·   {:.3} fps   ·   {pictures} pictures",
+                    num as f64 / den as f64
+                ));
+            }
+            if let Some(tracks) = response["audio_tracks"].as_array() {
+                for track in tracks {
+                    let language = track["language"].as_str().unwrap_or("und");
+                    let rate = track["sample_rate"].as_u64().unwrap_or(0);
+                    let channels = track["channels"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "Audio {language}   ·   {rate} Hz   ·   {channels} channels"
+                    ));
+                }
+            }
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("File: {source}"));
+            }
+        }
+        "validate" => {
+            let status = response["status"].as_str().unwrap_or("unknown");
+            let files = response["files"].as_u64().unwrap_or(0);
+            let playlists = response["playlists"].as_u64().unwrap_or(0);
+            let manifests = response["manifests"].as_u64().unwrap_or(0);
+            let segments = response["segments"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Package {status}   ·   {files} files   ·   {playlists} playlists   ·   {manifests} manifests   ·   {segments} segments"
+            ));
+            if let Some(problems) = response["problems"].as_array() {
+                for problem in problems.iter().take(8) {
+                    push_wrapped(&mut lines, problem.as_str().unwrap_or_default().to_owned());
+                }
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Folder: {output}"));
+            }
+        }
+        _ => {
+            let status = response["status"].as_str().unwrap_or("unknown");
+            let segments = response["segments"].as_u64().unwrap_or(0);
+            let duration = response["duration_us"].as_u64().unwrap_or(0);
+            let files = response["files_written"].as_u64().unwrap_or(0);
+            let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Package {status}   ·   {segments} segments   ·   {:.2} seconds   ·   {files} files   ·   {:.1} MiB",
+                duration as f64 / 1_000_000.0,
+                bytes as f64 / 1_048_576.0
+            ));
+            if let Some(mode) = response["resource_mode"].as_str() {
+                let workers = response["active_workers"]
+                    .as_u64()
+                    .or_else(|| response["workers"].as_u64())
+                    .unwrap_or(1);
+                let pref = response["encoder_preference"].as_str().unwrap_or("auto");
+                let mut line = format!("Policy {mode}   ·   {workers} workers   ·   encoder {pref}");
+                if response["truncated"].as_bool().unwrap_or(false) {
+                    line.push_str("   ·   truncated at max_frames");
+                }
+                lines.push(line);
+            }
+            if let Some(renditions) = response["video_renditions"].as_array() {
+                for rendition in renditions {
+                    let id = rendition["id"].as_str().unwrap_or_default();
+                    let width = rendition["width"].as_u64().unwrap_or(0);
+                    let height = rendition["height"].as_u64().unwrap_or(0);
+                    let count = rendition["segments"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "Video {id}   ·   {width} x {height}   ·   {count} segments"
+                    ));
+                }
+            }
+            if let Some(tracks) = response["audio_tracks"].as_array() {
+                for track in tracks {
+                    let language = track["language"].as_str().unwrap_or("und");
+                    let rate = track["sample_rate"].as_u64().unwrap_or(0);
+                    let channels = track["channels"].as_u64().unwrap_or(0);
+                    let count = track["segments"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "Audio {language}   ·   {rate} Hz   ·   {channels} channels   ·   {count} segments"
+                    ));
+                }
+            }
+            if let Some(tracks) = response["subtitle_tracks"].as_array() {
+                for track in tracks {
+                    let language = track["language"].as_str().unwrap_or("und");
+                    let cues = track["cues"].as_u64().unwrap_or(0);
+                    lines.push(format!("Subtitles {language}   ·   {cues} cues"));
+                }
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Saved to {output}"));
+            }
         }
     }
     lines
@@ -9413,6 +9715,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "tga_sequence_export" {
+            let lines = format_tga_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "webp_sequence" {
             let lines = format_webp_sequence_lines(resp);
             if !lines.is_empty() {
@@ -9447,6 +9755,18 @@ fn operation_result_lines(
             let lines = format_cineon_sequence_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Cineon"));
+            }
+        }
+        if kind == "contact_sheet" {
+            let lines = format_contact_sheet_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Contact sheet"));
+            }
+        }
+        if kind == "adaptive_stream_export" {
+            let lines = format_adaptive_stream_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Stream"));
             }
         }
         if kind == "dvd_remote" {
@@ -9833,6 +10153,12 @@ fn operation_result_lines(
             let lines = format_scene_cut_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Cut list"));
+            }
+        }
+        if kind == "beat_analysis" {
+            let lines = format_beat_analysis_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Beats"));
             }
         }
         if kind == "watch_folder_auto_convert" {
@@ -11686,6 +12012,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "beat_analysis" {
+            if let Ok(allowed) = crate::beat_analysis::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "library_export" {
             if let Ok(allowed) = crate::library_export::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -11939,8 +12273,10 @@ impl OperationPanel {
                 | "broadcast_capture"
                 | "motion_tracking_masks"
                 | "cineon_sequence_export"
+                | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "contact_sheet"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -12508,6 +12844,12 @@ impl OperationPanel {
             }
             if self.kind == "scene_cut"
                 && !crate::scene_cut::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "beat_analysis"
+                && !crate::beat_analysis::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;
@@ -13735,6 +14077,8 @@ impl App {
                 "burn"
             } else if value == "animated_gif" {
                 "export"
+            } else if value == "adaptive_stream_export" {
+                "export"
             } else if value == "captions" {
                 "report"
             } else if value == "render_delay" {
@@ -13769,7 +14113,7 @@ impl App {
                 "track"
             } else if value == "scene_cut" {
                 "analyze"
-            } else if value == "cineon_sequence_export" {
+            } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
             } else if value == "midi_control" {
                 "devices"
@@ -13857,6 +14201,21 @@ impl App {
                     "overwrite",
                 ] {
                     let saved = format!("tiff_sequence.{key}");
+                    let (_, origin) = settings
+                        .get_with_origin(&saved)
+                        .map_err(|e| e.to_string())?;
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), settings.get_bool(&saved).unwrap_or(false));
+                }
+            }
+            if value == "tga_sequence_export" {
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for key in ["rle", "yolo"] {
+                    let saved = format!("tga_sequence_export.{key}");
                     let (_, origin) = settings
                         .get_with_origin(&saved)
                         .map_err(|e| e.to_string())?;
@@ -19505,6 +19864,215 @@ mod operation_tests {
         assert_eq!((movie.width,movie.height,movie.frames.len()),(96,64,4));
         let inspected = crate::spherical_video::operation(&serde_json::json!({"source":output,"action":"inspect"})).unwrap();
         assert_eq!(inspected["metadata"]["projection"], "mesh");
+    }
+
+    /// A small movie for the adaptive streaming panel: 128x96 at 25 fps, ten
+    /// keyframes and a 440 Hz tone, so the default four second segment grid
+    /// holds the whole picture and sound in one segment.
+    fn write_adaptive_panel_movie(path: &std::path::Path) {
+        use crate::media_pipeline::aac::AacEncoder;
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
+        use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
+        use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut config = H264EncoderConfig::new(128, 96, 25, 2_000);
+        config.rate_control = RateControlMode::Cqp { qp: 4 };
+        config.keyframe_interval = 1;
+        config.b_frames = 0;
+        let mut encoder = RealH264Encoder::with_config(config);
+        let frame_us = 1_000_000 / 25;
+        let mut writer = Mp4Writer::create(path, 128, 96, 25, &MediaTags::default(), &[])
+            .expect("the panel fixture is created");
+        writer.set_video_config(encoder.avcc_record());
+        let aac = AacEncoder::new(48_000, 2, 128);
+        let audio_id = writer.add_audio(AudioTrackSpec::aac(
+            "Main",
+            *b"eng",
+            aac.sample_rate,
+            aac.channels,
+            aac.audio_specific_config(),
+        ));
+        let chroma = vec![128u8; 64 * 48];
+        for index in 0..10usize {
+            let level = (16 + (index as u32 * 8) % 224) as u8;
+            let luma = vec![level; 128 * 96];
+            let mut batch = encoder.encode_picture(
+                &topology,
+                &luma,
+                &chroma,
+                &chroma,
+                (index as u64) * frame_us,
+                true,
+            );
+            batch.append(&mut encoder.flush_pictures(&topology));
+            assert!(!batch.is_empty(), "picture {index} is coded");
+            for (coded, _) in &batch {
+                writer
+                    .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                    .expect("the video sample is written");
+            }
+        }
+        let total_audio_frames = ((10usize * 48_000) / 25).div_ceil(1024) * 1024;
+        let mut pcm = Vec::with_capacity(total_audio_frames * 2);
+        for n in 0..total_audio_frames {
+            let s =
+                ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 8192.0)
+                    as i16;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        for encoded in aac.encode_pcm(&pcm, 0) {
+            writer
+                .write_audio_sample(audio_id, &encoded.data)
+                .expect("the audio sample is written");
+        }
+        writer.finish().expect("the panel fixture is finished");
+    }
+
+    #[test]
+    fn adaptive_stream_export_panel_exports_inspects_and_validates() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("adaptive-panel");
+        let source = data.path.join("tone.mp4");
+        write_adaptive_panel_movie(&source);
+        let output = data.path.join("package");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:adaptive_stream_export").unwrap();
+        app.draw(&mut canvas);
+        // Every declared action and the first field page are reachable.
+        for action in [
+            "op:action:export",
+            "op:action:inspect",
+            "op:action:validate",
+            "op:field:source",
+            "op:field:output",
+            "op:field:segment_ms",
+            "op:field:renditions",
+            "op:fields:1",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        // The segment format is a segmented control with one button per option.
+        for action in ["op:choice:segment_format:fmp4", "op:choice:segment_format:ts"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        // The second field page carries the remaining typed controls.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:audio_bitrate_kbps",
+            "op:field:subtitles",
+            "op:field:naming",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        // The sample-rate cycle embeds the next option in its hit action, and
+        // the verify switch renders as a bool toggle.
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action.starts_with("op:choice:audio_sample_rate:")),
+            "the audio sample rate cycle control is missing"
+        );
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:toggle:verify"),
+            "op:toggle:verify"
+        );
+        // The resource execution controls are exposed on page 1 (cycle control) and page 2.
+        for choice in ["auto", "standard", "performance", "yolo"] {
+            let action = format!("op:choice:resource_mode:{choice}");
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "missing cycle option {action}"
+            );
+            app.action(&action).unwrap();
+            app.draw(&mut canvas);
+        }
+        // Reset resource_mode back to auto before exporting.
+        app.action("op:choice:resource_mode:auto").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:workers",
+            "op:choice:encoder_preference:auto",
+            "op:choice:encoder_preference:hardware",
+            "op:choice:encoder_preference:software",
+            "op:field:max_frames",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let receipt: OperationValue = serde_json::from_str(&app.operation.result)
+            .unwrap_or_else(|error| {
+                panic!("the export receipt is JSON: {error}\n{}", app.operation.result)
+            });
+        assert_eq!(receipt["status"], "exported");
+        assert_eq!(receipt["segments"], 1);
+        assert_eq!(receipt["video_renditions"][0]["id"], "h264_96p");
+        assert_eq!(receipt["audio_tracks"][0]["language"], "eng");
+        assert!(output.join("master.m3u8").is_file());
+        assert!(output.join("manifest.mpd").is_file());
+        assert!(output.join("video/h264_96p/seg_00001.mp4").is_file());
+        assert!(output.join("audio/eng/seg_00001.mp4").is_file());
+        // The panel renders the receipt as a readable summary.
+        let (lines, label) =
+            operation_result_lines("adaptive_stream_export", Some(&receipt), "")
+                .expect("the export renders");
+        assert_eq!(label, "Stream");
+        assert!(
+            lines.iter().any(|line| line.contains("Package exported")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Video h264_96p")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Audio eng")),
+            "{lines:?}"
+        );
+        // Inspect and validate run through the same panel.
+        app.action("op:action:inspect").unwrap();
+        execute(&mut app, &mut canvas);
+        let inspected: OperationValue = serde_json::from_str(&app.operation.result)
+            .unwrap_or_else(|error| {
+                panic!("the inspect receipt is JSON: {error}\n{}", app.operation.result)
+            });
+        assert_eq!(inspected["status"], "inspected");
+        assert_eq!(inspected["video"]["width"], 128);
+        assert_eq!(inspected["video"]["height"], 96);
+        let (inspect_lines, _) =
+            operation_result_lines("adaptive_stream_export", Some(&inspected), "")
+                .expect("the inspect renders");
+        assert!(
+            inspect_lines.iter().any(|line| line.contains("Source")),
+            "{inspect_lines:?}"
+        );
+        app.action("op:action:validate").unwrap();
+        execute(&mut app, &mut canvas);
+        let checked: OperationValue = serde_json::from_str(&app.operation.result)
+            .unwrap_or_else(|error| {
+                panic!("the validate receipt is JSON: {error}\n{}", app.operation.result)
+            });
+        assert_eq!(checked["status"], "valid", "the receipt: {checked}");
+        assert_eq!(checked["problems"], serde_json::json!([]));
+        let (validate_lines, _) =
+            operation_result_lines("adaptive_stream_export", Some(&checked), "")
+                .expect("the validate renders");
+        assert!(
+            validate_lines.iter().any(|line| line.contains("Package valid")),
+            "{validate_lines:?}"
+        );
     }
 
     #[test]
@@ -32625,6 +33193,134 @@ mod operation_tests {
         assert_eq!(response["slice_count"], 5);
         assert_eq!(response["slice_bands"], 5);
         assert!(output.is_file(), "GUI vc3_codec encode must write the .vc3 file");
+    }
+
+    #[test]
+    fn contact_sheet_gui_wires_the_controls_exports_and_reports() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("contact-sheet-gui");
+        let source = data.path.join("contact-sheet-source.mov");
+        {
+            // A real uncompressed movie the contact sheet can decode: eight
+            // frames at twenty four frames per second, each carrying its own
+            // solid colour.
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                96,
+                64,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..8u32 {
+                let base = 2_000 + frame as u16 * 3_000;
+                let mut sample = Vec::with_capacity(96 * 64 * 8);
+                for _ in 0..(96 * 64) {
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&base.to_be_bytes());
+                    sample.extend_from_slice(&base.to_be_bytes());
+                    sample.extend_from_slice(&(base + 4_000).to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:contact_sheet").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel exposes the operation's controls across its field pages,
+        // and the action is fixed to the export.
+        assert_eq!(app.operation.action, "export");
+        for action in [
+            "op:field:source",
+            "op:field:output_dir",
+            "op:field:frame_count",
+            "op:field:rows",
+            "op:execute",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(
+            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:sampling:")),
+            "the sampling choice is exposed"
+        );
+
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:columns",
+            "op:field:thumbnail_width",
+            "op:toggle:label_timestamp",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:format:")),
+            "the format choice is exposed"
+        );
+
+        // Drive the export through the same controls a user would touch; the
+        // field handlers answer on every page, not only the visible one.
+        let output = data.path.join("gui-sheets");
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output_dir", output.to_str().unwrap()),
+            ("frame_count", "2"),
+            ("rows", "1"),
+            ("columns", "2"),
+            ("thumbnail_width", "48"),
+            ("thumbnail_height", "32"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:choice:sampling:count").unwrap();
+        app.action("op:choice:format:png").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the contact sheet response");
+        assert_eq!(response["operation"], "contact_sheet");
+        assert_eq!(response["sampling"], "count");
+        // Two frames spread evenly across eight are the first and the last,
+        // on a single one by two sheet.
+        assert_eq!(response["sampled_frames"], 2);
+        assert_eq!(response["sheets"], 1);
+
+        // The sheet is written and carries the PNG signature.
+        let files = response["files"].as_array().expect("the response names its files");
+        assert_eq!(files.len(), 1);
+        let sheet = output.join(files[0].as_str().unwrap());
+        let bytes = fs::read(&sheet).expect("the written sheet is read");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "the sheet is a PNG");
+
+        // The details render as a receipt, never as raw JSON.
+        let (lines, label) = operation_result_lines("contact_sheet", Some(response), "")
+            .expect("the contact sheet details format");
+        assert_eq!(label, "Contact sheet");
+        assert!(lines[0].contains("2 frames"), "{lines:?}");
+        assert!(lines[0].contains("1 sheet"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("count sampling")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
     }
 
     #[test]
