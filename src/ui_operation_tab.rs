@@ -5171,6 +5171,67 @@ fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the subtitle alignment panel shows after a run.
+fn format_subtitle_alignment_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    let resource_mode = response["resource_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Subtitle alignment: {action}  ·  {processed} file(s)  ·  mode {resource_mode}"
+        ),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let name = file["source"]
+            .as_str()
+            .or_else(|| file["subtitles"].as_str())
+            .unwrap_or("");
+        let cues = file["cues"].as_u64().unwrap_or(0);
+        let matched = file["matched"].as_u64().unwrap_or(0);
+        let unmatched = file["unmatched"].as_u64().unwrap_or(0);
+        let confidence = file["confidence"].as_str().unwrap_or("");
+        push_wrapped(
+            &mut lines,
+            format!("{name}  ·  {matched}/{cues} cue(s) matched  ·  {unmatched} unmatched  ·  {confidence} confidence"),
+        );
+        let offset = file["offset_ms"].as_f64().unwrap_or(0.0);
+        let scale = file["scale"].as_f64().unwrap_or(1.0);
+        let drift = if file["drift_detected"].as_bool().unwrap_or(false) {
+            "drift detected"
+        } else {
+            "no drift"
+        };
+        push_wrapped(
+            &mut lines,
+            format!("Offset {offset:+.0} ms  ·  scale {scale:.6}  ·  {drift}"),
+        );
+        let segments = file["segments"].as_array().map_or(0, Vec::len);
+        if segments > 1 {
+            push_wrapped(&mut lines, format!("{segments} alignment segment(s) for inserted or deleted material"));
+        }
+        let median = file["residual_ms"]["median"].as_f64().unwrap_or(0.0);
+        let mad = file["residual_ms"]["mad"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Residual median {median:.0} ms  ·  deviation {mad:.0} ms"),
+        );
+        if let Some(output) = file["output"].as_str() {
+            let bytes = file["bytes"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Aligned subtitles: {output}  ·  {bytes} byte(s)"));
+        }
+        if let Some(output) = file["media_output"].as_str() {
+            let samples = file["subtitle_samples"].as_u64().unwrap_or(0);
+            let bytes = file["media_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Media with subtitle track: {output}  ·  {samples} cue(s)  ·  {bytes} byte(s)"),
+            );
+        }
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10550,6 +10611,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "subtitle_alignment" {
+            let lines = format_subtitle_alignment_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Alignment"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -10940,6 +11007,7 @@ fn operation_result_lines(
                 | "loudness_normalizer"
                 | "audio_reverb"
                 | "surround_upmix"
+                | "subtitle_alignment"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -12908,6 +12976,7 @@ impl OperationPanel {
                 | "dds_sequence"
                 | "contact_sheet"
                 | "target_quality_encoding"
+                | "subtitle_alignment"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -13584,6 +13653,12 @@ impl OperationPanel {
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "surround_upmix" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "subtitle_alignment" && key == "sources" {
                     let paths: Vec<OperationValue> = rows
                         .iter()
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
@@ -14790,6 +14865,8 @@ impl App {
                 "export"
             } else if value == "dds_sequence" {
                 "export"
+            } else if value == "subtitle_alignment" {
+                "analyze"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -15255,6 +15332,27 @@ impl App {
                     ("limiter", true),
                     ("overwrite", false),
                     ("strip_metadata", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "subtitle_alignment" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("detect_drift", true),
+                    ("detect_segments", true),
+                    ("overwrite", false),
                 ] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
@@ -18000,6 +18098,9 @@ impl App {
                 ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
                 ("web_page", "render") => "Render",
+                ("subtitle_alignment", "analyze") => "Analyze",
+                ("subtitle_alignment", "apply") => "Apply",
+                ("subtitle_alignment", "mux") => "Mux",
                 ("recording_recovery_prompt", "list") => "List",
                 ("recording_recovery_prompt", "recover") => "Recover",
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",
@@ -18224,6 +18325,8 @@ impl App {
                     "Target clips or pictures".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
                     "Reel sources".into()
+                } else if self.operation.kind == "subtitle_alignment" && key == "sources" {
+                    "Source files".into()
                 } else {
                     key.replace('_', " ")
                 };
