@@ -197,7 +197,7 @@ impl App {
             1 => {
                 if v.key.starts_with("output.") { 0 }
                 else if v.key.starts_with("stream.") { 1 }
-                else if v.key.starts_with("studio.") || v.key.starts_with("pro.") { 2 }
+                else if v.key.starts_with("studio.") || v.key.starts_with("pro.") || v.key.starts_with("capture.") { 2 }
                 else if v.key.starts_with("hotkeys.")
                     || v.key.starts_with("automation.")
                     || v.key.starts_with("midi.")
@@ -536,6 +536,9 @@ impl App {
         }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
+        }
+        if key.starts_with("capture.ad_skip_") || key.starts_with("ad_breaks.") {
+            self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
         }
         if key == "ab_compare" || key.starts_with("ab_compare.") {
             self.sync_ab_compare_bool_defaults();
@@ -1531,6 +1534,7 @@ impl App {
                     | crate::settings_registry::Rule::SilenceThresholdDb
                     | crate::settings_registry::Rule::BoundedInt { .. }
                     | crate::settings_registry::Rule::BoundedFloat { .. }
+                    | crate::settings_registry::Rule::MinInt { .. }
                     | crate::settings_registry::Rule::MonitorIndex
                     | crate::settings_registry::Rule::DisplayDpi
                     | crate::settings_registry::Rule::PixelExtent { .. }
@@ -2028,6 +2032,22 @@ impl App {
                     crate::settings_registry::ValueType::Int,
                     _,
                     crate::settings_registry::SettingValue::Int(n),
+                ) if matches!(
+                    setting_key,
+                    "ad_breaks.stream_chunk_bytes" | "ad_breaks.audio_working_bytes"
+                ) => {
+                    let step = 65_536i128;
+                    let next = if inc {
+                        n.saturating_add(step)
+                    } else {
+                        n.saturating_sub(step).max(0)
+                    };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
+                    _,
+                    crate::settings_registry::SettingValue::Int(n),
                 ) if setting_key == "restore_presets.target_height" => {
                     let next = if inc {
                         if n < 16 { 16 } else { (n + 16).min(4320) }
@@ -2089,7 +2109,8 @@ impl App {
                         | crate::settings_registry::Rule::NonNegativeU32
                         | crate::settings_registry::Rule::NonNegativeU64
                         | crate::settings_registry::Rule::MonitorIndex => 0,
-                        crate::settings_registry::Rule::BoundedInt { min, .. } => i128::from(min),
+                        crate::settings_registry::Rule::BoundedInt { min, .. }
+                        | crate::settings_registry::Rule::MinInt { min } => i128::from(min),
                         _ => i128::from(i64::MIN / 2),
                     };
                     let mut next = if inc {
@@ -2340,6 +2361,9 @@ impl App {
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
+                }
+                if setting_key.starts_with("capture.ad_skip_") || setting_key.starts_with("ad_breaks.") {
+                    self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
                 }
                 if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {
                     self.sync_ab_compare_bool_defaults();
