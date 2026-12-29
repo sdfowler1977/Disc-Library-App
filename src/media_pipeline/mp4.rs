@@ -928,21 +928,26 @@ impl Mp4Writer {
 
         if pts_ms > state.cursor_ms {
             let gap = (pts_ms - state.cursor_ms).min(u64::from(u32::MAX)) as u32;
-            const EMPTY_SPU: [u8; 2] = [0x00, 0x00];
-            state.sizes.push(EMPTY_SPU.len() as u32)?;
+            // A picture track is cleared with an empty VobSub packet; a timed
+            // text track is cleared with an empty text sample.
+            let empty: &[u8] = match state.format {
+                SubtitleFormat::Tx3g => &[],
+                SubtitleFormat::VobSub => &[0x00, 0x00],
+            };
+            state.sizes.push(empty.len() as u32)?;
             if let Err(err) = state.durations.push(gap.max(1)) {
                 let _ = state.sizes.pop();
                 return Err(err);
             }
             if let Err(err) = file
-                .write_all(&EMPTY_SPU)
+                .write_all(empty)
                 .map_err(|e| format!("Cannot write subtitle gap sample: {e}"))
             {
                 let _ = state.durations.pop();
                 let _ = state.sizes.pop();
                 return Err(err);
             }
-            state.len_rel += EMPTY_SPU.len() as u64;
+            state.len_rel += empty.len() as u64;
             state.cursor_ms = pts_ms;
         }
         let dur = duration_ms.clamp(1, u64::from(u32::MAX)) as u32;

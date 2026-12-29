@@ -10,6 +10,7 @@
 //!   DVD VobSub (`mp4s`) packets playable in VLC, MPV, Kodi, and Apple players.
 
 use crate::media_pipeline::mux::{SubtitleSample, SubtitleTrack};
+use crate::media_pipeline::mp4::SubtitleFormat;
 
 pub const PGS_SEG_PDS: u8 = 0x14;
 pub const PGS_SEG_ODS: u8 = 0x15;
@@ -325,6 +326,59 @@ fn decode_display_sets(sets: &[PgsDisplaySet]) -> Vec<(u64, Option<DecodedPgsCue
     events
 }
 
+/// One visible subtitle object of a presentation graphic, with the ink it
+/// draws.
+#[derive(Debug, Clone)]
+pub struct PgsInk {
+    /// The time the object appears, in milliseconds.
+    pub pts_ms: u64,
+    /// How long the object stays on screen, in milliseconds.
+    pub duration_ms: u64,
+    /// The width of the object, in pixels.
+    pub width: usize,
+    /// The height of the object, in pixels.
+    pub height: usize,
+    /// The coverage of every pixel of the object, row by row: solid ink is 1.0.
+    pub coverage: Vec<f32>,
+    /// The palette index of every pixel of the object, row by row.
+    pub indices: Vec<u8>,
+}
+
+/// The visible subtitles of a set of display sets, as the ink they draw.
+///
+/// The alpha channel of the palette decides the ink: a pixel is solid ink when
+/// its colour is fully opaque, and it fades with the alpha below that.
+pub fn pgs_display_sets_to_ink(sets: &[PgsDisplaySet]) -> Vec<PgsInk> {
+    let events = decode_display_sets(sets);
+    let mut out: Vec<PgsInk> = Vec::new();
+    for (index, (time, cue)) in events.iter().enumerate() {
+        let Some(cue) = cue else { continue };
+        let end = events
+            .get(index + 1)
+            .map(|(next, _)| *next)
+            .unwrap_or(cue.pts_ms.saturating_add(2_000));
+        let mut coverage = vec![0f32; cue.indices.len()];
+        for (pixel, entry) in cue.indices.iter().enumerate() {
+            let color = cue
+                .palette
+                .get(*entry as usize)
+                .copied()
+                .unwrap_or_default();
+            coverage[pixel] = f32::from(color.alpha) / 255.0;
+        }
+        out.push(PgsInk {
+            pts_ms: cue.pts_ms,
+            duration_ms: end.saturating_sub(cue.pts_ms).max(1),
+            width: cue.w as usize,
+            height: cue.h as usize,
+            coverage,
+            indices: cue.indices.clone(),
+        });
+        let _ = time;
+    }
+    out
+}
+
 /// Encodes one DVD VobSub SPU row in 2-bit DVD RLE (bit-packed MSB first).
 fn push_spu_rle_row(row: &[u8], out: &mut Vec<u8>) {
     let mut bit_buf = 0u8;
@@ -510,6 +564,7 @@ pub fn pgs_track_to_vobsub(
         height: 480,
         palette_yuv: default_pgs_vobsub_clut(),
         enabled,
+        format: SubtitleFormat::VobSub,
         samples,
     }
 }

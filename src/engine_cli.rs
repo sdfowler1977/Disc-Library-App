@@ -8485,6 +8485,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "halftone_print"
             | "psd_sequence"
+            | "subtitle_image_recognition"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8938,6 +8939,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "subtitle_image_recognition" => Some("subtitle_image_recognition."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
         "png_sequence" => Some("png_sequence."),
@@ -9846,6 +9848,7 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "subtitle_image_recognition" => crate::subtitle_image_recognition::operation(&x),
         "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),

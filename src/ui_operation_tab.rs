@@ -5492,6 +5492,44 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_subtitle_image_recognition_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let cues = response["cues"].as_u64().unwrap_or(0);
+    let words = response["words"].as_u64().unwrap_or(0);
+    let repaired = response["repaired"].as_u64().unwrap_or(0);
+    let confidence = response["confidence"].as_f64().unwrap_or(0.0);
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let kind = response["kind"].as_str().unwrap_or("unknown");
+    let language = response["language"].as_str().unwrap_or("");
+    let format = response["format"].as_str().unwrap_or("unknown");
+    let mode = response["mode"].as_str().unwrap_or("convert");
+    lines.push(format!(
+        "{cues} subtitles from {frames} frames   ·   {words} words   ·   confidence {:.0}%",
+        confidence * 100.0
+    ));
+    lines.push(format!(
+        "Source: {kind} · {language} · written as {format} · {mode}"
+    ));
+    if repaired > 0 {
+        lines.push(format!("{repaired} words repaired"));
+    }
+    lines.push(format!("Read with {workers} worker(s)"));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if let Some(review) = response["review"].as_array() {
+        if !review.is_empty() {
+            lines.push(format!("{} subtitles held for review", review.len()));
+            for cue in review.iter().take(5) {
+                let text = cue["text"].as_str().unwrap_or("");
+                push_wrapped(&mut lines, format!("  {text}"));
+            }
+        }
+    }
+    lines
+}
+
 fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -9937,6 +9975,12 @@ fn operation_result_lines(
         }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "subtitle_image_recognition" {
+            let lines = format_subtitle_image_recognition_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
