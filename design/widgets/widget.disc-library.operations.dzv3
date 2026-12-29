@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:9d89cf5d80502687b53eb90408858d59357d0c8ba2c3433fdfd1332af8cd8f97",
+  "content_digest": "sha256:563fde4059d55fce9ad5c6381b8355464666e1f815d70c267351f68ef4f4efe9",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2867,6 +2867,42 @@
         "poster_name:text",
         "fanart_name:text",
         "banner_name:text"
+      ]
+    },
+    "library_search": {
+      "label": "Library search",
+      "actions": [
+        "search",
+        "save",
+        "list_saved",
+        "delete_saved",
+        "index",
+        "reindex"
+      ],
+      "fields": [
+        "root:path",
+        "directory:path",
+        "query:text",
+        "format:text",
+        "year_min:int",
+        "year_max:int",
+        "resolution:text",
+        "codec:text",
+        "audio_language:text",
+        "subtitle_language:text",
+        "genre:text",
+        "collection:text",
+        "person:text",
+        "min_duration_seconds:uint",
+        "max_duration_seconds:uint",
+        "has_duplicate:bool",
+        "sort:text",
+        "limit:uint",
+        "offset:uint",
+        "saved:text",
+        "name:text",
+        "digest:bool",
+        "workers:uint"
       ]
     },
     "radio_hub": {
