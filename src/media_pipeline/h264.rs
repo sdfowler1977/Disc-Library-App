@@ -8270,6 +8270,7 @@ impl RealH264Encoder {
                         mvp_x,
                         mvp_y,
                         qp,
+                        self.config.resolved_profile_idc() == 100,
                     );
                     mb_mvs[idx] = (mvx, mvy);
                     inter_mbs += 1;
@@ -11879,6 +11880,7 @@ fn encode_inter_16x16_mb(
     mvp_x: i32,
     mvp_y: i32,
     qp: u8,
+    pps_transform_8x8: bool,
 ) {
     let bx = (mbx * 16) as i32;
     let by = (mby * 16) as i32;
@@ -11963,6 +11965,12 @@ fn encode_inter_16x16_mb(
     // Inter coded_block_pattern via ITU-T H.264 Table 9-4 me(v)
     let cbp = ((cbp_chroma << 4) | cbp_luma) as usize;
     bw.write_ue(INTER_CBP_TO_CODENUM[cbp]);
+    // When the PPS enables adaptive transforms, inter macroblocks with
+    // coded luma signal the chosen transform before mb_qp_delta. This
+    // CAVLC path writes sixteen 4x4 transforms.
+    if pps_transform_8x8 && cbp_luma != 0 {
+        bw.write_bit(false);
+    }
 
     let w4 = mb_w * 4;
     let w2 = mb_w * 2;

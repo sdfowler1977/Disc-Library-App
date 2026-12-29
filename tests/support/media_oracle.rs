@@ -1911,17 +1911,22 @@ fn decode_ts_cleanly(path: &Path) -> DecodedMedia {
                 audio.push(decoded.samples);
             }
             Codec::Ac3 => audio.push(ac3_pcm(&track.bytes).samples),
-            Codec::Lpcm => audio.push(
-                payloads
-                    .iter()
-                    .flat_map(|p| {
-                        assert_eq!(u16::from_be_bytes([p[0], p[1]]) as usize, p.len() - 4);
-                        p[4..]
-                            .chunks_exact(2)
-                            .map(|s| f32::from(i16::from_be_bytes([s[0], s[1]])) / 32768.)
-                    })
-                    .collect(),
-            ),
+            Codec::Lpcm => {
+                // The transport demuxer returns the concatenated elementary
+                // stream. Every HDMV access unit has its own four-byte header.
+                let mut data = track.bytes.as_slice();
+                let mut pcm = Vec::new();
+                while !data.is_empty() {
+                    assert!(data.len() >= 4, "truncated HDMV audio header");
+                    let size = usize::from(u16::from_be_bytes([data[0], data[1]]));
+                    assert_eq!(&data[2..4], &[0x31, 0x40], "expected stereo 48 kHz 16-bit PCM");
+                    assert!(size > 0 && size % 4 == 0 && size <= data.len() - 4);
+                    pcm.extend(data[4..4 + size].chunks_exact(2)
+                        .map(|s| f32::from(i16::from_be_bytes([s[0], s[1]])) / 32768.));
+                    data = &data[4 + size..];
+                }
+                audio.push(pcm);
+            }
             other => panic!("no in-house TS decode for codec {}", codec_label(other)),
         }
     }

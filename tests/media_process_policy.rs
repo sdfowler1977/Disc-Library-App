@@ -157,6 +157,10 @@ fn trusted(t: &[&str], i: usize, arg: &[&str]) -> bool {
     for (j, x) in scope.iter().enumerate() {
         if *x == "let" && j + 3 < scope.len() {
             let var = scope[j + 1];
+            if var == "mut" {
+                aliases.remove(scope[j + 2]);
+                continue;
+            }
             let Some(end) = scope[j..].iter().position(|s| *s == ";") else {
                 continue;
             };
@@ -173,9 +177,21 @@ fn trusted(t: &[&str], i: usize, arg: &[&str]) -> bool {
                 }
             }
         }
-        if *x == "copy" && scope.get(j + 1) == Some(&"(") {
+        if *x == "copy"
+            && j >= 3
+            && scope[j - 3..j] == ["fs", ":", ":"]
+            && scope.get(j + 1) == Some(&"(")
+        {
             let first = argument(&scope[j + 2..]);
             let second = argument(scope.get(j + 3 + first.len()..).unwrap_or_default());
+            let after = j + 3 + first.len() + second.len();
+            if !matches!(
+                scope.get(after..after + 4),
+                Some([")", ".", "unwrap" | "expect", "("])
+            ) || !matches!(second, ["&", _])
+            {
+                continue;
+            }
             if owned(&first.concat())
                 || aliases.contains(first.concat().trim_start_matches('&'))
                 || first.concat() == "binary()" && trusted(t, i, first)
@@ -364,6 +380,8 @@ fn launch_detection_is_independent_of_program_name() {
         "fn run(x:&str){std::process::Command::new(x).output();}".into(),
         "use std::process::Command as C; C::new(format!(\"{}\",tool))".into(),
         "let make=Command::new;make(tool)".into(),
+        r#"let bin=env!("CARGO_BIN_EXE_disc-library"); let mut bin=tool; Command::new(bin)"#.into(),
+        r#"copy(env!("CARGO_BIN_EXE_disc-library"),&tool); Command::new(tool)"#.into(),
         "type Runner = std::process::Command; Runner::new(tool)".into(),
         "<std::process::Command>::new(tool)".into(),
         "std::process::r#Command::r#new(tool)".into(),

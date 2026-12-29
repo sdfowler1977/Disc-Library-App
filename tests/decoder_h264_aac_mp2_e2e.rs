@@ -365,7 +365,9 @@ fn decode_mp4_yuv_in_display_order(path: &Path) -> (usize, usize, Vec<Vec<u8>>) 
     let mut decode_tick = 0i128;
     for idx in 0..video.sizes.len() {
         let sample = mp4::read_sample(&mut file, video, idx).expect("read_sample");
-        let f = dec.decode_avcc_sample(&sample).expect("decode_avcc_sample");
+        let f = dec
+            .decode_avcc_sample(&sample)
+            .unwrap_or_else(|e| panic!("{path:?}, sample {idx}: {e}"));
         let mut plane_bytes = Vec::with_capacity(f.y.len() + f.u.len() + f.v.len());
         plane_bytes.extend_from_slice(&f.y);
         plane_bytes.extend_from_slice(&f.u);
