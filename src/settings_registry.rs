@@ -4904,6 +4904,27 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if descriptor.key == "dds_sequence.prefix" {
+            let prefix = value.as_text().ok_or_else(|| RegistryError::Refused {
+                key: descriptor.key.to_owned(),
+                reason: "dds_sequence.prefix must be text".to_owned(),
+            })?;
+            if prefix.contains('/')
+                || prefix.contains('\\')
+                || prefix.contains(':')
+                || prefix.contains('\0')
+                || prefix.chars().any(char::is_control)
+                || prefix.contains("..")
+                || prefix == "."
+            {
+                return Err(RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason: format!(
+                        "dds_sequence.prefix must be a plain file name prefix without path separators, drive prefixes, control characters, or '..' traversal, found {prefix:?}"
+                    ),
+                });
+            }
+        }
         if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
             crate::premiere_ingest::validate_default_field(field, value.to_json()).map_err(
                 |reason| RegistryError::Refused {
@@ -4920,6 +4941,32 @@ impl SettingsRegistry {
                         reason,
                     }
                 })?;
+            }
+            if descriptor.key == "audio_visualization.fft_size" {
+                let n = u64::try_from(value.as_int().unwrap_or(0)).unwrap_or(0);
+                let policy = memory_budget_policy(self);
+                if policy.mode != crate::memory_budget::ResourceMode::Yolo {
+                    let mode_label = match policy.mode {
+                        crate::memory_budget::ResourceMode::Standard => "Standard",
+                        crate::memory_budget::ResourceMode::Performance => "Performance",
+                        crate::memory_budget::ResourceMode::Yolo => "YOLO",
+                    };
+                    let ceiling = policy.system_ceiling();
+                    let required = n.checked_mul(28).ok_or_else(|| RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason: format!(
+                            "FFT size {n} working memory overflows active {mode_label} memory budget ceiling ({ceiling} bytes)"
+                        ),
+                    })?;
+                    if required > ceiling {
+                        return Err(RegistryError::Refused {
+                            key: descriptor.key.to_owned(),
+                            reason: format!(
+                                "FFT size {n} requires {required} bytes, exceeding active {mode_label} memory budget ceiling of {ceiling} bytes"
+                            ),
+                        });
+                    }
+                }
             }
         }
         if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
@@ -5794,6 +5841,12 @@ pub fn validate_descriptor_value(
         let raw = value.as_text().ok_or("Expected an SDI audio channel selection")?;
         disc_library::sdi_config::SdiAudioChannelSelection::parse(raw)?;
     }
+    if descriptor.key == "audio_visualization.fft_size" {
+        let n = value.as_int().ok_or("Expected an FFT size")?;
+        if n < 64 || !(n as u64).is_power_of_two() {
+            return Err("Choose an FFT size that is a power of two of at least 64".into());
+        }
+    }
     if matches!(descriptor.key, "slideshow.width" | "slideshow.height") {
         let edge = value.as_int().ok_or("Expected a movie dimension")?;
         if edge != 0 && (edge < 16 || edge % 2 != 0) {
@@ -5804,6 +5857,21 @@ pub fn validate_descriptor_value(
         let height = value.as_int().unwrap_or(-1);
         if height != 0 && !(16..=4320).contains(&height) {
             return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
+        }
+    }
+    if descriptor.key == "dds_sequence.prefix" {
+        let prefix = value.as_text().ok_or("dds_sequence.prefix must be text")?;
+        if prefix.contains('/')
+            || prefix.contains('\\')
+            || prefix.contains(':')
+            || prefix.contains('\0')
+            || prefix.chars().any(char::is_control)
+            || prefix.contains("..")
+            || prefix == "."
+        {
+            return Err(format!(
+                "dds_sequence.prefix must be a plain file name prefix without path separators, drive prefixes, control characters, or '..' traversal, found {prefix:?}"
+            ));
         }
     }
     if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
@@ -6089,6 +6157,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "audio_visualization",
+        "Audio visualization movie from a single- or multi-track sound source: waveform, spectrum bars, circular spectrum and scrolling spectrogram (source, output, optional background, title, show_title, colors, width, height, fps, denominator, fft_size, smoothing, frequency_scale, codec, container, rdd36_profile, h264_rate_control, h264_crf, h264_bitrate_kbps, audio_track_mode, audio_track, workers)",
+        r#"{"width":0,"height":0,"fps":30,"denominator":1,"fft_size":2048,"smoothing":0.6,"frequency_scale":"log","colors":"default","show_title":true,"title":"","codec":"auto","container":"auto","rdd36_profile":"hq","h264_rate_control":"crf","h264_crf":18,"h264_bitrate_kbps":0,"audio_track_mode":"select","audio_track":1,"workers":0}"#,
+    ),
+    (
         "animated_gif",
         "Animated GIF export (action export or probe, source, output, start_ms, end_ms, frame_rate, width, height, fit, palette, palette_colors, palette_hex, palette_samples, dither, dither_matrix, dither_amount, loop_count, pixel_budget, workers, yolo)",
         "{}",
@@ -6223,6 +6296,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
     ),
     (
+        "farbfeld_sequence",
+        "Farbfeld image sequence export and import (source, timeline, sources, output, encoding, compression, alpha, bit_depth, conversion, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, queue_depth, memory_budget_mb, yolo)",
+        "{}",
+    ),
+    (
+        "dds_sequence",
+        "DDS texture sequence import and export (source, folder, output, compression, header, mipmaps, alpha, import_codec, bitrate_kbps, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, read_cache_frames, memory_budget_mb, workers, yolo)",
+        r#"{"compression":"uncompressed_rgba","header":"classic","mipmaps":false,"alpha":"source","import_codec":"auto","bitrate_kbps":8000,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"memory_budget_mb":0,"workers":0,"yolo":false}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -6332,6 +6415,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
+    ),
+    (
+        "surround_upmix",
+        "Surround upmix for audio and media: a mono or stereo programme becomes 5.1, 7.1 or another configurable surround layout, with centre dialogue extraction, front and surround steering, decorrelated ambience, height channels, a low frequency channel with an optional generated sub octave, bass management, an optional binaural headphone render and a peak ceiling, written beside the source it came from (source, sources, output, output_directory, report, name_template, layout, mode, center_extract, center_gain_db, correlation_window_ms, correlation_smooth_ms, surround_level, surround_width, surround_delay_ms, surround_side_gain, surround_crossfeed, ambience, modulation_depth_ms, modulation_hz, surround_side_offset_ms, back_delay_ms, back_share, height_delay_ms, height_corner_hz, height_front_share, height_middle_share, height_rear_share, lfe_source, crossover_hz, lfe_gain_db, sub_amount, sub_fundamental_min_hz, sub_fundamental_max_hz, sub_envelope_ms, bass_management, bass_rolloff_hz, front_left_gain_db, front_right_gain_db, front_center_gain_db, surround_left_gain_db, surround_right_gain_db, back_gain_db, height_gain_db, binaural, binaural_distance, binaural_notch_depth, peak_ceiling_db, limiter, limiter_lookahead_ms, limiter_release_ms, track, format, bitrate_kbps, overwrite, strip_metadata, workers, resource_mode)",
+        r#"{"layout":"5.1","mode":"dpl","center_extract":0.5,"center_gain_db":0,"correlation_window_ms":50,"correlation_smooth_ms":30,"surround_level":0.35,"surround_width":0.6,"surround_delay_ms":12,"surround_side_gain":0.7071067811865476,"surround_crossfeed":0.25,"ambience":0.5,"modulation_depth_ms":3,"modulation_hz":0.7,"surround_side_offset_ms":1.3,"back_delay_ms":8,"back_share":0.6,"height_delay_ms":5,"height_corner_hz":2000,"height_front_share":1,"height_middle_share":0.6,"height_rear_share":0.4,"lfe_source":"extract","crossover_hz":120,"lfe_gain_db":-6,"sub_amount":0.35,"sub_fundamental_min_hz":40,"sub_fundamental_max_hz":160,"sub_envelope_ms":50,"bass_management":true,"bass_rolloff_hz":200,"front_left_gain_db":0,"front_right_gain_db":0,"front_center_gain_db":0,"surround_left_gain_db":0,"surround_right_gain_db":0,"back_gain_db":0,"height_gain_db":0,"binaural":false,"binaural_distance":1,"binaural_notch_depth":0.35,"peak_ceiling_db":-1,"limiter":true,"limiter_lookahead_ms":5,"limiter_release_ms":60,"format":"auto","name_template":"{name}"}"#,
     ),
     (
         "audio_mastering",
@@ -8034,6 +8122,173 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
         SettingValue::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.encoding", "File encoding of written farbfeld frames (raw writes .ff; gzip writes standard .ff.gz; zlib writes standard .ff.zz)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("raw".into()),
+        Rule::Choice(&["raw", "gzip", "zlib"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.compression", "DEFLATE compression level when farbfeld_sequence.encoding is gzip or zlib (zero stores the bytes, 1 to 9 compresses)", ValueType::Int, Unit::None,
+        SettingValue::Int(6), Rule::BoundedInt { min: 0, max: 9 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.bit_depth", "Sample depth each written farbfeld picture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("16".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.conversion", "How a sample is moved between the depths the sequence carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("scale".into()),
+        Rule::Choice(&["scale", "shift"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.alpha", "Where the alpha of a written farbfeld picture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque", "unpremultiply"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.overwrite", "Whether a file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.queue_depth", "In-flight frame queue depth for farbfeld sequence export (zero chooses automatically; uncapped in YOLO mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.memory_budget_mb", "Resident system-memory budget in MiB for farbfeld sequence runs (zero follows active R16 memory budget; ignored in YOLO mode)", ValueType::Int, Unit::Megabytes,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.yolo", "Lift software thread, queue, and memory caps for farbfeld sequence runs", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.compression", "Compression every written texture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("uncompressed_rgba".into()),
+        Rule::Choice(&[
+            "uncompressed_rgba",
+            "uncompressed_rgba16",
+            "uncompressed_rgba16f",
+            "bc1",
+            "bc2",
+            "bc3",
+            "bc4",
+            "bc5",
+            "bc6",
+            "bc7",
+        ]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.header", "Header layout every written texture carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("classic".into()),
+        Rule::Choice(&["classic", "dx10"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.mipmaps", "Whether a whole mipmap chain is written beside each texture", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.alpha", "Where the alpha of a written texture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.overwrite", "Whether a file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.workers", "Threads that process frames of the sequence (0 = automatic multicore)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.yolo", "Lift software memory, cache, and queue budget caps for DDS processing", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.import_codec", "Video codec used when importing a DDS sequence into a movie", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "uncompressed_rgba", "prores_4444", "prores_4444_xq", "h264"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.bitrate_kbps", "Target H.264 import bitrate in kbps (0 = automatic)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(8000), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.read_cache_frames", "Reader frame cache capacity for DDS export (0 = automatic per resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dds_sequence.memory_budget_mb", "Optional resident memory budget cap in MiB (0 = active mode default; ignored in YOLO)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -12476,6 +12731,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.extend(slideshow_settings());
+    entries.extend(audio_visualization_settings());
     entries.extend(dlna_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
@@ -12820,6 +13076,10 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("qoi_sequence.")
         || key == "bmp_sequence"
         || key.starts_with("bmp_sequence.")
+        || key == "farbfeld_sequence"
+        || key.starts_with("farbfeld_sequence.")
+        || key == "dds_sequence"
+        || key.starts_with("dds_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
@@ -12884,6 +13144,130 @@ pub fn slideshow_settings() -> Vec<SettingDescriptor> {
         choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
         number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
         number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
+}
+
+/// Shared defaults, units and ranges for audio visualization movies.
+pub fn audio_visualization_settings() -> Vec<SettingDescriptor> {
+    let number = |key, label, unit, default, min, max| descriptor(
+        key, label, ValueType::Int, unit, SettingValue::Int(default),
+        Rule::BoundedInt { min, max }, BOTH_MODES, 1,
+    );
+    let choice = |key, label, default: &str, choices| descriptor(
+        key, label, ValueType::Text, Unit::Choice, SettingValue::Text(default.into()),
+        Rule::Choice(choices), BOTH_MODES, 1,
+    );
+    let boolean = |key, label, default| descriptor(
+        key, label, ValueType::Bool, Unit::None, SettingValue::Bool(default),
+        Rule::Boolean, BOTH_MODES, 1,
+    );
+    vec![
+        number("audio_visualization.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("audio_visualization.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        descriptor(
+            "audio_visualization.fps",
+            "Frame rate numerator",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(30),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.denominator",
+            "Frame rate denominator",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.fft_size",
+            "FFT size (power of two, >= 64)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(2048),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.smoothing",
+            "Spectrum smoothing",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(0.6),
+            Rule::Fraction,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.frequency_scale", "Frequency scale", "log", &["linear", "log"]),
+        choice("audio_visualization.colors", "Color scheme", "default", &["default", "ember", "ocean", "mono"]),
+        boolean("audio_visualization.show_title", "Show title", true),
+        descriptor(
+            "audio_visualization.title",
+            "Title text",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.codec", "Movie encoding", "auto", &["auto", "h264", "rdd36"]),
+        choice("audio_visualization.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
+        choice(
+            "audio_visualization.rdd36_profile",
+            "RDD 36 profile",
+            "hq",
+            &["proxy", "lt", "standard", "hq", "4444", "4444_xq"],
+        ),
+        choice(
+            "audio_visualization.h264_rate_control",
+            "H.264 rate control",
+            "crf",
+            &["crf", "cqp", "vbr", "cbr", "lossless"],
+        ),
+        number("audio_visualization.h264_crf", "H.264 CRF / QP", Unit::None, 18, 0, 51),
+        descriptor(
+            "audio_visualization.h264_bitrate_kbps",
+            "H.264 target bitrate in kbps (0 for Auto)",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        choice(
+            "audio_visualization.audio_track_mode",
+            "Multi-track audio handling",
+            "select",
+            &["select", "mix"],
+        ),
+        descriptor(
+            "audio_visualization.audio_track",
+            "Selected audio track (1-based)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.workers",
+            "Worker threads (0 for Auto)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
     ]
 }
 
