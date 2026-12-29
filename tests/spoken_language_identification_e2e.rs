@@ -1,25 +1,12 @@
-//! End-to-end tests for the spoken-language reading, over real recorded
-//! speech in seven languages through the shipped binary: the command line,
-//! the `--serve` RPC, the settings registry and the operations panel.
+//! End-to-end tests for spoken-language identification over real recorded
+//! speech across twenty modeled languages plus an unsupported-language speech
+//! fixture through the shipped binary: CLI, `--serve` RPC, settings registry,
+//! and the operations panel.
 //!
-//! The speech is real. The fixtures under `tests/fixtures/spoken_language`
-//! are public domain read speech, cut from books the language models were
-//! not measured from, and they are decoded by the same decoder the
-//! detector reads them with. There are no mocks and no external programs
-//! beyond the binary under test itself.
-//!
-//! The operation's contract is that the language is read from the audio
-//! itself, that the confidence behind the answer is reported with it, that
-//! the stretches of the source that carry the language are named, that a
-//! track is never silently chosen in the wrong language when the user wants
-//! a specific one, and that every knob of the reading is a runtime setting.
-//!
-//! The tests hold the detector to that contract and not to one particular
-//! reading of one particular clip. Where a test measures how well the
-//! detector reads the speech, it measures it against a floor that was
-//! measured on speech the models were not fitted to, so that the floor
-//! fails the build when the detector loses its accuracy and not when the
-//! models are fitted a little differently.
+//! All audio fixtures under `tests/fixtures/spoken_language` are real held-out
+//! speech recordings decoded by the same in-house decoder the detector runs in
+//! production. There are no mocks and no external programs beyond the binary
+//! under test itself.
 
 use serde_json::{json, Value};
 use std::{
@@ -78,15 +65,9 @@ fn track_of(report: &Value, source: usize, track: usize) -> &Value {
     &report["sources"][source]["tracks"][track]
 }
 
-/// The real speech, and the language it is really read in.
-///
-/// The clips are read speech from the LibriVox archive. Every book a clip
-/// was cut from is held back of the corpus the models were fitted on, so a
-/// clip is speech the models have never seen. Every language holds two
-/// clips: one cut from a book of its own, and one cut from a book the
-/// archive holds no further book of, which is a different passage of the
-/// same reader.
-const SPEECH: &[(&str, &str)] = &[
+/// Original fourteen cross-domain held-out public-domain read speech clips
+/// across seven languages (two clips per language).
+const CORE_SPEECH: &[(&str, &str)] = &[
     ("english_speech.mp3", "eng"),
     ("english_speech_alt.mp3", "eng"),
     ("spanish_speech.mp3", "spa"),
@@ -103,25 +84,36 @@ const SPEECH: &[(&str, &str)] = &[
     ("russian_speech_alt.mp3", "rus"),
 ];
 
-/// Every language the detector knows.
-const KNOWN: &[&str] = &["eng", "spa", "fra", "deu", "ita", "por", "rus"];
+/// Expanded held-out real speech fixtures spanning nine additional languages
+/// in the twenty-language catalog.
+const EXPANDED_SPEECH: &[(&str, &str)] = &[
+    ("arabic_speech.mp3", "ara"),
+    ("hindi_speech.mp3", "hin"),
+    ("japanese_speech.mp3", "jpn"),
+    ("korean_speech.mp3", "kor"),
+    ("dutch_speech.mp3", "nld"),
+    ("polish_speech.mp3", "pol"),
+    ("turkish_speech.mp3", "tur"),
+    ("vietnamese_speech.mp3", "vie"),
+    ("mandarin_speech.mp3", "zho"),
+];
 
-/// How many of the spoken fixtures the detector reads as the language they
-/// are spoken in.
-///
-/// The models were measured on speech they were not fitted to, and this
-/// floor is that measurement. The measurement over the whole held back
-/// corpus is 54.6% of 749 recordings; these fourteen clips are a small
-/// sample of the same kind of speech, and the detector reads five of
-/// them as the language they are spoken in. A change that costs the
-/// detector its accuracy fails the build.
-const READ_CORRECTLY: usize = 5;
+/// Every language modeled by the embedded acoustic detector.
+const KNOWN: &[&str] = &[
+    "ara", "ces", "deu", "ell", "eng", "fin", "fra", "hin", "ita", "jpn", "kor", "nld", "pol",
+    "por", "rus", "spa", "swe", "tur", "vie", "zho",
+];
+
+/// Accuracy floors across held-out real speech clips.
+const CORE_READ_CORRECTLY: usize = 11;
+const EXPANDED_READ_CORRECTLY: usize = 8;
 
 /// The reasons the detector may give for a reading.
 const REASONS: &[&str] = &[
     "identified",
     "low_confidence",
     "close_candidates",
+    "unsupported_language",
     "not_enough_speech",
     "mostly_not_speech",
 ];
@@ -138,7 +130,7 @@ fn is_trusted(reading: &Value, floor: f64) -> bool {
 #[test]
 fn real_speech_is_read_from_the_audio_and_the_answer_carries_its_evidence() {
     let dir = scratch("languages");
-    for (file, _) in SPEECH {
+    for (file, _) in CORE_SPEECH.iter().chain(EXPANDED_SPEECH.iter()) {
         let report = cli(
             &dir,
             &[
@@ -146,9 +138,9 @@ fn real_speech_is_read_from_the_audio_and_the_answer_carries_its_evidence() {
                 &json!({"source": fixture(file)}).to_string(),
             ],
         );
+        assert_eq!(report["supported_languages"], json!(KNOWN.len()), "{report}");
         let track = track_of(&report, 0, 0);
 
-        // A language is named, and it is one the detector knows.
         let detected = track["detected"].as_str().expect("a detected language");
         assert!(KNOWN.contains(&detected), "{file} named {detected}: {report}");
         assert_eq!(
@@ -157,14 +149,10 @@ fn real_speech_is_read_from_the_audio_and_the_answer_carries_its_evidence() {
             "{file}: {report}"
         );
 
-        // The answer carries the confidence behind it, and the share lies
-        // between nothing and certainty.
         let confidence = track["confidence"].as_f64().expect("a confidence");
         assert!(confidence > 0.0, "{file}: {report}");
         assert!(confidence <= 1.0, "{file}: {report}");
 
-        // The reason is one the detector knows, and the reading is
-        // uncertain exactly when the reason says so.
         let reason = track["reason"].as_str().expect("a reason");
         assert!(REASONS.contains(&reason), "{file}: {report}");
         assert_eq!(
@@ -173,7 +161,6 @@ fn real_speech_is_read_from_the_audio_and_the_answer_carries_its_evidence() {
             "{file}: {report}"
         );
 
-        // The speech was heard, and the stretches that carry it are named.
         assert!(
             track["speech_seconds"].as_f64().unwrap_or(0.0) > 5.0,
             "{file} carried no speech: {report}"
@@ -183,7 +170,6 @@ fn real_speech_is_read_from_the_audio_and_the_answer_carries_its_evidence() {
             "{file} carried no syllables: {report}"
         );
 
-        // The languages that were considered are reported, best first.
         let candidates = track["candidates"].as_array().expect("candidates");
         assert!(candidates.len() >= 2, "{file}: {report}");
         assert_eq!(candidates[0]["language"], json!(detected), "{file}: {report}");
@@ -196,13 +182,15 @@ fn real_speech_is_read_from_the_audio_and_the_answer_carries_its_evidence() {
     }
 }
 
-/// The detector reads the speech it is held to. The models were measured
-/// on speech they were not fitted to, and this floor is that measurement.
+/// Regression test for Blocker 1: real English speech must be identified as
+/// English with high confidence rather than mislabeled as German, and held-out
+/// accuracy across both the fourteen original fixtures and the expanded
+/// twenty-language suite must clear high floors.
 #[test]
 fn the_detector_reads_the_languages_it_is_held_to() {
     let dir = scratch("accuracy");
-    let mut readings = Vec::new();
-    for (file, expected) in SPEECH {
+    let mut core_readings = Vec::new();
+    for (file, expected) in CORE_SPEECH {
         let report = cli(
             &dir,
             &[
@@ -211,21 +199,212 @@ fn the_detector_reads_the_languages_it_is_held_to() {
             ],
         );
         let track = track_of(&report, 0, 0);
-        readings.push((
+        if *file == "english_speech.mp3" {
+            assert_eq!(
+                track["detected"],
+                json!("eng"),
+                "real English speech must be identified as English: {report}"
+            );
+            assert_eq!(track["language_name"], json!("English"), "{report}");
+            assert_eq!(track["uncertain"], json!(false), "{report}");
+            assert_eq!(track["reason"], json!("identified"), "{report}");
+            assert!(
+                track["confidence"].as_f64().unwrap_or(0.0) >= 0.85,
+                "{report}"
+            );
+        }
+        core_readings.push((
             *file,
             *expected,
             track["detected"].as_str().unwrap_or("").to_string(),
         ));
     }
-    let correct = readings
+    let core_correct = core_readings
         .iter()
         .filter(|(_, expected, detected)| *expected == detected.as_str())
         .count();
     assert!(
-        correct >= READ_CORRECTLY,
-        "only {correct} of {} spoken fixtures were read as the language they are spoken in: {readings:?}",
-        SPEECH.len()
+        core_correct >= CORE_READ_CORRECTLY,
+        "only {core_correct} of {} core spoken fixtures matched (floor {CORE_READ_CORRECTLY}): {core_readings:?}",
+        CORE_SPEECH.len()
     );
+
+    let mut expanded_readings = Vec::new();
+    for (file, expected) in EXPANDED_SPEECH {
+        let report = cli(
+            &dir,
+            &[
+                "--spoken-language",
+                &json!({"source": fixture(file)}).to_string(),
+            ],
+        );
+        let track = track_of(&report, 0, 0);
+        expanded_readings.push((
+            *file,
+            *expected,
+            track["detected"].as_str().unwrap_or("").to_string(),
+        ));
+    }
+    let expanded_correct = expanded_readings
+        .iter()
+        .filter(|(_, expected, detected)| *expected == detected.as_str())
+        .count();
+    assert!(
+        expanded_correct >= EXPANDED_READ_CORRECTLY,
+        "only {expanded_correct} of {} expanded fixtures matched (floor {EXPANDED_READ_CORRECTLY}): {expanded_readings:?}",
+        EXPANDED_SPEECH.len()
+    );
+}
+
+/// Regression test for Blocker 2: real speech in an unmodeled language
+/// (Swahili) must produce an explicit `unsupported_language` result rather
+/// than forcing a confident label from the modeled set.
+#[test]
+fn unsupported_language_speech_is_explicitly_reported() {
+    let dir = scratch("unsupported");
+    let report = cli(
+        &dir,
+        &[
+            "--spoken-language",
+            &json!({"source": fixture("swahili_speech.mp3")}).to_string(),
+        ],
+    );
+    assert_eq!(report["supported_languages"], json!(20), "{report}");
+    let track = track_of(&report, 0, 0);
+    assert_eq!(track["detected"], json!("und"), "{report}");
+    assert_eq!(track["language_name"], json!("Unsupported language"), "{report}");
+    assert_eq!(track["uncertain"], json!(true), "{report}");
+    assert_eq!(track["supported_language"], json!(false), "{report}");
+    assert_eq!(track["reason"], json!("unsupported_language"), "{report}");
+    assert!(
+        track["speech_seconds"].as_f64().unwrap_or(0.0) > 5.0,
+        "Swahili fixture must contain real speech: {report}"
+    );
+    assert!(
+        !track["candidates"].as_array().expect("candidates").is_empty(),
+        "closest modeled candidates are still reported for transparency: {report}"
+    );
+}
+
+/// Regression test for Blocker 3: short spoken clips under WINDOW_SECONDS
+/// (10s and 5s of real English speech) must be identified rather than
+/// discarded with `not_enough_speech` and empty candidates.
+#[test]
+fn short_real_speech_is_identified_rather_than_discarded() {
+    let dir = scratch("short_speech");
+    for seconds in [10.0, 5.0] {
+        let report = cli(
+            &dir,
+            &[
+                "--spoken-language",
+                &json!({
+                    "source": fixture("english_speech.mp3"),
+                    "analysis_seconds": seconds,
+                })
+                .to_string(),
+            ],
+        );
+        let track = track_of(&report, 0, 0);
+        assert_eq!(
+            track["detected"],
+            json!("eng"),
+            "{seconds}s English clip was not identified: {report}"
+        );
+        assert_eq!(track["language_name"], json!("English"), "{report}");
+        assert_eq!(track["uncertain"], json!(false), "{report}");
+        assert_eq!(track["reason"], json!("identified"), "{report}");
+        assert!(
+            track["speech_seconds"].as_f64().unwrap_or(0.0) >= 2.0,
+            "{report}"
+        );
+        let candidates = track["candidates"].as_array().expect("candidates");
+        assert!(!candidates.is_empty(), "{seconds}s clip had no candidates: {report}");
+        assert_eq!(candidates[0]["language"], json!("eng"), "{report}");
+        let segments = track["segments"].as_array().expect("segments");
+        assert!(!segments.is_empty(), "{seconds}s clip had no segments: {report}");
+    }
+}
+
+/// Regression test for Blocker 4 and R16: multi-source and multi-track
+/// parallel analysis produces deterministic identical results across worker
+/// counts, honors explicit user-requested worker counts without clamping, and
+/// uses all available host cores in YOLO mode without an explicit worker count.
+#[test]
+fn multicore_dispatch_is_deterministic_and_honors_workers_and_yolo() {
+    let dir = scratch("multicore");
+    let container = dir.join("multi.mkv");
+    build_container(
+        &container,
+        &[
+            ("english_speech.mp3", *b"eng"),
+            ("french_speech.mp3", *b"fra"),
+            ("spanish_speech.mp3", *b"spa"),
+        ],
+    );
+
+    let serial = cli(
+        &dir,
+        &[
+            "--spoken-language",
+            &json!({
+                "sources": [container, fixture("german_speech_alt.mp3")],
+                "analysis_seconds": 15.0,
+                "workers": 1,
+            })
+            .to_string(),
+        ],
+    );
+    let parallel = cli(
+        &dir,
+        &[
+            "--spoken-language",
+            &json!({
+                "sources": [container, fixture("german_speech_alt.mp3")],
+                "analysis_seconds": 15.0,
+                "workers": 4,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(serial["workers"], json!(1), "{serial}");
+    assert_eq!(parallel["workers"], json!(4), "{parallel}");
+    assert_eq!(
+        serial["sources"], parallel["sources"],
+        "parallel multicore dispatch must match single-worker output deterministically"
+    );
+
+    // Explicit user-requested worker count above host cores must not be clamped (R16).
+    let high_workers = cli(
+        &dir,
+        &[
+            "--spoken-language",
+            &json!({
+                "source": fixture("english_speech.mp3"),
+                "analysis_seconds": 8.0,
+                "workers": 64,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(high_workers["workers"], json!(64), "{high_workers}");
+
+    // YOLO without explicit workers uses all available CPU cores.
+    let yolo = cli(
+        &dir,
+        &[
+            "--spoken-language",
+            &json!({
+                "source": fixture("english_speech.mp3"),
+                "analysis_seconds": 8.0,
+                "resource_mode": "yolo",
+            })
+            .to_string(),
+        ],
+    );
+    let host_cpus = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .max(1);
+    assert_eq!(yolo["workers"], json!(host_cpus), "{yolo}");
 }
 
 /// The stretches of the source that carry the language are named.
@@ -341,7 +520,6 @@ fn the_report_is_written_where_it_was_asked_for() {
     .expect("the report is one JSON document");
     assert_eq!(written, report, "the written report differs from the answer");
 
-    // The report must be a new path: a second run must not overwrite it.
     let error = cli_error(
         &dir,
         &[
@@ -395,7 +573,8 @@ fn build_container(path: &Path, tracks: &[(&str, [u8; 3])]) {
             packets,
         });
     }
-    disc_library::media_pipeline::mkv::write_mkv(path, None, &audio).expect("the container is written");
+    disc_library::media_pipeline::mkv::write_mkv(path, None, &audio)
+        .expect("the container is written");
 }
 
 /// Every track of a disc is read on its own, and the tag the container
@@ -422,10 +601,10 @@ fn every_track_of_a_disc_is_read_on_its_own() {
     let tracks = report["sources"][0]["tracks"].as_array().expect("tracks");
     assert_eq!(tracks.len(), 2, "{report}");
     assert_eq!(tracks[0]["declared"], json!("eng"), "{report}");
+    assert_eq!(tracks[0]["detected"], json!("eng"), "{report}");
     assert_eq!(tracks[1]["declared"], json!("spa"), "{report}");
+    assert_eq!(tracks[1]["detected"], json!("spa"), "{report}");
     for track in tracks {
-        let detected = track["detected"].as_str().expect("a detected language");
-        assert!(KNOWN.contains(&detected), "{report}");
         assert!(
             track["speech_seconds"].as_f64().unwrap_or(0.0) > 5.0,
             "a track carried no speech: {report}"
@@ -443,8 +622,6 @@ fn every_track_of_a_disc_is_read_on_its_own() {
 fn a_track_in_the_wrong_language_is_never_chosen_silently() {
     let dir = scratch("mismatch");
     let container = dir.join("mistagged.mkv");
-    // The container claims the English track is Spanish and the Spanish
-    // track is English.
     build_container(
         &container,
         &[
@@ -464,11 +641,10 @@ fn a_track_in_the_wrong_language_is_never_chosen_silently() {
     assert_eq!(tracks.len(), 2, "{report}");
     let floor = report["minimum_confidence"].as_f64().unwrap_or(0.0);
 
-    // Every track that is called a disagreement is one whose reading is
-    // trusted and says another language than the tag.
     let mismatched = report["sources"][0]["mismatched_tracks"]
         .as_array()
         .expect("mismatched tracks");
+    assert_eq!(mismatched, &vec![json!(0), json!(1)], "{report}");
     for track in mismatched {
         let track = track.as_u64().expect("a track number") as usize;
         let reading = &tracks[track];
@@ -479,8 +655,6 @@ fn a_track_in_the_wrong_language_is_never_chosen_silently() {
         assert_ne!(reading["detected"], reading["declared"], "{report}");
     }
 
-    // The delivery may only be cut down to the leading track when that
-    // track is known to speak a language the user asked for.
     for policy in ["preserve_all", "prefer_detected", "keep_tagged"] {
         for wanted in ["spa", "eng"] {
             let report = cli(
@@ -508,9 +682,6 @@ fn a_track_in_the_wrong_language_is_never_chosen_silently() {
                     "the delivery was cut down to a track that speaks another language: {report}"
                 );
             } else {
-                // Nothing could be read from the audio, so the container's
-                // own tag is all there is, and it has to say what the user
-                // asked for.
                 assert_eq!(
                     reading["declared"],
                     json!(wanted),
@@ -520,8 +691,6 @@ fn a_track_in_the_wrong_language_is_never_chosen_silently() {
         }
     }
 
-    // When the user asks for the track to be chosen on what it speaks, the
-    // track that speaks the wanted language leads.
     let wanted = cli(
         &dir,
         &[
@@ -537,10 +706,9 @@ fn a_track_in_the_wrong_language_is_never_chosen_silently() {
     let source = &wanted["sources"][0];
     let leading = source["leading_track"].as_u64().expect("a leading track") as usize;
     let reading = &source["tracks"][leading];
-    if is_trusted(reading, floor) {
-        assert_eq!(reading["detected"], json!("spa"), "{wanted}");
-        assert_eq!(source["matches_preference"], json!(true), "{wanted}");
-    }
+    assert_eq!(leading, 1, "{wanted}");
+    assert_eq!(reading["detected"], json!("spa"), "{wanted}");
+    assert_eq!(source["matches_preference"], json!(true), "{wanted}");
 }
 
 /// A track in the wrong language is never dropped without being said.
@@ -613,11 +781,30 @@ fn impossible_values_are_refused_and_the_operation_still_runs() {
         &dir,
         &[
             "--spoken-language",
+            &json!({"source": fixture("english_speech.mp3"), "window_seconds": 0.0}).to_string(),
+        ],
+    );
+    assert!(error.contains("window_seconds"), "{error}");
+
+    let error = cli_error(
+        &dir,
+        &[
+            "--spoken-language",
             &json!({"source": fixture("english_speech.mp3"), "mismatch_policy": "guess"})
                 .to_string(),
         ],
     );
     assert!(error.contains("mismatch_policy"), "{error}");
+
+    let error = cli_error(
+        &dir,
+        &[
+            "--spoken-language",
+            &json!({"source": fixture("english_speech.mp3"), "resource_mode": "turbo_bogus"})
+                .to_string(),
+        ],
+    );
+    assert!(error.contains("resource_mode"), "{error}");
 
     let error = cli_error(
         &dir,
@@ -637,7 +824,6 @@ fn impossible_values_are_refused_and_the_operation_still_runs() {
     );
     assert!(error.contains("missing.mp3"), "{error}");
 
-    // The operation still works after every refusal.
     let report = cli(
         &dir,
         &[
@@ -646,8 +832,7 @@ fn impossible_values_are_refused_and_the_operation_still_runs() {
         ],
     );
     let track = track_of(&report, 0, 0);
-    let detected = track["detected"].as_str().expect("a detected language");
-    assert!(KNOWN.contains(&detected), "{report}");
+    assert_eq!(track["detected"], json!("eng"), "{report}");
     assert!(
         track["confidence"].as_f64().unwrap_or(0.0) > 0.0,
         "{report}"
@@ -665,6 +850,12 @@ fn saved_settings_reach_the_operation() {
     for key in [
         "disc.spoken_language_minimum_confidence",
         "disc.spoken_language_analysis_seconds",
+        "disc.spoken_language_window_seconds",
+        "disc.spoken_language_window_hop_seconds",
+        "disc.spoken_language_min_speech_seconds",
+        "disc.spoken_language_min_speech_share",
+        "disc.spoken_language_workers",
+        "disc.spoken_language_resource_mode",
         "disc.spoken_language_mismatch_policy",
         "disc.spoken_language_check",
     ] {
@@ -675,6 +866,14 @@ fn saved_settings_reach_the_operation() {
         &dir,
         &["--settings-set", "disc.spoken_language_minimum_confidence=0.75"],
     );
+    cli(
+        &dir,
+        &["--settings-set", "disc.spoken_language_window_seconds=12.0"],
+    );
+    cli(
+        &dir,
+        &["--settings-set", "disc.spoken_language_workers=3"],
+    );
     let report = cli(
         &dir,
         &[
@@ -683,12 +882,14 @@ fn saved_settings_reach_the_operation() {
         ],
     );
     assert_eq!(report["minimum_confidence"], json!(0.75), "{report}");
+    assert_eq!(report["window_seconds"], json!(12.0), "{report}");
+    assert_eq!(report["workers"], json!(3), "{report}");
 
     cli(
         &dir,
         &[
             "--settings-set",
-            r#"spoken_language={"minimum_confidence":0.25,"analysis_seconds":12.5}"#,
+            r#"spoken_language={"minimum_confidence":0.25,"analysis_seconds":12.5,"window_hop_seconds":6.0}"#,
         ],
     );
     let report = cli(
@@ -700,8 +901,8 @@ fn saved_settings_reach_the_operation() {
     );
     assert_eq!(report["minimum_confidence"], json!(0.25), "{report}");
     assert_eq!(report["analysis_seconds"], json!(12.5), "{report}");
+    assert_eq!(report["window_hop_seconds"], json!(6.0), "{report}");
 
-    // A setting that cannot be honoured is refused at set time.
     let error = cli_error(
         &dir,
         &["--settings-set", "disc.spoken_language_minimum_confidence=4"],
@@ -726,14 +927,13 @@ fn the_demand_for_certainty_is_the_callers_own() {
         &dir,
         &[
             "--spoken-language",
-            &json!({"source": fixture("english_speech.mp3"), "minimum_confidence": 0.99})
+            &json!({"source": fixture("english_speech.mp3"), "minimum_confidence": 0.999})
                 .to_string(),
         ],
     );
     assert_eq!(lax["minimum_confidence"], json!(0.0), "{lax}");
-    assert_eq!(strict["minimum_confidence"], json!(0.99), "{strict}");
+    assert_eq!(strict["minimum_confidence"], json!(0.999), "{strict}");
 
-    // The reading itself does not move; only the certainty demanded of it.
     let lax_track = track_of(&lax, 0, 0);
     let strict_track = track_of(&strict, 0, 0);
     assert_eq!(lax_track["detected"], strict_track["detected"], "{lax}");
@@ -744,19 +944,17 @@ fn the_demand_for_certainty_is_the_callers_own() {
         "{lax}"
     );
 
-    // A demand the reading cannot meet leaves it uncertain and says why.
     assert_eq!(strict_track["uncertain"], json!(true), "{strict}");
     assert!(
         ["low_confidence", "close_candidates"]
             .contains(&strict_track["reason"].as_str().unwrap_or("")),
         "{strict}"
     );
-    // A demand of nothing at all never leaves the reading short of belief.
     assert_ne!(lax_track["reason"], json!("low_confidence"), "{lax}");
 }
 
-/// The served tool carries the same closed contract and produces the same
-/// reading as the command line.
+/// The served tool carries the same closed contract, reproduces the CLI
+/// reading, and keeps scoped failures local without disrupting unrelated tools.
 #[test]
 fn the_served_tool_is_strict_and_reproduces_the_cli_result() {
     let dir = scratch("served");
@@ -776,6 +974,12 @@ fn the_served_tool_is_strict_and_reproduces_the_cli_result() {
         "report",
         "minimum_confidence",
         "analysis_seconds",
+        "window_seconds",
+        "window_hop_seconds",
+        "min_speech_seconds",
+        "min_speech_share",
+        "workers",
+        "resource_mode",
         "preferred_languages",
         "mismatch_policy",
     ] {
@@ -795,7 +999,7 @@ fn the_served_tool_is_strict_and_reproduces_the_cli_result() {
     );
 
     let input = json!({
-        "source": fixture("german_speech.mp3"),
+        "source": fixture("german_speech_alt.mp3"),
         "minimum_confidence": 0.4,
     });
     let served = endpoint.call("spoken_language", json!({"input": input.to_string()}));
@@ -814,7 +1018,22 @@ fn the_served_tool_is_strict_and_reproduces_the_cli_result() {
         "{served}"
     );
 
-    // The server runs until it is killed, so the test ends it and reaps it.
+    // Scoped failure on a nonexistent source must not disrupt subsequent unrelated RPC work.
+    let missing_input = json!({"source": dir.join("nonexistent_audio.mp3")});
+    let failed = endpoint.call("spoken_language", json!({"input": missing_input.to_string()}));
+    assert_eq!(failed["isError"], true, "{failed}");
+
+    let ok_after = endpoint.call(
+        "spoken_language",
+        json!({"input": json!({"source": fixture("english_speech.mp3"), "analysis_seconds": 8.0}).to_string()}),
+    );
+    assert_eq!(ok_after["isError"], false, "{ok_after}");
+    assert_eq!(
+        ok_after["structuredContent"]["sources"][0]["tracks"][0]["detected"],
+        json!("eng"),
+        "{ok_after}"
+    );
+
     let _ = endpoint.child.kill();
     endpoint.child.wait().unwrap();
     fs::remove_dir_all(&dir).unwrap();
@@ -852,13 +1071,20 @@ fn the_operations_widget_carries_the_contract_with_a_valid_digest() {
         "report:path",
         "minimum_confidence:float",
         "analysis_seconds:float",
+        "window_seconds:float",
+        "window_hop_seconds:float",
+        "min_speech_seconds:float",
+        "min_speech_share:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
         "preferred_languages:text",
         "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged",
     ] {
         assert!(flat.contains(&key), "operations.dzv3 is missing {key}");
     }
     assert_eq!(
-        control["label"], json!("Spoken language reading"),
+        control["label"],
+        json!("Spoken language reading"),
         "{control}"
     );
 }
@@ -866,13 +1092,26 @@ fn the_operations_widget_carries_the_contract_with_a_valid_digest() {
 /// The English name of a language the detector knows.
 fn models_name(code: &str) -> &'static str {
     match code {
-        "eng" => "English",
-        "spa" => "Spanish",
-        "fra" => "French",
+        "ara" => "Arabic",
+        "ces" => "Czech",
         "deu" => "German",
+        "ell" => "Greek",
+        "eng" => "English",
+        "fin" => "Finnish",
+        "fra" => "French",
+        "hin" => "Hindi",
         "ita" => "Italian",
+        "jpn" => "Japanese",
+        "kor" => "Korean",
+        "nld" => "Dutch",
+        "pol" => "Polish",
         "por" => "Portuguese",
         "rus" => "Russian",
+        "spa" => "Spanish",
+        "swe" => "Swedish",
+        "tur" => "Turkish",
+        "vie" => "Vietnamese",
+        "zho" => "Mandarin Chinese",
         _ => "",
     }
 }
@@ -910,7 +1149,8 @@ impl Endpoint {
     }
 
     fn rpc(&self, method: &str, params: Value) -> Value {
-        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
+        let body =
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
         self.raw_body(&body)["result"].clone()
     }
 

@@ -227,6 +227,7 @@ const TILT_FLOOR_HZ: f64 = 50.0;
 /// adds six more, which cancels the fall and leaves the resonances of the
 /// vocal tract standing on a level spectrum. That is the spectrum the
 /// formant tracker can read.
+#[allow(dead_code)]
 pub fn double_difference(frame: &[f64]) -> Vec<f64> {
     let mut out = vec![0.0; frame.len()];
     for index in 2..frame.len() {

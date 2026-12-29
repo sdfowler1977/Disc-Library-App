@@ -6334,8 +6334,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "spoken_language",
-        "Identify the spoken language of audio tracks from the audio itself, with the measured confidence behind the answer, the stretches of the source that carry it and the tracks whose spoken language disagrees with their container tag (source, sources, track, report, minimum_confidence, analysis_seconds, preferred_languages, mismatch_policy)",
-        r#"{"minimum_confidence":0.441163,"analysis_seconds":60,"mismatch_policy":"preserve_all"}"#,
+        "Identify the spoken language of audio tracks from the audio itself across twenty modeled languages with explicit unsupported-language detection, multicore CPU scheduling, measured confidence, time segments and container-tag mismatch reporting (source, sources, track, report, minimum_confidence, analysis_seconds, window_seconds, window_hop_seconds, min_speech_seconds, min_speech_share, workers, resource_mode, preferred_languages, mismatch_policy)",
+        r#"{"minimum_confidence":0.74,"analysis_seconds":60,"window_seconds":20,"window_hop_seconds":10,"min_speech_seconds":2,"min_speech_share":0.15,"workers":0,"mismatch_policy":"preserve_all"}"#,
     ),
     (
         "live_voice_chain",
@@ -11709,6 +11709,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["preserve_all", "prefer_detected", "keep_tagged"],
         ),
         (
+            "disc.spoken_language_resource_mode",
+            "Resource scheduling mode for spoken-language identification (auto, standard, performance, yolo)",
+            "auto",
+            &["auto", "standard", "performance", "yolo"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -11996,6 +12002,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("jpeg2000.fps_num", "Motion JPEG 2000 frame rate numerator", 24, Unit::FramesPerSecond, Rule::Positive),
         ("jpeg2000.fps_den", "Motion JPEG 2000 frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("jpeg2000.bit_depth", "JPEG 2000 target bit depth (zero preserves source precision)", 0, Unit::Count, Rule::NonNegative),
+        ("disc.spoken_language_workers", "Parallel CPU worker count for spoken-language identification (zero auto)", 0, Unit::Count, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -12060,7 +12067,35 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "How much of each audio track to read for the language reading",
             60.0,
             Unit::Seconds,
+            Rule::NonNegative,
+        ),
+        (
+            "disc.spoken_language_window_seconds",
+            "Analysis window duration in seconds for long spoken tracks",
+            crate::spoken_language::WINDOW_SECONDS,
+            Unit::Seconds,
             Rule::Positive,
+        ),
+        (
+            "disc.spoken_language_window_hop_seconds",
+            "Hop duration in seconds between overlapping spoken-language windows",
+            crate::spoken_language::WINDOW_HOP_SECONDS,
+            Unit::Seconds,
+            Rule::Positive,
+        ),
+        (
+            "disc.spoken_language_min_speech_seconds",
+            "Shortest stretch of active speech in seconds that can carry a language reading",
+            crate::spoken_language::MIN_SPEECH_SECONDS,
+            Unit::Seconds,
+            Rule::Positive,
+        ),
+        (
+            "disc.spoken_language_min_speech_share",
+            "Minimum share of analyzed audio that must hold speech",
+            crate::spoken_language::MIN_SPEECH_SHARE,
+            Unit::None,
+            Rule::Fraction,
         ),
         ("jpeg2000.compression_ratio", "JPEG 2000 lossy target compression ratio (zero uses quantization step)", 0.0, Unit::Ratio, Rule::NonNegative),
     ];

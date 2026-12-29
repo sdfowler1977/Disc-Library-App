@@ -3214,6 +3214,12 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "report",
                 "minimum_confidence",
                 "analysis_seconds",
+                "window_seconds",
+                "window_hop_seconds",
+                "min_speech_seconds",
+                "min_speech_share",
+                "workers",
+                "resource_mode",
                 "preferred_languages",
                 "mismatch_policy",
             ];
@@ -9068,11 +9074,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if prefix == "disc.spoken_language_" {
                 // The spoken-language family carries a switch for the delivery
-                // pipeline beside the three parameters the operation reads; a
-                // switch that names no request field is left out.
+                // pipeline beside the operational parameters the command reads;
+                // a switch that names no request field is left out.
                 const CONSUMED: &[&str] = &[
                     "minimum_confidence",
                     "analysis_seconds",
+                    "window_seconds",
+                    "window_hop_seconds",
+                    "min_speech_seconds",
+                    "min_speech_share",
+                    "workers",
+                    "resource_mode",
                     "mismatch_policy",
                 ];
                 if !CONSUMED.contains(&field) {

@@ -10467,6 +10467,15 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "report": {"type": "string"},
                     "minimum_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
                     "analysis_seconds": {"type": "number", "minimum": 0.0},
+                    "window_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "window_hop_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_seconds": {"type": "number", "exclusiveMinimum": 0.0},
+                    "min_speech_share": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "resource_mode": {
+                        "type": "string",
+                        "enum": ["auto", "standard", "performance", "yolo"]
+                    },
                     "preferred_languages": {"type": "string"},
                     "mismatch_policy": {
                         "type": "string",

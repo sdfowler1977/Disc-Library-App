@@ -36,6 +36,7 @@ impl FrameClass {
 
 /// One vowel nucleus.
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct VowelToken {
     /// Start of the nucleus in milliseconds.
     pub start_ms: u64,

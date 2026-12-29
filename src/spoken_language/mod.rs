@@ -1,82 +1,135 @@
 //! Offline spoken-language identification.
 //!
-//! The detector reads the audio itself. It measures the speech in the
-//! signal, compares those measurements against the acoustic model of every
-//! language it knows, and reports the language the audio supports, the
-//! confidence behind that answer and the stretches of the source that
-//! carry it. Nothing outside the process is consulted: there is no model
-//! download, no service call and no metadata shortcut, so a track whose
-//! container claims one language and whose audio speaks another is reported
-//! as it sounds.
+//! The detector reads the audio itself. It measures active speech in the
+//! signal, extracts per-frame log-mel features across CPU cores, encodes
+//! speech windows with an embedded multi-scale dilated time-delay neural
+//! network and attentive statistics pooling, and scores the resulting unit
+//! embedding against twenty modeled language prototypes. Nothing outside the
+//! process is consulted: there is no model download, no service call and no
+//! metadata shortcut, so a track whose container claims one language and
+//! whose audio speaks another is reported as it sounds.
 //!
-//! The chain is deliberately explicit:
+//! The chain is explicit:
 //!
 //! 1. [`dsp`] resamples and measures the signal.
-//! 2. [`features`] turns the signal into per-frame measurements.
-//! 3. [`voice`] reads the frames as speech, music or silence and pulls the
-//!    vowel nuclei out of the speech.
-//! 4. [`profile`] gathers the measurements of the whole stretch into one
-//!    vector.
-//! 5. [`models`] holds the acoustic model of every known language.
-//! 6. [`score`] compares the measurements against the models and turns the
-//!    scores into a posterior, a confidence and the per-stretch reading.
+//! 2. [`features`] turns the signal into per-frame measurements across CPU cores.
+//! 3. [`voice`] classifies frames as speech, music or silence and locates vowel nuclei.
+//! 4. [`network`] runs the embedded acoustic encoder on speech windows.
+//! 5. [`models`] holds the catalog of modeled languages.
+//! 6. [`score`] calibrates logits into posterior shares and detects unsupported languages.
 //!
 //! [`selection`] sits beside the detector: it decides which audio track a
 //! delivery leads with when the container's language tag and the spoken
 //! language disagree.
 
+#[cfg(test)]
+mod calibration;
 mod dsp;
 mod features;
 mod model_data;
-mod models;
+pub mod models;
+mod network;
+#[allow(dead_code)]
 mod profile;
-pub mod selection;
 mod score;
+pub mod selection;
 mod voice;
-
-#[cfg(test)]
-mod fit;
 
 use serde::Serialize;
 
 pub use models::LanguageModel;
 
 /// Name of the detector, reported with every result.
-pub const DETECTOR: &str = "in-house cepstral envelope, phonotactics and prosody model";
+pub const DETECTOR: &str = "in-house multi-scale acoustic time-delay network";
 
-/// The share of the belief a reading must hold before it may be trusted.
+/// Share of the posterior a reading must hold before it may be trusted.
 ///
-/// The bar was measured on the speech the models were not fitted to. A
-/// reading under it is reported as uncertain, and a track whose reading is
-/// under it is never allowed to contradict its container tag.
-///
-/// It is a constant so that the settings registry can offer it as the
-/// default of the reading without keeping a second copy of the number.
+/// Kept as a `const fn` so the settings registry and detector share one
+/// authoritative default without duplicating the constant.
 pub const fn default_minimum_confidence() -> f64 {
     model_data::CONFIDENCE_THRESHOLD
 }
 
-/// Shortest stretch of speech that can carry a language answer.
+/// Shortest stretch of speech that can carry a language answer, in seconds.
 pub const MIN_SPEECH_SECONDS: f64 = 2.0;
 
 /// Smallest share of a source that must hold speech.
 pub const MIN_SPEECH_SHARE: f64 = 0.15;
 
-/// Length of one window of speech the detector reads.
+/// Default length of one analysis window, in seconds.
 ///
-/// The window is the unit the models were fitted on. A source is read in
-/// several windows and the evidence of the windows is added together, so
-/// a longer stretch of speech is read with more evidence than a shorter
-/// one, and a source that carries less than one window cannot be read at
-/// all.
-///
-/// The belief the reading carries is read from the evidence of one window,
-/// so that the measured bar means the same thing for a short clip and for
-/// a long track.
+/// Sources shorter than one window are analyzed in a single window covering
+/// all available audio, so short clips down to [`MIN_SPEECH_SECONDS`] are
+/// identified rather than discarded.
 pub const WINDOW_SECONDS: f64 = 20.0;
 
-/// Hop between the windows the detector reads.
+/// Default hop between overlapping analysis windows, in seconds.
 pub const WINDOW_HOP_SECONDS: f64 = 10.0;
+
+/// Runtime configuration for spoken-language analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct AnalysisConfig {
+    /// Minimum posterior probability required before a reading is trusted.
+    pub minimum_confidence: f64,
+    /// Analysis window duration in seconds for long tracks.
+    pub window_seconds: f64,
+    /// Hop between overlapping windows in seconds.
+    pub window_hop_seconds: f64,
+    /// Minimum seconds of active speech required to produce a language reading.
+    pub min_speech_seconds: f64,
+    /// Minimum fraction of analyzed audio that must be speech.
+    pub min_speech_share: f64,
+    /// Requested CPU worker count (`0` = automatic multicore discovery honoring
+    /// the active resource mode; `> 0` = honor the exact requested count).
+    pub workers: usize,
+    /// Optional per-request resource mode override (`Standard`, `Performance`, `Yolo`).
+    pub resource_mode: Option<crate::memory_budget::ResourceMode>,
+}
+
+impl Default for AnalysisConfig {
+    fn default() -> Self {
+        Self {
+            minimum_confidence: default_minimum_confidence(),
+            window_seconds: WINDOW_SECONDS,
+            window_hop_seconds: WINDOW_HOP_SECONDS,
+            min_speech_seconds: MIN_SPEECH_SECONDS,
+            min_speech_share: MIN_SPEECH_SHARE,
+            workers: 0,
+            resource_mode: None,
+        }
+    }
+}
+
+/// Resolve the effective CPU worker count for spoken-language analysis.
+///
+/// An explicit non-zero `requested` count is honored directly without
+/// artificial clamping (R16). When `requested == 0`, YOLO mode uses all
+/// available host CPU cores, while Standard and Performance modes use the
+/// active multicore budget policy.
+pub fn resolve_workers(
+    requested: usize,
+    resource_mode: Option<crate::memory_budget::ResourceMode>,
+) -> usize {
+    if requested > 0 {
+        return requested;
+    }
+    let policy = match resource_mode {
+        Some(mode) => crate::memory_budget::system_policy_for(mode),
+        None => crate::memory_budget::shared_system_policy(),
+    };
+    if policy.mode.is_yolo() {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .max(1)
+    } else {
+        policy.runtime_limits().parallel_encodes.max(1)
+    }
+}
+
+/// Return all languages modeled by the embedded acoustic detector.
+pub fn supported_languages() -> &'static [LanguageModel] {
+    models::LANGUAGES
+}
 
 /// One language the detector considered.
 #[derive(Clone, Debug, Serialize)]
@@ -107,7 +160,7 @@ pub struct LanguageSegment {
 /// The result of reading one source.
 #[derive(Clone, Debug, Serialize)]
 pub struct SpokenLanguageReport {
-    /// ISO 639-2 code of the language the audio supports.
+    /// ISO 639-2 code of the language the audio supports, or `"und"`.
     pub language: &'static str,
     /// English name of the language the audio supports.
     pub language_name: &'static str,
@@ -115,6 +168,10 @@ pub struct SpokenLanguageReport {
     pub confidence: f64,
     /// Whether the detector was not sure enough to name the language.
     pub uncertain: bool,
+    /// Whether the spoken audio matched a language in the modeled language set.
+    pub supported_language: bool,
+    /// Strongest prototype cosine similarity on the unit hypersphere.
+    pub in_set_score: f64,
     /// Why the answer is or is not uncertain.
     pub reason: &'static str,
     /// The languages the detector considered, best first.
@@ -150,194 +207,300 @@ pub struct TrackLanguage {
     pub uncertain: bool,
 }
 
-/// Read the spoken language out of interleaved samples.
-///
-/// `minimum_confidence` is the share of the posterior a reading must hold
-/// before it may be trusted. It is the caller's own bar, so the reading
-/// reports the same certainty the caller will act on.
+/// Read the spoken language out of interleaved samples using default
+/// multicore scheduling and window settings.
 pub fn analyze_samples(
     samples: &[f32],
     channels: usize,
     sample_rate: u32,
     minimum_confidence: f64,
 ) -> SpokenLanguageReport {
+    let config = AnalysisConfig {
+        minimum_confidence,
+        ..AnalysisConfig::default()
+    };
+    analyze_samples_with_config(samples, channels, sample_rate, config)
+}
+
+/// Read the spoken language out of interleaved samples with full runtime
+/// configuration.
+pub fn analyze_samples_with_config(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    config: AnalysisConfig,
+) -> SpokenLanguageReport {
     let mono = dsp::to_mono(samples, channels.max(1));
-    analyze_mono(&mono, sample_rate, minimum_confidence)
+    analyze_mono(&mono, sample_rate, config)
 }
 
-/// Read the spoken language out of mono samples already at the analysis rate.
-fn analyze_mono(mono: &[f64], sample_rate: u32, minimum_confidence: f64) -> SpokenLanguageReport {
+fn analyze_mono(mono: &[f64], sample_rate: u32, config: AnalysisConfig) -> SpokenLanguageReport {
+    let workers = resolve_workers(config.workers, config.resource_mode);
     let resampled = dsp::resample(mono, sample_rate, dsp::ANALYSIS_RATE);
-    let set = features::extract(&resampled, dsp::ANALYSIS_RATE);
+    let set = features::extract_parallel(&resampled, dsp::ANALYSIS_RATE, workers);
     let analysis = voice::analyze(&set);
-    let windows = read_windows(&analysis, &set, resampled.len());
-    build_report(&analysis, &windows, minimum_confidence)
+    let windows = read_windows(&analysis, &set, resampled.len(), config, workers);
+    build_report(&analysis, &windows, config)
 }
 
-/// One window of the source the detector read.
+/// One scored window of the source.
 struct Window {
-    /// Start of the window in milliseconds.
     start_ms: u64,
-    /// End of the window in milliseconds.
     end_ms: u64,
-    /// Log likelihood under every language, in the order the models are held.
-    likelihoods: Vec<f64>,
+    embedding: Vec<f32>,
+    logits: Vec<f64>,
+    in_set_score: f64,
 }
 
-/// Read the source in the windows the models were fitted on.
+/// Build overlapping analysis windows across the source and score them in
+/// parallel across `workers` CPU threads with deterministic index order.
 ///
-/// The windows are laid out in the samples of the source, so that the
-/// detector reads a track exactly as the models were fitted on the
-/// recordings. They overlap, so the whole of the source is covered and no
-/// part of it is counted twice in one window. A window that holds no
-/// speech to measure is left out: it carries no evidence either for a
-/// language or against one.
+/// Sources shorter than `config.window_seconds` are read as a single window
+/// covering the whole source so short spoken clips down to
+/// `config.min_speech_seconds` produce a full language reading.
 fn read_windows(
     analysis: &voice::VoiceAnalysis,
     set: &features::FrameSet,
     samples: usize,
+    config: AnalysisConfig,
+    workers: usize,
 ) -> Vec<Window> {
-    let rate = f64::from(dsp::ANALYSIS_RATE);
-    let window = (WINDOW_SECONDS * rate) as usize;
-    let hop = (WINDOW_HOP_SECONDS * rate).max(1.0) as usize;
-    if samples < window {
+    if samples == 0 || set.frames.is_empty() {
         return Vec::new();
     }
-    let mut starts: Vec<usize> = Vec::new();
-    let mut start = 0usize;
-    while start + window <= samples {
-        starts.push(start);
-        start += hop;
+    let rate = f64::from(dsp::ANALYSIS_RATE);
+    let window = (config.window_seconds.max(1.0) * rate).round() as usize;
+    let hop = (config.window_hop_seconds.max(0.5) * rate).round().max(1.0) as usize;
+    let min_tail = (config.min_speech_seconds.max(0.5) * rate).round() as usize;
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if samples <= window {
+        spans.push((0, samples));
+    } else {
+        let mut start = 0usize;
+        while start + window <= samples {
+            spans.push((start, start + window));
+            start += hop;
+        }
+        if let Some(&(_, last_end)) = spans.last() {
+            if samples.saturating_sub(last_end) >= min_tail {
+                let tail_start = samples.saturating_sub(window);
+                if spans.last().map(|(s, _)| *s) != Some(tail_start) {
+                    spans.push((tail_start, samples));
+                }
+            }
+        }
     }
 
-    // The samples of one frame step, so that a window of samples is the
-    // window of frames that covers the same stretch of the source.
     let step = (u64::from(dsp::ANALYSIS_RATE) * u64::from(dsp::HOP_MS.max(1)) / 1000).max(1)
         as usize;
-    let mut windows = Vec::new();
-    for start in starts {
-        // The last window runs to the end of the audio that is there, so
-        // that no stretch of the report reaches past the source.
-        let end = (start + window).min(samples);
+
+    // Gather active speech log-mel frames for each window deterministically.
+    let mut prepared: Vec<(u64, u64, Vec<[f32; features::MEL_BANDS]>)> =
+        Vec::with_capacity(spans.len());
+    for (start, end) in spans {
         let start_ms = (start as u64 * 1000) / u64::from(dsp::ANALYSIS_RATE);
         let end_ms = (end as u64 * 1000) / u64::from(dsp::ANALYSIS_RATE);
-        let tokens: Vec<voice::VowelToken> = analysis
-            .tokens
-            .iter()
-            .filter(|token| {
-                let middle = (token.start_ms + token.end_ms) / 2;
-                middle >= start_ms && middle < end_ms
-            })
-            .cloned()
-            .collect();
         let first = start / step;
         let last = (end / step).min(set.frames.len());
         if last <= first {
             continue;
         }
-        let frames = &set.frames[first..last];
-        let classes = &analysis.classes[first..last];
-        let Some(measured) = profile::profile(&tokens, frames, classes) else {
+        let speech_frames: Vec<[f32; features::MEL_BANDS]> = set.frames[first..last]
+            .iter()
+            .zip(analysis.classes[first..last].iter())
+            .filter(|(_, class)| class.is_speech())
+            .map(|(frame, _)| frame.mel_f32)
+            .collect();
+        if speech_frames.len() < network::MIN_NETWORK_FRAMES {
             continue;
-        };
-        windows.push(Window {
-            start_ms,
-            end_ms,
-            likelihoods: score::log_likelihoods(&measured),
-        });
+        }
+        prepared.push((start_ms, end_ms, speech_frames));
     }
-    windows
+
+    if prepared.is_empty() {
+        return Vec::new();
+    }
+
+    let net = network::network();
+    let thread_count = workers.max(1).min(prepared.len());
+    if thread_count == 1 {
+        return prepared
+            .into_iter()
+            .filter_map(|(start_ms, end_ms, frames)| {
+                let scored = net.score_frames(&frames)?;
+                Some(Window {
+                    start_ms,
+                    end_ms,
+                    embedding: scored.embedding,
+                    logits: scored.logits,
+                    in_set_score: scored.in_set_score,
+                })
+            })
+            .collect();
+    }
+
+    // Partition windows evenly across worker threads and reassemble in exact order.
+    let chunk_size = prepared.len().div_ceil(thread_count);
+    let results: Vec<Vec<Option<Window>>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(thread_count);
+        for chunk in prepared.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                chunk
+                    .iter()
+                    .map(|(start_ms, end_ms, frames)| {
+                        let scored = net.score_frames(frames)?;
+                        Some(Window {
+                            start_ms: *start_ms,
+                            end_ms: *end_ms,
+                            embedding: scored.embedding,
+                            logits: scored.logits,
+                            in_set_score: scored.in_set_score,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("window scoring worker panicked"))
+            .collect()
+    });
+
+    results.into_iter().flatten().flatten().collect()
 }
 
 fn build_report(
     analysis: &voice::VoiceAnalysis,
     windows: &[Window],
-    minimum_confidence: f64,
+    config: AnalysisConfig,
 ) -> SpokenLanguageReport {
-    // The evidence of every window is gathered and averaged, so that the
-    // belief the reading carries is the belief the windows agree on
-    // rather than a number that grows with the length of the source.
-    let mut totals = vec![0.0f64; models::LANGUAGES.len()];
-    for window in windows {
-        for (slot, likelihood) in window.likelihoods.iter().enumerate() {
-            totals[slot] += *likelihood;
+    let cal = network::calibration();
+    let net = network::network();
+
+    let (overall_logits, in_set_score) = if windows.is_empty() {
+        (Vec::new(), 0.0)
+    } else if windows.iter().all(|w| !w.embedding.is_empty()) {
+        let emb_refs: Vec<&[f32]> = windows.iter().map(|w| w.embedding.as_slice()).collect();
+        match net.score_averaged_embeddings(&emb_refs) {
+            Some(scored) => (scored.logits, scored.in_set_score),
+            None => (Vec::new(), 0.0),
         }
-    }
-    // The belief the reading carries is read from the evidence of one
-    // window, and not from the evidence of the whole source. A source
-    // that carries more speech is read with more evidence, but it is held
-    // to the same belief, so the measured bar means the same thing for a
-    // short clip and for a long track.
-    let count = windows.len().max(1) as f64;
-    let averaged: Vec<f64> = totals.iter().map(|value| value / count).collect();
-    let probabilities = score::share(&averaged);
+    } else {
+        // Fallback for unit-test synthetic windows carrying raw logits only.
+        let count = windows.len() as f64;
+        let len = windows[0].logits.len();
+        let mut avg = vec![0.0f64; len];
+        let mut score_sum = 0.0f64;
+        for w in windows {
+            for (slot, val) in avg.iter_mut().zip(w.logits.iter()) {
+                *slot += *val;
+            }
+            score_sum += w.in_set_score;
+        }
+        for val in &mut avg {
+            *val /= count;
+        }
+        (avg, score_sum / count)
+    };
+
+    let probabilities = score::share(&overall_logits);
     let mut ranked: Vec<usize> = (0..probabilities.len()).collect();
     ranked.sort_by(|a, b| {
         probabilities[*b]
             .partial_cmp(&probabilities[*a])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    // A source that carries no speech to measure is given no language.
-    let best = if windows.is_empty() {
-        None
-    } else {
-        ranked.first().copied()
-    };
-    let runner_up = ranked.get(1).copied();
-    // The gap between the best language and the one behind it is measured
-    // per window, so that a longer stretch of speech is not held to a
-    // wider gap than a shorter one.
-    let margin = match (best, runner_up) {
-        (Some(first), Some(second)) => averaged[first] - averaged[second],
-        _ => 0.0,
-    };
-    let confidence = best.map(|index| probabilities[index]).unwrap_or(0.0);
 
     let speech_share = if analysis.analyzed_seconds > 0.0 {
         analysis.speech_seconds / analysis.analyzed_seconds
     } else {
         0.0
     };
-    let reason = if windows.is_empty() || analysis.speech_seconds < MIN_SPEECH_SECONDS {
+
+    let not_enough_speech =
+        windows.is_empty() || overall_logits.is_empty() || analysis.speech_seconds < config.min_speech_seconds;
+    let mostly_not_speech = !not_enough_speech && speech_share < config.min_speech_share;
+    let unsupported =
+        !not_enough_speech && !mostly_not_speech && score::is_unsupported_language(in_set_score);
+
+    let best = if not_enough_speech || mostly_not_speech || unsupported {
+        None
+    } else {
+        ranked.first().copied()
+    };
+    let runner_up = ranked.get(1).copied();
+    let margin = match (ranked.first().copied(), runner_up) {
+        (Some(first), Some(second)) if first < overall_logits.len() && second < overall_logits.len() => {
+            overall_logits[first] - overall_logits[second]
+        }
+        _ => 0.0,
+    };
+    let top_confidence = ranked
+        .first()
+        .and_then(|index| probabilities.get(*index).copied())
+        .unwrap_or(0.0);
+
+    let reason = if not_enough_speech {
         "not_enough_speech"
-    } else if speech_share < MIN_SPEECH_SHARE {
+    } else if mostly_not_speech {
         "mostly_not_speech"
-    } else if margin < model_data::CONFIDENCE_MARGIN {
+    } else if unsupported {
+        "unsupported_language"
+    } else if margin < cal.confidence_margin {
         "close_candidates"
-    } else if confidence < minimum_confidence {
+    } else if top_confidence < config.minimum_confidence {
         "low_confidence"
     } else {
         "identified"
     };
     let uncertain = reason != "identified";
 
-    let candidates = if windows.is_empty() {
-        // No window of the source carried speech to measure, so no
-        // language was considered.
+    let candidates = if not_enough_speech || mostly_not_speech {
         Vec::new()
     } else {
         ranked
             .iter()
             .take(6)
-            .map(|index| LanguageCandidate {
-                language: models::LANGUAGES[*index].code,
-                language_name: models::LANGUAGES[*index].name,
-                confidence: probabilities[*index],
+            .filter_map(|index| {
+                models::LANGUAGES.get(*index).map(|lang| LanguageCandidate {
+                    language: lang.code,
+                    language_name: lang.name,
+                    confidence: probabilities[*index],
+                })
             })
             .collect()
     };
 
-    let segments = read_segments(windows, analysis.analyzed_seconds);
+    let segments = if not_enough_speech || mostly_not_speech {
+        Vec::new()
+    } else {
+        read_segments(windows, analysis.analyzed_seconds)
+    };
+
+    let (language, language_name, confidence) = if let Some(index) = best {
+        (
+            models::LANGUAGES[index].code,
+            models::LANGUAGES[index].name,
+            probabilities[index],
+        )
+    } else if unsupported {
+        ("und", "Unsupported language", 0.0)
+    } else {
+        ("und", "Undetermined", 0.0)
+    };
 
     SpokenLanguageReport {
-        language: best
-            .map(|index| models::LANGUAGES[index].code)
-            .unwrap_or("und"),
-        language_name: best
-            .map(|index| models::LANGUAGES[index].name)
-            .unwrap_or("Undetermined"),
+        language,
+        language_name,
         confidence,
         uncertain,
+        supported_language: !unsupported && !not_enough_speech && !mostly_not_speech,
+        in_set_score: if not_enough_speech || mostly_not_speech {
+            0.0
+        } else {
+            in_set_score
+        },
         reason,
         candidates,
         segments,
@@ -352,25 +515,11 @@ fn build_report(
 
 /// Read the language of every stretch of the source.
 fn read_segments(windows: &[Window], analyzed_seconds: f64) -> Vec<LanguageSegment> {
-    // The stretches of the report cover the audio that was analysed and
-    // no more, so no stretch reaches past the reading.
     let analyzed_ms = (analyzed_seconds * 1000.0) as u64;
     let raw: Vec<LanguageSegment> = windows
         .iter()
         .enumerate()
         .filter_map(|(index, window)| {
-            let probabilities = score::share(&window.likelihoods);
-            let mut ranked: Vec<usize> = (0..probabilities.len()).collect();
-            ranked.sort_by(|a, b| {
-                probabilities[*b]
-                    .partial_cmp(&probabilities[*a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let best = ranked.first().copied().unwrap_or(0);
-            // The windows overlap, so a window answers only for the
-            // stretch the next window does not also measure. The stretches
-            // of the report then cover the source once, and no stretch of
-            // the source carries two languages at once.
             let end_ms = windows
                 .get(index + 1)
                 .map(|next| next.start_ms.min(window.end_ms))
@@ -380,6 +529,23 @@ fn read_segments(windows: &[Window], analyzed_seconds: f64) -> Vec<LanguageSegme
             if end_ms <= start_ms {
                 return None;
             }
+            if score::is_unsupported_language(window.in_set_score) {
+                return Some(LanguageSegment {
+                    start_ms,
+                    end_ms,
+                    language: "und",
+                    language_name: "Unsupported language",
+                    confidence: 0.0,
+                });
+            }
+            let probabilities = score::share(&window.logits);
+            let mut ranked: Vec<usize> = (0..probabilities.len()).collect();
+            ranked.sort_by(|a, b| {
+                probabilities[*b]
+                    .partial_cmp(&probabilities[*a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let best = ranked.first().copied().unwrap_or(0);
             Some(LanguageSegment {
                 start_ms,
                 end_ms,
@@ -425,7 +591,6 @@ mod tests {
         assert!(report.candidates.is_empty());
     }
 
-    /// A source that carries no speech to measure is given no language.
     #[test]
     fn a_source_without_a_single_window_is_given_no_language() {
         let analysis = voice::VoiceAnalysis {
@@ -436,7 +601,7 @@ mod tests {
             silence_seconds: 8.0,
             analyzed_seconds: 20.0,
         };
-        let report = build_report(&analysis, &[], default_minimum_confidence());
+        let report = build_report(&analysis, &[], AnalysisConfig::default());
         assert_eq!(report.language, "und");
         assert_eq!(report.language_name, "Undetermined");
         assert_eq!(report.confidence, 0.0);
@@ -445,10 +610,6 @@ mod tests {
         assert_eq!(report.reason, "not_enough_speech");
     }
 
-    /// The belief a reading carries is read from the evidence of one
-    /// window, so that a long stretch of speech is held to the same belief
-    /// as a short one and the measured bar means the same thing for every
-    /// source.
     #[test]
     fn the_belief_a_reading_carries_does_not_grow_with_the_length_of_the_source() {
         let analysis = voice::VoiceAnalysis {
@@ -463,13 +624,19 @@ mod tests {
             .map(|_| Window {
                 start_ms: 0,
                 end_ms: 20_000,
-                likelihoods: (0..models::LANGUAGES.len())
-                    .map(|index| -8.0 - (index as f64) * 1.5)
+                embedding: Vec::new(),
+                logits: (0..models::LANGUAGES.len())
+                    .map(|index| 12.0 - (index as f64) * 1.5)
                     .collect(),
+                in_set_score: 0.90,
             })
             .collect();
-        let one = build_report(&analysis, &windows[..1], 0.0);
-        let three = build_report(&analysis, &windows, 0.0);
+        let config = AnalysisConfig {
+            minimum_confidence: 0.0,
+            ..AnalysisConfig::default()
+        };
+        let one = build_report(&analysis, &windows[..1], config);
+        let three = build_report(&analysis, &windows, config);
         assert_eq!(one.language, three.language);
         assert_eq!(one.language_name, three.language_name);
         assert!(
@@ -479,6 +646,44 @@ mod tests {
             three.confidence
         );
         assert_eq!(one.segments.len(), three.segments.len());
+    }
+
+    #[test]
+    fn low_in_set_cosine_reports_explicit_unsupported_language() {
+        let analysis = voice::VoiceAnalysis {
+            classes: Vec::new(),
+            tokens: Vec::new(),
+            speech_seconds: 12.0,
+            music_seconds: 0.0,
+            silence_seconds: 2.0,
+            analyzed_seconds: 14.0,
+        };
+        let windows = vec![Window {
+            start_ms: 0,
+            end_ms: 14_000,
+            embedding: Vec::new(),
+            logits: vec![1.0; models::LANGUAGES.len()],
+            in_set_score: 0.02,
+        }];
+        let report = build_report(&analysis, &windows, AnalysisConfig::default());
+        assert_eq!(report.language, "und");
+        assert_eq!(report.language_name, "Unsupported language");
+        assert_eq!(report.reason, "unsupported_language");
+        assert!(report.uncertain);
+        assert!(!report.supported_language);
+        assert!(!report.candidates.is_empty());
+    }
+
+    #[test]
+    fn explicit_worker_counts_are_honored_without_clamping() {
+        assert_eq!(resolve_workers(1, None), 1);
+        assert_eq!(resolve_workers(64, None), 64);
+        assert_eq!(resolve_workers(300, None), 300);
+        let yolo_auto = resolve_workers(0, Some(crate::memory_budget::ResourceMode::Yolo));
+        let host = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .max(1);
+        assert_eq!(yolo_auto, host);
     }
 
     #[test]

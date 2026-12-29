@@ -1659,6 +1659,23 @@ fn read_spoken_languages(
     let analysis_seconds = registry
         .get_float("disc.spoken_language_analysis_seconds")
         .unwrap_or(60.0);
+    let window_seconds = registry
+        .get_float("disc.spoken_language_window_seconds")
+        .unwrap_or(disc_library::spoken_language::WINDOW_SECONDS);
+    let window_hop_seconds = registry
+        .get_float("disc.spoken_language_window_hop_seconds")
+        .unwrap_or(disc_library::spoken_language::WINDOW_HOP_SECONDS);
+    let min_speech_seconds = registry
+        .get_float("disc.spoken_language_min_speech_seconds")
+        .unwrap_or(disc_library::spoken_language::MIN_SPEECH_SECONDS);
+    let min_speech_share = registry
+        .get_float("disc.spoken_language_min_speech_share")
+        .unwrap_or(disc_library::spoken_language::MIN_SPEECH_SHARE);
+    let requested_workers = registry
+        .get_int("disc.spoken_language_workers")
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
     let policy_name = registry
         .get_text("disc.spoken_language_mismatch_policy")
         .unwrap_or_else(|_| disc_library::spoken_language::selection::DEFAULT_MISMATCH_POLICY.to_owned());
@@ -1669,9 +1686,12 @@ fn read_spoken_languages(
         .map(|code| String::from_utf8_lossy(code).trim().to_owned())
         .collect();
 
-    let mut readings = Vec::with_capacity(soundtracks.len());
-    let mut tracks = Vec::with_capacity(soundtracks.len());
-    for (index, soundtrack) in soundtracks.iter().enumerate() {
+    let effective_workers = disc_library::spoken_language::resolve_workers(requested_workers, None);
+    let track_threads = effective_workers.max(1).min(soundtracks.len());
+    let inner_workers = (effective_workers / track_threads).max(1);
+
+    let analyze_one = |index: usize| -> (SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage) {
+        let soundtrack = &soundtracks[index];
         let channels = soundtrack.channels.max(1);
         let window = if analysis_seconds > 0.0 {
             let frames = (analysis_seconds * soundtrack.sample_rate as f64) as usize;
@@ -1680,25 +1700,71 @@ fn read_spoken_languages(
         } else {
             &soundtrack.samples[..]
         };
-        let report = disc_library::spoken_language::analyze_samples(
+        let config = disc_library::spoken_language::AnalysisConfig {
+            minimum_confidence,
+            window_seconds,
+            window_hop_seconds,
+            min_speech_seconds,
+            min_speech_share,
+            workers: inner_workers,
+            resource_mode: None,
+        };
+        let report = disc_library::spoken_language::analyze_samples_with_config(
             window,
             channels,
             soundtrack.sample_rate,
-            minimum_confidence,
+            config,
         );
-        tracks.push(SpokenLanguageTrack {
-            declared: String::from_utf8_lossy(&soundtrack.language).trim().to_owned(),
-            spoken: report.language.to_owned(),
-            confidence: report.confidence,
-            uncertain: report.uncertain,
-        });
-        readings.push(disc_library::spoken_language::TrackLanguage {
-            track: index,
-            declared: String::from_utf8_lossy(&soundtrack.language).trim().to_owned(),
-            detected: report.language,
-            confidence: report.confidence,
-            uncertain: report.uncertain,
-        });
+        let declared = String::from_utf8_lossy(&soundtrack.language).trim().to_owned();
+        (
+            SpokenLanguageTrack {
+                declared: declared.clone(),
+                spoken: report.language.to_owned(),
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            },
+            disc_library::spoken_language::TrackLanguage {
+                track: index,
+                declared,
+                detected: report.language,
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            },
+        )
+    };
+
+    let indices: Vec<usize> = (0..soundtracks.len()).collect();
+    let pairs: Vec<(SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage)> =
+        if track_threads <= 1 {
+            indices.into_iter().map(analyze_one).collect()
+        } else {
+            let chunk_size = indices.len().div_ceil(track_threads);
+            let batches: Vec<Vec<(SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(track_threads);
+                    for chunk in indices.chunks(chunk_size) {
+                        let analyze = &analyze_one;
+                        handles.push(scope.spawn(move || {
+                            chunk.iter().map(|&idx| analyze(idx)).collect::<Vec<_>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .expect("unified pipeline spoken-language worker panicked")
+                        })
+                        .collect()
+                });
+            batches.into_iter().flatten().collect()
+        };
+
+    let mut readings = Vec::with_capacity(pairs.len());
+    let mut tracks = Vec::with_capacity(pairs.len());
+    for (track, reading) in pairs {
+        tracks.push(track);
+        readings.push(reading);
     }
     let choice = disc_library::spoken_language::selection::choose_track(
         &readings,

@@ -1,20 +1,20 @@
 //! Per-frame acoustic features for the spoken-language detector.
 //!
-//! Every frame is measured the same way: a short energy contour, a spectral
-//! shape summary, a formant track read from the cepstral envelope and a
-//! pitch estimate. The features are raw measurements only; the language
-//! models in [`super::models`] interpret them.
+//! Every frame produces a short energy contour, spectral shape summary,
+//! pitch estimate, formant track on active frames, and a 32-band overlapping
+//! log-mel filterbank vector used directly by the acoustic network.
 
 use super::dsp;
+use super::network::NETWORK_MEL_BANDS;
 
-/// Number of mel bands used for the spectral shape summary.
-pub const MEL_BANDS: usize = 26;
+/// Number of mel bands used for the spectral shape summary and acoustic encoder.
+pub const MEL_BANDS: usize = NETWORK_MEL_BANDS;
 
-/// Lowest band edge of the spectral shape summary.
-const MEL_LOW_HZ: f64 = 300.0;
+/// Lowest band edge of the log-mel filterbank in hertz.
+pub const MEL_LOW_HZ: f64 = 80.0;
 
-/// Highest band edge of the spectral shape summary.
-const MEL_HIGH_HZ: f64 = 7_800.0;
+/// Highest band edge of the log-mel filterbank in hertz.
+pub const MEL_HIGH_HZ: f64 = 7_600.0;
 
 /// Formants tracked per frame.
 pub const FORMAT_COUNT: usize = 4;
@@ -23,54 +23,16 @@ pub const FORMAT_COUNT: usize = 4;
 const FORMANT_LOW_HZ: f64 = 200.0;
 
 /// Highest frequency the formant tracker looks at.
-const FORMANT_HIGH_HZ: f64 = 7_800.0;
+const FORMANT_HIGH_HZ: f64 = 7_600.0;
 
-/// Strength of the first order pre-emphasis, used by the alternative
-/// front end the fitting tool compares against.
+/// First-order pre-emphasis coefficient applied before windowing.
 const PRE_EMPHASIS: f64 = 0.97;
 
-/// Normalized autocorrelation above which a frame is read as carrying a
-/// pitch. Noise never reaches it, so a noisy frame reports no pitch rather
-/// than the strongest of its accidental correlations.
+/// Normalized autocorrelation above which a frame is read as carrying a pitch.
 const PITCH_STRENGTH: f64 = 0.35;
 
-/// Frame energy below which the pitch search is skipped.
-const PITCH_FLOOR_DB: f64 = -60.0;
-
-/// The shaping the spectrum gets before the formants are read from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrontEnd {
-    /// The twice-differenced frame. It cancels the falling tilt of the
-    /// glottal source and leaves the vocal tract standing on a level
-    /// spectrum, which is the spectrum the formant tracker can read.
-    DoubleDifference,
-    /// The frame with a first order pre-emphasis.
-    PreEmphasis,
-    /// The frame as it was measured.
-    Plain,
-}
-
-impl FrontEnd {
-    /// The name the front end is written down under in the model data.
-    #[cfg(test)]
-    pub fn name(self) -> &'static str {
-        match self {
-            FrontEnd::DoubleDifference => "double_difference",
-            FrontEnd::PreEmphasis => "pre_emphasis",
-            FrontEnd::Plain => "plain",
-        }
-    }
-
-    /// The front end a name stands for.
-    pub fn from_name(name: &str) -> Option<FrontEnd> {
-        match name {
-            "double_difference" => Some(FrontEnd::DoubleDifference),
-            "pre_emphasis" => Some(FrontEnd::PreEmphasis),
-            "plain" => Some(FrontEnd::Plain),
-            _ => None,
-        }
-    }
-}
+/// Frame energy below which pitch and formant tracking are skipped.
+const ACTIVE_FLOOR_DB: f64 = -60.0;
 
 /// Measurements taken from one analysis window.
 #[derive(Clone, Debug)]
@@ -93,6 +55,8 @@ pub struct FrameFeatures {
     pub formants: [f64; FORMAT_COUNT],
     /// Logarithmic band energies, one per mel band.
     pub mel: Vec<f64>,
+    /// Compact single-precision log-mel vector matching the acoustic encoder.
+    pub mel_f32: [f32; MEL_BANDS],
 }
 
 impl FrameFeatures {
@@ -108,23 +72,22 @@ pub struct FrameSet {
     pub frames: Vec<FrameFeatures>,
 }
 
-/// The front end the detector measures through.
-///
-/// The language models were measured through one front end, and the
-/// detector has to measure through the same one, so the choice is
-/// written down beside the models rather than repeated here.
-pub fn front_end() -> FrontEnd {
-    FrontEnd::from_name(super::model_data::FRONT_END).unwrap_or(FrontEnd::DoubleDifference)
+/// Precomputed sparse triangular filterbank weights for one mel band.
+struct MelFilter {
+    first_bin: usize,
+    weights: Vec<f64>,
 }
 
-/// Extract the per-frame features of a mono signal.
+/// Extract per-frame features using the default multicore CPU worker budget.
+#[allow(dead_code)]
 pub fn extract(samples: &[f64], rate: u32) -> FrameSet {
-    extract_with(samples, rate, front_end())
+    let workers = super::resolve_workers(0, None);
+    extract_parallel(samples, rate, workers)
 }
 
-/// Extract the per-frame features of a mono signal through a chosen front
-/// end.
-pub fn extract_with(samples: &[f64], rate: u32, front_end: FrontEnd) -> FrameSet {
+/// Extract per-frame features across `workers` CPU threads with deterministic
+/// time-ordered frame assembly.
+pub fn extract_parallel(samples: &[f64], rate: u32, workers: usize) -> FrameSet {
     let rate = rate.max(1);
     let frame_len = ((dsp::FRAME_MS as f64 * f64::from(rate)) / 1000.0).round() as usize;
     let hop = ((dsp::HOP_MS as f64 * f64::from(rate)) / 1000.0).round() as usize;
@@ -132,8 +95,9 @@ pub fn extract_with(samples: &[f64], rate: u32, front_end: FrontEnd) -> FrameSet
     let frame_len = frame_len.max(64);
     let hop = hop.max(1);
     let window = dsp::hann(frame_len);
-    let fft_size = dsp::next_power_of_two(frame_len * 2);
-    let edges = dsp::mel_edges(MEL_BANDS, rate, MEL_LOW_HZ, MEL_HIGH_HZ);
+    let pitch_window = dsp::hann(pitch_len.max(1));
+    let fft_size = dsp::next_power_of_two(frame_len);
+    let filters = build_mel_filters(MEL_BANDS, rate, fft_size, MEL_LOW_HZ, MEL_HIGH_HZ);
     let min_lag = (f64::from(rate) / dsp::MAX_F0_HZ).floor() as usize;
     let max_lag = (f64::from(rate) / dsp::MIN_F0_HZ).ceil() as usize;
     let pitch_size = dsp::next_power_of_two(pitch_len * 2);
@@ -143,34 +107,124 @@ pub fn extract_with(samples: &[f64], rate: u32, front_end: FrontEnd) -> FrameSet
     } else {
         (samples.len() - frame_len) / hop + 1
     };
+    if total == 0 {
+        return FrameSet { frames: Vec::new() };
+    }
+
+    let worker_count = workers.max(1).min(total);
+    if worker_count == 1 || total < 64 {
+        let mut frames = Vec::with_capacity(total);
+        for index in 0..total {
+            let start = index * hop;
+            let frame = &samples[start..start + frame_len];
+            frames.push(measure(
+                frame,
+                &window,
+                &pitch_window,
+                fft_size,
+                &filters,
+                rate,
+                samples,
+                start,
+                pitch_len,
+                pitch_size,
+                min_lag,
+                max_lag,
+            ));
+        }
+        return FrameSet { frames };
+    }
+
+    let chunk_size = total.div_ceil(worker_count);
+    let chunks: Vec<Vec<FrameFeatures>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker in 0..worker_count {
+            let start_idx = worker * chunk_size;
+            if start_idx >= total {
+                break;
+            }
+            let end_idx = (start_idx + chunk_size).min(total);
+            let window_ref = &window;
+            let pitch_window_ref = &pitch_window;
+            let filters_ref = &filters;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(end_idx - start_idx);
+                for index in start_idx..end_idx {
+                    let start = index * hop;
+                    let frame = &samples[start..start + frame_len];
+                    local.push(measure(
+                        frame,
+                        window_ref,
+                        pitch_window_ref,
+                        fft_size,
+                        filters_ref,
+                        rate,
+                        samples,
+                        start,
+                        pitch_len,
+                        pitch_size,
+                        min_lag,
+                        max_lag,
+                    ));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("feature extraction worker panicked"))
+            .collect()
+    });
+
     let mut frames = Vec::with_capacity(total);
-    for index in 0..total {
-        let start = index * hop;
-        let frame = &samples[start..start + frame_len];
-        frames.push(measure(
-            frame,
-            &window,
-            fft_size,
-            &edges,
-            rate,
-            samples,
-            start,
-            pitch_len,
-            pitch_size,
-            min_lag,
-            max_lag,
-            front_end,
-        ));
+    for chunk in chunks {
+        frames.extend(chunk);
     }
     FrameSet { frames }
+}
+
+/// Build overlapping triangular mel filterbank weights spanning `low_hz..=high_hz`.
+fn build_mel_filters(
+    bands: usize,
+    rate: u32,
+    fft_size: usize,
+    low_hz: f64,
+    high_hz: f64,
+) -> Vec<MelFilter> {
+    let edges = dsp::mel_edges(bands + 1, rate, low_hz, high_hz);
+    let bin_hz = f64::from(rate) / fft_size as f64;
+    let max_bin = fft_size / 2;
+    let mut filters = Vec::with_capacity(bands);
+    for b in 0..bands {
+        let left = edges[b];
+        let centre = edges[b + 1];
+        let right = edges[b + 2];
+        let first_bin = ((left / bin_hz).floor() as usize).min(max_bin);
+        let last_bin = ((right / bin_hz).ceil() as usize).min(max_bin);
+        let mut weights = Vec::with_capacity(last_bin.saturating_sub(first_bin) + 1);
+        for bin in first_bin..=last_bin {
+            let freq = bin as f64 * bin_hz;
+            let w = if freq > left && freq < centre {
+                (freq - left) / (centre - left).max(1e-9)
+            } else if freq >= centre && freq < right {
+                (right - freq) / (right - centre).max(1e-9)
+            } else {
+                0.0
+            };
+            weights.push(w);
+        }
+        filters.push(MelFilter { first_bin, weights });
+    }
+    filters
 }
 
 #[allow(clippy::too_many_arguments)]
 fn measure(
     frame: &[f64],
     window: &[f64],
+    pitch_window: &[f64],
     fft_size: usize,
-    edges: &[f64],
+    filters: &[MelFilter],
     rate: u32,
     samples: &[f64],
     start: usize,
@@ -178,7 +232,6 @@ fn measure(
     pitch_size: usize,
     min_lag: usize,
     max_lag: usize,
-    front_end: FrontEnd,
 ) -> FrameFeatures {
     let mut energy = 0.0;
     let mut crossings = 0usize;
@@ -192,6 +245,15 @@ fn measure(
     let energy_db = 10.0 * mean_square.max(1e-12).log10();
     let zcr = crossings as f64 * f64::from(rate) / frame.len().max(1) as f64;
 
+    // Pre-emphasis before Hann windowing for exact match with the acoustic encoder.
+    let mut pre_windowed = vec![0.0; frame.len()];
+    for index in 1..frame.len() {
+        pre_windowed[index] = (frame[index] - PRE_EMPHASIS * frame[index - 1]) * window[index];
+    }
+    let pre_power = dsp::power_spectrum(&pre_windowed, fft_size);
+    let (mel, mel_f32) = apply_mel_filters(&pre_power, filters);
+
+    // Un-emphasized windowed spectrum for centroid and spectral flatness.
     let windowed: Vec<f64> = frame
         .iter()
         .zip(window.iter())
@@ -226,26 +288,28 @@ fn measure(
     }
     .clamp(0.0, 1.0);
 
-    let shaped = shape(&windowed, front_end);
-    let envelope = dsp::cepstral_envelope(&shaped, rate, fft_size, dsp::CEPSTRAL_LIFTER);
-    let peaks = dsp::envelope_peaks(&envelope, FORMANT_LOW_HZ, FORMANT_HIGH_HZ);
-    let formants = select_formants(&peaks);
-
-    let (voicing, f0_hz) = if energy_db > PITCH_FLOOR_DB {
-        pitch(
+    let (voicing, f0_hz, formants) = if energy_db > ACTIVE_FLOOR_DB {
+        let (v, f0) = pitch(
             samples,
             start,
             pitch_len,
             pitch_size,
+            pitch_window,
             min_lag,
             max_lag,
             rate,
-        )
+        );
+        let formants = if v >= 0.25 && flatness <= 0.30 {
+            let envelope = dsp::cepstral_envelope(&pre_windowed, rate, fft_size, dsp::CEPSTRAL_LIFTER);
+            let peaks = dsp::envelope_peaks(&envelope, FORMANT_LOW_HZ, FORMANT_HIGH_HZ);
+            select_formants(&peaks)
+        } else {
+            [0.0; FORMAT_COUNT]
+        };
+        (v, f0, formants)
     } else {
-        (0.0, 0.0)
+        (0.0, 0.0, [0.0; FORMAT_COUNT])
     };
-
-    let mel = mel_energies(&power, bin_hz, edges);
 
     FrameFeatures {
         time_ms: (start as f64 * 1000.0 / f64::from(rate)).round() as u64,
@@ -257,23 +321,28 @@ fn measure(
         f0_hz,
         formants,
         mel,
+        mel_f32,
     }
 }
 
-/// Shape the windowed frame before the spectrum is read.
-fn shape(windowed: &[f64], front_end: FrontEnd) -> Vec<f64> {
-    match front_end {
-        FrontEnd::DoubleDifference => dsp::double_difference(windowed),
-        FrontEnd::PreEmphasis => pre_emphasised(windowed),
-        FrontEnd::Plain => windowed.to_vec(),
+fn apply_mel_filters(power: &[f64], filters: &[MelFilter]) -> (Vec<f64>, [f32; MEL_BANDS]) {
+    let mut mel = Vec::with_capacity(MEL_BANDS);
+    let mut mel_f32 = [0.0f32; MEL_BANDS];
+    for (band, filter) in filters.iter().enumerate().take(MEL_BANDS) {
+        let mut sum = 0.0;
+        for (offset, weight) in filter.weights.iter().enumerate() {
+            if *weight > 0.0 {
+                sum += power[filter.first_bin + offset] * *weight;
+            }
+        }
+        let logged = sum.max(1e-10).ln();
+        mel.push(logged);
+        mel_f32[band] = logged as f32;
     }
+    (mel, mel_f32)
 }
 
-/// Pick the formants out of the peaks of the spectral envelope.
-///
-/// The first formant is the strongest peak of the first band, and every
-/// later formant is the strongest peak above the one before it. A frame
-/// that holds no peak in a band reports no formant there.
+/// Pick formants out of the peaks of the spectral envelope.
 fn select_formants(peaks: &[(f64, f64)]) -> [f64; FORMAT_COUNT] {
     let mut formants = [0.0f64; FORMAT_COUNT];
     let mut floor = FORMANT_LOW_HZ;
@@ -305,46 +374,13 @@ fn select_formants(peaks: &[(f64, f64)]) -> [f64; FORMAT_COUNT] {
     formants
 }
 
-/// First order pre-emphasis of a windowed frame.
-fn pre_emphasised(windowed: &[f64]) -> Vec<f64> {
-    let mut out = windowed.to_vec();
-    for index in (1..out.len()).rev() {
-        out[index] = windowed[index] - PRE_EMPHASIS * windowed[index - 1];
-    }
-    out
-}
-
-fn mel_energies(power: &[f64], bin_hz: f64, edges: &[f64]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(edges.len().saturating_sub(1));
-    for band in 0..edges.len().saturating_sub(1) {
-        let low = edges[band];
-        let high = edges[band + 1];
-        let centre = (low + high) / 2.0;
-        let mut sum = 0.0;
-        let first = (low / bin_hz).floor() as usize;
-        let last = ((high / bin_hz).ceil() as usize).min(power.len().saturating_sub(1));
-        for bin in first..=last {
-            let frequency = bin as f64 * bin_hz;
-            let weight = if frequency < centre {
-                (frequency - low) / (centre - low).max(1e-9)
-            } else {
-                (high - frequency) / (high - centre).max(1e-9)
-            };
-            if weight <= 0.0 {
-                continue;
-            }
-            sum += power[bin] * weight;
-        }
-        out.push(sum.max(1e-20).ln());
-    }
-    out
-}
-
+#[allow(clippy::too_many_arguments)]
 fn pitch(
     samples: &[f64],
     start: usize,
     pitch_len: usize,
     pitch_size: usize,
+    window: &[f64],
     min_lag: usize,
     max_lag: usize,
     rate: u32,
@@ -354,7 +390,6 @@ fn pitch(
     }
     let slice = &samples[start..start + pitch_len];
     let mean = slice.iter().sum::<f64>() / slice.len().max(1) as f64;
-    let window = dsp::hann(slice.len());
     let windowed: Vec<f64> = slice
         .iter()
         .zip(window.iter())
@@ -373,8 +408,6 @@ fn pitch(
     if best_lag == 0 || best <= 0.0 {
         return (0.0, 0.0);
     }
-    // Refine the lag with the neighbouring samples so the pitch does not
-    // jump between whole-sample steps.
     let previous = if best_lag > 0 {
         correlation[best_lag - 1]
     } else {
@@ -446,7 +479,27 @@ mod tests {
         let middle = &set.frames[20..40];
         for frame in middle {
             assert!(frame.flatness > 0.25, "flatness {}", frame.flatness);
-            assert!(frame.f0_hz == 0.0);
+            assert_eq!(frame.f0_hz, 0.0);
+        }
+    }
+
+    #[test]
+    fn parallel_extraction_matches_single_threaded_extraction_bit_for_bit() {
+        let rate = 16_000u32;
+        let samples: Vec<f64> = (0..rate * 2)
+            .map(|i| {
+                let t = i as f64 / f64::from(rate);
+                0.35 * (2.0 * std::f64::consts::PI * 190.0 * t).sin()
+                    + 0.15 * (2.0 * std::f64::consts::PI * 950.0 * t).sin()
+            })
+            .collect();
+        let serial = extract_parallel(&samples, rate, 1);
+        let parallel = extract_parallel(&samples, rate, 4);
+        assert_eq!(serial.frames.len(), parallel.frames.len());
+        for (a, b) in serial.frames.iter().zip(parallel.frames.iter()) {
+            assert_eq!(a.time_ms, b.time_ms);
+            assert_eq!(a.energy_db.to_bits(), b.energy_db.to_bits());
+            assert_eq!(a.mel_f32, b.mel_f32);
         }
     }
 }

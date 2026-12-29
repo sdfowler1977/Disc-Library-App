@@ -1647,10 +1647,30 @@ struct SpokenLanguageRequest {
     track: Option<usize>,
     minimum_confidence: f64,
     analysis_seconds: f64,
+    window_seconds: f64,
+    window_hop_seconds: f64,
+    min_speech_seconds: f64,
+    min_speech_share: f64,
+    workers: usize,
+    resource_mode: Option<disc_library::memory_budget::ResourceMode>,
     preferred: Vec<String>,
     policy: disc_library::spoken_language::selection::MismatchPolicy,
     policy_name: String,
     report: Option<String>,
+}
+
+fn parse_spoken_resource_mode(
+    raw: &str,
+) -> Result<Option<disc_library::memory_budget::ResourceMode>, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(None),
+        "standard" => Ok(Some(disc_library::memory_budget::ResourceMode::Standard)),
+        "performance" => Ok(Some(disc_library::memory_budget::ResourceMode::Performance)),
+        "yolo" => Ok(Some(disc_library::memory_budget::ResourceMode::Yolo)),
+        other => Err(format!(
+            "Invalid resource_mode {other:?}: expected auto, standard, performance, or yolo"
+        )),
+    }
 }
 
 /// Read the parameters of a spoken-language request.
@@ -1683,6 +1703,43 @@ fn parse_spoken_language_request(x: &Value) -> Result<SpokenLanguageRequest, Str
     if analysis_seconds < 0.0 {
         return Err("Invalid analysis_seconds: must not be negative".into());
     }
+    let window_seconds = number(
+        x,
+        "window_seconds",
+        disc_library::spoken_language::WINDOW_SECONDS,
+    )?;
+    if !window_seconds.is_finite() || window_seconds <= 0.0 {
+        return Err("Invalid window_seconds: must be positive".into());
+    }
+    let window_hop_seconds = number(
+        x,
+        "window_hop_seconds",
+        disc_library::spoken_language::WINDOW_HOP_SECONDS,
+    )?;
+    if !window_hop_seconds.is_finite() || window_hop_seconds <= 0.0 {
+        return Err("Invalid window_hop_seconds: must be positive".into());
+    }
+    let min_speech_seconds = number(
+        x,
+        "min_speech_seconds",
+        disc_library::spoken_language::MIN_SPEECH_SECONDS,
+    )?;
+    if !min_speech_seconds.is_finite() || min_speech_seconds <= 0.0 {
+        return Err("Invalid min_speech_seconds: must be positive".into());
+    }
+    let min_speech_share = number(
+        x,
+        "min_speech_share",
+        disc_library::spoken_language::MIN_SPEECH_SHARE,
+    )?;
+    if !min_speech_share.is_finite() || !(0.0..=1.0).contains(&min_speech_share) {
+        return Err("Invalid min_speech_share: must be between zero and one".into());
+    }
+    let workers = optional_usize(x, "workers", CTX)?.unwrap_or(0);
+    let resource_mode = match optional_str(x, "resource_mode")? {
+        Some(raw) => parse_spoken_resource_mode(raw)?,
+        None => None,
+    };
     let policy_name = optional_str(x, "mismatch_policy")?
         .unwrap_or(disc_library::spoken_language::selection::DEFAULT_MISMATCH_POLICY)
         .to_owned();
@@ -1704,6 +1761,12 @@ fn parse_spoken_language_request(x: &Value) -> Result<SpokenLanguageRequest, Str
         track: optional_usize(x, "track", CTX)?,
         minimum_confidence,
         analysis_seconds,
+        window_seconds,
+        window_hop_seconds,
+        min_speech_seconds,
+        min_speech_share,
+        workers,
+        resource_mode,
         preferred,
         policy,
         policy_name,
@@ -1731,10 +1794,54 @@ pub(crate) fn validate_spoken_language_field(field: &str, value: &Value) -> Resu
         }
         "analysis_seconds" => {
             let number = value.as_f64().ok_or("analysis_seconds must be a number")?;
-            if number < 0.0 {
+            if !number.is_finite() || number < 0.0 {
                 return Err("Invalid analysis_seconds: must not be negative".into());
             }
             Ok(())
+        }
+        "window_seconds" => {
+            let number = value.as_f64().ok_or("window_seconds must be a number")?;
+            if !number.is_finite() || number <= 0.0 {
+                return Err("Invalid window_seconds: must be positive".into());
+            }
+            Ok(())
+        }
+        "window_hop_seconds" => {
+            let number = value
+                .as_f64()
+                .ok_or("window_hop_seconds must be a number")?;
+            if !number.is_finite() || number <= 0.0 {
+                return Err("Invalid window_hop_seconds: must be positive".into());
+            }
+            Ok(())
+        }
+        "min_speech_seconds" => {
+            let number = value
+                .as_f64()
+                .ok_or("min_speech_seconds must be a number")?;
+            if !number.is_finite() || number <= 0.0 {
+                return Err("Invalid min_speech_seconds: must be positive".into());
+            }
+            Ok(())
+        }
+        "min_speech_share" => {
+            let number = value.as_f64().ok_or("min_speech_share must be a number")?;
+            if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+                return Err("Invalid min_speech_share: must be between zero and one".into());
+            }
+            Ok(())
+        }
+        "workers" => {
+            if value.as_u64().is_none() {
+                return Err("Invalid workers: must be a non-negative integer".into());
+            }
+            Ok(())
+        }
+        "resource_mode" => {
+            let raw = value
+                .as_str()
+                .ok_or("resource_mode must be a mode name")?;
+            parse_spoken_resource_mode(raw).map(|_| ())
         }
         "mismatch_policy" => {
             let raw = value.as_str().ok_or("mismatch_policy must be a name")?;
@@ -1744,100 +1851,192 @@ pub(crate) fn validate_spoken_language_field(field: &str, value: &Value) -> Resu
     }
 }
 
+/// Analyze one decoded source file, fanning independent audio tracks across
+/// available CPU workers and assembling track results in deterministic order.
+fn analyze_spoken_source(
+    source_path: &str,
+    request: &SpokenLanguageRequest,
+    source_workers: usize,
+) -> Result<Value, String> {
+    use disc_library::spoken_language as spoken;
+    let (program, _) = read_media_container_order(Path::new(source_path))?;
+    if program.audio.is_empty() {
+        return Err(format!("The source {source_path} carries no audio track"));
+    }
+    if let Some(wanted) = request.track {
+        if wanted >= program.audio.len() {
+            return Err(format!(
+                "The source {source_path} carries {} audio tracks, so track {wanted} is not one of them",
+                program.audio.len()
+            ));
+        }
+    }
+
+    let selected_indices: Vec<usize> = (0..program.audio.len())
+        .filter(|index| request.track.map_or(true, |wanted| wanted == *index))
+        .collect();
+
+    let track_worker_threads = source_workers.max(1).min(selected_indices.len().max(1));
+    let inner_workers = (source_workers / track_worker_threads).max(1);
+
+    let analyze_one_track = |index: usize| -> (spoken::TrackLanguage, Value) {
+        let track = &program.audio[index];
+        let channels = track.channels.max(1) as usize;
+        let window = if request.analysis_seconds > 0.0 {
+            let frames = (request.analysis_seconds * track.sample_rate as f64) as usize;
+            let samples = frames.saturating_mul(channels);
+            &track.samples[..samples.min(track.samples.len())]
+        } else {
+            &track.samples[..]
+        };
+        let config = spoken::AnalysisConfig {
+            minimum_confidence: request.minimum_confidence,
+            window_seconds: request.window_seconds,
+            window_hop_seconds: request.window_hop_seconds,
+            min_speech_seconds: request.min_speech_seconds,
+            min_speech_share: request.min_speech_share,
+            workers: inner_workers,
+            resource_mode: request.resource_mode,
+        };
+        let report =
+            spoken::analyze_samples_with_config(window, channels, track.sample_rate, config);
+        let declared = String::from_utf8_lossy(&track.language).trim().to_owned();
+        let reading = spoken::TrackLanguage {
+            track: index,
+            declared: declared.clone(),
+            detected: report.language,
+            confidence: report.confidence,
+            uncertain: report.uncertain,
+        };
+        let entry = json!({
+            "track": index,
+            "declared": declared,
+            "detected": report.language,
+            "language_name": report.language_name,
+            "confidence": report.confidence,
+            "uncertain": report.uncertain,
+            "supported_language": report.supported_language,
+            "in_set_score": report.in_set_score,
+            "reason": report.reason,
+            "speech_seconds": report.speech_seconds,
+            "music_seconds": report.music_seconds,
+            "silence_seconds": report.silence_seconds,
+            "analyzed_seconds": report.analyzed_seconds,
+            "syllables": report.syllables,
+            "candidates": report.candidates,
+            "segments": report.segments,
+        });
+        (reading, entry)
+    };
+
+    let pairs: Vec<(spoken::TrackLanguage, Value)> = if track_worker_threads <= 1 {
+        selected_indices.into_iter().map(analyze_one_track).collect()
+    } else {
+        let chunk_size = selected_indices.len().div_ceil(track_worker_threads);
+        let batches: Vec<Vec<(spoken::TrackLanguage, Value)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(track_worker_threads);
+            for chunk in selected_indices.chunks(chunk_size) {
+                let analyze = &analyze_one_track;
+                handles.push(scope.spawn(move || {
+                    chunk.iter().map(|&idx| analyze(idx)).collect::<Vec<_>>()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("spoken-language track worker panicked"))
+                .collect()
+        });
+        batches.into_iter().flatten().collect()
+    };
+
+    let mut readings = Vec::with_capacity(pairs.len());
+    let mut tracks = Vec::with_capacity(pairs.len());
+    for (reading, entry) in pairs {
+        readings.push(reading);
+        tracks.push(entry);
+    }
+
+    let choice = spoken::selection::choose_track(
+        &readings,
+        &request.preferred,
+        request.policy,
+        request.minimum_confidence,
+    );
+    Ok(json!({
+        "source": source_path,
+        "tracks": tracks,
+        "leading_track": choice.leading,
+        "matches_preference": choice.matches_preference,
+        "may_truncate": choice.may_truncate,
+        "mismatched_tracks": choice.mismatched,
+        "order": choice.order,
+        "reason": choice.reason,
+    }))
+}
+
 /// The spoken-language reading: identify the language of each audio track from
-/// the audio itself, report the confidence behind that answer and the stretches
-/// of the source that carry it, and name the tracks whose spoken language
-/// disagrees with the tag the container gives them.
+/// the audio itself across CPU cores, report the confidence behind that answer
+/// and the stretches of the source that carry it, and name the tracks whose
+/// spoken language disagrees with the tag the container gives them.
 fn spoken_language_operation(x: &Value) -> Result<Value, String> {
     use disc_library::spoken_language as spoken;
     let request = parse_spoken_language_request(x)?;
     if request.sources.is_empty() {
         return Err("Name a source file, or a list of source files, to read".into());
     }
-    let mut sources = Vec::new();
-    for source_path in &request.sources {
-        let (program, _) = read_media_container_order(Path::new(source_path))?;
-        if program.audio.is_empty() {
-            return Err(format!("The source {source_path} carries no audio track"));
+    let effective_workers = spoken::resolve_workers(request.workers, request.resource_mode);
+    let source_threads = effective_workers.max(1).min(request.sources.len());
+    let per_source_workers = (effective_workers / source_threads).max(1);
+
+    let sources: Vec<Value> = if source_threads <= 1 {
+        let mut out = Vec::with_capacity(request.sources.len());
+        for source_path in &request.sources {
+            out.push(analyze_spoken_source(
+                source_path,
+                &request,
+                effective_workers,
+            )?);
         }
-        if let Some(wanted) = request.track {
-            if wanted >= program.audio.len() {
-                return Err(format!(
-                    "The source {source_path} carries {} audio tracks, so track {wanted} is not one of them",
-                    program.audio.len()
-                ));
+        out
+    } else {
+        let chunk_size = request.sources.len().div_ceil(source_threads);
+        let batches: Vec<Vec<Result<Value, String>>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(source_threads);
+            for chunk in request.sources.chunks(chunk_size) {
+                let req_ref = &request;
+                handles.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| analyze_spoken_source(path, req_ref, per_source_workers))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("spoken-language source worker panicked"))
+                .collect()
+        });
+        let mut out = Vec::with_capacity(request.sources.len());
+        for batch in batches {
+            for res in batch {
+                out.push(res?);
             }
         }
-        let mut readings: Vec<spoken::TrackLanguage> = Vec::new();
-        let mut tracks = Vec::new();
-        for (index, track) in program.audio.iter().enumerate() {
-            if let Some(wanted) = request.track {
-                if wanted != index {
-                    continue;
-                }
-            }
-            let channels = track.channels.max(1) as usize;
-            let window = if request.analysis_seconds > 0.0 {
-                let frames = (request.analysis_seconds * track.sample_rate as f64) as usize;
-                let samples = frames.saturating_mul(channels);
-                &track.samples[..samples.min(track.samples.len())]
-            } else {
-                &track.samples[..]
-            };
-            let report = spoken::analyze_samples(
-                window,
-                channels,
-                track.sample_rate,
-                request.minimum_confidence,
-            );
-            let reading = spoken::TrackLanguage {
-                track: index,
-                declared: String::from_utf8_lossy(&track.language).trim().to_owned(),
-                detected: report.language,
-                confidence: report.confidence,
-                uncertain: report.uncertain,
-            };
-            tracks.push(json!({
-                "track": index,
-                "declared": reading.declared,
-                "detected": report.language,
-                "language_name": report.language_name,
-                "confidence": report.confidence,
-                "uncertain": report.uncertain,
-                "reason": report.reason,
-                "speech_seconds": report.speech_seconds,
-                "music_seconds": report.music_seconds,
-                "silence_seconds": report.silence_seconds,
-                "analyzed_seconds": report.analyzed_seconds,
-                "syllables": report.syllables,
-                "candidates": report.candidates,
-                "segments": report.segments,
-            }));
-            readings.push(reading);
-        }
-        let choice = spoken::selection::choose_track(
-            &readings,
-            &request.preferred,
-            request.policy,
-            request.minimum_confidence,
-        );
-        sources.push(json!({
-            "source": source_path,
-            "tracks": tracks,
-            "leading_track": choice.leading,
-            "matches_preference": choice.matches_preference,
-            "may_truncate": choice.may_truncate,
-            "mismatched_tracks": choice.mismatched,
-            "order": choice.order,
-            "reason": choice.reason,
-        }));
-    }
+        out
+    };
+
     let document = json!({
         "detector": spoken::DETECTOR,
+        "supported_languages": spoken::supported_languages().len(),
         "mismatch_policy": request.policy_name,
         "preferred_languages": request.preferred,
         "minimum_confidence": request.minimum_confidence,
         "analysis_seconds": request.analysis_seconds,
+        "window_seconds": request.window_seconds,
+        "window_hop_seconds": request.window_hop_seconds,
+        "min_speech_seconds": request.min_speech_seconds,
+        "min_speech_share": request.min_speech_share,
+        "workers": effective_workers,
         "sources": sources,
     });
     if let Some(path) = request.report.as_deref() {
@@ -3439,6 +3638,20 @@ mod spoken_language_probe {
                 assert_eq!(report.language, "und", "{name} carries no speech");
                 assert!(report.uncertain, "{name} is not certain of anything");
                 assert_eq!(report.reason, "not_enough_speech", "{name} holds no speech");
+                continue;
+            }
+            if name.starts_with("swahili") {
+                assert_eq!(report.language, "und", "{name} is outside the modeled catalog");
+                assert!(report.uncertain, "{name} must be reported uncertain");
+                assert!(!report.supported_language, "{name} must be marked unsupported");
+                assert_eq!(
+                    report.reason, "unsupported_language",
+                    "{name} must report unsupported_language"
+                );
+                assert!(
+                    report.candidates.len() >= 2,
+                    "{name} still reports closest modeled candidates"
+                );
                 continue;
             }
             assert_ne!(report.language, "und", "{name} speaks a language");
