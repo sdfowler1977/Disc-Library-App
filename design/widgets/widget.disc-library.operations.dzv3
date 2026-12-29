@@ -4,8 +4,37 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:de381527f81d0e03e660888ca8e53d3a2fd76246292df0c60eb36e88efcf5d5e",
+  "content_digest": "sha256:29f64db4e6596de43c9db7226685823021a3f614f31648ac4ddc8e6d0819d3fd",
   "controls": {
+    "rolling_shutter": {
+      "label": "Rolling shutter",
+      "actions": [
+        "analyze",
+        "correct",
+        "preview"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "correction_strength:float",
+        "wobble_strength:float",
+        "scan_direction:choice:auto|top_down|bottom_up",
+        "readout_ms:float",
+        "exposure_ms:float",
+        "smoothing_window:uint",
+        "search_radius:uint",
+        "shear_sample_rows:uint",
+        "analysis_height:uint",
+        "refinements:uint",
+        "border:choice:reflect|clamp|crop",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "frame:uint",
+        "timestamp_ms:float"
+      ]
+    },
     "web_page": {
       "label": "Web page source",
       "actions": [
@@ -196,6 +225,22 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "watercolor_effect": {
+      "label": "Watercolour painting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "wash_strength:float",
+        "edge_intensity:float",
+        "palette_detail:uint",
+        "paper_texture:float",
+        "blend:float",
+        "paper_color:text",
+        "temporal_smooth:float",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
@@ -710,6 +755,43 @@
         "yolo:bool"
       ]
     },
+    "sgi_rgb_sequence": {
+      "label": "SGI RGB sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "timeline:path",
+        "timeline_text:text",
+        "sources:list:reel.text|path.path",
+        "bit_depth:choice:8|16",
+        "channels:choice:1|2|3|4",
+        "compression:choice:verbatim|rle",
+        "orientation:choice:left_to_right_top_to_bottom|right_to_left_top_to_bottom|left_to_right_bottom_to_top|right_to_left_bottom_to_top|left_to_right_top_to_bottom_column_plane_interleave|right_to_left_top_to_bottom_column_plane_interleave|left_to_right_bottom_to_top_column_plane_interleave|right_to_left_bottom_to_top_column_plane_interleave",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "start_number:uint",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_step:uint",
+        "fps:uint",
+        "denominator:uint",
+        "image_name:text",
+        "overwrite:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "memory_budget_bytes:uint",
+        "yolo:bool",
+        "width:uint",
+        "height:uint",
+        "sample_limit:uint"
+      ]
+    },
+
     "keyframe_motion": {
       "label": "Keyframe motion",
       "fields": [
@@ -2830,6 +2912,42 @@
         "poster_name:text",
         "fanart_name:text",
         "banner_name:text"
+      ]
+    },
+    "library_search": {
+      "label": "Library search",
+      "actions": [
+        "search",
+        "save",
+        "list_saved",
+        "delete_saved",
+        "index",
+        "reindex"
+      ],
+      "fields": [
+        "root:path",
+        "directory:path",
+        "query:text",
+        "format:text",
+        "year_min:int",
+        "year_max:int",
+        "resolution:text",
+        "codec:text",
+        "audio_language:text",
+        "subtitle_language:text",
+        "genre:text",
+        "collection:text",
+        "person:text",
+        "min_duration_seconds:uint",
+        "max_duration_seconds:uint",
+        "has_duplicate:bool",
+        "sort:text",
+        "limit:uint",
+        "offset:uint",
+        "saved:text",
+        "name:text",
+        "digest:bool",
+        "workers:uint"
       ]
     },
     "radio_hub": {

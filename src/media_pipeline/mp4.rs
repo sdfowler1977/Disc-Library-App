@@ -1335,24 +1335,31 @@ impl Mp4Writer {
         // The picture track first, then the sound tracks in the order they
         // were declared. Each track comes from its own scratch file, so the
         // order the samples arrived in does not matter.
+        let schedule = super::compute::ConversionSchedule::current();
+        let preferred_chunk = schedule.as_ref().map_or(1 << 20, |s| {
+            s.io_bytes
+                .min(usize::try_from(payload_len).unwrap_or(usize::MAX).max(1))
+                .max(1)
+        });
+        let fallback_chunk = preferred_chunk.min(64 << 10).max(1);
         let mut buffer = match AccountedVec::try_with_exact_capacity(
-            1 << 20,
+            preferred_chunk,
             "mp4_writer:copy_buffer",
             "mdat copy buffer",
             self.yolo,
         ) {
             Ok(mut buf) => {
-                buf.resize_filled(1 << 20, 0u8, "mdat copy buffer")?;
+                buf.resize_filled(preferred_chunk, 0u8, "mdat copy buffer")?;
                 buf
             }
             Err(_) => {
                 let mut buf = AccountedVec::try_with_exact_capacity(
-                    64 << 10,
+                    fallback_chunk,
                     "mp4_writer:copy_buffer",
                     "mdat copy buffer",
                     self.yolo,
                 )?;
-                buf.resize_filled(64 << 10, 0u8, "mdat copy buffer")?;
+                buf.resize_filled(fallback_chunk, 0u8, "mdat copy buffer")?;
                 buf
             }
         };
@@ -1373,6 +1380,9 @@ impl Mp4Writer {
                 }
                 out.write_all(&buffer.as_slice()[..read])
                     .map_err(|e| format!("Cannot write the media payload: {e}"))?;
+                if let Some(s) = &schedule {
+                    s.record_transfer(read);
+                }
             }
             Ok(())
         };
@@ -2190,6 +2200,26 @@ pub fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)>
     Err("Cannot allocate a unique scratch file".into())
 }
 
+/// Encode one standard UTF-8 `ilst` metadata item (e.g. `©nam`, `©gen`, `©ART`, `©alb`, `©grp`, `©day`, `©dir`, `©wrt`).
+pub fn encode_ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
+    ilst_text(fourcc, text)
+}
+
+/// Encode one freeform iTunes `----` `ilst` metadata item (`mean` + `name` + UTF-8 `data`).
+pub fn encode_ilst_freeform(mean: &str, name: &str, text: &str) -> Vec<u8> {
+    let mean_box = full_box(b"mean", 0, 0, mean.as_bytes());
+    let name_box = full_box(b"name", 0, 0, name.as_bytes());
+    let mut data_body = Vec::with_capacity(4 + text.len());
+    data_body.extend_from_slice(&0u32.to_be_bytes());
+    data_body.extend_from_slice(text.as_bytes());
+    let data_box = full_box(b"data", 0, 1, &data_body);
+    let mut body = Vec::with_capacity(mean_box.len() + name_box.len() + data_box.len());
+    body.extend_from_slice(&mean_box);
+    body.extend_from_slice(&name_box);
+    body.extend_from_slice(&data_box);
+    box_wrap(b"----", &body)
+}
+
 fn ilst_text(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
     let mut data_body = Vec::with_capacity(4 + text.len());
     data_body.extend_from_slice(&0u32.to_be_bytes());
@@ -2257,6 +2287,19 @@ fn pack_iso639_2(code: &[u8; 3]) -> u16 {
         }
     };
     ((norm(code[0]) & 0x1F) << 10) | ((norm(code[1]) & 0x1F) << 5) | (norm(code[2]) & 0x1F)
+}
+
+/// Unpack the 15-bit ISO/IEC 14496-12 `mdhd` language field into three lowercase ASCII letters.
+/// Returns `[0, 0, 0]` when the field is unset or invalid.
+fn unpack_iso639_2(packed: u16) -> [u8; 3] {
+    let c0 = ((packed >> 10) & 0x1F) as u8;
+    let c1 = ((packed >> 5) & 0x1F) as u8;
+    let c2 = (packed & 0x1F) as u8;
+    if (1..=26).contains(&c0) && (1..=26).contains(&c1) && (1..=26).contains(&c2) {
+        [c0 + 0x60, c1 + 0x60, c2 + 0x60]
+    } else {
+        [0, 0, 0]
+    }
 }
 
 /// Normalize ISO 639-2/B bibliographic codes to the terminologic codes that
@@ -3371,6 +3414,7 @@ impl std::ops::Deref for BudgetedMp4Tracks {
 pub struct Mp4TrackSummary {
     pub handler: [u8; 4],
     pub codec: String,
+    pub language: [u8; 3],
     pub width: u32,
     pub height: u32,
     pub timescale: u32,
@@ -3391,6 +3435,407 @@ impl Mp4TrackSummary {
     pub fn is_audio(&self) -> bool {
         &self.handler == b"soun"
     }
+
+    /// True when the track holds a subtitle or timed-text stream.
+    pub fn is_subtitle(&self) -> bool {
+        matches!(&self.handler, b"sbtl" | b"text" | b"subp" | b"subt")
+    }
+}
+
+/// Container-level descriptive metadata read from an MP4/M4V/M4A/MOV file's
+/// `moov/udta/meta/ilst` and `moov/meta` boxes in bounded streaming reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mp4Metadata {
+    pub title: Option<String>,
+    pub genre: Option<String>,
+    pub collection: Option<String>,
+    pub year: Option<i64>,
+    pub people: Vec<String>,
+    pub tags: Vec<(String, String)>,
+}
+
+const ID3V1_GENRES: &[&str] = &[
+    "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz",
+    "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno",
+    "Industrial", "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack", "Euro-Techno",
+    "Ambient", "Trip-Hop", "Vocal", "Jazz+Funk", "Fusion", "Trance", "Classical", "Instrumental",
+    "Acid", "House", "Game", "Sound Clip", "Gospel", "Noise", "AlternRock", "Bass", "Soul",
+    "Punk", "Space", "Meditative", "Instrumental Pop", "Instrumental Rock", "Ethnic", "Gothic",
+    "Darkwave", "Techno-Industrial", "Electronic", "Pop-Folk", "Eurodance", "Dream",
+    "Southern Rock", "Comedy", "Cult", "Gangsta", "Top 40", "Christian Rap", "Pop/Funk", "Jungle",
+    "Native American", "Cabaret", "New Wave", "Psychedelic", "Rave", "Showtunes", "Trailer",
+    "Lo-Fi", "Tribal", "Acid Punk", "Acid Jazz", "Polka", "Retro", "Musical", "Rock & Roll",
+    "Hard Rock",
+];
+
+fn decode_ilst_data_text(data: &[u8]) -> Option<String> {
+    // Apple/ISO BMFF `data` payload: 4 bytes type/flags + 4 bytes locale + value bytes.
+    if data.len() < 8 {
+        return None;
+    }
+    let data_type = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) & 0x00FF_FFFF;
+    let payload = &data[8..];
+    match data_type {
+        // UTF-8 (1) or unspecified text with printable UTF-8 payload
+        1 => {
+            let text = String::from_utf8_lossy(payload)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        // UTF-16BE (2)
+        2 => {
+            let units: Vec<u16> = payload
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            let text = String::from_utf16_lossy(&units)
+                .trim_matches(|c: char| c == '\0' || c.is_whitespace())
+                .to_owned();
+            (!text.is_empty()).then_some(text)
+        }
+        _ => None,
+    }
+}
+
+fn decode_ilst_gnre(data: &[u8]) -> Option<String> {
+    if data.len() < 10 {
+        return None;
+    }
+    let index = usize::from(u16::from_be_bytes([data[8], data[9]]));
+    index
+        .checked_sub(1)
+        .and_then(|i| ID3V1_GENRES.get(i))
+        .map(|name| (*name).to_owned())
+}
+
+fn parse_year_prefix(value: &str) -> Option<i64> {
+    let trimmed = value.trim();
+    if trimmed.len() >= 4 && trimmed.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        let year = trimmed[..4].parse::<i64>().ok()?;
+        if (1800..=3000).contains(&year) {
+            return Some(year);
+        }
+    }
+    None
+}
+
+fn extract_plist_people(xml: &str, people: &mut Vec<String>) {
+    for section in ["cast", "directors", "screenwriters", "producers"] {
+        let needle = format!("<key>{section}</key>");
+        let Some(pos) = xml.find(&needle) else {
+            continue;
+        };
+        let rest = &xml[pos + needle.len()..];
+        let Some(array_start) = rest.find("<array>") else {
+            continue;
+        };
+        let after_start = &rest[array_start + 7..];
+        let Some(array_end) = after_start.find("</array>") else {
+            continue;
+        };
+        let mut slice = &after_start[..array_end];
+        while let Some(s) = slice.find("<string>") {
+            let after = &slice[s + 8..];
+            let Some(e) = after.find("</string>") else {
+                break;
+            };
+            let name = after[..e].trim();
+            if !name.is_empty() && !people.iter().any(|existing| existing == name) {
+                people.push(name.to_owned());
+            }
+            slice = &after[e + 9..];
+        }
+    }
+}
+
+fn push_unique_person(target: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !target.iter().any(|existing| existing == trimmed) {
+        target.push(trimmed.to_owned());
+    }
+}
+
+fn apply_named_mp4_tag(
+    meta: &mut Mp4Metadata,
+    explicit_collection: &mut bool,
+    raw_name: &str,
+    value: &str,
+) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    meta.tags.push((raw_name.to_owned(), value.to_owned()));
+    let key = raw_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw_name)
+        .replace(['_', ' ', '-'], "")
+        .to_ascii_uppercase();
+    match key.as_str() {
+        "TITLE" | "NAME" => {
+            if meta.title.is_none() {
+                meta.title = Some(value.to_owned());
+            }
+        }
+        "GENRE" => {
+            if meta.genre.is_none() {
+                meta.genre = Some(value.to_owned());
+            }
+        }
+        "PARTOFSET" | "COLLECTION" | "SET" | "GROUPING" | "SERIES" => {
+            meta.collection = Some(value.to_owned());
+            *explicit_collection = true;
+        }
+        "ALBUM" | "SHOW" => {
+            if !*explicit_collection && meta.collection.is_none() {
+                meta.collection = Some(value.to_owned());
+            }
+        }
+        "DATE" | "YEAR" | "CREATIONDATE" => {
+            if meta.year.is_none() {
+                meta.year = parse_year_prefix(value);
+            }
+        }
+        "DIRECTOR" | "DIRECTORS" | "ACTOR" | "ACTORS" | "CAST" | "ARTIST" | "ARTISTS"
+        | "ALBUMARTIST" | "PERFORMER" | "PERFORMERS" | "WRITER" | "WRITERS" | "SCREENPLAY"
+        | "AUTHOR" | "COMPOSER" | "PRODUCER" | "PRODUCERS" | "CONDUCTOR" | "CREATEDBY" => {
+            push_unique_person(&mut meta.people, value);
+        }
+        "ITUNMOVI" => {
+            extract_plist_people(value, &mut meta.people);
+        }
+        _ => {}
+    }
+}
+
+fn parse_meta_box_into(meta_payload: &[u8], out: &mut Mp4Metadata, explicit_collection: &mut bool) {
+    // ISO BMFF `meta` is a FullBox (4-byte version/flags prefix); legacy QuickTime
+    // `meta` may omit those 4 bytes. Detect cleanly by checking child box alignment.
+    let children_slice = if meta_payload.len() >= 12 {
+        let maybe_tag = &meta_payload[4..8];
+        if matches!(maybe_tag, b"hdlr" | b"ilst" | b"keys" | b"free" | b"iloc" | b"iinf") {
+            meta_payload
+        } else {
+            &meta_payload[4..]
+        }
+    } else if meta_payload.len() >= 4 {
+        &meta_payload[4..]
+    } else {
+        return;
+    };
+
+    // QuickTime `keys` table (1-based index -> key name).
+    let mut qt_keys: Vec<String> = Vec::new();
+    if let Some(keys_box) = find_box(children_slice, b"keys") {
+        if keys_box.len() >= 8 {
+            let count = u32::from_be_bytes([keys_box[4], keys_box[5], keys_box[6], keys_box[7]])
+                as usize;
+            let mut pos = 8usize;
+            for _ in 0..count {
+                if pos + 8 > keys_box.len() {
+                    break;
+                }
+                let size = u32::from_be_bytes([
+                    keys_box[pos],
+                    keys_box[pos + 1],
+                    keys_box[pos + 2],
+                    keys_box[pos + 3],
+                ]) as usize;
+                if size < 8 || pos + size > keys_box.len() {
+                    break;
+                }
+                let key_name = String::from_utf8_lossy(&keys_box[pos + 8..pos + size])
+                    .trim_matches('\0')
+                    .to_owned();
+                qt_keys.push(key_name);
+                pos += size;
+            }
+        }
+    }
+
+    let Some(ilst) = find_box(children_slice, b"ilst") else {
+        return;
+    };
+
+    for (item_code, (is, ie)) in boxes(ilst) {
+        let item_body = &ilst[is..ie];
+        if &item_code == b"----" {
+            let mut tag_name = String::new();
+            let mut values = Vec::new();
+            for (sub_code, (ss, se)) in boxes(item_body) {
+                let sub = &item_body[ss..se];
+                if &sub_code == b"name" && sub.len() > 4 {
+                    tag_name = String::from_utf8_lossy(&sub[4..]).trim().to_owned();
+                } else if &sub_code == b"data" {
+                    if let Some(text) = decode_ilst_data_text(sub) {
+                        values.push(text);
+                    }
+                }
+            }
+            if !tag_name.is_empty() {
+                for value in values {
+                    apply_named_mp4_tag(out, explicit_collection, &tag_name, &value);
+                }
+            }
+            continue;
+        }
+
+        // QuickTime indexed key item: fourcc is a 1-based big-endian key index.
+        let key_idx = u32::from_be_bytes(item_code) as usize;
+        if key_idx >= 1 && key_idx <= qt_keys.len() {
+            let key_name = &qt_keys[key_idx - 1];
+            for (sub_code, (ss, se)) in boxes(item_body) {
+                if &sub_code == b"data" {
+                    if let Some(text) = decode_ilst_data_text(&item_body[ss..se]) {
+                        apply_named_mp4_tag(out, explicit_collection, key_name, &text);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if &item_code == b"gnre" {
+            for (sub_code, (ss, se)) in boxes(item_body) {
+                if &sub_code == b"data" {
+                    if let Some(genre) = decode_ilst_gnre(&item_body[ss..se]) {
+                        apply_named_mp4_tag(out, explicit_collection, "genre", &genre);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut texts = Vec::new();
+        for (sub_code, (ss, se)) in boxes(item_body) {
+            if &sub_code == b"data" {
+                if let Some(text) = decode_ilst_data_text(&item_body[ss..se]) {
+                    texts.push(text);
+                }
+            }
+        }
+        if texts.is_empty() {
+            continue;
+        }
+        match &item_code {
+            b"\xa9nam" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "title", &text);
+                }
+            }
+            b"\xa9gen" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "genre", &text);
+                }
+            }
+            b"\xa9grp" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "grouping", &text);
+                }
+            }
+            b"\xa9alb" | b"soal" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "album", &text);
+                }
+            }
+            b"tvsh" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "show", &text);
+                }
+            }
+            b"\xa9day" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "date", &text);
+                }
+            }
+            b"\xa9ART" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "artist", &text);
+                }
+            }
+            b"aART" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "album_artist", &text);
+                }
+            }
+            b"\xa9wrt" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "writer", &text);
+                }
+            }
+            b"\xa9dir" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "director", &text);
+                }
+            }
+            b"\xa9prf" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "performer", &text);
+                }
+            }
+            b"\xa9aut" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "author", &text);
+                }
+            }
+            b"\xa9con" => {
+                for text in texts {
+                    apply_named_mp4_tag(out, explicit_collection, "conductor", &text);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read descriptive metadata (`title`, `genre`, `collection`, `year`, `people`,
+/// and raw tags) from an MP4/M4V/M4A/MOV container without expanding sample tables.
+pub fn read_mp4_metadata(path: &Path) -> R<Mp4Metadata> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot read the source: {e}"))?
+        .len();
+    let Some((moov_start, moov_end)) = find_child_box_range(&mut file, 0, file_len, b"moov")?
+    else {
+        return Err("Not an MP4 file".into());
+    };
+    let mut meta_out = Mp4Metadata::default();
+    let mut explicit_collection = false;
+
+    // 1. Standard ISO BMFF / iTunes / FFmpeg location: moov -> udta -> meta -> ilst
+    if let Some((udta_start, udta_end)) =
+        find_child_box_range(&mut file, moov_start, moov_end, b"udta")?
+    {
+        if let Some((meta_start, meta_end)) =
+            find_child_box_range(&mut file, udta_start, udta_end, b"meta")?
+        {
+            let payload = read_box_payload_vec(&mut file, meta_start, meta_end)?;
+            parse_meta_box_into(&payload, &mut meta_out, &mut explicit_collection);
+        }
+    }
+
+    // 2. QuickTime / ISO BMFF direct movie metadata: moov -> meta -> keys/ilst
+    if let Some((meta_start, meta_end)) =
+        find_child_box_range(&mut file, moov_start, moov_end, b"meta")?
+    {
+        let payload = read_box_payload_vec(&mut file, meta_start, meta_end)?;
+        parse_meta_box_into(&payload, &mut meta_out, &mut explicit_collection);
+    }
+
+    Ok(meta_out)
+}
+
+fn read_box_payload_vec(file: &mut File, start: u64, end: u64) -> R<Vec<u8>> {
+    let len = usize::try_from(end.saturating_sub(start))
+        .map_err(|_| "MP4 metadata box exceeds address space".to_string())?;
+    let mut buf = vec![0u8; len];
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Cannot seek MP4 metadata payload: {e}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("Cannot read MP4 metadata payload: {e}"))?;
+    Ok(buf)
 }
 
 /// Read the header of one ISO BMFF box starting at `pos` within `[pos, limit)`.
@@ -3526,9 +3971,29 @@ fn inspect_single_track_streaming(
         return Ok(None);
     };
     let mdhd = read_small_box(file, mdhd_start, mdhd_end, 64)?;
-    let timescale = match mdhd.first().copied() {
-        Some(1) if mdhd.len() >= 24 => u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
-        Some(_) if mdhd.len() >= 16 => u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]),
+    let (timescale, mdhd_duration, language) = match mdhd.first().copied() {
+        Some(1) if mdhd.len() >= 34 => (
+            u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
+            u64::from_be_bytes([
+                mdhd[24], mdhd[25], mdhd[26], mdhd[27], mdhd[28], mdhd[29], mdhd[30], mdhd[31],
+            ]),
+            unpack_iso639_2(u16::from_be_bytes([mdhd[32], mdhd[33]])),
+        ),
+        Some(1) if mdhd.len() >= 24 => (
+            u32::from_be_bytes([mdhd[20], mdhd[21], mdhd[22], mdhd[23]]),
+            0,
+            [0, 0, 0],
+        ),
+        Some(_) if mdhd.len() >= 22 => (
+            u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]),
+            u64::from(u32::from_be_bytes([mdhd[16], mdhd[17], mdhd[18], mdhd[19]])),
+            unpack_iso639_2(u16::from_be_bytes([mdhd[20], mdhd[21]])),
+        ),
+        Some(_) if mdhd.len() >= 16 => (
+            u32::from_be_bytes([mdhd[12], mdhd[13], mdhd[14], mdhd[15]]),
+            0,
+            [0, 0, 0],
+        ),
         _ => return Ok(None),
     };
 
@@ -3667,9 +4132,16 @@ fn inspect_single_track_streaming(
         }
     }
 
+    let duration_ticks = if duration_ticks > 0 {
+        duration_ticks
+    } else {
+        mdhd_duration
+    };
+
     Ok(Some(Mp4TrackSummary {
         handler,
         codec,
+        language,
         width,
         height,
         timescale,
@@ -5037,11 +5509,26 @@ pub fn read_sample_into(
         .get(index)
         .ok_or_else(|| "Sample offset out of range".to_string())?;
     use std::io::{Read, Seek, SeekFrom};
+    let schedule = super::compute::ConversionSchedule::current();
+    if let Some(s) = &schedule {
+        if u64::from(size) > s.memory_bytes {
+            return Err("Media sample exceeds conversion memory budget".into());
+        }
+        buffer.try_reserve_exact((size as usize).saturating_sub(buffer.len()))
+            .map_err(|e| format!("Sample buffer: {e}"))?;
+    }
     buffer.resize(size as usize, 0);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
-    file.read_exact(buffer)
-        .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    if let Some(s) = schedule {
+        for block in buffer.chunks_mut(s.io_bytes) {
+            file.read_exact(block).map_err(|e| format!("Cannot read the sample: {e}"))?;
+            s.record_transfer(block.len());
+        }
+    } else {
+        file.read_exact(buffer)
+            .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    }
     Ok(())
 }
 
@@ -5053,6 +5540,57 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
     let mut buffer = Vec::new();
     read_sample_into(file, track, index, &mut buffer)?;
     Ok(buffer)
+}
+
+/// Visit a sequenced sample stream without changing its mux order. Independent
+/// file descriptions avoid races between seeks. A window shares its byte
+/// allowance across all readers, including the cost of tiny/empty samples.
+pub fn visit_samples<'a, T: Sync>(
+    source: &Path,
+    samples: impl IntoIterator<Item = (&'a Mp4Track, usize, T)>,
+    mut consume: impl FnMut(T, Vec<u8>) -> R<()>,
+) -> R<()> {
+    let mut file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
+    let Some(schedule) = super::compute::ConversionSchedule::current() else {
+        for (track, i, key) in samples {
+            consume(key, read_sample(&mut file, track, i)?)?;
+        }
+        return Ok(());
+    };
+    let mut readers = vec![std::sync::Mutex::new(file)];
+    let mut samples = samples.into_iter().peekable();
+    let mut window = Vec::new();
+    while samples.peek().is_some() {
+        let mut bytes = 0usize;
+        while let Some((track, i, _)) = samples.peek() {
+            let size = *track.sizes.get(*i).ok_or("Sample index out of range")? as usize;
+            let cost = size.saturating_add(
+                2 * (std::mem::size_of::<R<Vec<u8>>>() + std::mem::size_of::<T>() + 16),
+            );
+            if !window.is_empty() && bytes.saturating_add(cost) > schedule.io_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(cost);
+            window.push(samples.next().unwrap());
+        }
+        while readers.len() < schedule.workers.min(window.len()) {
+            let Ok(reader) = File::open(source) else {
+                break;
+            };
+            readers.push(std::sync::Mutex::new(reader));
+        }
+        let buffers = schedule.ordered(window.len(), |i| {
+            let (track, s, _) = &window[i];
+            let mut reader = readers[i % readers.len()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            read_sample(&mut reader, track, *s)
+        });
+        for ((_, _, key), sample) in window.drain(..).zip(buffers) {
+            consume(key, sample?)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
