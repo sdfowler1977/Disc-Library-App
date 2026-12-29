@@ -2274,6 +2274,7 @@ mod tests {
     #[test]
     fn shared_saved_ceiling_and_per_job_resource_mode_govern_admission() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let data = crate::overrides::TestDataDir::new("batch-budget-mode");
         let saved_config = crate::memory_budget::shared_config();
         struct Restore(crate::memory_budget::BudgetConfig);
@@ -2348,6 +2349,7 @@ mod tests {
     #[test]
     fn yolo_mode_lifts_dispatch_budget_cap_and_persists_per_job_mode() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let data = crate::overrides::TestDataDir::new("batch-queue-yolo-mode");
         let saved = crate::memory_budget::shared_config();
         struct Restore(crate::memory_budget::BudgetConfig);

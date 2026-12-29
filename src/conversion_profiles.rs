@@ -987,6 +987,7 @@ mod tests {
     #[test]
     fn resolve_batch_workers_honors_runtime_settings_and_yolo_mode() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         crate::overrides::clear_cli_overrides();
         std::env::remove_var("DISC_SEQUENTIAL");
         std::env::remove_var("DISC_PARALLEL_ENCODES");
