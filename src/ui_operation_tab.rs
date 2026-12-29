@@ -21936,6 +21936,28 @@ mod operation_tests {
     }
 
     #[test]
+    fn web_page_negotiation_displays_scoped_storage_and_worker_support() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("web-page-negotiation");
+        let mut app = App::try_new(start(true)).unwrap();
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:web_page").unwrap();
+        app.action("op:action:negotiate").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["action"], "negotiate");
+        let labels = format_web_page_lines(response).join(" ");
+        assert!(labels.contains("indexeddb json object stores"), "{labels}");
+        assert!(labels.contains("single service worker per render"), "{labels}");
+        app.draw(&mut canvas);
+        if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+            let image = crate::snapshot_png::encode(1440, 900, canvas.data(), &[]);
+            std::fs::write(PathBuf::from(dir).join("web-page-negotiation.png"), image).unwrap();
+        }
+    }
+
+    #[test]
     fn autopilot_controls_file_a_measured_plan_and_undo_it() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("autopilot-panel");

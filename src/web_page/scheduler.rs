@@ -17,7 +17,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
-use crate::memory_budget::{BudgetPolicy, ResourceMode};
+use crate::memory_budget::{enter_local_config, local_config, BudgetConfig, BudgetPolicy, ResourceMode};
 
 const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -73,6 +73,7 @@ pub fn effective_worker_limit(configured_workers: u64, policy: &BudgetPolicy) ->
 struct ScheduledTask {
     batch_id: Option<u64>,
     limit: Option<usize>,
+    budget: Option<BudgetConfig>,
     run: Box<dyn FnOnce() + Send + 'static>,
 }
 
@@ -170,6 +171,7 @@ impl SharedWebPageScheduler {
             inner.queue.push_back(ScheduledTask {
                 batch_id,
                 limit,
+                budget: local_config(),
                 run,
             });
             let target_live = inner.desired_live_workers();
@@ -227,6 +229,7 @@ impl SharedWebPageScheduler {
                 inner.queue.push_back(ScheduledTask {
                     batch_id: Some(batch_id),
                     limit,
+                    budget: local_config(),
                     run: make_helper(),
                 });
             }
@@ -304,6 +307,9 @@ impl SharedWebPageScheduler {
             let Some(task) = task else {
                 break;
             };
+            // A background or parallel refresh must allocate under the requesting
+            // thread's override, without changing the policy of later jobs.
+            let _budget = task.budget.map(enter_local_config);
             let _ = catch_unwind(AssertUnwindSafe(task.run));
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.active_jobs = inner.active_jobs.saturating_sub(1);

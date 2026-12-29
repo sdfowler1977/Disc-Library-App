@@ -1,10 +1,11 @@
 //! In-house Canvas 2D drawing context backed by `crate::motion_graphics`.
 
+use crate::memory_budget::{reserve_dispatch, shared_system_policy, DispatchLease};
 use crate::motion_graphics::{
     Color, Contour, FillRule, FontBook, Paint, Painter, Path as GraphicsPath, Pixel, Point, Rect,
     RenderOptions, Surface, TextAlignment, TextBaseline, TextLayout,
 };
-use crate::web_page::{parse_color, Picture, Rgba};
+use crate::web_page::{parse_color, workspace_for_policy, Picture, Rgba};
 
 #[derive(Clone, Debug)]
 struct SavedState {
@@ -50,7 +51,7 @@ pub(crate) struct Canvas2dContext {
     width: u32,
     height: u32,
     surface: Option<Surface>,
-    attachment: Option<Picture>,
+    attachment: Option<(Picture, DispatchLease)>,
     state: SavedState,
     stack: Vec<SavedState>,
     path: Vec<PathCmd>,
@@ -72,19 +73,27 @@ impl Canvas2dContext {
             let count = (w as usize)
                 .checked_mul(h as usize)
                 .ok_or("Canvas size overflow")?;
+            let bytes = count
+                .checked_mul(std::mem::size_of::<Rgba>())
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or("Canvas byte size overflow")?;
+            let policy = shared_system_policy();
+            if bytes > workspace_for_policy(&policy) {
+                return Err(format!("Canvas attachment exceeds available memory ({bytes} bytes)"));
+            }
+            let lease = reserve_dispatch(&policy, bytes as u64, None)
+                .map_err(|e| format!("Canvas attachment: {e}"))?;
             let mut pixels = Vec::new();
             pixels
                 .try_reserve_exact(count)
                 .map_err(|e| format!("Canvas allocation: {e}"))?;
             pixels.resize(count, Rgba::transparent());
-            (
-                None,
-                Some(Picture {
-                    width: w,
-                    height: h,
-                    pixels,
-                }),
-            )
+            let picture = Picture {
+                width: w,
+                height: h,
+                pixels,
+            };
+            (None, Some((picture, lease)))
         };
         Ok(Self {
             width: w,
@@ -106,7 +115,7 @@ impl Canvas2dContext {
     }
 
     pub fn attachment(&mut self) -> Option<&mut Picture> {
-        self.attachment.as_mut()
+        self.attachment.as_mut().map(|(picture, _)| picture)
     }
 
     pub fn set_fill_style(&mut self, value: &str) {
@@ -473,9 +482,11 @@ impl Canvas2dContext {
         self.dirty = true;
     }
 
-    pub fn to_picture(&self) -> Option<Picture> {
-        if let Some(picture) = &self.attachment {
-            return Some(picture.clone());
+    pub fn into_picture(self, leases: &mut Vec<DispatchLease>) -> Option<Picture> {
+        if let Some((picture, lease)) = self.attachment {
+            // The compositor can use the original RGBA storage without a second allocation.
+            leases.push(lease);
+            return Some(picture);
         }
         if !self.dirty {
             return None;
@@ -501,5 +512,49 @@ impl Canvas2dContext {
             height: self.height,
             pixels,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+
+    #[test]
+    fn background_canvas_uses_the_request_budget() {
+        let _guard = enter_local_config(BudgetConfig {
+            ceiling: Ceiling::Bytes(1023),
+            ..Default::default()
+        });
+        let error = crate::web_page::scheduler::submit_background(Some(1), || {
+            Canvas2dContext::new(16, 16, false).err()
+        })
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .expect("background rendering must honor the same ceiling");
+        assert!(error.contains("memory"), "{error}");
+    }
+
+    #[test]
+    fn canvas_attachment_checks_bytes_before_allocating_in_each_mode() {
+        let config = |mode| BudgetConfig {
+            mode,
+            ceiling: Ceiling::Bytes(1023),
+            ..Default::default()
+        };
+        for mode in [ResourceMode::Standard, ResourceMode::Performance] {
+            let _guard = enter_local_config(config(mode));
+            let error = Canvas2dContext::new(16, 16, false)
+                .err()
+                .expect("256 RGBA pixels need 1024 bytes");
+            assert!(error.contains("memory"), "{error}");
+        }
+        let _guard = enter_local_config(config(ResourceMode::Yolo));
+        let mut canvas = Canvas2dContext::new(16, 16, false).unwrap();
+        assert_eq!(canvas.attachment().unwrap().pixels.len(), 256);
+        let error = Canvas2dContext::new(u32::MAX, u32::MAX, false)
+            .err()
+            .expect("the byte count must be addressable even in YOLO");
+        assert!(error.contains("overflow"), "{error}");
     }
 }

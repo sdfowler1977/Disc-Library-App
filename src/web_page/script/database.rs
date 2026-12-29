@@ -170,16 +170,7 @@ fn record(rt: &mut Runtime, value: &V, ancestors: &mut Vec<usize>) -> EvalResult
 fn store(name: String, s: Session) -> V {
     let o = object();
     set(&o, "name", string(&name));
-    for op in [
-        "get",
-        "put",
-        "add",
-        "delete",
-        "clear",
-        "count",
-        "getAll",
-        "getAllKeys",
-    ] {
+    for &op in crate::web_page::OBJECT_STORE_METHODS {
         let s = s.clone();
         let name = name.clone();
         method(&o, op, move |rt, _, a| {

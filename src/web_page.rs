@@ -62,6 +62,12 @@ pub const LEGACY_DOCUMENT_SCHEMA: &str = "web-page.document";
 /// Ordered schemas supported during feature-level contract negotiation (highest first).
 pub const SUPPORTED_SCHEMAS: &[&str] = &[CONTRACT_SCHEMA, LEGACY_DOCUMENT_SCHEMA];
 
+const SERVICE_WORKER: &str = "single_service_worker_per_render";
+const OBJECT_STORES: &str = "indexeddb_json_object_stores";
+const OBJECT_STORE_METHODS: &[&str] = &[
+    "get", "put", "add", "delete", "clear", "count", "getAll", "getAllKeys",
+];
+
 /// Machine-readable capability identifiers negotiated by callers under R21.
 pub const CAPABILITIES: &[&str] = &[
     "html_dom",
@@ -75,8 +81,8 @@ pub const CAPABILITIES: &[&str] = &[
     "webgpu_cpu_pass_clear",
     "webgpu_cpu_literal_solid_triangles",
     "in_document_ordered_data_channels",
-    "service_workers",
-    "indexeddb",
+    SERVICE_WORKER,
+    OBJECT_STORES,
     "woff",
     "woff2",
     "svg_raster",
@@ -147,7 +153,9 @@ pub const SUPPORTED: &[&str] = &[
     "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, object, embed, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
     "CPU WebGL subset with color clears, RGBA byte readback and solid triangle lists and strips using pass-through positions",
     "CPU WebGPU subset with queued render pass clears and solid triangle lists using vertex-indexed literal positions",
-    "ordered data channels within one document, service workers for scoped fetch handlers and IndexedDB object stores",
+    "ordered data channels within one document",
+    "one active service worker per document during rendering for install, activate and scoped fetch events",
+    "origin-scoped IndexedDB object stores for JSON values with string or finite numeric keys",
     "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, and isolated local/same-origin fetch)",
     "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face TrueType, WOFF and WOFF2 loading and custom properties (--var / var())",
     "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
@@ -163,6 +171,8 @@ pub const SUPPORTED: &[&str] = &[
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
     "external executable plugins, remote WebRTC connections, general shader programs, compute passes and hardware shader execution",
+    "concurrent service workers in one document and background execution after a render",
+    "IndexedDB indexes, cursors, compound keys and non-JSON records",
     "non-TrueType outlines and explicit collection face selection",
 ];
 
@@ -474,6 +484,18 @@ impl NegotiatedContract {
             "schema": self.schema,
             "supported_schemas": SUPPORTED_SCHEMAS,
             "capabilities": CAPABILITIES,
+            "capability_details": {
+                (SERVICE_WORKER): {
+                    "max_active_per_document": 1,
+                    "lifetime": "document_render",
+                    "events": ["install", "activate", "fetch"],
+                },
+                (OBJECT_STORES): {
+                    "keys": ["string", "finite_number"],
+                    "values": "json",
+                    "methods": OBJECT_STORE_METHODS,
+                },
+            },
             "required_capabilities": self.required_capabilities,
             "migrated": self.migrated,
             "migrations_applied": self.migrations_applied,
@@ -6055,6 +6077,8 @@ fn draw_page_inner(
         .cloned()
         .ok_or_else(|| "the product lettering holds no default font".to_string())?;
 
+    // Keep exported canvas storage charged through resource decoding, layout and paint.
+    let _canvas_leases;
     let mut pictures: BTreeMap<String, Rc<Picture>> = BTreeMap::new();
     let mut element_pictures: BTreeMap<usize, Rc<Picture>> = BTreeMap::new();
     let mut available = image_workspace();
@@ -6130,6 +6154,7 @@ fn draw_page_inner(
             script_errors = outcome.script_errors;
             console_logs = outcome.console_logs;
             canvas_draws = outcome.canvas_draws;
+            _canvas_leases = outcome.canvas_leases;
             warnings.extend(outcome.warnings);
         } else if document.scripts > 0 {
             warnings.push(format!(
@@ -6470,7 +6495,7 @@ fn draw_page_inner(
         }
     }
 
-    // Attach any Canvas 2D surfaces painted by JavaScript to their `<canvas>` elements.
+    // Attach script-rendered pictures to their `<canvas>` elements.
     for (path, pic) in canvas_draws {
         let mut cursor: Option<&Element> = Some(&document.root);
         for idx in path {
@@ -7377,6 +7402,28 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_and_worker_requirements_match_the_script_interfaces() {
+        for schema in SUPPORTED_SCHEMAS {
+            for (broad, scoped) in [
+                ("indexeddb", "indexeddb_json_object_stores"),
+                ("service_workers", "single_service_worker_per_render"),
+            ] {
+                let mut request = json!({
+                    "action": "negotiate", "schema": schema,
+                    "required_capabilities": ["javascript_dom", broad]
+                });
+                let error = operation(&request).unwrap_err();
+                assert!(error.contains(broad) && error.contains(scoped), "{error}");
+                request["required_capabilities"][1] = json!(scoped);
+                let result = operation(&request).unwrap();
+                let contract = &result["contract"];
+                assert_eq!(contract["required_capabilities"], request["required_capabilities"]);
+                assert!(!contract["capabilities"].as_array().unwrap().contains(&json!(broad)));
+            }
+        }
     }
 
     #[test]

@@ -13,7 +13,8 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
         "action":"render", "url":page, "width":128, "height":64, "output":cli,
         "required_capabilities":[
             "webgl_cpu_clear_readback", "webgpu_cpu_pass_clear", "in_document_ordered_data_channels",
-            "object_embed", "indexeddb", "service_workers", "woff", "woff2"
+            "object_embed", "indexeddb_json_object_stores", "single_service_worker_per_render",
+            "woff", "woff2"
         ]
     });
     let result = run_cli(&home, &["--web-page", &input.to_string()]);
@@ -29,7 +30,7 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
         json!({"action":"render","url":dir.join("missing.html")}),
     );
     assert_eq!(missing["isError"], true, "{missing}");
-    for name in ["webgl", "webgpu", "webrtc"] {
+    for name in ["webgl", "webgpu", "webrtc", "indexeddb", "service_workers"] {
         let request = json!({"action":"negotiate","required_capabilities":["canvas_2d", name]});
         let cli_error = run_cli(&home, &["--web-page", &request.to_string()]);
         assert!(!cli_error.status.success());
@@ -78,6 +79,74 @@ fn overlay_through_cli_and_served_tool_survives_scoped_failure() {
     );
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["title"], "On air", "{report}");
+}
+
+#[test]
+fn canvas_attachments_share_the_page_budget_until_composited() {
+    let dir = scratch_dir("canvas-budget");
+    let home = dir.join("profile");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+    let page = dir.join("canvas.html");
+    write_bmp(&dir);
+    std::fs::write(
+        &page,
+        r#"<html><body style="margin:0">
+        <canvas id="first" width="128" height="128"></canvas>
+        <canvas id="second" width="128" height="128"></canvas>
+        <canvas id="third" width="128" height="128"></canvas>
+        <img src="pixel.bmp">
+        <script>
+        const gl=document.getElementById('first').getContext('webgl');
+        gl.clearColor(0,1,0,1); gl.clear(gl.COLOR_BUFFER_BIT);
+        </script>
+        <script>document.getElementById('second').getContext('webgpu');</script>
+        <script>document.getElementById('third').getContext('webgl2');</script>
+        <script>document.title='continued';</script></body></html>"#,
+    )
+    .unwrap();
+    let server = Server::start(&home, pick_port());
+    let setting = |key: &str, value: &str| {
+        let reply = server.rpc(
+            "tools/call",
+            json!({"name":"settings_set","arguments":{"key":key,"value":value}}),
+        );
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    };
+    // Exactly enough for the page surface, its BGRA output and one RGBA attachment.
+    let bytes = 16 * 16 * (std::mem::size_of::<disc_library::motion_graphics::Pixel>() + 4)
+        + 128 * 128 * 4;
+    setting("memory_budget.ceiling_bytes", &bytes.to_string());
+    for mode in ["standard", "yolo", "performance"] {
+        setting("memory_budget.mode", mode);
+        let output = dir.join(format!("{mode}.ppm"));
+        let reply = server.tool_call(
+            "web_page",
+            json!({"action":"render","url":page,"width":16,"height":16,"output":output}),
+        );
+        assert_eq!(reply["isError"], false, "{reply}");
+        let report = &reply["structuredContent"];
+        assert_eq!(report["title"], "continued", "{report}");
+        let errors = report["script_errors"].as_array().unwrap();
+        if mode == "yolo" {
+            assert!(errors.is_empty(), "{report}");
+            assert_eq!(report["pictures"][0]["decoded"], true, "{report}");
+        } else {
+            assert_eq!(errors.len(), 2, "{report}");
+            for error in errors {
+                assert!(error.as_str().unwrap().contains("memory"), "{error}");
+            }
+            // Image decoding happens after the script arena has been exported.
+            let image = &report["pictures"][0];
+            assert_eq!(image["decoded"], false, "{report}");
+            assert!(image["reason"].as_str().unwrap().contains("memory"), "{report}");
+        }
+        let pixels = std::fs::read(output).unwrap();
+        assert_eq!(
+            pixels.strip_prefix(b"P6\n16 16\n255\n").unwrap(),
+            [0, 255, 0].repeat(16 * 16)
+        );
+    }
 }
 
 #[test]
@@ -205,14 +274,17 @@ fn fragment_expression_controls_readback_and_exported_pixels() {
 
 #[test]
 fn scene_requirements_survive_descriptor_migration() {
-    let mut descriptor = json!({"source":"overlay.html","required_capabilities":["in_document_ordered_data_channels"]});
+    let mut descriptor = json!({"source":"overlay.html","required_capabilities":[
+        "in_document_ordered_data_channels", "indexeddb_json_object_stores",
+        "single_service_worker_per_render"
+    ]});
     let migrated =
         web_page::operation(&json!({"action":"migrate","source_descriptor":descriptor})).unwrap();
     assert_eq!(
         migrated["canonical_descriptor"]["required_capabilities"],
         descriptor["required_capabilities"]
     );
-    for name in ["webgl", "webgpu", "webrtc"] {
+    for name in ["webgl", "webgpu", "webrtc", "indexeddb", "service_workers"] {
         descriptor["required_capabilities"] = json!(["canvas_2d", name]);
         let error =
             web_page::scene_source_request(&descriptor.to_string(), 16, 16, None).unwrap_err();

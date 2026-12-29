@@ -174,17 +174,29 @@ fn the_status_action_reports_the_source_surface() {
         "webgpu_cpu_pass_clear",
         "webgpu_cpu_literal_solid_triangles",
         "in_document_ordered_data_channels",
-        "service_workers",
-        "indexeddb",
+        "single_service_worker_per_render",
+        "indexeddb_json_object_stores",
         "woff",
         "woff2",
     ] {
         assert!(capabilities.contains(&json!(name)), "{name}");
         assert!(!status["unsupported"].to_string().to_lowercase().contains(name));
     }
-    for name in ["webgl", "webgpu", "webrtc"] {
+    for name in ["webgl", "webgpu", "webrtc", "indexeddb", "service_workers"] {
         assert!(!capabilities.contains(&json!(name)), "{name}");
     }
+    let details = &status["contract"]["capability_details"];
+    let storage = &details["indexeddb_json_object_stores"];
+    assert_eq!(storage["keys"], json!(["string", "finite_number"]));
+    assert_eq!(storage["values"], "json");
+    assert_eq!(
+        storage["methods"],
+        json!(["get", "put", "add", "delete", "clear", "count", "getAll", "getAllKeys"])
+    );
+    let worker = &details["single_service_worker_per_render"];
+    assert_eq!(worker["max_active_per_document"], 1);
+    assert_eq!(worker["lifetime"], "document_render");
+    assert_eq!(worker["events"], json!(["install", "activate", "fetch"]));
 
     // A request that names no action reads the same report.
     let silent = web_page::operation(&json!({})).expect("the silent status is read");

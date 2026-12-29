@@ -47,6 +47,7 @@ pub struct ScriptOutcome {
     pub console_logs: Vec<String>,
     pub warnings: Vec<String>,
     pub canvas_draws: Vec<(Vec<usize>, Picture)>,
+    pub(super) canvas_leases: Vec<crate::memory_budget::DispatchLease>,
 }
 
 /// Execute every runnable inline and external `<script>` in `document`, apply
@@ -71,6 +72,7 @@ pub fn execute_document_scripts(document: &Document, config: &ScriptConfig) -> S
             console_logs: Vec::new(),
             warnings: Vec::new(),
             canvas_draws: Vec::new(),
+            canvas_leases: Vec::new(),
         };
     }
 
@@ -134,7 +136,15 @@ pub fn execute_document_scripts(document: &Document, config: &ScriptConfig) -> S
         warnings.push(format!("script execution: {err}"));
     }
     let console_logs = rt.console_logs;
-    let (updated_doc, canvas_draws) = rt.arena.to_document(&document.unknown_elements);
+    let (updated_doc, canvases) = rt.arena.to_document(&document.unknown_elements);
+    let mut canvas_leases = Vec::new();
+    let canvas_draws = canvases
+        .into_iter()
+        .filter_map(|(path, id)| {
+            let canvas = rt.arena.nodes[id.0].canvas.take()?;
+            Some((path, canvas.into_picture(&mut canvas_leases)?))
+        })
+        .collect();
 
     ScriptOutcome {
         document: updated_doc,
@@ -143,6 +153,7 @@ pub fn execute_document_scripts(document: &Document, config: &ScriptConfig) -> S
         console_logs,
         warnings,
         canvas_draws,
+        canvas_leases,
     }
 }
 

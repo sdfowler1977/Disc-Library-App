@@ -109,12 +109,15 @@ The Operations panel exposes Status, Negotiate, Inspect and Render. For example,
 this request negotiates the content features needed by a local overlay.
 
 ```json
-{"action":"negotiate","required_capabilities":["object_embed","webgl_cpu_clear_readback","webgpu_cpu_pass_clear","in_document_ordered_data_channels","service_workers","indexeddb","woff","woff2"]}
+{"action":"negotiate","required_capabilities":["object_embed","webgl_cpu_clear_readback","webgpu_cpu_pass_clear","in_document_ordered_data_channels","single_service_worker_per_render","indexeddb_json_object_stores","woff","woff2"]}
 ```
 
 The contract lists the operations available to page scripts. A request that
-requires `webgl`, `webgpu` or `webrtc` fails negotiation, including when mixed
-with supported capabilities. Choose the specific operations the page needs.
+requires `webgl`, `webgpu`, `webrtc`, `service_workers` or `indexeddb` fails
+negotiation, even when mixed with supported capabilities or saved in a scene
+descriptor. Check `contract.capability_details` for the worker lifetime,
+events, database key and value types, and object store methods before choosing
+the specific capabilities the page needs.
 
 * Object data and embed sources use the page's resource policy. They accept
   images, media frames and nested documents. An unreadable object displays its
@@ -134,13 +137,17 @@ with supported capabilities. Choose the specific operations the page needs.
   `RTCPeerConnection` for this local exchange. The `sdp` field carries an opaque
   document-local reference. No remote signaling, network transport or media
   connection is available.
-* Each document can register a scoped worker script for install, activate
-  and fetch events during the render. Worker responses can supply text or
-  JSON to page fetches. No worker stays running after rendering.
-* IndexedDB stores JSON records by string or number key. Database names are
-  scoped by network origin or canonical local directory. Writes persist under
-  the application data directory. Transactions support read-only and
-  read-write access, object store creation during upgrades, and abort.
+* `single_service_worker_per_render` supports one active worker per document.
+  A successful registration replaces the previous worker. The worker handles
+  install, activate and scoped fetch events during the render. Its responses
+  can supply text or JSON to page fetches. No worker stays running afterward.
+* `indexeddb_json_object_stores` stores JSON records by string or finite
+  numeric key. Database names are scoped by network origin or canonical
+  local directory. Writes persist under the application data directory.
+  Transactions support read-only and read-write access, object store creation
+  during upgrades, and abort. Object stores support `get`, `put`, `add`,
+  `delete`, `clear`, `count`, `getAll` and `getAllKeys`. Indexes, cursors,
+  compound keys and non-JSON records are unavailable.
 * Font faces accept raw TrueType, WOFF and WOFF2 with TrueType outlines.
   Collections use the first TrueType face.
 * The JavaScript setting controls page scripts, including script-driven
@@ -148,5 +155,8 @@ with supported capabilities. Choose the specific operations the page needs.
   work with scripting disabled. The fetch timeout includes DNS resolution.
 
 Inspect `warnings`, `script_errors` and `console_logs` for per-page diagnostics.
+WebGL and WebGPU attachments share the page's active memory budget through
+compositing. If an attachment cannot fit, the context request raises a script
+error and later scripts can still run.
 A missing top-level input returns an operation error. A failed subresource
 does not disable the renderer.

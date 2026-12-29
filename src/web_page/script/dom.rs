@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::canvas::Canvas2dContext;
-use crate::web_page::{parse_html, Document, Element, Node, Picture};
+use crate::web_page::{parse_html, Document, Element, Node};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct NodeId(pub usize);
@@ -905,9 +905,8 @@ impl DomArena {
         Ok(true)
     }
 
-    /// Rebuild `Document` from the mutated DOM arena and collect any rendered
-    /// Canvas2D pictures keyed by element path from `document.root`.
-    pub fn to_document(&self, original_unknown: &[String]) -> (Document, Vec<(Vec<usize>, Picture)>) {
+    /// Rebuild the document and locate attached canvases by their final element paths.
+    pub fn to_document(&self, original_unknown: &[String]) -> (Document, Vec<(Vec<usize>, NodeId)>) {
         let mut stylesheets = Vec::new();
         let mut stylesheet_hrefs = Vec::new();
         let mut scripts = 0usize;
@@ -950,7 +949,7 @@ impl DomArena {
         stylesheet_hrefs: &mut Vec<String>,
         scripts: &mut usize,
         dom_title: &mut String,
-        canvas_draws: &mut Vec<(Vec<usize>, Picture)>,
+        canvas_draws: &mut Vec<(Vec<usize>, NodeId)>,
     ) -> Element {
         let node = &self.nodes[id.0];
         let name = match &node.kind {
@@ -986,10 +985,8 @@ impl DomArena {
                 }
             }
         }
-        if let Some(ctx) = node.canvas.as_ref() {
-            if let Some(pic) = ctx.to_picture() {
-                canvas_draws.push((path.clone(), pic));
-            }
+        if node.canvas.is_some() {
+            canvas_draws.push((path.clone(), id));
         }
         let mut children = Vec::with_capacity(node.children.len());
         for (child_idx, &cid) in node.children.iter().enumerate() {
