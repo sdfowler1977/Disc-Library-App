@@ -753,10 +753,7 @@ impl Options {
         let crf_tenths = match fields.get("crf") {
             None => None,
             Some(v) => {
-                let n = v.as_f64().filter(|f| f.is_finite()).ok_or("Invalid crf")?;
-                if !(0.0..=51.0).contains(&n) {
-                    return Err("Invalid crf: must be within 0.0..=51.0".into());
-                }
+                let n = crate::frame_interpolation::validate_crf(v)?;
                 Some((n * 10.0).round() as u16)
             }
         };
@@ -892,19 +889,11 @@ impl Options {
             }
         };
         let audio_bitrate_kbps = uint("audio_bitrate_kbps")?.filter(|&v| v > 0);
-        let audio_bit_depth = match fields.get("audio_bit_depth") {
-            Some(Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") => None,
-            _ => match uint("audio_bit_depth")? {
-                None | Some(0) => None,
-                Some(16) => Some(16),
-                Some(24) => Some(24),
-                Some(other) => {
-                    return Err(format!(
-                        "Invalid audio_bit_depth {other} (expected auto, 16 or 24)"
-                    ));
-                }
-            },
-        };
+        let audio_bit_depth = fields
+            .get("audio_bit_depth")
+            .map(crate::frame_interpolation::validate_audio_bit_depth)
+            .transpose()?
+            .flatten();
         let accelerator = match fields.get("accelerator") {
             None => AcceleratorChoice::Auto,
             Some(v) => AcceleratorChoice::parse(v.as_str().ok_or("Invalid accelerator")?)?,

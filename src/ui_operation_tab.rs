@@ -13525,6 +13525,9 @@ impl OperationPanel {
                 );
             }
         }
+        if self.kind == "frame_interpolation" {
+            crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
+        }
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
@@ -22619,6 +22622,107 @@ mod operation_tests {
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+S"]["scene"], "Stage");
+    }
+
+    #[test]
+    fn frame_interpolation_ui_unifies_crf_and_audio_bit_depth_validation() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("frame-interp-ui-validation");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // Settings UI accepts valid CRF (0..=51) and audio_bit_depth (auto/0/16/24).
+        for action in [
+            "cfg:set:frame_interpolation.crf:0",
+            "cfg:set:frame_interpolation.crf:20.5",
+            "cfg:set:frame_interpolation.crf:51",
+            "cfg:inc:frame_interpolation.crf",
+            "cfg:set:frame_interpolation.audio_bit_depth:auto",
+            "cfg:set:frame_interpolation.audio_bit_depth:0",
+            "cfg:set:frame_interpolation.audio_bit_depth:16",
+            "cfg:set:frame_interpolation.audio_bit_depth:24",
+            "cfg:cycle:frame_interpolation.audio_bit_depth",
+        ] {
+            app.action(action).unwrap();
+        }
+        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert_eq!(
+            app.studio_settings.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+            "auto"
+        );
+
+        // Settings UI rejects out-of-range CRF and unsupported audio_bit_depth without persisting.
+        let settings = data.path.join("studio.json");
+        let saved = fs::read(&settings).unwrap();
+        for bad in [
+            "cfg:set:frame_interpolation.crf:52",
+            "cfg:set:frame_interpolation.crf:-1",
+            "cfg:set:frame_interpolation.audio_bit_depth:8",
+            "cfg:set:frame_interpolation.audio_bit_depth:32",
+            "cfg:set:frame_interpolation.audio_bit_depth:-1",
+            "cfg:set:frame_interpolation.audio_bit_depth:bogus",
+            r#"cfg:set:frame_interpolation:{"crf":52}"#,
+            r#"cfg:set:frame_interpolation:{"audio_bit_depth":8}"#,
+        ] {
+            assert!(app.action(bad).is_err(), "{bad} must fail");
+            assert_eq!(fs::read(&settings).unwrap(), saved, "{bad} mutated studio.json");
+        }
+
+        // Operations panel exposes audio_bit_depth as a choice control (auto/0/16/24)
+        // rather than an unrestricted integer field, and enforces CRF 0..=51 on payload build.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:frame_interpolation").unwrap();
+        let mut found_depth_choice_btn = false;
+        let mut found_depth_uint_field = false;
+        let mut found_crf_field = false;
+        for page in 0..4 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            if app.hits.iter().any(|h| h.action == "op:field:crf") {
+                found_crf_field = true;
+            }
+            if app.hits.iter().any(|h| h.action == "op:field:audio_bit_depth") {
+                found_depth_uint_field = true;
+            }
+            if app
+                .hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:audio_bit_depth:"))
+            {
+                found_depth_choice_btn = true;
+            }
+        }
+        assert!(found_crf_field, "frame_interpolation UI must expose crf field");
+        assert!(
+            found_depth_choice_btn,
+            "frame_interpolation UI must expose audio_bit_depth choice control"
+        );
+        assert!(
+            !found_depth_uint_field,
+            "frame_interpolation UI must not expose unrestricted uint input for audio_bit_depth"
+        );
+
+        for choice in ["auto", "0", "16", "24"] {
+            app.action(&format!("op:choice:audio_bit_depth:{choice}")).unwrap();
+        }
+        assert!(app.action("op:choice:audio_bit_depth:8").is_err());
+        assert!(app.action("op:choice:audio_bit_depth:32").is_err());
+
+        app.action("op:choice:audio_bit_depth:16").unwrap();
+        app.action("op:field:crf").unwrap();
+        app.input("22.5");
+        let valid_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(valid_payload["crf"], 22.5);
+        assert_eq!(valid_payload["audio_bit_depth"], "16");
+
+        app.operation.fields.insert("crf".into(), "52".into());
+        let err = app.operation.payload().unwrap_err();
+        assert!(err.contains("crf"), "{err}");
+
+        app.operation.fields.insert("crf".into(), "-1".into());
+        let err = app.operation.payload().unwrap_err();
+        assert!(err.contains("crf"), "{err}");
     }
 
     #[test]

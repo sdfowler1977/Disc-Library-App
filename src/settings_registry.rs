@@ -374,6 +374,26 @@ impl SettingValue {
     }
 }
 
+/// Parse a JSON setting value for `key`, also accepting integer forms (`0`,
+/// `16`, `24`) for `frame_interpolation.audio_bit_depth` so older saved
+/// documents and integer RPC values stay compatible with its unified choice
+/// validation (`auto`, `0`, `16`, `24`).
+fn setting_value_from_json(
+    key: &str,
+    value: &Value,
+    kind: ValueType,
+) -> Result<SettingValue, RegistryError> {
+    if key == "frame_interpolation.audio_bit_depth" && kind == ValueType::Text {
+        if let Some(v) = value.as_i64() {
+            return Ok(SettingValue::Text(v.to_string()));
+        }
+        if let Some(v) = value.as_u64() {
+            return Ok(SettingValue::Text(v.to_string()));
+        }
+    }
+    SettingValue::from_json(value, kind)
+}
+
 /// The JSON a whole number is written as. A count that runs past the signed
 /// 64-bit range keeps every digit it carries, so the reader gets the number
 /// back rather than a rounded one. A number wider than JSON can hold as a
@@ -1095,6 +1115,14 @@ pub enum Rule {
         /// The largest value the setting accepts.
         max: i64,
     },
+    /// A finite floating-point value inside a fixed range, where the range
+    /// names a fact about what carries the value (e.g. codec CRF `0.0..=51.0`).
+    BoundedFloat {
+        /// The smallest value the setting accepts.
+        min: f64,
+        /// The largest value the setting accepts.
+        max: f64,
+    },
     /// A display the host reports, named by its index.
     MonitorIndex,
     /// A picture size: larger than zero and even, because the frame is
@@ -1275,6 +1303,12 @@ impl Rule {
                 )),
                 SettingValue::Int(v) if *v > i128::from(*max) => Err(format!(
                     "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::BoundedFloat { min, max } => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < *min || *v > *max => Err(format!(
+                    "the value must be a finite number between {min} and {max}"
                 )),
                 _ => Ok(()),
             },
@@ -1957,6 +1991,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
                 0 => "the value the host carries",
                 _ => "the range the renderer carries",
             },
+        },
+        Rule::BoundedFloat { max, .. } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(*max),
+            quantity: "the codec quantizer range",
         },
         Rule::MonitorIndex => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i128::from(
@@ -4509,6 +4547,17 @@ fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
             None => value,
         };
     }
+    if key == "frame_interpolation.audio_bit_depth" {
+        if let Some(text) = value.as_text() {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                return SettingValue::Text("auto".to_owned());
+            }
+            if matches!(trimmed, "0" | "16" | "24") {
+                return SettingValue::Text(trimmed.to_owned());
+            }
+        }
+    }
     value
 }
 
@@ -5288,6 +5337,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("frame_interpolation.") {
+                if let Err(reason) =
+                    crate::frame_interpolation::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
             if let Some(field) = d.key.strip_prefix("audials_autotag.") {
                 if let Err(reason) =
                     crate::audials_autotag::validate_default_field(field, d.default.to_json())
@@ -5523,7 +5582,7 @@ impl SettingsRegistry {
                     })?;
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
+                    setting_value_from_json(descriptor.key, value, descriptor.kind)?,
                 );
                 registry.check_persisted_value(descriptor, &parsed)?;
                 registry.write_layer(key, parsed, origin);
@@ -5572,7 +5631,7 @@ impl SettingsRegistry {
                     })?;
                 let parsed = canonicalize_setting_value(
                     descriptor.key,
-                    SettingValue::from_json(value, descriptor.kind)?,
+                    setting_value_from_json(descriptor.key, value, descriptor.kind)?,
                 );
                 registry.check_persisted_value(descriptor, &parsed)?;
                 registry.proposals.insert(key.to_owned(), parsed);
@@ -5990,7 +6049,7 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
             let value = object
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
-            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            let value = setting_value_from_json(key, value, kind).map_err(|e| e.to_string())?;
             registry
                 .set(key, value, Origin::UserOverride)
                 .map_err(|e| e.to_string())?;
@@ -6008,7 +6067,7 @@ pub fn rpc_dispatch(registry: &mut SettingsRegistry, request: &str) -> String {
             let value = object
                 .get("value")
                 .ok_or_else(|| "the request needs a value".to_owned())?;
-            let value = SettingValue::from_json(value, kind).map_err(|e| e.to_string())?;
+            let value = setting_value_from_json(key, value, kind).map_err(|e| e.to_string())?;
             registry
                 .stage_ai_proposal(key, value)
                 .map_err(|e| e.to_string())?;
@@ -6142,7 +6201,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "frame_interpolation",
         "Frame interpolation (source or source_path, output, target_fps, scene_cut_threshold, refinements, search_radius, window_radius, workers, accelerator, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, keyframe_interval, bit_depth, chroma, preserve_alpha, audio_bitrate_kbps, audio_bit_depth)",
-        r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":0}"#,
+        r#"{"target_fps":"source","scene_cut_threshold":0.2,"refinements":4,"search_radius":0,"window_radius":0,"workers":0,"accelerator":"auto","container":"auto","video_codec":"auto","audio_codec":"auto","rate_control":"vbr_1pass","bitrate_kbps":0,"max_bitrate_kbps":0,"qp":18,"crf":18.0,"passes":1,"keyframe_interval":0,"bit_depth":"auto","chroma":"auto","preserve_alpha":true,"audio_bitrate_kbps":0,"audio_bit_depth":"auto"}"#,
     ),
     (
         "ab_compare",
@@ -6962,6 +7021,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("frame_interpolation.rate_control", "Bitrate control mode", "vbr_1pass", & ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"][..]),
         ("frame_interpolation.bit_depth", "Output bit depth", "auto", & ["auto", "8", "10", "12", "16"][..]),
         ("frame_interpolation.chroma", "Output chroma subsampling", "auto", & ["auto", "420", "422", "444"][..]),
+        ("frame_interpolation.audio_bit_depth", "Audio bit depth (auto or 0 preserves source precision)", "auto", crate::frame_interpolation::AUDIO_BIT_DEPTH_CHOICES),
     ] {
         entries.push(descriptor(
             key, label, ValueType::Text, Unit::Choice,
@@ -6975,7 +7035,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("frame_interpolation.passes", "Rate-control encoding passes", 1, Rule::BoundedInt { min: 1, max: 2 }),
         ("frame_interpolation.keyframe_interval", "Keyframe interval (zero selects the encoder default)", 0, Rule::NonNegativeU32),
         ("frame_interpolation.audio_bitrate_kbps", "Audio bitrate (automatic when zero)", 0, Rule::NonNegativeU32),
-        ("frame_interpolation.audio_bit_depth", "Audio bit depth (automatic when zero)", 0, Rule::NonNegativeU32),
     ] {
         entries.push(descriptor(
             key, label, ValueType::Int, Unit::Count,
@@ -6984,7 +7043,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
     entries.push(descriptor(
         "frame_interpolation.crf", "Constant rate factor", ValueType::Float, Unit::Level,
-        SettingValue::Float(18.0), Rule::NonNegative, BOTH_MODES, 2,
+        SettingValue::Float(18.0),
+        Rule::BoundedFloat {
+            min: crate::frame_interpolation::MIN_CRF,
+            max: crate::frame_interpolation::MAX_CRF,
+        },
+        BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "frame_interpolation.preserve_alpha", "Preserve source alpha when supported", ValueType::Bool, Unit::None,

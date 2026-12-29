@@ -133,7 +133,7 @@ pub(super) fn properties(name: &str, props: &mut Value) {
                 ("chroma", json!({"type":"string","enum":["auto","420","422","444"]})),
                 ("preserve_alpha", json!({"type":"boolean"})),
                 ("audio_bitrate_kbps", json!({"type":"integer","minimum":0})),
-                ("audio_bit_depth", json!({"type":["string","integer"],"enum":["auto",0,16,24]})),
+                ("audio_bit_depth", json!({"type":["string","integer"],"enum":["auto","0","16","24",0,16,24]})),
             ] {
                 fields.insert(key.into(), schema);
             }

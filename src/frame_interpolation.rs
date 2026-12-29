@@ -41,6 +41,59 @@ const FIELDS: &[&str] = &[
 /// The cut threshold the operation uses when a request names none.
 pub const DEFAULT_SCENE_CUT_THRESHOLD: f64 = 0.2;
 
+/// Inclusive constant rate factor bounds accepted by the encoder.
+pub const MIN_CRF: f64 = 0.0;
+pub const MAX_CRF: f64 = 51.0;
+
+/// Allowed string choices for `audio_bit_depth` in settings and UI controls.
+pub const AUDIO_BIT_DEPTH_CHOICES: &[&str] = &["auto", "0", "16", "24"];
+
+/// Validate a constant rate factor value in `0.0..=51.0`.
+pub fn validate_crf(value: &Value) -> Result<f64, String> {
+    let number = value
+        .as_f64()
+        .filter(|number| number.is_finite())
+        .ok_or("Invalid crf: expected a finite number within 0.0..=51.0")?;
+    if !(MIN_CRF..=MAX_CRF).contains(&number) {
+        return Err("Invalid crf: must be within 0.0..=51.0".into());
+    }
+    Ok(number)
+}
+
+/// Validate an audio bit depth (`"auto"`, `0`, `16`, or `24` in string or
+/// integer form). Returns `Ok(None)` for automatic/source precision and
+/// `Ok(Some(16 | 24))` for an explicit bit depth.
+pub fn validate_audio_bit_depth(value: &Value) -> Result<Option<u16>, String> {
+    match value {
+        Value::String(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if !AUDIO_BIT_DEPTH_CHOICES.contains(&normalized.as_str()) {
+                return Err(format!(
+                    "Invalid audio_bit_depth {normalized:?} (expected auto, 0, 16 or 24)"
+                ));
+            }
+            match normalized.as_str() {
+                "auto" | "0" => Ok(None),
+                "16" => Ok(Some(16)),
+                "24" => Ok(Some(24)),
+                _ => unreachable!(),
+            }
+        }
+        Value::Number(num) => match num.as_u64() {
+            Some(0) => Ok(None),
+            Some(16) => Ok(Some(16)),
+            Some(24) => Ok(Some(24)),
+            Some(other) => Err(format!(
+                "Invalid audio_bit_depth {other} (expected auto, 0, 16 or 24)"
+            )),
+            None => Err(format!(
+                "Invalid audio_bit_depth {num} (expected auto, 0, 16 or 24)"
+            )),
+        },
+        _ => Err("Invalid audio_bit_depth (expected auto, 0, 16 or 24)".into()),
+    }
+}
+
 fn field_text<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, String> {
     match fields.get(key) {
         None => Ok(None),
@@ -168,14 +221,14 @@ fn validate(fields: &Map<String, Value>) -> Result<(), String> {
             return Err("Invalid preserve_alpha".into());
         }
     }
-    for key in ["bitrate_kbps", "max_bitrate_kbps", "qp", "passes", "keyframe_interval", "audio_bitrate_kbps", "audio_bit_depth"] {
+    for key in ["bitrate_kbps", "max_bitrate_kbps", "qp", "passes", "keyframe_interval", "audio_bitrate_kbps"] {
         field_count(fields, key)?;
     }
+    if let Some(value) = fields.get("audio_bit_depth") {
+        validate_audio_bit_depth(value)?;
+    }
     if let Some(value) = fields.get("crf") {
-        value
-            .as_f64()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-            .ok_or("Invalid crf: expected a non-negative number")?;
+        validate_crf(value)?;
     }
     Ok(())
 }
@@ -304,5 +357,61 @@ mod tests {
         .unwrap();
         let planned = plan_request(&fields).unwrap();
         assert_eq!(planned["target_fps"], json!("source"));
+    }
+
+    #[test]
+    fn frame_interpolation_validates_crf_within_codec_bounds() {
+        for valid in [json!(0), json!(0.0), json!(18.5), json!(51), json!(51.0)] {
+            validate_default_field("crf", valid.clone()).unwrap();
+            validate_request(&json!({"crf": valid})).unwrap();
+        }
+        for invalid in [
+            json!(-0.1),
+            json!(-1),
+            json!(51.1),
+            json!(52),
+            json!(100.0),
+            json!("18"),
+            json!(true),
+        ] {
+            let err = validate_default_field("crf", invalid.clone()).unwrap_err();
+            assert!(err.contains("crf"), "{invalid:?}: {err}");
+            let req_err = validate_request(&json!({"crf": invalid})).unwrap_err();
+            assert!(req_err.contains("crf"), "{invalid:?}: {req_err}");
+        }
+    }
+
+    #[test]
+    fn frame_interpolation_validates_audio_bit_depth_choices() {
+        for (input, expected) in [
+            (json!("auto"), None),
+            (json!("AUTO"), None),
+            (json!("0"), None),
+            (json!(0), None),
+            (json!("16"), Some(16)),
+            (json!(16), Some(16)),
+            (json!("24"), Some(24)),
+            (json!(24), Some(24)),
+        ] {
+            assert_eq!(validate_audio_bit_depth(&input).unwrap(), expected);
+            validate_default_field("audio_bit_depth", input.clone()).unwrap();
+            validate_request(&json!({"audio_bit_depth": input})).unwrap();
+        }
+        for invalid in [
+            json!(8),
+            json!("8"),
+            json!(32),
+            json!("32"),
+            json!(-1),
+            json!(16.5),
+            json!(""),
+            json!("invalid"),
+            json!(true),
+        ] {
+            let err = validate_default_field("audio_bit_depth", invalid.clone()).unwrap_err();
+            assert!(err.contains("audio_bit_depth"), "{invalid:?}: {err}");
+            let req_err = validate_request(&json!({"audio_bit_depth": invalid})).unwrap_err();
+            assert!(req_err.contains("audio_bit_depth"), "{invalid:?}: {req_err}");
+        }
     }
 }

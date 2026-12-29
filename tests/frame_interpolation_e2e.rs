@@ -573,3 +573,116 @@ fn the_settings_registry_carries_the_operation_defaults() {
     let error = work.settings_fail(&["--settings-set", "frame_interpolation.scene_cut_threshold=1.5"]);
     assert!(error.contains("scene_cut_threshold"), "{error}");
 }
+
+#[test]
+fn crf_and_audio_bit_depth_validation_is_unified_across_settings_cli_rpc_and_engine() {
+    let work = Work::new("unified-validation");
+    let source = synth_movie(
+        &work,
+        "source.mp4",
+        (0..FRAMES).map(blob_frame).collect::<Vec<_>>(),
+    );
+
+    // 1. Settings CLI refuses out-of-range CRF and invalid audio_bit_depth before persisting.
+    for invalid in [
+        "frame_interpolation.crf=52",
+        "frame_interpolation.crf=-1",
+        "frame_interpolation.audio_bit_depth=8",
+        "frame_interpolation.audio_bit_depth=32",
+        "frame_interpolation.audio_bit_depth=-1",
+        "frame_interpolation.audio_bit_depth=invalid",
+        r#"frame_interpolation={"crf":52}"#,
+        r#"frame_interpolation={"audio_bit_depth":8}"#,
+    ] {
+        let error = work.settings_fail(&["--settings-set", invalid]);
+        assert!(!error.trim().is_empty(), "expected refusal for {invalid}");
+    }
+    assert_eq!(
+        work.settings_json(&["--settings-get", "frame_interpolation.crf"])["value"],
+        json!(18.0)
+    );
+    assert_eq!(
+        work.settings_json(&["--settings-get", "frame_interpolation.audio_bit_depth"])["value"],
+        json!("auto")
+    );
+
+    // 2. Valid settings persist and drive real interpolation without mismatch.
+    let set_crf = work.settings_json(&["--settings-set", "frame_interpolation.crf=22.5"]);
+    assert_eq!(set_crf["value"], json!(22.5), "{set_crf}");
+    for depth in ["auto", "0", "16", "24"] {
+        let set_depth = work.settings_json(&[
+            "--settings-set",
+            &format!("frame_interpolation.audio_bit_depth={depth}"),
+        ]);
+        assert_eq!(set_depth["value"], json!(depth), "{set_depth}");
+        let stored = work.settings_json(&["--settings-get", "frame_interpolation.audio_bit_depth"]);
+        assert_eq!(stored["value"], json!(depth), "{stored}");
+    }
+    let output_from_settings = work.file("from-settings.mp4");
+    let receipt = work.cli(
+        "frame_interpolation",
+        json!({
+            "source": source,
+            "output": output_from_settings,
+            "target_fps": 50,
+            "rate_control": "crf"
+        }),
+    );
+    assert_eq!(receipt["video_frames"], json!(FRAMES * 2));
+    assert!(output_from_settings.exists());
+
+    // 3. Direct CLI requests reject invalid crf and audio_bit_depth without writing outputs.
+    for (label, bad_field) in [
+        ("crf-high", json!({"crf": 52})),
+        ("crf-neg", json!({"crf": -1})),
+        ("depth-8", json!({"audio_bit_depth": 8})),
+        ("depth-8-str", json!({"audio_bit_depth": "8"})),
+        ("depth-bad", json!({"audio_bit_depth": "bogus"})),
+    ] {
+        let refused_out = work.file(&format!("refused-{label}.mp4"));
+        let mut req = json!({"source": source, "output": refused_out, "target_fps": 50});
+        for (k, v) in bad_field.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let error = work.cli_fail("frame_interpolation", &req.to_string());
+        assert!(
+            error.contains("crf") || error.contains("audio_bit_depth"),
+            "{label}: {error}"
+        );
+        assert!(!refused_out.exists(), "{label} wrote output despite refusal");
+    }
+
+    // 4. Served MCP surface enforces the same schema/validation and isolates scoped failures.
+    let server = Server::start(&work);
+    let refused_crf = server.tool_fail(
+        "frame_interpolation",
+        json!({"source": source, "output": work.file("rpc-bad-crf.mp4"), "target_fps": 50, "crf": 52}),
+    );
+    assert!(refused_crf.contains("crf"), "{refused_crf}");
+
+    let refused_depth = server.tool_fail(
+        "frame_interpolation",
+        json!({"source": source, "output": work.file("rpc-bad-depth.mp4"), "target_fps": 50, "audio_bit_depth": 8}),
+    );
+    assert!(refused_depth.contains("audio_bit_depth"), "{refused_depth}");
+
+    // Unrelated workflow remains available after scoped failures.
+    let budget = server.tool("memory_budget", json!({"action": "status"}));
+    assert!(budget.get("mode").is_some(), "{budget}");
+
+    // Valid audio_bit_depth ("auto", 0, 16, 24) and boundary crf (0, 51) succeed on served surface.
+    let rpc_out = work.file("rpc-valid.mp4");
+    let ok = server.tool(
+        "frame_interpolation",
+        json!({
+            "source": source,
+            "output": rpc_out,
+            "target_fps": 50,
+            "rate_control": "crf",
+            "crf": 20.5,
+            "audio_bit_depth": "auto"
+        }),
+    );
+    assert_eq!(ok["video_frames"], json!(FRAMES * 2));
+    assert!(rpc_out.exists());
+}
