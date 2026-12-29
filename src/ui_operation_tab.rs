@@ -2617,6 +2617,119 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn an SGI RGB sequence report into the lines the operations page shows.
+fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let plural = |count: u64| if count == 1 { "" } else { "s" };
+    let mut lines = Vec::new();
+    if response["action"].as_str() == Some("probe") {
+        let width = response["width"].as_u64().unwrap_or(0);
+        let height = response["height"].as_u64().unwrap_or(0);
+        let depth = response["bit_depth"].as_u64().unwrap_or(0);
+        let channels = response["channel_count"].as_u64().unwrap_or(0);
+        let storage = response["storage"].as_str().unwrap_or("verbatim");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{storage} SGI  ·  {width} × {height}  ·  {channels} channel{}  ·  {depth} bit",
+                plural(channels)
+            ),
+        );
+        if let Some(orientation) = response["orientation"].as_str() {
+            push_wrapped(&mut lines, format!("Order {orientation}"));
+        }
+        if let Some(path) = response["path"].as_str() {
+            push_wrapped(&mut lines, format!("File {path}"));
+        }
+        if let Some(size) = response["file_size"].as_u64() {
+            push_wrapped(&mut lines, format!("Size {}", format_byte_count(size)));
+        }
+        if let Some(image_name) = response["image_name"].as_str() {
+            if !image_name.is_empty() {
+                push_wrapped(&mut lines, format!("Image name {image_name}"));
+            }
+        }
+        let omitted = response["samples_omitted"].as_u64().unwrap_or(0);
+        if omitted > 0 {
+            push_wrapped(
+                &mut lines,
+                format!("{omitted} further sample{} omitted", plural(omitted)),
+            );
+        }
+        if let Some(mode) = response["resource_mode"].as_str() {
+            let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+                "uncapped".to_owned()
+            } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
+                format_byte_count(budget)
+            } else {
+                "auto".to_owned()
+            };
+            let peak = response["peak_resident_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Mode {mode}  ·  budget {budget_label}  ·  peak {}",
+                    format_byte_count(peak)
+                ),
+            );
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let compression = response["compression"].as_str().unwrap_or("verbatim");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {channels} channel{}  ·  {depth} bit  ·  {compression}",
+            plural(frames),
+            plural(channels)
+        ),
+    );
+    if let Some(orientation) = response["orientation"].as_str() {
+        push_wrapped(&mut lines, format!("Order {orientation}"));
+    }
+    if let Some(files) = response["files"].as_array() {
+        if let Some(first) = files.first().and_then(|file| file["path"].as_str()) {
+            let last = files
+                .last()
+                .and_then(|file| file["path"].as_str())
+                .unwrap_or(first);
+            if first == last {
+                push_wrapped(&mut lines, format!("File {first}"));
+            } else {
+                push_wrapped(&mut lines, format!("Files {first} to {last}"));
+            }
+        }
+    }
+    if let Some(output) = response["output_dir"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+            "uncapped".to_owned()
+        } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
+            format_byte_count(budget)
+        } else {
+            "auto".to_owned()
+        };
+        let peak = response["peak_resident_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Mode {mode}  ·  budget {budget_label}  ·  peak {}",
+                format_byte_count(peak)
+            ),
+        );
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10519,6 +10632,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "sgi_rgb_sequence" {
+            let lines = format_sgi_rgb_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -12986,6 +13105,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "sgi_rgb_sequence" {
+            if let Ok(allowed) = crate::sgi_rgb_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -13145,6 +13272,7 @@ impl OperationPanel {
                 | "psd_sequence"
                 | "farbfeld_sequence"
                 | "dds_sequence"
+                | "sgi_rgb_sequence"
                 | "contact_sheet"
                 | "target_quality_encoding"
         ) || self.kind == "legacy_intake"
@@ -13357,7 +13485,7 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence" || self.kind == "farbfeld_sequence") && key == "sources"
+                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence" || self.kind == "farbfeld_sequence" || self.kind == "sgi_rgb_sequence") && key == "sources"
                     {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
@@ -15041,6 +15169,8 @@ impl App {
             } else if value == "farbfeld_sequence" {
                 "export"
             } else if value == "dds_sequence" {
+                "export"
+            } else if value == "sgi_rgb_sequence" {
                 "export"
             } else if value == "legacy_intake" {
                 "probe"
@@ -17395,6 +17525,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dds_sequence" {
                             format_dds_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "sgi_rgb_sequence" {
+                            format_sgi_rgb_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -18231,6 +18363,9 @@ impl App {
                 ("farbfeld_sequence", "import") => "Import pictures",
                 ("dds_sequence", "export") => "Export textures",
                 ("dds_sequence", "import") => "Import textures",
+                ("sgi_rgb_sequence", "export") => "Export frames",
+                ("sgi_rgb_sequence", "export_timeline") => "Export timeline",
+                ("sgi_rgb_sequence", "probe") => "Probe",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -36827,5 +36962,282 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn sgi_rgb_sequence_and_contact_sheet_gui_send_the_selected_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sequence-sheet-actions");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        for (kind, action) in [
+            ("sgi_rgb_sequence", "export"),
+            ("sgi_rgb_sequence", "export_timeline"),
+            ("contact_sheet", "export"),
+            ("sgi_rgb_sequence", "probe"),
+        ] {
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            if action != "export" {
+                app.action(&format!("op:action:{action}")).unwrap();
+            }
+            let request: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(request["action"], action, "{kind} request: {request}");
+        }
+    }
+
+    #[test]
+    fn sgi_rgb_sequence_gui_exposes_budget_controls_and_exports_standard_sgi() {
+        let _lock = crate::overrides::test_env_lock();
+        let data_dir = crate::overrides::TestDataDir::new("sgi-rgb-sequence-gui");
+        let work_root = data_dir.path.join("sgi-work");
+        std::fs::create_dir_all(&work_root).unwrap();
+        let ppm_path = work_root.join("frame.ppm");
+        // Real 2x2 binary PPM image.
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128]);
+        std::fs::write(&ppm_path, &ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:sgi_rgb_sequence").unwrap();
+        app.draw(&mut canvas);
+
+        // Collect hit targets across the non-scrolling operation field pages and verify
+        // resource_mode and memory_budget_bytes controls are rendered and interactive.
+        let mut all_hits = std::collections::BTreeSet::new();
+        let mut resource_mode_page = None;
+        for page in 0..8usize {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if hit.action.starts_with("op:choice:resource_mode:") {
+                    resource_mode_page = Some(page);
+                }
+                all_hits.insert(hit.action.clone());
+            }
+        }
+        let rm_page = resource_mode_page
+            .expect("GUI must expose interactive resource_mode control on an operation field page");
+        assert!(
+            all_hits.contains("op:field:memory_budget_bytes"),
+            "GUI must expose memory_budget_bytes control"
+        );
+        // Step through the rendered resource_mode control to prove all modes are reachable in GUI.
+        let _ = app.action(&format!("op:fields:{rm_page}"));
+        let mut seen_modes = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            app.draw(&mut canvas);
+            let next_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action.starts_with("op:choice:resource_mode:"))
+                .expect("resource_mode control visible on its page")
+                .action
+                .clone();
+            app.action(&next_hit).unwrap();
+            seen_modes.insert(app.operation.field("resource_mode").to_owned());
+        }
+        for expected_mode in ["auto", "standard", "performance", "yolo"] {
+            assert!(
+                seen_modes.contains(expected_mode),
+                "GUI resource_mode control must reach {expected_mode}, saw {seen_modes:?}"
+            );
+        }
+        let _ = app.action("op:fields:0");
+        app.draw(&mut canvas);
+
+        // Configure controls via GUI actions and verify payload carries them.
+        app.action("op:choice:resource_mode:performance").unwrap();
+        app.action("op:choice:compression:rle").unwrap();
+        app.operation
+            .fields
+            .insert("memory_budget_bytes".into(), "1048576".into());
+        let selected_out = work_root.join("out");
+        *app.operation.field_mut("source").unwrap() = ppm_path.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            selected_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "../escaped_{frame}".into());
+
+        // Scoped failure: path-escaping name_pattern fails cleanly with zero writes outside.
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && (app.operation.result.contains("name_pattern")
+                    || app.operation.result.contains("output_dir")),
+            "GUI must reject escaping name_pattern, got {:?}",
+            app.operation.result
+        );
+        assert!(!work_root.join("escaped_0001.sgi").exists());
+        assert!(!selected_out.exists());
+
+        // Recover immediately in GUI with clean pattern and export real standard SGI RLE file.
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "{name}_{frame}.sgi".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute must return response");
+        assert_eq!(resp["frames"], serde_json::json!(1));
+        assert_eq!(resp["resource_mode"], serde_json::json!("performance"));
+        assert_eq!(
+            resp["configured_memory_budget_bytes"],
+            serde_json::json!(1_048_576)
+        );
+        assert_eq!(resp["streaming"], serde_json::json!(true));
+        let written_path =
+            std::path::PathBuf::from(resp["files"][0]["path"].as_str().unwrap());
+        let raw = std::fs::read(&written_path).unwrap();
+        assert_eq!(&raw[0..2], &[0x01, 0xda]);
+        assert_eq!(raw[2], 1); // standard 1-byte RLE storage at offset 2
+        assert_eq!(raw[3], 1); // standard 1-byte BPC=1 at offset 3
+        assert_eq!(u16::from_be_bytes([raw[4], raw[5]]), 3); // dimension=3 at offsets 4..6
+        assert!(
+            app.operation.result.contains("Mode performance"),
+            "GUI result should show active resource mode: {}",
+            app.operation.result
+        );
+
+        // Verify multi-frame filename collision is rejected in the GUI without creating output_dir.
+        let folder_in = work_root.join("two-sgi");
+        std::fs::create_dir_all(&folder_in).unwrap();
+        std::fs::copy(&written_path, folder_in.join("frame_0001.sgi")).unwrap();
+        std::fs::copy(&written_path, folder_in.join("frame_0002.sgi")).unwrap();
+        let collide_out = work_root.join("gui-collision-out");
+        *app.operation.field_mut("source").unwrap() = folder_in.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            collide_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "collision.sgi".into());
+        app.operation.fields.insert("overwrite".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && (app.operation.result.contains("collides")
+                    || app.operation.result.contains("{frame}")),
+            "GUI must refuse multi-frame filename collision, got {:?}",
+            app.operation.result
+        );
+        assert!(!collide_out.exists(), "GUI collision must not create output_dir");
+
+        // Switch to the Probe action in GUI and verify resource_mode, memory_budget_bytes,
+        // yolo, and sample_limit controls are rendered and functional.
+        app.action("op:action:probe").unwrap();
+        app.draw(&mut canvas);
+        let mut probe_hits = std::collections::BTreeSet::new();
+        for page in 0..8usize {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                probe_hits.insert(hit.action.clone());
+            }
+        }
+        assert!(
+            probe_hits
+                .iter()
+                .any(|a| a.starts_with("op:choice:resource_mode:")),
+            "GUI probe must expose resource_mode control, got {probe_hits:?}"
+        );
+        assert!(
+            probe_hits.contains("op:field:memory_budget_bytes"),
+            "GUI probe must expose memory_budget_bytes control"
+        );
+        assert!(
+            probe_hits.contains("op:field:sample_limit"),
+            "GUI probe must expose sample_limit control"
+        );
+        assert!(
+            probe_hits.iter().any(|a| a.starts_with("op:toggle:yolo")),
+            "GUI probe must expose yolo control"
+        );
+        let _ = app.action("op:fields:0");
+        app.draw(&mut canvas);
+
+        // Over-budget Standard probe in GUI returns a scoped error.
+        *app.operation.field_mut("source").unwrap() = written_path.to_string_lossy().into_owned();
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.operation
+            .fields
+            .insert("memory_budget_bytes".into(), "128".into());
+        app.operation.fields.insert("sample_limit".into(), "0".into());
+        app.operation.fields.insert("yolo".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("exceeding"),
+            "GUI over-budget Standard probe must fail cleanly, got {:?}",
+            app.operation.result
+        );
+
+        // Switching probe to YOLO mode in GUI lifts the cap and probes the real SGI file.
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        execute(&mut app, &mut canvas);
+        let probe_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI YOLO probe must return response");
+        assert_eq!(probe_resp["action"], serde_json::json!("probe"));
+        assert_eq!(probe_resp["resource_mode"], serde_json::json!("yolo"));
+        assert_eq!(probe_resp["memory_budget_uncapped"], serde_json::json!(true));
+        assert_eq!(probe_resp["samples_count"], serde_json::json!(12));
+        assert!(
+            app.operation.result.contains("Mode yolo")
+                && app.operation.result.contains("budget uncapped"),
+            "GUI probe result should display mode and budget: {}",
+            app.operation.result
+        );
+
+        // Verify GUI export accepts frame_digits=13 and rejects u32-overflowing frame_digits/fps/denominator.
+        app.action("op:action:export").unwrap();
+        let gui_bad_out = work_root.join("gui-overflow-out");
+        *app.operation.field_mut("source").unwrap() = ppm_path.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            gui_bad_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "{name}_{frame}.sgi".into());
+        for bad_field in ["frame_digits", "fps", "denominator"] {
+            app.operation.fields.remove("frame_digits");
+            app.operation.fields.remove("fps");
+            app.operation.fields.remove("denominator");
+            app.operation
+                .fields
+                .insert(bad_field.into(), "4294967297".into());
+            execute(&mut app, &mut canvas);
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains(bad_field),
+                "GUI must reject overflowing {bad_field}, got {:?}",
+                app.operation.result
+            );
+            assert!(!gui_bad_out.exists(), "GUI overflow on {bad_field} must not create output_dir");
+        }
+        app.operation.fields.remove("fps");
+        app.operation.fields.remove("denominator");
+        app.operation
+            .fields
+            .insert("frame_digits".into(), "13".into());
+        let gui_out13 = work_root.join("gui-out-13");
+        *app.operation.field_mut("output_dir").unwrap() =
+            gui_out13.to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        let resp13 = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI frame_digits=13 export must succeed");
+        assert_eq!(
+            resp13["files"][0]["name"],
+            serde_json::json!("frame_0000000000001.sgi")
+        );
+        assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
     }
 }

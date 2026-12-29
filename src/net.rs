@@ -675,6 +675,21 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["folder"] = json!({"type":"string"});
                 props["output"] = json!({"type":"string"});
             }
+            "sgi_rgb_sequence" => {
+                props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
+                props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
+                props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["resource_mode"] =
+                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
+                props["frame_digits"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["fps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["denominator"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+                props["frame_step"] = json!({"type":"integer","minimum":1});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
             "cineon_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});

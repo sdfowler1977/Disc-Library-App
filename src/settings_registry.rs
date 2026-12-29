@@ -1166,6 +1166,10 @@ pub enum Rule {
     RenderDelaySourcesJson,
     /// Optional JSON object or array mapping Cineon timeline reel names to media paths.
     CineonSourcesJson,
+    /// Optional JSON object mapping SGI timeline reel names to media paths.
+    SgiSourcesJson,
+    /// Single-file SGI output name pattern (no path separators or directory traversal).
+    SgiNamePattern,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
     AudioTrackLanguages,
     /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
@@ -1511,6 +1515,14 @@ impl Rule {
                 Some(text) => validate_cineon_sources_json(text),
                 None => Err("cineon_sequence_export.sources must be JSON text".to_owned()),
             },
+            Rule::SgiSourcesJson => match value.as_text() {
+                Some(text) => validate_sgi_sources_json(text),
+                None => Err("sgi_rgb_sequence.sources must be JSON text".to_owned()),
+            },
+            Rule::SgiNamePattern => match value.as_text() {
+                Some(text) => validate_sgi_name_pattern(text),
+                None => Err("sgi_rgb_sequence.name_pattern must be text".to_owned()),
+            },
             Rule::AudioTrackLanguages => match value.as_text() {
                 Some(text) => parse_audio_track_languages(text).map(|_| ()),
                 None => Err("output.audio_track_languages must be text".to_owned()),
@@ -1605,6 +1617,56 @@ fn validate_cineon_sources_json(raw: &str) -> Result<(), String> {
                 .into(),
         ),
     }
+}
+
+fn validate_sgi_sources_json(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("sgi_rgb_sequence.sources must be valid JSON: {e}"))?;
+    match parsed {
+        Value::Object(map) => {
+            for (reel, path) in map {
+                if reel.trim().is_empty() {
+                    return Err("sgi_rgb_sequence.sources contains an empty reel name".into());
+                }
+                if path.as_str().map(str::trim).unwrap_or("").is_empty() {
+                    return Err(format!(
+                        "sgi_rgb_sequence.sources reel '{reel}' must name a non-empty path"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err(
+            "sgi_rgb_sequence.sources must be a JSON object mapping reel names to paths".into(),
+        ),
+    }
+}
+
+fn validate_sgi_name_pattern(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("sgi_rgb_sequence.name_pattern must not be empty".into());
+    }
+    if raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
+        return Err(
+            "sgi_rgb_sequence.name_pattern must stay inside output_dir without path separators"
+                .into(),
+        );
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(
+            "sgi_rgb_sequence.name_pattern must not reference the current or parent directory"
+                .into(),
+        );
+    }
+    if raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':' {
+        return Err("sgi_rgb_sequence.name_pattern must not carry a drive prefix".into());
+    }
+    Ok(())
 }
 
 fn validate_rational_frame_rate(raw: &str) -> Result<(), String> {
@@ -6306,6 +6368,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"compression":"uncompressed_rgba","header":"classic","mipmaps":false,"alpha":"source","import_codec":"auto","bitrate_kbps":8000,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"memory_budget_mb":0,"workers":0,"yolo":false}"#,
     ),
     (
+        "sgi_rgb_sequence",
+        "SGI RGB image sequence export (source, output_dir, timeline, sources, bit_depth, channels, compression, orientation, name_pattern, frame_digits, start_number, frame range, fps, denominator, image_name, overwrite, workers, resource_mode, memory_budget_bytes, yolo, probe)",
+        r#"{"bit_depth":"8","channels":"3","compression":"verbatim","orientation":"left_to_right_bottom_to_top"}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -8163,6 +8230,109 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "dds_sequence.memory_budget_mb", "Optional resident memory budget cap in MiB (0 = active mode default; ignored in YOLO)", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.bit_depth", "Bits one SGI sample carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("8".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.channels", "Channels one SGI pixel carries", ValueType::Text, Unit::Choice,
+        SettingValue::Text("3".into()),
+        Rule::Choice(&["1", "2", "3", "4"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.compression", "How the samples of an SGI file are stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("verbatim".into()),
+        Rule::Choice(&["verbatim", "rle"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.orientation", "Order the samples of an SGI file are stored in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("left_to_right_bottom_to_top".into()),
+        Rule::Choice(&[
+            "left_to_right_top_to_bottom",
+            "right_to_left_top_to_bottom",
+            "left_to_right_bottom_to_top",
+            "right_to_left_bottom_to_top",
+            "left_to_right_top_to_bottom_column_plane_interleave",
+            "right_to_left_top_to_bottom_column_plane_interleave",
+            "left_to_right_bottom_to_top_column_plane_interleave",
+            "right_to_left_bottom_to_top_column_plane_interleave",
+        ]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.name_pattern", "Name pattern of a written SGI file", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_{frame}.sgi".into()), Rule::SgiNamePattern, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.frame_step", "Frames the written sequence skips between two files", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.image_name", "Name the written files carry, taken from the source when empty", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.overwrite", "Whether an SGI file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.resource_mode", "Resource mode for SGI sequence export and probe memory budget (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "standard", "performance", "yolo"]),
+        BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.memory_budget_bytes", "Working memory budget in bytes for SGI sequence export and probe (zero follows the active resource mode)", ValueType::Int, Unit::Bytes,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.yolo", "Lift the software budget ceilings during SGI sequence export and probe", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.sample_limit", "Maximum decoded samples returned by an SGI probe (zero returns every sample)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.sources", "Reel names and the media each reel of a timeline draws from", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::SgiSourcesJson, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.timeline_text", "Timeline an SGI sequence is cut from", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
