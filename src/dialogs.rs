@@ -275,8 +275,28 @@ impl App {
             return;
         }
         if self.page == Page::Preview {
+            // The chapter previews the player offers along the timeline take a
+            // band under the transport row, so the picture gives up that space
+            // only while a preview set is loaded.
+            let chapters: Vec<usize> = self
+                .preview_thumbnails
+                .as_ref()
+                .map(|strip| {
+                    strip
+                        .set
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, entry)| {
+                            entry.kind == crate::playback_preview_thumbnails::PreviewKind::Chapter
+                        })
+                        .map(|(index, _)| index)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let picture_height = if chapters.is_empty() { 360 } else { 316 };
             self.preview_view.viewport.area =
-                crate::preview_viewport::Rect::new(x, t + 84, 640, 360);
+                crate::preview_viewport::Rect::new(x, t + 84, 640, picture_height);
             self.preview_view.message = if self.prev_error.is_empty() {
                 "Opening video…".into()
             } else {
@@ -311,6 +331,121 @@ impl App {
                     crate::preview_viewport::Control::Split => "pv:split",
                 };
                 self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
+            }
+            // The chapter previews under the timeline. Each tile is a chapter
+            // the user can seek to.
+            if !chapters.is_empty() {
+                let row = crate::preview_viewport::TransportRow::below(
+                    self.preview_view.viewport.place(c).rect,
+                );
+                let gap = 4;
+                let count = chapters.len().min(16);
+                let tile_w = ((640 - gap * (count as i32 - 1)) / count as i32).clamp(24, 64);
+                let tile_h = 36;
+                let strip_y = row.back.y + row.back.h + 6;
+                for (slot, index) in chapters.iter().take(count).enumerate() {
+                    let tile_x = x + slot as i32 * (tile_w + gap);
+                    let Some((iw, ih, pixels)) = self.preview_thumbnail_image(*index) else {
+                        continue;
+                    };
+                    c.panel(tile_x, strip_y, tile_w, tile_h, 4, PANEL, LINE);
+                    let placement = crate::preview_viewport::Placement {
+                        rect: crate::preview_viewport::Rect::new(
+                            tile_x + 1,
+                            strip_y + 1,
+                            tile_w - 2,
+                            tile_h - 2,
+                        ),
+                        device: crate::preview_viewport::Rect::new(
+                            c.px(tile_x + 1),
+                            c.px(strip_y + 1),
+                            c.px(tile_w - 2),
+                            c.px(tile_h - 2),
+                        ),
+                    };
+                    crate::preview_viewport::blit(
+                        c,
+                        &pixels,
+                        crate::preview_viewport::Size::new(iw, ih),
+                        &placement,
+                    );
+                    self.hit(
+                        c,
+                        tile_x,
+                        strip_y,
+                        tile_w,
+                        tile_h,
+                        &format!("pv:preview_chapter:{index}"),
+                    );
+                }
+            }
+            // The preview that stands for the time under the pointer.
+            let hovered = self
+                .preview_thumbnails
+                .as_ref()
+                .and_then(|strip| strip.hovered);
+            if let Some(index) = hovered {
+                let row = crate::preview_viewport::TransportRow::below(
+                    self.preview_view.viewport.place(c).rect,
+                );
+                let label = self
+                    .preview_thumbnails
+                    .as_ref()
+                    .and_then(|strip| strip.set.entries.get(index))
+                    .map(|entry| {
+                        (
+                            crate::contact_sheet::format_timestamp(entry.timestamp_ms),
+                            entry.title.clone().unwrap_or_default(),
+                        )
+                    });
+                if let (Some((iw, ih, pixels)), Some((stamp, title))) =
+                    (self.preview_thumbnail_image(index), label)
+                {
+                    let bubble_w = 160;
+                    let image_h = if iw == 0 {
+                        90
+                    } else {
+                        ((bubble_w as f64 * ih as f64 / iw as f64).round() as i32).clamp(60, 120)
+                    };
+                    let bubble_h = image_h + 18;
+                    let bubble_x = (self.hover.0 - bubble_w / 2).clamp(x, x + 640 - bubble_w);
+                    let bubble_y = (row.back.y - bubble_h - 8).max(t + 84);
+                    c.panel(bubble_x, bubble_y, bubble_w, bubble_h, 6, PANEL, LINE);
+                    let placement = crate::preview_viewport::Placement {
+                        rect: crate::preview_viewport::Rect::new(
+                            bubble_x + 1,
+                            bubble_y + 1,
+                            bubble_w - 2,
+                            image_h - 2,
+                        ),
+                        device: crate::preview_viewport::Rect::new(
+                            c.px(bubble_x + 1),
+                            c.px(bubble_y + 1),
+                            c.px(bubble_w - 2),
+                            c.px(image_h - 2),
+                        ),
+                    };
+                    crate::preview_viewport::blit(
+                        c,
+                        &pixels,
+                        crate::preview_viewport::Size::new(iw, ih),
+                        &placement,
+                    );
+                    let caption = if title.trim().is_empty() {
+                        stamp
+                    } else {
+                        format!("{stamp}  {title}")
+                    };
+                    c.txt(
+                        bubble_x + 6,
+                        bubble_y + image_h,
+                        bubble_w - 12,
+                        &caption,
+                        11,
+                        false,
+                        SOFT,
+                    );
+                }
             }
             c.txt(
                 x,
@@ -3632,6 +3767,12 @@ impl App {
                 self.preview_view_command(key);
             }
             "pv:scrub" | "pv:split" => {}
+            _ if key.starts_with("pv:preview_chapter:") => {
+                let index = key["pv:preview_chapter:".len()..]
+                    .parse::<usize>()
+                    .map_err(|_| "The chapter preview is not a preview of this set".to_owned())?;
+                self.seek_preview_chapter(index)?;
+            }
             "copy" => {
                 let j = &self.jobs[ii];
                 clip(

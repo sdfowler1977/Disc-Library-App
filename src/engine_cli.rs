@@ -8199,6 +8199,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
+        "playback_preview_thumbnails" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::playback_preview_thumbnails::operation_with_cancel(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
@@ -8932,6 +8937,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "contact_sheet" => Some("contact_sheet."),
+        "playback_preview_thumbnails" => Some("playback_preview_thumbnails."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
@@ -9840,6 +9846,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "playback_preview_thumbnails" => crate::playback_preview_thumbnails::operation(&x),
         "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),

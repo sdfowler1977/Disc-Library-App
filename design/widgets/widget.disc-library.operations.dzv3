@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7e618e1b0e66d9e0b34ca4bb04f8a51cf26d2c2e09be23dfd84bf41be5ee47b3",
+  "content_digest": "sha256:f4c0603912450769d297e6bcad65aa3cfe5875f484b1fbb8f70ab78aa373c56e",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -503,6 +503,40 @@
         "start_ms:uint",
         "end_ms:uint",
         "workers:uint"
+      ]
+    },
+    "playback_preview_thumbnails": {
+      "label": "Playback preview thumbnails",
+      "actions": ["generate", "regenerate", "cancel", "export", "lookup", "status"],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "interval_seconds:float",
+        "chapter_thumbnails:bool",
+        "thumbnail_width:uint",
+        "thumbnail_height:uint",
+        "scale_filter:choice:nearest|bilinear|box",
+        "fit:choice:contain|stretch|crop",
+        "background:text",
+        "label_timestamp:bool",
+        "label_chapter:bool",
+        "label_px:uint",
+        "label_color:text",
+        "sheet_rows:uint",
+        "sheet_columns:uint",
+        "sheet_spacing:uint",
+        "sheet_margin:uint",
+        "sheet_cell_width:uint",
+        "sheet_cell_height:uint",
+        "sheet_name_pattern:text",
+        "format:choice:png|jpeg|webp",
+        "index_name:text",
+        "sheet_index_name:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "workers:uint",
+        "force:bool",
+        "position_ms:uint"
       ]
     },
     "adaptive_stream_export": {

@@ -5,7 +5,7 @@ use crate::{bridge, disc::*, media, native::*, paint::*, queue::*};
 use std::{
     collections::HashSet,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
@@ -52,6 +52,18 @@ impl Drop for MidiListenSession {
     }
 }
 
+/// The chapter and scrub preview thumbnails the player shows along the
+/// timeline: the set that was generated for the source, the images decoded
+/// from it, and the entry the pointer is on.
+struct PreviewThumbnailStrip {
+    /// The set the player is showing.
+    set: crate::playback_preview_thumbnails::PreviewSet,
+    /// The decoded preview images, by entry index.
+    images: BTreeMap<usize, (u32, u32, Vec<u32>)>,
+    /// The entry the pointer is on.
+    hovered: Option<usize>,
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -88,6 +100,8 @@ struct App {
     preview_source: Option<PathBuf>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
+    /// The chapter and scrub preview thumbnails the player shows along the timeline.
+    preview_thumbnails: Option<PreviewThumbnailStrip>,
     /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
     spectral_dragging: bool,
     /// The crop a peer proposed for the picture on the surface.
@@ -471,6 +485,7 @@ impl App {
             preview_current: None,
             preview_source: None,
             preview_dragging: None,
+            preview_thumbnails: None,
             spectral_dragging: false,
             crop: None,
             paused: false,
@@ -1804,6 +1819,7 @@ impl App {
         self.preview_current = None;
         self.preview_source = Some(path.clone());
         self.preview_dragging = None;
+        self.load_preview_thumbnails(&path);
         self.paused = false;
         self.ms = 0;
         // Probe native picture geometry, exact rational cadence and duration so
@@ -1890,6 +1906,132 @@ impl App {
         self.studio_settings
             .get_bool("preview_viewport.checkerboard_alpha")
             .unwrap_or(false)
+    }
+
+    /// One saved playback preview setting, as text.
+    fn preview_thumbnail_setting(key: &str) -> String {
+        let Ok(settings) = crate::engine_cli::runtime_settings() else {
+            return String::new();
+        };
+        settings
+            .get(&format!("playback_preview_thumbnails.{key}"))
+            .ok()
+            .and_then(|value| value.as_text().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// Reads the preview set that belongs to the open source.
+    ///
+    /// The set is the one the operation generated: the folder and index name
+    /// the saved settings name, or the folder beside the source.
+    fn load_preview_thumbnails(&mut self, source: &Path) {
+        self.preview_thumbnails = None;
+        let output_dir = Self::preview_thumbnail_setting("output_dir");
+        let index_name = Self::preview_thumbnail_setting("index_name");
+        let index_name = if index_name.trim().is_empty() {
+            crate::playback_preview_thumbnails::DEFAULT_INDEX_NAME.to_string()
+        } else {
+            index_name
+        };
+        let set = crate::playback_preview_thumbnails::preview_set(
+            source,
+            Path::new(output_dir.trim()),
+            &index_name,
+        );
+        self.preview_thumbnails = set.map(|set| PreviewThumbnailStrip {
+            set,
+            images: BTreeMap::new(),
+            hovered: None,
+        });
+    }
+
+    /// The preview entry a time falls on, and the chapter it belongs to.
+    fn preview_thumbnail_entry_at(&self, ms: u64) -> Option<usize> {
+        let strip = self.preview_thumbnails.as_ref()?;
+        if strip.set.entries.is_empty() {
+            return None;
+        }
+        let mut chosen = None;
+        for (index, entry) in strip.set.entries.iter().enumerate() {
+            if entry.timestamp_ms <= ms {
+                chosen = Some(index);
+            } else {
+                break;
+            }
+        }
+        chosen.or(Some(0))
+    }
+
+    /// The decoded image of one preview entry, read the first time it is shown.
+    fn preview_thumbnail_image(&mut self, index: usize) -> Option<(u32, u32, Vec<u32>)> {
+        let strip = self.preview_thumbnails.as_ref()?;
+        if strip.images.contains_key(&index) {
+            return strip.images.get(&index).cloned();
+        }
+        let entry = strip.set.entries.get(index)?;
+        let format = strip.set.format;
+        let directory = strip.set.directory.clone();
+        let image = crate::playback_preview_thumbnails::read_preview_image(
+            &directory,
+            entry,
+            format,
+        )
+        .ok()?;
+        let strip = self.preview_thumbnails.as_mut()?;
+        strip.images.insert(index, image.clone());
+        Some(image)
+    }
+
+    /// Follow the pointer along the timeline and show the preview that stands
+    /// for the time under it.
+    ///
+    /// The pointer is read against the scrub bar, so the preview that appears
+    /// is the one the player would show at that moment.
+    pub(crate) fn preview_thumbnail_hover(&mut self, c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page != Page::Preview {
+            return false;
+        }
+        if self.preview_thumbnails.is_none() {
+            return false;
+        }
+        let bar = self.preview_view.row(c).bar;
+        let over = bar.w > 0 && bar.grow_vertical(24).contains(x, y);
+        let entry = if over {
+            let ms = self.preview_view.transport.position_at(x).ms;
+            self.preview_thumbnail_entry_at(ms)
+        } else {
+            None
+        };
+        let changed = self
+            .preview_thumbnails
+            .as_ref()
+            .map(|strip| strip.hovered != entry)
+            .unwrap_or(false);
+        if let Some(strip) = self.preview_thumbnails.as_mut() {
+            strip.hovered = entry;
+        }
+        if changed {
+            if let Some(index) = entry {
+                self.preview_thumbnail_image(index);
+            }
+        }
+        changed
+    }
+
+    /// Moves the player to the chapter a preview image stands for.
+    pub(crate) fn seek_preview_chapter(&mut self, index: usize) -> R<()> {
+        let Some(strip) = self.preview_thumbnails.as_ref() else {
+            return Err("No preview set is loaded".into());
+        };
+        let Some(entry) = strip.set.entries.get(index) else {
+            return Err("That chapter preview is not part of the loaded set".into());
+        };
+        let ms = entry.timestamp_ms;
+        self.paused = true;
+        self.preview_view.transport.pause();
+        self.preview_view.transport.seek_ms(ms);
+        self.sync_preview_frame_to_transport();
+        Ok(())
     }
 
     fn preview_cache_max_frames(&self) -> usize {

@@ -6172,6 +6172,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "playback_preview_thumbnails",
+        "Playback preview thumbnails (action generate/regenerate/cancel/export/lookup/status, source, output_dir, interval, chapter thumbnails, thumbnail size, scale filter, fit, background, labels, image format, sheet layout, name patterns, index names, range, workers, force, position)",
+        "{}",
+    ),
+    (
         "adaptive_stream_export",
         "Adaptive streaming package export (action export, inspect or validate; source, output, formats, segment_ms, segment_format, renditions, video_codec, audio_codec, audio_tracks, audio_bitrate_kbps, audio_sample_rate, audio_channels, subtitles, subtitle_languages, fps, naming, verify, resource_mode, workers, encoder_preference, max_frames)",
         "{}",
@@ -7457,6 +7462,120 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.interval_seconds", "Playback preview interval between timestamped preview images", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(5.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.chapter_thumbnails", "Playback preview draws a thumbnail for every chapter", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.thumbnail_width", "Playback preview thumbnail width", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(160), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.thumbnail_height", "Playback preview thumbnail height (zero keeps the source aspect)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.scale_filter", "Playback preview thumbnail resampling filter", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bilinear".into()),
+        Rule::Choice(&["nearest", "bilinear", "box"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.fit", "Playback preview thumbnail fit", ValueType::Text, Unit::Choice,
+        SettingValue::Text("contain".into()),
+        Rule::Choice(&["contain", "stretch", "crop"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.format", "Playback preview image format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("png".into()),
+        Rule::Choice(&["png", "jpeg", "webp"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.background", "Playback preview background colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.label_timestamp", "Playback preview draws a timestamp on every preview image", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.label_chapter", "Playback preview draws a chapter title on every preview image", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.label_px", "Playback preview label text size in pixels", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(14), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.label_color", "Playback preview label colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#FFFFFF".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_rows", "Playback preview sheet rows per page", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_columns", "Playback preview sheet columns per page", ValueType::Int, Unit::Count,
+        SettingValue::Int(5), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_spacing", "Playback preview sheet spacing between cells", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_margin", "Playback preview sheet margin around the page", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_cell_width", "Playback preview sheet cell width (zero uses the preview image size)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_cell_height", "Playback preview sheet cell height (zero uses the preview image size)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_name_pattern", "Playback preview sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_preview_sheet_{page}".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.output_dir", "Playback preview set folder (empty places it beside the source)", ValueType::Text, Unit::Folder,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.index_name", "Playback preview index file name", ValueType::Text, Unit::None,
+        SettingValue::Text("preview_index.json".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.sheet_index_name", "Playback preview sheet index file name", ValueType::Text, Unit::None,
+        SettingValue::Text("preview_sheet_index.json".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.start_ms", "Playback preview range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.end_ms", "Playback preview range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.workers", "Playback preview decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.force", "Playback preview regenerates the set even when the source has not changed", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "playback_preview_thumbnails.position_ms", "Playback preview lookup time in milliseconds", ValueType::Int, Unit::Milliseconds,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(

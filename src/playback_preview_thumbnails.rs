@@ -1,0 +1,1552 @@
+//! Playback preview thumbnails: the chapter and scrub previews a player shows
+//! while the user moves along a video's timeline.
+//!
+//! One preview set is a folder that holds a thumbnail for every chapter, a
+//! timestamped image at every configured interval, and an index naming each
+//! image and the time it stands for. The set is generated on the active
+//! compute topology with one reader per worker, every image is written
+//! through the product's own encoders, and the set can be regenerated when
+//! the source changes, cancelled while it runs, exported as a timestamped
+//! sheet with its own index, and looked up by time so a player shows the
+//! matching preview. The scaling, fitting, labelling, and encoding the
+//! contact sheet already owns are reused as they are, so both surfaces
+//! compose and write pictures the same way.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use crate::contact_sheet::{
+    chapter_at, encode_canvas, field_bool, field_choice, field_color, field_float, field_text,
+    field_uint, fit_picture, format_timestamp, frame_at_time, frame_duration_ms, frame_time_ms,
+    pack, precision_picture, to8, Fit, Format, ScaleFilter,
+};
+use crate::footage::{probe_precision_header, PrecisionHeader, PrecisionVideoReader};
+use disc_library::content_fingerprint::fingerprint;
+use disc_library::interchange_atoms::Chapter;
+use disc_library::live_chapter_markers::read_chapters;
+use disc_library::media_pipeline::{active_topology, compute};
+use disc_library::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease};
+use disc_library::time_remap::{Colour, Picture};
+
+type R<T> = Result<T, String>;
+
+/// The operation name the registry, CLI, RPC, and GUI all carry.
+pub const OPERATION: &str = "playback_preview_thumbnails";
+
+/// The index file a preview set carries by default.
+pub const DEFAULT_INDEX_NAME: &str = "preview_index.json";
+
+/// The file a running generation announces itself with. A cancellation
+/// request from another process is told by this file that a generation is
+/// running, and the request itself is written beside it.
+pub const STATE_FILE_NAME: &str = "generation.state";
+
+/// The file a cancellation request is written to. A generation reads it
+/// between the images it writes and stops when it finds it.
+pub const CANCEL_FILE_NAME: &str = "cancel.request";
+
+/// What one preview in a set stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    /// The image marks the start of a chapter.
+    Chapter,
+    /// The image marks a fixed interval along the timeline.
+    Interval,
+}
+
+impl PreviewKind {
+    fn name(self) -> &'static str {
+        match self {
+            PreviewKind::Chapter => "chapter",
+            PreviewKind::Interval => "interval",
+        }
+    }
+
+    fn parse(text: &str) -> R<Self> {
+        match text.trim() {
+            "chapter" => Ok(PreviewKind::Chapter),
+            "interval" => Ok(PreviewKind::Interval),
+            other => Err(format!(
+                "The preview kind must be one of chapter, interval, got {other}"
+            )),
+        }
+    }
+}
+
+/// What one run of the operation does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Build the preview set from the source.
+    Generate,
+    /// Build the preview set again when the source changed.
+    Regenerate,
+    /// Ask a running generation to stop.
+    Cancel,
+    /// Compose the preview set into a timestamped sheet and an index.
+    Export,
+    /// Find the preview and the chapter a time falls on.
+    Lookup,
+    /// Report the state of the preview set without changing it.
+    Status,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Action::Generate => "generate",
+            Action::Regenerate => "regenerate",
+            Action::Cancel => "cancel",
+            Action::Export => "export",
+            Action::Lookup => "lookup",
+            Action::Status => "status",
+        }
+    }
+
+    fn parse(text: &str) -> R<Self> {
+        match text.trim() {
+            "generate" => Ok(Action::Generate),
+            "regenerate" => Ok(Action::Regenerate),
+            "cancel" => Ok(Action::Cancel),
+            "export" => Ok(Action::Export),
+            "lookup" => Ok(Action::Lookup),
+            "status" => Ok(Action::Status),
+            other => Err(format!(
+                "{OPERATION}: unknown action '{other}' (expected generate, regenerate, cancel, export, lookup or status)"
+            )),
+        }
+    }
+}
+
+/// One preview image a set holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewEntry {
+    /// Where in the source the image stands, in milliseconds.
+    pub timestamp_ms: u64,
+    /// Whether the image marks a chapter or an interval.
+    pub kind: PreviewKind,
+    /// The chapter the image marks, when it marks one.
+    pub chapter: Option<usize>,
+    /// The chapter title the image marks, when it marks one.
+    pub title: Option<String>,
+    /// The image file name inside the preview set folder.
+    pub file: String,
+}
+
+impl PreviewEntry {
+    fn to_json(&self) -> Value {
+        json!({
+            "timestamp_ms": self.timestamp_ms,
+            "kind": self.kind.name(),
+            "chapter": self.chapter,
+            "title": self.title,
+            "file": self.file,
+        })
+    }
+
+    fn from_json(value: &Value) -> R<Self> {
+        let timestamp_ms = value["timestamp_ms"]
+            .as_u64()
+            .ok_or_else(|| format!("{OPERATION}: a preview entry carries no timestamp"))?;
+        let kind = PreviewKind::parse(
+            value["kind"]
+                .as_str()
+                .ok_or_else(|| format!("{OPERATION}: a preview entry carries no kind"))?,
+        )?;
+        let file = value["file"]
+            .as_str()
+            .ok_or_else(|| format!("{OPERATION}: a preview entry carries no file name"))?
+            .to_owned();
+        Ok(Self {
+            timestamp_ms,
+            kind,
+            chapter: value["chapter"].as_u64().map(|number| number as usize),
+            title: value["title"].as_str().map(str::to_owned),
+            file,
+        })
+    }
+}
+
+/// Everything one run of the operation reads from its request.
+struct Options {
+    source: PathBuf,
+    output_dir: PathBuf,
+    action: Action,
+    interval_ms: u64,
+    chapter_thumbnails: bool,
+    thumbnail_width: u32,
+    thumbnail_height: u32,
+    scale_filter: ScaleFilter,
+    fit: Fit,
+    format: Format,
+    background: u32,
+    label_timestamp: bool,
+    label_chapter: bool,
+    label_px: u32,
+    label_color: u32,
+    sheet_rows: u32,
+    sheet_columns: u32,
+    sheet_spacing: u32,
+    sheet_margin: u32,
+    sheet_cell_width: u32,
+    sheet_cell_height: u32,
+    sheet_name_pattern: String,
+    index_name: String,
+    sheet_index_name: String,
+    start_ms: u64,
+    end_ms: u64,
+    workers: u32,
+    force: bool,
+    position_ms: u64,
+}
+
+fn parse_options(request: &Value) -> R<Options> {
+    // The action is read first: a request that names no action at all is a
+    // request for a generation, and a request that names a wrong one is
+    // refused whatever the source turns out to be.
+    let action = Action::parse(&field_text(request, "action", "generate"))?;
+    let source = field_text(request, "source", "");
+    if source.trim().is_empty() {
+        return Err(format!("{OPERATION}: the source is required"));
+    }
+    let source = PathBuf::from(source.trim());
+    if !source.is_file() {
+        return Err(format!("{OPERATION}: {} is not a file", source.display()));
+    }
+    let interval_seconds = field_float(request, "interval_seconds", 5.0)?;
+    if !(interval_seconds > 0.0) {
+        return Err(format!(
+            "{OPERATION}: the interval_seconds must be greater than zero"
+        ));
+    }
+    let interval_ms = if interval_seconds > 1.0e15 {
+        u64::MAX
+    } else {
+        (interval_seconds * 1000.0).round() as u64
+    }
+    .max(1);
+    let output_dir = PathBuf::from(field_text(request, "output_dir", "").trim());
+    let format = Format::parse(&field_choice(
+        request,
+        "format",
+        &["png", "jpeg", "webp"],
+        "png",
+    )?)?;
+    let index_name = {
+        let name = field_text(request, "index_name", "");
+        if name.trim().is_empty() {
+            DEFAULT_INDEX_NAME.to_string()
+        } else {
+            name.trim().to_string()
+        }
+    };
+    let sheet_index_name = {
+        let name = field_text(request, "sheet_index_name", "");
+        if name.trim().is_empty() {
+            "preview_sheet_index.json".to_string()
+        } else {
+            name.trim().to_string()
+        }
+    };
+    let sheet_name_pattern = {
+        let pattern = field_text(request, "sheet_name_pattern", "");
+        if pattern.trim().is_empty() {
+            "{name}_preview_sheet_{page}".to_string()
+        } else {
+            pattern.trim().to_string()
+        }
+    };
+    Ok(Options {
+        source,
+        output_dir,
+        action,
+        interval_ms,
+        chapter_thumbnails: field_bool(request, "chapter_thumbnails", true)?,
+        thumbnail_width: field_uint(request, "thumbnail_width", 160)?.max(1),
+        thumbnail_height: field_uint(request, "thumbnail_height", 0)?,
+        scale_filter: ScaleFilter::parse(&field_choice(
+            request,
+            "scale_filter",
+            &["nearest", "bilinear", "box"],
+            "bilinear",
+        )?)?,
+        fit: Fit::parse(&field_choice(
+            request,
+            "fit",
+            &["contain", "stretch", "crop"],
+            "contain",
+        )?)?,
+        format,
+        background: field_color(request, "background", 0x00_00_00)?,
+        label_timestamp: field_bool(request, "label_timestamp", false)?,
+        label_chapter: field_bool(request, "label_chapter", false)?,
+        label_px: field_uint(request, "label_px", 14)?.max(1),
+        label_color: field_color(request, "label_color", 0xff_ff_ff)?,
+        sheet_rows: field_uint(request, "sheet_rows", 4)?.max(1),
+        sheet_columns: field_uint(request, "sheet_columns", 5)?.max(1),
+        sheet_spacing: field_uint(request, "sheet_spacing", 8)?,
+        sheet_margin: field_uint(request, "sheet_margin", 8)?,
+        sheet_cell_width: field_uint(request, "sheet_cell_width", 0)?,
+        sheet_cell_height: field_uint(request, "sheet_cell_height", 0)?,
+        sheet_name_pattern,
+        index_name,
+        sheet_index_name,
+        start_ms: field_uint(request, "start_ms", 0)? as u64,
+        end_ms: field_uint(request, "end_ms", 0)? as u64,
+        workers: field_uint(request, "workers", 0)?,
+        force: field_bool(request, "force", false)?,
+        position_ms: field_uint(request, "position_ms", 0)? as u64,
+    })
+}
+
+/// The folder a preview set lives in: the one the request names, or one
+/// beside the source named after it.
+pub fn preview_directory(source: &Path, output_dir: &Path) -> PathBuf {
+    if output_dir.as_os_str().is_empty() {
+        let stem = source
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| "source".to_string());
+        source
+            .parent()
+            .map(|parent| parent.join(format!("{stem}_previews")))
+            .unwrap_or_else(|| PathBuf::from(format!("{stem}_previews")))
+    } else {
+        output_dir.to_path_buf()
+    }
+}
+
+/// The file the set's index is written to.
+pub fn index_path(directory: &Path, index_name: &str) -> PathBuf {
+    directory.join(index_name)
+}
+
+/// The name a generation announces itself with while it runs.
+fn state_path(directory: &Path) -> PathBuf {
+    directory.join(STATE_FILE_NAME)
+}
+
+/// The file a cancellation request is written to.
+fn cancel_path(directory: &Path) -> PathBuf {
+    directory.join(CANCEL_FILE_NAME)
+}
+
+/// The milliseconds since the epoch, the stamp an index carries.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|since| since.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The index a preview set carries.
+struct Index {
+    source: PathBuf,
+    source_size: u64,
+    source_fingerprint: String,
+    generated_at_ms: u64,
+    duration_ms: u64,
+    interval_ms: u64,
+    format: String,
+    width: u32,
+    height: u32,
+    entries: Vec<PreviewEntry>,
+}
+
+impl Index {
+    fn to_json(&self) -> Value {
+        json!({
+            "operation": OPERATION,
+            "source": self.source.display().to_string(),
+            "source_size": self.source_size,
+            "source_fingerprint": self.source_fingerprint,
+            "generated_at_ms": self.generated_at_ms,
+            "duration_ms": self.duration_ms,
+            "interval_ms": self.interval_ms,
+            "format": self.format,
+            "width": self.width,
+            "height": self.height,
+            "previews": self.entries.iter().map(PreviewEntry::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    fn from_json(value: &Value) -> R<Self> {
+        let entries = value["previews"]
+            .as_array()
+            .ok_or_else(|| format!("{OPERATION}: the preview index carries no previews"))?
+            .iter()
+            .map(PreviewEntry::from_json)
+            .collect::<R<Vec<_>>>()?;
+        Ok(Self {
+            source: PathBuf::from(value["source"].as_str().unwrap_or_default().to_owned()),
+            source_size: value["source_size"].as_u64().unwrap_or(0),
+            source_fingerprint: value["source_fingerprint"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            generated_at_ms: value["generated_at_ms"].as_u64().unwrap_or(0),
+            duration_ms: value["duration_ms"].as_u64().unwrap_or(0),
+            interval_ms: value["interval_ms"].as_u64().unwrap_or(0),
+            format: value["format"].as_str().unwrap_or("png").to_owned(),
+            width: value["width"].as_u64().unwrap_or(0) as u32,
+            height: value["height"].as_u64().unwrap_or(0) as u32,
+            entries,
+        })
+    }
+}
+
+/// Reads the index a preview set carries.
+pub fn read_index(directory: &Path, index_name: &str) -> Option<Index> {
+    let bytes = fs::read(index_path(directory, index_name)).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    Index::from_json(&value).ok()
+}
+
+/// The preview set a player shows for a source: the folder it lives in and
+/// every preview it holds, in time order.
+pub struct PreviewSet {
+    /// The folder the set lives in.
+    pub directory: PathBuf,
+    /// The format the images are written in.
+    pub format: Format,
+    /// Every preview the set holds, in time order.
+    pub entries: Vec<PreviewEntry>,
+}
+
+/// Finds the preview set a source has, when it has one.
+pub fn preview_set(source: &Path, output_dir: &Path, index_name: &str) -> Option<PreviewSet> {
+    let directory = preview_directory(source, output_dir);
+    let index = read_index(&directory, index_name)?;
+    let format = Format::parse(&index.format).unwrap_or(Format::Png);
+    Some(PreviewSet {
+        directory,
+        format,
+        entries: index.entries,
+    })
+}
+
+/// Reads one preview image back as a packed picture the player can draw.
+pub fn read_preview_image(
+    directory: &Path,
+    entry: &PreviewEntry,
+    format: Format,
+) -> R<(u32, u32, Vec<u32>)> {
+    let picture = read_preview_picture(directory, entry, format)?;
+    let width = picture.width();
+    let height = picture.height();
+    let mut canvas = Vec::with_capacity(width as usize * height as usize);
+    for colour in picture.pixels() {
+        canvas.push(pack(
+            to8(f64::from(colour.r)),
+            to8(f64::from(colour.g)),
+            to8(f64::from(colour.b)),
+        ));
+    }
+    Ok((width, height, canvas))
+}
+
+/// Reads one preview image back as a picture the sheet and the player use.
+fn read_preview_picture(
+    directory: &Path,
+    entry: &PreviewEntry,
+    format: Format,
+) -> R<Picture> {
+    let path = directory.join(&entry.file);
+    let bytes =
+        fs::read(&path).map_err(|e| format!("{OPERATION}: cannot read {}: {e}", path.display()))?;
+    decode_preview_image(&bytes, format)
+}
+
+/// Widens one eight bit sample into the sixteen bit value the product's own
+/// rounding reads back as the same eight bit sample. The product rounds a
+/// sixteen bit sample to eight bits halfway up, so an eight bit value is
+/// placed in the middle of the band that rounds to it and a picture that is
+/// decoded and written again keeps every sample exactly.
+fn widen(sample: u8) -> u16 {
+    (u32::from(sample) * 257).saturating_sub(128) as u16
+}
+
+/// Builds a picture from eight bit samples, keeping every sample exact.
+fn picture_from_rgb24(width: usize, height: usize, rgb: &[u8]) -> R<Picture> {
+    let pixels: Vec<Colour> = rgb
+        .chunks_exact(3)
+        .map(|sample| {
+            Colour::new(
+                widen(sample[0]),
+                widen(sample[1]),
+                widen(sample[2]),
+            )
+        })
+        .collect();
+    Picture::with_alpha(width as u32, height as u32, pixels, None)
+        .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))
+}
+
+/// Decodes one preview image into a picture the product can draw.
+fn decode_preview_image(bytes: &[u8], format: Format) -> R<Picture> {
+    let (width, height, rgb) = match format {
+        Format::Png => {
+            let picture = disc_library::web_page::decode_png(bytes)
+                .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))?;
+            let mut rgb = Vec::with_capacity(picture.pixels.len() * 3);
+            for pixel in &picture.pixels {
+                rgb.push(pixel.r);
+                rgb.push(pixel.g);
+                rgb.push(pixel.b);
+            }
+            (picture.width, picture.height, rgb)
+        }
+        Format::Jpeg => {
+            let resident = bytes.len() * 4;
+            let frame = disc_library::preview_stills::decode_jpeg_bytes(bytes, resident)
+                .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))?;
+            (frame.width, frame.height, frame.rgb)
+        }
+        Format::Webp => {
+            let resident = bytes.len() * 4;
+            let frame = disc_library::preview_stills::decode_webp_bytes(bytes, resident)
+                .map_err(|e| format!("{OPERATION}: cannot decode the preview image: {e}"))?;
+            (frame.width, frame.height, frame.rgb)
+        }
+        other => {
+            return Err(format!(
+                "{OPERATION}: the preview format {} has no decoder",
+                other.extension()
+            ))
+        }
+    };
+    picture_from_rgb24(width as usize, height as usize, &rgb)
+}
+
+/// Writes one file atomically through a staging sibling so partial bytes are
+/// never exposed at the destination path.
+fn publish(path: &Path, bytes: &[u8]) -> R<()> {
+    let nonce = getrandom::u64().map_err(|e| format!("cannot generate staging name: {e}"))?;
+    let staging = path.with_file_name(format!(".preview-{nonce:016x}.tmp"));
+    let mut file = fs::File::create_new(&staging)
+        .map_err(|e| format!("cannot create staging file {}: {e}", staging.display()))?;
+    let write_result = file.write_all(bytes);
+    drop(file);
+    let result = write_result.and_then(|()| fs::rename(&staging, path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&staging);
+        return Err(format!("cannot write {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// The frames the requested range holds, as an inclusive first and last index
+/// plus the resolved end time.
+fn resolve_range(options: &Options, header: &PrecisionHeader) -> R<(usize, usize, u64, u64)> {
+    let last_frame = header.frame_count - 1;
+    let duration_ms = frame_time_ms(header, last_frame as u64) + frame_duration_ms(header);
+    if options.start_ms > 0 && options.start_ms >= duration_ms {
+        return Err(format!(
+            "{OPERATION}: the start_ms {} lies beyond the end of the source ({duration_ms} ms)",
+            options.start_ms
+        ));
+    }
+    let end_ms = if options.end_ms == 0 {
+        duration_ms
+    } else {
+        options.end_ms
+    };
+    if end_ms < options.start_ms {
+        return Err(format!(
+            "{OPERATION}: the end_ms {end_ms} lies before the start_ms {}",
+            options.start_ms
+        ));
+    }
+    let first = frame_at_time(header, options.start_ms).min(last_frame);
+    let last = frame_at_time(header, end_ms.min(duration_ms)).min(last_frame);
+    if first > last {
+        return Err(format!(
+            "{OPERATION}: the range {}..{end_ms} ms holds no frames",
+            options.start_ms
+        ));
+    }
+    Ok((first, last, options.start_ms, end_ms))
+}
+
+/// The frames the interval sampler picks: the first frame at or after each
+/// sample time across the range.
+fn interval_frames(
+    header: &PrecisionHeader,
+    first: usize,
+    last: usize,
+    start_ms: u64,
+    end_ms: u64,
+    step_ms: u64,
+) -> Vec<u64> {
+    let step = step_ms.max(1);
+    let mut next_sample = start_ms;
+    let mut picked = Vec::new();
+    for index in first..=last {
+        let time = frame_time_ms(header, index as u64);
+        if time >= next_sample {
+            picked.push(index as u64);
+            next_sample = time + step;
+            if next_sample > end_ms {
+                break;
+            }
+        }
+    }
+    picked
+}
+
+/// The frames the previews stand on: one for every chapter start inside the
+/// range and one for every interval, merged and ordered by time.
+fn preview_frames(
+    options: &Options,
+    header: &PrecisionHeader,
+    chapters: &[Chapter],
+    first: usize,
+    last: usize,
+    start_ms: u64,
+    end_ms: u64,
+) -> Vec<(u64, u64, Option<usize>)> {
+    let mut frames: Vec<(u64, u64, Option<usize>)> = Vec::new();
+    if options.chapter_thumbnails {
+        for (position, chapter) in chapters.iter().enumerate() {
+            let index = frame_at_time(header, chapter.start_ms);
+            if first <= index && index <= last && chapter.start_ms >= start_ms {
+                frames.push((index as u64, chapter.start_ms, Some(position)));
+            }
+        }
+    }
+    for frame in interval_frames(header, first, last, start_ms, end_ms, options.interval_ms) {
+        let time = frame_time_ms(header, frame);
+        frames.push((frame, time, None));
+    }
+    frames.sort_by_key(|(frame, time, _)| (*time, *frame));
+    frames.dedup_by_key(|(frame, _, _)| *frame);
+    frames
+}
+
+/// The name one preview image carries.
+fn preview_file(timestamp_ms: u64, chapter: Option<usize>, extension: &str) -> String {
+    match chapter {
+        Some(position) => format!("chapter_{position:03}.{extension}"),
+        None => format!("preview_{timestamp_ms:012}.{extension}"),
+    }
+}
+
+/// One frame a preview image stands on, with the chapter it marks.
+#[derive(Clone)]
+struct PreviewJob {
+    frame: u64,
+    timestamp_ms: u64,
+    chapter: Option<usize>,
+    title: Option<String>,
+}
+
+/// What one worker writes: the previews it produced and the bytes they hold.
+struct ChunkOut {
+    entries: Vec<PreviewEntry>,
+    bytes: u64,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+/// The peak host memory one preview worker holds: the decoded source frame,
+/// the thumbnail cell, and the encoded image.
+fn worker_slot_bytes(header: &PrecisionHeader, thumb_w: u32, thumb_h: u32) -> u64 {
+    let source_pixels = (header.width.max(1) as u64).saturating_mul(header.height.max(1) as u64);
+    let cell_bytes = (thumb_w as u64).saturating_mul(thumb_h as u64).saturating_mul(4);
+    source_pixels
+        .saturating_mul(24)
+        .saturating_add(cell_bytes.saturating_mul(4))
+        .saturating_add(1 << 20)
+        .max(1)
+}
+
+/// The worker budget one run resolves against: the caller's worker count and
+/// the active host memory budget together decide how many run at once.
+struct WorkerPlan {
+    _lease: HostMemoryLease,
+    workers: usize,
+    scheduled_workers: usize,
+}
+
+fn plan_workers(
+    topology: &compute::ComputeTopology,
+    requested_workers: u32,
+    jobs: usize,
+    slot: u64,
+) -> R<WorkerPlan> {
+    let jobs = jobs.max(1);
+    let slot = slot.max(1);
+    let desired = topology
+        .resolve_workers(requested_workers as usize, jobs)
+        .max(1);
+    let preferred = slot.saturating_mul(desired as u64);
+    let (lease, granted) =
+        reserve_host_chunk(preferred, slot, slot, 0).map_err(|e| format!("{OPERATION}: {e}"))?;
+    let workers = ((granted / slot) as usize).clamp(1, desired).min(jobs).max(1);
+    let scheduled_workers = if requested_workers == 0 && workers == desired {
+        0
+    } else {
+        workers
+    };
+    Ok(WorkerPlan {
+        _lease: lease,
+        workers,
+        scheduled_workers,
+    })
+}
+
+/// Whether a generation has been asked to stop.
+fn cancel_requested(directory: &Path, cancel: Option<&AtomicBool>) -> bool {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return true;
+    }
+    cancel_path(directory).is_file()
+}
+
+/// Writes the file a running generation announces itself with.
+fn write_state(directory: &Path, source: &Path, started_at_ms: u64) -> R<()> {
+    let document = json!({
+        "operation": OPERATION,
+        "state": "running",
+        "pid": std::process::id(),
+        "source": source.display().to_string(),
+        "started_at_ms": started_at_ms,
+    });
+    let body = serde_json::to_vec_pretty(&document)
+        .map_err(|e| format!("{OPERATION}: cannot write the generation state: {e}"))?;
+    publish(&state_path(directory), &body)
+}
+
+/// Reads the file a running generation announces itself with.
+fn read_state(directory: &Path) -> Option<Value> {
+    let bytes = fs::read(state_path(directory)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Removes the file a running generation announces itself with.
+fn clear_state(directory: &Path) {
+    let _ = fs::remove_file(state_path(directory));
+}
+
+/// Removes the preview images a previous run left behind, so a regenerated set
+/// holds exactly the images it names.
+fn clear_previous_images(directory: &Path, extension: &str) {
+    let Ok(read) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in read.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let stale = (name.starts_with("chapter_") || name.starts_with("preview_"))
+            && name.ends_with(&format!(".{extension}"));
+        if stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The picture settings one worker renders a preview with.
+#[derive(Clone, Copy)]
+struct RenderSettings {
+    format: Format,
+    cell_w: usize,
+    cell_h: usize,
+    fit: Fit,
+    filter: ScaleFilter,
+    background: u32,
+    label_timestamp: bool,
+    label_chapter: bool,
+    label_px: u32,
+    label_color: u32,
+}
+
+/// Renders one worker's chunk of preview images.
+///
+/// The worker reads the frames it needs with its own reader, so the frames are
+/// read once each and the memory one worker holds stays bounded.
+fn build_chunk(
+    chunk: &[PreviewJob],
+    source: &Path,
+    directory: &Path,
+    cancel: Option<&AtomicBool>,
+    settings: RenderSettings,
+    extension: &str,
+) -> R<ChunkOut> {
+    let RenderSettings {
+        format,
+        cell_w,
+        cell_h,
+        fit,
+        filter,
+        background,
+        label_timestamp,
+        label_chapter,
+        label_px,
+        label_color,
+    } = settings;
+    let mut reader =
+        PrecisionVideoReader::open(source, 2).map_err(|e| format!("{OPERATION}: reader: {e}"))?;
+    let mut entries = Vec::with_capacity(chunk.len());
+    let mut bytes = 0u64;
+    let mut cancelled = false;
+    for job in chunk {
+        if cancel_requested(directory, cancel) {
+            cancelled = true;
+            break;
+        }
+        let picture = precision_picture(
+            reader
+                .load_frame(job.frame as usize)
+                .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?,
+        );
+        let mut cell = fit_picture(&picture, cell_w, cell_h, fit, filter, background)
+            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+        if label_timestamp {
+            let text = format_timestamp(job.timestamp_ms);
+            let y = (cell_h as i32 - label_px as i32 - 8).max(0);
+            crate::contact_sheet::draw_label(
+                &mut cell,
+                cell_w,
+                cell_h,
+                4,
+                y,
+                (cell_w - 8) as i32,
+                label_px as i32 + 8,
+                &text,
+                label_px as i32,
+                label_color,
+            );
+        }
+        if label_chapter {
+            if let Some(title) = job.title.as_deref() {
+                if !title.trim().is_empty() {
+                    crate::contact_sheet::draw_label(
+                        &mut cell,
+                        cell_w,
+                        cell_h,
+                        4,
+                        4,
+                        (cell_w - 8) as i32,
+                        label_px as i32 + 8,
+                        title,
+                        label_px as i32,
+                        label_color,
+                    );
+                }
+            }
+        }
+        let encoded = encode_canvas(format, cell_w, cell_h, &cell)
+            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+        let file = preview_file(job.timestamp_ms, job.chapter, extension);
+        publish(&directory.join(&file), &encoded)
+            .map_err(|e| format!("{OPERATION}: frame {}: {e}", job.frame))?;
+        bytes += encoded.len() as u64;
+        entries.push(PreviewEntry {
+            timestamp_ms: job.timestamp_ms,
+            kind: if job.chapter.is_some() {
+                PreviewKind::Chapter
+            } else {
+                PreviewKind::Interval
+            },
+            chapter: job.chapter,
+            title: job.title.clone(),
+            file,
+        });
+    }
+    Ok(ChunkOut {
+        entries,
+        bytes,
+        cancelled,
+        error: None,
+    })
+}
+
+/// Builds every preview image of the set. A cancelled run keeps the images it
+/// had already written and says so.
+fn build_set(
+    options: &Options,
+    header: &PrecisionHeader,
+    jobs: &[PreviewJob],
+    cell_w: usize,
+    cell_h: usize,
+    directory: &Path,
+    cancel: Option<&AtomicBool>,
+) -> R<(Vec<PreviewEntry>, u64, bool, usize)> {
+    let extension = options.format.extension();
+    let topology = active_topology(false);
+    let slot = worker_slot_bytes(header, options.thumbnail_width, cell_h as u32);
+    let plan = plan_workers(&topology, options.workers, jobs.len(), slot)?;
+    let chunks = split_jobs(jobs, plan.workers);
+    let source = options.source.clone();
+    let settings = RenderSettings {
+        format: options.format,
+        cell_w,
+        cell_h,
+        fit: options.fit,
+        filter: options.scale_filter,
+        background: options.background,
+        label_timestamp: options.label_timestamp,
+        label_chapter: options.label_chapter,
+        label_px: options.label_px,
+        label_color: options.label_color,
+    };
+    let directory = directory.to_path_buf();
+
+    let (results, receipt) = compute::parallel_map_scheduled(
+        &topology,
+        OPERATION,
+        plan.scheduled_workers,
+        &chunks,
+        |chunk: &Vec<PreviewJob>| {
+            match build_chunk(chunk, &source, &directory, cancel, settings, extension) {
+                Ok(out) => out,
+                Err(error) => ChunkOut {
+                    entries: Vec::new(),
+                    bytes: 0,
+                    cancelled: false,
+                    error: Some(error),
+                },
+            }
+        },
+    );
+
+    let mut entries: Vec<PreviewEntry> = Vec::new();
+    let mut bytes = 0u64;
+    let mut cancelled = false;
+    for result in results {
+        if let Some(error) = result.error {
+            return Err(error);
+        }
+        bytes += result.bytes;
+        cancelled |= result.cancelled;
+        entries.extend(result.entries);
+    }
+    entries.sort_by_key(|entry| (entry.timestamp_ms, entry.file.clone()));
+    Ok((entries, bytes, cancelled, receipt.threads))
+}
+
+/// Splits the preview jobs into one contiguous chunk per worker, with the
+/// chunks balanced so no worker carries much more than another.
+fn split_jobs(jobs: &[PreviewJob], workers: usize) -> Vec<Vec<PreviewJob>> {
+    if jobs.is_empty() {
+        return Vec::new();
+    }
+    let workers = workers.max(1).min(jobs.len());
+    let mut chunks = Vec::with_capacity(workers);
+    let mut rest = jobs;
+    let mut left = workers;
+    while left > 0 {
+        let count = rest.len().div_ceil(left);
+        let (head, tail) = rest.split_at(count);
+        chunks.push(head.to_vec());
+        rest = tail;
+        left -= 1;
+    }
+    chunks
+}
+
+/// The source fingerprint that says whether the source changed: its size and
+/// the digest of the head, middle, and tail it holds.
+fn source_fingerprint(source: &Path, size: u64) -> R<String> {
+    fingerprint(source, size)
+        .map_err(|e| format!("{OPERATION}: cannot fingerprint {}: {e}", source.display()))
+}
+
+/// Reads the header and the chapters of the source, refusing a source that
+/// cannot carry a preview set.
+fn read_source(options: &Options) -> R<(PrecisionHeader, Vec<Chapter>)> {
+    let header = probe_precision_header(&options.source)
+        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    if header.frame_count == 0 {
+        return Err(format!(
+            "{OPERATION}: {} carries no frames",
+            options.source.display()
+        ));
+    }
+    let chapters = match read_chapters(&options.source) {
+        Ok(chapters) => chapters,
+        // A source that carries no chapter index simply has no chapters.
+        Err(_) => Vec::new(),
+    };
+    if options.chapter_thumbnails && chapters.is_empty() {
+        return Err(format!("{OPERATION}: the source carries no chapters"));
+    }
+    Ok((header, chapters))
+}
+
+/// Reserves the host memory one run of the source needs.
+fn reserve_source(options: &Options) -> R<HostMemoryLease> {
+    let source_size = fs::metadata(&options.source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    reserve_host_memory(source_size, 0).map_err(|e| format!("{OPERATION}: {e}"))
+}
+
+/// The thumbnail height a request asks for, or the source aspect when the
+/// request leaves it open.
+fn resolve_thumbnail_height(options: &Options, header: &PrecisionHeader) -> u32 {
+    if options.thumbnail_height > 0 {
+        return options.thumbnail_height;
+    }
+    let width = header.width.max(1) as u64;
+    let height = header.height.max(1) as u64;
+    ((u64::from(options.thumbnail_width) * height) / width).max(1) as u32
+}
+
+/// Generates the preview set and writes its index.
+fn generate(
+    options: &Options,
+    header: &PrecisionHeader,
+    chapters: &[Chapter],
+    directory: &Path,
+    cancel: Option<&AtomicBool>,
+) -> R<Value> {
+    let (first, last, start_ms, end_ms) = resolve_range(options, header)?;
+    let frames = preview_frames(options, header, chapters, first, last, start_ms, end_ms);
+    if frames.is_empty() {
+        return Err(format!(
+            "{OPERATION}: the selected range holds no preview frames"
+        ));
+    }
+    let jobs: Vec<PreviewJob> = frames
+        .into_iter()
+        .map(|(frame, timestamp_ms, chapter)| PreviewJob {
+            frame,
+            timestamp_ms,
+            chapter,
+            title: chapter.map(|position| {
+                chapters
+                    .get(position)
+                    .map(|chapter| chapter.label.clone())
+                    .unwrap_or_default()
+            }),
+        })
+        .collect();
+    let cell_h = resolve_thumbnail_height(options, header);
+    let cell_w = options.thumbnail_width as usize;
+    let (entries, bytes, cancelled, threads) =
+        build_set(options, header, &jobs, cell_w, cell_h as usize, directory, cancel)?;
+    let source_size = fs::metadata(&options.source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let index = Index {
+        source: options.source.clone(),
+        source_size,
+        source_fingerprint: source_fingerprint(&options.source, source_size)?,
+        generated_at_ms: now_ms(),
+        duration_ms: frame_time_ms(header, (header.frame_count - 1) as u64)
+            + frame_duration_ms(header),
+        interval_ms: options.interval_ms,
+        format: options.format.extension().to_string(),
+        width: options.thumbnail_width,
+        height: cell_h,
+        entries: entries.clone(),
+    };
+    let index_file = index_path(directory, &options.index_name);
+    let body = serde_json::to_vec_pretty(&index.to_json())
+        .map_err(|e| format!("{OPERATION}: cannot write the preview index: {e}"))?;
+    publish(&index_file, &body)?;
+    Ok(json!({
+        "operation": OPERATION,
+        "action": options.action.name(),
+        "source": options.source.display().to_string(),
+        "output_dir": directory.display().to_string(),
+        "index": index_file.display().to_string(),
+        "duration_ms": index.duration_ms,
+        "interval_ms": options.interval_ms,
+        "format": options.format.extension(),
+        "thumbnail_width": options.thumbnail_width,
+        "thumbnail_height": cell_h,
+        "chapters": chapters.len(),
+        "previews": entries.len(),
+        "chapter_previews": entries.iter().filter(|entry| entry.kind == PreviewKind::Chapter).count(),
+        "interval_previews": entries.iter().filter(|entry| entry.kind == PreviewKind::Interval).count(),
+        "bytes": bytes,
+        "threads": threads,
+        "cancelled": cancelled,
+        "files": entries.iter().map(|entry| entry.file.clone()).collect::<Vec<_>>(),
+        "entries": entries.iter().map(PreviewEntry::to_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// Builds the preview set again, but only when the source has changed.
+fn regenerate(options: &Options, directory: &Path, cancel: Option<&AtomicBool>) -> R<Value> {
+    let source_size = fs::metadata(&options.source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let current = source_fingerprint(&options.source, source_size)?;
+    let existing = read_index(directory, &options.index_name);
+    let up_to_date = existing
+        .as_ref()
+        .is_some_and(|index| index.source_fingerprint == current);
+    if up_to_date && !options.force {
+        let index = existing.expect("the index was read");
+        return Ok(json!({
+            "operation": OPERATION,
+            "action": "regenerate",
+            "source": options.source.display().to_string(),
+            "output_dir": directory.display().to_string(),
+            "regenerated": false,
+            "up_to_date": true,
+            "reason": "the source has not changed",
+            "source_fingerprint": current,
+            "previews": index.entries.len(),
+            "chapters": index.entries.iter().filter(|entry| entry.kind == PreviewKind::Chapter).count(),
+            "generated_at_ms": index.generated_at_ms,
+        }));
+    }
+    let (header, chapters) = read_source(options)?;
+    clear_previous_images(directory, options.format.extension());
+    let mut answer = generate(options, &header, &chapters, directory, cancel)?;
+    answer["action"] = json!("regenerate");
+    answer["regenerated"] = json!(true);
+    answer["up_to_date"] = json!(false);
+    answer["reason"] = json!("the source changed");
+    answer["source_fingerprint"] = json!(current);
+    Ok(answer)
+}
+
+/// Asks a running generation to stop.
+fn cancel_generation(options: &Options, directory: &Path) -> R<Value> {
+    let state = read_state(directory);
+    let running = state
+        .as_ref()
+        .is_some_and(|state| state["state"].as_str() == Some("running"));
+    if running {
+        let body = json!({
+            "operation": OPERATION,
+            "requested_at_ms": now_ms(),
+        })
+        .to_string();
+        publish(&cancel_path(directory), body.as_bytes())?;
+    }
+    Ok(json!({
+        "operation": OPERATION,
+        "action": "cancel",
+        "source": options.source.display().to_string(),
+        "output_dir": directory.display().to_string(),
+        "cancel_requested": running,
+        "state": if running { "running" } else { "idle" },
+    }))
+}
+
+/// Composes the preview set into a timestamped sheet and writes the index
+/// that names every cell.
+fn export(options: &Options, directory: &Path) -> R<Value> {
+    let index = read_index(directory, &options.index_name).ok_or_else(|| {
+        format!(
+            "{OPERATION}: no preview set has been generated for {}; run generate first",
+            options.source.display()
+        )
+    })?;
+    if index.entries.is_empty() {
+        return Err(format!(
+            "{OPERATION}: the preview set for {} holds no images",
+            options.source.display()
+        ));
+    }
+    fs::create_dir_all(directory)
+        .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
+    let format = Format::parse(&index.format).unwrap_or(options.format);
+    let cell_w = if options.sheet_cell_width > 0 {
+        options.sheet_cell_width as usize
+    } else {
+        index.width.max(1) as usize
+    };
+    let cell_h = if options.sheet_cell_height > 0 {
+        options.sheet_cell_height as usize
+    } else {
+        index.height.max(1) as usize
+    };
+    let per_page = options.sheet_rows as usize * options.sheet_columns as usize;
+    let pages = index.entries.len().div_ceil(per_page);
+    let sheet_w = (u64::from(options.sheet_margin) * 2
+        + u64::from(options.sheet_columns) * cell_w as u64
+        + u64::from(options.sheet_columns - 1) * u64::from(options.sheet_spacing))
+        as usize;
+    let sheet_h = (u64::from(options.sheet_margin) * 2
+        + u64::from(options.sheet_rows) * cell_h as u64
+        + u64::from(options.sheet_rows - 1) * u64::from(options.sheet_spacing))
+        as usize;
+    if sheet_w > u32::MAX as usize || sheet_h > u32::MAX as usize {
+        return Err(format!(
+            "{OPERATION}: the preview sheet is too large to encode"
+        ));
+    }
+    let stem = options
+        .source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source".to_string());
+    let extension = format.extension();
+    let mut files = Vec::with_capacity(pages);
+    let mut cells = Vec::with_capacity(index.entries.len());
+    let mut bytes = 0u64;
+    for page in 0..pages {
+        let mut canvas = vec![options.background; sheet_w * sheet_h];
+        for slot in 0..per_page {
+            let position = page * per_page + slot;
+            let Some(entry) = index.entries.get(position) else {
+                break;
+            };
+            let picture = read_preview_picture(directory, entry, format)?;
+            let mut cell = fit_picture(
+                &picture,
+                cell_w,
+                cell_h,
+                options.fit,
+                options.scale_filter,
+                options.background,
+            )?;
+            let text = format_timestamp(entry.timestamp_ms);
+            let label_y = (cell_h as i32 - options.label_px as i32 - 8).max(0);
+            crate::contact_sheet::draw_label(
+                &mut cell,
+                cell_w,
+                cell_h,
+                4,
+                label_y,
+                (cell_w - 8) as i32,
+                options.label_px as i32 + 8,
+                &text,
+                options.label_px as i32,
+                options.label_color,
+            );
+            let row = slot / options.sheet_columns as usize;
+            let column = slot % options.sheet_columns as usize;
+            let step_x = cell_w as u64 + u64::from(options.sheet_spacing);
+            let step_y = cell_h as u64 + u64::from(options.sheet_spacing);
+            let x = (u64::from(options.sheet_margin) + column as u64 * step_x) as usize;
+            let y = (u64::from(options.sheet_margin) + row as u64 * step_y) as usize;
+            for cell_row in 0..cell_h {
+                let start = (y + cell_row) * sheet_w + x;
+                canvas[start..start + cell_w]
+                    .copy_from_slice(&cell[cell_row * cell_w..(cell_row + 1) * cell_w]);
+            }
+            cells.push(json!({
+                "page": page,
+                "row": row,
+                "column": column,
+                "timestamp_ms": entry.timestamp_ms,
+                "kind": entry.kind.name(),
+                "chapter": entry.chapter,
+                "title": entry.title,
+                "file": entry.file,
+            }));
+        }
+        let encoded = encode_canvas(format, sheet_w, sheet_h, &canvas)?;
+        let name = sheet_name(&options.sheet_name_pattern, &stem, page + 1, pages, extension)?;
+        publish(&directory.join(&name), &encoded)?;
+        bytes += encoded.len() as u64;
+        files.push(name);
+    }
+    let sheet_index = json!({
+        "operation": OPERATION,
+        "action": "export",
+        "source": options.source.display().to_string(),
+        "output_dir": directory.display().to_string(),
+        "generated_at_ms": now_ms(),
+        "sheet_width": sheet_w,
+        "sheet_height": sheet_h,
+        "rows": options.sheet_rows,
+        "columns": options.sheet_columns,
+        "format": extension,
+        "cells": cells,
+    });
+    let sheet_index_file = directory.join(&options.sheet_index_name);
+    let body = serde_json::to_vec_pretty(&sheet_index)
+        .map_err(|e| format!("{OPERATION}: cannot write the sheet index: {e}"))?;
+    publish(&sheet_index_file, &body)?;
+    Ok(json!({
+        "operation": OPERATION,
+        "action": "export",
+        "source": options.source.display().to_string(),
+        "output_dir": directory.display().to_string(),
+        "index": sheet_index_file.display().to_string(),
+        "sheets": pages,
+        "sheet_width": sheet_w,
+        "sheet_height": sheet_h,
+        "rows": options.sheet_rows,
+        "columns": options.sheet_columns,
+        "format": extension,
+        "cells": index.entries.len(),
+        "bytes": bytes,
+        "files": files,
+    }))
+}
+
+/// The file name one sheet carries, from the pattern with `{name}`, `{page}`,
+/// `{pages}`, and `{format}` filled in.
+fn sheet_name(
+    pattern: &str,
+    source_stem: &str,
+    page: usize,
+    pages: usize,
+    extension: &str,
+) -> R<String> {
+    let digits = pages.to_string().len().max(2);
+    let name = pattern
+        .replace("{name}", source_stem)
+        .replace("{page}", &format!("{page:0digits$}"))
+        .replace("{pages}", &pages.to_string())
+        .replace("{format}", extension)
+        .replace(['/', '\\'], "_");
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err(format!(
+            "{OPERATION}: the sheet name pattern produces an empty name"
+        ));
+    }
+    if Path::new(&name)
+        .extension()
+        .is_some_and(|extension| !extension.is_empty())
+    {
+        Ok(name)
+    } else {
+        Ok(format!("{name}.{extension}"))
+    }
+}
+
+/// Finds the preview and the chapter a time falls on.
+fn lookup(options: &Options, directory: &Path) -> R<Value> {
+    let index = read_index(directory, &options.index_name).ok_or_else(|| {
+        format!(
+            "{OPERATION}: no preview set has been generated for {}; run generate first",
+            options.source.display()
+        )
+    })?;
+    if index.entries.is_empty() {
+        return Err(format!(
+            "{OPERATION}: the preview set for {} holds no images",
+            options.source.display()
+        ));
+    }
+    let position_ms = options.position_ms;
+    let mut chosen: Option<&PreviewEntry> = None;
+    for entry in &index.entries {
+        if entry.timestamp_ms <= position_ms {
+            chosen = Some(entry);
+        } else {
+            break;
+        }
+    }
+    let chosen = chosen.or_else(|| index.entries.first());
+    let preview = chosen.map(|entry| {
+        json!({
+            "timestamp_ms": entry.timestamp_ms,
+            "kind": entry.kind.name(),
+            "chapter": entry.chapter,
+            "title": entry.title,
+            "file": entry.file,
+            "path": directory.join(&entry.file).display().to_string(),
+        })
+    });
+    let chapters: Vec<Chapter> = read_chapters(&options.source).unwrap_or_default();
+    let chapter = chapter_at(&chapters, position_ms).map(|(position, chapter)| {
+        json!({
+            "index": position,
+            "title": chapter.label,
+            "start_ms": chapter.start_ms,
+        })
+    });
+    Ok(json!({
+        "operation": OPERATION,
+        "action": "lookup",
+        "source": options.source.display().to_string(),
+        "output_dir": directory.display().to_string(),
+        "position_ms": position_ms,
+        "previews": index.entries.len(),
+        "preview": preview,
+        "chapter": chapter,
+    }))
+}
+
+/// Reports the state of the preview set without changing it.
+fn status(options: &Options, directory: &Path) -> R<Value> {
+    let source_size = fs::metadata(&options.source)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let current = source_fingerprint(&options.source, source_size)?;
+    let index = read_index(directory, &options.index_name);
+    let running = read_state(directory)
+        .is_some_and(|state| state["state"].as_str() == Some("running"));
+    Ok(json!({
+        "operation": OPERATION,
+        "action": "status",
+        "source": options.source.display().to_string(),
+        "output_dir": directory.display().to_string(),
+        "exists": index.is_some(),
+        "running": running,
+        "up_to_date": index
+            .as_ref()
+            .is_some_and(|index| index.source_fingerprint == current),
+        "source_fingerprint": current,
+        "previews": index.as_ref().map(|index| index.entries.len()).unwrap_or(0),
+        "chapters": index
+            .as_ref()
+            .map(|index| index
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == PreviewKind::Chapter)
+                .count())
+            .unwrap_or(0),
+        "generated_at_ms": index
+            .as_ref()
+            .map(|index| index.generated_at_ms)
+            .unwrap_or(0),
+    }))
+}
+
+/// Runs one action of the operation.
+fn run(options: &Options, cancel: Option<&AtomicBool>) -> R<Value> {
+    let started = Instant::now();
+    let directory = preview_directory(&options.source, &options.output_dir);
+    let mut answer = match options.action {
+        Action::Generate => {
+            // The source is read before the folder is made, so a refused run
+            // leaves nothing behind at all.
+            let (header, chapters) = read_source(options)?;
+            fs::create_dir_all(&directory)
+                .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
+            clear_previous_images(&directory, options.format.extension());
+            let _lease = reserve_source(options)?;
+            write_state(&directory, &options.source, now_ms())?;
+            let answer = generate(options, &header, &chapters, &directory, cancel);
+            let _ = fs::remove_file(cancel_path(&directory));
+            clear_state(&directory);
+            answer?
+        }
+        Action::Regenerate => {
+            fs::create_dir_all(&directory)
+                .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
+            let _lease = reserve_source(options)?;
+            write_state(&directory, &options.source, now_ms())?;
+            let answer = regenerate(options, &directory, cancel);
+            let _ = fs::remove_file(cancel_path(&directory));
+            clear_state(&directory);
+            answer?
+        }
+        Action::Cancel => cancel_generation(options, &directory)?,
+        Action::Export => export(options, &directory)?,
+        Action::Lookup => lookup(options, &directory)?,
+        Action::Status => status(options, &directory)?,
+    };
+    if let Some(map) = answer.as_object_mut() {
+        map.insert("elapsed_ms".to_owned(), json!(started.elapsed().as_millis() as u64));
+    }
+    Ok(answer)
+}
+
+/// The operation entry the CLI, RPC, and GUI all dispatch through.
+pub fn operation(request: &Value) -> R<Value> {
+    operation_with_cancel(request, None)
+}
+
+/// The operation entry that also answers a cancellation the caller raised.
+pub fn operation_with_cancel(request: &Value, cancel: Option<&AtomicBool>) -> R<Value> {
+    let options = parse_options(request)?;
+    run(&options, cancel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actions_round_trip_through_their_names() {
+        for name in ["generate", "regenerate", "cancel", "export", "lookup", "status"] {
+            assert_eq!(Action::parse(name).unwrap().name(), name);
+        }
+        assert!(Action::parse("thumbnail").is_err());
+    }
+
+    #[test]
+    fn preview_kinds_round_trip_through_their_names() {
+        assert_eq!(PreviewKind::parse("chapter").unwrap(), PreviewKind::Chapter);
+        assert_eq!(PreviewKind::parse("interval").unwrap(), PreviewKind::Interval);
+        assert!(PreviewKind::parse("scene").is_err());
+    }
+
+    #[test]
+    fn the_preview_folder_sits_beside_the_source_when_none_is_named() {
+        let source = Path::new("/media/movies/feature.mov");
+        let directory = preview_directory(source, Path::new(""));
+        assert_eq!(directory, Path::new("/media/movies/feature_previews"));
+        let named = preview_directory(source, Path::new("/tmp/previews"));
+        assert_eq!(named, Path::new("/tmp/previews"));
+    }
+
+    #[test]
+    fn preview_images_are_named_by_their_chapter_or_their_time() {
+        assert_eq!(
+            preview_file(1_500, Some(2), "png"),
+            "chapter_002.png".to_string()
+        );
+        assert_eq!(
+            preview_file(1_500, None, "jpg"),
+            "preview_000000001500.jpg".to_string()
+        );
+    }
+
+    #[test]
+    fn jobs_split_into_one_contiguous_chunk_per_worker() {
+        let jobs: Vec<PreviewJob> = (0..7)
+            .map(|frame| PreviewJob {
+                frame,
+                timestamp_ms: frame * 100,
+                chapter: None,
+                title: None,
+            })
+            .collect();
+        let chunks = split_jobs(&jobs, 3);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 3);
+        assert_eq!(chunks[1].len(), 2);
+        assert_eq!(chunks[2].len(), 2);
+        let mut rebuilt: Vec<u64> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().map(|job| job.frame))
+            .collect();
+        rebuilt.sort_unstable();
+        assert_eq!(rebuilt, (0..7).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_missing_source_is_a_scoped_failure() {
+        let request = json!({"source": "/nowhere/missing.mov"});
+        let error = operation(&request).unwrap_err();
+        assert!(error.contains("playback_preview_thumbnails"), "{error}");
+        assert!(error.contains("is not a file"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_action_is_refused() {
+        let request = json!({"source": "/nowhere/missing.mov", "action": "thumbnail"});
+        let error = operation(&request).unwrap_err();
+        assert!(error.contains("unknown action"), "{error}");
+    }
+
+    #[test]
+    fn sheet_names_fill_placeholders_and_keep_a_named_extension() {
+        let name = sheet_name("{name}_sheet_{page}", "movie", 2, 10, "png").unwrap();
+        assert_eq!(name, "movie_sheet_02.png");
+        let kept = sheet_name("review_{page}.jpg", "movie", 1, 3, "png").unwrap();
+        assert_eq!(kept, "review_01.jpg");
+    }
+
+    #[test]
+    fn a_preview_entry_survives_the_index_round_trip() {
+        let entry = PreviewEntry {
+            timestamp_ms: 1_500,
+            kind: PreviewKind::Chapter,
+            chapter: Some(1),
+            title: Some("Opening".to_string()),
+            file: "chapter_001.png".to_string(),
+        };
+        let read = PreviewEntry::from_json(&entry.to_json()).unwrap();
+        assert_eq!(read, entry);
+    }
+}

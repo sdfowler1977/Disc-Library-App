@@ -1,0 +1,1431 @@
+//! End-to-end playback preview thumbnails on real media.
+//!
+//! The fixture is a real uncompressed RGBA movie written by the product's own
+//! encoder: twelve frames at twenty four frames per second, every frame
+//! carrying its own solid colour so the frame a preview shows is read
+//! straight off its pixels, and two chapters so the chapter previews have
+//! something to stand on. The previews are driven through the command line,
+//! the settings registry and the served RPC surface, and every image is read
+//! back with the product's own decoders — its size, its frame colours, its
+//! labels — so the picture is proved to survive the trip rather than merely
+//! reported.
+
+#![allow(dead_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+use disc_library::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
+use disc_library::preview_stills::{decode_jpeg_bytes, decode_webp_bytes};
+use disc_library::time_remap::{Colour, Picture};
+
+const WIDTH: u32 = 96;
+const HEIGHT: u32 = 64;
+const FRAMES: usize = 12;
+const FPS: u32 = 24;
+
+/// The thumbnail every preview test renders at.
+const THUMB_W: usize = 48;
+const THUMB_H: usize = 32;
+const MARGIN: usize = 8;
+const SPACING: usize = 8;
+
+/// The interval the preview set is built at: a sixth of a second across the
+/// five hundred millisecond source picks the frames four and eight.
+const INTERVAL_SECONDS: f64 = 0.15;
+
+/// The file a running generation announces itself with.
+const STATE_FILE: &str = "generation.state";
+
+/// The file a cancellation request is written to.
+const CANCEL_FILE: &str = "cancel.request";
+
+static SCRATCH_PREVIEW: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh folder inside the project work tree, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_PREVIEW.fetch_add(1, Ordering::SeqCst);
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let path = base
+            .join("playback-preview-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn data(&self) -> PathBuf {
+        let data = self.0.join("data");
+        fs::create_dir_all(&data).expect("the data folder is created");
+        data
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: a real movie written by the product's own encoder.
+// ---------------------------------------------------------------------------
+
+/// The sixteen bit colour of one fixture frame: every frame carries its own
+/// solid colour, so the frame a preview shows is read straight off its
+/// pixels. The tint shifts the blue channel, so a source written with a
+/// different tint is a different source without changing its shape.
+fn frame_colour(frame: usize, tint: u16) -> Colour {
+    if frame < 6 {
+        let base = 2_000 + frame as u16 * 500;
+        Colour::new(base, base, 8_000 + frame as u16 * 500 + tint)
+    } else {
+        let step = ((frame as u16 - 6) % 16) * 500;
+        let base = 40_000 + step;
+        Colour::new(base, base, 52_000 + step + tint)
+    }
+}
+
+/// A fixture picture: one frame of solid colour.
+fn fixture_picture(frame: usize, tint: u16) -> Picture {
+    let colour = frame_colour(frame, tint);
+    let pixels = vec![colour; (WIDTH as usize) * (HEIGHT as usize)];
+    Picture::with_alpha(WIDTH, HEIGHT, pixels, None).expect("the fixture picture is built")
+}
+
+/// Write a real uncompressed RGBA movie, optionally carrying chapters.
+///
+/// The uncompressed format keeps every sample exactly, so a test that measures
+/// a preview colour measures the preview encoder and nothing else.
+fn write_source(path: &Path, chapters: &[MarkerSpan], tint: u16) {
+    write_frames(path, chapters, tint, FRAMES)
+}
+
+/// Write a real uncompressed RGBA movie of a given number of frames.
+fn write_frames(path: &Path, chapters: &[MarkerSpan], tint: u16, frames: usize) {
+    let mut writer =
+        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), chapters)
+            .expect("the writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    for frame in 0..frames {
+        let picture = fixture_picture(frame, tint);
+        let mut sample = Vec::with_capacity(picture.pixels().len() * 8);
+        for (index, colour) in picture.pixels().iter().enumerate() {
+            let alpha = picture
+                .alpha()
+                .and_then(|plane| plane.get(index))
+                .copied()
+                .unwrap_or(65_535);
+            sample.extend_from_slice(&alpha.to_be_bytes());
+            sample.extend_from_slice(&colour.r.to_be_bytes());
+            sample.extend_from_slice(&colour.g.to_be_bytes());
+            sample.extend_from_slice(&colour.b.to_be_bytes());
+        }
+        writer
+            .write_video_sample(&sample, true)
+            .expect("the frame is written");
+    }
+    writer.finish().expect("the movie is closed");
+}
+
+/// The two chapters the chapter fixture carries.
+fn fixture_chapters() -> Vec<MarkerSpan> {
+    vec![
+        MarkerSpan {
+            start_ms: 0,
+            end_ms: 250,
+            kind: MarkerKind::Chapter,
+            label: "Opening".to_owned(),
+        },
+        MarkerSpan {
+            start_ms: 250,
+            end_ms: 500,
+            kind: MarkerKind::Chapter,
+            label: "Closing".to_owned(),
+        },
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Readback: the product's own decoders, normalised to a top-down RGB buffer.
+// ---------------------------------------------------------------------------
+
+/// The eight bit sample the product's own rounding gives a sixteen bit value.
+fn expected8(sample: u16) -> u8 {
+    (((f64::from(sample) * 255.0 + 32_768.0) / 65_535.0).round()).clamp(0.0, 255.0) as u8
+}
+
+/// The eight bit colour one fixture frame reduces to on a preview.
+fn expected_colour(frame: usize, tint: u16) -> [u8; 3] {
+    let colour = frame_colour(frame, tint);
+    [expected8(colour.r), expected8(colour.g), expected8(colour.b)]
+}
+
+/// Read back a preview the product's own PNG encoder wrote: eight bit RGB,
+/// non-interlaced, zlib stored blocks, filter byte zero on every row.
+fn read_png(bytes: &[u8]) -> (usize, usize, Vec<u8>) {
+    assert!(
+        bytes.len() > 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
+        "the file is a PNG"
+    );
+    let mut at = 8;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut idat: Vec<u8> = Vec::new();
+    while at + 8 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[at + 4..at + 8];
+        let body = &bytes[at + 8..at + 8 + len];
+        match kind {
+            b"IHDR" => {
+                width = u32::from_be_bytes(body[0..4].try_into().unwrap()) as usize;
+                height = u32::from_be_bytes(body[4..8].try_into().unwrap()) as usize;
+                assert_eq!(body[8], 8, "the PNG carries eight bit samples");
+                assert_eq!(body[9], 2, "the PNG carries RGB");
+                assert_eq!(body[12], 0, "the PNG is not interlaced");
+            }
+            b"IDAT" => idat.extend_from_slice(body),
+            b"IEND" => break,
+            _ => {}
+        }
+        at += 12 + len;
+    }
+    assert!(width > 0 && height > 0, "the PNG names its size");
+    // The zlib stream: a two byte header, stored deflate blocks, and adler32.
+    assert_eq!(&idat[..2], &[0x78, 0x01], "the PNG zlib header");
+    let mut cursor = 2;
+    let mut raw: Vec<u8> = Vec::with_capacity(height * (1 + width * 3));
+    loop {
+        let last = idat[cursor] & 1 == 1;
+        cursor += 1;
+        let len = u16::from_le_bytes(idat[cursor..cursor + 2].try_into().unwrap()) as usize;
+        cursor += 2;
+        let _nlen = u16::from_le_bytes(idat[cursor..cursor + 2].try_into().unwrap());
+        cursor += 2;
+        raw.extend_from_slice(&idat[cursor..cursor + len]);
+        cursor += len;
+        if last {
+            break;
+        }
+    }
+    let row = 1 + width * 3;
+    assert_eq!(raw.len(), height * row, "the PNG carries every scanline");
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for row_no in 0..height {
+        assert_eq!(raw[row_no * row], 0, "the PNG filter is none");
+        rgb.extend_from_slice(&raw[row_no * row + 1..(row_no + 1) * row]);
+    }
+    (width, height, rgb)
+}
+
+/// Read one preview back into a top-down eight bit RGB buffer, through the
+/// product's own decoders.
+fn readback(path: &Path, format: &str) -> (usize, usize, Vec<u8>) {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("the preview reads: {e}"));
+    match format {
+        "png" => read_png(&bytes),
+        "jpg" | "jpeg" => {
+            let frame = decode_jpeg_bytes(&bytes, 0).expect("the JPEG decodes");
+            (frame.width as usize, frame.height as usize, frame.rgb)
+        }
+        "webp" => {
+            let frame = decode_webp_bytes(&bytes, 0).expect("the WebP decodes");
+            (frame.width as usize, frame.height as usize, frame.rgb)
+        }
+        other => panic!("unknown format {other}"),
+    }
+}
+
+/// The eight bit colour of one image pixel.
+fn sample(rgb: &[u8], width: usize, x: usize, y: usize) -> [u8; 3] {
+    let at = (y * width + x) * 3;
+    [rgb[at], rgb[at + 1], rgb[at + 2]]
+}
+
+/// Assert one image pixel carries an expected colour, within a tolerance.
+fn assert_colour(
+    rgb: &[u8],
+    width: usize,
+    x: usize,
+    y: usize,
+    expected: [u8; 3],
+    tolerance: i32,
+    label: &str,
+) {
+    let got = sample(rgb, width, x, y);
+    for channel in 0..3 {
+        let drift = (i32::from(got[channel]) - i32::from(expected[channel])).abs();
+        assert!(
+            drift <= tolerance,
+            "{label}: channel {channel} is {}, want {} within {tolerance}",
+            got[channel],
+            expected[channel]
+        );
+    }
+}
+
+/// Count the pixels of one band that differ from the plain frame colour.
+fn count_label_pixels(
+    rgb: &[u8],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    cw: usize,
+    ch: usize,
+    expected: [u8; 3],
+    tolerance: i32,
+) -> usize {
+    let mut count = 0usize;
+    for y in y0..y0 + ch {
+        for x in x0..x0 + cw {
+            let colour = sample(rgb, width, x, y);
+            let differs = (0..3).any(|channel| {
+                (i32::from(colour[channel]) - i32::from(expected[channel])).abs() > tolerance
+            });
+            if differs {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Command line helpers.
+// ---------------------------------------------------------------------------
+
+fn command(data: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.args(args).env("DISC_LIBRARY_DATA", data);
+    command.env("XDG_DATA_HOME", data.join("xdg-data"));
+    command.env("XDG_CONFIG_HOME", data.join("xdg-config"));
+    command.env("XDG_CACHE_HOME", data.join("xdg-cache"));
+    command
+}
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn cli_ok(data: &Path, args: &[&str]) -> Value {
+    let output = command(data, args).output().expect("the product binary runs");
+    assert!(
+        output.status.success(),
+        "the command {args:?} succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the command {args:?} answers with JSON: {e}: {text}"))
+}
+
+fn cli_fails(data: &Path, args: &[&str]) -> String {
+    let output = command(data, args).output().expect("the product binary runs");
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    combined(&output)
+}
+
+/// Run one action of the operation through the command line.
+fn preview(data: &Path, request: &Value) -> Value {
+    cli_ok(data, &["--playback-preview-thumbnails", &request.to_string()])
+}
+
+/// Start one action of the operation in the background, so a test can reach
+/// it while it runs.
+fn spawn_preview(data: &Path, request: &Value) -> Child {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command
+        .arg("--playback-preview-thumbnails")
+        .arg(request.to_string())
+        .env("DISC_LIBRARY_DATA", data)
+        .env("XDG_DATA_HOME", data.join("xdg-data"))
+        .env("XDG_CONFIG_HOME", data.join("xdg-config"))
+        .env("XDG_CACHE_HOME", data.join("xdg-cache"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the product binary starts")
+}
+
+/// The base request every preview test shares: a small fixed thumbnail.
+fn base_request(source: &Path, output: &Path) -> Value {
+    json!({
+        "source": source.to_string_lossy(),
+        "output_dir": output.to_string_lossy(),
+        "interval_seconds": INTERVAL_SECONDS,
+        "thumbnail_width": THUMB_W,
+        "thumbnail_height": THUMB_H,
+        "fit": "stretch",
+        "scale_filter": "nearest",
+        "format": "png",
+    })
+}
+
+/// The name of one entry the answer reports.
+fn entry_file(answer: &Value, index: usize) -> String {
+    answer["entries"][index]["file"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the answer names its entries: {answer}"))
+        .to_string()
+}
+
+/// The folder one answer reports.
+fn answer_dir(answer: &Value) -> PathBuf {
+    PathBuf::from(
+        answer["output_dir"]
+            .as_str()
+            .expect("the answer names its output folder"),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The operation itself.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_preview_set_carries_a_thumbnail_for_every_chapter_and_interval() {
+    let scratch = Scratch::new("generate");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let answer = preview(&data, &base_request(&source, &out));
+
+    assert_eq!(answer["operation"], json!("playback_preview_thumbnails"));
+    assert_eq!(answer["action"], json!("generate"));
+    assert_eq!(answer["source"], json!(source.to_string_lossy()));
+    assert_eq!(answer["output_dir"], json!(out.to_string_lossy()));
+    assert_eq!(answer["format"], json!("png"));
+    assert_eq!(answer["interval_ms"], json!(150));
+    assert_eq!(answer["thumbnail_width"], json!(THUMB_W));
+    assert_eq!(answer["thumbnail_height"], json!(THUMB_H));
+    assert_eq!(answer["duration_ms"], json!(500));
+    assert_eq!(answer["chapters"], json!(2));
+    assert_eq!(answer["cancelled"], json!(false));
+    assert!(
+        answer["bytes"].as_u64().expect("bytes is a number") > 0,
+        "the set wrote images"
+    );
+
+    // The two chapters stand on frames zero and six and the interval picks
+    // the frames four and eight, so the set holds four previews.
+    assert_eq!(answer["previews"], json!(4));
+    assert_eq!(answer["chapter_previews"], json!(2));
+    assert_eq!(answer["interval_previews"], json!(2));
+
+    let entries = answer["entries"]
+        .as_array()
+        .expect("the answer carries its entries")
+        .clone();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0]["kind"], json!("chapter"));
+    assert_eq!(entries[0]["timestamp_ms"], json!(0));
+    assert_eq!(entries[0]["chapter"], json!(0));
+    assert_eq!(entries[0]["title"], json!("Opening"));
+    assert_eq!(entries[0]["file"], json!("chapter_000.png"));
+    assert_eq!(entries[1]["kind"], json!("interval"));
+    assert_eq!(entries[1]["timestamp_ms"], json!(166));
+    assert_eq!(entries[1]["chapter"], json!(null));
+    assert_eq!(entries[1]["file"], json!("preview_000000000166.png"));
+    assert_eq!(entries[2]["kind"], json!("chapter"));
+    assert_eq!(entries[2]["timestamp_ms"], json!(250));
+    assert_eq!(entries[2]["chapter"], json!(1));
+    assert_eq!(entries[2]["title"], json!("Closing"));
+    assert_eq!(entries[2]["file"], json!("chapter_001.png"));
+    assert_eq!(entries[3]["kind"], json!("interval"));
+    assert_eq!(entries[3]["timestamp_ms"], json!(333));
+    assert_eq!(entries[3]["file"], json!("preview_000000000333.png"));
+
+    // Every image the answer names is on disk, and the folder holds the index.
+    for entry in &entries {
+        let file = entry["file"].as_str().expect("the entry names its file");
+        assert!(out.join(file).is_file(), "{file} was written");
+    }
+    let index = out.join("preview_index.json");
+    assert!(index.is_file(), "the set carries its index");
+    let index: Value =
+        serde_json::from_slice(&fs::read(&index).expect("the index reads")).expect("the index parses");
+    assert_eq!(index["operation"], json!("playback_preview_thumbnails"));
+    assert_eq!(index["interval_ms"], json!(150));
+    assert_eq!(index["width"], json!(THUMB_W));
+    assert_eq!(index["height"], json!(THUMB_H));
+    assert_eq!(
+        index["previews"].as_array().expect("the index lists previews").len(),
+        4
+    );
+    let fingerprint = index["source_fingerprint"]
+        .as_str()
+        .expect("the index carries the source fingerprint");
+    assert_eq!(fingerprint.len(), 64, "the fingerprint is a sha256 digest");
+    assert!(
+        fingerprint.chars().all(|digit| digit.is_ascii_hexdigit()),
+        "the fingerprint is hexadecimal"
+    );
+    assert!(index["generated_at_ms"].as_u64().expect("a stamp") > 0);
+}
+
+#[test]
+fn the_preview_images_read_back_as_the_frames_they_name() {
+    let scratch = Scratch::new("readback");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let answer = preview(&data, &base_request(&source, &out));
+    assert_eq!(answer["previews"], json!(4));
+
+    // Every preview is the frame it names: the two chapter previews stand on
+    // the chapter frames and the interval previews on the interval frames.
+    for (index, frame) in [0usize, 4, 6, 8].into_iter().enumerate() {
+        let file = entry_file(&answer, index);
+        let image = readback(&out.join(&file), "png");
+        assert_eq!(
+            (image.0, image.1),
+            (THUMB_W, THUMB_H),
+            "the preview for frame {frame} carries its size"
+        );
+        assert_colour(
+            &image.2,
+            image.0,
+            THUMB_W / 2,
+            THUMB_H / 2,
+            expected_colour(frame, 0),
+            0,
+            &format!("the preview for frame {frame}"),
+        );
+        assert_colour(
+            &image.2,
+            image.0,
+            1,
+            1,
+            expected_colour(frame, 0),
+            0,
+            &format!("the corner of the preview for frame {frame}"),
+        );
+    }
+}
+
+#[test]
+fn the_labels_are_drawn_on_the_preview_images() {
+    let scratch = Scratch::new("labels");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+
+    // Without a label the preview is the plain frame.
+    let plain = root.join("plain");
+    let answer = preview(&data, &base_request(&source, &plain));
+    let image = readback(&plain.join(entry_file(&answer, 0)), "png");
+    assert_eq!(
+        count_label_pixels(
+            &image.2,
+            image.0,
+            0,
+            0,
+            THUMB_W,
+            THUMB_H,
+            expected_colour(0, 0),
+            0
+        ),
+        0,
+        "an unlabelled preview is the plain frame"
+    );
+
+    // The timestamp is drawn along the bottom of the preview and the chapter
+    // title along its top, and neither reaches the topmost rows.
+    let labelled = root.join("labelled");
+    let mut request = base_request(&source, &labelled);
+    request["label_timestamp"] = json!(true);
+    request["label_chapter"] = json!(true);
+    let answer = preview(&data, &request);
+    let image = readback(&labelled.join(entry_file(&answer, 0)), "png");
+    assert!(
+        count_label_pixels(
+            &image.2,
+            image.0,
+            0,
+            4,
+            THUMB_W,
+            18,
+            expected_colour(0, 0),
+            0
+        ) > 0,
+        "the preview carries its chapter title"
+    );
+    assert!(
+        count_label_pixels(
+            &image.2,
+            image.0,
+            0,
+            THUMB_H - 16,
+            THUMB_W,
+            16,
+            expected_colour(0, 0),
+            0
+        ) > 0,
+        "the preview carries its timestamp"
+    );
+    assert_eq!(
+        count_label_pixels(
+            &image.2,
+            image.0,
+            0,
+            0,
+            THUMB_W,
+            4,
+            expected_colour(0, 0),
+            0
+        ),
+        0,
+        "the top of the preview stays plain"
+    );
+}
+
+#[test]
+fn every_image_format_writes_a_preview_that_reads_back() {
+    for (request_format, extension) in [("png", "png"), ("jpeg", "jpg"), ("webp", "webp")] {
+        let scratch = Scratch::new(&format!("format-{request_format}"));
+        let root = scratch.path();
+        let data = scratch.data();
+        let source = root.join("source.mov");
+        write_source(&source, &fixture_chapters(), 0);
+        let out = root.join("previews");
+
+        let mut request = base_request(&source, &out);
+        request["format"] = json!(request_format);
+        let answer = preview(&data, &request);
+
+        assert_eq!(answer["format"], json!(extension));
+        assert_eq!(answer["previews"], json!(4));
+        let file = entry_file(&answer, 0);
+        assert!(
+            file.ends_with(&format!(".{extension}")),
+            "the {request_format} preview carries its extension"
+        );
+        let image = readback(&out.join(&file), extension);
+        assert_eq!(
+            (image.0, image.1),
+            (THUMB_W, THUMB_H),
+            "the {request_format} preview carries its size"
+        );
+        // Lossless formats keep every sample exactly; lossy JPEG stays within
+        // its own noise.
+        let tolerance = if request_format == "jpeg" { 4 } else { 0 };
+        assert_colour(
+            &image.2,
+            image.0,
+            THUMB_W / 2,
+            THUMB_H / 2,
+            expected_colour(0, 0),
+            tolerance,
+            &format!("the {request_format} preview"),
+        );
+    }
+}
+
+#[test]
+fn regenerating_rebuilds_only_when_the_source_changed() {
+    let scratch = Scratch::new("regenerate");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    preview(&data, &base_request(&source, &out));
+
+    // The source has not changed, so the set is left alone.
+    let mut request = base_request(&source, &out);
+    request["action"] = json!("regenerate");
+    let answer = preview(&data, &request);
+    assert_eq!(answer["action"], json!("regenerate"));
+    assert_eq!(answer["regenerated"], json!(false));
+    assert_eq!(answer["up_to_date"], json!(true));
+    assert_eq!(answer["reason"], json!("the source has not changed"));
+    assert_eq!(answer["previews"], json!(4));
+
+    // The source changed, so the set is built again and says so.
+    write_source(&source, &fixture_chapters(), 4_000);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["regenerated"], json!(true));
+    assert_eq!(answer["up_to_date"], json!(false));
+    assert_eq!(answer["reason"], json!("the source changed"));
+    assert_eq!(answer["previews"], json!(4));
+
+    // The rebuilt set holds the new frames.
+    let image = readback(&out.join(entry_file(&answer, 0)), "png");
+    assert_colour(
+        &image.2,
+        image.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 4_000),
+        0,
+        "the rebuilt preview",
+    );
+
+    // A forced regeneration rebuilds an unchanged source too.
+    let mut forced = base_request(&source, &out);
+    forced["action"] = json!("regenerate");
+    forced["force"] = json!(true);
+    let answer = preview(&data, &forced);
+    assert_eq!(answer["regenerated"], json!(true));
+    assert_eq!(answer["up_to_date"], json!(false));
+    assert_eq!(answer["reason"], json!("the source changed"));
+}
+
+#[test]
+fn a_cancellation_request_stops_a_running_generation() {
+    let scratch = Scratch::new("cancel");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+    fs::create_dir_all(&out).expect("the preview folder is made");
+
+    // A running generation announces itself, and the cancel action answers
+    // that announcement with a request the generation will find.
+    fs::write(
+        out.join(STATE_FILE),
+        serde_json::to_vec(&json!({
+            "operation": "playback_preview_thumbnails",
+            "state": "running",
+            "pid": std::process::id(),
+        }))
+        .expect("the state is written"),
+    )
+    .expect("the state file is written");
+
+    let mut request = base_request(&source, &out);
+    request["action"] = json!("cancel");
+    let answer = preview(&data, &request);
+    assert_eq!(answer["operation"], json!("playback_preview_thumbnails"));
+    assert_eq!(answer["action"], json!("cancel"));
+    assert_eq!(answer["cancel_requested"], json!(true));
+    assert_eq!(answer["state"], json!("running"));
+    assert!(
+        out.join(CANCEL_FILE).is_file(),
+        "the request reached the folder"
+    );
+
+    // A generation that finds the request stops before it writes an image.
+    let answer = preview(&data, &base_request(&source, &out));
+    assert_eq!(answer["cancelled"], json!(true));
+    assert_eq!(answer["previews"], json!(0));
+    assert_eq!(answer["chapter_previews"], json!(0));
+    assert_eq!(answer["interval_previews"], json!(0));
+    let images = fs::read_dir(&out)
+        .expect("the folder reads")
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".png")
+        })
+        .count();
+    assert_eq!(images, 0, "the stopped generation wrote no image");
+    // The request is cleared once the generation has seen it.
+    assert!(
+        !out.join(CANCEL_FILE).exists(),
+        "the request is cleared after the run"
+    );
+    assert!(
+        !out.join(STATE_FILE).exists(),
+        "the generation clears its announcement"
+    );
+}
+
+#[test]
+fn a_running_generation_stops_when_the_request_reaches_it() {
+    let scratch = Scratch::new("cancel-running");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    // A long source carries many previews, so the generation runs long enough
+    // for the request to reach it.
+    write_frames(&source, &fixture_chapters(), 0, 240);
+    let out = root.join("previews");
+
+    let mut request = base_request(&source, &out);
+    request["interval_seconds"] = json!(0.05);
+    request["thumbnail_width"] = json!(320);
+    request["thumbnail_height"] = json!(240);
+
+    // The generation runs in the background and announces itself.
+    let child = spawn_preview(&data, &request);
+    let state = out.join(STATE_FILE);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !state.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(state.exists(), "the generation announced itself");
+
+    // The request reaches the running generation.
+    fs::write(out.join(CANCEL_FILE), b"{\"operation\":\"playback_preview_thumbnails\"}")
+        .expect("the request is written");
+
+    // The generation stops before it writes every preview.
+    let output = child.wait_with_output().expect("the generation ends");
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let answer: Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    assert_eq!(answer["cancelled"], json!(true));
+    let written = answer["previews"].as_u64().expect("previews is a number");
+    assert!(
+        written < 200,
+        "the generation stopped early, it wrote {written} previews"
+    );
+}
+
+#[test]
+fn cancelling_when_nothing_runs_reports_an_idle_set() {
+    let scratch = Scratch::new("cancel-idle");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let mut request = base_request(&source, &out);
+    request["action"] = json!("cancel");
+    let answer = preview(&data, &request);
+    assert_eq!(answer["cancel_requested"], json!(false));
+    assert_eq!(answer["state"], json!("idle"));
+    assert!(
+        !out.join(CANCEL_FILE).exists(),
+        "an idle set is not asked to stop"
+    );
+}
+
+#[test]
+fn exporting_writes_a_timestamped_sheet_and_its_index() {
+    let scratch = Scratch::new("export");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    preview(&data, &base_request(&source, &out));
+
+    let mut request = base_request(&source, &out);
+    request["action"] = json!("export");
+    request["sheet_rows"] = json!(2);
+    request["sheet_columns"] = json!(2);
+    request["sheet_margin"] = json!(MARGIN);
+    request["sheet_spacing"] = json!(SPACING);
+    request["sheet_cell_width"] = json!(THUMB_W);
+    request["sheet_cell_height"] = json!(THUMB_H);
+    let answer = preview(&data, &request);
+
+    assert_eq!(answer["operation"], json!("playback_preview_thumbnails"));
+    assert_eq!(answer["action"], json!("export"));
+    assert_eq!(answer["sheets"], json!(1));
+    assert_eq!(answer["cells"], json!(4));
+    assert_eq!(answer["rows"], json!(2));
+    assert_eq!(answer["columns"], json!(2));
+    assert_eq!(answer["format"], json!("png"));
+    assert_eq!(answer["sheet_width"], json!(120));
+    assert_eq!(answer["sheet_height"], json!(88));
+    assert!(
+        answer["bytes"].as_u64().expect("bytes is a number") > 0,
+        "the sheet was written"
+    );
+    assert_eq!(
+        answer["files"][0],
+        json!("source_preview_sheet_01.png"),
+        "the sheet is named after the source"
+    );
+
+    // The sheet reads back and every cell holds the preview it names.
+    let sheet = readback(&out.join(answer["files"][0].as_str().unwrap()), "png");
+    assert_eq!((sheet.0, sheet.1), (120, 88));
+    for (slot, frame) in [0usize, 4, 6, 8].into_iter().enumerate() {
+        let column = slot % 2;
+        let row = slot / 2;
+        let x = MARGIN + column * (THUMB_W + SPACING);
+        let y = MARGIN + row * (THUMB_H + SPACING);
+        assert_colour(
+            &sheet.2,
+            sheet.0,
+            x + 2,
+            y + 2,
+            expected_colour(frame, 0),
+            0,
+            &format!("the sheet cell for frame {frame}"),
+        );
+    }
+
+    // The sheet index names every cell and the time it stands for.
+    let index = out.join("preview_sheet_index.json");
+    assert!(index.is_file(), "the sheet carries its index");
+    let index: Value =
+        serde_json::from_slice(&fs::read(&index).expect("the index reads")).expect("the index parses");
+    assert_eq!(index["operation"], json!("playback_preview_thumbnails"));
+    assert_eq!(index["sheet_width"], json!(120));
+    assert_eq!(index["sheet_height"], json!(88));
+    let cells = index["cells"].as_array().expect("the index lists its cells");
+    assert_eq!(cells.len(), 4);
+    assert_eq!(cells[0]["timestamp_ms"], json!(0));
+    assert_eq!(cells[0]["kind"], json!("chapter"));
+    assert_eq!(cells[0]["title"], json!("Opening"));
+    assert_eq!(cells[0]["page"], json!(0));
+    assert_eq!(cells[0]["row"], json!(0));
+    assert_eq!(cells[0]["column"], json!(0));
+    assert_eq!(cells[3]["timestamp_ms"], json!(333));
+    assert_eq!(cells[3]["kind"], json!("interval"));
+    assert_eq!(cells[3]["row"], json!(1));
+    assert_eq!(cells[3]["column"], json!(1));
+
+    // Exporting a set that was never generated is refused.
+    let mut missing = base_request(&source, &root.join("missing"));
+    missing["action"] = json!("export");
+    let error = cli_fails(
+        &data,
+        &["--playback-preview-thumbnails", &missing.to_string()],
+    );
+    assert!(error.contains("no preview set"), "{error}");
+}
+
+#[test]
+fn looking_up_finds_the_preview_and_the_chapter_at_a_time() {
+    let scratch = Scratch::new("lookup");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    preview(&data, &base_request(&source, &out));
+
+    // A time inside the closing chapter finds the closing preview.
+    let mut request = base_request(&source, &out);
+    request["action"] = json!("lookup");
+    request["position_ms"] = json!(300);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["action"], json!("lookup"));
+    assert_eq!(answer["position_ms"], json!(300));
+    assert_eq!(answer["previews"], json!(4));
+    assert_eq!(answer["preview"]["timestamp_ms"], json!(250));
+    assert_eq!(answer["preview"]["kind"], json!("chapter"));
+    assert_eq!(answer["preview"]["chapter"], json!(1));
+    assert_eq!(answer["preview"]["title"], json!("Closing"));
+    assert_eq!(answer["chapter"]["index"], json!(1));
+    assert_eq!(answer["chapter"]["title"], json!("Closing"));
+    assert_eq!(answer["chapter"]["start_ms"], json!(250));
+    assert!(
+        answer["preview"]["path"]
+            .as_str()
+            .expect("the preview names its path")
+            .ends_with("chapter_001.png"),
+        "the preview names the image on disk"
+    );
+
+    // A time between the previews finds the one before it.
+    request["position_ms"] = json!(200);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["preview"]["timestamp_ms"], json!(166));
+    assert_eq!(answer["preview"]["kind"], json!("interval"));
+    assert_eq!(answer["chapter"]["index"], json!(0));
+    assert_eq!(answer["chapter"]["title"], json!("Opening"));
+
+    // A time before the first preview still finds one.
+    request["position_ms"] = json!(0);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["preview"]["timestamp_ms"], json!(0));
+}
+
+#[test]
+fn the_status_action_reports_the_set() {
+    let scratch = Scratch::new("status");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    // A set that was never generated is reported as missing.
+    let mut request = base_request(&source, &out);
+    request["action"] = json!("status");
+    let answer = preview(&data, &request);
+    assert_eq!(answer["exists"], json!(false));
+    assert_eq!(answer["running"], json!(false));
+    assert_eq!(answer["up_to_date"], json!(false));
+    assert_eq!(answer["previews"], json!(0));
+    assert_eq!(answer["chapters"], json!(0));
+
+    preview(&data, &base_request(&source, &out));
+
+    let answer = preview(&data, &request);
+    assert_eq!(answer["exists"], json!(true));
+    assert_eq!(answer["running"], json!(false));
+    assert_eq!(answer["up_to_date"], json!(true));
+    assert_eq!(answer["previews"], json!(4));
+    assert_eq!(answer["chapters"], json!(2));
+    assert!(answer["generated_at_ms"].as_u64().expect("a stamp") > 0);
+    assert_eq!(answer["source_fingerprint"].as_str().map(str::len), Some(64));
+
+    // A source that changed leaves the set out of date.
+    write_source(&source, &fixture_chapters(), 4_000);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["exists"], json!(true));
+    assert_eq!(answer["up_to_date"], json!(false));
+}
+
+#[test]
+fn a_scoped_failure_stays_local() {
+    let scratch = Scratch::new("scoped");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+
+    // A missing source is refused.
+    let error = cli_fails(
+        &data,
+        &[
+            "--playback-preview-thumbnails",
+            &json!({
+                "source": root.join("nowhere.mov").to_string_lossy(),
+                "output_dir": root.join("missing").to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(error.contains("playback_preview_thumbnails"), "{error}");
+    assert!(error.contains("is not a file"), "{error}");
+    assert!(
+        !root.join("missing").exists(),
+        "the refused run wrote no folder"
+    );
+
+    // A source that is not a movie is refused.
+    let broken = root.join("broken.mov");
+    fs::write(&broken, b"this is not a movie").expect("the broken source is written");
+    let error = cli_fails(
+        &data,
+        &[
+            "--playback-preview-thumbnails",
+            &json!({
+                "source": broken.to_string_lossy(),
+                "output_dir": root.join("broken-out").to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(error.contains("playback_preview_thumbnails"), "{error}");
+    assert!(
+        !root.join("broken-out").exists(),
+        "the refused run wrote no folder"
+    );
+
+    // A source without chapters cannot carry chapter previews.
+    let plain = root.join("plain.mov");
+    write_source(&plain, &[], 0);
+    let error = cli_fails(
+        &data,
+        &[
+            "--playback-preview-thumbnails",
+            &json!({
+                "source": plain.to_string_lossy(),
+                "output_dir": root.join("plain-out").to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(error.contains("no chapters"), "{error}");
+    assert!(
+        !root.join("plain-out").exists(),
+        "the refused run wrote no folder"
+    );
+
+    // An unknown action is refused.
+    let error = cli_fails(
+        &data,
+        &[
+            "--playback-preview-thumbnails",
+            &json!({
+                "source": source.to_string_lossy(),
+                "action": "thumbnail",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(error.contains("action"), "{error}");
+
+    // The operation and the source are untouched: a preview set is still
+    // built afterwards.
+    let answer = preview(&data, &base_request(&source, &root.join("fine")));
+    assert_eq!(answer["previews"], json!(4));
+    assert!(answer_dir(&answer).join("chapter_000.png").is_file());
+}
+
+#[test]
+fn the_settings_registry_drives_the_generation() {
+    let scratch = Scratch::new("settings");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+
+    // The saved interval drives the generation when the request leaves it out.
+    let saved = cli_ok(&data, &["--settings-set", "playback_preview_thumbnails.interval_seconds=0.2"]);
+    assert_eq!(saved["key"], json!("playback_preview_thumbnails.interval_seconds"));
+
+    let mut request = base_request(&source, &root.join("saved"));
+    request.as_object_mut().unwrap().remove("interval_seconds");
+    let answer = preview(&data, &request);
+    assert_eq!(answer["interval_ms"], json!(200));
+    // A fifth of a second across the source picks the frames five and ten.
+    assert_eq!(answer["previews"], json!(4));
+    assert_eq!(answer["interval_previews"], json!(2));
+
+    // An explicit request outranks the saved setting.
+    let mut request = base_request(&source, &root.join("override"));
+    request["interval_seconds"] = json!(0.15);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["interval_ms"], json!(150));
+
+    // A saved switch drives the generation too: the timestamp is drawn
+    // without the request naming it.
+    cli_ok(&data, &["--settings-set", "playback_preview_thumbnails.label_timestamp=true"]);
+    let mut request = base_request(&source, &root.join("labelled"));
+    request.as_object_mut().unwrap().remove("interval_seconds");
+    let answer = preview(&data, &request);
+    let image = readback(&answer_dir(&answer).join(entry_file(&answer, 0)), "png");
+    assert!(
+        count_label_pixels(
+            &image.2,
+            image.0,
+            0,
+            THUMB_H - 16,
+            THUMB_W,
+            16,
+            expected_colour(0, 0),
+            0
+        ) > 0,
+        "the saved switch draws the timestamp"
+    );
+}
+
+#[test]
+fn the_worker_count_is_honoured() {
+    let scratch = Scratch::new("workers");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+
+    // One worker renders the whole set on one thread.
+    let mut request = base_request(&source, &root.join("workers-1"));
+    request["workers"] = json!(1);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["previews"], json!(4));
+    assert_eq!(answer["threads"], json!(1), "workers=1 renders on one thread");
+
+    // An explicit count of two is honoured on a multicore host.
+    let cpus = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    let mut request = base_request(&source, &root.join("workers-2"));
+    request["workers"] = json!(2);
+    let answer = preview(&data, &request);
+    assert_eq!(answer["previews"], json!(4));
+    let expected = 2usize.min(cpus) as u64;
+    assert_eq!(answer["threads"], json!(expected));
+
+    // The default spreads the work over the cores the host has.
+    let mut request = base_request(&source, &root.join("workers-auto"));
+    request["workers"] = json!(0);
+    let answer = preview(&data, &request);
+    let threads = answer["threads"].as_u64().expect("threads is a number");
+    assert!(threads >= 1, "the default uses at least one thread");
+    if cpus >= 2 {
+        assert!(
+            threads >= 2,
+            "the default spreads the work over the {cpus} cores of the host"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The served surface.
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port is free");
+    let port = listener.local_addr().expect("the port is reported").port();
+    drop(listener);
+    port
+}
+
+/// The settings file the served product reads; line index 9 opens the door.
+fn seed_settings(data: &Path) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+}
+
+struct Server {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        let port = free_port();
+        seed_settings(data);
+        let mut child = command(data, &["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("server.key"))
+            .expect("the bearer key exists once the server starts");
+        Server { port, key: key.trim().to_string(), child }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Value) {
+        let payload = body.to_string();
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request head is sent");
+        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let status = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = &raw[split + 4..];
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!("the response parses: {e}: {}", String::from_utf8_lossy(body))
+            })
+        };
+        (status, value)
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {method} request returns a result: {value}"))
+            .clone()
+    }
+
+    fn tools_list(&self) -> Value {
+        self.rpc("tools/list", json!({}))
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+    }
+
+    /// The text an MCP call answer carries.
+    fn call_text(&self, name: &str, arguments: Value) -> (String, bool) {
+        let answer = self.call(name, arguments);
+        let is_error = answer["isError"].as_bool().unwrap_or(false);
+        let text = answer["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the answer carries content: {answer}"))
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<String>();
+        (text, is_error)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_served_surface_generates_previews_and_stays_available() {
+    let scratch = Scratch::new("served");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &fixture_chapters(), 0);
+    let out = root.join("previews");
+
+    let server = Server::start(&data);
+
+    // The operation is published with every runtime-configurable field.
+    let tools = server.tools_list();
+    let tool = tools["tools"]
+        .as_array()
+        .expect("the tool list is an array")
+        .iter()
+        .find(|tool| tool["name"] == json!("playback_preview_thumbnails"))
+        .cloned()
+        .expect("the operation is published");
+    let properties = &tool["inputSchema"]["properties"];
+    for field in [
+        "action",
+        "source",
+        "output_dir",
+        "interval_seconds",
+        "chapter_thumbnails",
+        "thumbnail_width",
+        "thumbnail_height",
+        "scale_filter",
+        "fit",
+        "background",
+        "label_timestamp",
+        "label_chapter",
+        "label_px",
+        "label_color",
+        "sheet_rows",
+        "sheet_columns",
+        "sheet_spacing",
+        "sheet_margin",
+        "sheet_cell_width",
+        "sheet_cell_height",
+        "sheet_name_pattern",
+        "format",
+        "index_name",
+        "sheet_index_name",
+        "start_ms",
+        "end_ms",
+        "workers",
+        "force",
+        "position_ms",
+    ] {
+        assert!(properties.get(field).is_some(), "the {field} field is published");
+    }
+    let actions = properties["action"]["enum"]
+        .as_array()
+        .expect("the action carries its choices");
+    for action in ["generate", "regenerate", "cancel", "export", "lookup", "status"] {
+        assert!(
+            actions.iter().any(|choice| choice == action),
+            "the {action} action is published"
+        );
+    }
+
+    // A served generation writes its previews and reads back.
+    let (text, is_error) = server.call_text(
+        "playback_preview_thumbnails",
+        base_request(&source, &out),
+    );
+    assert!(!is_error, "the served generation succeeds: {text}");
+    let result: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    assert_eq!(result["operation"], json!("playback_preview_thumbnails"));
+    assert_eq!(result["previews"], json!(4));
+    let image = readback(&out.join(entry_file(&result, 0)), "png");
+    assert_eq!((image.0, image.1), (THUMB_W, THUMB_H));
+    assert_colour(
+        &image.2,
+        image.0,
+        THUMB_W / 2,
+        THUMB_H / 2,
+        expected_colour(0, 0),
+        0,
+        "the served preview",
+    );
+
+    // A source that is not a movie is a scoped failure.
+    let broken = root.join("broken.mov");
+    fs::write(&broken, b"this is not a movie").expect("the broken source is written");
+    let (text, is_error) = server.call_text(
+        "playback_preview_thumbnails",
+        json!({
+            "source": broken.to_string_lossy(),
+            "output_dir": root.join("broken-out").to_string_lossy(),
+        }),
+    );
+    assert!(is_error, "the served generation fails: {text}");
+    assert!(text.contains("playback_preview_thumbnails"), "{text}");
+
+    // The failure stays local: the server still generates, and the operation
+    // is still published.
+    let (text, is_error) = server.call_text(
+        "playback_preview_thumbnails",
+        base_request(&source, &root.join("again")),
+    );
+    assert!(!is_error, "the served generation still succeeds: {text}");
+    let result: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
+    assert_eq!(result["previews"], json!(4));
+    let tools = server.tools_list();
+    assert!(
+        tools["tools"]
+            .as_array()
+            .expect("the tool list is an array")
+            .iter()
+            .any(|tool| tool["name"] == json!("playback_preview_thumbnails")),
+        "the operation is still published after the failure"
+    );
+}
