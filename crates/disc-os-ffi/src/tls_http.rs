@@ -984,6 +984,20 @@ mod winhttp {
         {
             return Err(failed("The encrypted transport could not be timed"));
         }
+        let mut disabled = DISABLE_COOKIES | DISABLE_REDIRECTS;
+        // SAFETY: the session handle is live and the buffer holds one flag
+        // word of the size it reports.
+        if unsafe {
+            WinHttpSetOption(
+                session.0,
+                OPTION_DISABLE_FEATURE,
+                &mut disabled as *mut u32 as *mut c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+        } == 0
+        {
+            return Err(failed("The encrypted transport could not be restricted"));
+        }
         let host = wide(request.host);
         // SAFETY: the session handle is live, the host is a NUL-terminated
         // wide string, and the port and reserved arguments are constants.
@@ -1013,26 +1027,10 @@ mod winhttp {
         }
         let request_handle = Owned(opened);
 
-        let mut disabled = DISABLE_COOKIES | DISABLE_REDIRECTS;
-        // SAFETY: WINHTTP_OPTION_DISABLE_FEATURE applies to request handles;
-        // the buffer holds one flag word of the size it reports.
-        if unsafe {
-            WinHttpSetOption(
-                request_handle.0,
-                OPTION_DISABLE_FEATURE,
-                &mut disabled as *mut u32 as *mut c_void,
-                std::mem::size_of::<u32>() as u32,
-            )
-        } == 0
-        {
-            return Err(failed("The encrypted transport could not be restricted"));
-        }
-
         let mut headers: Vec<u16> = Vec::new();
         for (name, value) in request.headers {
-            headers.extend(format!("{name}: {value}\r\n").encode_utf16());
+            headers.extend_from_slice(&wide(&format!("{name}: {value}\r\n")));
         }
-        let header_len = headers.len() as u32;
         if !headers.is_empty() {
             headers.push(0);
         }
@@ -1054,7 +1052,7 @@ mod winhttp {
             WinHttpSendRequest(
                 request_handle.0,
                 header_text,
-                header_len,
+                headers.len() as u32,
                 body_text,
                 request.body.len() as u32,
                 request.body.len() as u32,

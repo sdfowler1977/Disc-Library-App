@@ -1106,16 +1106,13 @@ impl App {
             MUTED,
         );
 
-        // Middle row: Capture Studio, Audio Mastering, and Macro Pad dock panes.
+        // Middle row: Capture Studio + Macro Pad dock panes.
         let strip_y = h - 178;
         let ws_y = top + top_h + 8;
         let ws_h = (strip_y - ws_y - 8).max(206);
-        let avail_w = full_w - 2 * gap;
-        let cs_w = (avail_w * 42) / 100;
-        let am_x = left + cs_w + gap;
-        let am_w = (avail_w * 28) / 100;
-        let pad_x = am_x + am_w + gap;
-        let pad_w = full_w - cs_w - am_w - 2 * gap;
+        let cs_w = ((full_w - gap) * 53) / 100;
+        let pad_x = left + cs_w + gap;
+        let pad_w = full_w - cs_w - gap;
 
         let cs_mode = self.capture_studio.mode();
         let cs_sel = self.capture_studio.selected_source_index();
@@ -1232,7 +1229,7 @@ impl App {
             c,
             cs_ix + 202,
             ey,
-            (cs_iw - 202).max(160),
+            (cs_iw - 202).max(220),
             26,
             &[
                 ("cs_transition:cut", "Cut", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
@@ -1308,153 +1305,6 @@ impl App {
             11,
             false,
             MUTED,
-        );
-
-        // Center middle pane: Audio Mastering.
-        let am_fmt_label = if self.audio_mastering.output_format() == "auto" {
-            "AUTO".to_owned()
-        } else {
-            self.audio_mastering.output_format().to_ascii_uppercase()
-        };
-        let am_body = c.dock_pane(
-            am_x,
-            ws_y,
-            am_w,
-            ws_h,
-            "AUDIO MASTERING",
-            &am_fmt_label,
-            CYAN,
-        );
-        let am_ix = am_x + 10;
-        let am_iw = (am_w - 20).max(200);
-        let am_load_w = 56;
-        let am_src_w = (am_iw - am_load_w - 6).max(60);
-        let am_source_buf = self.am_source_buf.clone();
-        self.cap_field(
-            c,
-            am_ix,
-            am_body + 6,
-            am_src_w,
-            24,
-            "capedit:am_source",
-            &am_source_buf,
-            "soundtrack.flac",
-        );
-        self.btn(
-            c,
-            am_ix + am_iw - am_load_w,
-            am_body + 6,
-            am_load_w,
-            24,
-            "am_load",
-            "Load",
-            0,
-        );
-        let cur_arr = self.audio_mastering.arrangement_name();
-        self.seg_row(
-            c,
-            am_ix,
-            am_body + 36,
-            am_iw,
-            24,
-            &[
-                ("am_arrangement:source", "Src", cur_arr == "source"),
-                ("am_arrangement:mono", "Mono", cur_arr == "mono"),
-                ("am_arrangement:stereo", "Ster", cur_arr == "stereo"),
-                ("am_arrangement:surround_five", "5ch", cur_arr == "surround_five"),
-                ("am_arrangement:surround_seven", "7ch", cur_arr == "surround_seven"),
-            ],
-        );
-        let cur_lfr = self.audio_mastering.low_frequency_name();
-        self.seg_row(
-            c,
-            am_ix,
-            am_body + 66,
-            am_iw,
-            24,
-            &[
-                ("am_low_frequency:drop", "Drop", cur_lfr == "drop"),
-                ("am_low_frequency:to_surround", "To surr", cur_lfr == "to_surround"),
-                ("am_low_frequency:to_front", "To front", cur_lfr == "to_front"),
-            ],
-        );
-        let am_target_buf = self.am_target_buf.clone();
-        self.cap_field(
-            c,
-            am_ix,
-            am_body + 96,
-            60,
-            24,
-            "capedit:am_target",
-            &am_target_buf,
-            "-16",
-        );
-        self.btn(c, am_ix + 64, am_body + 96, 40, 24, "am_target_set", "Set", 0);
-        let am_fmt_btn = if self.audio_mastering.output_format() == "auto" {
-            "Auto".to_owned()
-        } else {
-            self.audio_mastering.output_format().to_ascii_uppercase()
-        };
-        self.btn(
-            c,
-            am_ix + 108,
-            am_body + 96,
-            64,
-            24,
-            "am_format",
-            &am_fmt_btn,
-            if self.audio_mastering.output_format() != "auto" {
-                2
-            } else {
-                0
-            },
-        );
-        self.btn(
-            c,
-            am_ix + 176,
-            am_body + 96,
-            (am_iw - 176).max(24),
-            24,
-            "am_export",
-            "Export",
-            0,
-        );
-        let am_bw = ((am_iw - 12) / 3).max(24);
-        self.btn(c, am_ix, am_body + 126, am_bw, 26, "am_measure", "Measure", 0);
-        self.btn(
-            c,
-            am_ix + am_bw + 6,
-            am_body + 126,
-            am_bw,
-            26,
-            "am_master",
-            "Master",
-            2,
-        );
-        self.btn(
-            c,
-            am_ix + (am_bw + 6) * 2,
-            am_body + 126,
-            (am_iw - (am_bw + 6) * 2).max(24),
-            26,
-            "am_save",
-            "Save",
-            0,
-        );
-        let am_status = self
-            .audio_mastering
-            .status_lines()
-            .first()
-            .cloned()
-            .unwrap_or_default();
-        c.txt(
-            am_ix,
-            ws_y + ws_h - 20,
-            am_iw,
-            &am_status,
-            11,
-            false,
-            SOFT,
         );
 
         // Right middle pane: Macro Pad.
@@ -2468,11 +2318,6 @@ impl App {
             Operation::FlushReplayBuffer => "Save replay buffer".to_owned(),
             Operation::ToggleRecording => "Toggle recording".to_owned(),
             Operation::ToggleStreaming => "Toggle streaming".to_owned(),
-            Operation::AddChapterMarker { label } if label.is_empty() => {
-                "Add chapter marker".to_owned()
-            }
-            Operation::AddChapterMarker { label } => format!("Add chapter marker: {label}"),
-            Operation::SplitRecording => "Split recording".to_owned(),
             Operation::RunMacro { name } => format!("Run macro: {name}"),
         }
     }

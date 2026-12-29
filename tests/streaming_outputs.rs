@@ -3,7 +3,8 @@
 //! that runs beside them, the camera the program hands pictures to, the keys
 //! that drive them and the numbers the program reports.
 
-use disc_library::streaming_outputs;
+#[path = "../src/streaming_outputs.rs"]
+mod streaming_outputs;
 
 use std::sync::{Arc, Mutex};
 
@@ -531,19 +532,8 @@ fn the_name_of_a_file_carries_the_day_the_time_and_the_scene() {
     let mut audio = context.clone();
     audio.extension = "WAV".to_string();
     assert!(template.render(&audio).unwrap().ends_with(".wav"));
-    // Every container the product writes is a name it can give a recording.
-    for extension in ["mp4", "mkv", "mov", "flv", "ts", "wav", "flac", "m4a"] {
-        let mut written = context.clone();
-        written.extension = extension.to_string();
-        assert!(
-            template.render(&written).unwrap().ends_with(&format!(".{extension}")),
-            "the product writes {extension} recordings"
-        );
-    }
-    // A container the product never writes is refused, so the name can never
-    // promise a file the program will not produce.
     let mut unsupported = context.clone();
-    unsupported.extension = "avi".to_string();
+    unsupported.extension = "mkv".to_string();
     assert!(template.render(&unsupported).is_err());
     let mut missing_extension = context.clone();
     missing_extension.extension.clear();
@@ -1138,131 +1128,4 @@ fn the_surface_answers_what_it_holds() {
     assert_eq!(telemetry.config().frame_window, 10);
     assert_eq!(telemetry.config().bitrate_window_ms, 500);
     assert_eq!(telemetry.config().disk_reserve_bytes, 1024);
-}
-
-#[test]
-fn the_fan_out_publishes_to_live_destinations_in_parallel_with_deterministic_order() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
-
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mut manager = build_manager(Some(4));
-
-    struct ConcurrentSink {
-        entered: Arc<AtomicUsize>,
-        max_concurrent: Arc<AtomicUsize>,
-        fail_msg: Option<String>,
-        delay_ms: u64,
-    }
-    impl FrameSink for ConcurrentSink {
-        fn submit(&mut self, _frame: &Frame) -> Result<(), String> {
-            let now = self.entered.fetch_add(1, Ordering::SeqCst) + 1;
-            self.max_concurrent.fetch_max(now, Ordering::SeqCst);
-            let deadline = Instant::now() + Duration::from_millis(self.delay_ms);
-            while Instant::now() < deadline {
-                if self.max_concurrent.load(Ordering::SeqCst) >= 2 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            self.entered.fetch_sub(1, Ordering::SeqCst);
-            if let Some(msg) = &self.fail_msg {
-                Err(msg.clone())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    let entered = Arc::new(AtomicUsize::new(0));
-    let max_concurrent = Arc::new(AtomicUsize::new(0));
-    for (id, fail_msg, delay_ms) in [
-        ("dest-0", Some("refused-0".to_string()), 80),
-        ("dest-1", None, 80),
-        ("dest-2", Some("refused-2".to_string()), 10),
-        ("dest-3", None, 10),
-    ] {
-        manager
-            .add_target(
-                target(id, 3000),
-                Box::new(ConcurrentSink {
-                    entered: Arc::clone(&entered),
-                    max_concurrent: Arc::clone(&max_concurrent),
-                    fail_msg,
-                    delay_ms,
-                }),
-            )
-            .unwrap();
-        manager.start(id).unwrap();
-        manager.connected(id).unwrap();
-    }
-
-    let picture = frame(1, 64, 48, PixelFormat::I420);
-    let report = manager.publish(&picture);
-    assert_eq!(report.delivered, 2);
-    // Refusals must be assembled in deterministic destination slot order even
-    // though dest-2 finishes faster than dest-0.
-    assert_eq!(
-        report.refused,
-        vec![
-            ("dest-0".to_string(), "refused-0".to_string()),
-            ("dest-2".to_string(), "refused-2".to_string()),
-        ]
-    );
-    if cores >= 2 {
-        assert!(
-            max_concurrent.load(Ordering::SeqCst) >= 2,
-            "multicore host ({cores} cores) must dispatch independent fan-out sinks concurrently"
-        );
-    }
-}
-
-#[test]
-fn persisted_state_never_serializes_plaintext_stream_key_and_rejects_raw_key_input() {
-    use streaming_outputs::{OperationState, TargetRecord};
-
-    let mut state = OperationState::default();
-    let secret = "sk_unit_secret_991188";
-    state.targets.push(TargetRecord {
-        id: "t1".into(),
-        name: "Primary".into(),
-        protocol: StreamProtocol::Rtmps,
-        url: "rtmps://127.0.0.1:1935/live".into(),
-        stream_key: secret.into(),
-        has_stream_key: true,
-        enabled: true,
-        bitrate_kbps: 4500,
-        width: 1920,
-        height: 1080,
-        frame_rate: 60,
-        codec: "h264".into(),
-        keyframe_interval_seconds: 2,
-        audio_tracks: 2,
-        state: ConnectionState::Disconnected,
-        frames_sent: 0,
-        bytes_sent: 0,
-        wire_bytes: 0,
-        reconnect_attempts: 0,
-        reconnect_at_ms: 0,
-        last_error: String::new(),
-    });
-    let persisted = state.to_text();
-    assert!(
-        !persisted.contains(secret),
-        "OperationState::to_text must never contain plaintext stream_key: {persisted}"
-    );
-    assert!(persisted.contains("\"has_stream_key\":true"));
-    assert!(persisted.contains("\"stream_key_ref\":\"secret:streaming_outputs/t1\""));
-    let roundtrip = OperationState::from_text(&persisted).unwrap();
-    assert!(roundtrip.targets[0].has_stream_key);
-    assert!(roundtrip.targets[0].stream_key.is_empty());
-
-    // Raw stream_key in settings document must be rejected.
-    let raw_injection = r#"{"targets":[{"id":"t1","name":"Primary","url":"rtmps://127.0.0.1:1935/live","stream_key":"sk_leaked"}]}"#;
-    assert!(OperationState::from_text(raw_injection).is_err());
-
-    // Defense-in-depth sanitizer removes any legacy stream_key field.
-    let sanitized = streaming_outputs::sanitize_state_text(raw_injection);
-    assert!(!sanitized.contains("sk_leaked"));
-    assert!(sanitized.contains("\"has_stream_key\":true"));
 }

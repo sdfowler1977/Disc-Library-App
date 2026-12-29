@@ -46,8 +46,6 @@ pub enum SourceKind {
     Srt,
     /// A live network stream URL (HLS, MPEG-DASH, RTSP, or MPEG-TS).
     NetworkStream,
-    /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
-    WhepStream,
 }
 
 impl SourceKind {
@@ -63,7 +61,6 @@ impl SourceKind {
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
             SourceKind::NetworkStream => "network_stream",
-            SourceKind::WhepStream => "whep_stream",
         }
     }
 
@@ -78,7 +75,6 @@ impl SourceKind {
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
             "network_stream" => SourceKind::NetworkStream,
-            "whep_stream" => SourceKind::WhepStream,
             _ => return None,
         })
     }
@@ -122,13 +118,6 @@ pub fn list_sources() -> Vec<SourceInfo> {
             id: format!("sdi:{}", sdi.vendor),
             kind: SourceKind::Sdi,
             name: format!("{} {}", sdi.vendor, sdi.model),
-        });
-    }
-    for (endpoint, resource) in super::whep::established_sessions() {
-        out.push(SourceInfo {
-            id: format!("whep:{endpoint}/{resource}"),
-            kind: SourceKind::WhepStream,
-            name: format!("WHEP {resource}"),
         });
     }
     out
@@ -403,32 +392,6 @@ impl SourceRegistry {
         Ok(())
     }
 
-    /// Register a scene source fed by a local WHIP ingest session or named WHEP viewer.
-    pub fn register_whep(
-        &mut self,
-        id: &str,
-        endpoint_name: &str,
-        resource: &str,
-        stop: Arc<AtomicBool>,
-    ) -> R<()> {
-        let source = super::whep::WhepFrameSource::connect(endpoint_name, resource, stop)?;
-        self.register(id, Box::new(source));
-        Ok(())
-    }
-
-    /// Register a scene source subscribed directly to a remote WHEP (`draft-ietf-wish-whep`) URL.
-    pub fn register_whep_url(
-        &mut self,
-        id: &str,
-        url: &str,
-        token: Option<&str>,
-        stop: Arc<AtomicBool>,
-    ) -> R<()> {
-        let source = super::whep::WhepFrameSource::connect_url(url, token, stop)?;
-        self.register(id, Box::new(source));
-        Ok(())
-    }
-
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
         match self.sources.get_mut(id) {
             Some(source) => Some(&mut **source),
@@ -467,7 +430,6 @@ mod tests {
             SourceKind::Color,
             SourceKind::Srt,
             SourceKind::NetworkStream,
-            SourceKind::WhepStream,
         ] {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));
         }

@@ -6,11 +6,6 @@
 //! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
 //! syntax are rejected instead of being approximated.
 
-pub mod dec;
-mod dsp;
-mod syntax;
-mod tables;
-
 use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,
     SEQUENCE_PARAMETER_SET, VIDEO_PARAMETER_SET,
@@ -944,13 +939,33 @@ fn decode_nals(
 
 /// Decode hvcC-framed samples containing one supported HEVC picture each.
 ///
-/// The returned picture bytes are packed RGB24 in display order. Supports both
-/// the legacy 8x8 PCM IDR subset and full HEVC Main Profile 8-bit 4:2:0 streams.
+/// The returned picture bytes are packed RGB24 in sample order. The decoder
+/// reports unsupported coding tools as errors; it never substitutes a blank
+/// image or reuses a previous picture.
 pub fn decode_hvcc_samples(
     configuration: &[u8],
     samples: &[Vec<u8>],
 ) -> R<(usize, usize, Vec<Vec<u8>>)> {
     let config = parse_hvcc(configuration)?;
+    if config.profile_tier_level.profile_idc != 1 || config.temporal_layers != 1 {
+        return Err("HEVC PCM decoding supports the single-layer Main profile only".into());
+    }
+    let mut parameter_sets = Vec::new();
+    for array in &config.arrays {
+        if !matches!(
+            array.unit_type,
+            VIDEO_PARAMETER_SET | SEQUENCE_PARAMETER_SET | PICTURE_PARAMETER_SET
+        ) {
+            continue;
+        }
+        for nal in &array.units {
+            let header = parse_nal_header(nal)?;
+            if header.unit_type != array.unit_type {
+                return Err("HEVC hvcC parameter-set array has a mismatched NAL type".into());
+            }
+            parameter_sets.push(nal.as_slice());
+        }
+    }
     if samples.is_empty() {
         return Err("HEVC input contains no samples".into());
     }
@@ -958,50 +973,7 @@ pub fn decode_hvcc_samples(
         .iter()
         .map(|sample| parse_length_prefixed(sample, usize::from(config.nal_length_size)))
         .collect::<R<Vec<_>>>()?;
-
-    if config.profile_tier_level.profile_idc == 1 && config.temporal_layers == 1 {
-        let mut parameter_sets = Vec::new();
-        for array in &config.arrays {
-            if !matches!(
-                array.unit_type,
-                VIDEO_PARAMETER_SET | SEQUENCE_PARAMETER_SET | PICTURE_PARAMETER_SET
-            ) {
-                continue;
-            }
-            for nal in &array.units {
-                let header = parse_nal_header(nal)?;
-                if header.unit_type != array.unit_type {
-                    return Err("HEVC hvcC parameter-set array has a mismatched NAL type".into());
-                }
-                parameter_sets.push(nal.as_slice());
-            }
-        }
-        let sps_is_legacy_pcm = parameter_sets
-            .iter()
-            .copied()
-            .find(|nal| {
-                parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
-            })
-            .is_some_and(|sps| parse_sequence(sps).is_ok());
-        if sps_is_legacy_pcm {
-            return decode_nals(&parameter_sets, &access_units);
-        }
-    }
-
-    let (width, height, yuv_frames) = decode_hvcc_samples_yuv420p(configuration, samples)?;
-    let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
-    for frame in &yuv_frames {
-        rgb_frames.push(yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
-    }
-    Ok((width, height, rgb_frames))
-}
-
-/// Decode hvcC-framed samples into native 8-bit YUV420p pictures in display order.
-pub fn decode_hvcc_samples_yuv420p(
-    configuration: &[u8],
-    samples: &[Vec<u8>],
-) -> R<(usize, usize, Vec<dec::DecodedHevcFrame>)> {
-    dec::decode_hvcc_samples_yuv420p(configuration, samples)
+    decode_nals(&parameter_sets, &access_units)
 }
 
 fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec<Vec<u8>>)> {
@@ -1018,39 +990,22 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
             })
         })
         .collect();
-    let sps_is_legacy_pcm = parameter_sets
+    let mut access_units = Vec::new();
+    for nal in &nals {
+        if parse_nal_header(nal)?.unit_type <= 31 {
+            access_units.push(vec![*nal]);
+        }
+    }
+    let sps = parameter_sets
         .iter()
         .copied()
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| parse_sequence(sps).is_ok());
-
-    if sps_is_legacy_pcm {
-        let mut access_units = Vec::new();
-        for nal in &nals {
-            if parse_nal_header(nal)?.unit_type <= 31 {
-                access_units.push(vec![*nal]);
-            }
-        }
-        let sps = parameter_sets
-            .iter()
-            .copied()
-            .find(|nal| {
-                parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
-            })
-            .ok_or_else(|| "HEVC elementary stream carries no sequence parameter set".to_string())?;
-        let frame_rate = parse_sequence(sps)?.frame_rate;
-        let (width, height, pictures) = decode_nals(&parameter_sets, &access_units)?;
-        return Ok((width, height, frame_rate, pictures));
-    }
-
-    let (width, height, frame_rate, yuv_frames) = dec::decode_annexb_yuv420p(data)?;
-    let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
-    for frame in &yuv_frames {
-        rgb_frames.push(yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
-    }
-    Ok((width, height, frame_rate, rgb_frames))
+        .ok_or_else(|| "HEVC elementary stream carries no sequence parameter set".to_string())?;
+    let frame_rate = parse_sequence(sps)?.frame_rate;
+    let (width, height, pictures) = decode_nals(&parameter_sets, &access_units)?;
+    Ok((width, height, frame_rate, pictures))
 }
 
 /// Decode Annex B HEVC PCM pictures and return the frame rate signalled by VUI.

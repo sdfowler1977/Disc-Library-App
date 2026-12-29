@@ -132,8 +132,8 @@ impl Deinterlacer {
 
     /// Adaptive progressive-aware deinterlacing for mixed interlaced/progressive
     /// streams (e.g. DVDs with 29.97i scenes and 23.976p soft-telecined credits).
-    /// Frames flagged `progressive == true` pass through bit-exact untouched
-    /// without bob stacking while interlaced frames run full BWDIF deinterlacing.
+    /// Frames flagged `progressive == true` pass through bit-exact untouched in
+    /// frame-rate mode while interlaced frames run full BWDIF deinterlacing.
     pub fn push_adaptive(
         &mut self,
         y: Vec<u8>,
@@ -156,7 +156,7 @@ impl Deinterlacer {
         // The picture that was held is now the earlier one, and the picture
         // that was just given is the later one.
         let previous = self.previous.replace(current)?;
-        if previous.progressive {
+        if previous.progressive && matches!(self.output_mode, OutputMode::FrameRate) {
             return Some(Deinterlaced {
                 y: previous.y,
                 cb: previous.cb,
@@ -177,7 +177,7 @@ impl Deinterlacer {
     /// stream would be dropped.
     pub fn flush(&mut self) -> Option<Deinterlaced> {
         let held = self.previous.take()?;
-        if held.progressive {
+        if held.progressive && matches!(self.output_mode, OutputMode::FrameRate) {
             return Some(Deinterlaced {
                 y: held.y,
                 cb: held.cb,
@@ -699,27 +699,5 @@ mod tests {
         // Final held progressive frame passes untouched on flush.
         let out_last = deint.flush().expect("flush");
         assert_eq!(out_last.y, frame_a);
-    }
-
-    #[test]
-    fn bob_mode_passes_progressive_frames_untouched_without_stacking() {
-        let mut frame = vec![0u8; 4 * 4];
-        for line in 0..4 {
-            for col in 0..4 {
-                frame[line * 4 + col] = (line * 40 + col * 10 + 20) as u8;
-            }
-        }
-        let mut deint = Deinterlacer::new(Parity::Auto).with_output_mode(OutputMode::Bob);
-        assert!(deint
-            .push_adaptive(frame.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
-            .is_none());
-        let first = deint
-            .push_adaptive(frame.clone(), vec![128; 4], vec![128; 4], 4, 4, true, true)
-            .expect("first progressive frame emitted");
-        assert_eq!((first.width, first.height), (4, 4));
-        assert_eq!(first.y, frame);
-        let flushed = deint.flush().expect("flushed progressive frame");
-        assert_eq!((flushed.width, flushed.height), (4, 4));
-        assert_eq!(flushed.y, frame);
     }
 }

@@ -1251,24 +1251,20 @@ impl CurveTable {
     /// table carries nothing about what lies beyond its ends.
     pub fn map(&self, value: [f64; 3]) -> [f64; 3] {
         let last = self.size.saturating_sub(1);
+        let place = (value[0].max(0.0) * last as f64).clamp(0.0, last as f64);
+        let whole = place.floor();
+        let index = (whole as usize).min(last);
+        let next = (index + 1).min(last);
+        let between = place - whole;
+        let low = self
+            .samples
+            .get(index)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let high = self.samples.get(next).copied().unwrap_or(low);
         let mut out = [0.0; 3];
         for channel in 0..3 {
-            let place = (value[channel].max(0.0) * last as f64).clamp(0.0, last as f64);
-            let whole = place.floor();
-            let index = (whole as usize).min(last);
-            let next = (index + 1).min(last);
-            let between = place - whole;
-            let low = self
-                .samples
-                .get(index)
-                .map(|sample| sample[channel])
-                .unwrap_or(0.0);
-            let high = self
-                .samples
-                .get(next)
-                .map(|sample| sample[channel])
-                .unwrap_or(low);
-            out[channel] = low + (high - low) * between;
+            out[channel] = low[channel] + (high[channel] - low[channel]) * between;
         }
         out
     }
@@ -1558,7 +1554,7 @@ impl CubeLut {
         let mut base = [0usize; 3];
         let mut fraction = [0.0; 3];
         for index in 0..3 {
-            let place = (position[index].clamp(0.0, 1.0) * step).clamp(0.0, step);
+            let place = (position[index] * step).max(0.0);
             let whole = place.floor();
             base[index] = (whole as usize).min(size - 1);
             fraction[index] = place - whole;
@@ -1575,11 +1571,11 @@ impl CubeLut {
         order.sort_by(|a, b| fraction[*b].total_cmp(&fraction[*a]));
         let (first, second, third) = (order[0], order[1], order[2]);
         let mut stepped_one = base;
-        stepped_one[first] = (stepped_one[first] + 1).min(size - 1);
+        stepped_one[first] += 1;
         let mut stepped_two = stepped_one;
-        stepped_two[second] = (stepped_two[second] + 1).min(size - 1);
+        stepped_two[second] += 1;
         let mut stepped_three = stepped_two;
-        stepped_three[third] = (stepped_three[third] + 1).min(size - 1);
+        stepped_three[third] += 1;
 
         let weights = [
             (base, 1.0 - fraction[first]),

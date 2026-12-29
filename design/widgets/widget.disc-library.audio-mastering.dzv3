@@ -169,7 +169,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:eda6b4fe1504dfc09fa01c022ddb90fe5d3700074634e283d858ca86dce7a41b",
+  "content_digest": "sha256:dac08f18fb2fac434aec58de7035d78e7d52b7256829c78a69fdb7997466fdbd",
   "data_contracts": [
     "disc-library.loudness"
   ],
@@ -722,120 +722,6 @@
         },
         "slot": "actions",
         "stable_id": "2e4316d5-5e90-44c5-a2f8-8909d7aebf86",
-        "type": "component.v3.control.button",
-        "widget_class": "button"
-      },
-      {
-        "children": [],
-        "id": "widget.disc-library.audio-mastering.actions.load_media",
-        "layout": {
-          "container_queries": "required",
-          "minimum_height_dip": 34,
-          "minimum_width_dip": 120,
-          "order": 9,
-          "overflow": "clip",
-          "placement": "fill",
-          "slot": "actions",
-          "translation_expansion_percent": 100
-        },
-        "properties": {
-          "anchor": "fill",
-          "command": "load_media",
-          "icon": "controls",
-          "label": "Load Soundtrack",
-          "parameters": [
-            "path"
-          ]
-        },
-        "semantics": {
-          "chart_or_scene_alternative": "not_applicable",
-          "description": "Loads a soundtrack file and replaces the held program.",
-          "focusable": true,
-          "keyboard_operation": "complete",
-          "name": "Load Soundtrack",
-          "non_drag_alternative": "required",
-          "protected": false,
-          "role": "button",
-          "status_announcements": "required"
-        },
-        "slot": "actions",
-        "stable_id": "b6d3b38b-cf21-4ae2-94fa-75c6962db205",
-        "type": "component.v3.control.button",
-        "widget_class": "button"
-      },
-      {
-        "children": [],
-        "id": "widget.disc-library.audio-mastering.actions.save_mastered",
-        "layout": {
-          "container_queries": "required",
-          "minimum_height_dip": 34,
-          "minimum_width_dip": 120,
-          "order": 10,
-          "overflow": "clip",
-          "placement": "fill",
-          "slot": "actions",
-          "translation_expansion_percent": 100
-        },
-        "properties": {
-          "anchor": "fill",
-          "command": "save_mastered",
-          "icon": "controls",
-          "label": "Save Mastered",
-          "parameters": [
-            "path"
-          ]
-        },
-        "semantics": {
-          "chart_or_scene_alternative": "not_applicable",
-          "description": "Writes the mastered soundtrack to a file.",
-          "focusable": true,
-          "keyboard_operation": "complete",
-          "name": "Save Mastered",
-          "non_drag_alternative": "required",
-          "protected": false,
-          "role": "button",
-          "status_announcements": "required"
-        },
-        "slot": "actions",
-        "stable_id": "5e8f1917-ec5c-4644-8d11-443aaf5d7685",
-        "type": "component.v3.control.button",
-        "widget_class": "button"
-      },
-      {
-        "children": [],
-        "id": "widget.disc-library.audio-mastering.actions.output_format",
-        "layout": {
-          "container_queries": "required",
-          "minimum_height_dip": 34,
-          "minimum_width_dip": 120,
-          "order": 11,
-          "overflow": "clip",
-          "placement": "fill",
-          "slot": "actions",
-          "translation_expansion_percent": 100
-        },
-        "properties": {
-          "anchor": "fill",
-          "command": "output_format",
-          "icon": "controls",
-          "label": "Output Format",
-          "parameters": [
-            "format"
-          ]
-        },
-        "semantics": {
-          "chart_or_scene_alternative": "not_applicable",
-          "description": "Selects the container or codec the mastered file is written with.",
-          "focusable": true,
-          "keyboard_operation": "complete",
-          "name": "Output Format",
-          "non_drag_alternative": "required",
-          "protected": false,
-          "role": "button",
-          "status_announcements": "required"
-        },
-        "slot": "actions",
-        "stable_id": "0c487ad8-dc66-43c8-a444-45fa7cef2419",
         "type": "component.v3.control.button",
         "widget_class": "button"
       }
