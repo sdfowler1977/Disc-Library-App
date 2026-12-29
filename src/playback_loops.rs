@@ -669,7 +669,10 @@ struct ClipStage {
 
 impl ClipStage {
     fn new(target: &Path) -> R<Self> {
-        let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+        use std::{collections::hash_map::RandomState, hash::BuildHasher};
+        // The randomized name avoids contention. Exclusive directory creation
+        // below is what guarantees ownership, even on a name collision.
+        let nonce = RandomState::new().hash_one(target);
         let dir = target.with_file_name(format!(".loop-{nonce:016x}"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
