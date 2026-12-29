@@ -236,7 +236,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
             | "scene_collections" | "settings_get" | "settings_set"
             | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
-            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
+            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "preview_viewport" | "autopilot" | "watch_state"
@@ -942,7 +942,7 @@ pub fn cli(a: &[String]) -> R<String> {
  }
  "--hevc-av1-inspect"=>crate::engine_cli::hevc_av1_inspect(&a[2..]),
  "--radio-capture"=>crate::stream_ingest::cli_radio_capture(&a),
- "--radio-catalog"=>crate::stream_ingest::cli_radio_catalog(&a),
+ "--radio-catalog"=>{crate::engine_cli::sync_memory_budget_settings()?; crate::stream_ingest::cli_radio_catalog(&a)},
  "--radio-wishlist"=>crate::stream_ingest::cli_radio_wishlist(&a),
  "--podcast"=>crate::stream_ingest::cli_podcast(&a),
  "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),

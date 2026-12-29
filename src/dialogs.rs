@@ -1511,7 +1511,15 @@ impl App {
             return;
         }
         if self.page == Page::Library && self.lib.stream_view && !self.lib.field.is_empty() {
+            let edited_timeout = self.lib.field == "radio-timeout";
             let target = match self.lib.field.as_str() {
+                "radio-source" => Some(&mut self.lib.radio.source),
+                "radio-query" => Some(&mut self.lib.radio.query),
+                "radio-delay" => Some(&mut self.lib.radio.delay),
+                "radio-duration" => Some(&mut self.lib.radio.duration),
+                "radio-repeat" => Some(&mut self.lib.radio.repeat),
+                "radio-timeout" => Some(&mut self.lib.radio.timeout_ms),
+                "radio-folder" => Some(&mut self.lib.radio.folder),
                 "stream-url" => Some(&mut self.lib.stream_url),
                 "stream-title" => Some(&mut self.lib.stream_title),
                 "stream-out" => Some(&mut self.lib.stream_out),
@@ -1532,6 +1540,9 @@ impl App {
                     _ => {
                         buf.push_str(s);
                     }
+                }
+                if edited_timeout {
+                    self.lib.radio.timeout_edited = true;
                 }
             }
             return;
