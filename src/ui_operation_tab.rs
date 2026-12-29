@@ -2289,6 +2289,123 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     if let Some(fps) = response["fps"].as_str() {
         push_wrapped(&mut lines, format!("Frame rate {fps}"));
     }
+    if let Some(codec) = response["codec"].as_str() {
+        let mut line = format!("Codec {codec}");
+        if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+            line.push_str(&format!("  ·  {kbps} kbps"));
+        }
+        if response["alpha_preserved"].as_bool() == Some(true) {
+            line.push_str("  ·  alpha preserved");
+        }
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(workers) = response["workers"].as_u64() {
+        let mode = response["resource_mode"].as_str().unwrap_or("standard");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Workers {workers}  ·  {mode} mode{}",
+                if response["yolo"].as_bool() == Some(true) {
+                    " (YOLO)"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
+/// Turn a DDS texture sequence result into the lines the operations page
+/// shows.
+fn format_dds_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let compression = response["compression"].as_str().unwrap_or("uncompressed_rgba");
+    let header = response["header"].as_str().unwrap_or("classic");
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    if response["action"].as_str() == Some("status") {
+        let mipmaps = if response["mipmaps"].as_bool().unwrap_or(false) {
+            "mipmaps on"
+        } else {
+            "mipmaps off"
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "DDS texture sequence ready  ·  {compression}  ·  {header} header  ·  {alpha} alpha  ·  {mipmaps}"
+            ),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Names {prefix}{:01$}.dds  ·  first number {}  ·  {digits} digits",
+                    response["start_number"].as_u64().unwrap_or(0),
+                    digits as usize
+                ),
+            );
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let mip_levels = response["mip_levels"].as_u64().unwrap_or(1);
+    let verb = if response["action"].as_str() == Some("import") {
+        "read"
+    } else {
+        "written"
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} {verb}  ·  {width} × {height}  ·  {compression}  ·  {header} header  ·  {mip_levels} mip level{}",
+            if frames == 1 { "" } else { "s" },
+            if mip_levels == 1 { "" } else { "s" }
+        ),
+    );
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(codec) = response["codec"].as_str() {
+        let mut line = format!("Codec {codec}");
+        if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+            line.push_str(&format!("  ·  {kbps} kbps"));
+        }
+        if response["alpha_preserved"].as_bool() == Some(true) {
+            line.push_str("  ·  alpha preserved");
+        }
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(workers) = response["workers"].as_u64() {
+        let mode = response["resource_mode"].as_str().unwrap_or("standard");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Workers {workers}  ·  {mode} mode{}",
+                if response["yolo"].as_bool() == Some(true) {
+                    " (YOLO)"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
     if let Some(first) = response["first_file"].as_str() {
         let last = response["last_file"].as_str().unwrap_or(first);
         if first == last {
@@ -10268,6 +10385,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "dds_sequence" {
+            let lines = format_dds_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "pcx_sequence" {
             let lines = format_pcx_sequence_lines(resp);
             if !lines.is_empty() {
@@ -12748,6 +12871,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "dds_sequence" {
+            if let Ok(allowed) = crate::dds_sequence::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -12905,6 +13036,7 @@ impl OperationPanel {
                 | "bmp_sequence"
                 | "psd_sequence"
                 | "farbfeld_sequence"
+                | "dds_sequence"
                 | "contact_sheet"
                 | "playback_preview_thumbnails"
                 | "target_quality_encoding"
@@ -14787,6 +14919,8 @@ impl App {
             } else if value == "psd_sequence" {
                 "export"
             } else if value == "farbfeld_sequence" {
+                "export"
+            } else if value == "dds_sequence" {
                 "export"
             } else if value == "legacy_intake" {
                 "probe"
@@ -17129,6 +17263,8 @@ impl App {
                             format_psd_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "farbfeld_sequence" {
                             format_farbfeld_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "dds_sequence" {
+                            format_dds_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
                         } else {
@@ -17959,6 +18095,8 @@ impl App {
                 ("farbfeld_sequence", "export") => "Export frames",
                 ("farbfeld_sequence", "export_timeline") => "Export timeline",
                 ("farbfeld_sequence", "import") => "Import pictures",
+                ("dds_sequence", "export") => "Export textures",
+                ("dds_sequence", "import") => "Import textures",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -22844,6 +22982,7 @@ mod operation_tests {
     #[test]
     fn preview_exact_stepping_at_high_fps_and_runtime_configurable_cache_and_radio_settings() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("preview-high-fps-cache");
         let prev_budget = crate::memory_budget::shared_config();
         crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
@@ -24038,6 +24177,7 @@ mod operation_tests {
     #[test]
     fn memory_budget_and_network_delivery_ui_layout_and_readable_results() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let data = crate::overrides::TestDataDir::new("budget-delivery-ui");
         let saved = crate::memory_budget::shared_config();
         struct Restore(crate::memory_budget::BudgetConfig);
@@ -24530,6 +24670,7 @@ mod operation_tests {
     #[test]
     fn yolo_mode_segmented_controls_and_readable_results_across_operations_and_settings_ui() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         crate::overrides::clear_cli_overrides();
         let data = crate::overrides::TestDataDir::new("yolo-ui-segmented");
         let saved = crate::memory_budget::shared_config();
@@ -24695,6 +24836,7 @@ mod operation_tests {
     #[test]
     fn operations_gui_displays_error_on_invalid_memory_budget_numeric_input() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         crate::overrides::clear_cli_overrides();
         let _data = crate::overrides::TestDataDir::new("yolo-ui-invalid-numeric");
         let saved = crate::memory_budget::shared_config();
@@ -35613,5 +35755,218 @@ mod operation_tests {
         assert_eq!(cap_out["frames"], serde_json::json!(8));
         assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
         assert!(output_path.is_file());
+    }
+    #[test]
+    fn dds_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_textures() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dds-sequence-gui");
+        let source = data.path.join("dds-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in 0..3u16 {
+                let mut sample = Vec::with_capacity(8 * 4 * 8);
+                for pixel in 0..32usize {
+                    let (r, g, b) = if (pixel + frame as usize) % 2 == 0 {
+                        (65_535u16, 0u16, 0u16)
+                    } else {
+                        (0u16, 0u16, 65_535)
+                    };
+                    sample.extend_from_slice(&65_535u16.to_be_bytes());
+                    sample.extend_from_slice(&r.to_be_bytes());
+                    sample.extend_from_slice(&g.to_be_bytes());
+                    sample.extend_from_slice(&b.to_be_bytes());
+                }
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        // A saved compression that differs from the one the panel chooses must
+        // not overrule the choice the panel makes.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"dds_sequence.compression":"bc2"}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dds_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the texture sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the texture sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:header:dx10"),
+            "the texture sequence panel exposes the header"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:folder"),
+            "the export action does not offer the folder of the import"
+        );
+
+        // The import reads a folder of textures and asks for no source movie.
+        app.action("op:action:import").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:folder"),
+            "the import action offers the folder of textures"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the import action offers no source movie"
+        );
+
+        // The status action asks for no path at all, and still carries the
+        // shape of the sequence it would report on.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the status action offers no source"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:folder"),
+            "the status action offers no folder"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:mipmaps"),
+            "the status action still offers the shape of the sequence"
+        );
+
+        // Back to the export, and run it on the uncompressed master.
+        app.action("op:action:export").unwrap();
+        let output = data.path.join("gui-textures");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        // Walk the compression cycle button until it selects bc1.
+        let mut compression = String::new();
+        for _ in 0..16 {
+            app.draw(&mut canvas);
+            compression = app
+                .hits
+                .iter()
+                .find_map(|h| h.action.strip_prefix("op:choice:compression:").map(str::to_owned))
+                .expect("the texture sequence panel exposes the compression");
+            app.action(&format!("op:choice:compression:{compression}")).unwrap();
+            if compression == "bc1" {
+                break;
+            }
+        }
+        assert_eq!(compression, "bc1", "the compression button walks the choices");
+        app.action("op:choice:header:dx10").unwrap();
+
+        // Switch to page 2 of export fields and verify prefix, workers, and yolo
+        // controls are exposed on the native panel, then verify an escaping
+        // prefix is rejected with a scoped error and writes nothing outside.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:prefix"),
+            "export page 2 exposes the prefix field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:workers"),
+            "export page 2 exposes the workers field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:yolo"),
+            "export page 2 exposes the yolo toggle"
+        );
+        let escaped_dir = data.path.join("gui-escaped");
+        app.operation.output = escaped_dir.to_string_lossy().into_owned();
+        app.action("op:field:prefix").unwrap();
+        app.input("../escaped-");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "the GUI must refuse an escaping prefix"
+        );
+        assert!(
+            app.operation.result.contains("prefix") || app.operation.result.contains("traversal"),
+            "the GUI refusal must explain why the prefix was rejected: {}",
+            app.operation.result
+        );
+        assert!(
+            !escaped_dir.exists() && !data.path.join("escaped-0001.dds").exists(),
+            "an escaping prefix must write nothing inside or outside the output folder"
+        );
+        // Restore a clean prefix and output path, and set explicit workers=2.
+        app.operation.fields.insert("prefix".into(), "frame".into());
+        app.operation.output = output.to_string_lossy().into_owned();
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
+        // The payload the panel sends carries the action, the two choices the
+        // panel made rather than the saved ones, and nothing of another action.
+        let payload = app.operation.payload().unwrap();
+        let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            parsed.get("action").and_then(OperationValue::as_str),
+            Some("export"),
+            "the export payload names its action: {payload}"
+        );
+        assert_eq!(
+            parsed.get("compression").and_then(OperationValue::as_str),
+            Some("bc1"),
+            "the compression the panel chose must reach the payload: {payload}"
+        );
+        assert_eq!(
+            parsed.get("header").and_then(OperationValue::as_str),
+            Some("dx10"),
+            "the header the panel chose must reach the payload: {payload}"
+        );
+        assert!(
+            parsed.get("folder").is_none(),
+            "the export payload must not carry the folder of the import: {payload}"
+        );
+        crate::engine_cli::operation_input("dds_sequence", &payload, true)
+            .expect("the export payload must pass the operation's own gate");
+
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(response["compression"], "bc1");
+        assert_eq!(response["header"], "dx10");
+        assert!(
+            output.join("frame0001.dds").is_file(),
+            "the GUI texture sequence export must write the textures"
+        );
+
+        let (lines, label) = operation_result_lines("dds_sequence", Some(response), "")
+            .expect("the texture sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("3 frames written"), "{lines:?}");
+        assert!(lines[0].contains("bc1"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
     }
 }

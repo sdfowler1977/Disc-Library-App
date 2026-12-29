@@ -3946,6 +3946,7 @@ mod tests {
 
     #[test]
     fn retained_decode_tables_keep_memory_leases_alive() {
+        let _budget_lock = memory_budget::shared_budget_test_lock();
         let cc = CompCodingParams {
             nl: 3,
             xcb: 2, // 4x4 code-blocks
