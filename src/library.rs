@@ -947,6 +947,23 @@ fn organizer_journal_path(dir: &Path) -> PathBuf {
     organizer_store_for(dir).join("organizer-renames.json")
 }
 
+/// The undo journal that holds every applied batch of renames for a
+/// directory. The batches are shared: the organizer and the capture batch
+/// rename both append to it, so one undo stack serves the library.
+pub fn organizer_journal_file(dir: &Path) -> PathBuf {
+    organizer_journal_path(dir)
+}
+
+/// Append one applied batch of renames to the undo journal of a directory.
+/// The batch becomes the one the undo action reverses.
+pub fn organizer_append_journal_batch(dir: &Path, batch: &[V]) -> R<()> {
+    let store = organizer_store_for(dir);
+    fs::create_dir_all(&store).msg()?;
+    let mut journal = read_organizer_journal(dir)?;
+    journal.push(json!(batch));
+    save(&organizer_journal_path(dir), &json!(journal).to_string())
+}
+
 fn read_organizer_journal(dir: &Path) -> R<Vec<V>> {
     let path = organizer_journal_path(dir);
     if !path.try_exists().msg()? {
@@ -1272,6 +1289,8 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
     }
     // Pre-flight check every entry in reverse order before mutating disk.
     let mut plan_pairs: Vec<(PathBuf, PathBuf, String, String)> = Vec::new();
+    let mut plan_companions: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut plan_manifests: Vec<(PathBuf, String, String)> = Vec::new();
     let mut batch_catalog: Option<PathBuf> = None;
     for entry in batch.iter().rev() {
         let from_str = entry["from_path"]
@@ -1318,10 +1337,74 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
             }
         }
         plan_pairs.push((curr_path, orig_path, renamed_name, orig_name));
+        // A batch may carry the sidecars that travelled with the media and
+        // the capture manifest entries that named it. They move back with it.
+        for companion in entry["companions"].as_array().into_iter().flatten() {
+            let companion_from = companion["from_path"].as_str().ok_or(
+                "Invalid organizer undo journal entry: missing companion from_path",
+            )?;
+            let companion_to = companion["to_path"].as_str().ok_or(
+                "Invalid organizer undo journal entry: missing companion to_path",
+            )?;
+            let companion_from_path = PathBuf::from(companion_from);
+            let companion_to_path = PathBuf::from(companion_to);
+            let companion_from_exists = companion_from_path.try_exists().msg()?;
+            let companion_to_exists = companion_to_path.try_exists().msg()?;
+            if !companion_to_exists && companion_from_exists {
+                continue;
+            }
+            if !companion_to_exists {
+                return Err(format!(
+                    "Cannot undo rename: renamed sidecar is missing at {}",
+                    companion_to_path.display()
+                ));
+            }
+            if companion_from_exists {
+                return Err(format!(
+                    "Cannot undo rename: original path already exists at {}",
+                    companion_from_path.display()
+                ));
+            }
+            plan_companions.push((companion_to_path, companion_from_path));
+        }
+        for edit in entry["manifest_edits"].as_array().into_iter().flatten() {
+            let manifest_path = edit["manifest_path"].as_str().ok_or(
+                "Invalid organizer undo journal entry: missing manifest_path",
+            )?;
+            let edit_from = edit["from_path"]
+                .as_str()
+                .ok_or("Invalid organizer undo journal entry: missing manifest from_path")?;
+            let edit_to = edit["to_path"]
+                .as_str()
+                .ok_or("Invalid organizer undo journal entry: missing manifest to_path")?;
+            plan_manifests.push((
+                PathBuf::from(manifest_path),
+                edit_from.to_owned(),
+                edit_to.to_owned(),
+            ));
+        }
     }
 
     let mut reversed_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut restored_json = Vec::with_capacity(plan_pairs.len());
+    // The sidecars move back first: they were renamed after the media, so
+    // they are the last thing standing and the first thing to return.
+    for (curr_path, orig_path) in plan_companions {
+        if let Err(err) = fs::rename(&curr_path, &orig_path).msg() {
+            for (src, dst) in reversed_pairs.iter().rev() {
+                let _ = fs::rename(dst, src);
+            }
+            return Err(format!("Undo rolled back after failure: {err}"));
+        }
+        restored_json.push(json!({
+            "from": curr_path.display().to_string(),
+            "to": orig_path.display().to_string(),
+            "from_path": curr_path.display().to_string(),
+            "to_path": orig_path.display().to_string(),
+            "companion": true,
+        }));
+        reversed_pairs.push((curr_path, orig_path));
+    }
     for (curr_path, orig_path, renamed_name, orig_name) in plan_pairs {
         if let Err(err) = fs::rename(&curr_path, &orig_path).msg() {
             for (src, dst) in reversed_pairs.iter().rev() {
@@ -1336,6 +1419,32 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
             "to_path": orig_path.display().to_string(),
         }));
         reversed_pairs.push((curr_path, orig_path));
+    }
+    // The capture manifest names the files it holds, so it has to name the
+    // restored names again before the batch leaves the journal.
+    for (manifest_path, edit_from, edit_to) in &plan_manifests {
+        let manifest = crate::audials_autotag::manifest::CaptureManifest::read(manifest_path)
+            .map_err(|error| {
+                for (src, dst) in reversed_pairs.iter().rev() {
+                    let _ = fs::rename(dst, src);
+                }
+                format!("Undo rolled back after failure: {error}")
+            })?;
+        let mut restored = manifest.clone();
+        for segment in restored.segments.iter_mut() {
+            if segment.path.as_deref() == Some(edit_to.as_str()) {
+                segment.path = Some(edit_from.clone());
+            }
+        }
+        if crate::audials_autotag::manifest::CaptureManifest::write(manifest_path, &restored).is_err() {
+            for (src, dst) in reversed_pairs.iter().rev() {
+                let _ = fs::rename(dst, src);
+            }
+            return Err(format!(
+                "Undo rolled back after failure: cannot restore the capture manifest {}",
+                manifest_path.display()
+            ));
+        }
     }
 
     journal.pop();

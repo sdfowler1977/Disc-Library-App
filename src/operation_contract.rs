@@ -342,6 +342,15 @@ fn properties(name: &str, props: &mut Value) {
                 ]
             });
         }
+        "capture_batch_rename" => {
+            // The selection is the list of the library items the batch
+            // covers, named by their path inside the library folder.
+            props["items"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["library_dir"] = text.clone();
+            props["catalog_path"] = text.clone();
+            props["name_template"] = text.clone();
+            props["sequence_start"] = uint.clone();
+        }
         _ => sound::properties(name, props),
     }
 }

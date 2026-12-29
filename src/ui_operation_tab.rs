@@ -2306,6 +2306,144 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a capture batch rename result into the lines the operations page
+/// shows. The preview names every item and the name it would carry, so the
+/// old name and the new one can be read side by side before the batch is
+/// applied.
+fn format_capture_batch_rename_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    let joined = |value: &OperationValue| -> String {
+        value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .collect::<Vec<&str>>()
+                    .join(", ")
+            })
+            .unwrap_or_default()
+    };
+    match action {
+        "status" => {
+            push_wrapped(&mut lines, "Capture batch rename ready".to_owned());
+            push_wrapped(&mut lines, format!("Actions: {}", joined(&response["actions"])));
+            push_wrapped(
+                &mut lines,
+                format!("Placeholders: {}", joined(&response["placeholders"])),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Collisions: {}",
+                    joined(&response["collision_policies"])
+                ),
+            );
+            if let Some(template) = response["default_template"].as_str() {
+                push_wrapped(&mut lines, format!("Template: {template}"));
+            }
+            return lines;
+        }
+        "items" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{count} library item{} in {}",
+                    if count == 1 { "" } else { "s" },
+                    response["directory"].as_str().unwrap_or("—")
+                ),
+            );
+            if let Some(items) = response["items"].as_array() {
+                for item in items {
+                    let values = &item["values"];
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{}  ·  {}  ·  {}",
+                            item["path"].as_str().unwrap_or("—"),
+                            values["title"].as_str().unwrap_or("—"),
+                            values["genre"]
+                                .as_str()
+                                .filter(|genre| !genre.is_empty())
+                                .unwrap_or("—")
+                        ),
+                    );
+                }
+            }
+            return lines;
+        }
+        "undo" => {
+            let restored = response["restored_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Restored {restored} name{} in {}",
+                    if restored == 1 { "" } else { "s" },
+                    response["directory"].as_str().unwrap_or("the library")
+                ),
+            );
+            if let Some(entries) = response["restored"].as_array() {
+                for entry in entries {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{}  →  {}",
+                            entry["from"].as_str().unwrap_or("—"),
+                            entry["to"].as_str().unwrap_or("—")
+                        ),
+                    );
+                }
+            }
+            return lines;
+        }
+        _ => {}
+    }
+    let selected = response["selected"].as_u64().unwrap_or(0);
+    let ready = response["ready"].as_u64().unwrap_or(0);
+    let unchanged = response["unchanged"].as_u64().unwrap_or(0);
+    let collisions = response["collisions"].as_u64().unwrap_or(0);
+    let invalid = response["invalid"].as_u64().unwrap_or(0);
+    if action == "apply" {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Renamed {ready} of {selected}  ·  {unchanged} unchanged  ·  {collisions} in the way  ·  {invalid} refused"
+            ),
+        );
+    } else {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Preview  ·  {selected} selected  ·  {ready} ready  ·  {unchanged} unchanged  ·  {collisions} in the way  ·  {invalid} refused"
+            ),
+        );
+    }
+    if let Some(template) = response["template"].as_str() {
+        push_wrapped(&mut lines, format!("Template: {template}"));
+    }
+    if let Some(entries) = response["entries"].as_array() {
+        for entry in entries {
+            let from = entry["from"].as_str().unwrap_or("—");
+            let to = entry["to"].as_str().unwrap_or("—");
+            let status = entry["status"].as_str().unwrap_or("ready");
+            if status == "ready" || status == "unchanged" {
+                push_wrapped(&mut lines, format!("{from}  →  {to}"));
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{from}  →  {to}  ({status}: {})",
+                        entry["reason"].as_str().unwrap_or("")
+                    ),
+                );
+            }
+        }
+    }
+    lines
+}
+
 /// Turn a layered document sequence result into the lines the operations page
 /// shows.
 fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
@@ -10457,6 +10595,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "capture_batch_rename" {
+            let lines = format_capture_batch_rename_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -13385,6 +13529,23 @@ impl OperationPanel {
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
+            if self.kind == "capture_batch_rename" && key == "items" {
+                // The selection is the list of the library items the batch
+                // covers, named by their path inside the library folder.
+                let mut items = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let Some(path) = row["item"].as_str() else {
+                        continue;
+                    };
+                    let path = path.trim();
+                    if path.is_empty() {
+                        continue;
+                    }
+                    items.push(OperationValue::String(path.to_owned()));
+                }
+                values.insert(key.clone(), OperationValue::Array(items));
+                continue;
+            }
             if self.kind == "cineon_sequence_export" && self.action != "export" && key == "sources" {
                 continue;
             }
@@ -14637,6 +14798,8 @@ impl App {
             } else if value == "iso_archive" {
                 "dump"
             } else if value == "spherical_video" {
+                "preview"
+            } else if value == "capture_batch_rename" {
                 "preview"
             } else if value == "clip_color_match" {
                 "analyze"
@@ -16997,6 +17160,8 @@ impl App {
                             format_farbfeld_sequence_lines(&v).join("\n")
                         } else if self.operation.kind == "dlna" {
                             format_dlna_lines(&v).join("\n")
+                        } else if self.operation.kind == "capture_batch_rename" {
+                            format_capture_batch_rename_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }

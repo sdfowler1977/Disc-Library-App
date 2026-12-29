@@ -1953,6 +1953,28 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "capture_batch_rename" => {
+            // The list is flat on purpose: the native form holds every
+            // field of the operation at once, whatever action it is about
+            // to run, so a per-action list would refuse the form itself.
+            // A field the operation reads but this list refuses would be
+            // unreachable, and one listed here but not read would pass the
+            // gate and then be refused deeper in.
+            let allowed: &[&str] = &[
+                "action",
+                "library_dir",
+                "items",
+                "name_template",
+                "sequence_start",
+                "collision_policy",
+                "catalog_path",
+            ];
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown capture_batch_rename field {key:?}"));
+                }
+            }
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -7238,6 +7260,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "radio_recorder"
             | "radio_hub"
             | "audials_autotag"
+            | "capture_batch_rename"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
@@ -7808,6 +7831,9 @@ fn operation_defaults_inner(
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
     }
+    if name == "capture_batch_rename" {
+        crate::capture_batch_rename::validate_defaults(&values)?;
+    }
     if name == "jpeg_sequence" {
         crate::jpeg_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8045,6 +8071,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("audials_autotag.") {
         crate::audials_autotag::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("capture_batch_rename.") {
+        crate::capture_batch_rename::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -8468,6 +8497,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "radio_recorder"
             | "radio_hub"
             | "audials_autotag"
+            | "capture_batch_rename"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
@@ -8834,6 +8864,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
+                | "capture_batch_rename"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -8862,6 +8893,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
+                "capture_batch_rename" => crate::capture_batch_rename::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -8897,6 +8929,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
+            }
+            if name == "capture_batch_rename" {
+                crate::capture_batch_rename::validate_defaults(&saved_map)?;
             }
         } else if matches!(
             name,
@@ -9004,6 +9039,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
         "audials_autotag" => Some("audials_autotag."),
+        "capture_batch_rename" => Some("capture_batch_rename."),
         "layout_scaling" => Some("layout."),
         "ab_compare" => Some("ab_compare."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -10046,6 +10082,10 @@ fn run_operation_inner(
         "audials_autotag" => {
             sync_memory_budget_settings()?;
             crate::audials_autotag::operation(&x)
+        }
+        "capture_batch_rename" => {
+            sync_memory_budget_settings()?;
+            crate::capture_batch_rename::operation(&x)
         }
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),

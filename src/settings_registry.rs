@@ -6459,6 +6459,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":150,"output_format":"source","name_template":"{index:02} - {artist} - {title}","write_tags":true,"embed_cover":true,"match_genre":true,"min_track_seconds":0.0}"#,
     ),
     (
+        "capture_batch_rename",
+        "Batched rename of captured library items from a runtime template, with a preview, collision handling and a one-batch undo (status, items, preview, apply, undo; library_dir, items, name_template, sequence_start, collision_policy, catalog_path)",
+        r#"{"name_template":"{sequence:03} - {title}","sequence_start":1,"collision_policy":"skip"}"#,
+    ),
+    (
         "podcast_hub",
         "Podcast RSS/Atom/Podlove feed subscriptions, episode discovery, search, format-converting downloads, and scheduled auto-sync",
         r#"{"output_format":"source","auto_download":true,"keep_latest":5}"#,
@@ -10042,6 +10047,37 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::Seconds,
         SettingValue::Float(0.0),
         Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    // The batch rename of captured library items.
+    entries.push(descriptor(
+        "capture_batch_rename.name_template",
+        "Capture batch rename name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{sequence:03} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "capture_batch_rename.sequence_start",
+        "Capture batch rename sequence number the first item carries",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1),
+        Rule::NonNegativeU64,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "capture_batch_rename.collision_policy",
+        "Capture batch rename handling of a name that is already taken",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("skip".into()),
+        Rule::Choice(&["skip", "suffix", "abort"]),
         BOTH_MODES,
         1,
     ));

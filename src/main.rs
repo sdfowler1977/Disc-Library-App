@@ -43,6 +43,7 @@ mod loudness_normalizer;
 mod audio_reverb;
 mod surround_upmix;
 mod clip_color_match;
+mod capture_batch_rename;
 mod command;
 pub use disc_library::content_match;
 mod crash_safe_mp4;

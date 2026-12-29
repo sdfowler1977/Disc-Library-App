@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:021ba1646ebdb2c416bb692ad2590a49bff2e6c3529af19fc3869d7ee2912116",
+  "content_digest": "sha256:c965777698ff591394743e8393156977dd058a111f6921e6023ba5f3bbe8ce27",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -3417,6 +3417,24 @@
         "genre:text",
         "match_genre:bool",
         "wishlist_dir:path"
+      ]
+    },
+    "capture_batch_rename": {
+      "label": "Capture batch rename",
+      "actions": [
+        "status",
+        "items",
+        "preview",
+        "apply",
+        "undo"
+      ],
+      "fields": [
+        "library_dir:path",
+        "items:list:item.text",
+        "name_template:text",
+        "sequence_start:uint",
+        "collision_policy:choice:skip|suffix|abort",
+        "catalog_path:path"
       ]
     },
     "jpeg_sequence": {
