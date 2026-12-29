@@ -671,6 +671,33 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
     decode_with_resident(bytes, 0)
 }
 
+/// Read and decode a PCX picture from disk while accounting for both the
+/// encoded file buffer and the decoded picture buffers against the active R16
+/// memory budget before allocating or reading the file.
+pub fn decode_file(path: &std::path::Path) -> Result<Decoded, String> {
+    decode_file_with_resident(path, 0)
+}
+
+/// Read and decode a PCX picture from disk while also accounting for `resident`
+/// unreserved bytes already held by the caller against the active R16 memory
+/// budget.
+pub fn decode_file_with_resident(
+    path: &std::path::Path,
+    resident: usize,
+) -> Result<Decoded, String> {
+    let bytes = crate::preview_media_io::reserve_file_within_budget(path, resident).map_err(
+        |e| {
+            let prefix = format!("{}: ", path.display());
+            if e.starts_with(&prefix) {
+                e
+            } else {
+                format!("{prefix}{e}")
+            }
+        },
+    )?;
+    decode_with_resident(&bytes, resident).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Read a picture from a PCX file while accounting for `resident` bytes
 /// already held by the caller against the active R16 memory budget.
 pub fn decode_with_resident(bytes: &[u8], resident: usize) -> Result<Decoded, String> {

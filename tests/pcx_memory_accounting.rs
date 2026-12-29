@@ -581,3 +581,159 @@ fn public_constructor_reserves_buffers_and_respects_ceiling() {
     drop(decoded);
     assert_eq!(shared_reserved_host_bytes(), base);
 }
+
+/// Remove a temporary test file when dropped.
+struct TempFile(std::path::PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Build a real on-disk large PCX file whose encoded byte length exceeds its
+/// decoded working buffer size, written by the product's own encoder.
+fn write_large_pcx_file(label: &str) -> (TempFile, u64, u64, u64) {
+    const LARGE_W: u32 = 1024;
+    const LARGE_H: u32 = 512;
+    let pixels = (LARGE_W * LARGE_H) as usize;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    // Alternating bytes >= 0xC0 force 2-byte PCX RLE packets per sample so the
+    // valid product-encoded file is ~4 MiB (> ~2 MiB decoded working buffers).
+    for pixel in 0..pixels {
+        let lo = if pixel % 2 == 0 { 0xC0u8 } else { 0xC1u8 };
+        rgb.extend_from_slice(&[lo, lo ^ 0x03, lo ^ 0x05]);
+        alpha.push(lo ^ 0x07);
+    }
+    let image = Image::new(LARGE_W, LARGE_H, rgb, Some(alpha)).expect("large fixture builds");
+    let encoded =
+        pcx::encode(&image, PixelFormat::Rgba32, Compression::Rle).expect("large fixture encodes");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock is after epoch")
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "disc-library-pcx-accounting-{label}-{}-{stamp}.pcx",
+        std::process::id()
+    ));
+    std::fs::write(&path, &encoded.bytes).expect("large fixture writes to disk");
+
+    let file_len = encoded.bytes.len() as u64;
+    let scanline = (LARGE_W as u64).next_multiple_of(2) * 4;
+    let retained = (pixels * 4) as u64;
+    let working = scanline + retained;
+    assert!(
+        file_len > working,
+        "fixture encoded file ({file_len}) must exceed decoded working size ({working})"
+    );
+    (TempFile(path), file_len, working, retained)
+}
+
+/// `pcx::decode_file` charges the encoded PCX file buffer to the active R16
+/// budget before reading from disk and keeps it leased while decoding.
+#[test]
+fn decode_file_charges_encoded_file_before_reading_and_across_decode() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let (file, file_len, working, retained) = write_large_pcx_file("budget-file");
+    let base = shared_reserved_host_bytes();
+
+    // 1. Ceiling exceeds decoded working size alone, but is smaller than the
+    //    encoded file: refusal must happen before reading/decoding the file.
+    let below_file = working + 512 * 1024;
+    assert!(below_file < file_len);
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(below_file));
+    let err = pcx::decode_file(&file.0)
+        .expect_err("large encoded PCX file must be refused before read when ceiling < file_len");
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name the memory budget: {err}"
+    );
+    assert!(
+        err.contains(&file_len.to_string()),
+        "refusal must charge the encoded file size ({file_len}): {err}"
+    );
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base,
+        "refused file read must leave no reservation behind"
+    );
+
+    // 2. Ceiling exceeds both file_len alone and working alone, but is smaller
+    //    than file_len + working: file lease must remain active during decode.
+    let headroom_after_file = 512 * 1024;
+    let below_peak = file_len + headroom_after_file;
+    assert!(below_peak < file_len + working);
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(below_peak));
+    let err = pcx::decode_file(&file.0).expect_err(
+        "decode must fail when encoded file + decoded working buffers exceed ceiling",
+    );
+    assert!(
+        err.contains("exceeding the available memory budget"),
+        "refusal must name the memory budget: {err}"
+    );
+    assert!(
+        err.contains(&working.to_string()) && err.contains(&headroom_after_file.to_string()),
+        "decode refusal must reflect remaining headroom after file lease: {err}"
+    );
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base,
+        "refused decode must release the file lease cleanly"
+    );
+
+    // 3. Ceiling covering exact peak (file_len + working) succeeds, releases
+    //    the encoded file lease on return, and retains only the decoded image.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(file_len + working));
+    let decoded = pcx::decode_file(&file.0).expect("decode succeeds when peak fits ceiling");
+    assert_eq!(decoded.width(), 1024);
+    assert_eq!(decoded.height(), 512);
+    assert_eq!(decoded.retained_bytes() as u64, retained);
+    assert_eq!(decoded.leased_bytes() as u64, retained);
+    assert_eq!(decoded.unreserved_resident_bytes(), 0);
+    assert_eq!(
+        shared_reserved_host_bytes(),
+        base + retained,
+        "encoded file lease must be released once decode returns"
+    );
+    assert_eq!(decoded.colour(0), [0xC0, 0xC3, 0xC5]);
+    assert_eq!(decoded.alpha().expect("alpha plane")[0], 0xC7);
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // 4. YOLO mode lifts the finite ceiling while still accounting retained bytes.
+    let _ = budget(ResourceMode::Yolo, Ceiling::Bytes(below_file));
+    let yolo_decoded = pcx::decode_file(&file.0).expect("YOLO mode decodes large file uncapped");
+    assert_eq!(shared_reserved_host_bytes(), base + retained);
+    drop(yolo_decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}
+
+/// `pcx::decode_file_with_resident` accounts for unreserved caller bytes
+/// alongside both the leased encoded file buffer and decoded working buffers.
+#[test]
+fn decode_file_with_resident_accounts_for_caller_bytes_alongside_file() {
+    let _budget = Budget::set(ResourceMode::Standard, Ceiling::Bytes(ROOMY));
+    let (file, file_len, working, retained) = write_large_pcx_file("budget-resident");
+    let base = shared_reserved_host_bytes();
+
+    // Exact peak for file + working fits with resident=0, but must refuse resident=1.
+    let _ = budget(ResourceMode::Standard, Ceiling::Bytes(file_len + working));
+    let refused = pcx::decode_file_with_resident(&file.0, 1);
+    assert!(
+        refused.is_err(),
+        "caller resident byte must tip exact peak over the ceiling"
+    );
+    assert_eq!(shared_reserved_host_bytes(), base);
+
+    // One more byte of ceiling admits file + working + resident.
+    let _ = budget(
+        ResourceMode::Standard,
+        Ceiling::Bytes(file_len + working + 1),
+    );
+    let decoded = pcx::decode_file_with_resident(&file.0, 1)
+        .expect("decode succeeds once ceiling includes caller resident byte");
+    assert_eq!(shared_reserved_host_bytes(), base + retained);
+    drop(decoded);
+    assert_eq!(shared_reserved_host_bytes(), base);
+}

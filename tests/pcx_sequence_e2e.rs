@@ -2068,3 +2068,238 @@ fn the_import_keeps_the_pictures_inside_the_memory_budget() {
     assert_eq!(picture.height(), HEIGHT);
     assert_eq!(&picture.rgb()[0..3], &[10, 20, 30]);
 }
+
+/// Importing a large real PCX file charges the encoded file allocation against
+/// the active R16 budget before reading/decoding, keeps it leased across decode,
+/// isolates the refusal from smaller imports, and succeeds when Standard room
+/// or YOLO mode is configured.
+#[test]
+fn the_import_charges_a_large_pcx_file_against_the_memory_budget() {
+    const LARGE_W: u32 = 1024;
+    const LARGE_H: u32 = 1024;
+    let scratch = Scratch::new("large-pcx-memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a real 1024x1024 RGBA32 PCX with alternating high-bit samples so
+    // the product-encoded RLE file (~8 MiB) is larger than the decoded working
+    // buffers (~4 MiB).
+    let pixels = (LARGE_W * LARGE_H) as usize;
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut alpha = Vec::with_capacity(pixels);
+    for pixel in 0..pixels {
+        let lo = if pixel % 2 == 0 { 0xC0u8 } else { 0xC1u8 };
+        rgb.extend_from_slice(&[lo, lo ^ 0x03, lo ^ 0x05]);
+        alpha.push(lo ^ 0x07);
+    }
+    let large_image = Image::new(LARGE_W, LARGE_H, rgb, Some(alpha)).expect("large image builds");
+    let large_path = root.join("large.pcx");
+    write_pcx(
+        &large_path,
+        &large_image,
+        PixelFormat::Rgba32,
+        Compression::Rle,
+    );
+    let file_len = fs::metadata(&large_path)
+        .expect("large PCX exists on disk")
+        .len();
+    let scanline_bytes = (LARGE_W as u64).next_multiple_of(2) * 4;
+    let working_bytes = scanline_bytes + (pixels as u64) * 4;
+    assert!(
+        file_len > working_bytes,
+        "large PCX file ({file_len} B) must exceed decoded working size ({working_bytes} B)"
+    );
+
+    // A small real PCX file to verify scoped-failure isolation in Standard mode.
+    let small_path = root.join("small.pcx");
+    write_pcx(
+        &small_path,
+        &flat_picture(16, 16, [25, 50, 75]),
+        PixelFormat::Rgb24,
+        Compression::Rle,
+    );
+
+    // 1. Finite Standard ceiling above decoded working size (~4 MiB) but below
+    //    the encoded file size (~8 MiB): import must refuse the file allocation
+    //    before reading or decoding it.
+    let below_file_ceiling = working_bytes + 1_048_576;
+    assert!(below_file_ceiling < file_len);
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": below_file_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_file_out = root.join("refused-file.mov");
+    let refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_path.to_string_lossy(),
+                "output": refused_file_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        refusal.contains("memory budget") && refusal.contains(&file_len.to_string()),
+        "refusal must charge the encoded file size ({file_len}) against the budget: {refusal}"
+    );
+    assert!(
+        !refused_file_out.exists(),
+        "refused large-file import must not write an output movie"
+    );
+
+    // 2. Scoped failure isolation: a smaller import still succeeds under the
+    //    exact same finite Standard ceiling.
+    let small_out = root.join("small.mov");
+    let small_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": small_path.to_string_lossy(),
+            "output": small_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(small_answer["frames"], json!(1), "{small_answer}");
+    assert_eq!(small_answer["width"], json!(16), "{small_answer}");
+    assert_eq!(small_answer["height"], json!(16), "{small_answer}");
+    assert!(small_out.is_file(), "smaller import succeeds cleanly");
+
+    // 3. Finite Standard ceiling above file_len (~8 MiB) and above working_bytes
+    //    (~4 MiB), yet below file_len + working_bytes (~12 MiB): file stays
+    //    charged in the ledger while pcx::decode runs, so decode refuses against
+    //    the reduced headroom (ceiling - file_len).
+    let headroom_after_file = 1_048_576u64;
+    let below_peak_ceiling = file_len + headroom_after_file;
+    assert!(below_peak_ceiling < file_len + working_bytes);
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": below_peak_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let refused_peak_out = root.join("refused-peak.mov");
+    let peak_refusal = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": large_path.to_string_lossy(),
+                "output": refused_peak_out.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        peak_refusal.contains("memory budget")
+            && peak_refusal.contains(&working_bytes.to_string())
+            && peak_refusal.contains(&headroom_after_file.to_string()),
+        "decode refusal must reflect remaining headroom after file lease: {peak_refusal}"
+    );
+    assert!(
+        !refused_peak_out.exists(),
+        "refused peak import must not write an output movie"
+    );
+
+    // 4. Roomy Standard ceiling covering peak (32 MiB) imports the large PCX cleanly.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "standard",
+                "ceiling_bytes": 32 * 1024 * 1024
+            })
+            .to_string(),
+        ],
+    );
+    let standard_out = root.join("standard-large.mov");
+    let standard_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_path.to_string_lossy(),
+            "output": standard_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(standard_answer["frames"], json!(1), "{standard_answer}");
+    assert_eq!(standard_answer["width"], json!(LARGE_W as usize), "{standard_answer}");
+    assert_eq!(standard_answer["height"], json!(LARGE_H as usize), "{standard_answer}");
+    assert_eq!(standard_answer["alpha_written"], json!(true), "{standard_answer}");
+    assert!(
+        standard_out.is_file() && fs::metadata(&standard_out).unwrap().len() > 0,
+        "roomy Standard import writes a nonempty movie"
+    );
+
+    // 5. YOLO mode with the tight ceiling still configured imports the same
+    //    large PCX uncapped and preserves real pixel and alpha samples.
+    cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({
+                "action": "configure",
+                "mode": "yolo",
+                "ceiling_bytes": below_file_ceiling
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_out = root.join("yolo-large.mov");
+    let yolo_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": large_path.to_string_lossy(),
+            "output": yolo_out.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo_answer["frames"], json!(1), "{yolo_answer}");
+    assert_eq!(yolo_answer["width"], json!(LARGE_W as usize), "{yolo_answer}");
+    assert_eq!(yolo_answer["height"], json!(LARGE_H as usize), "{yolo_answer}");
+    assert_eq!(yolo_answer["alpha_written"], json!(true), "{yolo_answer}");
+    assert!(
+        yolo_out.is_file() && fs::metadata(&yolo_out).unwrap().len() > 0,
+        "YOLO import writes a nonempty movie"
+    );
+
+    // Round-trip the imported large MOV back through PCX export and verify samples.
+    let reexported = root.join("reexported");
+    let export_answer = export(
+        &data,
+        &yolo_out,
+        &reexported,
+        json!({
+            "pixel_format": "rgba32",
+            "compression": "rle",
+            "alpha": "keep",
+        }),
+    );
+    assert_eq!(export_answer["frames"], json!(1), "{export_answer}");
+    let checked = pcx::decode_file(&reexported.join("frame0001.pcx"))
+        .expect("re-exported large PCX decodes");
+    assert_eq!(checked.width(), LARGE_W);
+    assert_eq!(checked.height(), LARGE_H);
+    assert_eq!(checked.colour(0), [0xC0, 0xC3, 0xC5]);
+    assert_eq!(checked.colour(1), [0xC1, 0xC2, 0xC4]);
+    let checked_alpha = checked.alpha().expect("re-exported alpha plane");
+    assert_eq!(checked_alpha[0], 0xC7);
+    assert_eq!(checked_alpha[1], 0xC6);
+}

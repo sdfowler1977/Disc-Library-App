@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -353,8 +353,29 @@ impl Manifest {
 fn digest(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
+    format_digest(hasher.finalize())
+}
+
+/// The digest of a file on disk, streamed in fixed-size chunks so large
+/// pictures or imported movies never need to be read wholesale into memory.
+fn digest_file(path: &Path) -> std::io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(format_digest(hasher.finalize()))
+}
+
+/// Format a SHA-256 digest as lowercase hexadecimal.
+fn format_digest(sum: impl AsRef<[u8]>) -> String {
     let mut text = String::with_capacity(64);
-    for byte in hasher.finalize() {
+    for byte in sum.as_ref() {
         use std::fmt::Write;
         let _ = write!(text, "{byte:02x}");
     }
@@ -409,10 +430,10 @@ fn write_file(
                     path.display()
                 ));
             }
-            let existing = fs::read(path).map_err(|error| {
+            let existing_digest = digest_file(path).map_err(|error| {
                 format!("{OPERATION_NAME}: cannot read {}: {error}", path.display())
             })?;
-            if !manifest.owns(&name, &digest(&existing)) {
+            if !manifest.owns(&name, &existing_digest) {
                 return Err(format!(
                     "{OPERATION_NAME}: refuses to destroy {}: it is not a file this operation wrote",
                     path.display()
@@ -805,8 +826,8 @@ pub fn export(options: &Options) -> Result<Report, String> {
                     manifest.files.remove(&name);
                 }
                 Ok(meta) if meta.is_file() => {
-                    if let Ok(existing) = fs::read(&stale_path) {
-                        if manifest.owns(&name, &digest(&existing)) {
+                    if let Ok(existing_digest) = digest_file(&stale_path) {
+                        if manifest.owns(&name, &existing_digest) {
                             fs::remove_file(&stale_path).map_err(|error| {
                                 format!(
                                     "{OPERATION_NAME}: cannot remove stale {}: {error}",
@@ -872,15 +893,13 @@ fn collect_pcx_files(source: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// The pictures of one PCX file, bounded by the configured memory budget.
+///
+/// The encoded file buffer is reserved against the active R16 memory budget
+/// before allocating or reading the file (matching the preview path's
+/// `reserve_file_within_budget`) and remains leased while `pcx::decode`
+/// reserves and fills its decoded picture buffers.
 fn read_pcx(path: &Path) -> Result<pcx::Decoded, String> {
-    let file_len = fs::metadata(path)
-        .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", path.display()))?
-        .len();
-    let _file_lease = reserve_host_memory(file_len, 0)
-        .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))?;
-    let bytes = fs::read(path)
-        .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", path.display()))?;
-    pcx::decode(&bytes).map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))
+    pcx::decode_file(path).map_err(|e| format!("{OPERATION_NAME}: {e}"))
 }
 
 /// The bytes one picture's import sample holds.
@@ -1051,13 +1070,13 @@ pub fn import(options: &Options) -> Result<Report, String> {
                     options.output.display()
                 ));
             }
-            let existing = fs::read(&options.output).map_err(|error| {
+            let existing_digest = digest_file(&options.output).map_err(|error| {
                 format!(
                     "{OPERATION_NAME}: cannot read {}: {error}",
                     options.output.display()
                 )
             })?;
-            if !manifest.owns(&name, &digest(&existing)) {
+            if !manifest.owns(&name, &existing_digest) {
                 return Err(format!(
                     "{OPERATION_NAME}: refuses to destroy {}: it is not a file this operation wrote",
                     options.output.display()
@@ -1072,13 +1091,13 @@ pub fn import(options: &Options) -> Result<Report, String> {
         )
     })?;
     staging_guard.0 = None;
-    let written = fs::read(&options.output).map_err(|error| {
+    let written_digest = digest_file(&options.output).map_err(|error| {
         format!(
             "{OPERATION_NAME}: cannot read {}: {error}",
             options.output.display()
         )
     })?;
-    manifest.record(&name, &digest(&written));
+    manifest.record(&name, &written_digest);
     manifest.rate = Some(fps);
     manifest.save()?;
 
