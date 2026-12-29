@@ -16,6 +16,11 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "watch_state" => {
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -158,6 +163,21 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "watercolor_effect" => {
+            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["palette_detail"] = json!({
+                "type":"integer",
+                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+            });
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        }
         "face_recovery" => {
             for key in [
                 "strength",
@@ -173,6 +193,7 @@ fn properties(name: &str, props: &mut Value) {
             props["detection_threshold"] = json!({"type":"number","minimum":0.05,"maximum":0.95});
             props["min_face_size"] = json!({"type":"integer","minimum":8});
             props["max_faces"] = json!({"type":"integer","minimum":0});
+            props["analysis_max_dim"] = json!({"type":"integer","minimum":0});
             props["selected_regions"] = json!({
                 "anyOf": [
                     {"type":"string","minLength":0},
@@ -332,6 +353,10 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "rolling_shutter" => {
+            props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
+        }
         "tiff_sequence_export" => {
             // A panel choice control answers with text and the command line
             // and RPC answer with a number, so both spellings are accepted.
@@ -421,7 +446,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "motion_graphics" {
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
         let defs = props["template"]
             .as_object_mut()
             .unwrap()
@@ -744,7 +772,7 @@ mod tests {
     fn face_recovery_contract_has_no_artificial_caps_and_accepts_inspect_and_regions() {
         let entry = direct("face_recovery", "", "{}");
         let props = &entry["inputSchema"]["properties"];
-        for uncapped in ["workers", "min_face_size", "max_faces"] {
+        for uncapped in ["workers", "min_face_size", "max_faces", "analysis_max_dim"] {
             assert!(
                 props[uncapped].get("maximum").is_none(),
                 "face_recovery.{uncapped} must not carry an artificial maximum: {}",
@@ -758,6 +786,7 @@ mod tests {
                 "source": "in.png",
                 "min_face_size": 128,
                 "max_faces": 100,
+                "analysis_max_dim": 4096,
                 "workers": 96,
                 "selected_regions": [1, 2],
             }),

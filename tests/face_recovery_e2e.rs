@@ -757,4 +757,106 @@ fn cli_and_rpc_real_video_tracking_audio_timing_and_scoped_failure_isolation() {
     // 5. CLI scoped failure check for missing output on action=recover.
     let err_cli = cli_err(&data, &json!({"action": "recover", "source": src_ppm}));
     assert!(!err_cli.is_empty());
+
+    // 6. Uncapped runtime `analysis_max_dim` setting (0 = full native resolution,
+    //    >640 honored without cap, 1..15 refused) and truthful SIMD/CPU execution receipts.
+    let (hw, hh) = (800usize, 700usize);
+    let mut hi_rgb = studio_backdrop(hw, hh);
+    paint_face_rgb24(
+        &mut hi_rgb,
+        hw,
+        hh,
+        400.0,
+        320.0,
+        96.0,
+        116.0,
+        [0.84, 0.64, 0.52],
+    );
+    // Subtle natural camera grain on the high-resolution portrait (no heavy 8x8 block walls).
+    for y in 0..hh {
+        for x in 0..hw {
+            let i = (y * hw + x) * 3;
+            let mut hval = ((x as u64).wrapping_mul(73856093) ^ (y as u64).wrapping_mul(19349663))
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            for ch in 0..3 {
+                hval ^= hval >> 12;
+                hval ^= hval << 25;
+                hval ^= hval >> 27;
+                let v = (hval.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as i64;
+                let delta = ((v % 7) - 3) as i32;
+                hi_rgb[i + ch] = (i32::from(hi_rgb[i + ch]) + delta).clamp(0, 255) as u8;
+            }
+        }
+    }
+    let hi_src = dir.join("hi_portrait.ppm");
+    write_ppm(&hi_src, hw, hh, &hi_rgb);
+
+    // Default 640 analysis grid vs uncapped 0 (full 800x700) vs explicit 720.
+    let hi_def = server.call_ok(json!({
+        "action": "inspect",
+        "source": hi_src,
+    }));
+    assert_eq!(hi_def["face_recovery"]["analysis_max_dim"], 640);
+    assert_eq!(hi_def["face_recovery"]["analysis_width"], 640);
+    assert_eq!(hi_def["face_recovery"]["analysis_height"], 560);
+    assert_eq!(hi_def["face_recovery"]["faces_detected"], 1);
+
+    let hi_full_out = dir.join("hi_full_out.png");
+    let hi_full = server.call_ok(json!({
+        "action": "recover",
+        "source": hi_src,
+        "output": hi_full_out,
+        "analysis_max_dim": 0,
+        "accelerator": "simd",
+    }));
+    assert!(hi_full_out.is_file());
+    assert_eq!(hi_full["face_recovery"]["analysis_max_dim"], 0);
+    assert_eq!(hi_full["face_recovery"]["analysis_width"], hw);
+    assert_eq!(hi_full["face_recovery"]["analysis_height"], hh);
+    assert_eq!(hi_full["face_recovery"]["faces_detected"], 1);
+    let sharp_before = hi_full["face_recovery"]["metrics"]["sharpness_before"]
+        .as_f64()
+        .unwrap();
+    let sharp_after = hi_full["face_recovery"]["metrics"]["sharpness_after"]
+        .as_f64()
+        .unwrap();
+    assert!(
+        sharp_after >= sharp_before,
+        "sharpness must not drop on real-resolution portrait: before={sharp_before:.5} after={sharp_after:.5}"
+    );
+    let expected_simd = disc_os_ffi::simd_kernels::face_recovery_vector_backend(true);
+    assert_eq!(hi_full["face_recovery"]["execution"]["selected"], expected_simd);
+    assert_eq!(
+        hi_full["face_recovery"]["execution"]["device_class"],
+        if expected_simd == "cpu_scalar" {
+            "cpu"
+        } else {
+            "cpu_vector"
+        }
+    );
+
+    // Explicit `accelerator: "cpu"` executes scalar kernel and reports `cpu_scalar` truthfully.
+    let hi_cpu = cli_ok(
+        &data,
+        &json!({
+            "action": "inspect",
+            "source": hi_full_out,
+            "analysis_max_dim": 2048,
+            "accelerator": "cpu",
+        }),
+    );
+    assert_eq!(hi_cpu["face_recovery"]["analysis_max_dim"], 2048);
+    assert_eq!(hi_cpu["face_recovery"]["analysis_width"], hw);
+    assert_eq!(hi_cpu["face_recovery"]["analysis_height"], hh);
+    assert_eq!(hi_cpu["face_recovery"]["faces_detected"], 1);
+    assert_eq!(hi_cpu["face_recovery"]["execution"]["selected"], "cpu_scalar");
+    assert_eq!(hi_cpu["face_recovery"]["execution"]["device_class"], "cpu");
+
+    // Refuses invalid non-zero analysis_max_dim < 16 cleanly over RPC.
+    let err_dim = server.call_err(json!({
+        "action": "inspect",
+        "source": hi_src,
+        "analysis_max_dim": 8,
+    }));
+    assert!(!err_dim.is_empty());
 }

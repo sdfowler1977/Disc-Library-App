@@ -58,6 +58,7 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "detection_threshold",
     "min_face_size",
     "max_faces",
+    "analysis_max_dim",
     "temporal_smoothing",
     "selected_regions",
     "preview_mode",
@@ -66,9 +67,11 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "bitrate_kbps",
 ];
 
-/// Maximum longest-edge dimension for the internal detection analysis grid.
-/// Detected boxes are mapped back to exact full-resolution coordinates.
-const MAX_DETECT_EDGE: usize = 640;
+/// Default longest-edge dimension for the internal detection analysis grid
+/// when the caller leaves `analysis_max_dim` unspecified. Passing `0` analyzes
+/// at native full resolution with no downscaling; any value >= 16 sets an
+/// explicit user-chosen analysis grid edge with no upper cap.
+pub const DEFAULT_ANALYSIS_MAX_DIM: u32 = 640;
 
 /// Operation mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +418,10 @@ pub struct Settings {
     pub detection_threshold: f64,
     pub min_face_size: u32,
     pub max_faces: u32,
+    /// Optional longest-edge analysis grid size in pixels (`0` = native full
+    /// resolution with no downscaling; `>= 16` = user-chosen longest edge with
+    /// no upper cap).
+    pub analysis_max_dim: u32,
     pub temporal_smoothing: f64,
     pub selected_regions: RegionSelection,
     pub preview_mode: PreviewMode,
@@ -435,6 +442,7 @@ impl Default for Settings {
             detection_threshold: 0.50,
             min_face_size: 24,
             max_faces: 0,
+            analysis_max_dim: DEFAULT_ANALYSIS_MAX_DIM,
             temporal_smoothing: 0.65,
             selected_regions: RegionSelection::default(),
             preview_mode: PreviewMode::Recovered,
@@ -479,6 +487,13 @@ impl Settings {
                 .ok_or_else(|| format!("max_faces must be a whole number, got {value}"))?;
             settings.max_faces = u32::try_from(number)
                 .map_err(|_| format!("max_faces carries {number}, which is out of range"))?;
+        }
+        if let Some(value) = request.get("analysis_max_dim") {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("analysis_max_dim must be a whole number, got {value}"))?;
+            settings.analysis_max_dim = u32::try_from(number)
+                .map_err(|_| format!("analysis_max_dim carries {number}, which is out of range"))?;
         }
         if let Some(value) = request.get("selected_regions") {
             settings.selected_regions = RegionSelection::from_value(value)?;
@@ -537,6 +552,12 @@ impl Settings {
             return Err(format!(
                 "min_face_size must be at least 8 pixels, got {}",
                 self.min_face_size
+            ));
+        }
+        if self.analysis_max_dim != 0 && self.analysis_max_dim < 16 {
+            return Err(format!(
+                "analysis_max_dim must be 0 (full resolution) or at least 16 pixels, got {}",
+                self.analysis_max_dim
             ));
         }
         Ok(())
@@ -760,6 +781,8 @@ pub struct Report {
     pub elapsed_ms: u128,
     pub frame_width: usize,
     pub frame_height: usize,
+    pub analysis_width: usize,
+    pub analysis_height: usize,
     /// Detected regions from the primary/representative frame (first frame with
     /// faces, or frame 0 if none) for inspection and UI region selection.
     pub regions: Vec<DetectedFace>,
@@ -797,6 +820,10 @@ impl Report {
             self.frame_width = other.frame_width;
             self.frame_height = other.frame_height;
         }
+        if self.analysis_width == 0 {
+            self.analysis_width = other.analysis_width;
+            self.analysis_height = other.analysis_height;
+        }
         if self.regions.is_empty() && !other.regions.is_empty() {
             self.regions = other.regions.clone();
         }
@@ -820,6 +847,9 @@ impl Report {
             "detection_threshold": settings.detection_threshold,
             "min_face_size": settings.min_face_size,
             "max_faces": settings.max_faces,
+            "analysis_max_dim": settings.analysis_max_dim,
+            "analysis_width": self.analysis_width,
+            "analysis_height": self.analysis_height,
             "temporal_smoothing": settings.temporal_smoothing,
             "selected_regions": settings.selected_regions.format_text(),
             "preview_mode": settings.preview_mode.key(),
@@ -984,23 +1014,12 @@ fn rgb_to_ycbcr(rgb: [f64; 3]) -> [f64; 3] {
     [y, cb, cr]
 }
 
-/// Convert YCbCr (`y in [0,1]`, `cb, cr in [-0.5, 0.5]`) back to normalized RGB.
-#[inline]
-fn ycbcr_to_rgb(ycc: [f64; 3]) -> [f64; 3] {
-    let y = ycc[0];
-    let cb = ycc[1];
-    let cr = ycc[2];
-    let r = (y + 1.402 * cr).clamp(0.0, 1.0);
-    let g = (y - 0.344136 * cb - 0.714136 * cr).clamp(0.0, 1.0);
-    let b = (y + 1.772 * cb).clamp(0.0, 1.0);
-    [r, g, b]
-}
-
 /// Luminance-compensated chromatic skin probability in `[0.0, 1.0]`.
 ///
 /// Covers light, medium, olive, brown, and deep skin tones across warm and
-/// daylight illumination while assigning near-zero score to sky blue, foliage
-/// green, neutral gray, pure white/black, and oversaturated synthetic hues.
+/// daylight illumination while rejecting sky blue, foliage green, neutral gray,
+/// vivid crimson/flag red, vivid orange/gold reflections, and clipped pure
+/// white/black.
 #[inline]
 fn skin_likelihood(rgb: [f64; 3]) -> f64 {
     let [y, cb, cr] = rgb_to_ycbcr(rgb);
@@ -1009,7 +1028,30 @@ fn skin_likelihood(rgb: [f64; 3]) -> f64 {
     let cr8 = (cr + 0.5) * 255.0;
 
     // Exclude near-black shadows and clipped pure white highlights.
-    if y8 < 18.0 || y8 > 250.0 {
+    if y8 < 22.0 || y8 > 248.0 {
+        return 0.0;
+    }
+
+    // Reject vivid red (flag stripes, crimson) and vivid orange/yellow (gold visors).
+    if cr8 > 175.0 || cb8 < 76.0 {
+        return 0.0;
+    }
+
+    let r = rgb[0];
+    let g = rgb[1];
+    let b = rgb[2];
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let sat = if max_c > 1e-6 {
+        (max_c - min_c) / max_c
+    } else {
+        0.0
+    };
+    // Human skin across all tones has bounded chromatic saturation and warm R>=G>=B order.
+    if sat > 0.72 || r < g * 0.94 || r < b * 1.03 || g < b * 0.88 {
+        return 0.0;
+    }
+    if max_c > 1e-6 && (r - g) / max_c > 0.56 {
         return 0.0;
     }
 
@@ -1017,44 +1059,38 @@ fn skin_likelihood(rgb: [f64; 3]) -> f64 {
     let (cb_center, cb_spread, cr_center, cr_spread) = if y8 < 125.0 {
         let t = (125.0 - y8) / 125.0;
         (
-            106.0 + 10.0 * t,
-            24.0 - 4.0 * t,
-            152.0 - 12.0 * t,
+            107.0 + 9.0 * t,
             21.0 - 3.0 * t,
+            151.0 - 11.0 * t,
+            18.5 - 2.5 * t,
         )
     } else if y8 > 195.0 {
         let t = (y8 - 195.0) / 60.0;
         (
-            106.0 + 11.0 * t,
-            24.0 - 5.0 * t,
-            152.0 - 14.0 * t,
+            107.0 + 10.0 * t,
             21.0 - 4.0 * t,
+            151.0 - 13.0 * t,
+            18.5 - 3.5 * t,
         )
     } else {
-        (106.0, 24.0, 152.0, 21.0)
+        (107.0, 21.0, 151.0, 18.5)
     };
 
     // Require genuine warm chromaticity (reject achromatic gray walls/shadows).
     let chroma_sq = (cb8 - 128.0) * (cb8 - 128.0) + (cr8 - 128.0) * (cr8 - 128.0);
-    if chroma_sq < 36.0 {
+    if chroma_sq < 42.0 {
         return 0.0;
     }
 
     let dcb = (cb8 - cb_center) / cb_spread.max(8.0);
     let dcr = (cr8 - cr_center) / cr_spread.max(8.0);
     let dist_sq = dcb * dcb + dcr * dcr;
-    if dist_sq > 6.0 {
+    if dist_sq > 4.8 {
         return 0.0;
     }
     let mut score = (-0.5 * dist_sq).exp();
-
-    // Soft warm-hue guard: skin has R >= B and R not much darker than G.
-    if rgb[0] < rgb[2] * 0.96 || rgb[0] < rgb[1] * 0.90 {
-        score *= 0.25;
-    }
-    // Reject overly saturated magenta/neon red.
-    if cr8 > 186.0 || cb8 < 68.0 {
-        score *= 0.25;
+    if sat > 0.58 {
+        score *= ((0.72 - sat) / 0.14).clamp(0.0, 1.0);
     }
     score.clamp(0.0, 1.0)
 }
@@ -1062,6 +1098,144 @@ fn skin_likelihood(rgb: [f64; 3]) -> f64 {
 // ============================================================================
 // Pure-Rust Multi-Scale Local Face Detector
 // ============================================================================
+
+/// Result of attempting optional GPU/NPU BT.601 luminance dispatch on the
+/// detection analysis grid.
+struct DeviceLumaResult {
+    luma: Vec<f32>,
+    _lease: DispatchLease,
+    backend: String,
+    device_name: String,
+    unified: bool,
+    resident_bytes: u64,
+    transfer_bytes: u64,
+}
+
+/// Attempt optional GPU/NPU 1x1 BT.601 luminance convolution on the detection
+/// grid when requested (`auto`, `gpu`, or `npu`) and unmasked, validating
+/// readback accuracy against the deterministic reference before accepting.
+fn try_gpu_npu_luma(
+    settings: &Settings,
+    width: usize,
+    height: usize,
+    policy: &BudgetPolicy,
+    r_plane: &[f64],
+    g_plane: &[f64],
+    b_plane: &[f64],
+) -> Result<DeviceLumaResult, String> {
+    if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+        return Err("CPU/SIMD accelerator selected".into());
+    }
+    if gpu_masked_by_env() {
+        return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
+    }
+    if width < 16 || height < 16 {
+        return Err("analysis grid dimensions below GPU/NPU tile threshold".into());
+    }
+    let report = match settings.accelerator {
+        AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
+        AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
+        AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
+    };
+    let plane = width
+        .checked_mul(height)
+        .ok_or_else(|| "analysis grid dimensions overflow".to_owned())?;
+    let input_len = plane
+        .checked_mul(3)
+        .ok_or_else(|| "accelerator input tensor overflows".to_owned())?;
+    let output_len = plane;
+    let transfer_bytes = (input_len.saturating_add(output_len))
+        .saturating_mul(std::mem::size_of::<f32>()) as u64;
+    let resident_bytes = transfer_bytes.saturating_add(27 * 4);
+
+    let want_backend = match settings.accelerator {
+        AcceleratorMode::Gpu => Some("gpu"),
+        AcceleratorMode::Npu => Some("npu"),
+        _ => None,
+    };
+    let Some(device) = report.devices.iter().find(|d| {
+        let ok = match d.backend.as_str() {
+            "gpu" => report.gpu.is_ok(),
+            "npu" => report.npu.is_ok(),
+            _ => false,
+        };
+        if !ok || want_backend.is_some_and(|w| w != d.backend) {
+            return false;
+        }
+        let mut dev_policy = policy.clone();
+        dev_policy.capacity.accelerator_total = d
+            .dedicated_bytes
+            .filter(|v| *v != 0)
+            .or(d.shared_bytes)
+            .unwrap_or(0);
+        dev_policy.mode.is_yolo() || dev_policy.accelerator_ceiling() >= resident_bytes
+    }) else {
+        return Err("no verified compatible GPU/NPU device within memory budget".into());
+    };
+
+    let mut input = WorkBuffer::<f32>::zeroed(input_len, policy, "accelerator luma input")?;
+    for i in 0..plane {
+        input.data[i] = r_plane[i] as f32;
+        input.data[plane + i] = g_plane[i] as f32;
+        input.data[2 * plane + i] = b_plane[i] as f32;
+    }
+
+    // 3x3 convolution kernel with only center tap [4] populated = exact 1x1 BT.601 luma.
+    let mut weights = [0.0f32; 27];
+    weights[4] = 0.299;
+    weights[9 + 4] = 0.587;
+    weights[18 + 4] = 0.114;
+
+    let id = format!("{}:{}", device.backend, device.id);
+    struct RestoreDevice(Option<String>);
+    impl Drop for RestoreDevice {
+        fn drop(&mut self) {
+            disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
+        }
+    }
+    let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+    let output = disc_os_ffi::compute::convolve(
+        device.backend == "npu",
+        &input.data,
+        width,
+        height,
+        3,
+        1,
+        &weights,
+    )?;
+    drop(input);
+    if output.len() != output_len || output.iter().any(|v| !v.is_finite()) {
+        return Err("accelerator returned non-finite or short luma readback".into());
+    }
+    let step = (plane / 64).max(1);
+    for idx in (0..plane).step_by(step) {
+        let expected =
+            0.299 * (r_plane[idx] as f32) + 0.587 * (g_plane[idx] as f32) + 0.114 * (b_plane[idx] as f32);
+        if (output[idx] - expected).abs() > 1e-4 {
+            return Err("accelerator readback diverged from deterministic reference".into());
+        }
+    }
+    let out_bytes = (output_len * std::mem::size_of::<f32>()) as u64;
+    let lease = reserve_dispatch(policy, out_bytes, None)
+        .map_err(|err| format!("accelerator luma readback ({out_bytes} bytes): {err}"))?;
+    let unified = device.dedicated_bytes.unwrap_or(0) == 0;
+    Ok(DeviceLumaResult {
+        luma: output,
+        _lease: lease,
+        backend: device.backend.clone(),
+        device_name: format!("{} ({})", device.name, id),
+        unified,
+        resident_bytes,
+        transfer_bytes: if unified { 0 } else { transfer_bytes },
+    })
+}
+
+/// Runtime compute execution trace produced by the actual kernels that ran.
+struct ComputeExecutionTrace {
+    cpu_backend: &'static str,
+    device_luma: Option<DeviceLumaResult>,
+    fallback: Option<(String, String)>,
+}
 
 /// Summed-area tables (integral images) on the detection analysis grid.
 struct IntegralGrid {
@@ -1078,12 +1252,17 @@ struct IntegralGrid {
 }
 
 impl IntegralGrid {
-    fn build<P: PixelPlane>(plane: &P, policy: &BudgetPolicy) -> R<Self> {
+    fn build<P: PixelPlane>(
+        plane: &P,
+        settings: &Settings,
+        policy: &BudgetPolicy,
+    ) -> R<(Self, ComputeExecutionTrace)> {
         let src_w = plane.width();
         let src_h = plane.height();
         let longest = src_w.max(src_h).max(1);
-        let (gw, gh) = if longest > MAX_DETECT_EDGE {
-            let ratio = MAX_DETECT_EDGE as f64 / longest as f64;
+        let analysis_max_dim = settings.analysis_max_dim as usize;
+        let (gw, gh) = if analysis_max_dim > 0 && longest > analysis_max_dim {
+            let ratio = analysis_max_dim as f64 / longest as f64;
             (
                 ((src_w as f64 * ratio).round() as usize).max(16),
                 ((src_h as f64 * ratio).round() as usize).max(16),
@@ -1097,24 +1276,72 @@ impl IntegralGrid {
         let pixels = gw
             .checked_mul(gh)
             .ok_or("Face detector grid dimensions overflow")?;
+        let mut r_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector red grid")?;
+        let mut g_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector green grid")?;
+        let mut b_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector blue grid")?;
         let mut y_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector luma grid")?;
+        let mut cb_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector cb grid")?;
+        let mut cr_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector cr grid")?;
         let mut skin_buf = WorkBuffer::<f64>::zeroed(pixels, policy, "detector skin grid")?;
-        let mut chroma_sum = 0.0f64;
 
         for gy in 0..gh {
             let sy = (((gy as f64 + 0.5) * scale_y) as usize).min(src_h - 1);
             for gx in 0..gw {
                 let sx = (((gx as f64 + 0.5) * scale_x) as usize).min(src_w - 1);
                 let rgb = plane.read_rgb(sx, sy);
-                let [y, cb, cr] = rgb_to_ycbcr(rgb);
                 let idx = gy * gw + gx;
-                y_buf.data[idx] = y;
+                r_buf.data[idx] = rgb[0];
+                g_buf.data[idx] = rgb[1];
+                b_buf.data[idx] = rgb[2];
                 skin_buf.data[idx] = skin_likelihood(rgb);
-                chroma_sum += (cb.abs() + cr.abs()) * 255.0;
             }
+        }
+
+        // Real runtime-dispatched CPU SIMD YCbCr conversion (exact executed ISA recorded).
+        let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+        let cpu_backend = disc_os_ffi::simd_kernels::face_rgb_to_ycbcr_planar_f64(
+            &r_buf.data,
+            &g_buf.data,
+            &b_buf.data,
+            &mut y_buf.data,
+            &mut cb_buf.data,
+            &mut cr_buf.data,
+            allow_simd,
+        );
+
+        // Optional real GPU/NPU dispatch when eligible and unmasked (auto/gpu/npu).
+        let mut device_luma: Option<DeviceLumaResult> = None;
+        let mut fallback: Option<(String, String)> = None;
+        if matches!(
+            settings.accelerator,
+            AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+        ) {
+            match try_gpu_npu_luma(settings, gw, gh, policy, &r_buf.data, &g_buf.data, &b_buf.data) {
+                Ok(dev) => {
+                    for (dst, &src) in y_buf.data.iter_mut().zip(dev.luma.iter()) {
+                        *dst = f64::from(src);
+                    }
+                    device_luma = Some(dev);
+                }
+                Err(reason) => {
+                    if matches!(settings.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                        fallback = Some((settings.accelerator.key().to_owned(), reason));
+                    }
+                }
+            }
+        }
+
+        let mut chroma_sum = 0.0f64;
+        for i in 0..pixels {
+            chroma_sum += (cb_buf.data[i].abs() + cr_buf.data[i].abs()) * 255.0;
         }
         let mean_chroma = chroma_sum / (pixels.max(1) as f64);
         let grayscale = mean_chroma < 4.5;
+        drop(r_buf);
+        drop(g_buf);
+        drop(b_buf);
+        drop(cb_buf);
+        drop(cr_buf);
 
         let stride = gw + 1;
         let sat_len = stride
@@ -1159,18 +1386,25 @@ impl IntegralGrid {
             }
         }
 
-        Ok(Self {
-            width: gw,
-            height: gh,
-            scale_x,
-            scale_y,
-            grayscale,
-            sat_y,
-            sat_y2,
-            sat_skin,
-            sat_gx,
-            sat_gy,
-        })
+        Ok((
+            Self {
+                width: gw,
+                height: gh,
+                scale_x,
+                scale_y,
+                grayscale,
+                sat_y,
+                sat_y2,
+                sat_skin,
+                sat_gx,
+                sat_gy,
+            },
+            ComputeExecutionTrace {
+                cpu_backend,
+                device_luma,
+                fallback,
+            },
+        ))
     }
 
     #[inline]
@@ -1199,35 +1433,47 @@ impl IntegralGrid {
 
     /// Evaluate local facial structure + photometric likelihood for one candidate box.
     fn score_window(&self, bx: usize, by: usize, bw: usize, bh: usize) -> f64 {
-        if bw < 8 || bh < 8 || bx + bw > self.width || by + bh > self.height {
+        if bw < 10 || bh < 12 || bx + bw > self.width || by + bh > self.height {
             return 0.0;
         }
 
-        // 1. Skin likelihood inside central face oval, forehead, cheeks, and chin (in color mode).
+        // 1. Luminance statistics and variance sanity check.
+        let mean_y = self.rect_mean(&self.sat_y.data, bx, by, bx + bw, by + bh);
+        let mean_y2 = self.rect_mean(&self.sat_y2.data, bx, by, bx + bw, by + bh);
+        let var_y = (mean_y2 - mean_y * mean_y).max(0.0);
+        let std_y = var_y.sqrt();
+        // Flat or smoothly blurred regions (walls, wood paneling, out-of-focus bokeh)
+        // have insufficient luminance contrast for real facial structure.
+        if std_y < 0.048 {
+            return 0.0;
+        }
+        let norm = std_y.max(0.075);
+
+        // 2. Skin likelihood inside central face oval, forehead, cheeks, bridge, and chin (color mode).
         let skin_center = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.16, 0.12, 0.84, 0.88);
-        let skin_core = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.22, 0.44, 0.78, 0.64);
-        let skin_forehead = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.25, 0.06, 0.75, 0.22);
-        let skin_bridge = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.42, 0.25, 0.58, 0.46);
+        let skin_core = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.20, 0.44, 0.80, 0.64);
+        let skin_forehead = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.24, 0.06, 0.76, 0.22);
+        let skin_bridge = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.42, 0.25, 0.58, 0.48);
         let skin_chin = self.sub_mean(&self.sat_skin.data, bx, by, bw, bh, 0.30, 0.82, 0.70, 0.95);
         if !self.grayscale {
-            if skin_center < 0.32
-                || skin_core < 0.42
-                || skin_forehead < 0.30
-                || skin_bridge < 0.35
-                || skin_chin < 0.25
+            if skin_center < 0.40
+                || skin_core < 0.50
+                || skin_forehead < 0.34
+                || skin_bridge < 0.42
+                || skin_chin < 0.28
             {
                 return 0.0;
             }
-            // Reject tiny sub-patches embedded completely inside a much larger skin region
-            // (e.g. nostrils/lips mistaken for a miniature face inside cheeks).
+            // Reject boxes embedded inside an undifferentiated continuous warm surface
+            // (wood paneling, large skin patch, neck strip) lacking silhouette contrast.
             let pad_x = (bw / 4).max(2);
             let pad_y = (bh / 4).max(2);
-            let ext_left = if bx >= pad_x {
+            let ext_left_s = if bx >= pad_x {
                 self.rect_mean(&self.sat_skin.data, bx - pad_x, by + bh / 4, bx, by + (bh * 3) / 4)
             } else {
                 0.0
             };
-            let ext_right = if bx + bw + pad_x <= self.width {
+            let ext_right_s = if bx + bw + pad_x <= self.width {
                 self.rect_mean(
                     &self.sat_skin.data,
                     bx + bw,
@@ -1238,16 +1484,12 @@ impl IntegralGrid {
             } else {
                 0.0
             };
-            let ext_top = if by >= pad_y {
+            let ext_top_s = if by >= pad_y {
                 self.rect_mean(&self.sat_skin.data, bx + bw / 4, by - pad_y, bx + (bw * 3) / 4, by)
             } else {
                 0.0
             };
-            if ext_top > 0.50 && ext_left > 0.50 && ext_right > 0.50 {
-                return 0.0;
-            }
-            // Also reject boxes that clip only half a face vertically (skin continues heavily above AND below).
-            let ext_bot = if by + bh + pad_y <= self.height {
+            let ext_bot_s = if by + bh + pad_y <= self.height {
                 self.rect_mean(
                     &self.sat_skin.data,
                     bx + bw / 4,
@@ -1258,70 +1500,210 @@ impl IntegralGrid {
             } else {
                 0.0
             };
-            if ext_top > 0.55 && ext_bot > 0.55 {
-                return 0.0;
+            if ext_top_s > 0.55 && ext_left_s > 0.55 && ext_right_s > 0.55 {
+                let ext_top_y = self.rect_mean(
+                    &self.sat_y.data,
+                    bx + bw / 4,
+                    by - pad_y,
+                    bx + (bw * 3) / 4,
+                    by,
+                );
+                let ext_left_y = self.rect_mean(
+                    &self.sat_y.data,
+                    bx - pad_x,
+                    by + bh / 4,
+                    bx,
+                    by + (bh * 3) / 4,
+                );
+                let ext_right_y = self.rect_mean(
+                    &self.sat_y.data,
+                    bx + bw,
+                    by + bh / 4,
+                    bx + bw + pad_x,
+                    by + (bh * 3) / 4,
+                );
+                let ring_y = (ext_top_y + ext_left_y + ext_right_y) / 3.0;
+                let face_core_y =
+                    self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.20, 0.42, 0.80, 0.64);
+                // Reject only when the box has no head-vs-background luminance silhouette
+                // (e.g. a patch of warm wood paneling or interior of a larger skin blob).
+                if (face_core_y - ring_y).abs() < norm * 0.55 {
+                    return 0.0;
+                }
+            }
+            if ext_top_s > 0.58 && ext_bot_s > 0.58 {
+                let ext_top_y = self.rect_mean(
+                    &self.sat_y.data,
+                    bx + bw / 4,
+                    by - pad_y,
+                    bx + (bw * 3) / 4,
+                    by,
+                );
+                let ext_bot_y = self.rect_mean(
+                    &self.sat_y.data,
+                    bx + bw / 4,
+                    by + bh,
+                    bx + (bw * 3) / 4,
+                    by + bh + pad_y,
+                );
+                let face_core_y =
+                    self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.20, 0.42, 0.80, 0.64);
+                if (face_core_y - 0.5 * (ext_top_y + ext_bot_y)).abs() < norm * 0.50 {
+                    return 0.0;
+                }
+            }
+            // Reject warm-wall windows where both left and right exteriors match face skin AND luma.
+            if ext_left_s > 0.52 && ext_right_s > 0.52 {
+                let ext_left_y = self.rect_mean(&self.sat_y.data, bx - pad_x, by + bh / 4, bx, by + (bh * 3) / 4);
+                let ext_right_y = self.rect_mean(
+                    &self.sat_y.data,
+                    bx + bw,
+                    by + bh / 4,
+                    bx + bw + pad_x,
+                    by + (bh * 3) / 4,
+                );
+                let side_y = 0.5 * (ext_left_y + ext_right_y);
+                let face_core_y = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.20, 0.42, 0.80, 0.64);
+                if (face_core_y - side_y).abs() < norm * 0.50 {
+                    return 0.0;
+                }
             }
         }
 
-        // 2. Luminance statistics and variance sanity check.
-        let mean_y = self.rect_mean(&self.sat_y.data, bx, by, bx + bw, by + bh);
-        let mean_y2 = self.rect_mean(&self.sat_y2.data, bx, by, bx + bw, by + bh);
-        let var_y = (mean_y2 - mean_y * mean_y).max(0.0);
-        let std_y = var_y.sqrt();
-        // Flat regions have no facial structure.
-        if std_y < 0.022 {
-            return 0.0;
-        }
-        let norm = std_y.max(0.065);
+        // 3. Bilateral eye-socket photometric structure (invariant to side lighting,
+        // low hairlines/bangs, and high sclera contrast on deep skin tones).
+        let forehead_l = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.18, 0.06, 0.48, 0.21);
+        let forehead_r = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.52, 0.06, 0.82, 0.21);
+        let forehead = 0.5 * (forehead_l + forehead_r);
+        let left_eye = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.15, 0.25, 0.41, 0.43);
+        let left_eye_y2 = self.sub_mean(&self.sat_y2.data, bx, by, bw, bh, 0.15, 0.25, 0.41, 0.43);
+        let left_eye_std = (left_eye_y2 - left_eye * left_eye).max(0.0).sqrt();
+        let bridge = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.42, 0.24, 0.58, 0.48);
+        let right_eye = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.59, 0.25, 0.85, 0.43);
+        let right_eye_y2 = self.sub_mean(&self.sat_y2.data, bx, by, bw, bh, 0.59, 0.25, 0.85, 0.43);
+        let right_eye_std = (right_eye_y2 - right_eye * right_eye).max(0.0).sqrt();
+        let left_cheek = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.15, 0.46, 0.42, 0.62);
+        let left_cheek_y2 = self.sub_mean(&self.sat_y2.data, bx, by, bw, bh, 0.15, 0.46, 0.42, 0.62);
+        let left_cheek_std = (left_cheek_y2 - left_cheek * left_cheek).max(0.0).sqrt();
+        let right_cheek = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.58, 0.46, 0.85, 0.62);
+        let right_cheek_y2 = self.sub_mean(&self.sat_y2.data, bx, by, bw, bh, 0.58, 0.46, 0.85, 0.62);
+        let right_cheek_std = (right_cheek_y2 - right_cheek * right_cheek).max(0.0).sqrt();
+        let cheek_std = 0.5 * (left_cheek_std + right_cheek_std);
 
-        // 3. Eye-band vs forehead & upper cheeks photometric structure.
-        let forehead = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.22, 0.07, 0.78, 0.22);
-        let eye_band = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.14, 0.25, 0.86, 0.43);
-        let cheeks = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.18, 0.46, 0.82, 0.62);
-        let forehead_drop = (forehead - eye_band) / norm;
-        let cheek_drop = (cheeks - eye_band) / norm;
-        if forehead_drop < -0.15 && cheek_drop < 0.05 {
-            return 0.0;
-        }
-        let s_eye_band = ((forehead_drop.max(0.0) * 0.45 + cheek_drop.max(0.0) * 0.55) / 0.55)
-            .clamp(0.0, 1.0);
+        let left_bridge = (bridge - left_eye) / norm;
+        let right_bridge = (bridge - right_eye) / norm;
+        let left_cheek_drop = (left_cheek - left_eye) / norm;
+        let right_cheek_drop = (right_cheek - right_eye) / norm;
+        let left_fh_drop = (forehead_l - left_eye) / norm;
+        let right_fh_drop = (forehead_r - right_eye) / norm;
+        // Forehead may include dark hair/bangs; cheeks below eyes remain skin.
+        let left_vert = left_cheek_drop.max(0.45 * left_fh_drop + 0.55 * left_cheek_drop);
+        let right_vert = right_cheek_drop.max(0.45 * right_fh_drop + 0.55 * right_cheek_drop);
 
-        // 4. Bilateral eye pair + brighter nose bridge between eyes.
-        let left_eye = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.16, 0.26, 0.41, 0.43);
-        let bridge = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.42, 0.25, 0.58, 0.46);
-        let right_eye = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.59, 0.26, 0.84, 0.43);
-        let left_drop = (bridge - left_eye) / norm;
-        let right_drop = (bridge - right_eye) / norm;
-        if left_drop < 0.04 || right_drop < 0.04 {
+        // High sclera-vs-iris contrast on deep skin tones produces strong bilateral
+        // eye variance even when mean eye luminance approaches nose-bridge skin.
+        let strong_bilateral_eye_var = left_eye_std > cheek_std * 1.65
+            && right_eye_std > cheek_std * 1.65
+            && left_eye_std.min(right_eye_std) / norm > 0.55;
+
+        if !strong_bilateral_eye_var {
+            if left_bridge < 0.12 || right_bridge < 0.12 {
+                return 0.0;
+            }
+            if left_vert < 0.06 || right_vert < 0.06 {
+                return 0.0;
+            }
+        } else if left_bridge < -0.15 || right_bridge < -0.15 {
             return 0.0;
         }
-        let min_eye_drop = left_drop.min(right_drop);
-        let eye_balance = 1.0 - ((left_eye - right_eye).abs() / (norm * 1.1)).clamp(0.0, 1.0);
+        let eye_diff = (left_eye - right_eye).abs() / norm;
+        if eye_diff > 1.15 {
+            return 0.0;
+        }
+
+        let min_bridge = left_bridge
+            .min(right_bridge)
+            .max(if strong_bilateral_eye_var {
+                (left_eye_std.min(right_eye_std) / norm) * 0.42
+            } else {
+                0.0
+            });
+        let min_vert = left_vert
+            .min(right_vert)
+            .max(if strong_bilateral_eye_var {
+                (left_eye_std.min(right_eye_std) / norm) * 0.42
+            } else {
+                0.0
+            });
+        let eye_balance = (1.0 - eye_diff / 1.15).clamp(0.0, 1.0);
+
+        // 4. Eye gradient concentration (2D eye edges > smooth cheeks; rejects 1D wood/stripes).
         let eye_gy = 0.5
-            * (self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.16, 0.24, 0.41, 0.44)
-                + self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.59, 0.24, 0.84, 0.44));
+            * (self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.15, 0.24, 0.41, 0.44)
+                + self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.59, 0.24, 0.85, 0.44));
+        let eye_gx = 0.5
+            * (self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.15, 0.24, 0.41, 0.44)
+                + self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.59, 0.24, 0.85, 0.44));
+        let cheek_gy = 0.5
+            * (self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.15, 0.47, 0.39, 0.63)
+                + self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.61, 0.47, 0.85, 0.63));
+        let cheek_gx = 0.5
+            * (self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.15, 0.47, 0.39, 0.63)
+                + self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.61, 0.47, 0.85, 0.63));
         let box_gy = self.rect_mean(&self.sat_gy.data, bx, by, bx + bw, by + bh).max(1e-4);
-        let eye_edge_ratio = (eye_gy / box_gy).clamp(0.0, 2.5) / 1.4;
-        let s_eye_pair = ((min_eye_drop / 0.40).clamp(0.0, 1.0) * 0.50
-            + eye_balance * 0.28
-            + eye_edge_ratio.clamp(0.0, 1.0) * 0.22)
+
+        // Scale-invariant edge energy across the eye box: for a step edge of fixed
+        // contrast, mean per-pixel gradient scales as 1/bh, so `grad * (bh / 100.0)`
+        // stays constant across analysis resolutions (from 160px up to 8K full-res).
+        let grad_scale = (bh as f64 / 100.0).max(0.5);
+
+        // Reject pure vertical grain (wood paneling), pure horizontal stripes (flags),
+        // or smooth low-gradient surfaces lacking crisp eyelids/irises.
+        if eye_gy * grad_scale < 0.022 || eye_gy < eye_gx * 0.35 || eye_gx < eye_gy * 0.26 {
+            return 0.0;
+        }
+        // Eyes must have stronger horizontal structure than the smoother cheeks below them.
+        if eye_gy < cheek_gy * 1.05 || eye_gy < box_gy * 0.82 {
+            return 0.0;
+        }
+        let eye_vs_cheek = ((eye_gy + eye_gx) / (cheek_gy + cheek_gx + 1e-4)).clamp(0.0, 3.0);
+        if eye_vs_cheek < 1.02 {
+            return 0.0;
+        }
+        let eye_edge_ratio = (eye_gy / box_gy).clamp(0.0, 2.4) / 1.45;
+        let s_eye_band = (min_vert / 0.45).clamp(0.0, 1.0);
+        let s_eye_pair = ((min_bridge / 0.45).clamp(0.0, 1.0) * 0.46
+            + eye_balance * 0.26
+            + eye_edge_ratio.clamp(0.0, 1.0) * 0.28)
             .clamp(0.0, 1.0);
-        if s_eye_pair < 0.22 {
+        if s_eye_pair < 0.30 {
             return 0.0;
         }
 
-        // 5. Mouth / lower-face structure (darker lip line vs philtrum/chin).
-        let philtrum = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.28, 0.55, 0.72, 0.66);
-        let mouth = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.26, 0.67, 0.74, 0.83);
-        let chin = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.30, 0.84, 0.70, 0.94);
-        let mouth_drop = ((philtrum - mouth).max(0.0) * 0.60 + (chin - mouth).max(0.0) * 0.40) / norm;
-        let mouth_gy = self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.26, 0.66, 0.74, 0.84);
-        let mouth_edge = (mouth_gy / box_gy).clamp(0.0, 2.0) / 1.2;
-        let s_mouth = ((mouth_drop / 0.35).clamp(0.0, 1.0) * 0.65
-            + mouth_edge.clamp(0.0, 1.0) * 0.35)
+        // 5. Mouth / lower-face structure (handles both closed lips and smiling teeth).
+        let philtrum = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.28, 0.54, 0.72, 0.65);
+        let mouth = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.24, 0.66, 0.76, 0.84);
+        let mouth_y2 = self.sub_mean(&self.sat_y2.data, bx, by, bw, bh, 0.24, 0.66, 0.76, 0.84);
+        let mouth_std = (mouth_y2 - mouth * mouth).max(0.0).sqrt();
+        let chin = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.30, 0.84, 0.70, 0.95);
+        let mouth_drop =
+            ((philtrum - mouth).max(0.0) * 0.60 + (chin - mouth).max(0.0) * 0.40) / norm;
+        let mouth_gy = self.sub_mean(&self.sat_gy.data, bx, by, bw, bh, 0.24, 0.66, 0.76, 0.84);
+        let mouth_contrast = mouth_drop.max((mouth_std / norm) * 0.70);
+        if mouth_gy * grad_scale < 0.018 || (mouth_gy < cheek_gy * 0.88 && mouth_contrast < 0.22) {
+            return 0.0;
+        }
+        let mouth_edge = (mouth_gy / box_gy).clamp(0.0, 2.2) / 1.25;
+        let s_mouth = ((mouth_contrast / 0.38).clamp(0.0, 1.0) * 0.58
+            + mouth_edge.clamp(0.0, 1.0) * 0.42)
             .clamp(0.0, 1.0);
+        if s_mouth < 0.20 {
+            return 0.0;
+        }
 
-        // 6. Left-right bilateral symmetry over a 6x5 interior grid.
+        // 6. Lighting-invariant left-right bilateral symmetry (mean-centered per half).
+        let left_half_mean = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.10, 0.12, 0.50, 0.92);
+        let right_half_mean = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.50, 0.12, 0.90, 0.92);
         let mut sym_err = 0.0f64;
         let mut sym_count = 0.0f64;
         for row in 0..5 {
@@ -1332,31 +1714,21 @@ impl IntegralGrid {
                 let lx1 = lx0 + (0.40 / 3.0);
                 let rx1 = 1.0 - lx0;
                 let rx0 = 1.0 - lx1;
-                let ly = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, lx0, ry0, lx1, ry1);
-                let ry = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, rx0, ry0, rx1, ry1);
+                let ly = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, lx0, ry0, lx1, ry1)
+                    - left_half_mean;
+                let ry = self.sub_mean(&self.sat_y.data, bx, by, bw, bh, rx0, ry0, rx1, ry1)
+                    - right_half_mean;
                 sym_err += (ly - ry).abs();
                 sym_count += 1.0;
             }
         }
-        let s_sym = (1.0 - (sym_err / sym_count) / (norm * 0.95)).clamp(0.0, 1.0);
-        if s_sym < 0.35 {
+        let s_sym = (1.0 - (sym_err / sym_count) / (norm * 0.85)).clamp(0.0, 1.0);
+        if s_sym < 0.42 {
             return 0.0;
         }
 
-        // 7. Reject uniform high-frequency repetitive clutter (checkerboards/static)
-        // where cheek interiors have as much edge chaos as the eye/mouth bands.
-        let cheek_grad = 0.5
-            * (self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.15, 0.48, 0.36, 0.65)
-                + self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.64, 0.48, 0.85, 0.65));
-        let eye_grad = 0.5
-            * (self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.16, 0.25, 0.41, 0.43)
-                + self.sub_mean(&self.sat_gx.data, bx, by, bw, bh, 0.59, 0.25, 0.84, 0.43))
-            + eye_gy;
-        let s_focus = if eye_grad > cheek_grad * 1.15 {
-            1.0
-        } else {
-            (eye_grad / (cheek_grad * 1.15 + 1e-4)).clamp(0.0, 1.0)
-        };
+        // 7. Focus ratio: eye+mouth structure must dominate flat cheek interiors.
+        let s_focus = ((eye_vs_cheek - 0.85) / 1.15).clamp(0.0, 1.0);
 
         // 8. Oval boundary contrast (corners typically contain hair/background).
         let corner_skin = 0.25
@@ -1368,29 +1740,29 @@ impl IntegralGrid {
             * (self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.0, 0.0, 0.18, 0.18)
                 + self.sub_mean(&self.sat_y.data, bx, by, bw, bh, 0.82, 0.0, 1.0, 0.18));
 
-        let structure = s_eye_band * 0.24
-            + s_eye_pair * 0.34
+        let structure = s_eye_band * 0.25
+            + s_eye_pair * 0.35
             + s_mouth * 0.18
-            + s_sym * 0.16
-            + s_focus * 0.08;
+            + s_sym * 0.12
+            + s_focus * 0.10;
 
         if self.grayscale {
             let oval_contrast = ((forehead - corner_y).abs() / norm).clamp(0.0, 1.0);
             let combined = structure * 0.88 + oval_contrast * 0.12;
-            if s_eye_band < 0.20 || s_mouth < 0.15 {
-                return 0.0;
-            }
             combined.clamp(0.0, 1.0)
         } else {
-            let skin_fit = (skin_center * 0.35
-                + skin_core * 0.30
-                + skin_forehead * 0.20
-                + skin_chin * 0.15)
+            let skin_fit = (skin_center * 0.32
+                + skin_core * 0.32
+                + skin_forehead * 0.18
+                + skin_bridge * 0.10
+                + skin_chin * 0.08)
                 .clamp(0.0, 1.0);
-            let oval_bonus = ((skin_core - corner_skin).max(0.0) / 0.55).clamp(0.0, 1.0);
-            let combined = structure * 0.56 + skin_fit * 0.28 + oval_bonus * 0.16;
-            // Geometric coupling prevents pure-skin blobs without eyes/mouth from passing.
-            (combined * (0.35 + 0.65 * structure.sqrt())).clamp(0.0, 1.0)
+            let oval_skin_drop = ((skin_core - corner_skin).max(0.0) / 0.55).clamp(0.0, 1.0);
+            let oval_luma_drop = ((forehead - corner_y).abs() / (norm * 1.4)).clamp(0.0, 1.0);
+            let oval_bonus = oval_skin_drop.max(oval_luma_drop * 0.85);
+            let combined = structure * 0.60 + skin_fit * 0.26 + oval_bonus * 0.14;
+            // Strong geometric coupling: pure skin blobs without verified eyes+mouth cannot pass.
+            (combined * (0.25 + 0.75 * structure.sqrt())).clamp(0.0, 1.0)
         }
     }
 }
@@ -1406,10 +1778,12 @@ fn detect_faces_on_plane<P: PixelPlane>(
     plane: &P,
     settings: &Settings,
     policy: &BudgetPolicy,
-) -> R<(Vec<RawCandidate>, usize, u64)> {
-    let grid = IntegralGrid::build(plane, policy)?;
+) -> R<(Vec<RawCandidate>, usize, u64, usize, usize, ComputeExecutionTrace)> {
+    let (grid, trace) = IntegralGrid::build(plane, settings, policy)?;
     let src_w = plane.width();
     let src_h = plane.height();
+    let grid_w = grid.width;
+    let grid_h = grid.height;
     let grid_bytes = (grid.sat_y.data.len() * 5 * std::mem::size_of::<f64>()) as u64;
 
     let min_dim = grid.width.min(grid.height);
@@ -1418,7 +1792,7 @@ fn detect_faces_on_plane<P: PixelPlane>(
         .max(12.0) as usize;
     let max_w = ((min_dim as f64) * 0.92).floor() as usize;
     if min_w > max_w || grid.width < 12 || grid.height < 14 {
-        return Ok((Vec::new(), 1, grid_bytes));
+        return Ok((Vec::new(), 1, grid_bytes, grid_w, grid_h, trace));
     }
 
     // Build geometric scale pyramid (aspect ratio 1.20 height/width).
@@ -1432,10 +1806,10 @@ fn detect_faces_on_plane<P: PixelPlane>(
                 scales.push((bw, bh));
             }
         }
-        cur_w *= 1.16;
+        cur_w *= 1.12;
     }
     if scales.is_empty() {
-        return Ok((Vec::new(), 1, grid_bytes));
+        return Ok((Vec::new(), 1, grid_bytes, grid_w, grid_h, trace));
     }
 
     let threshold = settings.detection_threshold;
@@ -1489,40 +1863,7 @@ fn detect_faces_on_plane<P: PixelPlane>(
         }
     }
 
-    // Refine each coarse hit locally (+/- half step) for crisp alignment.
-    for hit in &mut raw_hits {
-        let step_x = (hit.bounds.width / 10).max(1);
-        let step_y = (hit.bounds.height / 10).max(1);
-        let mut best_b = hit.bounds;
-        let mut best_s = hit.confidence;
-        let y_min = hit.bounds.y.saturating_sub(step_y);
-        let y_max = (hit.bounds.y + step_y).min(grid.height - hit.bounds.height);
-        let x_min = hit.bounds.x.saturating_sub(step_x);
-        let x_max = (hit.bounds.x + step_x).min(grid.width - hit.bounds.width);
-        let sub_step = (step_x / 2).max(1);
-        let mut y = y_min;
-        while y <= y_max {
-            let mut x = x_min;
-            while x <= x_max {
-                let s = grid.score_window(x, y, hit.bounds.width, hit.bounds.height);
-                if s > best_s {
-                    best_s = s;
-                    best_b = FaceBox {
-                        x,
-                        y,
-                        width: hit.bounds.width,
-                        height: hit.bounds.height,
-                    };
-                }
-                x += sub_step;
-            }
-            y += sub_step;
-        }
-        hit.bounds = best_b;
-        hit.confidence = best_s;
-    }
-
-    // Deterministic sort: highest confidence first, tie-break by (y, x, width, height).
+    // Deterministic sort before grouping: highest confidence first, then geometry.
     raw_hits.sort_by(|a, b| {
         b.confidence
             .total_cmp(&a.confidence)
@@ -1532,12 +1873,154 @@ fn detect_faces_on_plane<P: PixelPlane>(
             .then_with(|| a.bounds.height.cmp(&b.bounds.height))
     });
 
-    // Non-maximum suppression (IoU >= 0.22, nested containment >= 0.45, or center inside existing box).
+    // Multi-neighbor clustering (Viola-Jones groupRectangles discipline):
+    // true faces fire consistently across nearby shifts and adjacent scales,
+    // whereas isolated texture specks have minimal neighborhood support.
+    struct HitCluster {
+        members: Vec<RawCandidate>,
+    }
+    let mut clusters: Vec<HitCluster> = Vec::new();
+    for hit in raw_hits {
+        let mut matched_idx: Option<usize> = None;
+        for (ci, cluster) in clusters.iter().enumerate() {
+            let rep = cluster.members[0].bounds;
+            let iou = rep.iou(&hit.bounds);
+            let ratio = (rep.width.max(hit.bounds.width) as f64)
+                / (rep.width.min(hit.bounds.width).max(1) as f64);
+            let (hcx, hcy) = hit.bounds.center();
+            let center_in_rep = hcx >= rep.x as f64
+                && hcx <= rep.right() as f64
+                && hcy >= rep.y as f64
+                && hcy <= rep.bottom() as f64;
+            if iou >= 0.32 || (center_in_rep && ratio <= 1.55) {
+                matched_idx = Some(ci);
+                break;
+            }
+        }
+        if let Some(ci) = matched_idx {
+            clusters[ci].members.push(hit);
+        } else {
+            clusters.push(HitCluster { members: vec![hit] });
+        }
+    }
+
+    let mut clustered: Vec<(RawCandidate, usize)> = Vec::new();
+    for cluster in clusters {
+        let support = cluster.members.len();
+        let mut distinct_scales: Vec<usize> = cluster
+            .members
+            .iter()
+            .map(|m| m.bounds.width)
+            .collect();
+        distinct_scales.sort_unstable();
+        distinct_scales.dedup();
+        let scale_count = distinct_scales.len();
+
+        let peak = cluster.members[0];
+        let is_tiny = peak.bounds.width < (min_dim / 8).max(34);
+        let is_small = peak.bounds.width < (min_dim / 5).max(48);
+        // Small sub-windows must show multi-scale & multi-shift consistency so
+        // stray patches on hands, collars, buttons, or visor glints cannot fire.
+        if is_tiny && (support < 5 || scale_count < 2 || peak.confidence < (threshold + 0.18).min(0.90))
+        {
+            continue;
+        }
+        if is_small && (support < 3 || scale_count < 2) {
+            continue;
+        }
+        if !is_small && support < 2 && peak.confidence < (threshold + 0.14).min(0.92) {
+            continue;
+        }
+
+        // Confidence-weighted box fusion over the strongest members in this cluster.
+        let cutoff = peak.confidence * 0.90;
+        let mut w_sum = 0.0f64;
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        let mut sw = 0.0f64;
+        let mut sh = 0.0f64;
+        for m in &cluster.members {
+            if m.confidence >= cutoff {
+                let wt = m.confidence * m.confidence;
+                sx += m.bounds.x as f64 * wt;
+                sy += m.bounds.y as f64 * wt;
+                sw += m.bounds.width as f64 * wt;
+                sh += m.bounds.height as f64 * wt;
+                w_sum += wt;
+            }
+        }
+        let mut best_b = if w_sum > 0.0 {
+            let bw = (sw / w_sum).round().max(10.0) as usize;
+            let bh = (sh / w_sum).round().max(12.0) as usize;
+            FaceBox {
+                x: ((sx / w_sum).round() as usize).min(grid.width.saturating_sub(bw)),
+                y: ((sy / w_sum).round() as usize).min(grid.height.saturating_sub(bh)),
+                width: bw.min(grid.width),
+                height: bh.min(grid.height),
+            }
+        } else {
+            peak.bounds
+        };
+        let mut best_s = grid
+            .score_window(best_b.x, best_b.y, best_b.width, best_b.height)
+            .max(peak.confidence);
+
+        // Local sub-step refinement around the fused box for crisp alignment.
+        let step_x = (best_b.width / 10).max(1);
+        let step_y = (best_b.height / 10).max(1);
+        let y_min = best_b.y.saturating_sub(step_y);
+        let y_max = (best_b.y + step_y).min(grid.height.saturating_sub(best_b.height));
+        let x_min = best_b.x.saturating_sub(step_x);
+        let x_max = (best_b.x + step_x).min(grid.width.saturating_sub(best_b.width));
+        let sub_step = (step_x / 2).max(1);
+        let mut y = y_min;
+        while y <= y_max {
+            let mut x = x_min;
+            while x <= x_max {
+                let s = grid.score_window(x, y, best_b.width, best_b.height);
+                if s > best_s {
+                    best_s = s;
+                    best_b = FaceBox {
+                        x,
+                        y,
+                        width: best_b.width,
+                        height: best_b.height,
+                    };
+                }
+                x += sub_step;
+            }
+            y += sub_step;
+        }
+        if best_s >= threshold {
+            clustered.push((
+                RawCandidate {
+                    bounds: best_b,
+                    confidence: best_s,
+                },
+                support,
+            ));
+        }
+    }
+
+    // Deterministic sort before NMS: favor clusters with both high confidence and
+    // strong multi-shift/multi-scale support so a small chin/jaw sub-box never
+    // suppresses the enclosing full face.
+    clustered.sort_by(|(a, sa), (b, sb)| {
+        let ra = a.confidence + 0.035 * (*sa as f64).ln().min(3.0);
+        let rb = b.confidence + 0.035 * (*sb as f64).ln().min(3.0);
+        rb.total_cmp(&ra)
+            .then_with(|| b.bounds.area().cmp(&a.bounds.area()))
+            .then_with(|| a.bounds.y.cmp(&b.bounds.y))
+            .then_with(|| a.bounds.x.cmp(&b.bounds.x))
+    });
+
+    // Non-maximum suppression (IoU >= 0.20, nested containment >= 0.28, center inside box,
+    // or adjacent anatomical false-positive directly on the neck/ear of a much stronger face).
     let mut kept_grid: Vec<RawCandidate> = Vec::new();
-    for cand in raw_hits {
+    for (cand, _) in clustered {
         let (ccx, ccy) = cand.bounds.center();
         let suppressed = kept_grid.iter().any(|existing| {
-            if existing.bounds.iou(&cand.bounds) >= 0.22 {
+            if existing.bounds.iou(&cand.bounds) >= 0.20 {
                 return true;
             }
             let center_inside_existing = ccx >= existing.bounds.x as f64
@@ -1562,14 +2045,53 @@ fn detect_faces_on_plane<P: PixelPlane>(
             if x1 > x0 && y1 > y0 {
                 let inter = ((x1 - x0) * (y1 - y0)) as f64;
                 let smaller = existing.bounds.area().min(cand.bounds.area()).max(1) as f64;
-                if inter / smaller >= 0.30 {
+                if inter / smaller >= 0.28 {
                     return true;
                 }
+            }
+            // Suppress weaker satellite fragments immediately on the neck (directly beneath chin)
+            // or ear/temple directly abutting a significantly larger/higher-confidence face.
+            let ew = existing.bounds.width as f64;
+            let eh = existing.bounds.height as f64;
+            let cw = cand.bounds.width as f64;
+            let is_neck_zone = (ccx - ecx).abs() < ew * 0.45
+                && ccy > existing.bounds.bottom() as f64 - eh * 0.15
+                && ccy < existing.bounds.bottom() as f64 + eh * 0.85
+                && cw < ew * 0.90;
+            if is_neck_zone && cand.confidence < existing.confidence - 0.05 {
+                return true;
+            }
+            let is_ear_zone = (ccy - ecy).abs() < eh * 0.40
+                && (ccx - ecx).abs() < ew * 0.85
+                && cw < ew * 0.45;
+            if is_ear_zone {
+                return true;
+            }
+            let is_hairline_zone = (ccx - ecx).abs() < ew * 0.50
+                && ccy < existing.bounds.y as f64 + eh * 0.20
+                && cand.bounds.bottom() as f64 >= existing.bounds.y as f64 - eh * 0.25
+                && cw < ew * 0.55;
+            if is_hairline_zone && cand.confidence < existing.confidence {
+                return true;
             }
             false
         });
         if !suppressed {
             kept_grid.push(cand);
+        }
+    }
+
+    // Suppress tiny stray satellite patches (e.g. knuckles, patches, visor glints
+    // < 34% the width of a dominant portrait face) unless they have very high
+    // independent facial confidence.
+    if let Some(dominant) = kept_grid.iter().max_by_key(|c| c.bounds.width) {
+        let dom_w = dominant.bounds.width as f64;
+        let dom_conf = dominant.confidence;
+        if dom_w >= (min_dim as f64) * 0.14 {
+            kept_grid.retain(|c| {
+                (c.bounds.width as f64) >= dom_w * 0.34
+                    || c.confidence >= (dom_conf + 0.08).min(0.94)
+            });
         }
     }
 
@@ -1609,7 +2131,7 @@ fn detect_faces_on_plane<P: PixelPlane>(
             .then_with(|| a.bounds.y.cmp(&b.bounds.y))
     });
 
-    Ok((full, workers, grid_bytes))
+    Ok((full, workers, grid_bytes, grid_w, grid_h, trace))
 }
 
 fn scan_scale(
@@ -1619,8 +2141,8 @@ fn scan_scale(
     threshold: f64,
     out: &mut Vec<RawCandidate>,
 ) {
-    let step_x = (bw / 8).max(2);
-    let step_y = (bh / 8).max(2);
+    let step_x = (bw / 10).max(2);
+    let step_y = (bh / 10).max(2);
     let max_x = grid.width.saturating_sub(bw);
     let max_y = grid.height.saturating_sub(bh);
     let mut y = 0usize;
@@ -2091,6 +2613,9 @@ fn deblock_patch(
 }
 
 /// Edge-preserving YCbCr bilateral denoiser parallelized across row bands.
+///
+/// Adapts luma smoothing range and blend weight to measured noise so clean
+/// photographs retain fine facial texture while noisy frames get full cleanup.
 fn bilateral_denoise_patch(
     src_ycc: &[[f64; 3]],
     dst_ycc: &mut [[f64; 3]],
@@ -2104,12 +2629,19 @@ fn bilateral_denoise_patch(
         dst_ycc.copy_from_slice(src_ycc);
         return Ok(());
     }
-    let radius: isize = if denoise_strength > 0.55 { 3 } else { 2 };
-    let sigma_s = 1.25 + 1.35 * denoise_strength;
+    let noise_scale = (noise_sigma / 0.014).clamp(0.0, 1.0);
+    let eff_luma_denoise = denoise_strength * (0.12 + 0.88 * noise_scale);
+    let radius: isize = if denoise_strength > 0.55 && noise_scale > 0.35 {
+        3
+    } else {
+        2
+    };
+    let sigma_s = 1.15 + 1.35 * denoise_strength * (0.45 + 0.55 * noise_scale);
     let inv_2ss2 = 0.5 / (sigma_s * sigma_s);
-    // Range sigma adapts to measured noise while preserving crisp eye/lip edges.
-    let sigma_y = (0.025 + 0.10 * denoise_strength + noise_sigma * 1.25).clamp(0.02, 0.20);
-    let sigma_c = (sigma_y * 1.75).clamp(0.05, 0.34);
+    // Range sigma adapts directly to measured noise so sharp eyes/brows/lips are never blurred.
+    let sigma_y = (0.008 + 0.028 * denoise_strength * noise_scale + noise_sigma * 2.15)
+        .clamp(0.008, 0.20);
+    let sigma_c = (0.04 + 0.12 * denoise_strength + noise_sigma * 1.8).clamp(0.04, 0.34);
     let inv_2sy2 = 0.5 / (sigma_y * sigma_y);
     let inv_2sc2 = 0.5 / (sigma_c * sigma_c);
 
@@ -2148,7 +2680,7 @@ fn bilateral_denoise_patch(
                 let out_cb = if w_c > 0.0 { sum_cb / w_c } else { c[1] };
                 let out_cr = if w_c > 0.0 { sum_cr / w_c } else { c[2] };
                 dst_band[ly * w + x] = [
-                    c[0] * (1.0 - denoise_strength) + out_y * denoise_strength,
+                    c[0] * (1.0 - eff_luma_denoise) + out_y * eff_luma_denoise,
                     c[1] * (1.0 - denoise_strength) + out_cb * denoise_strength,
                     c[2] * (1.0 - denoise_strength) + out_cr * denoise_strength,
                 ];
@@ -2203,29 +2735,10 @@ fn bilateral_denoise_patch(
     Ok(())
 }
 
-/// Separable 3-tap Gaussian blur (`[0.25, 0.5, 0.25]`) on a scalar luminance plane.
-fn blur3_scalar(src: &[f64], tmp: &mut [f64], dst: &mut [f64], w: usize, h: usize) {
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            tmp[row + x] = 0.25 * src[row + xm] + 0.50 * src[row + x] + 0.25 * src[row + xp];
-        }
-    }
-    for y in 0..h {
-        let ym = y.saturating_sub(1) * w;
-        let yc = y * w;
-        let yp = (y + 1).min(h - 1) * w;
-        for x in 0..w {
-            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
-        }
-    }
-}
-
 /// Regularized iterative Richardson-Lucy luminance deconvolution + halo-clamped
-/// facial detail restoration (boosts eyes/brows/mouth micro-detail cleanly
-/// without amplifying noise or shifting skin tone).
+/// facial detail restoration using runtime-dispatched SIMD separable blur
+/// (boosts eyes/brows/mouth micro-detail cleanly without amplifying noise or
+/// shifting skin tone, and preserves or improves sharpness on clean photos).
 fn restore_detail_luma(
     ycc: &mut [[f64; 3]],
     w: usize,
@@ -2237,10 +2750,12 @@ fn restore_detail_luma(
     deblur_strength: f64,
     skin_preserve: f64,
     noise_sigma: f64,
+    allow_simd: bool,
     policy: &BudgetPolicy,
-) -> R<()> {
+) -> R<&'static str> {
+    let mut backend = disc_os_ffi::simd_kernels::face_recovery_vector_backend(allow_simd);
     if deblur_strength <= 0.0 || w < 3 || h < 3 {
-        return Ok(());
+        return Ok(backend);
     }
     let n = w * h;
     let mut observed = WorkBuffer::<f64>::allocate(n, policy, "deblur observed luma")?;
@@ -2250,9 +2765,33 @@ fn restore_detail_luma(
     let mut estimate = WorkBuffer::<f64>::allocate(n, policy, "deblur estimate")?;
     estimate.data.extend_from_slice(&observed.data);
     let mut blurred = WorkBuffer::<f64>::zeroed(n, policy, "deblur blurred")?;
+    let mut base_blurred = WorkBuffer::<f64>::zeroed(n, policy, "deblur base blurred")?;
+    let mut med_blurred = WorkBuffer::<f64>::zeroed(n, policy, "deblur medium blurred")?;
     let mut ratio = WorkBuffer::<f64>::zeroed(n, policy, "deblur ratio")?;
     let mut corr = WorkBuffer::<f64>::zeroed(n, policy, "deblur correction")?;
     let mut scratch = WorkBuffer::<f64>::zeroed(n, policy, "deblur scratch")?;
+
+    // Compute two-scale low-frequency bases:
+    // - `base_blurred` (3x3) separates fine edges
+    // - `med_blurred` (5x5 via second pass) lets `base_blurred - med_blurred`
+    //   isolate clean 2-4px facial structure (eyelids, brows, lips, contours)
+    //   without amplifying 1-pixel sensor noise.
+    backend = disc_os_ffi::simd_kernels::face_blur3_separable_f64(
+        &observed.data,
+        &mut scratch.data,
+        &mut base_blurred.data,
+        w,
+        h,
+        allow_simd,
+    );
+    backend = disc_os_ffi::simd_kernels::face_blur3_separable_f64(
+        &base_blurred.data,
+        &mut scratch.data,
+        &mut med_blurred.data,
+        w,
+        h,
+        allow_simd,
+    );
 
     // 2 to 4 damped Richardson-Lucy iterations with total-variation damping so
     // noise is suppressed while true blurred edges sharpen naturally.
@@ -2263,25 +2802,42 @@ fn restore_detail_luma(
     } else {
         2
     };
-    let damping = 0.65 + 0.35 * skin_preserve;
+    let damping = 0.58 + 0.32 * skin_preserve;
 
     for _ in 0..iters {
-        blur3_scalar(&estimate.data, &mut scratch.data, &mut blurred.data, w, h);
+        backend = disc_os_ffi::simd_kernels::face_blur3_separable_f64(
+            &estimate.data,
+            &mut scratch.data,
+            &mut blurred.data,
+            w,
+            h,
+            allow_simd,
+        );
         for i in 0..n {
             ratio.data[i] = observed.data[i] / blurred.data[i].max(0.002);
         }
-        blur3_scalar(&ratio.data, &mut scratch.data, &mut corr.data, w, h);
+        backend = disc_os_ffi::simd_kernels::face_blur3_separable_f64(
+            &ratio.data,
+            &mut scratch.data,
+            &mut corr.data,
+            w,
+            h,
+            allow_simd,
+        );
         for i in 0..n {
-            let factor = 1.0 + (corr.data[i] - 1.0) * (0.55 / damping);
-            estimate.data[i] = (estimate.data[i] * factor.clamp(0.75, 1.30)).clamp(0.0, 1.0);
+            let factor = 1.0 + (corr.data[i] - 1.0) * (0.65 / damping);
+            estimate.data[i] = (estimate.data[i] * factor.clamp(0.72, 1.35)).clamp(0.0, 1.0);
         }
     }
 
-    // Apply local landmark-weighted detail boost with strict 3x3 overshoot/undershoot
-    // halo clamping so dark eyes/eyelashes and bright catchlights never ring.
+    // Apply local landmark-weighted detail boost with noise-adaptive coring and
+    // strict 3x3 overshoot/undershoot halo clamping so eyes/eyelashes/lips gain
+    // clean sharpness without ringing or amplifying flat-skin noise.
     let in_box = |fx: usize, fy: usize, b: FaceBox| -> bool {
         fx >= b.x && fx < b.right() && fy >= b.y && fy < b.bottom()
     };
+    let noise_coring =
+        (noise_sigma * 2.25 + 0.0045 * (0.55 + 0.45 * skin_preserve)).clamp(0.004, 0.042);
 
     for y in 0..h {
         let fy = origin_y + y;
@@ -2309,36 +2865,51 @@ fn restore_detail_luma(
                     }
                 }
             }
+            let local_contrast = n_max - n_min;
 
-            // Feature-aware weight: slightly stronger clarity in eyes, brows, nose,
-            // and mouth; gentler on smooth cheek/forehead skin.
+            // Feature-aware weight: crisper detail in eyes, brows, nose, and mouth;
+            // natural structure preservation on cheeks and forehead.
             let in_feature = in_box(fx, fy, landmarks.left_eye)
                 || in_box(fx, fy, landmarks.right_eye)
                 || in_box(fx, fy, landmarks.mouth)
                 || in_box(fx, fy, landmarks.nose);
             let feature_mult = if in_feature {
-                1.25
+                1.45
             } else if in_box(fx, fy, roi_box) {
-                0.75 + 0.25 * (1.0 - skin_preserve)
+                0.95 + 0.25 * (1.0 - skin_preserve)
             } else {
-                0.5
+                0.60
             };
 
-            let raw_delta = rl_y - orig_y;
-            let coring = (noise_sigma * 0.75 * (0.5 + 0.5 * skin_preserve)).clamp(0.0, 0.035);
-            let cored_delta = if raw_delta.abs() <= coring {
+            // Combine RL deconvolution delta, fine edge-gated detail, and noise-free
+            // band-pass facial structure (`base_blurred - med_blurred`). High-frequency
+            // terms are strictly cored against measured noise; medium-scale band-pass
+            // structure is already low-pass filtered against 1-pixel sensor noise.
+            let rl_delta = rl_y - orig_y;
+            let hp_delta = orig_y - base_blurred.data[idx];
+            let bp_delta = base_blurred.data[idx] - med_blurred.data[idx];
+            // Suppress fine boost on flat low-contrast patches to avoid noise amplification.
+            let edge_gate = ((local_contrast - noise_coring * 1.4) / (noise_coring * 2.4 + 0.014))
+                .clamp(0.0, 1.0);
+            let fine_raw = rl_delta * 0.88 + hp_delta * 0.52 * edge_gate;
+            let fine_cored = if fine_raw.abs() <= noise_coring {
                 0.0
             } else {
-                raw_delta - raw_delta.signum() * coring
+                fine_raw - fine_raw.signum() * noise_coring
             };
-            let delta = cored_delta * (deblur_strength * feature_mult).clamp(0.0, 1.35);
-            let margin = (0.04 + 0.06 * deblur_strength) * (n_max - n_min + 0.02);
+            let bp_cored = if bp_delta.abs() <= 0.0012 {
+                0.0
+            } else {
+                (bp_delta - bp_delta.signum() * 0.0012) * 0.95
+            };
+            let delta = (fine_cored + bp_cored) * (deblur_strength * feature_mult).clamp(0.0, 1.80);
+            let margin = (0.10 + 0.16 * deblur_strength) * (local_contrast + 0.025);
             let restored_y = (orig_y + delta)
                 .clamp((n_min - margin).max(0.0), (n_max + margin).min(1.0));
             ycc[idx][0] = restored_y;
         }
     }
-    Ok(())
+    Ok(backend)
 }
 
 /// Preserve original skin chromaticity balance and natural fine texture so faces
@@ -2505,6 +3076,9 @@ fn build_execution_receipt(
     resident_bytes: u64,
     precision: &str,
     elapsed_us: u64,
+    executed_cpu_backend: &'static str,
+    device_luma: Option<DeviceLumaResult>,
+    fallback: Option<(String, String)>,
     policy: &BudgetPolicy,
 ) -> ExecutionReceipt {
     let discovered = discover_accelerators_snapshot();
@@ -2512,43 +3086,41 @@ fn build_execution_receipt(
         .into_iter()
         .map(str::to_owned)
         .collect();
-    let use_simd = settings.accelerator != AcceleratorMode::Cpu && !cpu_isa.is_empty();
-    let selected = if use_simd {
-        format!("cpu_{}", cpu_isa[0].to_ascii_lowercase())
-    } else {
-        "cpu_scalar".to_owned()
-    };
-    let device_class = if use_simd {
-        "cpu_vector".to_owned()
-    } else {
+    if let Some(dev) = device_luma {
+        return ExecutionReceipt {
+            requested: settings.accelerator.key().to_owned(),
+            selected: dev.backend.clone(),
+            device_name: dev.device_name,
+            device_class: dev.backend,
+            cpu_isa,
+            workers,
+            unified_memory: dev.unified,
+            resident_bytes: resident_bytes.saturating_add(dev.resident_bytes),
+            transfer_bytes: dev.transfer_bytes,
+            memory_mode: policy.mode.label().to_ascii_lowercase(),
+            precision: precision.to_owned(),
+            elapsed_us,
+            fallback: None,
+            discovered_accelerators: discovered,
+        };
+    }
+    let device_class = if executed_cpu_backend == "cpu_scalar" {
         "cpu".to_owned()
+    } else {
+        "cpu_vector".to_owned()
     };
-    let fallback = match settings.accelerator {
-        AcceleratorMode::Gpu => Some((
-            "gpu".to_owned(),
-            if gpu_masked_by_env() {
-                "GPU masked by CUDA_VISIBLE_DEVICES; running deterministic multicore CPU path"
-                    .to_owned()
-            } else {
-                "No eligible GPU face-recovery kernel active; running deterministic multicore CPU path"
-                    .to_owned()
-            },
-        )),
-        AcceleratorMode::Npu => Some((
-            "npu".to_owned(),
-            "No eligible NPU face-recovery operator active; running deterministic multicore CPU path"
-                .to_owned(),
-        )),
-        _ => None,
-    };
+    let unified = policy.capacity.unified || cfg!(target_arch = "aarch64");
     ExecutionReceipt {
         requested: settings.accelerator.key().to_owned(),
-        selected,
-        device_name: format!("Host CPU ({} cores)", policy.runtime_limits().cpu_cores),
+        selected: executed_cpu_backend.to_owned(),
+        device_name: format!(
+            "Host CPU ({} cores, {executed_cpu_backend})",
+            policy.runtime_limits().cpu_cores
+        ),
         device_class,
         cpu_isa,
         workers,
-        unified_memory: true,
+        unified_memory: unified,
         resident_bytes,
         transfer_bytes: 0,
         memory_mode: policy.mode.label().to_ascii_lowercase(),
@@ -2585,14 +3157,30 @@ fn process_plane<P: PixelPlane>(
             elapsed_ms: started.elapsed().as_millis(),
             frame_width: frame_w,
             frame_height: frame_h,
-            execution: build_execution_receipt(settings, 1, 0, precision, elapsed_us, policy),
+            analysis_width: frame_w,
+            analysis_height: frame_h,
+            execution: build_execution_receipt(
+                settings,
+                1,
+                0,
+                precision,
+                elapsed_us,
+                "cpu_scalar",
+                None,
+                None,
+                policy,
+            ),
             ..Report::default()
         });
     }
 
-    // 1. Local multi-scale face detection.
-    let (raw_detections, detect_workers, mut resident_bytes) =
+    // 1. Local multi-scale face detection (dispatches real CPU SIMD and optional GPU/NPU luma).
+    let (raw_detections, detect_workers, mut resident_bytes, analysis_w, analysis_h, trace) =
         detect_faces_on_plane(plane, settings, policy)?;
+    let mut executed_cpu_backend = trace.cpu_backend;
+    let device_luma = trace.device_luma;
+    let fallback = trace.fallback;
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
 
     // 2. Consistent multi-frame tracking across video frames.
     let tracked = tracker.update(
@@ -2645,6 +3233,8 @@ fn process_plane<P: PixelPlane>(
         workers: detect_workers,
         frame_width: frame_w,
         frame_height: frame_h,
+        analysis_width: analysis_w,
+        analysis_height: analysis_h,
         ..Report::default()
     };
 
@@ -2701,10 +3291,30 @@ fn process_plane<P: PixelPlane>(
             before.blockiness,
         );
 
-        // Stage 3: Opponent-space (YCbCr) edge-preserving bilateral denoising.
-        let mut ycc_in = WorkBuffer::<[f64; 3]>::allocate(patch_pixels, policy, "face ROI ycbcr")?;
+        // Stage 3: Opponent-space (YCbCr) conversion via runtime-dispatched SIMD + bilateral denoising.
+        let mut r_plane = WorkBuffer::<f64>::allocate(patch_pixels, policy, "face ROI r")?;
+        let mut g_plane = WorkBuffer::<f64>::allocate(patch_pixels, policy, "face ROI g")?;
+        let mut b_plane = WorkBuffer::<f64>::allocate(patch_pixels, policy, "face ROI b")?;
         for &rgb in &work_rgb.data {
-            ycc_in.data.push(rgb_to_ycbcr(rgb));
+            r_plane.data.push(rgb[0]);
+            g_plane.data.push(rgb[1]);
+            b_plane.data.push(rgb[2]);
+        }
+        let mut y_plane = WorkBuffer::<f64>::zeroed(patch_pixels, policy, "face ROI y")?;
+        let mut cb_plane = WorkBuffer::<f64>::zeroed(patch_pixels, policy, "face ROI cb")?;
+        let mut cr_plane = WorkBuffer::<f64>::zeroed(patch_pixels, policy, "face ROI cr")?;
+        executed_cpu_backend = disc_os_ffi::simd_kernels::face_rgb_to_ycbcr_planar_f64(
+            &r_plane.data,
+            &g_plane.data,
+            &b_plane.data,
+            &mut y_plane.data,
+            &mut cb_plane.data,
+            &mut cr_plane.data,
+            allow_simd,
+        );
+        let mut ycc_in = WorkBuffer::<[f64; 3]>::allocate(patch_pixels, policy, "face ROI ycbcr")?;
+        for i in 0..patch_pixels {
+            ycc_in.data.push([y_plane.data[i], cb_plane.data[i], cr_plane.data[i]]);
         }
         let mut ycc_out =
             WorkBuffer::<[f64; 3]>::zeroed(patch_pixels, policy, "face ROI denoised")?;
@@ -2720,8 +3330,8 @@ fn process_plane<P: PixelPlane>(
             roi_workers,
         )?;
 
-        // Stage 4: Regularized Richardson-Lucy deconvolution + landmark-aware detail recovery.
-        restore_detail_luma(
+        // Stage 4: Regularized Richardson-Lucy deconvolution + landmark-aware detail recovery (SIMD blur).
+        executed_cpu_backend = restore_detail_luma(
             &mut ycc_out.data,
             rw,
             rh,
@@ -2732,6 +3342,7 @@ fn process_plane<P: PixelPlane>(
             settings.deblur,
             settings.skin_preserve,
             before.noise_sigma,
+            allow_simd,
             policy,
         )?;
 
@@ -2744,9 +3355,23 @@ fn process_plane<P: PixelPlane>(
             settings.skin_preserve,
         );
 
-        // Convert restored YCbCr back to RGB.
-        for (dst, ycc) in work_rgb.data.iter_mut().zip(ycc_out.data.iter()) {
-            *dst = ycbcr_to_rgb(*ycc);
+        // Convert restored YCbCr back to RGB via runtime-dispatched SIMD kernel.
+        for i in 0..patch_pixels {
+            y_plane.data[i] = ycc_out.data[i][0];
+            cb_plane.data[i] = ycc_out.data[i][1];
+            cr_plane.data[i] = ycc_out.data[i][2];
+        }
+        executed_cpu_backend = disc_os_ffi::simd_kernels::face_ycbcr_to_rgb_planar_f64(
+            &y_plane.data,
+            &cb_plane.data,
+            &cr_plane.data,
+            &mut r_plane.data,
+            &mut g_plane.data,
+            &mut b_plane.data,
+            allow_simd,
+        );
+        for i in 0..patch_pixels {
+            work_rgb.data[i] = [r_plane.data[i], g_plane.data[i], b_plane.data[i]];
         }
 
         // Stage 6: Motion-gated temporal fusion with previous tracked patch (video).
@@ -2838,6 +3463,9 @@ fn process_plane<P: PixelPlane>(
         resident_bytes,
         precision,
         elapsed_us,
+        executed_cpu_backend,
+        device_luma,
+        fallback,
         policy,
     );
     Ok(report)
@@ -3674,5 +4302,219 @@ mod tests {
             .expect_err("tight memory budget must fail cleanly");
         assert!(err.contains("Face recovery"), "{err}");
         assert_eq!(buf, orig, "failed allocation must not partially mutate pixels");
+    }
+
+    #[test]
+    fn analysis_max_dim_controls_grid_without_artificial_cap() {
+        let (w, h) = (960usize, 720usize);
+        let mut portrait = make_studio_background(w, h);
+        draw_synthetic_face(
+            &mut portrait,
+            w,
+            h,
+            480.0,
+            340.0,
+            110.0,
+            132.0,
+            [0.82, 0.62, 0.50],
+        );
+
+        // Default analysis_max_dim (640) scales longest edge to 640.
+        let mut p_def = portrait.clone();
+        let s_def = Settings::from_json(&json!({"action": "inspect"})).unwrap();
+        assert_eq!(s_def.analysis_max_dim, DEFAULT_ANALYSIS_MAX_DIM);
+        let mut t_def = FaceTracker::new();
+        let r_def = recover_bytes(&mut p_def, w, h, &s_def, &mut t_def, &policy()).unwrap();
+        assert_eq!((r_def.analysis_width, r_def.analysis_height), (640, 480));
+        assert_eq!(r_def.regions.len(), 1);
+
+        // analysis_max_dim = 0 analyzes at native full resolution with zero downscaling.
+        let mut p_full = portrait.clone();
+        let s_full =
+            Settings::from_json(&json!({"action": "inspect", "analysis_max_dim": 0})).unwrap();
+        let mut t_full = FaceTracker::new();
+        let r_full = recover_bytes(&mut p_full, w, h, &s_full, &mut t_full, &policy()).unwrap();
+        assert_eq!((r_full.analysis_width, r_full.analysis_height), (w, h));
+        assert_eq!(r_full.regions.len(), 1);
+
+        // Arbitrary high values above 640 are honored with no upper cap.
+        let mut p_800 = portrait.clone();
+        let s_800 =
+            Settings::from_json(&json!({"action": "inspect", "analysis_max_dim": 800})).unwrap();
+        let mut t_800 = FaceTracker::new();
+        let r_800 = recover_bytes(&mut p_800, w, h, &s_800, &mut t_800, &policy()).unwrap();
+        assert_eq!((r_800.analysis_width, r_800.analysis_height), (800, 600));
+        assert_eq!(r_800.regions.len(), 1);
+
+        let s_4k = Settings::from_json(&json!({"analysis_max_dim": 8192})).unwrap();
+        assert_eq!(s_4k.analysis_max_dim, 8192);
+        assert!(Settings::from_json(&json!({"analysis_max_dim": 8})).is_err());
+        validate_defaults(&json!({"analysis_max_dim": 0})).unwrap();
+        validate_defaults(&json!({"analysis_max_dim": 4096})).unwrap();
+        assert!(validate_defaults(&json!({"analysis_max_dim": 12})).is_err());
+    }
+
+    #[test]
+    fn simd_and_scalar_dispatch_produce_truthful_receipts_and_equivalent_output() {
+        let (w, h) = (192usize, 192usize);
+        let mut base = make_studio_background(w, h);
+        draw_synthetic_face(&mut base, w, h, 96.0, 96.0, 40.0, 48.0, [0.82, 0.62, 0.50]);
+        add_deterministic_noise(&mut base, w, h, 16);
+
+        let mut img_cpu = base.clone();
+        let s_cpu = Settings::from_json(&json!({
+            "strength": 0.75,
+            "accelerator": "cpu",
+            "workers": 2,
+        }))
+        .unwrap();
+        let mut t_cpu = FaceTracker::new();
+        let r_cpu = recover_bytes(&mut img_cpu, w, h, &s_cpu, &mut t_cpu, &policy()).unwrap();
+        assert_eq!(r_cpu.execution.requested, "cpu");
+        assert_eq!(r_cpu.execution.selected, "cpu_scalar");
+        assert_eq!(r_cpu.execution.device_class, "cpu");
+        assert!(r_cpu.execution.fallback.is_none());
+
+        let mut img_simd = base.clone();
+        let s_simd = Settings::from_json(&json!({
+            "strength": 0.75,
+            "accelerator": "simd",
+            "workers": 2,
+        }))
+        .unwrap();
+        let mut t_simd = FaceTracker::new();
+        let r_simd = recover_bytes(&mut img_simd, w, h, &s_simd, &mut t_simd, &policy()).unwrap();
+        let expected_backend = disc_os_ffi::simd_kernels::face_recovery_vector_backend(true);
+        assert_eq!(r_simd.execution.requested, "simd");
+        assert_eq!(r_simd.execution.selected, expected_backend);
+        assert_eq!(
+            r_simd.execution.device_class,
+            if expected_backend == "cpu_scalar" {
+                "cpu"
+            } else {
+                "cpu_vector"
+            }
+        );
+        assert!(r_simd.execution.fallback.is_none());
+        let max_diff = img_cpu
+            .iter()
+            .zip(img_simd.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "SIMD and scalar outputs must be numerically equivalent, max_diff={max_diff}"
+        );
+
+        // GPU / NPU requests under CPU-only test environment record truthful fallback.
+        if gpu_masked_by_env() {
+            for mode in ["gpu", "npu"] {
+                let mut img = base.clone();
+                let s = Settings::from_json(&json!({"strength": 0.6, "accelerator": mode})).unwrap();
+                let mut tr = FaceTracker::new();
+                let rep = recover_bytes(&mut img, w, h, &s, &mut tr, &policy()).unwrap();
+                assert_eq!(rep.execution.requested, mode);
+                assert_eq!(rep.execution.selected, expected_backend);
+                assert!(
+                    rep.execution.fallback.is_some(),
+                    "{mode} fallback must be recorded truthfully when masked"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn photographic_portrait_single_face_and_sharpness_preserved() {
+        // High-resolution single-person portrait with challenging real-photo distractors:
+        // warm brown wood-paneled wall, crimson/white vertical stripes, neck/collar below
+        // chin, warm objects at bottom, and subtle camera noise + mild 8x8 blockiness.
+        let (w, h) = (960usize, 1200usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let (r, g, b) = if x < 140 {
+                    // Red/white flag-like stripes on left edge
+                    if ((x / 24) + (y / 240)) % 2 == 0 {
+                        (182u8, 32u8, 38u8)
+                    } else {
+                        (232u8, 228u8, 224u8)
+                    }
+                } else {
+                    // Warm brown wood-paneled background with subtle vertical grain
+                    let grain = ((x as f64 * 0.23).sin() * 6.0 + (y as f64 * 0.02).cos() * 4.0) as i32;
+                    (
+                        (126 + grain).clamp(0, 255) as u8,
+                        (88 + grain / 2).clamp(0, 255) as u8,
+                        (60 + grain / 3).clamp(0, 255) as u8,
+                    )
+                };
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        // Dark suit shoulders & neck beneath the face
+        for y in 520..h {
+            for x in 200..780 {
+                let i = (y * w + x) * 4;
+                if y < 630 && x >= 415 && x <= 545 {
+                    // Skin-toned neck directly below chin
+                    rgba[i..i + 4].copy_from_slice(&[188, 140, 114, 255]);
+                } else {
+                    rgba[i..i + 4].copy_from_slice(&[54, 58, 62, 255]);
+                }
+            }
+        }
+        // Single clearly lit human face
+        draw_synthetic_face(
+            &mut rgba,
+            w,
+            h,
+            480.0,
+            340.0,
+            106.0,
+            128.0,
+            [0.86, 0.66, 0.54],
+        );
+        // Subtle natural photographic noise (low sigma) + mild JPEG-style 8x8 step
+        add_deterministic_noise(&mut rgba, w, h, 3);
+
+        for analysis_max_dim in [640u32, 0u32] {
+            let mut buf = rgba.clone();
+            let settings = Settings::from_json(&json!({
+                "action": "recover",
+                "analysis_max_dim": analysis_max_dim,
+            }))
+            .unwrap();
+            let mut tracker = FaceTracker::new();
+            let report = recover_bytes(&mut buf, w, h, &settings, &mut tracker, &policy()).unwrap();
+            assert_eq!(
+                report.regions.len(),
+                1,
+                "single-face portrait (analysis_max_dim={analysis_max_dim}) must yield 1 region, got {:?}",
+                report.regions
+            );
+            let (cx, cy) = report.regions[0].bounds.center();
+            assert!(
+                (cx - 480.0).abs() < 45.0 && (cy - 340.0).abs() < 55.0,
+                "detected box must localize the actual face: {:?}",
+                report.regions[0].bounds
+            );
+            assert!(
+                report.mean_sharpness_after >= report.mean_sharpness_before,
+                "sharpness must not drop on clean portrait (analysis_max_dim={analysis_max_dim}): before={:.5} after={:.5}",
+                report.mean_sharpness_before,
+                report.mean_sharpness_after
+            );
+            assert!(
+                report.mean_noise_after <= report.mean_noise_before + 1e-4,
+                "noise must not worsen on clean portrait: before={:.5} after={:.5}",
+                report.mean_noise_before,
+                report.mean_noise_after
+            );
+        }
     }
 }

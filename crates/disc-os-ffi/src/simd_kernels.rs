@@ -3100,9 +3100,1144 @@ pub fn halftone_screen_span_rgba16(
     (stats, backend)
 }
 
+// ===========================================================================
+// 7. Face Recovery Vector Kernels (BT.601 YCbCr & Separable 3-Tap Blur)
+// ===========================================================================
+
+/// Name of the active runtime-dispatched CPU vector backend for face recovery
+/// kernels. Always matches the exact ISA tier dispatched by
+/// `face_rgb_to_ycbcr_planar_f64`, `face_ycbcr_to_rgb_planar_f64`, and
+/// `face_blur3_separable_f64`.
+pub fn face_recovery_vector_backend(allow_simd: bool) -> &'static str {
+    if !allow_simd {
+        return "cpu_scalar";
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return "cpu_neon";
+        }
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            return "cpu_avx512f";
+        }
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            return "cpu_avx2_fma";
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return "cpu_avx2";
+        }
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            return "cpu_sse41";
+        }
+    }
+    "cpu_scalar"
+}
+
+fn face_rgb_to_ycbcr_scalar(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+) {
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(y.len())
+        .min(cb.len())
+        .min(cr.len());
+    for i in 0..n {
+        let rv = r[i];
+        let gv = g[i];
+        let bv = b[i];
+        y[i] = 0.299 * rv + 0.587 * gv + 0.114 * bv;
+        cb[i] = -0.168736 * rv - 0.331264 * gv + 0.5 * bv;
+        cr[i] = 0.5 * rv - 0.418688 * gv - 0.081312 * bv;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn face_rgb_to_ycbcr_sse41(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(y.len())
+        .min(cb.len())
+        .min(cr.len());
+    let cy_r = _mm_set1_pd(0.299);
+    let cy_g = _mm_set1_pd(0.587);
+    let cy_b = _mm_set1_pd(0.114);
+    let ccb_r = _mm_set1_pd(-0.168736);
+    let ccb_g = _mm_set1_pd(-0.331264);
+    let c_half = _mm_set1_pd(0.5);
+    let ccr_g = _mm_set1_pd(-0.418688);
+    let ccr_b = _mm_set1_pd(-0.081312);
+
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let rv = _mm_loadu_pd(r.as_ptr().add(i));
+        let gv = _mm_loadu_pd(g.as_ptr().add(i));
+        let bv = _mm_loadu_pd(b.as_ptr().add(i));
+        let yv = _mm_add_pd(_mm_add_pd(_mm_mul_pd(cy_r, rv), _mm_mul_pd(cy_g, gv)), _mm_mul_pd(cy_b, bv));
+        let cbv = _mm_add_pd(_mm_add_pd(_mm_mul_pd(ccb_r, rv), _mm_mul_pd(ccb_g, gv)), _mm_mul_pd(c_half, bv));
+        let crv = _mm_add_pd(_mm_add_pd(_mm_mul_pd(c_half, rv), _mm_mul_pd(ccr_g, gv)), _mm_mul_pd(ccr_b, bv));
+        _mm_storeu_pd(y.as_mut_ptr().add(i), yv);
+        _mm_storeu_pd(cb.as_mut_ptr().add(i), cbv);
+        _mm_storeu_pd(cr.as_mut_ptr().add(i), crv);
+        i += 2;
+    }
+    if i < n {
+        face_rgb_to_ycbcr_scalar(&r[i..n], &g[i..n], &b[i..n], &mut y[i..n], &mut cb[i..n], &mut cr[i..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn face_rgb_to_ycbcr_avx2(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(y.len())
+        .min(cb.len())
+        .min(cr.len());
+    let cy_r = _mm256_set1_pd(0.299);
+    let cy_g = _mm256_set1_pd(0.587);
+    let cy_b = _mm256_set1_pd(0.114);
+    let ccb_r = _mm256_set1_pd(-0.168736);
+    let ccb_g = _mm256_set1_pd(-0.331264);
+    let c_half = _mm256_set1_pd(0.5);
+    let ccr_g = _mm256_set1_pd(-0.418688);
+    let ccr_b = _mm256_set1_pd(-0.081312);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let rv = _mm256_loadu_pd(r.as_ptr().add(i));
+        let gv = _mm256_loadu_pd(g.as_ptr().add(i));
+        let bv = _mm256_loadu_pd(b.as_ptr().add(i));
+        let yv = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(cy_r, rv), _mm256_mul_pd(cy_g, gv)), _mm256_mul_pd(cy_b, bv));
+        let cbv = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(ccb_r, rv), _mm256_mul_pd(ccb_g, gv)), _mm256_mul_pd(c_half, bv));
+        let crv = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(c_half, rv), _mm256_mul_pd(ccr_g, gv)), _mm256_mul_pd(ccr_b, bv));
+        _mm256_storeu_pd(y.as_mut_ptr().add(i), yv);
+        _mm256_storeu_pd(cb.as_mut_ptr().add(i), cbv);
+        _mm256_storeu_pd(cr.as_mut_ptr().add(i), crv);
+        i += 4;
+    }
+    if i < n {
+        face_rgb_to_ycbcr_scalar(&r[i..n], &g[i..n], &b[i..n], &mut y[i..n], &mut cb[i..n], &mut cr[i..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn face_rgb_to_ycbcr_avx2_fma(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(y.len())
+        .min(cb.len())
+        .min(cr.len());
+    let cy_r = _mm256_set1_pd(0.299);
+    let cy_g = _mm256_set1_pd(0.587);
+    let cy_b = _mm256_set1_pd(0.114);
+    let ccb_r = _mm256_set1_pd(-0.168736);
+    let ccb_g = _mm256_set1_pd(-0.331264);
+    let c_half = _mm256_set1_pd(0.5);
+    let ccr_g = _mm256_set1_pd(-0.418688);
+    let ccr_b = _mm256_set1_pd(-0.081312);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let rv = _mm256_loadu_pd(r.as_ptr().add(i));
+        let gv = _mm256_loadu_pd(g.as_ptr().add(i));
+        let bv = _mm256_loadu_pd(b.as_ptr().add(i));
+        let yv = _mm256_fmadd_pd(cy_b, bv, _mm256_fmadd_pd(cy_g, gv, _mm256_mul_pd(cy_r, rv)));
+        let cbv = _mm256_fmadd_pd(c_half, bv, _mm256_fmadd_pd(ccb_g, gv, _mm256_mul_pd(ccb_r, rv)));
+        let crv = _mm256_fmadd_pd(ccr_b, bv, _mm256_fmadd_pd(ccr_g, gv, _mm256_mul_pd(c_half, rv)));
+        _mm256_storeu_pd(y.as_mut_ptr().add(i), yv);
+        _mm256_storeu_pd(cb.as_mut_ptr().add(i), cbv);
+        _mm256_storeu_pd(cr.as_mut_ptr().add(i), crv);
+        i += 4;
+    }
+    if i < n {
+        face_rgb_to_ycbcr_scalar(&r[i..n], &g[i..n], &b[i..n], &mut y[i..n], &mut cb[i..n], &mut cr[i..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn face_rgb_to_ycbcr_avx512f(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(y.len())
+        .min(cb.len())
+        .min(cr.len());
+    let cy_r = _mm512_set1_pd(0.299);
+    let cy_g = _mm512_set1_pd(0.587);
+    let cy_b = _mm512_set1_pd(0.114);
+    let ccb_r = _mm512_set1_pd(-0.168736);
+    let ccb_g = _mm512_set1_pd(-0.331264);
+    let c_half = _mm512_set1_pd(0.5);
+    let ccr_g = _mm512_set1_pd(-0.418688);
+    let ccr_b = _mm512_set1_pd(-0.081312);
+
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let rv = _mm512_loadu_pd(r.as_ptr().add(i));
+        let gv = _mm512_loadu_pd(g.as_ptr().add(i));
+        let bv = _mm512_loadu_pd(b.as_ptr().add(i));
+        let yv = _mm512_fmadd_pd(cy_b, bv, _mm512_fmadd_pd(cy_g, gv, _mm512_mul_pd(cy_r, rv)));
+        let cbv = _mm512_fmadd_pd(c_half, bv, _mm512_fmadd_pd(ccb_g, gv, _mm512_mul_pd(ccb_r, rv)));
+        let crv = _mm512_fmadd_pd(ccr_b, bv, _mm512_fmadd_pd(ccr_g, gv, _mm512_mul_pd(c_half, rv)));
+        _mm512_storeu_pd(y.as_mut_ptr().add(i), yv);
+        _mm512_storeu_pd(cb.as_mut_ptr().add(i), cbv);
+        _mm512_storeu_pd(cr.as_mut_ptr().add(i), crv);
+        i += 8;
+    }
+    if i < n {
+        face_rgb_to_ycbcr_scalar(&r[i..n], &g[i..n], &b[i..n], &mut y[i..n], &mut cb[i..n], &mut cr[i..n]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn face_rgb_to_ycbcr_neon(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+
+    let n = r
+        .len()
+        .min(g.len())
+        .min(b.len())
+        .min(y.len())
+        .min(cb.len())
+        .min(cr.len());
+    let cy_r = vdupq_n_f64(0.299);
+    let cy_g = vdupq_n_f64(0.587);
+    let cy_b = vdupq_n_f64(0.114);
+    let ccb_r = vdupq_n_f64(-0.168736);
+    let ccb_g = vdupq_n_f64(-0.331264);
+    let c_half = vdupq_n_f64(0.5);
+    let ccr_g = vdupq_n_f64(-0.418688);
+    let ccr_b = vdupq_n_f64(-0.081312);
+
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let rv = vld1q_f64(r.as_ptr().add(i));
+        let gv = vld1q_f64(g.as_ptr().add(i));
+        let bv = vld1q_f64(b.as_ptr().add(i));
+        let yv = vfmaq_f64(vfmaq_f64(vmulq_f64(cy_r, rv), cy_g, gv), cy_b, bv);
+        let cbv = vfmaq_f64(vfmaq_f64(vmulq_f64(ccb_r, rv), ccb_g, gv), c_half, bv);
+        let crv = vfmaq_f64(vfmaq_f64(vmulq_f64(c_half, rv), ccr_g, gv), ccr_b, bv);
+        vst1q_f64(y.as_mut_ptr().add(i), yv);
+        vst1q_f64(cb.as_mut_ptr().add(i), cbv);
+        vst1q_f64(cr.as_mut_ptr().add(i), crv);
+        i += 2;
+    }
+    if i < n {
+        face_rgb_to_ycbcr_scalar(&r[i..n], &g[i..n], &b[i..n], &mut y[i..n], &mut cb[i..n], &mut cr[i..n]);
+    }
+}
+
+/// Convert planar RGB `[0, 1]` slices to BT.601 YCbCr (`Y in [0, 1]`,
+/// `Cb/Cr in [-0.5, 0.5]`) using runtime-dispatched CPU SIMD kernels and
+/// return the exact backend name that executed.
+pub fn face_rgb_to_ycbcr_planar_f64(
+    r: &[f64],
+    g: &[f64],
+    b: &[f64],
+    y: &mut [f64],
+    cb: &mut [f64],
+    cr: &mut [f64],
+    allow_simd: bool,
+) -> &'static str {
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_rgb_to_ycbcr_neon(r, g, b, y, cb, cr);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_rgb_to_ycbcr_avx512f(r, g, b, y, cb, cr);
+                }
+                return "cpu_avx512f";
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA features detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_rgb_to_ycbcr_avx2_fma(r, g, b, y, cb, cr);
+                }
+                return "cpu_avx2_fma";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_rgb_to_ycbcr_avx2(r, g, b, y, cb, cr);
+                }
+                return "cpu_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_rgb_to_ycbcr_sse41(r, g, b, y, cb, cr);
+                }
+                return "cpu_sse41";
+            }
+        }
+    }
+    face_rgb_to_ycbcr_scalar(r, g, b, y, cb, cr);
+    "cpu_scalar"
+}
+
+fn face_ycbcr_to_rgb_scalar(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+) {
+    let n = y
+        .len()
+        .min(cb.len())
+        .min(cr.len())
+        .min(r.len())
+        .min(g.len())
+        .min(b.len());
+    for i in 0..n {
+        let yv = y[i];
+        let cbv = cb[i];
+        let crv = cr[i];
+        r[i] = (yv + 1.402 * crv).clamp(0.0, 1.0);
+        g[i] = (yv - 0.344136 * cbv - 0.714136 * crv).clamp(0.0, 1.0);
+        b[i] = (yv + 1.772 * cbv).clamp(0.0, 1.0);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn face_ycbcr_to_rgb_sse41(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = y
+        .len()
+        .min(cb.len())
+        .min(cr.len())
+        .min(r.len())
+        .min(g.len())
+        .min(b.len());
+    let zero = _mm_set1_pd(0.0);
+    let one = _mm_set1_pd(1.0);
+    let cr_r = _mm_set1_pd(1.402);
+    let cb_g = _mm_set1_pd(-0.344136);
+    let cr_g = _mm_set1_pd(-0.714136);
+    let cb_b = _mm_set1_pd(1.772);
+
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let yv = _mm_loadu_pd(y.as_ptr().add(i));
+        let cbv = _mm_loadu_pd(cb.as_ptr().add(i));
+        let crv = _mm_loadu_pd(cr.as_ptr().add(i));
+        let rv = _mm_min_pd(one, _mm_max_pd(zero, _mm_add_pd(yv, _mm_mul_pd(cr_r, crv))));
+        let gv = _mm_min_pd(
+            one,
+            _mm_max_pd(
+                zero,
+                _mm_add_pd(_mm_add_pd(yv, _mm_mul_pd(cb_g, cbv)), _mm_mul_pd(cr_g, crv)),
+            ),
+        );
+        let bv = _mm_min_pd(one, _mm_max_pd(zero, _mm_add_pd(yv, _mm_mul_pd(cb_b, cbv))));
+        _mm_storeu_pd(r.as_mut_ptr().add(i), rv);
+        _mm_storeu_pd(g.as_mut_ptr().add(i), gv);
+        _mm_storeu_pd(b.as_mut_ptr().add(i), bv);
+        i += 2;
+    }
+    if i < n {
+        face_ycbcr_to_rgb_scalar(&y[i..n], &cb[i..n], &cr[i..n], &mut r[i..n], &mut g[i..n], &mut b[i..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn face_ycbcr_to_rgb_avx2(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = y
+        .len()
+        .min(cb.len())
+        .min(cr.len())
+        .min(r.len())
+        .min(g.len())
+        .min(b.len());
+    let zero = _mm256_set1_pd(0.0);
+    let one = _mm256_set1_pd(1.0);
+    let cr_r = _mm256_set1_pd(1.402);
+    let cb_g = _mm256_set1_pd(-0.344136);
+    let cr_g = _mm256_set1_pd(-0.714136);
+    let cb_b = _mm256_set1_pd(1.772);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let yv = _mm256_loadu_pd(y.as_ptr().add(i));
+        let cbv = _mm256_loadu_pd(cb.as_ptr().add(i));
+        let crv = _mm256_loadu_pd(cr.as_ptr().add(i));
+        let rv = _mm256_min_pd(one, _mm256_max_pd(zero, _mm256_add_pd(yv, _mm256_mul_pd(cr_r, crv))));
+        let gv = _mm256_min_pd(
+            one,
+            _mm256_max_pd(
+                zero,
+                _mm256_add_pd(_mm256_add_pd(yv, _mm256_mul_pd(cb_g, cbv)), _mm256_mul_pd(cr_g, crv)),
+            ),
+        );
+        let bv = _mm256_min_pd(one, _mm256_max_pd(zero, _mm256_add_pd(yv, _mm256_mul_pd(cb_b, cbv))));
+        _mm256_storeu_pd(r.as_mut_ptr().add(i), rv);
+        _mm256_storeu_pd(g.as_mut_ptr().add(i), gv);
+        _mm256_storeu_pd(b.as_mut_ptr().add(i), bv);
+        i += 4;
+    }
+    if i < n {
+        face_ycbcr_to_rgb_scalar(&y[i..n], &cb[i..n], &cr[i..n], &mut r[i..n], &mut g[i..n], &mut b[i..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn face_ycbcr_to_rgb_avx2_fma(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = y
+        .len()
+        .min(cb.len())
+        .min(cr.len())
+        .min(r.len())
+        .min(g.len())
+        .min(b.len());
+    let zero = _mm256_set1_pd(0.0);
+    let one = _mm256_set1_pd(1.0);
+    let cr_r = _mm256_set1_pd(1.402);
+    let cb_g = _mm256_set1_pd(-0.344136);
+    let cr_g = _mm256_set1_pd(-0.714136);
+    let cb_b = _mm256_set1_pd(1.772);
+
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let yv = _mm256_loadu_pd(y.as_ptr().add(i));
+        let cbv = _mm256_loadu_pd(cb.as_ptr().add(i));
+        let crv = _mm256_loadu_pd(cr.as_ptr().add(i));
+        let rv = _mm256_min_pd(one, _mm256_max_pd(zero, _mm256_fmadd_pd(cr_r, crv, yv)));
+        let gv = _mm256_min_pd(
+            one,
+            _mm256_max_pd(zero, _mm256_fmadd_pd(cr_g, crv, _mm256_fmadd_pd(cb_g, cbv, yv))),
+        );
+        let bv = _mm256_min_pd(one, _mm256_max_pd(zero, _mm256_fmadd_pd(cb_b, cbv, yv)));
+        _mm256_storeu_pd(r.as_mut_ptr().add(i), rv);
+        _mm256_storeu_pd(g.as_mut_ptr().add(i), gv);
+        _mm256_storeu_pd(b.as_mut_ptr().add(i), bv);
+        i += 4;
+    }
+    if i < n {
+        face_ycbcr_to_rgb_scalar(&y[i..n], &cb[i..n], &cr[i..n], &mut r[i..n], &mut g[i..n], &mut b[i..n]);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn face_ycbcr_to_rgb_avx512f(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = y
+        .len()
+        .min(cb.len())
+        .min(cr.len())
+        .min(r.len())
+        .min(g.len())
+        .min(b.len());
+    let zero = _mm512_set1_pd(0.0);
+    let one = _mm512_set1_pd(1.0);
+    let cr_r = _mm512_set1_pd(1.402);
+    let cb_g = _mm512_set1_pd(-0.344136);
+    let cr_g = _mm512_set1_pd(-0.714136);
+    let cb_b = _mm512_set1_pd(1.772);
+
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let yv = _mm512_loadu_pd(y.as_ptr().add(i));
+        let cbv = _mm512_loadu_pd(cb.as_ptr().add(i));
+        let crv = _mm512_loadu_pd(cr.as_ptr().add(i));
+        let rv = _mm512_min_pd(one, _mm512_max_pd(zero, _mm512_fmadd_pd(cr_r, crv, yv)));
+        let gv = _mm512_min_pd(
+            one,
+            _mm512_max_pd(zero, _mm512_fmadd_pd(cr_g, crv, _mm512_fmadd_pd(cb_g, cbv, yv))),
+        );
+        let bv = _mm512_min_pd(one, _mm512_max_pd(zero, _mm512_fmadd_pd(cb_b, cbv, yv)));
+        _mm512_storeu_pd(r.as_mut_ptr().add(i), rv);
+        _mm512_storeu_pd(g.as_mut_ptr().add(i), gv);
+        _mm512_storeu_pd(b.as_mut_ptr().add(i), bv);
+        i += 8;
+    }
+    if i < n {
+        face_ycbcr_to_rgb_scalar(&y[i..n], &cb[i..n], &cr[i..n], &mut r[i..n], &mut g[i..n], &mut b[i..n]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn face_ycbcr_to_rgb_neon(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+
+    let n = y
+        .len()
+        .min(cb.len())
+        .min(cr.len())
+        .min(r.len())
+        .min(g.len())
+        .min(b.len());
+    let zero = vdupq_n_f64(0.0);
+    let one = vdupq_n_f64(1.0);
+    let cr_r = vdupq_n_f64(1.402);
+    let cb_g = vdupq_n_f64(-0.344136);
+    let cr_g = vdupq_n_f64(-0.714136);
+    let cb_b = vdupq_n_f64(1.772);
+
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let yv = vld1q_f64(y.as_ptr().add(i));
+        let cbv = vld1q_f64(cb.as_ptr().add(i));
+        let crv = vld1q_f64(cr.as_ptr().add(i));
+        let rv = vminq_f64(one, vmaxq_f64(zero, vfmaq_f64(yv, cr_r, crv)));
+        let gv = vminq_f64(one, vmaxq_f64(zero, vfmaq_f64(vfmaq_f64(yv, cb_g, cbv), cr_g, crv)));
+        let bv = vminq_f64(one, vmaxq_f64(zero, vfmaq_f64(yv, cb_b, cbv)));
+        vst1q_f64(r.as_mut_ptr().add(i), rv);
+        vst1q_f64(g.as_mut_ptr().add(i), gv);
+        vst1q_f64(b.as_mut_ptr().add(i), bv);
+        i += 2;
+    }
+    if i < n {
+        face_ycbcr_to_rgb_scalar(&y[i..n], &cb[i..n], &cr[i..n], &mut r[i..n], &mut g[i..n], &mut b[i..n]);
+    }
+}
+
+/// Convert planar BT.601 YCbCr slices back to clamped normalized RGB `[0, 1]`
+/// using runtime-dispatched CPU SIMD kernels and return the exact backend name
+/// that executed.
+pub fn face_ycbcr_to_rgb_planar_f64(
+    y: &[f64],
+    cb: &[f64],
+    cr: &[f64],
+    r: &mut [f64],
+    g: &mut [f64],
+    b: &mut [f64],
+    allow_simd: bool,
+) -> &'static str {
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_ycbcr_to_rgb_neon(y, cb, cr, r, g, b);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_ycbcr_to_rgb_avx512f(y, cb, cr, r, g, b);
+                }
+                return "cpu_avx512f";
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA features detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_ycbcr_to_rgb_avx2_fma(y, cb, cr, r, g, b);
+                }
+                return "cpu_avx2_fma";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_ycbcr_to_rgb_avx2(y, cb, cr, r, g, b);
+                }
+                return "cpu_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 feature detected at runtime; bounds checked inside kernel.
+                unsafe {
+                    face_ycbcr_to_rgb_sse41(y, cb, cr, r, g, b);
+                }
+                return "cpu_sse41";
+            }
+        }
+    }
+    face_ycbcr_to_rgb_scalar(y, cb, cr, r, g, b);
+    "cpu_scalar"
+}
+
+fn face_blur3_separable_scalar(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(width - 1);
+            tmp[row + x] = 0.25 * src[row + xm] + 0.50 * src[row + x] + 0.25 * src[row + xp];
+        }
+    }
+    for y in 0..height {
+        let ym = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yp = (y + 1).min(height - 1) * width;
+        for x in 0..width {
+            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.1")]
+unsafe fn face_blur3_separable_sse41(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    if width < 3 || height == 0 {
+        face_blur3_separable_scalar(src, tmp, dst, width, height);
+        return;
+    }
+    let w_side = _mm_set1_pd(0.25);
+    let w_mid = _mm_set1_pd(0.50);
+    for y in 0..height {
+        let row = y * width;
+        tmp[row] = 0.75 * src[row] + 0.25 * src[row + 1];
+        let mut x = 1usize;
+        while x + 2 < width {
+            let a = _mm_loadu_pd(src.as_ptr().add(row + x - 1));
+            let b = _mm_loadu_pd(src.as_ptr().add(row + x));
+            let c = _mm_loadu_pd(src.as_ptr().add(row + x + 1));
+            let v = _mm_add_pd(_mm_mul_pd(w_mid, b), _mm_mul_pd(w_side, _mm_add_pd(a, c)));
+            _mm_storeu_pd(tmp.as_mut_ptr().add(row + x), v);
+            x += 2;
+        }
+        while x + 1 < width {
+            tmp[row + x] = 0.25 * src[row + x - 1] + 0.50 * src[row + x] + 0.25 * src[row + x + 1];
+            x += 1;
+        }
+        tmp[row + width - 1] = 0.25 * src[row + width - 2] + 0.75 * src[row + width - 1];
+    }
+    for y in 0..height {
+        let ym = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yp = (y + 1).min(height - 1) * width;
+        let mut x = 0usize;
+        while x + 2 <= width {
+            let a = _mm_loadu_pd(tmp.as_ptr().add(ym + x));
+            let b = _mm_loadu_pd(tmp.as_ptr().add(yc + x));
+            let c = _mm_loadu_pd(tmp.as_ptr().add(yp + x));
+            let v = _mm_add_pd(_mm_mul_pd(w_mid, b), _mm_mul_pd(w_side, _mm_add_pd(a, c)));
+            _mm_storeu_pd(dst.as_mut_ptr().add(yc + x), v);
+            x += 2;
+        }
+        while x < width {
+            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+            x += 1;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn face_blur3_separable_avx2(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    if width < 3 || height == 0 {
+        face_blur3_separable_scalar(src, tmp, dst, width, height);
+        return;
+    }
+    let w_side = _mm256_set1_pd(0.25);
+    let w_mid = _mm256_set1_pd(0.50);
+    for y in 0..height {
+        let row = y * width;
+        tmp[row] = 0.75 * src[row] + 0.25 * src[row + 1];
+        let mut x = 1usize;
+        while x + 4 < width {
+            let a = _mm256_loadu_pd(src.as_ptr().add(row + x - 1));
+            let b = _mm256_loadu_pd(src.as_ptr().add(row + x));
+            let c = _mm256_loadu_pd(src.as_ptr().add(row + x + 1));
+            let v = _mm256_add_pd(_mm256_mul_pd(w_mid, b), _mm256_mul_pd(w_side, _mm256_add_pd(a, c)));
+            _mm256_storeu_pd(tmp.as_mut_ptr().add(row + x), v);
+            x += 4;
+        }
+        while x + 1 < width {
+            tmp[row + x] = 0.25 * src[row + x - 1] + 0.50 * src[row + x] + 0.25 * src[row + x + 1];
+            x += 1;
+        }
+        tmp[row + width - 1] = 0.25 * src[row + width - 2] + 0.75 * src[row + width - 1];
+    }
+    for y in 0..height {
+        let ym = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yp = (y + 1).min(height - 1) * width;
+        let mut x = 0usize;
+        while x + 4 <= width {
+            let a = _mm256_loadu_pd(tmp.as_ptr().add(ym + x));
+            let b = _mm256_loadu_pd(tmp.as_ptr().add(yc + x));
+            let c = _mm256_loadu_pd(tmp.as_ptr().add(yp + x));
+            let v = _mm256_add_pd(_mm256_mul_pd(w_mid, b), _mm256_mul_pd(w_side, _mm256_add_pd(a, c)));
+            _mm256_storeu_pd(dst.as_mut_ptr().add(yc + x), v);
+            x += 4;
+        }
+        while x < width {
+            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+            x += 1;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn face_blur3_separable_avx2_fma(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    if width < 3 || height == 0 {
+        face_blur3_separable_scalar(src, tmp, dst, width, height);
+        return;
+    }
+    let w_side = _mm256_set1_pd(0.25);
+    let w_mid = _mm256_set1_pd(0.50);
+    for y in 0..height {
+        let row = y * width;
+        tmp[row] = 0.75 * src[row] + 0.25 * src[row + 1];
+        let mut x = 1usize;
+        while x + 4 < width {
+            let a = _mm256_loadu_pd(src.as_ptr().add(row + x - 1));
+            let b = _mm256_loadu_pd(src.as_ptr().add(row + x));
+            let c = _mm256_loadu_pd(src.as_ptr().add(row + x + 1));
+            let v = _mm256_fmadd_pd(w_mid, b, _mm256_mul_pd(w_side, _mm256_add_pd(a, c)));
+            _mm256_storeu_pd(tmp.as_mut_ptr().add(row + x), v);
+            x += 4;
+        }
+        while x + 1 < width {
+            tmp[row + x] = 0.25 * src[row + x - 1] + 0.50 * src[row + x] + 0.25 * src[row + x + 1];
+            x += 1;
+        }
+        tmp[row + width - 1] = 0.25 * src[row + width - 2] + 0.75 * src[row + width - 1];
+    }
+    for y in 0..height {
+        let ym = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yp = (y + 1).min(height - 1) * width;
+        let mut x = 0usize;
+        while x + 4 <= width {
+            let a = _mm256_loadu_pd(tmp.as_ptr().add(ym + x));
+            let b = _mm256_loadu_pd(tmp.as_ptr().add(yc + x));
+            let c = _mm256_loadu_pd(tmp.as_ptr().add(yp + x));
+            let v = _mm256_fmadd_pd(w_mid, b, _mm256_mul_pd(w_side, _mm256_add_pd(a, c)));
+            _mm256_storeu_pd(dst.as_mut_ptr().add(yc + x), v);
+            x += 4;
+        }
+        while x < width {
+            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+            x += 1;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn face_blur3_separable_avx512f(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    if width < 3 || height == 0 {
+        face_blur3_separable_scalar(src, tmp, dst, width, height);
+        return;
+    }
+    let w_side = _mm512_set1_pd(0.25);
+    let w_mid = _mm512_set1_pd(0.50);
+    for y in 0..height {
+        let row = y * width;
+        tmp[row] = 0.75 * src[row] + 0.25 * src[row + 1];
+        let mut x = 1usize;
+        while x + 8 < width {
+            let a = _mm512_loadu_pd(src.as_ptr().add(row + x - 1));
+            let b = _mm512_loadu_pd(src.as_ptr().add(row + x));
+            let c = _mm512_loadu_pd(src.as_ptr().add(row + x + 1));
+            let v = _mm512_fmadd_pd(w_mid, b, _mm512_mul_pd(w_side, _mm512_add_pd(a, c)));
+            _mm512_storeu_pd(tmp.as_mut_ptr().add(row + x), v);
+            x += 8;
+        }
+        while x + 1 < width {
+            tmp[row + x] = 0.25 * src[row + x - 1] + 0.50 * src[row + x] + 0.25 * src[row + x + 1];
+            x += 1;
+        }
+        tmp[row + width - 1] = 0.25 * src[row + width - 2] + 0.75 * src[row + width - 1];
+    }
+    for y in 0..height {
+        let ym = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yp = (y + 1).min(height - 1) * width;
+        let mut x = 0usize;
+        while x + 8 <= width {
+            let a = _mm512_loadu_pd(tmp.as_ptr().add(ym + x));
+            let b = _mm512_loadu_pd(tmp.as_ptr().add(yc + x));
+            let c = _mm512_loadu_pd(tmp.as_ptr().add(yp + x));
+            let v = _mm512_fmadd_pd(w_mid, b, _mm512_mul_pd(w_side, _mm512_add_pd(a, c)));
+            _mm512_storeu_pd(dst.as_mut_ptr().add(yc + x), v);
+            x += 8;
+        }
+        while x < width {
+            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+            x += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn face_blur3_separable_neon(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+) {
+    use std::arch::aarch64::*;
+
+    if width < 3 || height == 0 {
+        face_blur3_separable_scalar(src, tmp, dst, width, height);
+        return;
+    }
+    let w_side = vdupq_n_f64(0.25);
+    let w_mid = vdupq_n_f64(0.50);
+    for y in 0..height {
+        let row = y * width;
+        tmp[row] = 0.75 * src[row] + 0.25 * src[row + 1];
+        let mut x = 1usize;
+        while x + 2 < width {
+            let a = vld1q_f64(src.as_ptr().add(row + x - 1));
+            let b = vld1q_f64(src.as_ptr().add(row + x));
+            let c = vld1q_f64(src.as_ptr().add(row + x + 1));
+            let v = vfmaq_f64(vmulq_f64(w_side, vaddq_f64(a, c)), w_mid, b);
+            vst1q_f64(tmp.as_mut_ptr().add(row + x), v);
+            x += 2;
+        }
+        while x + 1 < width {
+            tmp[row + x] = 0.25 * src[row + x - 1] + 0.50 * src[row + x] + 0.25 * src[row + x + 1];
+            x += 1;
+        }
+        tmp[row + width - 1] = 0.25 * src[row + width - 2] + 0.75 * src[row + width - 1];
+    }
+    for y in 0..height {
+        let ym = y.saturating_sub(1) * width;
+        let yc = y * width;
+        let yp = (y + 1).min(height - 1) * width;
+        let mut x = 0usize;
+        while x + 2 <= width {
+            let a = vld1q_f64(tmp.as_ptr().add(ym + x));
+            let b = vld1q_f64(tmp.as_ptr().add(yc + x));
+            let c = vld1q_f64(tmp.as_ptr().add(yp + x));
+            let v = vfmaq_f64(vmulq_f64(w_side, vaddq_f64(a, c)), w_mid, b);
+            vst1q_f64(dst.as_mut_ptr().add(yc + x), v);
+            x += 2;
+        }
+        while x < width {
+            dst[yc + x] = 0.25 * tmp[ym + x] + 0.50 * tmp[yc + x] + 0.25 * tmp[yp + x];
+            x += 1;
+        }
+    }
+}
+
+/// Separable 3-tap Gaussian blur (`[0.25, 0.50, 0.25]`) on an `f64` plane using
+/// runtime-dispatched CPU SIMD kernels and returning the exact backend name
+/// that executed.
+pub fn face_blur3_separable_f64(
+    src: &[f64],
+    tmp: &mut [f64],
+    dst: &mut [f64],
+    width: usize,
+    height: usize,
+    allow_simd: bool,
+) -> &'static str {
+    let needed = width.saturating_mul(height);
+    if needed == 0 || src.len() < needed || tmp.len() < needed || dst.len() < needed {
+        return face_recovery_vector_backend(allow_simd);
+    }
+    let src = &src[..needed];
+    let tmp = &mut tmp[..needed];
+    let dst = &mut dst[..needed];
+    if allow_simd {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                // SAFETY: NEON feature detected at runtime; slice lengths verified above.
+                unsafe {
+                    face_blur3_separable_neon(src, tmp, dst, width, height);
+                }
+                return "cpu_neon";
+            }
+        }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: AVX-512F feature detected at runtime; slice lengths verified above.
+                unsafe {
+                    face_blur3_separable_avx512f(src, tmp, dst, width, height);
+                }
+                return "cpu_avx512f";
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: AVX2+FMA features detected at runtime; slice lengths verified above.
+                unsafe {
+                    face_blur3_separable_avx2_fma(src, tmp, dst, width, height);
+                }
+                return "cpu_avx2_fma";
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 feature detected at runtime; slice lengths verified above.
+                unsafe {
+                    face_blur3_separable_avx2(src, tmp, dst, width, height);
+                }
+                return "cpu_avx2";
+            }
+            if std::arch::is_x86_feature_detected!("sse4.1") {
+                // SAFETY: SSE4.1 feature detected at runtime; slice lengths verified above.
+                unsafe {
+                    face_blur3_separable_sse41(src, tmp, dst, width, height);
+                }
+                return "cpu_sse41";
+            }
+        }
+    }
+    face_blur3_separable_scalar(src, tmp, dst, width, height);
+    "cpu_scalar"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_recovery_simd_and_scalar_kernels_match_across_sizes() {
+        assert_eq!(face_recovery_vector_backend(false), "cpu_scalar");
+        let active = face_recovery_vector_backend(true);
+        assert!(!active.is_empty());
+
+        for n in [0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 65] {
+            let r: Vec<f64> = (0..n).map(|i| ((i * 53 + 11) % 256) as f64 / 255.0).collect();
+            let g: Vec<f64> = (0..n).map(|i| ((i * 97 + 29) % 256) as f64 / 255.0).collect();
+            let b: Vec<f64> = (0..n).map(|i| ((i * 131 + 7) % 256) as f64 / 255.0).collect();
+
+            let (mut y_s, mut cb_s, mut cr_s) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let (mut y_v, mut cb_v, mut cr_v) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let bs = face_rgb_to_ycbcr_planar_f64(&r, &g, &b, &mut y_s, &mut cb_s, &mut cr_s, false);
+            let bv = face_rgb_to_ycbcr_planar_f64(&r, &g, &b, &mut y_v, &mut cb_v, &mut cr_v, true);
+            assert_eq!(bs, "cpu_scalar");
+            assert_eq!(bv, active);
+            for i in 0..n {
+                assert!((y_s[i] - y_v[i]).abs() < 1e-12);
+                assert!((cb_s[i] - cb_v[i]).abs() < 1e-12);
+                assert!((cr_s[i] - cr_v[i]).abs() < 1e-12);
+            }
+
+            let (mut r_s, mut g_s, mut b_s) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let (mut r_v, mut g_v, mut b_v) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+            let rs = face_ycbcr_to_rgb_planar_f64(&y_s, &cb_s, &cr_s, &mut r_s, &mut g_s, &mut b_s, false);
+            let rv = face_ycbcr_to_rgb_planar_f64(&y_v, &cb_v, &cr_v, &mut r_v, &mut g_v, &mut b_v, true);
+            assert_eq!(rs, "cpu_scalar");
+            assert_eq!(rv, active);
+            for i in 0..n {
+                assert!((r_s[i] - r_v[i]).abs() < 1e-12);
+                assert!((g_s[i] - g_v[i]).abs() < 1e-12);
+                assert!((b_s[i] - b_v[i]).abs() < 1e-12);
+            }
+        }
+
+        for (w, h) in [(1usize, 1usize), (2, 3), (3, 3), (7, 5), (17, 11), (33, 9)] {
+            let n = w * h;
+            let src: Vec<f64> = (0..n).map(|i| ((i * 71 + 13) % 256) as f64 / 255.0).collect();
+            let (mut tmp_s, mut dst_s) = (vec![0.0; n], vec![0.0; n]);
+            let (mut tmp_v, mut dst_v) = (vec![0.0; n], vec![0.0; n]);
+            let bs = face_blur3_separable_f64(&src, &mut tmp_s, &mut dst_s, w, h, false);
+            let bv = face_blur3_separable_f64(&src, &mut tmp_v, &mut dst_v, w, h, true);
+            assert_eq!(bs, "cpu_scalar");
+            assert_eq!(bv, active);
+            for i in 0..n {
+                assert!((dst_s[i] - dst_v[i]).abs() < 1e-12, "w={w} h={h} i={i}");
+            }
+        }
+    }
 
     #[test]
     fn halftone_simd_and_scalar_are_bit_exact_across_shapes_modes_and_depths() {
