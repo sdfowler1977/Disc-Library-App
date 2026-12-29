@@ -131,8 +131,9 @@ mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
-    #[path = "../../src/media_pipeline/prores.rs"]
-    pub mod prores;
+    #[path = "../../src/media_pipeline/rdd36.rs"]
+    pub mod rdd36;
+    pub use rdd36 as prores;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/quality.rs"]
@@ -3567,6 +3568,7 @@ mod active_topology_tests {
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
         let saved = crate::memory_budget::shared_config();
         struct Restore(BudgetConfig);
         impl Drop for Restore {

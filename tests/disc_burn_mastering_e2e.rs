@@ -4182,6 +4182,7 @@ fn remediation_blockers_hdmv_conformance_cue_containment_streaming_and_r16_polic
         assert_eq!(a, &b.y);
     }
 
+    let _budget_guard = disc_library::memory_budget::SharedBudgetTestGuard::lock();
     let prev_cfg = disc_library::memory_budget::shared_config();
     disc_library::memory_budget::apply_shared_config(
         disc_library::memory_budget::BudgetConfig::new(

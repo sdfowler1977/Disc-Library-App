@@ -4499,8 +4499,10 @@ mod tests {
     fn streaming_mp4_media_source_bounds_live_memory_and_honors_budget_policy() {
         use disc_library::memory_budget::{
             apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+            SharedBudgetTestGuard,
         };
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = SharedBudgetTestGuard::lock();
         let prev_cfg = shared_config();
         let dir = std::env::temp_dir().join(format!(
             "dl-streaming-media-budget-{}",
