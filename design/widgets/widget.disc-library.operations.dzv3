@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a5672feb9fe6b42b420cff9c3b3de80d2efa6ec32f796158104f21b1cdaac26e",
+  "content_digest": "sha256:3188f33bad76d2c7f9624d92ec71729e35b3c2d547dbfea29e13bd66eff3f6f2",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -511,6 +511,33 @@
         "start_ms:uint",
         "end_ms:uint",
         "workers:uint"
+      ]
+    },
+    "adaptive_stream_export": {
+      "label": "Adaptive streaming export",
+      "actions": ["export", "inspect", "validate"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "formats:text",
+        "segment_ms:uint",
+        "segment_format:choice:fmp4|ts",
+        "renditions:text",
+        "video_codec:choice:h264",
+        "audio_codec:choice:aac",
+        "audio_tracks:text",
+        "audio_bitrate_kbps:uint",
+        "audio_sample_rate:choice:96000|88200|64000|48000|44100|32000|24000|22050|16000|12000|11025|8000|7350",
+        "audio_channels:uint",
+        "subtitles:text",
+        "subtitle_languages:text",
+        "fps:text",
+        "naming:text",
+        "verify:bool",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "workers:uint",
+        "encoder_preference:choice:auto|hardware|software",
+        "max_frames:uint"
       ]
     },
     "webp_sequence": {
@@ -2485,6 +2512,39 @@
         "workers:uint",
         "yolo:bool"
       ]
+    },
+    "target_quality_encoding": {
+      "label": "Target quality encoding",
+      "actions": [
+        "encode"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "target_quality:float",
+        "shortfall:choice:fail|report",
+        "min_qp:uint",
+        "max_qp:uint",
+        "qp_step:uint",
+        "keyframe_interval:uint",
+        "audio_kbps:uint",
+        "workers:uint",
+        "max_frames:uint",
+        "overwrite:bool",
+        "hard_cut_percent:uint",
+        "cut_gap_frames:uint",
+        "cut_margin_percent:uint",
+        "adaptive_window:uint",
+        "histogram_bins:uint",
+        "block_size:uint",
+        "block_delta:uint",
+        "block_change_percent:uint"
+      ]
+    },
+    "beat_analysis": {
+      "label": "Beat and tempo analysis",
+      "actions": ["analyze", "export", "split"],
+      "fields": ["input:path", "output:path", "overwrite:bool", "sensitivity:float", "tempo_min_bpm:uint", "tempo_max_bpm:uint", "window_ms:float", "beats_per_bar:uint", "tempo_window_seconds:float", "tempo_change_tolerance_percent:uint", "split_mode:choice:beats|bars", "split_format:choice:pcm16|float32", "write_bpm_tag:bool", "workers:uint"]
     },
     "scene_cut": {
       "label": "Scene cut detection",
