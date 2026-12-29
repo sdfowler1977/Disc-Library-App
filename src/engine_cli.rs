@@ -2051,6 +2051,30 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "farbfeld_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The farbfeld sequence action must be text")?,
+            };
+            let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown farbfeld_sequence field {key:?}"));
+                }
+            }
+        }
+        "dds_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The DDS sequence action must be text")?,
+            };
+            let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown dds_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -3037,6 +3061,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown audio_reverb field {key:?}"));
+                }
+            }
+        }
+        "surround_upmix" => {
+            let allowed = crate::surround_upmix::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown surround_upmix action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown surround_upmix field {key:?}"));
                 }
             }
         }
@@ -7727,6 +7762,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "surround_upmix" {
+        crate::surround_upmix::validate_defaults(&values)?;
+    }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
@@ -8485,6 +8523,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "halftone_print"
             | "psd_sequence"
+            | "farbfeld_sequence"
+            | "dds_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -8519,6 +8559,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         Some(crate::clip_color_match::allowed_fields_for_action(action)?)
+    } else if name == "dds_sequence" {
+        // The three actions of a texture sequence read different fields, and
+        // most of them are settings. A saved compression, header or naming
+        // preference would otherwise reach an import that never reads one and
+        // be refused there, so the fields an action does not read are dropped
+        // before the saved settings are merged in.
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
     } else {
         None
     };
@@ -8536,6 +8589,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
+    } else {
+        None
+    };
+    // The farbfeld import reads a different field set from the export, and a
+    // saved shape setting the import does not read is left out rather than
+    // carried into a request the import would refuse.
+    let farbfeld_allowed = if name == "farbfeld_sequence" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::farbfeld_sequence::allowed_fields_for_action(action)?;
+        Some(allowed.to_vec())
     } else {
         None
     };
@@ -8746,6 +8812,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "podcast_manager"
                 | "bmp_sequence"
                 | "psd_sequence"
+                | "farbfeld_sequence"
+                | "dds_sequence"
                 | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
@@ -8789,6 +8857,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "surround_upmix"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
@@ -8815,6 +8884,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
+                "surround_upmix" => crate::surround_upmix::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -8842,6 +8912,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_reverb" {
                 crate::audio_reverb::validate_defaults(&saved_map)?;
+            }
+            if name == "surround_upmix" {
+                crate::surround_upmix::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -8949,6 +9022,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "psd_sequence" => Some("psd_sequence."),
+        "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "dds_sequence" => Some("dds_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
@@ -9106,6 +9181,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(ref allowed) = farbfeld_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
             if let Some(allowed) = beat_analysis_allowed {
                 if !allowed.contains(&field) {
                     continue;
@@ -9120,6 +9200,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 }
             }
             if let Some(allowed) = &psd_sequence_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            // The same holds for an operation whose actions read different
+            // fields: a setting the chosen action does not read must not ride
+            // into a request that action would refuse, even when the setting
+            // still carries its built-in value.
+            if let Some(allowed) = action_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -9858,6 +9947,8 @@ fn run_operation_inner(
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "psd_sequence" => crate::psd_sequence::operation(&x),
+        "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
+        "dds_sequence" => crate::dds_sequence::operation(&x),
         "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
@@ -9913,6 +10004,10 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "surround_upmix" => {
+            sync_memory_budget_settings()?;
+            crate::surround_upmix::operation(&x)
         }
         "desktop_audio_loopback" => {
             use crate::desktop_audio_loopback as desktop;
