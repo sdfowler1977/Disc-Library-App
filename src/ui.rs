@@ -101,6 +101,8 @@ struct App {
     preview_current: Option<crate::preview_viewport::CachedPreviewFrame>,
     /// Active media file path shown in `Page::Preview` for on-demand frame seek/step.
     preview_source: Option<PathBuf>,
+    viewing: Option<Viewing>,
+    preview_seek: bool,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
     /// The chapter and scrub preview thumbnails the player shows along the timeline.
@@ -487,6 +489,8 @@ impl App {
             preview_frames: crate::preview_viewport::PreviewFrameCache::new(),
             preview_current: None,
             preview_source: None,
+            viewing: None,
+            preview_seek: false,
             preview_dragging: None,
             preview_thumbnails: None,
             spectral_dragging: false,
@@ -1761,10 +1765,12 @@ impl App {
                         if !self.preview_view.transport.scrubbing {
                             self.preview_view.transport.seek_ms(ms_u64);
                             self.ms = ms;
+                            self.watch_frame(false);
                         }
                         change = true
                     }
                     Ok(Err(e)) => {
+                        self.flush_watch();
                         self.prev_error = e;
                         self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
@@ -1773,6 +1779,14 @@ impl App {
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
                         self.preview_view.transport.pause();
+                        if let Some(viewing) = &mut self.viewing {
+                            let duration = viewing.playback.item.duration_ms;
+                            let frame = self.preview_view.transport.cadence.time_at(1).max(1);
+                            if viewing.presented && (self.ms as u64).saturating_add(frame + 1) >= duration {
+                                viewing.pending = Some(duration);
+                            }
+                        }
+                        self.flush_watch();
                         change = true
                     }
                     _ => {}
@@ -1809,6 +1823,11 @@ impl App {
         self.page = Page::Main
     }
     fn preview(&mut self) {
+        let replay = self.page == Page::Preview;
+        self.preview_for(replay.then_some(0));
+    }
+
+    fn preview_for(&mut self, start: Option<u64>) {
         let path = if self.operation.previewing {
             let Some(path) = self.operation.preview.clone() else {return};
             path
@@ -1816,6 +1835,9 @@ impl App {
             let Some(i) = self.index() else {return};
             self.jobs[i].playable()
         };
+        self.flush_watch();
+        self.viewing = None;
+        self.preview_seek = false;
         self.prev_error.clear();
         self.viewport.clear();
         self.preview_frames.clear();
@@ -1828,7 +1850,7 @@ impl App {
         // Probe native picture geometry, exact rational cadence and duration so
         // the interactive PreviewView transport and scrub bar reflect the real clip.
         let probed = crate::media_pipeline::profile::profile(&path).ok();
-        let picture = match probed {
+        let mut picture = match probed {
             Some(ref prof) => {
                 let (fn_, fd_) = prof.frame_rate.unwrap_or((24, 1));
                 let par = prof.pixel_aspect.unwrap_or((1, 1));
@@ -1846,13 +1868,35 @@ impl App {
             }
             None => crate::preview_viewport::Picture::empty(),
         };
+        let dir = crate::queue::home();
+        let mut start_ms = start.unwrap_or_default();
+        if picture.duration_ms == 0 {
+            picture.duration_ms = crate::watch_state::file_duration(&path).unwrap_or(0);
+        }
+        if picture.duration_ms > 0 {
+            match Viewing::open(&dir, &path, picture.duration_ms) {
+                Ok(viewing) => {
+                    if start.is_none() && viewing.preferences.auto_resume {
+                        start_ms = viewing.playback.item.resume_ms();
+                    }
+                    self.viewing = Some(viewing);
+                }
+                Err(e) => self.status = format!("Resume state unavailable · {e}"),
+            }
+        }
         self.preview_view.set_picture(picture);
         self.preview_view.message = "Opening video…".into();
         self.preview_view.transport.play();
+        self.preview_view.transport.seek_ms(start_ms);
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
         self.viewport.configure_preview(&path, Self::display_targets());
+        self.preview_stream(path, start_ms);
+    }
+
+    fn preview_stream(&mut self, path: PathBuf, start_ms: u64) {
+        self.preview_seek = false;
         let (tx, rx) = mpsc::sync_channel(1);
         self.stream = Some(rx);
         // The framing is measured on the picture itself, so the guide is
@@ -1871,10 +1915,10 @@ impl App {
             }
         });
         thread::spawn(move || {
-            let mut prev = 0;
+            let mut prev = start_ms as i64;
             let mut last = Instant::now();
             let mut asked = false;
-            let result = media::preview(&path, |p, size, ms| {
+            let result = playback_frames(&path, start_ms, |p, size, ms| {
                 let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
                 thread::sleep(target.saturating_sub(last.elapsed()));
                 prev = ms;
@@ -2250,6 +2294,7 @@ impl App {
     /// preview cache and transient conversion buffers against the active R16
     /// memory budget, evicting older frames before failing under memory pressure.
     fn sync_preview_frame_to_transport(&mut self) {
+        self.preview_seek = true;
         let target_ms = self.preview_view.transport.position.ms as i64;
         self.ms = target_ms;
         let target_frame = self.preview_view.transport.position.frame;
@@ -2261,6 +2306,7 @@ impl App {
             if !cached.size.is_empty() {
                 self.preview_view.viewport.size = cached.size;
             }
+            self.watch_frame(true);
             return;
         }
         if let Some(path) = self.preview_source.clone() {
@@ -2343,6 +2389,7 @@ impl App {
                                     None,
                                 ),
                             );
+                            self.watch_frame(true);
                         }
                         Err(err) => {
                             self.prev_error = err.clone();
@@ -2835,6 +2882,7 @@ impl App {
     }
     fn locked(&self, key: &str) -> bool {
         let allow_library_catalog = key == "lib:library"
+            || key == "lib:watch"
             || key.starts_with("lib:library-")
             || key == "lib:convert"
             || key.starts_with("lib:convert-")
@@ -3731,6 +3779,7 @@ include!("dialogs.rs");
 include!("overrides_ui.rs");
 include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
+include!("watch_ui.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_guided.rs");
