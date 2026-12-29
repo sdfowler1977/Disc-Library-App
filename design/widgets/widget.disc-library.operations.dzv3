@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c56fb5fedc5d2fb965c1fc2d10e8b621b7021f2a11c640392059a3e53a946edf",
+  "content_digest": "sha256:c389374fe1a2ccd799b16403bd46bcc1c6796700188d89750670c56d055f35aa",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -482,6 +482,33 @@
         "start_ms:uint",
         "end_ms:uint",
         "workers:uint"
+      ]
+    },
+    "adaptive_stream_export": {
+      "label": "Adaptive streaming export",
+      "actions": ["export", "inspect", "validate"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "formats:text",
+        "segment_ms:uint",
+        "segment_format:choice:fmp4|ts",
+        "renditions:text",
+        "video_codec:choice:h264",
+        "audio_codec:choice:aac",
+        "audio_tracks:text",
+        "audio_bitrate_kbps:uint",
+        "audio_sample_rate:choice:96000|88200|64000|48000|44100|32000|24000|22050|16000|12000|11025|8000|7350",
+        "audio_channels:uint",
+        "subtitles:text",
+        "subtitle_languages:text",
+        "fps:text",
+        "naming:text",
+        "verify:bool",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "workers:uint",
+        "encoder_preference:choice:auto|hardware|software",
+        "max_frames:uint"
       ]
     },
     "webp_sequence": {
@@ -2491,6 +2518,11 @@
         "workers:uint",
         "yolo:bool"
       ]
+    },
+    "beat_analysis": {
+      "label": "Beat and tempo analysis",
+      "actions": ["analyze", "export", "split"],
+      "fields": ["input:path", "output:path", "overwrite:bool", "sensitivity:float", "tempo_min_bpm:uint", "tempo_max_bpm:uint", "window_ms:float", "beats_per_bar:uint", "tempo_window_seconds:float", "tempo_change_tolerance_percent:uint", "split_mode:choice:beats|bars", "split_format:choice:pcm16|float32", "write_bpm_tag:bool", "workers:uint"]
     },
     "scene_cut": {
       "label": "Scene cut detection",

@@ -340,6 +340,45 @@ pub(crate) fn scene_cut_constraints() -> V {
     ])
 }
 
+pub(crate) fn beat_analysis_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    let non_analyze = &["output", "overwrite", "split_mode", "split_format"];
+    let split_only = &["split_mode", "split_format"];
+    json!([
+        {
+            "description": "The beat_analysis action analyze does not accept output, overwrite, split_mode, or split_format",
+            "not": {
+                "type": "object",
+                "required": ["action"],
+                "properties": { "action": { "const": "analyze" } },
+                "anyOf": any_of(non_analyze)
+            }
+        },
+        {
+            "description": "The beat_analysis action export does not accept split_mode or split_format",
+            "not": {
+                "type": "object",
+                "required": ["action"],
+                "properties": { "action": { "const": "export" } },
+                "anyOf": any_of(split_only)
+            }
+        },
+        {
+            "description": "The default beat_analysis action analyze does not accept output, overwrite, split_mode, or split_format",
+            "not": {
+                "type": "object",
+                "required": ["input"],
+                "not": { "type": "object", "required": ["action"] },
+                "anyOf": any_of(non_analyze)
+            }
+        }
+    ])
+}
+
 pub(crate) fn enrich_time_remap_properties(props: &mut V) {
     props["speed"] = json!({"type":"number","exclusiveMinimum":0,
         "description":"Output duration divided by source duration. A speed curve or segment list takes precedence."});
@@ -446,6 +485,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "ad_breaks"
                 | "scene_collections"
                 | "scene_cut"
+                | "beat_analysis"
                 | "audio_track_splitter"
                 | "music_video_rip"
                 | "spectral_audio_editor"
@@ -904,7 +944,7 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
                 Some(max) => {
                     if let Some(max) = max.as_u64() {
                         v.as_u64().is_some_and(|n| n <= max)
-                            || v.as_i64().is_some_and(|n| n < 0 || (n as u64) <= max)
+                            || v.as_i64().is_some_and(|n| (n as i128) <= i128::from(max))
                     } else if let Some(max) = max.as_i64() {
                         v.as_i64().is_some_and(|n| n <= max)
                     } else {
@@ -1125,7 +1165,8 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
     let Some(input) = object.get("input") else { return Ok(args.clone()) };
     if matches!(
         name,
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest"
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+            | "premiere_ingest"
     ) && input
         .as_str()
         .is_some_and(|s| !s.trim_start().starts_with('{'))
