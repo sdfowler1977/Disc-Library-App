@@ -1306,3 +1306,57 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
         assert!(saw_xml && saw_edl && saw_aaf);
     }
 }
+
+#[test]
+fn mpeg_ts_live_studio_recording_sustains_realtime_framerate() {
+    let work = Work::new("studio-ts-regression-h264-ac3");
+    work.set_setting("capture.mode", "professional");
+    work.set_setting("output.container", "ts");
+    work.set_setting("output.video_encoder", "h264");
+    work.set_setting("output.audio_encoder", "ac3");
+    work.set_setting("audio.bit_depth", "16");
+    work.set_setting("output.keyframe_interval_sec", "1");
+
+    let media_src = work.media_fixture_with_sound("src", 110, 330.0, 550.0);
+
+    let server = Server::start(&work);
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("scene_new", json!({"name": "TsScene", "width": 96, "height": 64}));
+    server.call("source_switch", json!({"kind": "media", "id": media_src, "scene": "TsScene"}));
+
+    server.call("capture_start", json!({"name": "rec_ts_regression", "scene": "TsScene"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for frames in ts: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped = server.call("capture_stop", json!({}));
+    let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    assert!(out_path.is_file(), "missing output for ts: {stopped}");
+    let bytes = fs::read(&out_path).unwrap();
+    assert_eq!(out_path.extension().unwrap(), "ts");
+    assert_eq!(bytes.len() % 188, 0, "MPEG-TS must be 188-byte aligned");
+    assert_eq!(bytes[0], 0x47, "MPEG-TS missing 0x47 sync byte");
+    assert_eq!(bytes[188], 0x47, "MPEG-TS missing second packet 0x47 sync byte");
+
+    let probe = ffprobe_json(&out_path);
+    let fmt_name = probe["format"]["format_name"].as_str().unwrap();
+    assert!(
+        fmt_name.contains("mpegts"),
+        "ts: expected format containing mpegts, got {fmt_name}"
+    );
+    let streams = probe["streams"].as_array().unwrap();
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "h264"),
+        "ts: expected h264 video stream, got {streams:?}"
+    );
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "ac3"),
+        "ts: expected ac3 audio stream, got {streams:?}"
+    );
+    assert_ffmpeg_decodes_cleanly(&out_path);
+}

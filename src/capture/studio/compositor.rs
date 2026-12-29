@@ -6,14 +6,14 @@
 //! previews, spill suppression, and R16 memory leases) while sharing the
 //! floating-point surface pipeline for layer styles and standalone show exports.
 
-use super::super::frame::{Frame, R};
-use super::filters::{try_apply_chroma_key, FitMode};
+use super::super::frame::{blend_over, Frame, R};
+use super::filters::{apply_color_correction, fit_frame, try_apply_chroma_key, FitMode};
 use super::scene::{Layer, Scene, SceneSet};
 use super::sources::{SourceKind, SourceSpec};
 use crate::capture_select::{
-    encode_compositor_video, encode_still, validate_still, CaptureOutputFormat as Format,
-    CompositorAudioResync, CompositorAudioTrackInput, CompositorEncodeReceipt,
-    CompositorVideoEncodeOptions,
+    encode_compositor_video, encode_still, validate_compositor_audio_channels, validate_still,
+    CaptureOutputFormat as Format, CompositorAudioResync, CompositorAudioTrackInput,
+    CompositorEncodeReceipt, CompositorVideoEncodeOptions,
 };
 use crate::studio_compositor::{
     surface::{self, Pixel, Render, Surface},
@@ -29,11 +29,60 @@ use std::path::{Path, PathBuf};
 /// and skips the layer; `Err` propagates out of the render.
 pub type Resolver<'a> = &'a mut dyn FnMut(&SourceSpec) -> R<Option<Frame>>;
 
+fn layer_uses_surface_pipeline(layer: &Layer) -> bool {
+    !layer.blend_mode.eq_ignore_ascii_case("normal")
+        || (layer.opacity - 1.0).abs() > f32::EPSILON
+        || layer.rotation != 0.0
+        || !layer.filters.is_empty()
+}
+
 /// Render the active scene at `pts_ms`. Layers are drawn in order - the first
 /// is the backdrop, the last is on top - each one keyed, colour-corrected,
 /// filtered, fitted into its transform box, rotated, and blended over what is
 /// already there.
+///
+/// Live scenes whose visible layers use standard normal-blend composition stay
+/// on the direct BGRA u8 path so real-time recording avoids per-frame f32
+/// conversions, repeated settings/accelerator probes, and thread-spawn churn.
+/// Scenes that use blend modes, partial opacity, rotation, or compositor filter
+/// chains run through the shared floating-point surface pipeline.
 pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
+    if scene.width == 0 || scene.height == 0 {
+        return Err("Invalid compositor surface extent".into());
+    }
+    let needs_surface = scene
+        .layers
+        .iter()
+        .any(|layer| layer.visible && layer.opacity != 0.0 && layer_uses_surface_pipeline(layer));
+    if !needs_surface {
+        let mut canvas = Frame::solid([0, 0, 0, 255], scene.width, scene.height, pts_ms);
+        for layer in &scene.layers {
+            if !layer.visible || layer.opacity == 0.0 {
+                continue;
+            }
+            layer.validate()?;
+            let Some(mut frame) = resolve(&layer.source)? else {
+                continue;
+            };
+            if frame.width == 0 || frame.height == 0 {
+                continue;
+            }
+            if let Some(key) = &layer.chroma_key {
+                try_apply_chroma_key(&mut frame, key)?;
+            }
+            if let Some(color) = &layer.color {
+                apply_color_correction(&mut frame, color);
+            }
+            frame = fit_frame(
+                &frame,
+                (layer.transform.width, layer.transform.height),
+                layer.fit,
+            )?;
+            blend_over(&mut canvas, &frame, layer.transform.x, layer.transform.y);
+        }
+        return Ok(canvas);
+    }
+
     let work = Render::new(None);
     let (canvas, _) = live_surface(&work, scene, false, |spec| {
         let Some(frame) = resolve(spec)? else {
@@ -511,9 +560,10 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
             let path = path_field(tobj, "path")?.map(Path::to_path_buf);
             let tone_hz = tobj.get("tone_hz").and_then(Value::as_f64);
             let sr = number(tobj, "sample_rate", 48_000)?;
-            let ch = u16::try_from(number(tobj, "channels", 2)?)
-                .map_err(|_| "Invalid audio track channel count")?
-                .clamp(1, 6);
+            let raw_ch = u16::try_from(number(tobj, "channels", 2)?)
+                .map_err(|_| format!("audio_tracks[{idx}].channels is invalid"))?;
+            let ch = validate_compositor_audio_channels(raw_ch)
+                .map_err(|e| format!("audio_tracks[{idx}]: {e}"))?;
             match (path, tone_hz) {
                 (Some(p), None) => {
                     opts.audio_tracks.push(CompositorAudioTrackInput {
@@ -529,19 +579,39 @@ fn parse_video_options(object: &Object, frame_count: usize) -> R<CompositorVideo
                     if !hz.is_finite() || hz <= 0.0 || hz > 20_000.0 {
                         return Err(format!("audio_tracks[{idx}].tone_hz must be in (0, 20000]"));
                     }
-                    let dur_s = tobj
-                        .get("duration_seconds")
-                        .and_then(Value::as_f64)
-                        .unwrap_or_else(|| clip_secs.max(0.25));
-                    if !dur_s.is_finite() || dur_s <= 0.0 || dur_s > 600.0 {
+                    let dur_s = match tobj.get("duration_seconds") {
+                        None => clip_secs.max(0.25),
+                        Some(v) => v.as_f64().ok_or_else(|| {
+                            format!("audio_tracks[{idx}].duration_seconds must be a positive finite number")
+                        })?,
+                    };
+                    if !dur_s.is_finite() || dur_s <= 0.0 {
                         return Err(format!(
-                            "audio_tracks[{idx}].duration_seconds must be in (0, 600]"
+                            "audio_tracks[{idx}].duration_seconds must be a positive finite number"
                         ));
                     }
                     let gain_db = tobj.get("gain_db").and_then(Value::as_f64).unwrap_or(-6.0);
                     let amp = 10.0_f64.powf(gain_db.clamp(-96.0, 0.0) / 20.0);
-                    let frames_n = ((dur_s * f64::from(sr)).round() as usize).max(1024);
-                    let mut samples = Vec::with_capacity(frames_n * usize::from(ch));
+                    let raw_frames = (dur_s * f64::from(sr)).round();
+                    if !raw_frames.is_finite() || raw_frames > (usize::MAX as f64) {
+                        return Err(format!(
+                            "audio_tracks[{idx}].duration_seconds overflows sample count"
+                        ));
+                    }
+                    let frames_n = (raw_frames as usize).max(1024);
+                    let total_samples = frames_n
+                        .checked_mul(usize::from(ch))
+                        .ok_or_else(|| format!("audio_tracks[{idx}] sample count overflows"))?;
+                    let sample_bytes = total_samples
+                        .checked_mul(std::mem::size_of::<f32>())
+                        .ok_or_else(|| format!("audio_tracks[{idx}] buffer size overflows"))?;
+                    let _audio_mem = WorkingSet::reserve(sample_bytes)?;
+                    let mut samples = Vec::new();
+                    samples.try_reserve_exact(total_samples).map_err(|e| {
+                        format!(
+                            "Cannot allocate audio_tracks[{idx}] buffer ({sample_bytes} bytes): {e}"
+                        )
+                    })?;
                     for n in 0..frames_n {
                         let t = n as f64 / f64::from(sr);
                         let v = (amp * (2.0 * std::f64::consts::PI * hz * t).sin()) as f32;
@@ -1281,9 +1351,151 @@ fn source_frame(work: &Render, entry: &Value, width: u32, height: u32, id: &str)
     }
 }
 
-/// Decode one video frame from an MP4/MOV media file using the built-in
-/// pure-Rust MP4 demuxer and H.264 decoder, or fall back to still-image decode
-/// when `path` is a still image.
+fn sync_decode_start(vtrack: &crate::media_pipeline::mp4::Mp4Track, target_idx: usize) -> usize {
+    let clamped = target_idx.min(vtrack.sizes.len());
+    if clamped == 0 || vtrack.sync_samples.is_empty() {
+        return clamped;
+    }
+    vtrack
+        .sync_samples
+        .iter()
+        .filter_map(|&s| {
+            let idx = s.saturating_sub(1) as usize;
+            (idx <= clamped).then_some(idx)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn track_color_params(vtrack: &crate::media_pipeline::mp4::Mp4Track) -> (u16, bool) {
+    let mut matrix = vtrack
+        .color_description
+        .map(|(_, _, m, _)| m)
+        .or_else(|| vtrack.color_nclx.map(|(_, _, m, _)| m))
+        .or_else(|| vtrack.matrix_coefficients.map(u16::from));
+    let mut full_range = vtrack
+        .color_description
+        .and_then(|(_, _, _, f)| f)
+        .or_else(|| vtrack.color_nclx.map(|(_, _, _, f)| f))
+        .or(vtrack.full_range);
+    if (matrix.is_none() || full_range.is_none())
+        && matches!(vtrack.codec.as_str(), "avc1" | "avc3")
+        && !vtrack.avcc_record.is_empty()
+    {
+        if let Ok(dec) = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&vtrack.avcc_record) {
+            if matrix.is_none() {
+                matrix = dec.vui_matrix_coefficients().map(u16::from);
+            }
+            if full_range.is_none() {
+                full_range = dec.vui_full_range();
+            }
+        }
+    }
+    (matrix.unwrap_or(1), full_range.unwrap_or(false))
+}
+
+fn yuv_matrix_kr_kb(matrix: u16) -> (f64, f64) {
+    match matrix {
+        5 | 6 => (0.299, 0.114),        // BT.601
+        9 | 10 => (0.2627, 0.0593),     // BT.2020
+        _ => (0.2126, 0.0722),          // BT.709 default
+    }
+}
+
+fn yuv_planes_u16_to_rgba_f32(
+    width: usize,
+    height: usize,
+    y_plane: &[u16],
+    u_plane: &[u16],
+    v_plane: &[u16],
+    alpha_plane: Option<&[u8]>,
+    chroma_w: usize,
+    chroma_h: usize,
+    bit_depth: u8,
+    matrix: u16,
+    full_range: bool,
+) -> R<Vec<Pixel>> {
+    let total = width
+        .checked_mul(height)
+        .ok_or("Media frame pixel count overflow")?;
+    if y_plane.len() < total || chroma_w == 0 || chroma_h == 0 {
+        return Err("Decoded media YUV planes are truncated".into());
+    }
+    let chroma_total = chroma_w
+        .checked_mul(chroma_h)
+        .ok_or("Media chroma plane overflow")?;
+    if u_plane.len() < chroma_total || v_plane.len() < chroma_total {
+        return Err("Decoded media chroma planes are truncated".into());
+    }
+    let bd = u32::from(bit_depth.clamp(8, 16));
+    let scale = f64::from(1u32 << (bd - 8));
+    let max_val = f64::from((1u32 << bd) - 1);
+    let (y_off, y_span, c_mid, c_span) = if full_range {
+        (0.0, max_val, f64::from(1u32 << (bd - 1)), max_val)
+    } else {
+        (16.0 * scale, 219.0 * scale, 128.0 * scale, 224.0 * scale)
+    };
+    let (kr, kb) = yuv_matrix_kr_kb(matrix);
+    let kg = 1.0 - kr - kb;
+    let r_cr = 2.0 * (1.0 - kr);
+    let g_cb = 2.0 * kb * (1.0 - kb) / kg;
+    let g_cr = 2.0 * kr * (1.0 - kr) / kg;
+    let b_cb = 2.0 * (1.0 - kb);
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(total)
+        .map_err(|e| format!("Cannot allocate decoded media pixel buffer: {e}"))?;
+    for row in 0..height {
+        let cy = (row * chroma_h / height).min(chroma_h - 1);
+        for col in 0..width {
+            let idx = row * width + col;
+            let cx = (col * chroma_w / width).min(chroma_w - 1);
+            let cidx = cy * chroma_w + cx;
+            let yv = ((f64::from(y_plane[idx]) - y_off) / y_span).clamp(0.0, 1.0);
+            let cb = (f64::from(u_plane[cidx]) - c_mid) / c_span;
+            let cr = (f64::from(v_plane[cidx]) - c_mid) / c_span;
+            let r = (yv + r_cr * cr).clamp(0.0, 1.0) as f32;
+            let g = (yv - g_cb * cb - g_cr * cr).clamp(0.0, 1.0) as f32;
+            let b = (yv + b_cb * cb).clamp(0.0, 1.0) as f32;
+            let a = alpha_plane
+                .and_then(|ap| ap.get(idx))
+                .map_or(1.0, |&v| f32::from(v) / 255.0);
+            pixels.push([r, g, b, a]);
+        }
+    }
+    Ok(pixels)
+}
+
+fn decoded_yuv_to_surface(
+    work: &Render,
+    decoded: &crate::media_pipeline::h264::DecodedYuvFrame,
+    matrix: u16,
+    full_range: bool,
+) -> R<Surface> {
+    let w = u32::try_from(decoded.width).map_err(|_| "Media width overflow")?;
+    let h = u32::try_from(decoded.height).map_err(|_| "Media height overflow")?;
+    let (r16, g16, b16) = decoded.to_rgb16(matrix, full_range, None)?;
+    let total = decoded.width * decoded.height;
+    let inv = 1.0f32 / 65535.0;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(total)
+        .map_err(|e| format!("Cannot allocate decoded video frame: {e}"))?;
+    for i in 0..total {
+        pixels.push([
+            f32::from(r16[i]) * inv,
+            f32::from(g16[i]) * inv,
+            f32::from(b16[i]) * inv,
+            1.0,
+        ]);
+    }
+    Surface::from_pixels(work, w, h, pixels)
+}
+
+/// Decode one video frame from an MP4/MOV media file by routing each container
+/// codec to the corresponding built-in pure-Rust decoder (H.264, HEVC, AV1,
+/// ProRes, DNxHR/VC-3, FFV1, VP9, VP8, MJPEG, PNG-in-MOV, MPEG-2, DV), or fall
+/// back to still-image decode when `path` is a still image.
 fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surface> {
     work.check()?;
     let ext = path
@@ -1304,39 +1516,280 @@ fn load_source_media(work: &Render, path: &Path, frame_index: usize) -> R<Surfac
         return Err(format!("Media source {} has zero video frames", path.display()));
     }
     let target_idx = frame_index.min(vtrack.sizes.len() - 1);
-    if vtrack.avcc_record.is_empty() {
-        return Err(format!("Media source {} has no H.264 avcC configuration", path.display()));
-    }
-    let mut decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&vtrack.avcc_record)
-        .map_err(|e| format!("Cannot initialize H.264 decoder for {}: {e}", path.display()))?;
+    let (matrix, full_range) = track_color_params(vtrack);
     let mut file =
         File::open(path).map_err(|e| format!("Cannot open media source {}: {e}", path.display()))?;
-    let mut last_frame = None;
-    for idx in 0..=target_idx {
-        work.check()?;
-        let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
-            .map_err(|e| format!("Cannot read frame {idx} from {}: {e}", path.display()))?;
-        let decoded = decoder
-            .decode_avcc_sample(&sample)
-            .map_err(|e| format!("Cannot decode frame {idx} from {}: {e}", path.display()))?;
-        last_frame = Some(decoded);
+
+    match vtrack.codec.as_str() {
+        "avc1" | "avc3" | "hvc1" | "hev1" | "av01" => {
+            let decode_start = sync_decode_start(vtrack, target_idx);
+            let mut picked = None;
+            crate::media_pipeline::video_track::stream_ordered_video_frames_from(
+                &mut file,
+                vtrack,
+                decode_start,
+                |idx, frame| {
+                    work.check()?;
+                    if idx >= target_idx {
+                        picked = Some(frame);
+                        return Ok(false);
+                    }
+                    Ok(true)
+                },
+            )
+            .map_err(|e| {
+                format!(
+                    "Cannot decode {} frame {target_idx} from {}: {e}",
+                    vtrack.codec,
+                    path.display()
+                )
+            })?;
+            let decoded = picked.ok_or_else(|| {
+                format!(
+                    "No decoded {} frame at index {target_idx} from {}",
+                    vtrack.codec,
+                    path.display()
+                )
+            })?;
+            decoded_yuv_to_surface(work, &decoded, matrix, full_range)
+        }
+        "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read ProRes frame {target_idx} from {}: {e}", path.display()))?;
+            let fallback_matrix = u8::try_from(matrix).ok();
+            let decoded =
+                crate::media_pipeline::prores::decode_frame_rgba16_with_color(&sample, fallback_matrix)
+                    .map_err(|e| {
+                        format!(
+                            "Cannot decode ProRes frame {target_idx} from {}: {e}",
+                            path.display()
+                        )
+                    })?;
+            let w = u32::try_from(decoded.width).map_err(|_| "ProRes width overflow")?;
+            let h = u32::try_from(decoded.height).map_err(|_| "ProRes height overflow")?;
+            let inv = 1.0f32 / 65535.0;
+            let pixels = decoded
+                .rgba16
+                .iter()
+                .map(|px| [
+                    f32::from(px[0]) * inv,
+                    f32::from(px[1]) * inv,
+                    f32::from(px[2]) * inv,
+                    f32::from(px[3]) * inv,
+                ])
+                .collect();
+            Surface::from_pixels(work, w, h, pixels)
+        }
+        "AVdh" | "AVdn" => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read DNxHR/VC-3 frame {target_idx} from {}: {e}", path.display()))?;
+            match crate::media_pipeline::mezzanine::decode_dnxhr_frame_444(&sample) {
+                Ok(decoded) => {
+                    let w = u32::try_from(decoded.width).map_err(|_| "DNxHR width overflow")?;
+                    let h = u32::try_from(decoded.height).map_err(|_| "DNxHR height overflow")?;
+                    let pixels = yuv_planes_u16_to_rgba_f32(
+                        decoded.width,
+                        decoded.height,
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        None,
+                        decoded.chroma_width,
+                        decoded.height,
+                        decoded.bit_depth,
+                        matrix,
+                        full_range,
+                    )?;
+                    Surface::from_pixels(work, w, h, pixels)
+                }
+                Err(dnxhr_err) => {
+                    let decoded = crate::media_pipeline::vc3::decode_frame(&sample).map_err(|vc3_err| {
+                        format!(
+                            "Cannot decode DNxHR/VC-3 frame {target_idx} from {}: {dnxhr_err}; VC-3 fallback: {vc3_err}",
+                            path.display()
+                        )
+                    })?;
+                    let w = u32::try_from(decoded.width).map_err(|_| "VC-3 width overflow")?;
+                    let h = u32::try_from(decoded.height).map_err(|_| "VC-3 height overflow")?;
+                    let y16: Vec<u16> = decoded.y.iter().map(|&v| u16::from(v)).collect();
+                    let u16p: Vec<u16> = decoded.cb.iter().map(|&v| u16::from(v)).collect();
+                    let v16p: Vec<u16> = decoded.cr.iter().map(|&v| u16::from(v)).collect();
+                    let pixels = yuv_planes_u16_to_rgba_f32(
+                        decoded.width,
+                        decoded.height,
+                        &y16,
+                        &u16p,
+                        &v16p,
+                        None,
+                        decoded.width.div_ceil(2),
+                        decoded.height,
+                        8,
+                        matrix,
+                        full_range,
+                    )?;
+                    Surface::from_pixels(work, w, h, pixels)
+                }
+            }
+        }
+        "FFV1" => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read FFV1 frame {target_idx} from {}: {e}", path.display()))?;
+            let w = vtrack.width as usize;
+            let h = vtrack.height as usize;
+            let (y, u, v, alpha, cfg) = crate::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
+                &vtrack.avcc_record,
+                &sample,
+                w,
+                h,
+            )
+            .map_err(|e| {
+                format!(
+                    "Cannot decode FFV1 frame {target_idx} from {}: {e}",
+                    path.display()
+                )
+            })?;
+            let y16: Vec<u16> = y.iter().map(|&b| u16::from(b)).collect();
+            let u16p: Vec<u16> = u.iter().map(|&b| u16::from(b)).collect();
+            let v16p: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
+            let cw = (w >> cfg.log2_h_chroma_subsample).max(1);
+            let ch = (h >> cfg.log2_v_chroma_subsample).max(1);
+            let pixels = yuv_planes_u16_to_rgba_f32(
+                w,
+                h,
+                &y16,
+                &u16p,
+                &v16p,
+                alpha.as_deref(),
+                cw,
+                ch,
+                8,
+                matrix,
+                full_range,
+            )?;
+            Surface::from_pixels(work, vtrack.width, vtrack.height, pixels)
+        }
+        "vp09" => {
+            let decode_start = sync_decode_start(vtrack, target_idx);
+            let mut decoder = crate::media_pipeline::vp9::Vp9Decoder::new();
+            let mut last = None;
+            for idx in decode_start..=target_idx {
+                work.check()?;
+                let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
+                    .map_err(|e| format!("Cannot read VP9 frame {idx} from {}: {e}", path.display()))?;
+                let frame = decoder.decode_packet(&sample).map_err(|e| {
+                    format!("Cannot decode VP9 frame {idx} from {}: {e}", path.display())
+                })?;
+                last = Some(frame);
+            }
+            let frame = last.ok_or_else(|| format!("No decoded VP9 frame from {}", path.display()))?;
+            let (cw, ch) = frame.uv_dims();
+            let vp9_matrix = match frame.color_space {
+                1 => 6,
+                2 => 1,
+                5 => 9,
+                _ => matrix,
+            };
+            let w = u32::try_from(frame.width).map_err(|_| "VP9 width overflow")?;
+            let h = u32::try_from(frame.height).map_err(|_| "VP9 height overflow")?;
+            let pixels = yuv_planes_u16_to_rgba_f32(
+                frame.width,
+                frame.height,
+                &frame.y,
+                &frame.u,
+                &frame.v,
+                None,
+                cw,
+                ch,
+                frame.bit_depth,
+                vp9_matrix,
+                frame.full_range || full_range,
+            )?;
+            Surface::from_pixels(work, w, h, pixels)
+        }
+        "vp08" => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read VP8 frame {target_idx} from {}: {e}", path.display()))?;
+            let (fw, fh, y, u, v) = crate::media_pipeline::vp8::decode_vp8_keyframe(&sample)
+                .map_err(|e| format!("Cannot decode VP8 frame {target_idx} from {}: {e}", path.display()))?;
+            let decoded = crate::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
+                fw,
+                fh,
+                y,
+                u,
+                v,
+                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+            );
+            decoded_yuv_to_surface(work, &decoded, matrix, full_range)
+        }
+        "jpeg" | "mjpa" | "mjpg" | "AVDJ" => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read MJPEG frame {target_idx} from {}: {e}", path.display()))?;
+            let decoded = disc_library::preview_stills::decode_jpeg_bytes(&sample, 0)
+                .map_err(|e| format!("Cannot decode MJPEG frame {target_idx} from {}: {e}", path.display()))?;
+            let rgba8 = decoded.to_rgba8();
+            let mut pixels = Vec::with_capacity(decoded.width as usize * decoded.height as usize);
+            for px in rgba8.chunks_exact(4) {
+                pixels.push([
+                    f32::from(px[0]) / 255.0,
+                    f32::from(px[1]) / 255.0,
+                    f32::from(px[2]) / 255.0,
+                    f32::from(px[3]) / 255.0,
+                ]);
+            }
+            Surface::from_pixels(work, decoded.width, decoded.height, pixels)
+        }
+        "png " => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read PNG-in-MOV frame {target_idx} from {}: {e}", path.display()))?;
+            let (w, h, pixels) = disc_library::studio_compositor::image_io::decode_png_rgba_f32(&sample)?;
+            Surface::from_pixels(work, w, h, pixels)
+        }
+        "m2v1" | "mp2v" => {
+            let decode_start = sync_decode_start(vtrack, target_idx);
+            let mut es = Vec::new();
+            for idx in decode_start..=target_idx {
+                work.check()?;
+                let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, idx)
+                    .map_err(|e| format!("Cannot read MPEG-2 frame {idx} from {}: {e}", path.display()))?;
+                es.extend_from_slice(&sample);
+            }
+            let frames = crate::media_pipeline::mpeg2::decode_mpeg2(&es)
+                .map_err(|e| format!("Cannot decode MPEG-2 frame {target_idx} from {}: {e:?}", path.display()))?;
+            let rel = target_idx.saturating_sub(decode_start);
+            let frame = frames
+                .get(rel)
+                .or_else(|| frames.last())
+                .ok_or_else(|| format!("No decoded MPEG-2 frame from {}", path.display()))?;
+            let decoded = crate::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
+                frame.width,
+                frame.height,
+                frame.y.clone(),
+                frame.cb.clone(),
+                frame.cr.clone(),
+                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+            );
+            decoded_yuv_to_surface(work, &decoded, matrix, full_range)
+        }
+        "dvc " | "dvcp" | "dvpp" | "dv5n" | "dv5p" | "dvhp" | "dvh6" | "dvh5" => {
+            let sample = crate::media_pipeline::mp4::read_sample(&mut file, vtrack, target_idx)
+                .map_err(|e| format!("Cannot read DV frame {target_idx} from {}: {e}", path.display()))?;
+            let frame = crate::media_pipeline::dv::decode_dv_frame_video(&sample)
+                .map_err(|e| format!("Cannot decode DV frame {target_idx} from {}: {e}", path.display()))?;
+            let decoded = crate::media_pipeline::h264::DecodedYuvFrame::from_8bit_420(
+                frame.width,
+                frame.height,
+                frame.y,
+                frame.u,
+                frame.v,
+                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+            );
+            decoded_yuv_to_surface(work, &decoded, matrix, full_range)
+        }
+        other => Err(format!(
+            "Media source {} uses unsupported video codec {other:?}",
+            path.display()
+        )),
     }
-    let decoded = last_frame.ok_or_else(|| format!("No decoded frame from {}", path.display()))?;
-    let w = u32::try_from(decoded.width).map_err(|_| "Media width overflow")?;
-    let h = u32::try_from(decoded.height).map_err(|_| "Media height overflow")?;
-    let matrix = u16::from(decoder.vui_matrix_coefficients().unwrap_or(1));
-    let full_range = decoder.vui_full_range().unwrap_or(false);
-    let rgb = decoded.to_rgb24(matrix, full_range)?;
-    let mut pixels = Vec::with_capacity(decoded.width * decoded.height);
-    for px in rgb.chunks_exact(3) {
-        pixels.push([
-            f32::from(px[0]) / 255.0,
-            f32::from(px[1]) / 255.0,
-            f32::from(px[2]) / 255.0,
-            1.0,
-        ]);
-    }
-    Surface::from_pixels(work, w, h, pixels)
 }
 
 /// Load a source image in binary P6 PPM (8/16-bit), PNG (8/16-bit full precision),
@@ -1715,5 +2168,121 @@ mod tests {
         // Fill mode also reaches the canvas unchanged in geometry.
         let fill = FitMode::Fill;
         assert_eq!(fill, FitMode::Fill);
+    }
+
+    #[test]
+    fn render_scene_supports_styled_layers_and_fast_standard_path() {
+        // Standard live scene uses the direct BGRA u8 path cleanly and fast.
+        let mut standard = Scene::new("LiveFast", 96, 64);
+        standard.layers.push(Layer::full_canvas(
+            "Feed",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "feed".into(),
+            },
+            96,
+            64,
+        ));
+        let mut resolver = FixedResolver::new();
+        resolver.serve("feed", Frame::solid([40, 120, 200, 255], 96, 64, 0));
+        let started = std::time::Instant::now();
+        for i in 0..60u64 {
+            let out = render_scene(&standard, i * 33, &mut resolve_fixed(&mut resolver)).unwrap();
+            assert_eq!(out.pixel(10, 10), [40, 120, 200, 255]);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "60 standard live frames should render rapidly, took {:?}",
+            started.elapsed()
+        );
+
+        // Styled live scene (non-normal blend / partial opacity) routes through the surface pipeline.
+        let mut styled = Scene::new("Styled", 32, 32);
+        styled.layers.push(Layer::full_canvas(
+            "Base",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "base".into(),
+            },
+            32,
+            32,
+        ));
+        let mut top = Layer::full_canvas(
+            "Veil",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "veil".into(),
+            },
+            32,
+            32,
+        );
+        top.opacity = 0.5;
+        top.blend_mode = "add".into();
+        styled.layers.push(top);
+        let mut styled_res = FixedResolver::new();
+        styled_res.serve("base", Frame::solid([100, 0, 0, 255], 32, 32, 0));
+        styled_res.serve("veil", Frame::solid([0, 200, 0, 255], 32, 32, 0));
+        let out = render_scene(&styled, 0, &mut resolve_fixed(&mut styled_res)).unwrap();
+        let px = out.pixel(0, 0);
+        assert_eq!(px[0], 100);
+        assert!((px[1] as i32 - 100).abs() <= 2, "expected ~100 green from 0.5 add, got {px:?}");
+    }
+
+    #[test]
+    fn audio_tracks_honors_71_channels_and_rejects_unsupported_counts() {
+        let req_71 = json!({
+            "audio_tracks": [{
+                "name": "Surround 7.1",
+                "tone_hz": 440.0,
+                "duration_seconds": 0.25,
+                "sample_rate": 48000,
+                "channels": 8
+            }]
+        });
+        let opts = parse_video_options(req_71.as_object().unwrap(), 2).expect("7.1 channels supported");
+        assert_eq!(opts.audio_tracks.len(), 1);
+        assert_eq!(opts.audio_tracks[0].channels, 8);
+        assert_eq!(
+            opts.audio_tracks[0].samples_f32.as_ref().unwrap().len(),
+            12_000 * 8
+        );
+
+        for bad_ch in [7u32, 9, 12] {
+            let req_bad = json!({
+                "audio_tracks": [{
+                    "name": "Unsupported",
+                    "tone_hz": 440.0,
+                    "duration_seconds": 0.25,
+                    "sample_rate": 48000,
+                    "channels": bad_ch
+                }]
+            });
+            let err = parse_video_options(req_bad.as_object().unwrap(), 2)
+                .expect_err("unsupported channel count must error instead of clamping");
+            assert!(
+                err.contains(&bad_ch.to_string()),
+                "error should report requested channel count {bad_ch}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_tracks_tone_allows_durations_above_600_seconds() {
+        let req_long = json!({
+            "audio_tracks": [{
+                "name": "Long Tone",
+                "tone_hz": 440.0,
+                "duration_seconds": 605.0,
+                "sample_rate": 8000,
+                "channels": 1
+            }]
+        });
+        let opts = parse_video_options(req_long.as_object().unwrap(), 2)
+            .expect("tone duration > 600s must not hit a fixed 600s cap");
+        assert_eq!(opts.audio_tracks.len(), 1);
+        assert_eq!(
+            opts.audio_tracks[0].samples_f32.as_ref().unwrap().len(),
+            605 * 8_000
+        );
     }
 }

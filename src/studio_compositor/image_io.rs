@@ -7,7 +7,6 @@ use std::path::Path;
 use crate::studio_compositor::R;
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-const PNG_MAX_CHUNKS: usize = 8_192;
 const PNG_LENGTH_EXTRA: [u8; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
 ];
@@ -24,10 +23,18 @@ const PNG_DISTANCE_BASE: [u16; 30] = [
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 
+/// Resolve the active image-processing memory budget directly from the runtime
+/// R16 resource mode (`Standard`, `Performance`, or `YOLO`) without fixed clamps.
+pub fn active_image_budget_bytes() -> usize {
+    let policy = crate::memory_budget::shared_system_policy();
+    if policy.mode.is_yolo() {
+        return usize::MAX;
+    }
+    usize::try_from(policy.system_ceiling()).unwrap_or(usize::MAX)
+}
+
 fn image_budget_bytes() -> usize {
-    let policy = crate::memory_budget::shared_policy();
-    let ceiling = usize::try_from(policy.system_ceiling()).unwrap_or(usize::MAX);
-    ceiling.clamp(64 * 1024 * 1024, 1024 * 1024 * 1024)
+    active_image_budget_bytes()
 }
 
 fn validate_rgba_f32_budget(width: u32, height: u32, budget: usize) -> R<()> {
@@ -321,6 +328,8 @@ fn inflate(data: &[u8], budget_bytes: usize) -> R<Vec<u8>> {
                 if out.len().saturating_add(usize::from(length)) > budget_bytes {
                     return Err(format!("Source PNG exceeds the {budget_bytes}-byte budget"));
                 }
+                out.try_reserve(usize::from(length))
+                    .map_err(|e| format!("Cannot allocate PNG inflate buffer: {e}"))?;
                 out.extend_from_slice(&deflate[block_start..block_end]);
                 reader.bit = block_end * 8;
             }
@@ -371,7 +380,8 @@ fn inflate(data: &[u8], budget_bytes: usize) -> R<Vec<u8>> {
                                     "Source PNG exceeds the {budget_bytes}-byte budget"
                                 ));
                             }
-                            out.reserve(length as usize);
+                            out.try_reserve(length as usize)
+                                .map_err(|e| format!("Cannot allocate PNG inflate buffer: {e}"))?;
                             let start = out.len() - distance as usize;
                             for offset in 0..length as usize {
                                 let byte = out[start + offset];
@@ -472,7 +482,7 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
     let mut transparency = None;
     let mut compressed = Vec::new();
     let mut ended = false;
-    for _ in 0..PNG_MAX_CHUNKS {
+    while offset < data.len() {
         if offset + 12 > data.len() {
             return Err("Source PNG is truncated".to_owned());
         }
@@ -484,7 +494,11 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
             data[offset + 7],
         ];
         let name = chunk_name(&kind);
-        if offset + 12 + length > data.len() {
+        let chunk_end = offset
+            .checked_add(12)
+            .and_then(|n| n.checked_add(length))
+            .ok_or_else(|| "Source PNG chunk length overflows".to_owned())?;
+        if chunk_end > data.len() {
             return Err("Source PNG chunk is truncated".to_owned());
         }
         let payload = &data[offset + 8..offset + 8 + length];
@@ -521,6 +535,9 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
                 if compressed.len().saturating_add(length) > budget {
                     return Err(format!("Source PNG exceeds the {budget}-byte budget"));
                 }
+                compressed
+                    .try_reserve(length)
+                    .map_err(|e| format!("Cannot allocate PNG IDAT buffer: {e}"))?;
                 compressed.extend_from_slice(payload);
             }
             "IEND" => {
@@ -529,7 +546,7 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
             }
             _ => {}
         }
-        offset += 12 + length;
+        offset = chunk_end;
     }
     if !ended || width == 0 || height == 0 {
         return Err("Source PNG is missing IHDR or IEND".to_owned());
@@ -569,7 +586,11 @@ pub fn decode_png_rgba_f32(data: &[u8]) -> R<(u32, u32, Vec<[f32; 4]>)> {
     let total = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| "Source PNG pixel count overflow".to_owned())?;
-    let mut pixels = vec![[0.0f32; 4]; total];
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(total)
+        .map_err(|e| format!("Cannot allocate PNG pixel buffer ({width}x{height}): {e}"))?;
+    pixels.resize(total, [0.0f32; 4]);
     let sample_f32 = |row: &[u8], x: u32| -> R<[f32; 4]> {
         let d = usize::from(depth);
         let c = usize::from(channels);
@@ -785,7 +806,14 @@ pub fn decode_bmp_rgba_f32(data: &[u8], path: &Path) -> R<(u32, u32, Vec<[f32; 4
     if data.len() < required {
         return Err(format!("{}: BMP pixel data is truncated", path.display()));
     }
-    let mut pixels = vec![[0.0f32; 4]; width as usize * height as usize];
+    let total = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| format!("{}: BMP pixel count overflow", path.display()))?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(total)
+        .map_err(|e| format!("{}: cannot allocate BMP pixel buffer ({width}x{height}): {e}", path.display()))?;
+    pixels.resize(total, [0.0f32; 4]);
     for row in 0..height {
         let source_row = if top_down { row } else { height - 1 - row };
         let base = pixel_offset + source_row as usize * stride;
@@ -805,4 +833,116 @@ pub fn decode_bmp_rgba_f32(data: &[u8], path: &Path) -> R<(u32, u32, Vec<[f32; 4
         }
     }
     Ok((width, height, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+
+    fn png_chunk(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crc32_chunk(kind, payload).to_be_bytes());
+        out
+    }
+
+    fn stored_zlib(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x78, 0x01];
+        let mut remaining = raw;
+        while !remaining.is_empty() || out.len() == 2 {
+            let take = remaining.len().min(65_535);
+            let is_final = take == remaining.len();
+            out.push(u8::from(is_final));
+            let len = take as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if is_final {
+                break;
+            }
+        }
+        out.extend_from_slice(&adler32(raw).to_be_bytes());
+        out
+    }
+
+    fn build_rgb_png_with_extra_chunks(
+        width: u32,
+        height: u32,
+        rgb: [u8; 3],
+        extra_chunks: usize,
+    ) -> Vec<u8> {
+        let mut png = PNG_SIGNATURE.to_vec();
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        for _ in 0..extra_chunks {
+            png.extend_from_slice(&png_chunk(b"tEXt", b"k\0v"));
+        }
+        let mut raw = Vec::with_capacity(height as usize * (1 + width as usize * 3));
+        for _ in 0..height {
+            raw.push(0);
+            for _ in 0..width {
+                raw.extend_from_slice(&rgb);
+            }
+        }
+        let zlib = stored_zlib(&raw);
+        png.extend_from_slice(&png_chunk(b"IDAT", &zlib));
+        png.extend_from_slice(&png_chunk(b"IEND", &[]));
+        png
+    }
+
+    #[test]
+    fn image_budget_follows_runtime_resource_mode_without_fixed_clamps() {
+        // 1. Explicit ceiling below 64 MiB must NOT be clamped up to 64 MiB.
+        {
+            let mut cfg = BudgetConfig::new(ResourceMode::Standard);
+            cfg.ceiling = Ceiling::Bytes(16 * 1024);
+            let _guard = enter_local_config(cfg);
+            assert_eq!(active_image_budget_bytes(), 16 * 1024);
+            // 64x64 RGBA f32 needs 65,536 bytes > 16 KiB -> refused by active budget.
+            let png = build_rgb_png_with_extra_chunks(64, 64, [20, 140, 220], 0);
+            let err = decode_png_rgba_f32(&png).expect_err("tight runtime ceiling must apply");
+            assert!(err.contains("exceeding budget 16384"), "{err}");
+        }
+
+        // 2. Standard/Performance ceiling above 1 GiB must NOT be clamped down to 1 GiB.
+        {
+            let mut cfg = BudgetConfig::new(ResourceMode::Performance);
+            cfg.ceiling = Ceiling::Auto;
+            let _guard = enter_local_config(cfg);
+            let expected =
+                usize::try_from(crate::memory_budget::shared_system_policy().system_ceiling())
+                    .unwrap_or(usize::MAX);
+            assert_eq!(active_image_budget_bytes(), expected);
+            assert!(
+                expected > 1024 * 1024 * 1024,
+                "host performance ceiling ({expected}) must not be clamped to 1 GiB"
+            );
+        }
+
+        // 3. YOLO mode removes software image budget caps completely.
+        {
+            let _guard = enter_local_config(BudgetConfig::new(ResourceMode::Yolo));
+            assert_eq!(active_image_budget_bytes(), usize::MAX);
+        }
+    }
+
+    #[test]
+    fn decode_png_handles_more_than_8192_chunks() {
+        let png = build_rgb_png_with_extra_chunks(4, 2, [0x12, 0x80, 0xE4], 9_000);
+        let (w, h, pixels) =
+            decode_png_rgba_f32(&png).expect("PNG with >8192 valid chunks must decode");
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(pixels.len(), 8);
+        assert!((pixels[0][0] - (0x12 as f32 / 255.0)).abs() < 1e-5);
+        assert!((pixels[0][1] - (0x80 as f32 / 255.0)).abs() < 1e-5);
+        assert!((pixels[0][2] - (0xE4 as f32 / 255.0)).abs() < 1e-5);
+        assert_eq!(pixels[0][3], 1.0);
+    }
 }

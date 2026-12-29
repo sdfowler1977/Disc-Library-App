@@ -1749,6 +1749,11 @@ impl CompositorVideoEncodeOptions {
                 self.color_space
             ));
         }
+        for (idx, track) in self.audio_tracks.iter().enumerate() {
+            validate_compositor_audio_channels(track.channels).map_err(|e| {
+                format!("audio_tracks[{idx}] ({:?}): {e}", track.name)
+            })?;
+        }
         if let Some(ref resync) = self.audio_resync {
             if !resync.video_speed_ratio.is_finite()
                 || !(0.5..=2.0).contains(&resync.video_speed_ratio)
@@ -1832,6 +1837,18 @@ impl CompositorEncodeReceipt {
     }
 }
 
+/// Validate that a requested audio track channel count is supported by the
+/// in-house ISO/IEC 14496-3 AAC-LC encoder (mono, stereo, 3.0, 4.0, 5.0, 5.1,
+/// and 7.1) instead of silently clamping unsupported values.
+pub fn validate_compositor_audio_channels(channels: u16) -> R<u16> {
+    match channels {
+        1 | 2 | 3 | 4 | 5 | 6 | 8 => Ok(channels),
+        other => Err(format!(
+            "Unsupported audio track channel count {other}; supported layouts are 1, 2, 3, 4, 5, 6, or 8 channels"
+        )),
+    }
+}
+
 fn read_wav_f32(path: &Path) -> R<(u32, u16, Vec<f32>)> {
     let data = std::fs::read(path)
         .map_err(|e| format!("Cannot read WAV audio {}: {e}", path.display()))?;
@@ -1904,7 +1921,9 @@ fn read_wav_f32(path: &Path) -> R<(u32, u16, Vec<f32>)> {
     if samples.is_empty() {
         return Err(format!("{}: WAV carries zero audio samples", path.display()));
     }
-    Ok((sample_rate.max(8_000), channels.clamp(1, 6), samples))
+    let valid_channels = validate_compositor_audio_channels(channels)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((sample_rate.max(8_000), valid_channels, samples))
 }
 
 fn load_audio_track_f32(track: &CompositorAudioTrackInput) -> R<(u32, u16, Vec<f32>)> {
@@ -1912,7 +1931,9 @@ fn load_audio_track_f32(track: &CompositorAudioTrackInput) -> R<(u32, u16, Vec<f
         if samples.is_empty() {
             return Err(format!("Audio track {:?} holds no samples", track.name));
         }
-        return Ok((track.sample_rate.max(8_000), track.channels.clamp(1, 6), samples.clone()));
+        let valid_channels = validate_compositor_audio_channels(track.channels)
+            .map_err(|e| format!("Audio track {:?}: {e}", track.name))?;
+        return Ok((track.sample_rate.max(8_000), valid_channels, samples.clone()));
     }
     let path = track
         .path
@@ -2015,15 +2036,24 @@ pub fn encode_compositor_video(
     let mut total_video_bits = 0u64;
 
     if matches!(options.codec.as_str(), "hevc" | "hevc_intra") {
-        let enc = crate::container_recording::HevcIntraEncoder::new(
+        let color = disc_library::time_remap::ColorMetadata {
+            primaries,
+            transfer_characteristics: transfer,
+            matrix_coefficients: matrix,
+            full_range: options.full_range,
+        };
+        let mut enc = crate::legacy_footage::hevc::HevcPrecisionIntraEncoder::new(
             w,
             h,
             (options.fps_num, options.fps_den),
-        );
-        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc().to_vec());
+            8,
+            disc_library::time_remap::ChromaSubsampling::Yuv420,
+            color,
+        )?;
+        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
         for (y, u, v) in &yuv_frames {
             check()?;
-            let sample = enc.encode_idr_hvcc(y, u, v);
+            let (sample, _) = enc.encode_yuv420p8_hvcc(y, u, v)?;
             let bits = (sample.len() as u64) * 8;
             total_video_bits = total_video_bits.saturating_add(bits);
             let inst_kbps = (bits.saturating_mul(u64::from(rounded_fps)) / 1000) as u32;

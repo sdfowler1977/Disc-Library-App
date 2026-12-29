@@ -920,3 +920,247 @@ fn restore_commands_execute_without_digest_gates_and_isolate_errors() {
     );
     assert_eq!(status["action"], "status");
 }
+
+fn png_crc32(kind: &[u8; 4], payload: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in kind.iter().chain(payload.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                0xEDB8_8320 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn build_multi_chunk_png(width: u32, height: u32, rgb: [u8; 3], extra_chunks: usize) -> Vec<u8> {
+    let push_chunk = |out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]| {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&png_crc32(kind, payload).to_be_bytes());
+    };
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    for _ in 0..extra_chunks {
+        push_chunk(&mut png, b"tEXt", b"k\0v");
+    }
+    let mut raw = Vec::with_capacity(height as usize * (1 + width as usize * 3));
+    for _ in 0..height {
+        raw.push(0);
+        for _ in 0..width {
+            raw.extend_from_slice(&rgb);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let len = raw.len() as u16;
+    zlib.push(1);
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in &raw {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn png_over_8192_chunks_renders_through_cli() {
+    let session = Session::new();
+    let png = build_multi_chunk_png(8, 8, [0x24, 0xA8, 0x60], 8_500);
+    fs::write(session.0.join("many_chunks.png"), &png).unwrap();
+    let mut r = request("from_many_chunks.ppm");
+    r["width"] = json!(8);
+    r["height"] = json!(8);
+    r["sources"]["s"] = json!({"image": "many_chunks.png"});
+    let rep = session.render(&r);
+    assert_eq!(rep["format"], "ppm");
+    let ppm = session.read("from_many_chunks.ppm");
+    let header_end = ppm
+        .iter()
+        .enumerate()
+        .filter(|(_, &b)| b == b'\n')
+        .nth(2)
+        .map(|(i, _)| i + 1)
+        .unwrap();
+    assert_eq!(&ppm[header_end..header_end + 3], &[0x24, 0xA8, 0x60]);
+}
+
+#[test]
+fn audio_tracks_supports_8_channel_71_and_rejects_unsupported_channels_without_clamping() {
+    let session = Session::new();
+
+    // 1. 8-channel (7.1) AAC-LC track succeeds and preserves all 8 channels in the MP4.
+    let mut ok_71 = request("surround71.mp4");
+    ok_71["frames"] = json!(2);
+    ok_71["fps"] = json!(30);
+    ok_71["audio_tracks"] = json!([{
+        "name": "7.1 Surround",
+        "language": "eng",
+        "tone_hz": 440.0,
+        "duration_seconds": 0.25,
+        "sample_rate": 48000,
+        "channels": 8
+    }]);
+    let rep = session.render(&ok_71);
+    assert_eq!(rep["encode"]["audio_tracks"], 1);
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&session.0.join("surround71.mp4"))
+        .expect("read 7.1 MP4 tracks");
+    let atrack = tracks.iter().find(|t| t.is_audio()).expect("audio track present");
+    assert_eq!(atrack.channels, 8, "7.1 track must keep 8 channels without clamping to 6");
+
+    // 2. Unsupported channel counts (e.g., 7 and 9) fail with a scoped error and publish no output.
+    for bad_ch in [7u32, 9] {
+        let mut bad = request(&format!("bad_{bad_ch}ch.mp4"));
+        bad["frames"] = json!(2);
+        bad["fps"] = json!(30);
+        bad["audio_tracks"] = json!([{
+            "name": "Bad Channels",
+            "tone_hz": 440.0,
+            "duration_seconds": 0.25,
+            "sample_rate": 48000,
+            "channels": bad_ch
+        }]);
+        let out = session.invoke(&bad);
+        assert_eq!(out.status.code(), Some(1), "channels={bad_ch} must fail: {out:?}");
+        assert!(
+            !session.0.join(format!("bad_{bad_ch}ch.mp4")).exists(),
+            "scoped audio channel failure must not publish output"
+        );
+    }
+
+    // 3. Subsequent status remains healthy.
+    let status = response(
+        session
+            .command()
+            .args(["--studio-compositor", "status"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["action"], "status");
+}
+
+#[test]
+fn non_h264_mp4_and_mov_media_sources_route_to_inhouse_decoders() {
+    let session = Session::new();
+
+    // 1. Export real HEVC MP4 and HEVC MOV sources, then ingest both back as `media` sources.
+    for (src_name, out_name, hex_color, expect_rgb) in [
+        ("src_hevc.mp4", "from_hevc_mp4.ppm", "#20c040", [0x20u8, 0xc0, 0x40]),
+        ("src_hevc.mov", "from_hevc_mov.ppm", "#3060e0", [0x30u8, 0x60, 0xe0]),
+    ] {
+        let mut make = request(src_name);
+        make["width"] = json!(32);
+        make["height"] = json!(32);
+        make["frames"] = json!(2);
+        make["fps"] = json!(30);
+        make["codec"] = json!("hevc_intra");
+        make["sources"]["s"] = json!({"color": hex_color});
+        let mrep = session.render(&make);
+        assert_eq!(mrep["encode"]["codec"], "hevc_intra");
+
+        let mut ingest = request(out_name);
+        ingest["width"] = json!(32);
+        ingest["height"] = json!(32);
+        ingest["sources"]["s"] = json!({"media": src_name, "frame_index": 1});
+        let irep = session.render(&ingest);
+        assert_eq!(irep["format"], "ppm");
+        let ppm = session.read(out_name);
+        let off = ppm
+            .iter()
+            .enumerate()
+            .filter(|(_, &b)| b == b'\n')
+            .nth(2)
+            .map(|(i, _)| i + 1)
+            .unwrap();
+        let px = &ppm[off..off + 3];
+        for c in 0..3 {
+            assert!(
+                (i32::from(px[c]) - i32::from(expect_rgb[c])).abs() <= 16,
+                "{src_name} decoded pixel {px:?} drifted from expected {expect_rgb:?}"
+            );
+        }
+    }
+
+    // 2. Build a real ProRes 422 (`apcn`) MOV with the in-house ProResEncoder and ingest it.
+    {
+        use disc_library::media_pipeline::{
+            mp4::{Mp4Brand, Mp4Writer},
+            prores::{ProResEncoder, ProResProfile},
+        };
+        let prores_path = session.0.join("src_prores.mov");
+        let enc = ProResEncoder::new(32, 32, ProResProfile::Standard);
+        // BT.709 green-ish 10-bit 4:2:2 (Y=600, Cb=300, Cr=300 -> bright green).
+        let y = vec![600u16; 32 * 32];
+        let cb = vec![300u16; 16 * 32];
+        let cr = vec![300u16; 16 * 32];
+        let frame_bytes = enc.encode_yuv422_10bit(&y, &cb, &cr);
+        assert!(!frame_bytes.is_empty());
+        let mut writer = Mp4Writer::create(&prores_path, 32, 32, 30, &Default::default(), &[])
+            .expect("create ProRes MOV");
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(enc.fourcc(), *b"fiel", vec![1, 0]);
+        writer.write_video_sample(&frame_bytes, true).unwrap();
+        writer.finish().unwrap();
+
+        let mut ingest = request("from_prores_mov.ppm");
+        ingest["width"] = json!(32);
+        ingest["height"] = json!(32);
+        ingest["sources"]["s"] = json!({"media": "src_prores.mov"});
+        session.render(&ingest);
+        let ppm = session.read("from_prores_mov.ppm");
+        let off = ppm
+            .iter()
+            .enumerate()
+            .filter(|(_, &b)| b == b'\n')
+            .nth(2)
+            .map(|(i, _)| i + 1)
+            .unwrap();
+        let px = &ppm[off..off + 3];
+        assert!(
+            px[1] > px[0] + 40 && px[1] > px[2] + 40,
+            "ProRes green frame should decode dominantly green, got {px:?}"
+        );
+    }
+
+    // 3. Build a real PNG-in-MOV (`png `) file and ingest it as a `media` source.
+    {
+        use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+        let png_mov = session.0.join("src_png.mov");
+        let png_bytes = build_multi_chunk_png(32, 32, [0xE0, 0x30, 0x90], 0);
+        let mut writer = Mp4Writer::create(&png_mov, 32, 32, 30, &Default::default(), &[])
+            .expect("create PNG MOV");
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"png ", *b"fiel", vec![1, 0]);
+        writer.write_video_sample(&png_bytes, true).unwrap();
+        writer.finish().unwrap();
+
+        let mut ingest = request("from_png_mov.ppm");
+        ingest["width"] = json!(32);
+        ingest["height"] = json!(32);
+        ingest["sources"]["s"] = json!({"media": "src_png.mov"});
+        session.render(&ingest);
+        let ppm = session.read("from_png_mov.ppm");
+        let off = ppm
+            .iter()
+            .enumerate()
+            .filter(|(_, &b)| b == b'\n')
+            .nth(2)
+            .map(|(i, _)| i + 1)
+            .unwrap();
+        assert_eq!(&ppm[off..off + 3], &[0xE0, 0x30, 0x90]);
+    }
+}
