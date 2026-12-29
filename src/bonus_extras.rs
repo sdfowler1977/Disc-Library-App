@@ -419,30 +419,6 @@ fn candidate_path(dir: &Path, base: &str, ext: &str, copy_number: u64) -> PathBu
     }
 }
 
-/// The collision-safe target for `base.ext` inside `dir`: the plain name when
-/// it is free, otherwise `base (2).ext`, `base (3).ext`, and so on. With
-/// `replace`, the plain name is returned even when it exists.
-pub fn unique_target(dir: &Path, base: &str, ext: &str, replace: bool) -> R<PathBuf> {
-    let base = sanitize_component(base);
-    let first = candidate_path(dir, &base, ext, 1);
-    if replace || !first.exists() {
-        return Ok(first);
-    }
-    let mut n: u64 = 2;
-    loop {
-        let candidate = candidate_path(dir, &base, ext, n);
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-        n = n.checked_add(1).ok_or_else(|| {
-            format!(
-                "No unused copy number remains for `{base}.{ext}` in {}",
-                dir.display()
-            )
-        })?;
-    }
-}
-
 struct StagingGuard(PathBuf);
 
 impl Drop for StagingGuard {
@@ -1219,17 +1195,49 @@ mod tests {
         assert!(validate_folder("../escape").is_err());
     }
 
+    fn stage_and_publish(
+        dir: &Path,
+        title: u16,
+        base: &str,
+        ext: &str,
+        replace: bool,
+        payload: &[u8],
+    ) -> PathBuf {
+        use std::io::Write;
+        let (staged, mut file) = create_unique_staging(dir, title).unwrap();
+        let _guard = StagingGuard(staged.clone());
+        file.write_all(payload).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        publish_staged_file(dir, &staged, base, ext, replace).unwrap()
+    }
+
     #[test]
-    fn a_colliding_name_steps_aside_instead_of_overwriting() {
+    fn publish_staged_file_steps_aside_on_collision_and_honours_replace() {
         let dir = scratch("collision");
-        fs::write(dir.join("Sample - Trailer.mp4"), b"first").unwrap();
-        let second = unique_target(&dir, "Sample - Trailer", "mp4", false).unwrap();
+        let first = stage_and_publish(&dir, 2, "Sample - Trailer", "mp4", false, b"first");
+        assert_eq!(first, dir.join("Sample - Trailer.mp4"));
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+
+        let second = stage_and_publish(&dir, 2, "Sample - Trailer", "mp4", false, b"second");
         assert_eq!(second, dir.join("Sample - Trailer (2).mp4"));
-        fs::write(&second, b"second").unwrap();
-        let third = unique_target(&dir, "Sample - Trailer", "mp4", false).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+
+        let third = stage_and_publish(&dir, 2, "Sample - Trailer", "mp4", false, b"third");
         assert_eq!(third, dir.join("Sample - Trailer (3).mp4"));
-        let replaced = unique_target(&dir, "Sample - Trailer", "mp4", true).unwrap();
+        assert_eq!(fs::read(&third).unwrap(), b"third");
+
+        let replaced = stage_and_publish(&dir, 2, "Sample - Trailer", "mp4", true, b"replaced");
         assert_eq!(replaced, dir.join("Sample - Trailer.mp4"));
+        assert_eq!(fs::read(&replaced).unwrap(), b"replaced");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+
+        let entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 3, "no staging files left behind: {entries:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1313,14 +1321,15 @@ mod tests {
     }
 
     #[test]
-    fn unique_target_continues_past_ninety_nine_existing_copies() {
+    fn publish_staged_file_continues_past_ninety_nine_existing_copies() {
         let dir = scratch("collision-past-99");
         fs::write(dir.join("Sample - Trailer.mp4"), b"1").unwrap();
         for n in 2..=105u32 {
             fs::write(dir.join(format!("Sample - Trailer ({n}).mp4")), b"x").unwrap();
         }
-        let next = unique_target(&dir, "Sample - Trailer", "mp4", false).unwrap();
+        let next = stage_and_publish(&dir, 2, "Sample - Trailer", "mp4", false, b"copy-106");
         assert_eq!(next, dir.join("Sample - Trailer (106).mp4"));
+        assert_eq!(fs::read(&next).unwrap(), b"copy-106");
         let _ = fs::remove_dir_all(&dir);
     }
 
