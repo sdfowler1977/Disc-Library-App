@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b4eef90e81b0ea50ee4ae51234a6fa9c2f66277594d21b95f41a1c90d69a0385",
+  "content_digest": "sha256:e6bcf9ed6dae40a00b77e888ce8a52c8b727477978d4c8cc44535ad9df9ef629",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -498,6 +498,33 @@
         "start_ms:uint",
         "end_ms:uint",
         "workers:uint"
+      ]
+    },
+    "adaptive_stream_export": {
+      "label": "Adaptive streaming export",
+      "actions": ["export", "inspect", "validate"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "formats:text",
+        "segment_ms:uint",
+        "segment_format:choice:fmp4|ts",
+        "renditions:text",
+        "video_codec:choice:h264",
+        "audio_codec:choice:aac",
+        "audio_tracks:text",
+        "audio_bitrate_kbps:uint",
+        "audio_sample_rate:choice:96000|88200|64000|48000|44100|32000|24000|22050|16000|12000|11025|8000|7350",
+        "audio_channels:uint",
+        "subtitles:text",
+        "subtitle_languages:text",
+        "fps:text",
+        "naming:text",
+        "verify:bool",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "workers:uint",
+        "encoder_preference:choice:auto|hardware|software",
+        "max_frames:uint"
       ]
     },
     "webp_sequence": {
