@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:021ba1646ebdb2c416bb692ad2590a49bff2e6c3529af19fc3869d7ee2912116",
+  "content_digest": "sha256:71230d7bf6a26d53af99d3166bbb5d2a7811f6d16553b12a3f86d86e4f4eccbb",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1125,6 +1125,35 @@
         "frames_sent:uint",
         "bytes_sent:uint",
         "recorded_at_ms:uint"
+      ]
+    },
+    "capture_performance": {
+      "label": "Capture performance",
+      "actions": [
+        "status",
+        "thresholds",
+        "enable",
+        "disable",
+        "reset",
+        "summary"
+      ],
+      "fields": [
+        "cpu_warn_percent:float",
+        "cpu_critical_percent:float",
+        "memory_warn_percent:float",
+        "memory_critical_percent:float",
+        "encoder_ms_warn:float",
+        "encoder_ms_critical:float",
+        "render_ms_warn:float",
+        "render_ms_critical:float",
+        "write_lag_ms_warn:float",
+        "write_lag_ms_critical:float",
+        "dropped_frames_warn:uint",
+        "dropped_frames_critical:uint",
+        "audio_underruns_warn:uint",
+        "audio_underruns_critical:uint",
+        "window_frames:uint",
+        "ring_capacity:uint"
       ]
     },
     "jpeg2000": {

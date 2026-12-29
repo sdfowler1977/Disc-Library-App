@@ -1654,6 +1654,12 @@ pub fn start_basic_capture_with_pause(
         let mut last_stop_reason = None;
         let session_started = Arc::new(Instant::now());
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
+        // Performance monitoring rides along with the recording: the frame
+        // budget is the frame interval, and a disabled monitor simply leaves
+        // the session absent so the recording runs unwatched. Warnings never
+        // stop or discard the recording; they are reported.
+        let budget_ms = ((1_000_000_u128 / u128::from(fps)).max(1_000)) as f64 / 1000.0;
+        let mut perf = crate::capture_performance::PerformanceSession::start(budget_ms);
 
         // The grab runs on its own thread and hands its pictures to the
         // worker through the ring. The grab and the analysis of the picture
@@ -1745,7 +1751,8 @@ pub fn start_basic_capture_with_pause(
             // A worker that falls behind prefers the freshest picture: the
             // pictures that wait longer than the newest one are dropped and
             // their buffers go back to the grab.
-            ring.discard_stale(1);
+            let dropped = ring.discard_stale(1) as u64;
+            let mut underruns = 0u64;
             // The picture comes from the ring by lease. It travels from the
             // grab to the analysis without a copy.
             let mut lease = match ring.lease_ready(RING_WAIT) {
@@ -1779,7 +1786,12 @@ pub fn start_basic_capture_with_pause(
                         .collect(),
                 })
             };
+            // The render segment is the worker's picture analysis and fit:
+            // the grab already happened on its own thread and the encoder
+            // and write follow in the fused push below.
+            let render_started = Instant::now();
             let result = session.step_owned(frame, audio.as_ref(), None)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
 
             let mut open_new = false;
             match result.action {
@@ -1855,7 +1867,12 @@ pub fn start_basic_capture_with_pause(
                             sink.request_keyframe();
                         }
                     }
+                    // The codec conversion and the container write are one
+                    // fused push, so the same measurement feeds both the
+                    // encoder metric and the write-lag metric.
+                    let write_started = Instant::now();
                     write_basic_video(rec, out, recorded_hns)?;
+                    let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
                     let now_hns = recorded_hns;
                     let frame_dur_hns = 10_000_000 / fps as i64;
                     let target_samples =
@@ -1865,6 +1882,7 @@ pub fn start_basic_capture_with_pause(
                             (target_samples - rec.audio_samples_written).min(24_000) as usize;
                         if missing > 0 {
                             pcm = vec![0u8; missing * 4];
+                            underruns = 1;
                         }
                     }
                     if !pcm.is_empty() {
@@ -1882,6 +1900,15 @@ pub fn start_basic_capture_with_pause(
                         rec.audio_samples_written += sample_frames;
                     }
                     frames_c.store(rec.v_idx, Ordering::Relaxed);
+                    if let Some(session) = perf.as_mut() {
+                        session.frame(crate::capture_performance::FrameMetrics {
+                            render_ms: Some(render_ms),
+                            encoder_ms: Some(fused_ms),
+                            write_ms: Some(fused_ms),
+                            dropped_frames: dropped,
+                            audio_underruns: underruns,
+                        });
+                    }
                 }
             }
 
@@ -1892,6 +1919,12 @@ pub fn start_basic_capture_with_pause(
         drop(stop_guard);
 
         keep_last_output(&mut last_output, recorder.take())?;
+        // Close the performance record: the diagnostic summary rides next
+        // to the media when the operator asked for one, and a monitoring
+        // error never reaches back into the recording.
+        if let Some(session) = perf.as_mut() {
+            let _summary = session.finish(last_output.as_deref());
+        }
         if keep_awake {
             cd::set_keep_awake(false);
         }
@@ -2253,16 +2286,21 @@ pub fn start_basic_capture_with_pause(
         vfr_pending: Option<(Vec<u8>, u64)>,
     }
 
+    // The final flush reports, besides the output path, the duplicate fills
+    // it made (dropped frames) and how long the flush took, so the caller
+    // can feed them into the performance session.
     let finish_active_sink = move |mut active: ActiveBasicSink,
                                    cfr: bool,
                                    recorded_frames: &mut u64,
                                    frames_c: &AtomicU64|
-          -> R<Option<PathBuf>> {
+          -> R<(Option<PathBuf>, u64, Option<f64>)> {
         let recorded_now = pause_finish
             .lock()
             .map(|controller| controller.recorded_duration())
             .unwrap_or_default();
         let elapsed = recorded_now.saturating_sub(active.active_base);
+        let flush_started = Instant::now();
+        let mut dropped = 0u64;
         if cfr {
             if active.sink_frames > 0 {
                 let denom = 1_000_000_000 * active.fps_den;
@@ -2274,9 +2312,11 @@ pub fn start_basic_capture_with_pause(
                     active.sink_frames += 1;
                     *recorded_frames += 1;
                     frames_c.store(*recorded_frames, Ordering::Relaxed);
+                    dropped += 1;
                 }
                 active.sink.finish()?;
-                return Ok(Some(active.path));
+                let fused_ms = flush_started.elapsed().as_secs_f64() * 1000.0;
+                return Ok((Some(active.path), dropped, Some(fused_ms)));
             }
         } else if let Some((last_bgra, last_pts_us)) = active.vfr_pending.take() {
             let min_frame_us = ((1_000_000 * active.fps_den) / active.fps_num).max(1_000) as u64;
@@ -2287,15 +2327,23 @@ pub fn start_basic_capture_with_pause(
             *recorded_frames += 1;
             frames_c.store(*recorded_frames, Ordering::Relaxed);
             active.sink.finish()?;
-            return Ok(Some(active.path));
+            let fused_ms = flush_started.elapsed().as_secs_f64() * 1000.0;
+            return Ok((Some(active.path), 0, Some(fused_ms)));
         }
         active.sink.abort_marker_session();
-        Ok(None)
+        let fused_ms = flush_started.elapsed().as_secs_f64() * 1000.0;
+        Ok((None, 0, Some(fused_ms)))
     };
 
     let inner = std::thread::spawn(move || -> R<BasicSummary> {
         let started = Instant::now();
         let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        // Performance monitoring rides along with the recording: the frame
+        // budget is the frame interval, and a disabled monitor simply leaves
+        // the session absent so the recording runs unwatched. Warnings never
+        // stop or discard the recording; they are reported.
+        let budget_ms = ((1_000_000_u128 / u128::from(fps)).max(1_000)) as f64 / 1000.0;
+        let mut perf = crate::capture_performance::PerformanceSession::start(budget_ms);
         #[cfg(target_os = "linux")]
         let loopback = disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback();
         let mut session = BasicSession::new(&settings.basic);
@@ -2312,6 +2360,7 @@ pub fn start_basic_capture_with_pause(
         while !stop_c.load(Ordering::Relaxed) {
             let tick = Instant::now();
             let pts_ms = started.elapsed().as_millis() as u64;
+            let render_started = Instant::now();
             #[cfg(target_os = "linux")]
             let (gw, gh, bgra) = if let Some(win_id) = target_window_id {
                 match x11_session.capture_window_bgra(win_id, Some(region)) {
@@ -2349,14 +2398,30 @@ pub fn start_basic_capture_with_pause(
             // when auto_start is on, run BasicSession's hands-free classifier AND ensure direct
             // manual Basic recording also writes frames even on a static desktop.
             let step = session.step_owned(frame.clone(), audio.as_ref(), None)?;
+            // The render segment covers the grab, the picture conversion, the
+            // loopback read, and the session analysis; the fit and the
+            // container push that follow form the fused encoder-and-write
+            // segment below.
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
             match step.action {
                 AutomationEvent::EpisodeChanged(_) | AutomationEvent::Stop(_) => {
                     if let AutomationEvent::Stop(reason) = step.action {
                         last_stop_reason = Some(reason);
                     }
                     if let Some(active) = sink_opt.take() {
-                        if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+                        let (path, dropped, fused_ms) =
+                            finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)?;
+                        if let Some(path) = path {
                             last_output = Some(path);
+                        }
+                        if let Some(session) = perf.as_mut() {
+                            session.frame(crate::capture_performance::FrameMetrics {
+                                render_ms: None,
+                                encoder_ms: fused_ms,
+                                write_ms: fused_ms,
+                                dropped_frames: dropped,
+                                audio_underruns: 0,
+                            });
                         }
                     }
                 }
@@ -2427,6 +2492,12 @@ pub fn start_basic_capture_with_pause(
 
             if !paused {
                 if let Some(active) = sink_opt.as_mut() {
+                    let mut dropped = 0u64;
+                    // The fit and the container push are one fused segment:
+                    // the resize feeds the encoder and the same call writes
+                    // the container, so one measurement feeds both the
+                    // encoder metric and the write-lag metric.
+                    let write_started = Instant::now();
                     if resume_key {
                         active.sink.request_keyframe();
                     }
@@ -2441,6 +2512,7 @@ pub fn start_basic_capture_with_pause(
                                 active.sink_frames += 1;
                                 recorded_frames += 1;
                                 frames_c.store(recorded_frames, Ordering::Relaxed);
+                                dropped += 1;
                             }
                         }
                         active.sink.push_bgra(&fitted.bgra)?;
@@ -2463,20 +2535,32 @@ pub fn start_basic_capture_with_pause(
                             frames_c.store(recorded_frames, Ordering::Relaxed);
                         }
                     }
+                    let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
                     let frame_dur_ns = 1_000_000_000u128 / u128::from(fps.max(1));
                     let target_samples = ((elapsed.as_nanos() + frame_dur_ns) * 48_000
                         / 1_000_000_000) as u64;
+                    let mut underruns = 0u64;
                     if pcm.is_empty() && active.audio_samples_written < target_samples {
                         let missing =
                             (target_samples - active.audio_samples_written).min(24_000) as usize;
                         if missing > 0 {
                             pcm = vec![0u8; missing * 4];
+                            underruns = 1;
                         }
                     }
                     if !pcm.is_empty() {
                         let sample_frames = (pcm.len() / 4) as u64;
                         active.sink.push_audio_i16_le(&pcm)?;
                         active.audio_samples_written += sample_frames;
+                    }
+                    if let Some(session) = perf.as_mut() {
+                        session.frame(crate::capture_performance::FrameMetrics {
+                            render_ms: Some(render_ms),
+                            encoder_ms: Some(fused_ms),
+                            write_ms: Some(fused_ms),
+                            dropped_frames: dropped,
+                            audio_underruns: underruns,
+                        });
                     }
                 }
             }
@@ -2493,9 +2577,26 @@ pub fn start_basic_capture_with_pause(
         }
 
         if let Some(active) = sink_opt.take() {
-            if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+            let (path, dropped, fused_ms) =
+                finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)?;
+            if let Some(path) = path {
                 last_output = Some(path);
             }
+            if let Some(session) = perf.as_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    render_ms: None,
+                    encoder_ms: fused_ms,
+                    write_ms: fused_ms,
+                    dropped_frames: dropped,
+                    audio_underruns: 0,
+                });
+            }
+        }
+        // Close the performance record: the diagnostic summary rides next
+        // to the media when the operator asked for one, and a monitoring
+        // error never reaches back into the recording.
+        if let Some(session) = perf.as_mut() {
+            let _summary = session.finish(last_output.as_deref());
         }
         let backend_label = last_backend
             .unwrap_or_else(|| format!("X11 display capture + owned Rust {}", container.label()));

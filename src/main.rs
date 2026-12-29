@@ -20,6 +20,7 @@ mod autopilot;
 mod beat_analysis;
 mod bridge;
 mod capture;
+mod capture_performance;
 mod capture_select;
 mod universal_auto_capture;
 mod audio_sub_widgets;

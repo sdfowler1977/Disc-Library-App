@@ -2755,6 +2755,24 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The stream_health action must be text")?;
             crate::stream_health::validate_request(action, fields)?;
         }
+        "capture_performance" => {
+            // The capture performance operation carries its own per-action
+            // field set, so the command line and the served tool refuse the
+            // same request for the same reason. When no action is given,
+            // still reject unknown keys before reporting the missing action.
+            if !fields.contains_key("action") {
+                crate::operation_contract::check(
+                    "capture_performance",
+                    &Value::Object(fields.clone()),
+                    false,
+                )?;
+            }
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .ok_or("The capture_performance action must be text")?;
+            crate::capture_performance::validate_request(action, fields)?;
+        }
         "jpeg2000" => {
             crate::operation_contract::check(
                 "jpeg2000",
@@ -10084,6 +10102,7 @@ fn run_operation_inner(
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "stream_health" => stream_health_operation(&x),
+        "capture_performance" => capture_performance_operation(&x),
         "jpeg2000" => jpeg2000_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
@@ -11038,6 +11057,140 @@ fn stream_health_operation(input: &Value) -> R<Value> {
         persist_stream_health_state_unlocked(&output.state)?;
     }
     Ok(output.response)
+}
+
+/// Run one capture performance operation.
+///
+/// The enabled switch, the record-summary switch and every warning level
+/// live in the shared settings registry, so the command line, the served
+/// RPC surface, the settings panel and the native interface all change the
+/// same numbers under one `studio.lock`. A capture running in this process
+/// is watched through the live monitor; a capture in another process is
+/// observed through the persisted live record. A warning never stops or
+/// discards a recording; it is reported.
+fn capture_performance_operation(input: &Value) -> R<Value> {
+    use crate::capture_performance::{
+        live, persist_state, reported_view, CapturePerformanceMonitor, PerformanceThresholds,
+        KEY_ENABLED,
+    };
+    use crate::settings_registry::SettingValue;
+    use serde_json::Map;
+
+    let object = input
+        .as_object()
+        .ok_or("The capture_performance request must be a JSON object")?;
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("The capture_performance operation must name an action")?;
+    match action {
+        "status" | "summary" => reported_view(action).ok_or_else(|| {
+            format!(
+                "the capture_performance operation has no recorded {action} yet: run a capture, or turn on capture_performance.record_summary to record one alongside the media"
+            )
+        }),
+        "thresholds" => {
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            let mut thresholds = PerformanceThresholds::from_registry(&settings);
+            // The threshold levels travel either as the nested thresholds
+            // object or as the flat fields the settings panel binds; the
+            // flat spellings win when a request carries both.
+            let mut patch = Map::new();
+            if let Some(Value::Object(nested)) = object.get("thresholds") {
+                patch.extend(nested.clone());
+            }
+            for key in PerformanceThresholds::FIELDS {
+                if let Some(value) = object.get(*key) {
+                    patch.insert((*key).to_owned(), value.clone());
+                }
+            }
+            if !patch.is_empty() {
+                crate::capture_performance::apply_threshold_patch(&mut thresholds, &patch)?;
+            }
+            thresholds.validate()?;
+            thresholds.set_registry(&mut settings)?;
+            save_runtime_settings_holding_lock(&settings)?;
+            if let Some(monitor) = live() {
+                if let Ok(mut guard) = monitor.lock() {
+                    guard.set_thresholds(thresholds);
+                    let payload = guard.persist_payload();
+                    let _ = persist_state(&payload);
+                }
+            }
+            let mut view = crate::capture_performance::idle_thresholds_view();
+            view["action"] = json!("thresholds");
+            view["thresholds"] = thresholds.to_json();
+            view["active"] = json!(live().is_some());
+            Ok(view)
+        }
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            settings
+                .set_user(KEY_ENABLED, SettingValue::Bool(enabled))
+                .map_err(|e| e.to_string())?;
+            save_runtime_settings_holding_lock(&settings)?;
+            if let Some(monitor) = live() {
+                if let Ok(mut guard) = monitor.lock() {
+                    guard.set_enabled(enabled);
+                    let payload = guard.persist_payload();
+                    let _ = persist_state(&payload);
+                }
+            }
+            Ok(json!({
+                "ok": true,
+                "operation": "capture_performance",
+                "action": action,
+                "enabled": enabled,
+                "live": live().is_some(),
+            }))
+        }
+        "reset" => {
+            let _lock = lock_studio_settings()?;
+            let payload = if let Some(monitor) = live() {
+                let mut guard = monitor.lock().map_err(|e| e.to_string())?;
+                guard.reset();
+                guard.persist_payload()
+            } else {
+                // No capture in this process: clear the persisted record so
+                // the next status and summary read starts clean.
+                let settings = runtime_settings()?;
+                let monitor = CapturePerformanceMonitor::from_registry(&settings);
+                let mut payload = monitor.persist_payload();
+                payload["active"] = json!(false);
+                payload
+            };
+            persist_state(&payload)?;
+            Ok(json!({
+                "ok": true,
+                "operation": "capture_performance",
+                "action": "reset",
+                "reset": true,
+            }))
+        }
+        other => Err(format!(
+            "The capture_performance operation has no {other} action: {}",
+            crate::capture_performance::ACTIONS.join(", ")
+        )),
+    }
+}
+
+/// Persist the runtime registry while `studio.lock` is already held: the
+/// public `save_runtime_settings` opens and flocks the same lock file a
+/// second time, and a second flock on a different open file description
+/// blocks forever behind the first one.
+fn save_runtime_settings_holding_lock(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> R<()> {
+    if let Some(first) = settings.audit().first() {
+        return Err(format!(
+            "studio.json validation failed for {}: {}",
+            first.key, first.reason
+        ));
+    }
+    save_settings_store(settings, &crate::queue::home())
 }
 
 /// Load runtime-configured JPEG 2000 operational settings from `studio.json`

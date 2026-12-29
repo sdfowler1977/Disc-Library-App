@@ -752,11 +752,14 @@ impl LoopbackAudioFifo {
         self.fifo.clear();
     }
 
+    /// Pull one frame's worth of audio, zero-padding a starved ring. The
+    /// second element reports whether the ring could not supply the whole
+    /// block: one honest underrun event per starved pull.
     fn pull_block<S: Pcm48kStereoSource>(
         &mut self,
         source: Option<&mut S>,
         frames: usize,
-    ) -> Vec<f32> {
+    ) -> (Vec<f32>, bool) {
         let needed = frames * self.channels;
         if let Some(cap) = source {
             let bytes = cap.drain_stereo_48k_pcm();
@@ -788,10 +791,11 @@ impl LoopbackAudioFifo {
         let mut block = Vec::with_capacity(needed);
         let take = needed.min(self.fifo.len());
         block.extend(self.fifo.drain(..take));
-        if block.len() < needed {
+        let underrun = block.len() < needed;
+        if underrun {
             block.resize(needed, 0.0f32);
         }
-        block
+        (block, underrun)
     }
 }
 
@@ -803,14 +807,18 @@ fn emit_container_audio<O: CaptureMediaOutput, S: Pcm48kStereoSource>(
     audio_emitted: &mut u64,
     target_frames: u64,
     reference_video_us: u64,
-) -> R<()> {
+) -> R<u64> {
+    let mut underruns = 0;
     if fifo.sample_rate > 0 && fifo.channels > 0 && target_frames > *audio_emitted {
         let delta = (target_frames - *audio_emitted) as usize;
-        let block = fifo.pull_block(source, delta);
+        let (block, starved) = fifo.pull_block(source, delta);
+        if starved {
+            underruns = 1;
+        }
         sink.push_audio_with_video_pts(&block, reference_video_us)?;
         *audio_emitted = target_frames;
     }
-    Ok(())
+    Ok(underruns)
 }
 
 #[cfg(not(windows))]
@@ -822,6 +830,15 @@ struct CaptureLoopConfig {
     audio_channels: usize,
 }
 
+/// Run one direct capture loop into a container sink.
+///
+/// When `perf` carries a performance session, every frame reports honest
+/// measurements into it: render time is the grab-and-fit segment, encoder
+/// and write time are the fused codec-conversion-and-container-write push
+/// (this loop fuses the two, so the same measurement feeds both the encoder
+/// metric and the write-lag metric), duplicate fills count as dropped
+/// frames, and a starved audio ring counts as an underrun. Warnings never
+/// stop or discard the recording; they are reported.
 #[cfg(not(windows))]
 fn run_non_windows_capture_loop<O, S, F>(
     sink: &mut O,
@@ -831,6 +848,7 @@ fn run_non_windows_capture_loop<O, S, F>(
     pause_c: &Arc<Mutex<PauseController>>,
     mut audio_source: Option<S>,
     mut grab_fitted: F,
+    mut perf: Option<&mut crate::capture_performance::PerformanceSession>,
 ) -> R<(u64, u64)>
 where
     O: CaptureMediaOutput,
@@ -865,6 +883,7 @@ where
                 sink.request_keyframe();
             }
             let capture_elapsed = active;
+            let mut dropped = 0u64;
             if count > 0 {
                 let slots_before =
                     cfr_elapsed_slots(capture_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
@@ -872,10 +891,15 @@ where
                     sink.push_duplicate_frame()?;
                     count += 1;
                     frames_c.store(count, Ordering::Relaxed);
+                    dropped += 1;
                 }
             }
+            let render_started = Instant::now();
             let bgra = grab_fitted(capture_elapsed.as_millis() as u64)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let write_started = Instant::now();
             sink.push_bgra(&bgra)?;
+            let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
 
@@ -883,7 +907,7 @@ where
                 ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num)
                     as u64;
             let video_pts_us = ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
-            emit_container_audio(
+            let underruns = emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
@@ -891,6 +915,15 @@ where
                 target_audio,
                 video_pts_us,
             )?;
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    render_ms: Some(render_ms),
+                    encoder_ms: Some(fused_ms),
+                    write_ms: Some(fused_ms),
+                    dropped_frames: dropped,
+                    audio_underruns: underruns,
+                });
+            }
         }
 
         if pause_c.lock().is_ok_and(|controller| controller.is_paused()) {
@@ -901,23 +934,38 @@ where
             .map(|controller| controller.recorded_duration())
             .unwrap_or_default();
         if count == 0 {
+            let render_started = Instant::now();
             let bgra = grab_fitted(0)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+            let write_started = Instant::now();
             sink.push_bgra(&bgra)?;
+            let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
             count = 1;
             frames_c.store(1, Ordering::Relaxed);
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    render_ms: Some(render_ms),
+                    encoder_ms: Some(fused_ms),
+                    write_ms: Some(fused_ms),
+                    dropped_frames: 0,
+                    audio_underruns: 0,
+                });
+            }
         }
         let final_target =
             cfr_final_frame_target(final_elapsed.as_nanos(), cfg.fps_num, cfg.fps_den);
+        let mut dropped = 0u64;
         while count < final_target {
             sink.push_duplicate_frame()?;
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
+            dropped += 1;
         }
         let target_audio =
             ((u128::from(count) * u128::from(cfg.audio_rate) * cfg.fps_den) / cfg.fps_num) as u64;
         let final_video_pts_us =
             ((u128::from(count) * 1_000_000 * cfg.fps_den) / cfg.fps_num) as u64;
-        emit_container_audio(
+        let underruns = emit_container_audio(
             sink,
             audio_source.as_mut(),
             &mut audio_fifo,
@@ -925,6 +973,15 @@ where
             target_audio,
             final_video_pts_us,
         )?;
+        if let Some(session) = perf.as_deref_mut() {
+            session.frame(crate::capture_performance::FrameMetrics {
+                render_ms: None,
+                encoder_ms: None,
+                write_ms: None,
+                dropped_frames: dropped,
+                audio_underruns: underruns,
+            });
+        }
     } else {
         let mut pending: Option<(Vec<u8>, u64)> = None;
         let mut last_capture_ns: u128 = 0;
@@ -954,16 +1011,20 @@ where
                 elapsed.as_micros() as u64
             };
             last_capture_ns = elapsed.as_nanos();
+            let render_started = Instant::now();
             let bgra = grab_fitted(elapsed.as_millis() as u64)?;
+            let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
             if let Some((prev_bgra, prev_pts_us)) = pending.replace((bgra, capture_pts_us)) {
                 let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                let write_started = Instant::now();
                 sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
                 count += 1;
                 frames_c.store(count, Ordering::Relaxed);
                 let target_audio = (u128::from(prev_pts_us.saturating_add(dur_us))
                     * u128::from(cfg.audio_rate)
                     / 1_000_000) as u64;
-                emit_container_audio(
+                let underruns = emit_container_audio(
                     sink,
                     audio_source.as_mut(),
                     &mut audio_fifo,
@@ -971,6 +1032,15 @@ where
                     target_audio,
                     prev_pts_us.saturating_add(dur_us),
                 )?;
+                if let Some(session) = perf.as_deref_mut() {
+                    session.frame(crate::capture_performance::FrameMetrics {
+                        render_ms: Some(render_ms),
+                        encoder_ms: Some(fused_ms),
+                        write_ms: Some(fused_ms),
+                        dropped_frames: 0,
+                        audio_underruns: underruns,
+                    });
+                }
             }
         }
 
@@ -987,13 +1057,15 @@ where
         }
         if let Some((last_bgra, last_pts_us)) = pending {
             let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            let write_started = Instant::now();
             sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            let fused_ms = write_started.elapsed().as_secs_f64() * 1000.0;
             count += 1;
             frames_c.store(count, Ordering::Relaxed);
             let target_audio = (u128::from(last_pts_us.saturating_add(dur_us))
                 * u128::from(cfg.audio_rate)
                 / 1_000_000) as u64;
-            emit_container_audio(
+            let underruns = emit_container_audio(
                 sink,
                 audio_source.as_mut(),
                 &mut audio_fifo,
@@ -1001,6 +1073,15 @@ where
                 target_audio,
                 last_pts_us.saturating_add(dur_us),
             )?;
+            if let Some(session) = perf.as_deref_mut() {
+                session.frame(crate::capture_performance::FrameMetrics {
+                    render_ms: None,
+                    encoder_ms: Some(fused_ms),
+                    write_ms: Some(fused_ms),
+                    dropped_frames: 0,
+                    audio_underruns: underruns,
+                });
+            }
         }
     }
 
@@ -1162,6 +1243,19 @@ pub fn start_capture_with_container(
     let pause_c = pause.clone();
     let out_worker = out_c.clone();
 
+    // Performance monitoring rides along with the capture: the frame
+    // budget is the CFR slot length, and a disabled monitor simply leaves
+    // the session absent so the loop runs unwatched. The session attaches
+    // to the process-wide live registry for the native interface here, and
+    // is closed after the container finishes.
+    let budget_ms = (((1_000_000_u128 * fps_den) / fps_num).max(1_000)) as f64 / 1000.0;
+    let mut perf = match registry {
+        Some(reg) => {
+            crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms)
+        }
+        None => crate::capture_performance::PerformanceSession::start(budget_ms),
+    };
+
     let worker = thread::spawn(move || -> R<CaptureSummary> {
         let (a_rate, a_ch) = audio_fmt.unwrap_or((0, 0));
         #[cfg(target_os = "linux")]
@@ -1292,6 +1386,7 @@ pub fn start_capture_with_container(
             &pause_c,
             linux_audio,
             grab_fitted,
+            perf.as_mut(),
         )?;
         #[cfg(target_os = "linux")]
         for (idx, extra) in linux_extra_audio.iter().enumerate() {
@@ -1303,6 +1398,12 @@ pub fn start_capture_with_container(
             }
         }
         sink.finish()?;
+        // Close the performance record: the diagnostic summary rides next
+        // to the media when the operator asked for one, and a monitoring
+        // error never reaches back into the recording.
+        if let Some(session) = perf.as_mut() {
+            let _summary = session.finish(Some(&out_worker));
+        }
         #[cfg(target_os = "linux")]
         let display_backend = {
             let method_label = match active_method {
@@ -2653,6 +2754,7 @@ mod tests {
                     }
                     Ok(vec![0u8; 4 * 4 * 4])
                 },
+                None,
             )
         });
 

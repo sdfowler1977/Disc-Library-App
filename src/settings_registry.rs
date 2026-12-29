@@ -6559,6 +6559,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "capture_performance",
+        "Live capture and recording performance monitoring (status, thresholds, enable, disable, reset, summary): CPU and memory load, render, encoder and output write time, dropped frames and audio underruns raise runtime-configurable warnings without ever stopping or discarding the recording",
+        "{}",
+    ),
+    (
         "jpeg2000",
         "JPEG 2000 image and Motion JPEG 2000 video codec (probe, encode_image, decode_image, encode_video, decode_video, transcode, verify, status) across raw J2K codestreams, JP2 files, and MP4/MOV/MJ2 containers with lossless 5/3 and lossy 9/7 wavelets, alpha channels, and high bit depths",
         "{}",
@@ -12029,6 +12034,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("capture.clean_copy", "Save a separate copy without detected ads when recording stops", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("capture.auto_split_tracks", "Automatically segment and tag captured audio tracks", false),
+        ("capture_performance.enabled", "Watch capture and recording performance and raise load warnings", true),
+        ("capture_performance.record_summary", "Write a local diagnostic summary next to each recording", false),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
         ("nle.hdr_metadata_passthrough", "Preserve HDR mastering metadata", true),
         ("nle.write_nclx_colr_atom", "Write NCLX color and aspect atoms", true),
@@ -12099,6 +12106,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream_health.stable_samples_before_step_up", "Clean samples before the ladder steps up", 5, Unit::Count, Rule::NonNegative),
         ("stream_health.dropped_frames_step_down", "Dropped frames that step the ladder down", 30, Unit::Count, Rule::NonNegative),
         ("stream_health.dropped_frames_step_up", "Dropped frames that hold the ladder up", 5, Unit::Count, Rule::NonNegative),
+        ("capture_performance.dropped_frames_warn", "Dropped frames per window that raise a capture performance warning", 30, Unit::Count, Rule::NonNegative),
+        ("capture_performance.dropped_frames_critical", "Dropped frames per window that raise a critical warning", 150, Unit::Count, Rule::NonNegative),
+        ("capture_performance.audio_underruns_warn", "Audio underruns per window that raise a capture performance warning", 5, Unit::Count, Rule::NonNegative),
+        ("capture_performance.audio_underruns_critical", "Audio underruns per window that raise a critical warning", 25, Unit::Count, Rule::NonNegative),
+        ("capture_performance.window_frames", "Frames per capture performance evaluation window", 30, Unit::Count, Rule::Positive),
+        ("capture_performance.ring_capacity", "Capture performance samples kept (zero keeps every sample)", 240, Unit::Count, Rule::NonNegative),
+        ("capture_performance.persist_every_frames", "Frames between persisted capture performance snapshots", 15, Unit::Count, Rule::Positive),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -12226,6 +12240,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream_health.packet_loss_step_up_percent", "Packet loss percent that holds the ladder up", 1.0, Unit::None, Rule::Percentage),
         ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::Percentage),
         ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::Percentage),
+        ("capture_performance.cpu_warn_percent", "Whole-machine CPU load that raises a capture performance warning", 70.0, Unit::None, Rule::Percentage),
+        ("capture_performance.cpu_critical_percent", "Whole-machine CPU load that raises a critical warning", 90.0, Unit::None, Rule::Percentage),
+        ("capture_performance.memory_warn_percent", "Used system memory that raises a capture performance warning", 75.0, Unit::None, Rule::Percentage),
+        ("capture_performance.memory_critical_percent", "Used system memory that raises a critical warning", 90.0, Unit::None, Rule::Percentage),
+        ("capture_performance.encoder_ms_warn", "One frame's encode time that raises a capture performance warning", 33.0, Unit::Milliseconds, Rule::NonNegative),
+        ("capture_performance.encoder_ms_critical", "One frame's encode time that raises a critical warning", 66.0, Unit::Milliseconds, Rule::NonNegative),
+        ("capture_performance.render_ms_warn", "One frame's render time that raises a capture performance warning", 33.0, Unit::Milliseconds, Rule::NonNegative),
+        ("capture_performance.render_ms_critical", "One frame's render time that raises a critical warning", 66.0, Unit::Milliseconds, Rule::NonNegative),
+        ("capture_performance.write_lag_ms_warn", "One frame's output write lag that raises a capture performance warning", 25.0, Unit::Milliseconds, Rule::NonNegative),
+        ("capture_performance.write_lag_ms_critical", "One frame's output write lag that raises a critical warning", 100.0, Unit::Milliseconds, Rule::NonNegative),
         ("jpeg2000.quantization_step", "JPEG 2000 lossy base quantization step", 0.25, Unit::None, Rule::Positive),
         ("jpeg2000.compression_ratio", "JPEG 2000 lossy target compression ratio (zero uses quantization step)", 0.0, Unit::Ratio, Rule::NonNegative),
     ];
@@ -12726,6 +12750,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("capture.")
+        || key.starts_with("capture_performance.")
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")

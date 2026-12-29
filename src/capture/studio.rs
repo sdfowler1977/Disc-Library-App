@@ -96,6 +96,13 @@ pub struct StudioStepResult {
     pub video_kind: PacketKind,
     pub audio_scheduled: bool,
     pub packets_sent: usize,
+    /// Milliseconds the picture pipeline (scene render, transitions,
+    /// filters, scaling and the overlay composite) took for this step.
+    pub render_ms: f64,
+    /// Milliseconds the codec conversion of the picture took for this step.
+    pub encoder_ms: f64,
+    /// Milliseconds the sink packet writes took for this step.
+    pub write_ms: f64,
 }
 
 /// Active program transition blending an outgoing scene into the active scene.
@@ -565,6 +572,7 @@ impl StudioSession {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
         }
+        let render_started = std::time::Instant::now();
         let active_idx = self.scenes.active;
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
@@ -626,10 +634,13 @@ impl StudioSession {
         }
         self.prev_processed_frame = Some(canvas.clone());
 
+        let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
         let kind = self.packetizer.next_video(pts_ms)?;
         // The picture bytes come from the ring. The buffer is handed to the
         // packet and taken back once the sinks have written it, so a step
-        // does not allocate a fresh full size buffer every time.
+        // does not allocate a fresh full size buffer every time. The codec
+        // conversion of the picture is the encoder segment.
+        let encode_started = std::time::Instant::now();
         let mut lease = self
             .pictures
             .lease_free(RING_WAIT)
@@ -649,6 +660,8 @@ impl StudioSession {
                 lease.take_bytes().ok_or("The picture buffer is gone")?
             },
         };
+        let encoder_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+        let write_started = std::time::Instant::now();
         let mut sent = 0;
         let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
@@ -658,6 +671,7 @@ impl StudioSession {
                 Err(_) => {}
             }
         }
+        let write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
         // The picture buffer goes back into the ring once the sinks have
         // written the packet, even if a sink failed, so the ring never leaks
         // buffers.
@@ -684,6 +698,9 @@ impl StudioSession {
             video_kind: kind,
             audio_scheduled,
             packets_sent: sent,
+            render_ms,
+            encoder_ms,
+            write_ms,
         })
     }
 

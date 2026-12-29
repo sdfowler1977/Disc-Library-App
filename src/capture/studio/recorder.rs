@@ -2668,6 +2668,16 @@ fn run(
         auto_chapter_markers,
     );
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
+    // Performance monitoring rides along with the studio recording: the
+    // frame budget is the frame interval, and a disabled monitor simply
+    // leaves the session absent so the recording runs unwatched. Warnings
+    // never stop or discard the recording; they are reported.
+    let budget_ms =
+        (1_000_000_u128 / u128::from(settings.studio.fps.max(1))).max(1_000) as f64 / 1000.0;
+    let mut perf = match runtime_reg.as_ref() {
+        Some(reg) => crate::capture_performance::PerformanceSession::from_registry(reg, budget_ms),
+        None => crate::capture_performance::PerformanceSession::start(budget_ms),
+    };
     let mut step_iters = 0u64;
     let mut delay_applied: Option<(u64, usize)> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
@@ -2904,6 +2914,30 @@ fn run(
             control.as_ref(),
             disc_library::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
         );
+        // Performance monitoring: the studio session measures its own
+        // segments, so each frame reports honest render, encoder and write
+        // times. A picture packet that reached no sink was dropped, and a
+        // step that scheduled no audio while the mixer expects channels and
+        // an audio source is open is an underrun. Warnings never stop or
+        // discard the recording; they are reported.
+        if let Some(session) = perf.as_mut() {
+            let dropped = u64::from(
+                frame.video_kind != super::encoder::PacketKind::Config && frame.packets_sent == 0,
+            );
+            let underruns = u64::from(
+                audio.is_some()
+                    && audio_dsp.channel_count > 0
+                    && !frame.audio_scheduled
+                    && stems.is_empty(),
+            );
+            session.frame(crate::capture_performance::FrameMetrics {
+                render_ms: Some(frame.render_ms),
+                encoder_ms: Some(frame.encoder_ms),
+                write_ms: Some(frame.write_ms),
+                dropped_frames: dropped,
+                audio_underruns: underruns,
+            });
+        }
         // Feed all enabled isolated auxiliary audio tracks into the shared
         // ReplayBuffer after session.step so Track 0 (Program Mix) and every
         // isolated track stay frame-accurate in one replay clip. Replay follows
@@ -3303,6 +3337,26 @@ fn run(
     }
     let mut chapters_sidecar = None;
     let mut warnings = Vec::new();
+    // Close the performance record: the diagnostic summary rides next to
+    // the media when the operator asked for one, and a monitoring error
+    // never reaches back into the recording. Its warnings join the
+    // recording's warnings so they surface where the capture reports them.
+    if let Some(session) = perf.as_mut() {
+        let summary = session.finish(Some(&output));
+        if let Some(history) = summary
+            .get("warnings")
+            .and_then(|warnings| warnings.get("history"))
+            .and_then(|history| history.as_array())
+        {
+            for item in history {
+                if let Some(text) = item.get("message").and_then(|message| message.as_str()) {
+                    if !text.is_empty() {
+                        warnings.push(text.to_owned());
+                    }
+                }
+            }
+        }
+    }
     if role != Output::Stream && auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers

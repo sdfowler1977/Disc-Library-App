@@ -883,7 +883,7 @@ impl App {
 
         // Top row: Declarative Capture Monitor Picker (left) + Recording Settings Standard MP4 (right).
         let top = 82;
-        let top_h = 232;
+        let top_h = 264;
         let gap = 10;
         let lw = ((full_w - gap) * 56) / 100;
         let rx = left + lw + gap;
@@ -1120,6 +1120,81 @@ impl App {
             if active_capture.is_some() { "Stop capture" } else { "Start capture" },
             if active_capture.is_some() { 4 } else { 1 },
         );
+
+        // Live performance strip: while a capture runs in this process the
+        // monitor reports the newest sample and whichever warnings are
+        // firing. The strip only reports; it never holds the capture.
+        if active_capture.is_some() {
+            let status = crate::capture_performance::live_status();
+            let latest = status.as_ref().and_then(|s| s.get("latest")).cloned();
+            let read = |key: &str| {
+                latest
+                    .as_ref()
+                    .and_then(|sample| sample.get(key))
+                    .and_then(|value| value.as_f64())
+            };
+            let count = |key: &str| {
+                latest
+                    .as_ref()
+                    .and_then(|sample| sample.get(key))
+                    .and_then(|value| value.as_u64())
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "--".to_owned())
+            };
+            let one_decimal = |value: Option<f64>| match value {
+                Some(value) => format!("{value:.1}"),
+                None => "--".to_owned(),
+            };
+            let metrics_line = if latest.is_some() {
+                format!(
+                    "CPU {}%  MEM {}%  render {}ms  enc {}ms  write-lag {}ms  dropped {}  underrun {}",
+                    read("cpu_load_percent").map_or_else(|| "--".to_owned(), |v| format!("{v:.0}")),
+                    read("memory_load_percent").map_or_else(|| "--".to_owned(), |v| format!("{v:.0}")),
+                    one_decimal(read("render_ms")),
+                    one_decimal(read("encoder_ms")),
+                    one_decimal(read("write_lag_ms")),
+                    count("dropped_frames"),
+                    count("audio_underruns"),
+                )
+            } else {
+                "Monitoring starts with the first frame".to_owned()
+            };
+            let (warnings_line, warnings_color) = match status.as_ref() {
+                None => ("Performance monitoring is off".to_owned(), MUTED),
+                Some(status) => {
+                    if latest.is_none() {
+                        ("Collecting first samples".to_owned(), MUTED)
+                    } else if let Some(active) = status
+                        .get("warnings")
+                        .and_then(|warnings| warnings.get("active"))
+                        .and_then(|active| active.as_array())
+                    {
+                        if active.is_empty() {
+                            ("Performance nominal".to_owned(), MUTED)
+                        } else {
+                            let critical = active.iter().any(|warning| {
+                                warning.get("severity").and_then(|s| s.as_str()) == Some("critical")
+                            });
+                            let messages: Vec<String> = active
+                                .iter()
+                                .filter_map(|warning| {
+                                    warning
+                                        .get("message")
+                                        .and_then(|message| message.as_str())
+                                        .map(str::to_owned)
+                                })
+                                .collect();
+                            (messages.join(" · "), if critical { RED } else { AMBER })
+                        }
+                    } else {
+                        ("Performance nominal".to_owned(), MUTED)
+                    }
+                }
+            };
+            let strip_w = (lw - pad * 2).max(120);
+            c.txt(left_x, top + 234, strip_w, &metrics_line, 10, false, SOFT);
+            c.txt(left_x, top + 248, strip_w, &warnings_line, 10, false, warnings_color);
+        }
 
         if !self.capture_details {
             self.draw_guided(c, rx, top, rw, top_h);
