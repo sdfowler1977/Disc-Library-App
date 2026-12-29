@@ -217,6 +217,111 @@ fn write_ppm(path: &Path, width: usize, height: usize, pixels: &[[u8; 3]]) {
     fs::write(path, out).unwrap();
 }
 
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let len = (raw.len() - pos).min(65535);
+        let is_final = pos + len == raw.len();
+        out.push(if is_final { 1 } else { 0 });
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+        out.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        out.extend_from_slice(&raw[pos..pos + len]);
+        pos += len;
+    }
+    out.extend_from_slice(&png_adler32(raw).to_be_bytes());
+    out
+}
+
+/// Write a real 16-bit RGB PNG, so a deep picture can be painted.
+fn write_rgb16_png(path: &Path, width: usize, height: usize, pixels: &[[u16; 3]]) {
+    assert_eq!(pixels.len(), width * height);
+    let mut raw = Vec::with_capacity(height * (1 + width * 6));
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            let [r, g, b] = pixels[y * width + x];
+            raw.extend_from_slice(&r.to_be_bytes());
+            raw.extend_from_slice(&g.to_be_bytes());
+            raw.extend_from_slice(&b.to_be_bytes());
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(width as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    ihdr[8] = 16;
+    ihdr[9] = 2;
+    push_png_chunk(&mut out, b"IHDR", &ihdr);
+    push_png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+    push_png_chunk(&mut out, b"IEND", &[]);
+    fs::write(path, out).unwrap();
+}
+
+/// Read a real 16-bit P6 PPM still back.
+fn read_ppm16(path: &Path) -> (usize, usize, Vec<[u16; 3]>) {
+    let bytes = fs::read(path).expect("read the PPM");
+    let mut cursor = 0usize;
+    let token = |cursor: &mut usize| -> String {
+        while *cursor < bytes.len() && bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        let start = *cursor;
+        while *cursor < bytes.len() && !bytes[*cursor].is_ascii_whitespace() {
+            *cursor += 1;
+        }
+        String::from_utf8_lossy(&bytes[start..*cursor]).into_owned()
+    };
+    assert_eq!(token(&mut cursor), "P6", "the still must be a binary PPM");
+    let width: usize = token(&mut cursor).parse().unwrap();
+    let height: usize = token(&mut cursor).parse().unwrap();
+    assert_eq!(token(&mut cursor), "65535", "the still must be a 16-bit PPM");
+    cursor += 1;
+    let mut pixels = Vec::with_capacity(width * height);
+    for _ in 0..width * height {
+        let mut pixel = [0u16; 3];
+        for channel in pixel.iter_mut() {
+            *channel = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
+            cursor += 2;
+        }
+        pixels.push(pixel);
+    }
+    (width, height, pixels)
+}
+
 /// Read a real P6 PPM still back.
 fn read_ppm(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
     let bytes = fs::read(path).expect("read the PPM");
@@ -747,6 +852,66 @@ fn a_painted_photo_is_written_as_a_photo_the_engine_reads_back() {
     assert!(
         lightest > darkest + 40,
         "the painted photo must still carry the picture it was painted from: {darkest} to {lightest}"
+    );
+}
+
+#[test]
+fn a_deep_photo_is_painted_at_its_own_depth() {
+    let home = ScratchDir::new("deep");
+    let source = home.join("deep.png");
+    let (width, height) = (48usize, 36usize);
+    let dark = [2000u16, 1800, 2200];
+    let light = [62000u16, 60000, 58000];
+    let original: Vec<[u16; 3]> = (0..width * height)
+        .map(|index| {
+            if index % width < width / 2 {
+                dark
+            } else {
+                light
+            }
+        })
+        .collect();
+    write_rgb16_png(&source, width, height, &original);
+    let output = home.join("painted.ppm");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "brush_size": 6,
+            "stroke_length": 18,
+        }),
+    );
+    assert_eq!(result["format"], json!("ppm"));
+    assert_eq!(result["bit_depth"], json!(16));
+    assert_eq!(result["width"], json!(width));
+    assert_eq!(result["height"], json!(height));
+
+    // The picture keeps its depth on the way out.
+    let (out_width, out_height, painted) = read_ppm16(&output);
+    assert_eq!((out_width, out_height), (width, height));
+    assert_ne!(painted, original, "the paint left the deep picture alone");
+
+    // The shape of the deep picture survives the painting: the dark half and
+    // the light half are still where the picture put them.
+    let left = painted
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % width < width / 2)
+        .map(|(_, pixel)| u32::from(pixel[0]))
+        .sum::<u32>()
+        / (width * height / 2) as u32;
+    let right = painted
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| index % width >= width / 2)
+        .map(|(_, pixel)| u32::from(pixel[0]))
+        .sum::<u32>()
+        / (width * height / 2) as u32;
+    assert!(
+        right > left * 4,
+        "the painted deep photo must keep its shape: {left} against {right}"
     );
 }
 
