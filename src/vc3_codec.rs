@@ -890,52 +890,50 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
     if let (Some(reference), Some(bytes)) = (reference, reference_bytes) {
         let depth = frames[0].bit_depth;
         let luma_bytes = width * height;
-        let ref_cw = width / 2;
-        let ref_ch = height / 2;
-        let per_frame_420 = luma_bytes + 2 * ref_cw * ref_ch;
-        let per_frame_444a = 4 * luma_bytes;
-        let is_444a = frames[0].alpha && bytes.len() >= frames.len() * per_frame_444a && bytes.len() % per_frame_444a == 0;
-        let per_frame = if is_444a { per_frame_444a } else { per_frame_420 };
+        let ref_geom = detect_reference_planar_geometry(
+            bytes.len(),
+            width,
+            height,
+            frames.len(),
+            frames[0].chroma,
+            frames[0].alpha,
+            alpha_ref_bytes.is_some(),
+        );
         let dst_cw = width / frames[0].chroma.horizontal_divisor();
         let dst_ch = height / frames[0].chroma.vertical_divisor();
 
         let mut luma_worst = f64::INFINITY;
         let mut luma_sum = 0.0f64;
         let mut chroma_worst = f64::INFINITY;
+        let mut chroma_measured = false;
         let mut alpha_worst = f64::INFINITY;
         let mut alpha_measured = false;
         let mut measured = 0usize;
 
         for (idx, frame) in frames.iter().enumerate() {
-            let base = idx * per_frame;
+            let base = idx * ref_geom.per_frame;
             if base + luma_bytes > bytes.len() {
                 break;
             }
             let luma = lift_u8_plane(&bytes[base..base + luma_bytes], width, height, width, height, depth);
-            let cb_ref = if is_444a {
-                lift_u8_plane(
-                    &bytes[base + luma_bytes..base + 2 * luma_bytes],
-                    width,
-                    height,
-                    dst_cw,
-                    dst_ch,
-                    depth,
-                )
-            } else {
-                let u_end = (base + luma_bytes + ref_cw * ref_ch).min(bytes.len());
-                lift_u8_plane(
-                    &bytes[base + luma_bytes..u_end],
-                    ref_cw,
-                    ref_ch,
-                    dst_cw,
-                    dst_ch,
-                    depth,
-                )
-            };
             let lp = frame.psnr(&luma, Vc3PlaneComponent::Luma);
             luma_sum += lp;
             luma_worst = luma_worst.min(lp);
-            chroma_worst = chroma_worst.min(frame.psnr(&cb_ref, Vc3PlaneComponent::Cb));
+
+            let u_start = base + luma_bytes;
+            let u_end = u_start + ref_geom.chroma_bytes;
+            if u_end <= bytes.len() {
+                let cb_ref = lift_u8_plane(
+                    &bytes[u_start..u_end],
+                    ref_geom.chroma_w,
+                    ref_geom.chroma_h,
+                    dst_cw,
+                    dst_ch,
+                    depth,
+                );
+                chroma_worst = chroma_worst.min(frame.psnr(&cb_ref, Vc3PlaneComponent::Cb));
+                chroma_measured = true;
+            }
 
             if frame.alpha {
                 if let Some(ref abuf) = alpha_ref_bytes {
@@ -950,17 +948,21 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
                         alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
                         alpha_measured = true;
                     }
-                } else if is_444a {
-                    let a_ref = lift_u8_plane(
-                        &bytes[base + 3 * luma_bytes..base + 4 * luma_bytes],
-                        width,
-                        height,
-                        width,
-                        height,
-                        depth,
-                    );
-                    alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
-                    alpha_measured = true;
+                } else if ref_geom.has_embedded_alpha {
+                    let a_start = base + luma_bytes + 2 * ref_geom.chroma_bytes;
+                    let a_end = a_start + luma_bytes;
+                    if a_end <= bytes.len() {
+                        let a_ref = lift_u8_plane(
+                            &bytes[a_start..a_end],
+                            width,
+                            height,
+                            width,
+                            height,
+                            depth,
+                        );
+                        alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
+                        alpha_measured = true;
+                    }
                 }
             }
             measured += 1;
@@ -974,12 +976,179 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
         report["reference_frames"] = json!(measured);
         report["psnr_luma_mean_db"] = json!(round3(luma_sum / measured as f64));
         report["psnr_luma_worst_db"] = json!(round3(luma_worst));
-        report["psnr_cb_worst_db"] = json!(round3(chroma_worst));
+        if chroma_measured {
+            report["psnr_cb_worst_db"] = json!(round3(chroma_worst));
+        }
         if alpha_measured {
             report["psnr_alpha_worst_db"] = json!(round3(alpha_worst));
         }
     }
     Ok(report)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanarLayout {
+    Yuv420,
+    Yuv422,
+    Yuv444,
+    Yuva420,
+    Yuva422,
+    Yuva444,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlanarFrameGeometry {
+    layout: PlanarLayout,
+    per_frame: usize,
+    chroma_w: usize,
+    chroma_h: usize,
+    chroma_bytes: usize,
+    has_embedded_alpha: bool,
+}
+
+impl PlanarFrameGeometry {
+    fn for_layout(layout: PlanarLayout, width: usize, height: usize) -> Self {
+        let y_bytes = width.saturating_mul(height);
+        let cw420 = width / 2;
+        let ch420 = height / 2;
+        let c420 = cw420.saturating_mul(ch420);
+        let cw422 = width / 2;
+        let c422 = cw422.saturating_mul(height);
+        match layout {
+            PlanarLayout::Yuv420 => Self {
+                layout,
+                per_frame: y_bytes + 2 * c420,
+                chroma_w: cw420,
+                chroma_h: ch420,
+                chroma_bytes: c420,
+                has_embedded_alpha: false,
+            },
+            PlanarLayout::Yuv422 => Self {
+                layout,
+                per_frame: y_bytes + 2 * c422,
+                chroma_w: cw422,
+                chroma_h: height,
+                chroma_bytes: c422,
+                has_embedded_alpha: false,
+            },
+            PlanarLayout::Yuv444 => Self {
+                layout,
+                per_frame: 3 * y_bytes,
+                chroma_w: width,
+                chroma_h: height,
+                chroma_bytes: y_bytes,
+                has_embedded_alpha: false,
+            },
+            PlanarLayout::Yuva420 => Self {
+                layout,
+                per_frame: y_bytes + 2 * c420 + y_bytes,
+                chroma_w: cw420,
+                chroma_h: ch420,
+                chroma_bytes: c420,
+                has_embedded_alpha: true,
+            },
+            PlanarLayout::Yuva422 => Self {
+                layout,
+                per_frame: y_bytes + 2 * c422 + y_bytes,
+                chroma_w: cw422,
+                chroma_h: height,
+                chroma_bytes: c422,
+                has_embedded_alpha: true,
+            },
+            PlanarLayout::Yuva444 => Self {
+                layout,
+                per_frame: 4 * y_bytes,
+                chroma_w: width,
+                chroma_h: height,
+                chroma_bytes: y_bytes,
+                has_embedded_alpha: true,
+            },
+        }
+    }
+}
+
+fn detect_reference_planar_geometry(
+    bytes_len: usize,
+    width: usize,
+    height: usize,
+    frames: usize,
+    chroma: Vc3Chroma,
+    alpha: bool,
+    has_separate_alpha: bool,
+) -> PlanarFrameGeometry {
+    let g420 = PlanarFrameGeometry::for_layout(PlanarLayout::Yuv420, width, height);
+    let g422 = PlanarFrameGeometry::for_layout(PlanarLayout::Yuv422, width, height);
+    let g444 = PlanarFrameGeometry::for_layout(PlanarLayout::Yuv444, width, height);
+    let g420a = PlanarFrameGeometry::for_layout(PlanarLayout::Yuva420, width, height);
+    let g422a = PlanarFrameGeometry::for_layout(PlanarLayout::Yuva422, width, height);
+    let g444a = PlanarFrameGeometry::for_layout(PlanarLayout::Yuva444, width, height);
+
+    let native_3 = match chroma {
+        Vc3Chroma::Yuv420 => g420,
+        Vc3Chroma::Yuv422 => g422,
+        Vc3Chroma::Yuv444 | Vc3Chroma::Rgb => g444,
+    };
+    let native_4 = match chroma {
+        Vc3Chroma::Yuv420 => g420a,
+        Vc3Chroma::Yuv422 => g422a,
+        Vc3Chroma::Yuv444 | Vc3Chroma::Rgb => g444a,
+    };
+
+    let mut candidates = Vec::with_capacity(8);
+    let mut push_unique = |geom: PlanarFrameGeometry| {
+        if !candidates
+            .iter()
+            .any(|existing: &PlanarFrameGeometry| existing.layout == geom.layout)
+        {
+            candidates.push(geom);
+        }
+    };
+
+    if alpha && !has_separate_alpha {
+        push_unique(native_4);
+        push_unique(g444a);
+        push_unique(g422a);
+        push_unique(g420a);
+        push_unique(native_3);
+        push_unique(g420);
+        push_unique(g422);
+        push_unique(g444);
+    } else {
+        push_unique(native_3);
+        push_unique(g420);
+        push_unique(g422);
+        push_unique(g444);
+    }
+
+    if let Some(&geom) = candidates
+        .iter()
+        .find(|g| g.per_frame > 0 && bytes_len == frames.saturating_mul(g.per_frame))
+    {
+        return geom;
+    }
+
+    if let Some(&geom) = candidates.iter().find(|g| {
+        g.per_frame > 0
+            && bytes_len >= frames.saturating_mul(g.per_frame)
+            && bytes_len % g.per_frame == 0
+    }) {
+        return geom;
+    }
+
+    if let Some(&geom) = candidates
+        .iter()
+        .find(|g| g.per_frame > 0 && bytes_len >= g.per_frame && bytes_len % g.per_frame == 0)
+    {
+        return geom;
+    }
+
+    if alpha && !has_separate_alpha && bytes_len >= native_4.per_frame {
+        native_4
+    } else if bytes_len >= native_3.per_frame {
+        native_3
+    } else {
+        g420
+    }
 }
 
 fn round3(value: f64) -> f64 {
@@ -1008,4 +1177,76 @@ fn vc3_probe_operation(map: &Map<String, Value>) -> R<Value> {
         "frames": infos.len(),
         "report": vc3::vc3_encode_report(&infos, 0),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_planar_geometry_is_format_aware_across_chroma_and_alpha() {
+        let w = 320usize;
+        let h = 240usize;
+        let y = w * h;
+        let f420 = y + 2 * (w / 2) * (h / 2);
+        let f422 = y + 2 * (w / 2) * h;
+        let f444 = 3 * y;
+        let f420a = f420 + y;
+        let f422a = f422 + y;
+        let f444a = 4 * y;
+
+        // 2-frame 4:2:2 reference for a 4:2:2 decoded stream.
+        let g = detect_reference_planar_geometry(2 * f422, w, h, 2, Vc3Chroma::Yuv422, false, false);
+        assert_eq!(g.layout, PlanarLayout::Yuv422);
+        assert_eq!(g.per_frame, f422);
+        assert_eq!((g.chroma_w, g.chroma_h, g.chroma_bytes), (w / 2, h, (w / 2) * h));
+        assert!(!g.has_embedded_alpha);
+
+        // 2-frame 4:2:0 reference for a 4:2:2 decoded stream (cross-chroma source).
+        let g = detect_reference_planar_geometry(2 * f420, w, h, 2, Vc3Chroma::Yuv422, false, false);
+        assert_eq!(g.layout, PlanarLayout::Yuv420);
+        assert_eq!(g.per_frame, f420);
+        assert_eq!((g.chroma_w, g.chroma_h), (w / 2, h / 2));
+
+        // 2-frame 4:4:4 and RGB references without alpha.
+        for chroma in [Vc3Chroma::Yuv444, Vc3Chroma::Rgb] {
+            let g = detect_reference_planar_geometry(2 * f444, w, h, 2, chroma, false, false);
+            assert_eq!(g.layout, PlanarLayout::Yuv444);
+            assert_eq!(g.per_frame, f444);
+            assert_eq!((g.chroma_w, g.chroma_h, g.chroma_bytes), (w, h, y));
+            assert!(!g.has_embedded_alpha);
+
+            // 4:2:0 reference for 4:4:4/RGB decoded stream still resolves to 4:2:0.
+            let g = detect_reference_planar_geometry(2 * f420, w, h, 2, chroma, false, false);
+            assert_eq!(g.layout, PlanarLayout::Yuv420);
+            assert_eq!(g.per_frame, f420);
+        }
+
+        // Embedded alpha 4-plane references (4:2:2+a, 4:4:4+a, 4:2:0+a).
+        let g = detect_reference_planar_geometry(2 * f422a, w, h, 2, Vc3Chroma::Yuv422, true, false);
+        assert_eq!(g.layout, PlanarLayout::Yuva422);
+        assert_eq!(g.per_frame, f422a);
+        assert!(g.has_embedded_alpha);
+
+        let g = detect_reference_planar_geometry(2 * f444a, w, h, 2, Vc3Chroma::Yuv444, true, false);
+        assert_eq!(g.layout, PlanarLayout::Yuva444);
+        assert_eq!(g.per_frame, f444a);
+        assert!(g.has_embedded_alpha);
+
+        let g = detect_reference_planar_geometry(2 * f420a, w, h, 2, Vc3Chroma::Yuv420, true, false);
+        assert_eq!(g.layout, PlanarLayout::Yuva420);
+        assert_eq!(g.per_frame, f420a);
+        assert!(g.has_embedded_alpha);
+
+        // Separate alpha_source keeps reference as 3-plane native chroma.
+        let g = detect_reference_planar_geometry(2 * f422, w, h, 2, Vc3Chroma::Yuv422, true, true);
+        assert_eq!(g.layout, PlanarLayout::Yuv422);
+        assert_eq!(g.per_frame, f422);
+        assert!(!g.has_embedded_alpha);
+
+        let g = detect_reference_planar_geometry(2 * f444, w, h, 2, Vc3Chroma::Yuv444, true, true);
+        assert_eq!(g.layout, PlanarLayout::Yuv444);
+        assert_eq!(g.per_frame, f444);
+        assert!(!g.has_embedded_alpha);
+    }
 }

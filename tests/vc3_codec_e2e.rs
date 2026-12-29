@@ -1892,3 +1892,310 @@ fn eight_bit_444_and_rgb_encode_probe_decode_depths_are_consistent() {
         }
     }
 }
+
+/// Write a real planar 8-bit 4:2:2 picture sequence where each frame carries
+/// distinct luma and full-height chroma patterns.
+fn write_planar_422_picture(path: &Path, width: usize, height: usize, frames: usize) -> Vec<u8> {
+    let luma_bytes = width * height;
+    let cw = width / 2;
+    let c_bytes = cw * height;
+    let mut out = Vec::with_capacity(frames * (luma_bytes + 2 * c_bytes));
+    for index in 0..frames {
+        let mut y = vec![0u8; luma_bytes];
+        for row in 0..height {
+            for col in 0..width {
+                let ramp = if index % 2 == 0 {
+                    (col * 170 / width.max(1)) + (row * 40 / height.max(1))
+                } else {
+                    200usize.saturating_sub(col * 150 / width.max(1))
+                        + ((height - 1 - row) * 35 / height.max(1))
+                };
+                y[row * width + col] = ((ramp + index * 11) % 219 + 16) as u8;
+            }
+        }
+        let mut u = vec![0u8; c_bytes];
+        let mut v = vec![0u8; c_bytes];
+        for row in 0..height {
+            for col in 0..cw {
+                // Distinct top-half vs bottom-half chroma structure so 4:2:0 vertical
+                // misinterpretation fails immediately.
+                let top_bottom_shift = if row < height / 2 { 0usize } else { 44 };
+                u[row * cw + col] = (52 + (col * 80 / cw.max(1)) + top_bottom_shift + index * 9) as u8;
+                v[row * cw + col] = (180usize.saturating_sub(row * 96 / height.max(1)) + index * 7) as u8;
+            }
+        }
+        out.extend_from_slice(&y);
+        out.extend_from_slice(&u);
+        out.extend_from_slice(&v);
+    }
+    fs::write(path, &out).unwrap();
+    out
+}
+
+/// Write a real planar 8-bit 4:4:4 (or 4:4:4+alpha) picture sequence with
+/// distinct per-frame planes.
+fn write_planar_444_picture(
+    path: &Path,
+    width: usize,
+    height: usize,
+    frames: usize,
+    with_alpha: bool,
+) -> Vec<u8> {
+    let plane_bytes = width * height;
+    let planes = if with_alpha { 4 } else { 3 };
+    let mut out = Vec::with_capacity(frames * planes * plane_bytes);
+    for index in 0..frames {
+        let mut p0 = vec![0u8; plane_bytes];
+        let mut p1 = vec![0u8; plane_bytes];
+        let mut p2 = vec![0u8; plane_bytes];
+        let mut pa = vec![0u8; plane_bytes];
+        for row in 0..height {
+            for col in 0..width {
+                let i = row * width + col;
+                let detail = ((row.wrapping_mul(17) ^ col.wrapping_mul(31)) & 15) as usize;
+                let ramp0 = if index % 2 == 0 {
+                    20 + (col * 160 / width.max(1)) + detail
+                } else {
+                    200usize.saturating_sub(col * 145 / width.max(1)) + detail
+                };
+                p0[i] = ((ramp0 + (row * 25 / height.max(1))) % 219 + 16) as u8;
+                p1[i] = (48 + (row * 115 / height.max(1)) + detail + index * 13) as u8;
+                p2[i] = (186usize.saturating_sub(col * 100 / width.max(1)) + detail + index * 9) as u8;
+                pa[i] = if ((row + index * 24) / 32) % 2 == 0 {
+                    (216 + (detail / 2)) as u8
+                } else {
+                    (36 + (detail / 2)) as u8
+                };
+            }
+        }
+        out.extend_from_slice(&p0);
+        out.extend_from_slice(&p1);
+        out.extend_from_slice(&p2);
+        if with_alpha {
+            out.extend_from_slice(&pa);
+        }
+    }
+    fs::write(path, &out).unwrap();
+    out
+}
+
+/// Regression: decoding a multi-frame 4:2:2 stream against a 4:2:2 planar
+/// reference must use 4:2:2 plane sizes and per-frame offsets rather than
+/// 4:2:0 offsets, matching direct per-frame source-vs-output PSNR.
+#[test]
+fn planar_422_reference_decode_reports_accurate_per_frame_psnr() {
+    let scratch = ScratchDir::new("ref_422_psnr");
+    let width = 320usize;
+    let height = 240usize;
+    let frames = 2usize;
+    let luma_bytes = width * height;
+    let chroma_bytes = (width / 2) * height;
+    let frame_bytes = luma_bytes + 2 * chroma_bytes;
+
+    let source = scratch.path().join("src_422.yuv");
+    let src_bytes = write_planar_422_picture(&source, width, height, frames);
+    assert_eq!(src_bytes.len(), frames * frame_bytes);
+
+    for (tag, ext, container) in [
+        ("mkv_422", "mkv", Some("mkv")),
+        ("vc3_422", "vc3", None),
+    ] {
+        let stream = scratch.path().join(format!("{tag}.{ext}"));
+        let decoded = scratch.path().join(format!("{tag}_dec.yuv"));
+        let mut enc_req = json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "family": "vc3_hr",
+            "width": width,
+            "height": height,
+            "frames": frames,
+            "chroma": "422",
+            "bit_depth": 8,
+            "bitrate_mbps": 145,
+        });
+        if let Some(c) = container {
+            enc_req["container"] = json!(c);
+        }
+        let enc = cli_ok(scratch.path(), &enc_req);
+        assert_eq!(enc["report"]["frames"], json!(frames), "{tag} encode frames");
+
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": stream.to_string_lossy()}),
+        );
+        assert_eq!(probe["frames"], json!(frames), "{tag} probe frames");
+        assert_eq!(probe["report"]["frames_detail"][0]["chroma"], json!("422"), "{tag} probe chroma");
+
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": stream.to_string_lossy(),
+                "output": decoded.to_string_lossy(),
+                "reference": source.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["frames"], json!(frames), "{tag} decode frames");
+        assert_eq!(dec["chroma"], json!("422"), "{tag} decode chroma");
+        assert_eq!(dec["reference_frames"], json!(frames), "{tag} reference_frames");
+
+        let dec_bytes = fs::read(&decoded).unwrap();
+        assert_eq!(dec_bytes.len(), frames * frame_bytes, "{tag} decoded byte length");
+
+        let mut direct_y = Vec::with_capacity(frames);
+        let mut direct_cb = Vec::with_capacity(frames);
+        for idx in 0..frames {
+            let base = idx * frame_bytes;
+            let y_psnr = psnr_u8(
+                &src_bytes[base..base + luma_bytes],
+                &dec_bytes[base..base + luma_bytes],
+            );
+            let cb_psnr = psnr_u8(
+                &src_bytes[base + luma_bytes..base + luma_bytes + chroma_bytes],
+                &dec_bytes[base + luma_bytes..base + luma_bytes + chroma_bytes],
+            );
+            direct_y.push(y_psnr);
+            direct_cb.push(cb_psnr);
+        }
+        let expected_y_worst = direct_y.iter().copied().fold(f64::INFINITY, f64::min);
+        let expected_y_mean = direct_y.iter().sum::<f64>() / frames as f64;
+        let expected_cb_worst = direct_cb.iter().copied().fold(f64::INFINITY, f64::min);
+
+        let reported_y_worst = dec["psnr_luma_worst_db"].as_f64().unwrap();
+        let reported_y_mean = dec["psnr_luma_mean_db"].as_f64().unwrap();
+        let reported_cb_worst = dec["psnr_cb_worst_db"].as_f64().unwrap();
+
+        assert!(
+            reported_y_worst > 30.0 && reported_cb_worst > 30.0,
+            "{tag} expected high 4:2:2 PSNR, got y_worst={reported_y_worst:.3}, cb_worst={reported_cb_worst:.3}"
+        );
+        assert!(
+            (reported_y_worst - expected_y_worst).abs() <= 0.002,
+            "{tag} psnr_luma_worst_db mismatch: reported={reported_y_worst:.3}, direct={expected_y_worst:.3} (per-frame={direct_y:?})"
+        );
+        assert!(
+            (reported_y_mean - expected_y_mean).abs() <= 0.002,
+            "{tag} psnr_luma_mean_db mismatch: reported={reported_y_mean:.3}, direct={expected_y_mean:.3}"
+        );
+        assert!(
+            (reported_cb_worst - expected_cb_worst).abs() <= 0.002,
+            "{tag} psnr_cb_worst_db mismatch: reported={reported_cb_worst:.3}, direct={expected_cb_worst:.3}"
+        );
+    }
+}
+
+/// Regression: multi-frame 4:4:4, RGB, and 4:4:4+alpha planar references must
+/// use format-aware plane sizes and offsets matching direct per-frame PSNR.
+#[test]
+fn planar_444_rgb_and_embedded_alpha_reference_decode_reports_accurate_psnr() {
+    let scratch = ScratchDir::new("ref_444_rgb_alpha_psnr");
+    let width = 320usize;
+    let height = 240usize;
+    let frames = 2usize;
+    let plane_bytes = width * height;
+
+    for (tag, chroma, with_alpha) in [
+        ("yuv444_planar", "444", false),
+        ("rgb_planar", "rgb", false),
+        ("yuva444_embedded", "444", true),
+    ] {
+        let planes = if with_alpha { 4 } else { 3 };
+        let frame_bytes = planes * plane_bytes;
+        let source = scratch.path().join(format!("{tag}.raw"));
+        let src_bytes = write_planar_444_picture(&source, width, height, frames, with_alpha);
+        assert_eq!(src_bytes.len(), frames * frame_bytes);
+
+        let stream = scratch.path().join(format!("{tag}.vc3"));
+        let decoded = scratch.path().join(format!("{tag}_dec.raw"));
+        let _ = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "encode",
+                "source": source.to_string_lossy(),
+                "output": stream.to_string_lossy(),
+                "family": "vc3_hr",
+                "width": width,
+                "height": height,
+                "frames": frames,
+                "chroma": chroma,
+                "alpha": with_alpha,
+                "bit_depth": 8,
+                "bitrate_mbps": 365,
+                "rate_control": false,
+                "quantisation_scale": 6,
+            }),
+        );
+
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": stream.to_string_lossy(),
+                "output": decoded.to_string_lossy(),
+                "reference": source.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["frames"], json!(frames), "{tag} decode frames");
+        assert_eq!(dec["reference_frames"], json!(frames), "{tag} reference_frames");
+        let dec_bytes = fs::read(&decoded).unwrap();
+        assert_eq!(dec_bytes.len(), frames * frame_bytes, "{tag} decoded bytes");
+
+        let mut direct_y = Vec::with_capacity(frames);
+        let mut direct_cb = Vec::with_capacity(frames);
+        let mut direct_a = Vec::with_capacity(frames);
+        for idx in 0..frames {
+            let base = idx * frame_bytes;
+            direct_y.push(psnr_u8(
+                &src_bytes[base..base + plane_bytes],
+                &dec_bytes[base..base + plane_bytes],
+            ));
+            direct_cb.push(psnr_u8(
+                &src_bytes[base + plane_bytes..base + 2 * plane_bytes],
+                &dec_bytes[base + plane_bytes..base + 2 * plane_bytes],
+            ));
+            if with_alpha {
+                direct_a.push(psnr_u8(
+                    &src_bytes[base + 3 * plane_bytes..base + 4 * plane_bytes],
+                    &dec_bytes[base + 3 * plane_bytes..base + 4 * plane_bytes],
+                ));
+            }
+        }
+        let expected_y_worst = direct_y.iter().copied().fold(f64::INFINITY, f64::min);
+        let expected_y_mean = direct_y.iter().sum::<f64>() / frames as f64;
+        let expected_cb_worst = direct_cb.iter().copied().fold(f64::INFINITY, f64::min);
+
+        let reported_y_worst = dec["psnr_luma_worst_db"].as_f64().unwrap();
+        let reported_y_mean = dec["psnr_luma_mean_db"].as_f64().unwrap();
+        let reported_cb_worst = dec["psnr_cb_worst_db"].as_f64().unwrap();
+
+        assert!(
+            reported_y_worst > 30.0 && reported_cb_worst > 30.0,
+            "{tag} expected high PSNR, got y_worst={reported_y_worst:.3}, cb_worst={reported_cb_worst:.3}"
+        );
+        assert!(
+            (reported_y_worst - expected_y_worst).abs() <= 0.002,
+            "{tag} psnr_luma_worst_db mismatch: reported={reported_y_worst:.3}, direct={expected_y_worst:.3}"
+        );
+        assert!(
+            (reported_y_mean - expected_y_mean).abs() <= 0.002,
+            "{tag} psnr_luma_mean_db mismatch: reported={reported_y_mean:.3}, direct={expected_y_mean:.3}"
+        );
+        assert!(
+            (reported_cb_worst - expected_cb_worst).abs() <= 0.002,
+            "{tag} psnr_cb_worst_db mismatch: reported={reported_cb_worst:.3}, direct={expected_cb_worst:.3}"
+        );
+        if with_alpha {
+            let expected_a_worst = direct_a.iter().copied().fold(f64::INFINITY, f64::min);
+            let reported_a_worst = dec["psnr_alpha_worst_db"].as_f64().unwrap();
+            assert!(
+                reported_a_worst > 30.0,
+                "{tag} expected high alpha PSNR, got {reported_a_worst:.3}"
+            );
+            assert!(
+                (reported_a_worst - expected_a_worst).abs() <= 0.002,
+                "{tag} psnr_alpha_worst_db mismatch: reported={reported_a_worst:.3}, direct={expected_a_worst:.3}"
+            );
+        }
+    }
+}
