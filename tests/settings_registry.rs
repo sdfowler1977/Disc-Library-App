@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_ducking;
+pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
@@ -2745,6 +2746,24 @@ fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_d
 }
 
 #[test]
+fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
+    let mut settings = SettingsRegistry::new();
+    for (key, value) in [
+        ("watch_state.threshold_percent", SettingValue::Float(81.25)),
+        ("watch_state.auto_resume", SettingValue::Bool(false)),
+        ("watch_state.checkpoint_ms", SettingValue::Int(0)),
+    ] {
+        settings.set_user(key, value).unwrap();
+        assert_eq!(settings_registry::setting_category(key), "disc_tape_compute");
+    }
+    assert!(settings.set_user("watch_state.threshold_percent", SettingValue::Float(101.0)).is_err());
+    let restored = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert_eq!(restored.get_float("watch_state.threshold_percent").unwrap(), 81.25);
+    assert!(!restored.get_bool("watch_state.auto_resume").unwrap());
+    assert_eq!(restored.get_int("watch_state.checkpoint_ms").unwrap(), 0);
+}
+
+#[test]
 fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
@@ -2894,5 +2913,121 @@ fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
             value: SettingValue::Int(i128::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
         }
+    );
+}
+
+#[test]
+fn library_search_settings_validate_the_default_sort_and_saved_path() {
+    let mut reg = SettingsRegistry::new();
+
+    // The built-in defaults hold the catalog's own order and the product data
+    // folder, so a fresh install searches by title and stores saved searches
+    // beside the rest of the library state.
+    assert_eq!(reg.get_text("library.search.default_sort").unwrap(), "title");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+
+    // The default sort is a closed choice over the indexable fields; every
+    // field the search engine knows is accepted and anything else is refused.
+    for field in [
+        "title",
+        "year",
+        "size",
+        "duration",
+        "path",
+        "modified",
+        "format",
+        "resolution",
+        "genre",
+        "collection",
+    ] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into()))
+            .unwrap_or_else(|e| panic!("library.search.default_sort={field} must be accepted: {e}"));
+        assert_eq!(reg.get_text("library.search.default_sort").unwrap(), field);
+    }
+    for bad in ["bogus", "sideways", "TITLE", "year asc", ""] {
+        assert!(
+            reg.set_user(
+                "library.search.default_sort",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "library.search.default_sort must reject {bad:?}"
+        );
+    }
+    // A non-text value never reaches the choice rule.
+    assert!(
+        reg.set_user("library.search.default_sort", SettingValue::Int(7))
+            .is_err(),
+        "library.search.default_sort must reject a whole number"
+    );
+
+    // The saved path is free text: a folder, a full .json file, or empty to
+    // fall back to the product data folder.
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved-searches".into()),
+    )
+    .expect("a folder path is accepted");
+    assert_eq!(
+        reg.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved-searches"
+    );
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/tmp/custom.json".into()),
+    )
+    .expect("a .json file path is accepted");
+    reg.set_user("library.search.saved_path", SettingValue::Text(String::new()))
+        .expect("empty falls back to the default folder");
+    assert_eq!(reg.get_text("library.search.saved_path").unwrap(), "");
+    assert!(
+        reg.set_user("library.search.saved_path", SettingValue::Bool(true))
+            .is_err(),
+        "library.search.saved_path must reject a boolean"
+    );
+
+    // Both custom values survive a save and reload untouched, and a persisted
+    // document carrying an unknown sort field is refused on load.
+    reg.set_user("library.search.default_sort", SettingValue::Text("year".into()))
+        .unwrap();
+    reg.set_user(
+        "library.search.saved_path",
+        SettingValue::Text("/media/library/saved".into()),
+    )
+    .unwrap();
+    assert!(reg.audit().is_empty(), "valid library search values audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("library.search.default_sort").unwrap(), "year");
+    assert_eq!(
+        reloaded.get_text("library.search.saved_path").unwrap(),
+        "/media/library/saved"
+    );
+    assert!(
+        SettingsRegistry::from_json(
+            r#"{"overrides":{"library.search.default_sort":"sideways"}}"#
+        )
+        .is_err(),
+        "a persisted document must refuse an unknown default sort"
+    );
+
+    // The parallel container-probe worker setting defaults to 0 (automatic
+    // multicore topology), accepts any non-negative worker count without an
+    // artificial upper cap, and refuses negative or non-integer values.
+    assert_eq!(reg.get_int("library.search.workers").unwrap(), 0);
+    for count in [0i64, 1, 8, 64, 1024] {
+        reg.set_user("library.search.workers", SettingValue::Int(i128::from(count)))
+            .unwrap_or_else(|e| panic!("library.search.workers={count} must be accepted: {e}"));
+        assert_eq!(reg.get_int("library.search.workers").unwrap(), count);
+    }
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Int(-1))
+        .is_err());
+    assert!(reg
+        .set_user("library.search.workers", SettingValue::Text("4".into()))
+        .is_err());
+    let reloaded_workers = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(
+        reloaded_workers.get_int("library.search.workers").unwrap(),
+        1024
     );
 }
