@@ -15309,7 +15309,7 @@ mod tests {
                 "Standard",
             );
             clean_budget
-                .reserve(clean_pkt.len() as u64, "raw clean SEI packet")
+                .reserve(clean_pkt.len() as u64, "raw clean supplemental picture data packet")
                 .unwrap();
             let (borrowed, extra) = sanitize_video_packet_budgeted(
                 *codec,
@@ -15318,7 +15318,7 @@ mod tests {
                 &mut clean_budget,
                 label,
             )
-            .unwrap_or_else(|e| panic!("{label}: clean playback SEI must borrow without extra reservation: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: clean playback supplemental picture data must borrow without extra reservation: {e}"));
             assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)), "{label}");
             assert_eq!(extra, 0, "{label}");
             assert_eq!(clean_budget.peak_bytes(), clean_pkt.len() as u64, "{label}");
@@ -15329,7 +15329,7 @@ mod tests {
                 "Standard",
             );
             tight_budget
-                .reserve(dirty_pkt.len() as u64, "raw dirty SEI packet")
+                .reserve(dirty_pkt.len() as u64, "raw dirty supplemental picture data packet")
                 .unwrap();
             let err = sanitize_video_packet_budgeted(
                 *codec,
@@ -15342,12 +15342,12 @@ mod tests {
             assert!(
                 err.as_deref()
                     .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
-                "{label}: dirty SEI must reserve and refuse under tight ceiling, got: {err:?}"
+                "{label}: dirty supplemental picture data must reserve and refuse under tight ceiling, got: {err:?}"
             );
             assert_eq!(
                 tight_budget.resident_bytes,
                 dirty_pkt.len() as u64,
-                "{label}: refused SEI reservation must not leak"
+                "{label}: refused supplemental picture data reservation must not leak"
             );
 
             // 3. Under 2x ceiling, sanitization succeeds, strips non-playback SEI,
@@ -15357,7 +15357,7 @@ mod tests {
                 "Standard",
             );
             ok_budget
-                .reserve(dirty_pkt.len() as u64, "raw dirty SEI packet")
+                .reserve(dirty_pkt.len() as u64, "raw dirty supplemental picture data packet")
                 .unwrap();
             let (cleaned, reserved) = sanitize_video_packet_budgeted(
                 *codec,
@@ -15366,18 +15366,18 @@ mod tests {
                 &mut ok_budget,
                 label,
             )
-            .unwrap_or_else(|e| panic!("{label}: dirty SEI under 2x budget failed: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: dirty supplemental picture data under 2x budget failed: {e}"));
             assert_eq!(reserved, clean_pkt.len() as u64, "{label}");
             match &cleaned {
                 std::borrow::Cow::Owned(v) => {
                     assert_eq!(v.len(), v.capacity(), "{label}: must allocate exact pre-reserved buffer");
                 }
-                std::borrow::Cow::Borrowed(_) => panic!("{label}: dirty SEI must produce owned sanitized buffer"),
+                std::borrow::Cow::Borrowed(_) => panic!("{label}: dirty supplemental picture data must produce owned sanitized buffer"),
             }
             assert_eq!(
                 cleaned.as_ref(),
                 clean_pkt.as_slice(),
-                "{label}: sanitized SEI + slice must match clean playback SEI + slice byte-for-byte"
+                "{label}: sanitized supplemental picture data + slice must match clean playback supplemental picture data + slice byte-for-byte"
             );
             assert!(!cleaned.windows(4).any(|w| w == b"Lavf"), "{label}");
             assert!(!cleaned.windows(11).any(|w| w == b"GPSLatitude"), "{label}");
@@ -15395,7 +15395,7 @@ mod tests {
             .reserve(dirty_annexb.len() as u64, "raw annexb")
             .unwrap();
         let avcc_err =
-            annexb_to_sanitized_avcc_budgeted(dirty_annexb, &mut tight_avcc, "TS H264 SEI").err();
+            annexb_to_sanitized_avcc_budgeted(dirty_annexb, &mut tight_avcc, "TS H264 supplemental picture data").err();
         assert!(
             avcc_err
                 .as_deref()
@@ -15410,13 +15410,13 @@ mod tests {
             .reserve(dirty_annexb.len() as u64, "raw annexb")
             .unwrap();
         let (avcc_out, avcc_res) =
-            annexb_to_sanitized_avcc_budgeted(dirty_annexb, &mut ok_avcc, "TS H264 SEI")
+            annexb_to_sanitized_avcc_budgeted(dirty_annexb, &mut ok_avcc, "TS H264 supplemental picture data")
                 .expect("annexb_to_sanitized_avcc_budgeted succeeds under 2x ceiling");
         assert_eq!(avcc_res, clean_avcc.len() as u64);
         assert_eq!(avcc_out, *clean_avcc);
 
         // 5. End-to-end real H.264 FLV demux under tight vs sufficient shared R16 ceiling.
-        let dir = scratch("sei-budget-flv");
+        let dir = scratch("supplemental-data-budget-flv");
         let avcc_rec =
             crate::media_pipeline::h264::RealH264Encoder::new(64, 64, 25, 800).avcc_record();
         let mut flv = Vec::new();
@@ -15467,7 +15467,7 @@ mod tests {
             flv_err
                 .as_deref()
                 .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
-            "4 MiB H.264 FLV mixed SEI demux must refuse under 5 MiB ceiling, got: {flv_err:?}"
+            "4 MiB H.264 FLV mixed supplemental picture data demux must refuse under 5 MiB ceiling, got: {flv_err:?}"
         );
 
         crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
@@ -15483,7 +15483,7 @@ mod tests {
             "source": flv_path.display().to_string(),
             "output_dir": ok_dir.display().to_string(),
         }))
-        .expect("4 MiB H.264 FLV mixed SEI demux succeeds under 9 MiB ceiling");
+        .expect("4 MiB H.264 FLV mixed supplemental picture data demux succeeds under 9 MiB ceiling");
         assert_eq!(flv_ok["video_packets"], 2);
         let demuxed_frame = std::fs::read(ok_dir.join("video_000001.bin")).unwrap();
         assert_eq!(&demuxed_frame[..5], &[0x17, 0x01, 0x00, 0x00, 0x00]);
