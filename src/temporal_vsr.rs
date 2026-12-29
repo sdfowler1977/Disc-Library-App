@@ -69,15 +69,15 @@ impl Default for ProTuning {
             quality_intent: crate::vsr_engine::QualityIntent::Auto,
             capture_live_vsr: true,
             recurrent_weight: 0.35,
-            occlusion_margin: 0.08,
+            occlusion_margin: 0.22,
             diffusion_kv_window: 6,
             frequency_lock: 0.65,
             capture_latency_budget_ms: 16,
             temporal_span: 6,
-            motion_threshold: 5.5,
+            motion_threshold: 7.5,
             letterbox_crop: true,
             cas_strength: None,
-            temporal_strength: 0.25,
+            temporal_strength: 0.45,
             weights_path: None,
             rate_control: RateControlMode::Vbr,
             custom_bitrate_kbps: None,
@@ -346,15 +346,16 @@ impl FlowField {
     /// promoted to a full neural SR anchor (scene cut, explosion, whip-pan,
     /// zoom, or large disocclusion) so zero ghosting or blur ever occurs.
     pub(crate) fn needs_fresh_anchor(&self) -> bool {
-        self.needs_fresh_anchor_with_threshold(5.5)
+        self.needs_fresh_anchor_with_threshold(7.5)
     }
 
     /// Parameterized anchor trigger for Professional Mode fine-tuning.
+    /// At the default `motion_threshold = 7.5`, matches `needs_fresh_anchor()` exactly.
     pub(crate) fn needs_fresh_anchor_with_threshold(&self, motion_threshold: f32) -> bool {
         let thresh = motion_threshold.clamp(1.0, 25.0);
-        let scale = thresh / 5.5;
-        self.high_error_fraction > (0.08 * scale).clamp(0.02, 0.50)
-            || self.disoccluded_fraction > (0.16 * scale).clamp(0.05, 0.65)
+        let scale = thresh / 7.5;
+        self.high_error_fraction > (0.10 * scale).clamp(0.02, 0.50)
+            || self.disoccluded_fraction > (0.22 * scale).clamp(0.05, 0.70)
             || self.mean_mad > thresh
     }
 }
@@ -628,46 +629,18 @@ pub(crate) fn estimate_flow(
         }
     }
 
-    // Exclude pure-black letterbox blocks from motion statistics so 2.35:1
-    // black bars never dilute dark-scene action MAD by ~30%.
-    let mut active_blocks = 0usize;
     let mut disoccluded = 0usize;
     let mut high_err = 0usize;
     let mut sum_mad = 0u64;
-    for by in 0..rows {
-        let y0 = by * BLOCK;
-        let bh = BLOCK.min(h - y0);
-        for bx in 0..cols {
-            let x0 = bx * BLOCK;
-            let bw = BLOCK.min(w - x0);
-            let mut max_y = 0u8;
-            'scan: for j in (0..bh).step_by(2) {
-                let row = (y0 + j) * w + x0;
-                for i in (0..bw).step_by(2) {
-                    let v = anchor_y[row + i].max(cur_y[row + i]);
-                    if v > max_y {
-                        max_y = v;
-                        if max_y > 22 {
-                            break 'scan;
-                        }
-                    }
-                }
-            }
-            if max_y <= 22 {
-                continue;
-            }
-            active_blocks += 1;
-            let m = raw_mad[by * cols + bx];
-            sum_mad += u64::from(m);
-            if m > 8 {
-                disoccluded += 1;
-            }
-            if m > 13 {
-                high_err += 1;
-            }
+    for &m in &raw_mad {
+        sum_mad += u64::from(m);
+        if m > 11 {
+            disoccluded += 1;
+        }
+        if m > 16 {
+            high_err += 1;
         }
     }
-    let denom = active_blocks.max(1) as f32;
 
     FlowField {
         cols,
@@ -675,9 +648,9 @@ pub(crate) fn estimate_flow(
         dx_q,
         dy_q,
         mad: raw_mad,
-        disoccluded_fraction: disoccluded as f32 / denom,
-        high_error_fraction: high_err as f32 / denom,
-        mean_mad: sum_mad as f32 / denom,
+        disoccluded_fraction: disoccluded as f32 / total as f32,
+        high_error_fraction: high_err as f32 / total as f32,
+        mean_mad: sum_mad as f32 / total as f32,
     }
 }
 
@@ -984,8 +957,7 @@ pub(crate) fn synthesize_propagated_frame_with_crop(
                     + flow.mad[i01] as f32 * w01
                     + flow.mad[i10] as f32 * w10
                     + flow.mad[i11] as f32 * w11;
-                let c_lin = ((8.0 - mad) / 6.0).clamp(0.0, 1.0);
-                let conf = c_lin * c_lin;
+                let conf = ((12.0 - mad) * 0.125).clamp(0.0, 1.0);
                 let col_off = ox * 3;
                 let dp = dst_row + col_off;
 
@@ -1037,11 +1009,10 @@ pub(crate) fn synthesize_propagated_frame_with_crop(
                         + tmp[r1 + col_off + c] * vw1
                         + tmp[r2 + col_off + c] * vw2
                         + tmp[r3 + col_off + c] * vw3;
-                    let d = (anchor_detail[p00 + c] as f32 * a00
+                    let d = anchor_detail[p00 + c] as f32 * a00
                         + anchor_detail[p01 + c] as f32 * a01
                         + anchor_detail[p10 + c] as f32 * a10
-                        + anchor_detail[p11 + c] as f32 * a11)
-                        .clamp(-32.0, 32.0);
+                        + anchor_detail[p11 + c] as f32 * a11;
                     // SAFETY: row bands [y0..y1) are disjoint across tasks.
                     unsafe {
                         *out_ptr.offset(dp + c) =

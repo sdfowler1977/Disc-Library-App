@@ -75,11 +75,11 @@ impl PgsAssembler {
 
 /// One decoded PGS palette entry (Y, Cr, Cb, Alpha).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PgsColor {
-    pub y: u8,
-    pub cr: u8,
-    pub cb: u8,
-    pub alpha: u8,
+struct PgsColor {
+    y: u8,
+    cr: u8,
+    cb: u8,
+    alpha: u8,
 }
 
 #[derive(Debug, Clone, Default)]

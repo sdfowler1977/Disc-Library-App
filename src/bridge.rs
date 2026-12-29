@@ -1530,16 +1530,6 @@ impl Studio {
         }
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
-        // A recording that is already running picks up the marker settings the
-        // operator just changed, so a persisted choice takes effect without
-        // stopping the recording.
-        if let Some(session) = crate::live_chapter_markers::current() {
-            if let Ok(mut held) = session.lock() {
-                held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
-                    &limits,
-                ));
-            }
-        }
         st.limits = limits;
         st.sync_replay_budget();
         Ok(())
@@ -2287,32 +2277,6 @@ impl Studio {
                 Err(err)
             }
         }
-    }
-
-    /// Drop a chapter marker on the recording running in this process.
-    fn add_chapter_marker(
-        &self,
-        label: Option<&str>,
-        source: crate::live_chapter_markers::MarkerSource,
-    ) -> R<V> {
-        let mut input = serde_json::Map::new();
-        input.insert("action".into(), json!("add_marker"));
-        input.insert("source".into(), json!(source.as_str()));
-        if let Some(label) = label.filter(|label| !label.trim().is_empty()) {
-            input.insert("label".into(), json!(label));
-        }
-        crate::engine_cli::operation(
-            crate::live_chapter_markers::OPERATION,
-            &V::Object(input).to_string(),
-        )
-    }
-
-    /// Split the recording running in this process at the current position.
-    fn split_recording(&self) -> R<V> {
-        crate::engine_cli::operation(
-            crate::live_chapter_markers::OPERATION,
-            &json!({"action": "split_now"}).to_string(),
-        )
     }
 
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
@@ -3321,13 +3285,6 @@ impl Studio {
                 }
             }
             Operation::ToggleStreaming => self.stream_toggle(context["endpoint"].as_str()),
-            Operation::AddChapterMarker { label } => {
-                self.add_chapter_marker(
-                    Some(label.as_str()),
-                    crate::live_chapter_markers::MarkerSource::Hotkey,
-                )
-            }
-            Operation::SplitRecording => self.split_recording(),
         }
     }
 
@@ -3527,7 +3484,7 @@ impl Studio {
                 .limits
                 .get_text("hotkeys.focus_behavior")
                 .unwrap_or_else(|_| "never_disable".to_owned());
-            let mut builtin: Vec<(&str, String)> = [
+            let builtin = [
                 ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
                 ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
                 ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
@@ -3538,18 +3495,7 @@ impl Studio {
                 ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
                 ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
                 ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
-            ]
-            .to_vec();
-            // The two live recording operations bind the settings the marker
-            // module names, so the stroke a user edits and the operation the
-            // stroke runs cannot drift apart.
-            builtin.extend(
-                crate::live_chapter_markers::HOTKEY_SETTING_KEYS
-                    .iter()
-                    .map(|(operation, key)| {
-                        (*operation, st.limits.get_text(key).unwrap_or_default())
-                    }),
-            );
+            ];
             (
                 enabled,
                 focus_policy,
@@ -3605,11 +3551,6 @@ impl Studio {
                                     self.scene_switch(&next.to_string())?
                                 }
                                 "mute_master" => self.audio_mute(1, None)?,
-                                "add_chapter_marker" => self.add_chapter_marker(
-                                    None,
-                                    crate::live_chapter_markers::MarkerSource::Hotkey,
-                                )?,
-                                "split_recording" => self.split_recording()?,
                                 _ => continue,
                             };
                             return Ok(json!({
@@ -4421,148 +4362,6 @@ impl ActionExecutor for Studio {
     }
 }
 
-impl crate::streaming_backend::LiveStudioBridge for Studio {
-    fn latest_program_frame(&self) -> Option<crate::screen_capture::frame::Frame> {
-        let ctrl = {
-            let st = self.lock();
-            st.control.clone()
-        };
-        let frame = ctrl
-            .lock()
-            .ok()
-            .and_then(|guard| guard.latest_program_frame.clone());
-        frame
-    }
-
-    fn live_audio_feed(&self) -> Option<crate::streaming_backend::LiveStudioAudioFeed> {
-        let st = self.lock();
-        Some(crate::streaming_backend::LiveStudioAudioFeed {
-            control: st.control.clone(),
-            replay: st.replay.clone(),
-        })
-    }
-
-    fn record_vcam_publish(&self, status: String) {
-        let ctrl = {
-            let st = self.lock();
-            st.control.clone()
-        };
-        if let Ok(mut guard) = ctrl.lock() {
-            guard.virtual_camera_frames = guard.virtual_camera_frames.saturating_add(1);
-            guard.virtual_camera_status = status;
-        };
-    }
-
-    fn dispatch_hotkey_live(
-        &self,
-        action: crate::streaming_outputs::HotkeyAction,
-        phase: crate::streaming_outputs::DispatchPhase,
-    ) -> R<Option<(String, V)>> {
-        use crate::streaming_outputs::{DispatchPhase, HotkeyAction};
-        match action {
-            HotkeyAction::ToggleRecord => {
-                let active = self.lock().capture.is_some();
-                if active {
-                    let res = self.capture_stop()?;
-                    Ok(Some(("Live studio recording stopped".into(), res)))
-                } else {
-                    let res = self.capture_start(None, None)?;
-                    Ok(Some(("Live studio recording started".into(), res)))
-                }
-            }
-            HotkeyAction::ToggleStream => {
-                let (streaming, has_endpoint) = {
-                    let st = self.lock();
-                    let ep = st
-                        .limits
-                        .get_text("stream.endpoint")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            st.limits
-                                .get_text("stream.server_url")
-                                .ok()
-                                .filter(|s| !s.trim().is_empty())
-                        });
-                    (st.stream.is_some(), ep.is_some())
-                };
-                if streaming {
-                    let res = self.stream_stop()?;
-                    Ok(Some(("Live studio stream stopped".into(), res)))
-                } else if has_endpoint {
-                    let res = self.stream_start(None)?;
-                    Ok(Some(("Live studio stream started".into(), res)))
-                } else {
-                    Ok(None)
-                }
-            }
-            HotkeyAction::ToggleScene => {
-                let next_scene = {
-                    let st = self.lock();
-                    if st.scenes.scenes.is_empty() {
-                        None
-                    } else {
-                        let next_idx = (st.scenes.active + 1) % st.scenes.scenes.len();
-                        Some(st.scenes.scenes[next_idx].name.clone())
-                    }
-                };
-                match next_scene {
-                    Some(name) => {
-                        let res = self.scene_switch(&name)?;
-                        Ok(Some((format!("Live studio switched scene to {name}"), res)))
-                    }
-                    None => Ok(None),
-                }
-            }
-            HotkeyAction::ToggleSource => {
-                let muted = self.lock().audio.get(&1).is_some_and(|t| t.muted);
-                let res = self.audio_mute(1, Some(!muted))?;
-                Ok(Some((
-                    if !muted {
-                        "Live studio audio track 1 muted".into()
-                    } else {
-                        "Live studio audio track 1 unmuted".into()
-                    },
-                    res,
-                )))
-            }
-            HotkeyAction::ToggleReplay => {
-                let has_packets = self.live_runtime_state().retained_packets > 0;
-                if has_packets {
-                    let res = self.replay_save(30, None, None, None, None, None)?;
-                    Ok(Some(("Live studio replay clip saved".into(), res)))
-                } else {
-                    Ok(None)
-                }
-            }
-            HotkeyAction::PushToTalk => {
-                let muted = phase != DispatchPhase::Pressed;
-                let res = self.audio_mute(1, Some(muted))?;
-                Ok(Some((
-                    if muted {
-                        "Live studio push-to-talk released".into()
-                    } else {
-                        "Live studio push-to-talk engaged".into()
-                    },
-                    res,
-                )))
-            }
-            HotkeyAction::PushToMute => {
-                let muted = phase == DispatchPhase::Pressed;
-                let res = self.audio_mute(1, Some(muted))?;
-                Ok(Some((
-                    if muted {
-                        "Live studio push-to-mute engaged".into()
-                    } else {
-                        "Live studio push-to-mute released".into()
-                    },
-                    res,
-                )))
-            }
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct State {
     pub key: String,
@@ -4768,39 +4567,6 @@ impl State {
     pub(crate) fn studio_export_bundle(&self) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.export()
-    }
-    /// Drop a chapter marker on the recording running in this process.
-    pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
-        self.shared.studio.refresh_settings()?;
-        self.shared
-            .studio
-            .add_chapter_marker(label, crate::live_chapter_markers::MarkerSource::Button)
-    }
-    /// Split the recording running in this process at the current position.
-    pub(crate) fn studio_split_recording(&self) -> R<V> {
-        self.shared.studio.refresh_settings()?;
-        self.shared.studio.split_recording()
-    }
-    /// The markers the recording running in this process carries, so the
-    /// Controls dock can show the count while it runs.
-    pub(crate) fn studio_chapter_marker_count(&self) -> usize {
-        let Some(session) = crate::live_chapter_markers::current() else {
-            return 0;
-        };
-        let Ok(held) = session.lock() else {
-            return 0;
-        };
-        held.status()["marker_count"].as_u64().unwrap_or(0) as usize
-    }
-    /// Whether the recording running in this process is paused.
-    pub(crate) fn studio_recording_paused(&self) -> bool {
-        let Some(session) = crate::live_chapter_markers::current() else {
-            return false;
-        };
-        let Ok(held) = session.lock() else {
-            return false;
-        };
-        held.is_paused()
     }
     pub(crate) fn studio_action(&self, name: String, input: V, result: mpsc::Sender<R<V>>) {
         let shared = self.shared.clone();
@@ -5360,255 +5126,6 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
-            } else if name == "restore_presets" {
-                let containers = crate::restore_presets::containers();
-                let recipe_schema = json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "block": {"type": "integer", "minimum": 0, "maximum": 3},
-                        "denoise_luma": {"type": "number", "minimum": 0.0, "maximum": 3.0},
-                        "denoise_chroma": {"type": "number", "minimum": 0.0, "maximum": 3.0},
-                        "denoise_temporal": {"type": "number", "minimum": 0.0, "maximum": 3.0},
-                        "deband": {"type": "number", "minimum": 0.0, "maximum": 0.02},
-                        "sharpen": {"type": "number", "minimum": 0.0, "maximum": 0.5},
-                        "grain_preserved": {"type": "boolean"},
-                        "resampler": {
-                            "type": "string",
-                            "enum": ["cubic", "bicubic", "lanczos3"]
-                        },
-                        "field_policy": {
-                            "type": "string",
-                            "enum": ["progressive", "adaptive", "weave", "bob"]
-                        }
-                    }
-                });
-                let tags_schema = json!({
-                    "type": "array",
-                    "maxItems": crate::restore_presets::MAX_TAGS,
-                    "items": {"type": "string", "minLength": 1, "maxLength": 32}
-                });
-                let bound_pair = json!({
-                    "type": "array",
-                    "items": {"type": "number"},
-                    "minItems": 2,
-                    "maxItems": 2
-                });
-                let bounds_schema = json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "block": bound_pair,
-                        "denoise_luma": bound_pair,
-                        "denoise_chroma": bound_pair,
-                        "denoise_temporal": bound_pair,
-                        "deband": bound_pair,
-                        "sharpen": bound_pair
-                    }
-                });
-                let preset_item_schema = json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                        },
-                        "label": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": crate::restore_presets::MAX_LABEL_LEN
-                        },
-                        "description": {
-                            "type": "string",
-                            "minLength": 0,
-                            "maxLength": crate::restore_presets::MAX_DESCRIPTION_LEN
-                        },
-                        "class": {
-                            "type": "string",
-                            "enum": ["dvd", "hd", "uhd", "tape", "film", "animation"],
-                            "minLength": 1,
-                            "maxLength": 32
-                        },
-                        "source_height": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
-                        },
-                        "default_height": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
-                        },
-                        "max_height": {
-                            "type": "integer",
-                            "minimum": crate::restore_presets::MIN_DIM,
-                            "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
-                        },
-                        "recipe": recipe_schema,
-                        "tags": tags_schema,
-                        "based_on": {
-                            "type": "string",
-                            "minLength": 1,
-                            "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                        },
-                        "custom": {"type": "boolean"},
-                        "bounds": bounds_schema
-                    }
-                });
-                let preset_data_schema = json!({
-                    "type": ["object", "array"],
-                    "oneOf": [
-                        preset_item_schema,
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": crate::restore_presets::MAX_IMPORT_PRESETS,
-                            "items": preset_item_schema
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["presets"],
-                            "properties": {
-                                "kind": {
-                                    "type": "string",
-                                    "enum": ["restore_presets_collection"]
-                                },
-                                "presets": {
-                                    "type": "array",
-                                    "minItems": 1,
-                                    "maxItems": crate::restore_presets::MAX_IMPORT_PRESETS,
-                                    "items": preset_item_schema
-                                }
-                            }
-                        }
-                    ]
-                });
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {
-                        "type": ["object", "string"],
-                        "maxLength": crate::restore_presets::MAX_INPUT_LEN
-                    },
-                    "action": {
-                        "type": "string",
-                        "enum": crate::restore_presets::ACTIONS,
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_ACTION_LEN
-                    },
-                    "id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                    },
-                    "preset": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                    },
-                    "new_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                    },
-                    "based_on": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                    },
-                    "label": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_LABEL_LEN
-                    },
-                    "description": {
-                        "type": "string",
-                        "minLength": 0,
-                        "maxLength": crate::restore_presets::MAX_DESCRIPTION_LEN
-                    },
-                    "class": {
-                        "type": "string",
-                        "enum": ["dvd", "hd", "uhd", "tape", "film", "animation"],
-                        "minLength": 1,
-                        "maxLength": 32
-                    },
-                    "source_height": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
-                    },
-                    "default_height": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
-                    },
-                    "max_height": {
-                        "type": "integer",
-                        "minimum": crate::restore_presets::MIN_DIM,
-                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
-                    },
-                    "recipe": recipe_schema,
-                    "tags": tags_schema,
-                    "overwrite": {"type": "boolean"},
-                    "preset_data": preset_data_schema,
-                    "source": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PATH_LEN
-                    },
-                    "output": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PATH_LEN
-                    },
-                    "target_height": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
-                    },
-                    "container": {
-                        "type": "string",
-                        "enum": containers,
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_CONTAINER_LEN
-                    },
-                    "default_preset": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": crate::restore_presets::MAX_PRESET_ID_LEN
-                    },
-                    "ai_refine": {"type": "boolean"},
-                    "width": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": crate::restore_presets::MAX_DIM
-                    },
-                    "height": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": crate::restore_presets::MAX_SOURCE_HEIGHT
-                    },
-                    "target": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": crate::restore_presets::MAX_TARGET_HEIGHT
-                    },
-                    "ask": {"type": "boolean"},
-                    "field_order": {
-                        "type": "string",
-                        "enum": ["auto", "progressive", "tff", "bff"],
-                        "minLength": 1,
-                        "maxLength": 16
-                    },
-                    "frame_index": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 10000000
-                    }
-                });
             } else if name == "layout_scaling" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -5698,7 +5215,7 @@ impl Desktop {
                 });
             } else if matches!(
                 name,
-                "vhs_calibration" | "vhs_restore" | "legacy_intake"
+                "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
             ) {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
@@ -5711,256 +5228,6 @@ impl Desktop {
                         "type": "string",
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
-                });
-            } else if name == "captions" {
-                // The captions tool is strict on the wire: the shipped DZV3
-                // widget injects its typed field properties into this schema
-                // and the engine refuses fields and actions it does not
-                // declare.
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
-            } else if name == "streaming_outputs" {
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                let mut props = serde_json::Map::new();
-                props.insert("input".into(), json!({"type": ["object", "string"]}));
-                props.insert(
-                    "action".into(),
-                    json!({"type": "string", "enum": crate::streaming_outputs::ACTIONS}),
-                );
-                for (field_name, schema) in [
-                    ("id", json!({"type": "string", "minLength": 1})),
-                    ("name", json!({"type": "string", "minLength": 1})),
-                    ("url", json!({"type": "string", "minLength": 1})),
-                    ("enabled", json!({"type": "boolean"})),
-                    (
-                        "bitrate_kbps",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_BITRATE_KBPS}),
-                    ),
-                    (
-                        "width",
-                        json!({"type": "integer", "minimum": 2, "maximum": crate::streaming_outputs::MAX_DIMENSION}),
-                    ),
-                    (
-                        "height",
-                        json!({"type": "integer", "minimum": 2, "maximum": crate::streaming_outputs::MAX_DIMENSION}),
-                    ),
-                    (
-                        "frame_rate",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FRAME_RATE}),
-                    ),
-                    (
-                        "codec",
-                        json!({"type": "string", "enum": ["h264", "hevc", "av1"]}),
-                    ),
-                    (
-                        "keyframe_interval_seconds",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_KEYFRAME_INTERVAL_SECONDS}),
-                    ),
-                    (
-                        "audio_tracks",
-                        json!({"type": "integer", "minimum": 0, "maximum": crate::streaming_outputs::MAX_AUDIO_TRACKS}),
-                    ),
-                    (
-                        "frames",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
-                    ),
-                    ("rung", json!({"type": "integer", "minimum": 0})),
-                    ("rtt_ms", json!({"type": "integer", "minimum": 0})),
-                    (
-                        "packet_loss_percent",
-                        json!({"type": "number", "minimum": 0.0, "maximum": 100.0}),
-                    ),
-                    (
-                        "send_buffer_percent",
-                        json!({"type": "number", "minimum": 0.0, "maximum": 100.0}),
-                    ),
-                    ("now_ms", json!({"type": "integer", "minimum": 0})),
-                    ("pattern", json!({"type": "string", "minLength": 1})),
-                    ("remove", json!({"type": "boolean"})),
-                    ("render", json!({"type": "boolean"})),
-                    (
-                        "ext",
-                        json!({"type": "string", "enum": crate::streaming_outputs::RECORDING_EXTENSIONS}),
-                    ),
-                    (
-                        "buffer_frames",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_BUFFER_FRAMES}),
-                    ),
-                    ("publish", json!({"type": "boolean"})),
-                    ("chord", json!({"type": "string", "minLength": 1})),
-                    (
-                        "binding",
-                        json!({"type": "string", "enum": ["toggle-scene", "toggle-source", "toggle-replay", "toggle-stream", "toggle-record", "push-to-talk", "push-to-mute"]}),
-                    ),
-                    ("trigger", json!({"type": "boolean"})),
-                    ("focused", json!({"type": "boolean"})),
-                    ("pressed", json!({"type": "boolean"})),
-                ] {
-                    props.insert(field_name.into(), schema);
-                }
-                for empty_ok in ["date", "time", "scene_name", "profile", "title"] {
-                    props.insert(empty_ok.into(), json!({"type": "string", "minLength": 0}));
-                }
-                props.insert(
-                    "stream_key".into(),
-                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
-                );
-                props.insert(
-                    "protocol".into(),
-                    json!({"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]}),
-                );
-                props.insert(
-                    "direction".into(),
-                    json!({"type": "string", "enum": ["up", "down"]}),
-                );
-                props.insert(
-                    "outcome".into(),
-                    json!({"type": "string", "enum": ["success", "failure"]}),
-                );
-                props.insert(
-                    "preferred_format".into(),
-                    json!({"type": "string", "enum": ["rgba", "nv12", "i420"]}),
-                );
-                props.insert(
-                    "focus".into(),
-                    json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
-                );
-                props.insert(
-                    "targets".into(),
-                    json!({
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": ["string", "object"],
-                            "additionalProperties": false,
-                            "properties": {"id": {"type": "string", "minLength": 1}}
-                        }
-                    }),
-                );
-                props.insert(
-                    "supported_formats".into(),
-                    json!({
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": ["string", "object"],
-                            "additionalProperties": false,
-                            "properties": {"format": {"type": "string", "enum": ["rgba", "nv12", "i420"]}}
-                        }
-                    }),
-                );
-                entry["inputSchema"]["properties"] = V::Object(props);
-            } else if name == "disc_mastering" {
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"] =
-                    crate::disc_mastering::mcp_input_properties();
-            } else if name == crate::live_chapter_markers::OPERATION {
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": [
-                        "add_marker", "list_markers", "rename_marker", "remove_marker",
-                        "split_now", "pause", "resume", "status", "embed_chapters", "recover"
-                    ]},
-                    "label": {"type": "string"},
-                    "id": {"type": "integer", "minimum": 0},
-                    "metadata": {"type": "object"},
-                    "source": {"type": "string"},
-                    "output": {"type": "string"},
-                    "directory": {"type": "string"},
-                    "markers": {"type": "array", "items": {"type": "object"}},
-                    "journal": {"type": "string"},
-                    "finalize": {"type": "boolean"}
-                });
-            } else if name == "audio_loudness" {
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["required"] = json!(["source", "output"]);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "source": {"type": "string", "minLength": 1},
-                    "output": {"type": "string", "minLength": 1},
-                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
-                    "track": {"type": "integer", "minimum": 0},
-                    "downmix": {"type": "boolean"},
-                    "target_lufs": {"type": "number", "minimum": -70.0, "maximum": 0.0},
-                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
-                    "dialogue": {"type": "boolean"},
-                    "limit": {"type": "boolean"},
-                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
-                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
-                    "lookahead_ms": {"type": "number", "minimum": 0.0, "maximum": 250.0},
-                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
-                });
-            } else if name == "audio_mastering" {
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["required"] = json!(["source", "output"]);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "source": {"type": "string", "minLength": 1},
-                    "output": {"type": "string", "minLength": 1},
-                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
-                    "track": {"type": "integer", "minimum": 0},
-                    "downmix": {"type": "boolean"},
-                    "target_lufs": {"type": "number", "minimum": -70.0, "maximum": 0.0},
-                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
-                    "limit": {"type": "boolean"},
-                    "cleanup": {"type": "boolean"},
-                    "arrangement": {"type": "string", "enum": ["source", "mono", "stereo", "surround_five", "surround_seven"]},
-                    "low_frequency": {"type": "string", "enum": ["drop", "to_surround", "to_front"]},
-                    "rumble_cutoff_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0},
-                    "hum_frequency_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 500.0},
-                    "presence_frequency_hz": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 20000.0},
-                    "presence_gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
-                    "click_threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                    "gate_threshold": {"type": "number", "minimum": 0.0, "maximum": 1.0},
-                    "gate_ratio": {"type": "number", "minimum": 1.0, "maximum": 100.0},
-                    "gate_attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
-                    "gate_release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
-                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
-                });
-            } else if name == "audio_route" {
-                entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["required"] = json!(["sources", "output"]);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "sources": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "source": {"type": "string", "minLength": 1},
-                                "track": {"type": "integer", "minimum": 0},
-                                "bus": {"type": "integer", "minimum": 0},
-                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
-                                "pan": {"type": "number", "minimum": -1.0, "maximum": 1.0},
-                                "mute": {"type": "boolean"}
-                            },
-                            "required": ["source"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "buses": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "name": {"type": "string", "minLength": 1},
-                                "channels": {"type": "integer", "minimum": 1, "maximum": 8},
-                                "destination": {"type": "string", "enum": ["output", "monitor"]},
-                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
-                                "mute": {"type": "boolean"}
-                            },
-                            "additionalProperties": false
-                        }
-                    },
-                    "output": {"type": "string", "minLength": 1},
-                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
-                    "stem_format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
-                    "track": {"type": "integer", "minimum": 0},
-                    "downmix": {"type": "boolean"},
-                    "stems_dir": {"type": "string", "minLength": 1},
-                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -6125,15 +5392,8 @@ impl App for Desktop {
                     | "restore_presets"
                     | "recording_pause"
                     | "video_filters"
-                    | "captions"
-                    | "streaming_outputs"
-                    | "live_chapter_markers"
                     | "scene_collections"
-                    | "disc_mastering"
                     | "whep_studio"
-                    | "audio_loudness"
-                    | "audio_mastering"
-                    | "audio_route"
             ) {
                 if let Some(obj) = x.as_object() {
                     if obj.contains_key("input") && obj.len() != 1 {
@@ -6151,9 +5411,6 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "video_filters"
-                            | "captions"
-                            | "restore_presets"
-                            | "live_chapter_markers"
                             | "scene_collections"
                             | "whep_studio"
                     ) =>
@@ -6207,16 +5464,6 @@ impl App for Desktop {
                 *self.changed.lock().unwrap() = Some(refreshed_cfg);
                 return Ok(result);
             }
-            if k == "streaming_outputs" {
-                self.studio.refresh_settings()?;
-                let parsed = crate::engine_cli::operation_input(k, &input, false)?;
-                let result = crate::engine_cli::streaming_outputs_operation_with_studio(
-                    &parsed,
-                    Some(&self.studio),
-                )?;
-                self.studio.refresh_settings()?;
-                return Ok(result);
-            }
             if k == "scene_collections" {
                 self.studio.refresh_settings()?;
                 let result = crate::engine_cli::operation(k, &input)?;
@@ -6247,11 +5494,6 @@ impl App for Desktop {
                         self.studio.clear_replay_mode_override();
                     }
                 }
-                self.studio.refresh_settings()?;
-            }
-            if k == "restore_presets"
-                && out.get("default_preset_reset").and_then(V::as_bool) == Some(true)
-            {
                 self.studio.refresh_settings()?;
             }
             return Ok(out);
@@ -6412,13 +5654,6 @@ impl App for Desktop {
                         format!("studio.json: {key}: {clean}")
                     })?;
                 }
-                let rendered_value = if desc.key == "streaming_outputs" {
-                    val.as_text()
-                        .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
-                        .unwrap_or_else(|| val.to_json())
-                } else {
-                    val.to_json()
-                };
                 Ok(json!({
                     "key": desc.key,
                     "label": desc.label,
@@ -6426,7 +5661,7 @@ impl App for Desktop {
                     "mode": reg.mode().key(),
                     "origin": format!("{origin:?}"),
                     "default": desc.default.to_json(),
-                    "value": rendered_value,
+                    "value": val.to_json(),
                 }))
             }
             "settings_set" => {
@@ -6568,11 +5803,6 @@ impl App for Desktop {
                     .then(|| applied.as_text())
                     .flatten();
                 crate::engine_cli::save_runtime_settings_and_encode_device(&reg, encode_device)?;
-                if key == "streaming_outputs" {
-                    if let Some(raw) = applied.as_text() {
-                        crate::engine_cli::prune_streaming_outputs_secrets_for_text(raw)?;
-                    }
-                }
                 if let Some(device) = encode_device {
                     let mut guard = self.cfg.lock().unwrap();
                     if let Some(cfg) = guard.as_mut() {
@@ -6599,17 +5829,9 @@ impl App for Desktop {
                 }
                 let refreshed = crate::engine_cli::runtime_settings()?;
                 let (applied, origin) = refreshed.get_with_origin(key).map_err(|e| e.to_string())?;
-                let rendered_value = if key == "streaming_outputs" {
-                    applied
-                        .as_text()
-                        .map(|text| V::String(crate::streaming_outputs::sanitize_state_text(text)))
-                        .unwrap_or_else(|| applied.to_json())
-                } else {
-                    applied.to_json()
-                };
                 Ok(json!({
                     "key": key,
-                    "value": rendered_value,
+                    "value": applied.to_json(),
                     "origin": format!("{origin:?}"),
                     "mode": refreshed.mode().key(),
                 }))
@@ -8195,49 +7417,5 @@ audio_mute track=1 mute=false
         );
 
         let _ = studio.capture_stop();
-    }
-
-    #[test]
-    fn builtin_chapter_marker_hotkey_attributes_hotkey_source() {
-        let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("builtin-chapter-hotkey-source");
-        crate::engine_cli::settings_command(&[
-            "--settings-set".to_owned(),
-            "recording.chapter_marker_hotkey=Ctrl+Alt+M".to_owned(),
-        ])
-        .unwrap();
-        let studio = Studio::default();
-        studio.refresh_settings().unwrap();
-        let dummy_rec = data.path.join("builtin-hk.mp4");
-        let session = crate::live_chapter_markers::LiveMarkerSession::start(
-            dummy_rec,
-            crate::live_chapter_markers::LiveSettings::default(),
-        )
-        .unwrap();
-        let journal_path = session.lock().unwrap().journal().unwrap().path().to_path_buf();
-        crate::live_chapter_markers::register(session);
-
-        let stroke = crate::hotkey_macros::KeyStroke::parse("Ctrl+Alt+M").unwrap();
-        let key_event = crate::hotkey_macros::KeyEvent {
-            pressed: true,
-            stroke,
-        };
-        let res = studio
-            .dispatch_key_event(&key_event, &json!({"focused": true}))
-            .unwrap();
-        crate::live_chapter_markers::clear();
-
-        assert_eq!(res["matched"], json!(true), "{res}");
-        assert_eq!(res["builtin_action"], json!("add_chapter_marker"), "{res}");
-        assert_eq!(
-            res["results"][0]["marker"]["source"],
-            json!("hotkey"),
-            "builtin chapter marker hotkey must attribute source=hotkey: {res}"
-        );
-        let journal_text = fs::read_to_string(&journal_path).unwrap();
-        assert!(
-            journal_text.contains("\"source\":\"hotkey\""),
-            "journal must record source=hotkey: {journal_text}"
-        );
     }
 }

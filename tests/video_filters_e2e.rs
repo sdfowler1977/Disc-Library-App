@@ -779,15 +779,12 @@ fn strict_cli_validation_refuses_unknown_fields_effects_and_ranges() {
     // and the run only fails once it reaches the source file. The refusal
     // must be the file error, never a field error.
     let output = work.path("accepted.mp4");
-    let expected_not_found = fs::File::open(work.path("missing.mp4"))
-        .expect_err("missing source must fail to open")
-        .to_string();
     work.run_cli_refusal(
         &[
             "--video-filters",
             &json!({"source": source, "output": output.to_string_lossy(), "effect": "sharpen", "amount": 0.4}).to_string(),
         ],
-        &expected_not_found,
+        "No such file or directory",
         &output,
     );
 }

@@ -52,7 +52,7 @@ pub const PRO_STUDIO_WORKSPACE_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.pro-studio-workspace.dzv3");
 
 /// Live GUI action commands bound by the Professional Mode studio workspace widget.
-pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
+pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 10] = [
     "capmode:basic",
     "capmode:professional",
     "pro:transition_exec",
@@ -63,8 +63,6 @@ pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
     "pro:replay_toggle",
     "pro:vcam_toggle",
     "pro:export",
-    "pro:chapter_marker",
-    "pro:split_recording",
 ];
 
 /// Studio Settings surface widget identity.

@@ -4,9 +4,6 @@
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
-#[path = "../src/disc_filesystem.rs"]
-mod disc_filesystem;
-
 use serde_json::{json, Value};
 use settings_registry::{
     built_in_descriptors, cli_dispatch, discover_compute_devices, is_valid_compute_device_id,
@@ -1178,77 +1175,4 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     }
     // State remained intact ("yolo") after all rejected attempts.
     assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
-}
-
-#[test]
-fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict() {
-    // Loading studio.json when a previously saved custom default preset no
-    // longer exists in restore-presets.json must not brick registry load,
-    // audit, or unrelated settings writes.
-    let stale_doc = json!({
-        "mode": "professional",
-        "overrides": {
-            "restore_presets.default_preset": "removed-custom-preset",
-            "memory_budget.mode": "yolo",
-        }
-    })
-    .to_string();
-    let mut loaded = SettingsRegistry::from_json(&stale_doc)
-        .expect("persisted syntactically valid custom preset slug must load");
-    assert_eq!(
-        loaded.get_text("restore_presets.default_preset").unwrap(),
-        "removed-custom-preset"
-    );
-    assert_eq!(loaded.get_text("memory_budget.mode").unwrap(), "yolo");
-    assert!(
-        loaded.audit().is_empty(),
-        "persisted custom preset slug must not trigger audit failure: {:?}",
-        loaded.audit()
-    );
-
-    // Unrelated writes and repairing default_preset back to a built-in both succeed.
-    loaded
-        .set_user("memory_budget.mode", SettingValue::Text("performance".into()))
-        .expect("unrelated setting write must succeed");
-    assert_eq!(
-        loaded.get_text("memory_budget.mode").unwrap(),
-        "performance"
-    );
-    loaded
-        .set_user(
-            "restore_presets.default_preset",
-            SettingValue::Text("dvd-480-to-1080".into()),
-        )
-        .expect("repairing default_preset to a built-in must succeed");
-    assert_eq!(
-        loaded.get_text("restore_presets.default_preset").unwrap(),
-        "dvd-480-to-1080"
-    );
-
-    // Writing a nonexistent preset id remains strictly refused.
-    let write_err = loaded
-        .set_user(
-            "restore_presets.default_preset",
-            SettingValue::Text("removed-custom-preset".into()),
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        write_err.contains("use one of:"),
-        "write of nonexistent preset must be refused with choices: {write_err:?}"
-    );
-
-    // Malformed / non-slug values remain refused even on load.
-    for bad_persisted in [
-        json!({"overrides": {"restore_presets.default_preset": ""}}),
-        json!({"overrides": {"restore_presets.default_preset": "../evil"}}),
-        json!({"overrides": {"restore_presets.default_preset": "UPPER_BAD"}}),
-        json!({"overrides": {"restore_presets.default_preset": "a".repeat(65)}}),
-        json!({"overrides": {"restore_presets.default_preset": 42}}),
-    ] {
-        assert!(
-            SettingsRegistry::from_json(&bad_persisted.to_string()).is_err(),
-            "malformed restore_presets.default_preset must fail load: {bad_persisted}"
-        );
-    }
 }

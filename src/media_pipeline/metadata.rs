@@ -277,7 +277,7 @@ pub fn verify_clean_metadata(bytes: &[u8]) -> Result<(), String> {
     verify_asf_clean(bytes)?;
     if bytes.len() >= 4 && &bytes[0..4] == &[0x1A, 0x45, 0xDF, 0xA3] {
         if let Some(pos) = bytes.windows(4).position(|w| w == [0x15, 0x49, 0xA9, 0x66]) {
-            let info_slice = matroska_info_slice(bytes, pos);
+            let info_slice = &bytes[pos..bytes.len().min(pos + 256)];
             for (tag, name) in FORBIDDEN_MKV_ELEMENTS {
                 if info_slice.windows(2).any(|w| w == *tag) {
                     return Err(format!("forbidden Matroska Info element found: {name}"));
@@ -286,36 +286,6 @@ pub fn verify_clean_metadata(bytes: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// Slice the exact payload of a Matroska/WebM `Info` element when its EBML
-/// size field is well-formed, falling back to a bounded prefix otherwise.
-fn matroska_info_slice(bytes: &[u8], info_pos: usize) -> &[u8] {
-    let size_pos = info_pos + 4;
-    if let Some(&first) = bytes.get(size_pos) {
-        if first != 0 {
-            let width = first.leading_zeros() as usize + 1;
-            if width <= 8 && size_pos + width <= bytes.len() {
-                let mask = if width == 8 { 0u8 } else { (1u8 << (8 - width)) - 1 };
-                let mut len = u64::from(first & mask);
-                let mut unknown = (first & mask) == mask;
-                for &b in &bytes[size_pos + 1..size_pos + width] {
-                    len = (len << 8) | u64::from(b);
-                    if b != 0xFF {
-                        unknown = false;
-                    }
-                }
-                if !unknown {
-                    let start = size_pos + width;
-                    let end = start
-                        .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
-                        .min(bytes.len());
-                    return &bytes[start..end];
-                }
-            }
-        }
-    }
-    &bytes[info_pos..bytes.len().min(info_pos + 256)]
 }
 
 /// True when free text names a tool, a user or a host rather than the work.

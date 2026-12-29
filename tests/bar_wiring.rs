@@ -360,18 +360,6 @@ fn commands_and_served_operations_share_settings_and_results() {
             json!({"source":wav,"output":dir.join("restoration.wav")}),
         ),
         (
-            "audio_loudness",
-            json!({"source":wav,"output":dir.join("loudness.wav")}),
-        ),
-        (
-            "audio_mastering",
-            json!({"source":wav,"output":dir.join("mastered.wav")}),
-        ),
-        (
-            "audio_route",
-            json!({"sources":[{"source":wav}],"buses":[{"name":"master","channels":2}],"output":dir.join("route.wav")}),
-        ),
-        (
             "time_remap",
             json!({"source":wav,"output":dir.join("remap.wav"),"speed":2}),
         ),
@@ -436,14 +424,6 @@ fn commands_and_served_operations_share_settings_and_results() {
             assert_ne!(fs::read(path).unwrap(), fs::read(&picture).unwrap());
         }
         let mut served_input = input.clone();
-        if name == "audio_route" {
-            for bus in output["detail"]["buses"].as_array().into_iter().flatten() {
-                if let Some(stem_out) = bus["output"].as_str() {
-                    assert!(Path::new(stem_out).is_file(), "{stem_out}");
-                    fs::remove_file(stem_out).unwrap();
-                }
-            }
-        }
         let served_path = dir.join(format!(
             "{name}-served.{}",
             Path::new(path).extension().unwrap().to_str().unwrap()

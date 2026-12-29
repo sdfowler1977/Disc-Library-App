@@ -33,7 +33,7 @@ type R<T> = Result<T, String>;
 /// samples in the range zero to one thousand and twenty-three; the packed
 /// word layout a container stores them in is a container concern and not
 /// part of this module.
-pub trait Depth: Copy + Send {
+pub trait Depth: Copy {
     /// The highest sample this depth stores.
     const MAX: u32;
 
@@ -330,80 +330,54 @@ pub fn deband<T: Depth>(plane: &Plane<T>, settings: &DebandSettings) -> R<Precis
 /// over the samples around it. Samples beside a real edge are left alone.
 /// Samples outside the picture are replaced by the nearest sample of the
 /// picture, so the border behaves like the picture itself.
-fn worker_count(width: usize, height: usize) -> usize {
-    if width.saturating_mul(height) < 32_768 || height < 2 {
-        return 1;
-    }
-    std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(height)
-        .max(1)
-}
-
 fn deband_pass(plane: &PrecisionPlane, settings: &DebandSettings) -> Vec<f64> {
     let mut current = plane.samples.clone();
     let width = plane.width;
     let height = plane.height;
     let last_x = width as i64 - 1;
     let last_y = height as i64 - 1;
-    let workers = worker_count(width, height);
-    let max_step = settings.max_step;
-    let strength = settings.strength;
-    let process_rows = |src: &[f64], dst: &mut [f64], start_y: usize| {
-        let rows = dst.len() / width;
-        for local_y in 0..rows {
-            let y = start_y + local_y;
-            let row_off = y * width;
-            let dst_off = local_y * width;
-            let up_off = (y as i64 - 1).clamp(0, last_y) as usize * width;
-            let down_off = (y as i64 + 1).clamp(0, last_y) as usize * width;
+    for _ in 0..settings.iterations {
+        let mut next = current.clone();
+        for y in 0..height {
             for x in 0..width {
-                let index = row_off + x;
-                let centre = src[index];
-                let lx = (x as i64 - 1).clamp(0, last_x) as usize;
-                let rx = (x as i64 + 1).clamp(0, last_x) as usize;
-                let left = src[row_off + lx];
-                let right = src[row_off + rx];
-                let up = src[up_off + x];
-                let down = src[down_off + x];
+                let index = y * width + x;
+                let centre = current[index];
+                let left = current[y * width + (x as i64 - 1).clamp(0, last_x) as usize];
+                let right = current[y * width + (x as i64 + 1).clamp(0, last_x) as usize];
+                let up = current[(y as i64 - 1).clamp(0, last_y) as usize * width + x];
+                let down = current[(y as i64 + 1).clamp(0, last_y) as usize * width + x];
                 let step = (centre - left)
                     .abs()
                     .max((centre - right).abs())
                     .max((centre - up).abs())
                     .max((centre - down).abs());
-                if step > max_step {
-                    dst[dst_off + x] = centre;
+                if step > settings.max_step {
                     continue;
                 }
+                // The binomial three-by-three estimate: the centre carries
+                // four of the sixteen shares, the four neighbours two each,
+                // the four diagonals one each. The kernel sums to one and is
+                // symmetric, so it leaves a linear ramp exactly as it is and
+                // only the steps of the quantisation move.
                 let mut acc = 4.0 * centre;
-                acc += 2.0 * right;
-                acc += 2.0 * left;
-                acc += 2.0 * down;
-                acc += 2.0 * up;
-                acc += src[down_off + rx];
-                acc += src[up_off + rx];
-                acc += src[down_off + lx];
-                acc += src[up_off + lx];
-                let smoothed = acc / 16.0;
-                dst[dst_off + x] = centre + strength * (smoothed - centre);
+                let mut weight = 4.0;
+                for &(dx, dy) in &[(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                    let xx = (x as i64 + dx).clamp(0, last_x);
+                    let yy = (y as i64 + dy).clamp(0, last_y);
+                    acc += 2.0 * current[yy as usize * width + xx as usize];
+                    weight += 2.0;
+                }
+                for &(dx, dy) in &[(1i64, 1i64), (1, -1), (-1, 1), (-1, -1)] {
+                    let xx = (x as i64 + dx).clamp(0, last_x);
+                    let yy = (y as i64 + dy).clamp(0, last_y);
+                    acc += current[yy as usize * width + xx as usize];
+                    weight += 1.0;
+                }
+                let smoothed = acc / weight;
+                next[index] = centre + settings.strength * (smoothed - centre);
             }
         }
-    };
-    let mut next = vec![0.0f64; current.len()];
-    for _ in 0..settings.iterations {
-        if workers <= 1 {
-            process_rows(&current, &mut next, 0);
-        } else {
-            let rows_per = height.div_ceil(workers);
-            let src_ref = &current;
-            std::thread::scope(|scope| {
-                for (band, chunk) in next.chunks_mut(rows_per * width).enumerate() {
-                    let start_y = band * rows_per;
-                    scope.spawn(move || process_rows(src_ref, chunk, start_y));
-                }
-            });
-        }
-        std::mem::swap(&mut current, &mut next);
+        current = next;
     }
     current
 }
@@ -546,69 +520,19 @@ impl DitherMatrix {
 pub fn dither<T: Depth>(plane: &PrecisionPlane, settings: &DitherSettings) -> R<Plane<T>> {
     plane.validate()?;
     settings.validate()?;
+    let matrix = DitherMatrix::blue_noise(settings.matrix_side)?;
     let side = settings.matrix_side;
-    let matrix = cached_blue_noise(side)?;
     let phase_x = settings.phase_x % side;
     let phase_y = settings.phase_y % side;
-    let mut thresholds = Vec::with_capacity(side * side);
-    for my in 0..side {
-        let ty = (my + phase_y) % side;
-        for mx in 0..side {
-            thresholds.push(matrix.threshold((mx + phase_x) % side, ty));
-        }
+    let mut samples = Vec::with_capacity(plane.samples.len());
+    for index in 0..plane.samples.len() {
+        let x = index % plane.width;
+        let y = index / plane.width;
+        let threshold = matrix.threshold((x % side + phase_x) % side, (y % side + phase_y) % side);
+        let stepped = (plane.samples[index] + threshold).floor();
+        samples.push(T::narrow_sample(stepped));
     }
-    let width = plane.width;
-    let height = plane.height;
-    let workers = worker_count(width, height);
-    let mut samples = vec![T::narrow_sample(0.0); plane.samples.len()];
-    let dither_rows = |src: &[f64], dst: &mut [T], start_y: usize| {
-        let rows = dst.len() / width;
-        for local_y in 0..rows {
-            let y = start_y + local_y;
-            let trow = &thresholds[(y % side) * side..((y % side) + 1) * side];
-            let srow = &src[local_y * width..(local_y + 1) * width];
-            let drow = &mut dst[local_y * width..(local_y + 1) * width];
-            for x in 0..width {
-                let stepped = (srow[x] + trow[x % side]).floor();
-                drow[x] = T::narrow_sample(stepped);
-            }
-        }
-    };
-    if workers <= 1 {
-        dither_rows(&plane.samples, &mut samples, 0);
-    } else {
-        let rows_per = height.div_ceil(workers);
-        let chunk_elems = rows_per * width;
-        std::thread::scope(|scope| {
-            for (band, (src_chunk, dst_chunk)) in plane
-                .samples
-                .chunks(chunk_elems)
-                .zip(samples.chunks_mut(chunk_elems))
-                .enumerate()
-            {
-                let start_y = band * rows_per;
-                scope.spawn(move || dither_rows(src_chunk, dst_chunk, start_y));
-            }
-        });
-    }
-    Ok(Plane::new(width, height, samples))
-}
-
-fn cached_blue_noise(side: usize) -> R<DitherMatrix> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<usize, DitherMatrix>>> = OnceLock::new();
-    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some(m) = guard.get(&side) {
-            return Ok(m.clone());
-        }
-    }
-    let built = DitherMatrix::blue_noise(side)?;
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(side, built.clone());
-    }
-    Ok(built)
+    Ok(Plane::new(plane.width, plane.height, samples))
 }
 
 /// The knobs of the grain pass.
@@ -655,9 +579,6 @@ impl GrainSettings {
 pub fn add_grain(plane: &PrecisionPlane, settings: &GrainSettings) -> R<PrecisionPlane> {
     plane.validate()?;
     settings.validate()?;
-    if settings.amplitude == 0.0 {
-        return Ok(plane.clone());
-    }
     let field = grain_field(plane.width, plane.height, settings.seed);
     let mut sum = 0.0f64;
     for &value in &field {
@@ -670,31 +591,10 @@ pub fn add_grain(plane: &PrecisionPlane, settings: &GrainSettings) -> R<Precisio
         0.0
     };
     let mut out = plane.clone();
-    let max = plane.max;
-    let workers = worker_count(plane.width, plane.height);
-    if workers <= 1 {
-        for (dst, &f) in out.samples.iter_mut().zip(field.iter()) {
-            let base = *dst;
-            let visibility = grain_visibility(base, max);
-            *dst = base + scale * f * visibility;
-        }
-    } else {
-        let chunk_elems = plane.height.div_ceil(workers) * plane.width;
-        std::thread::scope(|scope| {
-            for (dst_chunk, field_chunk) in out
-                .samples
-                .chunks_mut(chunk_elems)
-                .zip(field.chunks(chunk_elems))
-            {
-                scope.spawn(move || {
-                    for (dst, &f) in dst_chunk.iter_mut().zip(field_chunk.iter()) {
-                        let base = *dst;
-                        let visibility = grain_visibility(base, max);
-                        *dst = base + scale * f * visibility;
-                    }
-                });
-            }
-        });
+    for index in 0..out.samples.len() {
+        let base = out.samples[index];
+        let visibility = grain_visibility(base, plane.max);
+        out.samples[index] = base + scale * field[index] * visibility;
     }
     Ok(out)
 }
@@ -716,65 +616,31 @@ fn grain_visibility(value: f64, max: f64) -> f64 {
 /// so its values sit near the range minus one to one.
 fn grain_field(width: usize, height: usize, seed: u64) -> Vec<f64> {
     let mut field = vec![0.0f64; width * height];
-    let amplitude_sum = 1.0 + 0.5 + 0.25;
-    let workers = worker_count(width, height);
+    let mut amplitude_sum = 0.0f64;
     for octave in 0..3u64 {
-        let spacing = (16u64 >> octave) as usize;
+        let spacing = 16u64 >> octave;
         let amplitude = 1.0 / (1u64 << octave) as f64;
-        let gw = width / spacing + 2;
-        let gh = height / spacing + 2;
-        let mut nodes = Vec::with_capacity(gw * gh);
-        for gy in 0..gh {
-            for gx in 0..gw {
-                nodes.push(grain_node(seed, octave, gx as i64, gy as i64));
+        amplitude_sum += amplitude;
+        for y in 0..height {
+            for x in 0..width {
+                let fx = x as f64 / spacing as f64;
+                let fy = y as f64 / spacing as f64;
+                let x0 = fx.floor();
+                let y0 = fy.floor();
+                let tx = smooth_step(fx - x0);
+                let ty = smooth_step(fy - y0);
+                let v00 = grain_node(seed, octave, x0 as i64, y0 as i64);
+                let v10 = grain_node(seed, octave, x0 as i64 + 1, y0 as i64);
+                let v01 = grain_node(seed, octave, x0 as i64, y0 as i64 + 1);
+                let v11 = grain_node(seed, octave, x0 as i64 + 1, y0 as i64 + 1);
+                let top = v00 + tx * (v10 - v00);
+                let bottom = v01 + tx * (v11 - v01);
+                field[y * width + x] += amplitude * (top + ty * (bottom - top));
             }
         }
-        let step_lut: Vec<f64> = (0..spacing)
-            .map(|r| smooth_step(r as f64 / spacing as f64))
-            .collect();
-        let inv_sum = if octave == 2 {
-            Some(1.0 / amplitude_sum)
-        } else {
-            None
-        };
-        let eval_rows = |dst: &mut [f64], start_y: usize| {
-            let rows = dst.len() / width;
-            for local_y in 0..rows {
-                let y = start_y + local_y;
-                let gy = y / spacing;
-                let ty = step_lut[y % spacing];
-                let row0 = &nodes[gy * gw..(gy + 1) * gw];
-                let row1 = &nodes[(gy + 1) * gw..(gy + 2) * gw];
-                let out_row = &mut dst[local_y * width..(local_y + 1) * width];
-                for x in 0..width {
-                    let gx = x / spacing;
-                    let tx = step_lut[x % spacing];
-                    let v00 = row0[gx];
-                    let v10 = row0[gx + 1];
-                    let v01 = row1[gx];
-                    let v11 = row1[gx + 1];
-                    let top = v00 + tx * (v10 - v00);
-                    let bottom = v01 + tx * (v11 - v01);
-                    let val = out_row[x] + amplitude * (top + ty * (bottom - top));
-                    out_row[x] = match inv_sum {
-                        Some(_) => val / amplitude_sum,
-                        None => val,
-                    };
-                }
-            }
-        };
-        if workers <= 1 {
-            eval_rows(&mut field, 0);
-        } else {
-            let rows_per = height.div_ceil(workers);
-            let chunk_elems = rows_per * width;
-            std::thread::scope(|scope| {
-                for (band, chunk) in field.chunks_mut(chunk_elems).enumerate() {
-                    let start_y = band * rows_per;
-                    scope.spawn(move || eval_rows(chunk, start_y));
-                }
-            });
-        }
+    }
+    for value in field.iter_mut() {
+        *value /= amplitude_sum;
     }
     field
 }
