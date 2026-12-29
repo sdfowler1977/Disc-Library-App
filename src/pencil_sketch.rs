@@ -171,7 +171,7 @@ pub struct Settings {
     pub hatch_density: f64,
     /// The angle the hatching strokes sit at, in degrees.
     pub hatch_angle: f64,
-    /// The fine detail the sketch keeps before it is drawn.
+    /// Detail up to 2 reduces smoothing. Above 2 it reveals finer contours.
     pub detail: f64,
     /// The grain of the paper the sketch is drawn on.
     pub paper_texture: f64,
@@ -318,11 +318,11 @@ pub trait SketchPlane: Sized + Send {
 pub struct ExecutionReceipt {
     /// Requested accelerator policy. The pencil engine executes on the CPU.
     pub requested: String,
-    /// Actual compute backend executed (e.g. `cpu_scalar`).
+    /// Actual luminance kernel executed, including scalar fallback.
     pub selected: String,
     /// Human-readable device identity that executed the kernel.
     pub device_name: String,
-    /// Device class (`cpu`).
+    /// Device class (`cpu` or `cpu_vector`).
     pub device_class: String,
     /// CPU vector/matrix ISA features detected on the host.
     pub cpu_isa: Vec<String>,
@@ -586,11 +586,6 @@ fn grain(x: usize, y: usize, salt: u64, seed: u64) -> f64 {
     ((mixed >> 11) as f64 / 9_007_199_254_740_991.0) * 2.0 - 1.0
 }
 
-/// The Rec. 709 luminance of a colour, as a share of one.
-fn luma(rgb: [f64; 3]) -> f64 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
-}
-
 /// The radius of the box blur the detail setting leaves over the tone.
 fn blur_radius(detail: f64) -> usize {
     (2.0 - detail).clamp(0.0, 2.0).round() as usize
@@ -600,10 +595,6 @@ fn blur_radius(detail: f64) -> usize {
 /// of the given radius. `scratch` holds the intermediate rows and the caller
 /// must have sized it to the plane already.
 fn box_blur(plane: &mut [f64], scratch: &mut [f64], width: usize, height: usize, radius: usize) {
-    if radius == 0 {
-        scratch.copy_from_slice(plane);
-        return;
-    }
     for y in 0..height {
         let row = y * width;
         for x in 0..width {
@@ -641,6 +632,8 @@ fn sketch_band<P: SketchPlane>(
     let width = plane.width();
     let range = plane.pixel_range();
     let rows = luma.len() / width;
+    let fine = (settings.detail - 2.0).max(0.0) * 0.5;
+    let edge_threshold = 0.05 * (1.0 - fine);
     let softening = (settings.blend / 4.0).clamp(0.0, 1.0);
     let edge_falloff = 0.6 - 0.45 * softening;
     let spacing = if settings.hatch_density > 0.0 {
@@ -674,8 +667,15 @@ fn sketch_band<P: SketchPlane>(
                 - (sample(1, -1) + 2.0 * sample(1, 0) + sample(1, 1));
             let gy = (sample(-1, -1) + 2.0 * sample(0, -1) + sample(1, -1))
                 - (sample(-1, 1) + 2.0 * sample(0, 1) + sample(1, 1));
-            let gradient = (gx * gx + gy * gy).sqrt() * 0.25;
-            let edge = ((gradient - 0.05) * settings.line_strength * 2.5).clamp(0.0, 1.0);
+            let mut gradient = (gx * gx + gy * gy).sqrt() * 0.25;
+            if fine > 0.0 {
+                // Opposing Sobel taps cancel at the centre of a one-pixel
+                // line. Recover that contrast from the four-neighbour mean
+                // while progressively admitting fainter edges.
+                let mean = (sample(-1, 0) + sample(1, 0) + sample(0, -1) + sample(0, 1)) * 0.25;
+                gradient += fine * (luma[base + x] - mean).abs();
+            }
+            let edge = ((gradient - edge_threshold) * settings.line_strength * 2.5).clamp(0.0, 1.0);
             // The darkness of the smoothed tone decides how many hatching
             // layers the pixel accumulates.
             let darkness = (1.0 - luma[base + x]).clamp(0.0, 1.0);
@@ -990,6 +990,7 @@ fn memory_mode_label(policy: &BudgetPolicy) -> String {
 /// Build a truthful CPU execution receipt. The pencil engine draws on the
 /// multicore CPU baseline; the receipt reports the hosts it measured.
 fn build_cpu_receipt(
+    selected: &str,
     workers: usize,
     resident_bytes: u64,
     precision: &str,
@@ -997,7 +998,6 @@ fn build_cpu_receipt(
     policy: &BudgetPolicy,
 ) -> ExecutionReceipt {
     let (accels, discovered) = discover_accelerators_snapshot();
-    let selected = "cpu_scalar";
     let unified = policy.capacity.unified
         || cfg!(target_arch = "aarch64")
         || accels.iter().any(|a| a.unified);
@@ -1005,7 +1005,11 @@ fn build_cpu_receipt(
         requested: "cpu".to_owned(),
         selected: selected.to_owned(),
         device_name: format!("Host CPU ({workers} threads, {selected})"),
-        device_class: "cpu".to_owned(),
+        device_class: if selected == "cpu_scalar" {
+            "cpu".to_owned()
+        } else {
+            "cpu_vector".to_owned()
+        },
         cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
             .into_iter()
             .map(str::to_owned)
@@ -1025,24 +1029,25 @@ fn build_cpu_receipt(
 /// Draw the smoothed luminance plane of a picture under the working policy.
 fn luma_plane(
     read: impl Fn(usize) -> [f64; 3],
+    peak: f64,
     count: usize,
     width: usize,
     height: usize,
     settings: &Settings,
     policy: &BudgetPolicy,
-) -> R<(Vec<f64>, DispatchLease)> {
+) -> R<(ScreenBuffer<f64>, &'static str, u64)> {
     let mut plane = ScreenBuffer::allocate(count, policy, "luma plane")?;
-    for index in 0..count {
-        plane.data.push(luma(read(index)));
-    }
+    plane.data.resize(count, 0.0);
+    let selected = disc_os_ffi::simd_kernels::rec709_luma_f64(&mut plane.data, read, peak, true);
+    let mut resident = plane.lease.host_bytes();
     let radius = blur_radius(settings.detail);
-    let mut scratch = ScreenBuffer::allocate(count, policy, "blur scratch plane")?;
-    // A screen buffer only reserves its capacity, so give the blur a scratch
-    // that is already as long as the plane it writes over.
-    scratch.data.resize(count, 0.0);
-    box_blur(&mut plane.data, &mut scratch.data, width, height, radius);
-    let lease = plane.lease;
-    Ok((plane.data, lease))
+    if radius > 0 {
+        let mut scratch = ScreenBuffer::allocate(count, policy, "blur scratch plane")?;
+        scratch.data.resize(count, 0.0);
+        resident = resident.saturating_add(scratch.lease.host_bytes());
+        box_blur(&mut plane.data, &mut scratch.data, width, height, radius);
+    }
+    Ok((plane, selected, resident))
 }
 
 /// Draw a picture of eight bit pixels, held as red, green, blue and alpha
@@ -1059,7 +1064,7 @@ pub fn screen_bytes(
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let mut report = Report::default();
         report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt(0, 0, "rgba8_f64", elapsed_us, policy);
+        report.execution = build_cpu_receipt("cpu_scalar", 0, 0, "rgba8_f64", elapsed_us, policy);
         return Ok(report);
     }
     let expected_pixels = width
@@ -1075,15 +1080,12 @@ pub fn screen_bytes(
         ));
     }
     let rgba = &mut rgba[..expected_bytes];
-    let (luma, plane_lease) = luma_plane(
+    let (luma, selected, plane_bytes) = luma_plane(
         |index| {
             let pixel = &rgba[index * 4..index * 4 + 4];
-            [
-                f64::from(pixel[0]) / 255.0,
-                f64::from(pixel[1]) / 255.0,
-                f64::from(pixel[2]) / 255.0,
-            ]
+            [f64::from(pixel[0]), f64::from(pixel[1]), f64::from(pixel[2])]
         },
+        255.0,
         expected_pixels,
         width,
         height,
@@ -1099,7 +1101,7 @@ pub fn screen_bytes(
             width,
             first: 0,
         };
-        sketch_band(&mut plane, settings, &luma, &mut report);
+        sketch_band(&mut plane, settings, &luma.data, &mut report);
     } else {
         let mut rest = rgba;
         let mut first = 0usize;
@@ -1110,13 +1112,13 @@ pub fn screen_bytes(
             bands.push(BytesBand { data, width, first });
             first += pixels;
         }
-        report = sketch_bands(bands, settings, &luma)?;
+        report = sketch_bands(bands, settings, &luma.data)?;
     }
-    drop(plane_lease);
+    drop(luma);
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
-    let plane_bytes = (expected_pixels.saturating_mul(16)) as u64;
     report.execution = build_cpu_receipt(
+        selected,
         report.workers,
         (expected_bytes as u64).saturating_add(plane_bytes),
         "rgba8_f64",
@@ -1139,7 +1141,7 @@ pub fn screen_samples(
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let mut report = Report::default();
         report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt(0, 0, "rgba16_f64", elapsed_us, policy);
+        report.execution = build_cpu_receipt("cpu_scalar", 0, 0, "rgba16_f64", elapsed_us, policy);
         return Ok(report);
     }
     let expected_pixels = width
@@ -1152,15 +1154,12 @@ pub fn screen_samples(
         ));
     }
     let samples = &mut samples[..expected_pixels];
-    let (luma, plane_lease) = luma_plane(
+    let (luma, selected, plane_bytes) = luma_plane(
         |index| {
             let pixel = samples[index];
-            [
-                f64::from(pixel.r) / 65535.0,
-                f64::from(pixel.g) / 65535.0,
-                f64::from(pixel.b) / 65535.0,
-            ]
+            [f64::from(pixel.r), f64::from(pixel.g), f64::from(pixel.b)]
         },
+        65535.0,
         expected_pixels,
         width,
         height,
@@ -1176,7 +1175,7 @@ pub fn screen_samples(
             width,
             first: 0,
         };
-        sketch_band(&mut plane, settings, &luma, &mut report);
+        sketch_band(&mut plane, settings, &luma.data, &mut report);
     } else {
         let mut rest = samples;
         let mut first = 0usize;
@@ -1187,16 +1186,16 @@ pub fn screen_samples(
             bands.push(SamplesBand { data, width, first });
             first += pixels;
         }
-        report = sketch_bands(bands, settings, &luma)?;
+        report = sketch_bands(bands, settings, &luma.data)?;
     }
-    drop(plane_lease);
+    drop(luma);
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
     let sample_bytes = (expected_pixels.saturating_mul(std::mem::size_of::<
         crate::video_filters::Sample16,
     >())) as u64;
-    let plane_bytes = (expected_pixels.saturating_mul(16)) as u64;
     report.execution = build_cpu_receipt(
+        selected,
         report.workers,
         sample_bytes.saturating_add(plane_bytes),
         "rgba16_f64",
@@ -1214,15 +1213,18 @@ pub fn screen<P: SketchPlane>(plane: &mut P, settings: &Settings) -> R<Report> {
     if width == 0 || height == 0 {
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt(0, 0, "generic_f64", elapsed_us, &crate::memory_budget::shared_system_policy());
+        report.execution = build_cpu_receipt(
+            "cpu_scalar", 0, 0, "generic_f64", elapsed_us, &crate::memory_budget::shared_system_policy(),
+        );
         return Ok(report);
     }
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
     let policy = crate::memory_budget::shared_system_policy();
-    let (luma, _plane_lease) = luma_plane(
+    let (luma, selected, plane_bytes) = luma_plane(
         |index| plane.read(index).0,
+        1.0,
         count,
         width,
         height,
@@ -1230,10 +1232,12 @@ pub fn screen<P: SketchPlane>(plane: &mut P, settings: &Settings) -> R<Report> {
         &policy,
     )?;
     report.workers = 1;
-    sketch_band(plane, settings, &luma, &mut report);
+    sketch_band(plane, settings, &luma.data, &mut report);
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
-    report.execution = build_cpu_receipt(report.workers, 0, "generic_f64", elapsed_us, &policy);
+    report.execution = build_cpu_receipt(
+        selected, report.workers, plane_bytes, "generic_f64", elapsed_us, &policy,
+    );
     Ok(report)
 }
 
@@ -1271,11 +1275,10 @@ mod tests {
     fn mean_luma(rgba: &[u8]) -> f64 {
         let sum: f64 = rgba
             .chunks_exact(4)
-            .map(|px| luma([
-                f64::from(px[0]) / 255.0,
-                f64::from(px[1]) / 255.0,
-                f64::from(px[2]) / 255.0,
-            ]))
+            .map(|px| {
+                (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+                    / 255.0
+            })
             .sum();
         sum / (rgba.len() / 4) as f64
     }
@@ -1620,13 +1623,43 @@ mod tests {
     }
 
     #[test]
+    fn vector_luminance_matches_scalar_through_the_last_pixel() {
+        use disc_os_ffi::simd_kernels::{detected_cpu_isa, rec709_luma_f64};
+
+        let isa = detected_cpu_isa();
+        for depth in [1, 255, 65535] {
+            let read = |i: usize| {
+                [139, 269, 523].map(|step| ((i * step + 17) % (depth + 1)) as f64)
+            };
+            for count in [0, 1, 2, 3, 4, 7, 8, 9, 63, 64, 65, 257] {
+                let mut scalar = vec![0.0; count];
+                let mut automatic = vec![f64::NAN; count];
+                assert_eq!(rec709_luma_f64(&mut scalar, read, depth as f64, false), "cpu_scalar");
+                let selected = rec709_luma_f64(&mut automatic, read, depth as f64, true);
+                assert_eq!(automatic, scalar, "{selected}, {count} samples, peak {depth}");
+                if count < 2 {
+                    assert_eq!(selected, "cpu_scalar");
+                } else if count < 4 && isa.contains(&"sse4.2") {
+                    assert_eq!(selected, "cpu_sse42");
+                } else if (4..8).contains(&count) && isa.contains(&"avx2") {
+                    assert_eq!(selected, "cpu_avx2");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_receipt_reports_truthful_cpu_execution() {
         let settings = Settings::from_json(&json!({"workers": 2})).expect("settings");
         let mut picture = flat_picture(32, 32, [120, 120, 120]);
         let report = screen_bytes(&mut picture, 32, 32, &settings, &policy()).expect("sketch");
         assert_eq!(report.execution.requested, "cpu");
-        assert_eq!(report.execution.selected, "cpu_scalar");
-        assert_eq!(report.execution.device_class, "cpu");
+        let selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
+            &mut [0.0; 8], |_| [0.5; 3], 1.0, true,
+        );
+        assert_eq!(report.execution.selected, selected);
+        let class = if selected == "cpu_scalar" { "cpu" } else { "cpu_vector" };
+        assert_eq!(report.execution.device_class, class);
         assert_eq!(report.execution.precision, "rgba8_f64");
         assert!(matches!(
             report.execution.memory_mode.as_str(),
@@ -1636,8 +1669,15 @@ mod tests {
         assert!(report.workers >= 1);
         let receipt = report.to_json(&settings);
         assert_eq!(receipt["style"], json!("graphite"));
-        assert_eq!(receipt["execution"]["selected"], json!("cpu_scalar"));
+        assert_eq!(receipt["execution"]["selected"], selected);
         assert!(receipt["execution"]["cpu_isa"].is_array());
+
+        for size in [0, 1] {
+            let mut tiny = flat_picture(size, 1, [120; 3]);
+            let report = screen_bytes(&mut tiny, size, 1, &settings, &policy()).unwrap();
+            assert_eq!(report.execution.selected, "cpu_scalar");
+            assert_eq!(report.execution.device_class, "cpu");
+        }
     }
 
     #[test]
@@ -1729,6 +1769,32 @@ mod tests {
         // the blur softens the tone the sketch reads, so the two drawings
         // differ.
         assert_ne!(fine_picture, coarse_picture, "the detail changed nothing");
+    }
+
+    #[test]
+    fn upper_detail_recovers_a_single_pixel_line_without_darkening_flat_paper() {
+        let mut previous = None;
+        for detail in [2.0, 2.5, 3.0, 3.5, 4.0] {
+            let settings = Settings {
+                detail,
+                hatch_density: 0.0,
+                paper_texture: 0.0,
+                color_retention: 0.0,
+                workers: 3,
+                ..Settings::default()
+            };
+            let mut pixels = flat_picture(17, 1, [180; 3]);
+            pixels[8 * 4..8 * 4 + 3].fill(60);
+            screen_bytes(&mut pixels, 17, 1, &settings, &policy()).unwrap();
+            assert_eq!(&pixels[..3], &settings.style.paper());
+            let centre = pixels[8 * 4];
+            if let Some(last) = previous {
+                assert!(centre < last, "detail {detail} did not strengthen the fine line");
+            } else {
+                assert_eq!(centre, settings.style.paper()[0]);
+            }
+            previous = Some(centre);
+        }
     }
 
     #[test]

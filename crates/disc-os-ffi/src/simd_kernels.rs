@@ -171,6 +171,98 @@ pub fn narrow_u16_to_u8(v: u16) -> u8 {
     ((u32::from(v) * 255 + 32_767) / 65_535) as u8
 }
 
+/// Rec. 709 luminance from RGB with the supplied channel peak (1, 255 or 65535).
+/// Divide before weighting and keep the scalar order of additions, even on
+/// processors with fused multiply-add.
+/// Return the kernel that processed full vectors, or scalar for a short plane.
+pub fn rec709_luma_f64(
+    out: &mut [f64],
+    read: impl Fn(usize) -> [f64; 3],
+    peak: f64,
+    allow_simd: bool,
+) -> &'static str {
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::*;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    // Read each pixel once at its original precision. Only one vector of
+    // each channel is needed, regardless of the dimensions of the picture.
+    macro_rules! luma {
+        ($feature:literal, $lanes:literal, $splat:ident, $load:ident,
+         $div:ident, $mul:ident, $add:ident, $store:ident) => {{
+            #[target_feature(enable = $feature)]
+            unsafe fn kernel(out: &mut [f64], read: &impl Fn(usize) -> [f64; 3], peak: f64) {
+                let scale = $splat(peak);
+                let wr = $splat(0.2126);
+                let wg = $splat(0.7152);
+                let wb = $splat(0.0722);
+                for (i, dst) in out.chunks_exact_mut($lanes).enumerate() {
+                    let rgb: [[f64; 3]; $lanes] = std::array::from_fn(|j| read(i * $lanes + j));
+                    // SAFETY: each mapped array and the output chunk contain
+                    // exactly one vector. The loads and store allow unaligned data.
+                    let r = $div($load(rgb.map(|p| p[0]).as_ptr()), scale);
+                    let g = $div($load(rgb.map(|p| p[1]).as_ptr()), scale);
+                    let b = $div($load(rgb.map(|p| p[2]).as_ptr()), scale);
+                    let rg = $add($mul(wr, r), $mul(wg, g));
+                    $store(dst.as_mut_ptr(), $add(rg, $mul(wb, b)));
+                }
+            }
+            // SAFETY: the runtime dispatch below checks the required ISA.
+            unsafe { kernel(out, &read, peak) };
+            out.len() / $lanes * $lanes
+        }};
+    }
+
+    let isa = active_vector_backend(allow_simd);
+    // A tiny plane may still fit a narrower enabled vector.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let isa = match out.len() {
+        2..=3 if allow_simd && std::arch::is_x86_feature_detected!("sse4.2") => "cpu_sse42",
+        4..=7 if allow_simd && std::arch::is_x86_feature_detected!("avx2") => "cpu_avx2",
+        _ => isa,
+    };
+    let (done, backend) = match isa {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        "cpu_avx512f" | "cpu_avx512f_bw" if out.len() >= 8 => (
+            luma!(
+                "avx512f", 8, _mm512_set1_pd, _mm512_loadu_pd,
+                _mm512_div_pd, _mm512_mul_pd, _mm512_add_pd, _mm512_storeu_pd
+            ),
+            "cpu_avx512f",
+        ),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        "cpu_avx2" | "cpu_avx2_fma" if out.len() >= 4 => (
+            luma!(
+                "avx2", 4, _mm256_set1_pd, _mm256_loadu_pd,
+                _mm256_div_pd, _mm256_mul_pd, _mm256_add_pd, _mm256_storeu_pd
+            ),
+            "cpu_avx2",
+        ),
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        "cpu_sse42" if out.len() >= 2 => (
+            luma!(
+                "sse4.2", 2, _mm_set1_pd, _mm_loadu_pd,
+                _mm_div_pd, _mm_mul_pd, _mm_add_pd, _mm_storeu_pd
+            ),
+            "cpu_sse42",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        _ if allow_simd && out.len() >= 2 && std::arch::is_aarch64_feature_detected!("neon") => (
+            luma!("neon", 2, vdupq_n_f64, vld1q_f64, vdivq_f64, vmulq_f64, vaddq_f64, vst1q_f64),
+            "cpu_neon",
+        ),
+        _ => (0, "cpu_scalar"),
+    };
+    for (i, value) in out.iter_mut().enumerate().skip(done) {
+        let [r, g, b] = read(i);
+        *value = 0.2126 * (r / peak) + 0.7152 * (g / peak) + 0.0722 * (b / peak);
+    }
+    backend
+}
+
 // ===========================================================================
 // 1. Separable Horizontal Resampling (RGBA f32)
 // ===========================================================================

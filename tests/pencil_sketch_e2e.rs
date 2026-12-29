@@ -279,8 +279,8 @@ fn reference_sketch(
     blend: f64,
     seed: u64,
 ) -> Vec<[f64; 3]> {
-    // The smoothed tone the pencil reads: the luminance of the picture,
-    // blurred by the detail setting over a box of the published radius.
+    // Up to detail 2 the tone is smoothed. Higher detail brings out
+    // fine contours in the original, unblurred picture.
     let mut luma = vec![0.0f64; width * height];
     for index in 0..width * height {
         let rgb = read_rgb(index);
@@ -349,7 +349,10 @@ fn reference_sketch(
             let gy = (sample(-1, -1) + 2.0 * sample(0, -1) + sample(1, -1))
                 - (sample(-1, 1) + 2.0 * sample(0, 1) + sample(1, 1));
             let gradient = (gx * gx + gy * gy).sqrt() * 0.25;
-            let edge = ((gradient - 0.05) * line_strength * 2.5).clamp(0.0, 1.0);
+            let fine = ((detail - 2.0) / 2.0).max(0.0);
+            let surround = (sample(-1, 0) + sample(1, 0) + sample(0, -1) + sample(0, 1)) / 4.0;
+            let contrast = gradient + fine * (luma[index] - surround).abs();
+            let edge = ((contrast - 0.05 * (1.0 - fine)) * line_strength * 2.5).clamp(0.0, 1.0);
             let darkness = (1.0 - luma[index]).clamp(0.0, 1.0);
             let mut remaining = 1.0f64;
             if spacing.is_finite() && darkness > 0.0 {
@@ -1168,6 +1171,27 @@ fn write_ppm_rows(path: &Path, rows: &[Vec<[u8; 3]>]) -> (u32, u32) {
 // The checks
 // ---------------------------------------------------------------------------
 
+fn assert_cpu_execution(measured: &Value) {
+    let execution = &measured["execution"];
+    let isa = disc_os_ffi::simd_kernels::detected_cpu_isa();
+    assert_eq!(execution["cpu_isa"], json!(isa));
+    let (backend, class) = if isa.contains(&"avx512f") {
+        ("cpu_avx512f", "cpu_vector")
+    } else if isa.contains(&"avx2") {
+        ("cpu_avx2", "cpu_vector")
+    } else if isa.contains(&"sse4.2") {
+        ("cpu_sse42", "cpu_vector")
+    } else if isa.contains(&"neon") {
+        ("cpu_neon", "cpu_vector")
+    } else {
+        ("cpu_scalar", "cpu")
+    };
+    assert_eq!(execution["requested"], "cpu");
+    assert_eq!(execution["selected"], backend);
+    assert_eq!(execution["device_class"], class);
+    assert_eq!(execution["transfer_bytes"], 0);
+}
+
 /// A real still picture sketched over the command line: the picture that comes
 /// out carries the strokes the published geometry lays down, and the receipt
 /// names the pencil that laid them.
@@ -1226,11 +1250,8 @@ fn a_real_still_is_sketched_and_the_bytes_match_the_published_geometry() {
     let coverage = measured["coverage"].as_f64().expect("the coverage");
     assert!(coverage > 0.0 && coverage <= 1.0, "coverage out of range: {coverage}");
     assert!(measured["workers"].as_u64().expect("the workers") >= 1);
-    assert_eq!(measured["execution"]["requested"], json!("cpu"));
-    assert_eq!(measured["execution"]["selected"], json!("cpu_scalar"));
-    assert_eq!(measured["execution"]["device_class"], json!("cpu"));
+    assert_cpu_execution(measured);
     assert_eq!(measured["execution"]["precision"], json!("rgba8_f64"));
-    assert!(measured["execution"]["cpu_isa"].is_array());
 
     let (out_width, out_height, written) = read_ppm(&output);
     assert_eq!((out_width, out_height), (width, height));
@@ -1466,6 +1487,8 @@ fn the_served_surface_sketches_the_same_picture() {
     assert_eq!(properties["line_strength"]["minimum"], json!(0));
     assert_eq!(properties["line_strength"]["maximum"], json!(4));
     assert_eq!(properties["hatch_angle"]["maximum"], json!(180));
+    assert_eq!(properties["detail"]["minimum"], 0);
+    assert_eq!(properties["detail"]["maximum"], 4);
     assert_eq!(properties["seed"]["minimum"], json!(0));
     assert_eq!(properties["workers"]["minimum"], json!(0));
     assert_eq!(properties["bitrate_kbps"]["maximum"], json!(u32::MAX));
@@ -1479,12 +1502,49 @@ fn the_served_surface_sketches_the_same_picture() {
     }));
     assert_eq!(result["pencil_sketch"]["style"], json!("graphite"));
     assert_eq!(result["pencil_sketch"]["seed"], json!(3));
+    assert_cpu_execution(&result["pencil_sketch"]);
 
     assert_eq!(
         fs::read(&cli_output).expect("the command line picture"),
         fs::read(&served_output).expect("the served picture"),
         "the two surfaces sketched the picture differently"
     );
+}
+
+#[test]
+fn upper_detail_values_reveal_fine_contours_over_cli_and_rpc() {
+    let home = ScratchDir::new("detail");
+    let source = home.join("lines.ppm");
+    // An odd number of pixels exercises the scalar remainder of each vector width.
+    let mut row = vec![[120; 3]; 17];
+    row[8] = [72, 81, 90];
+    let rows = vec![row; 5];
+    write_ppm_rows(&source, &rows);
+    let server = ServeHarness::start(&home);
+    let mut previous = None;
+    for detail in [2.0, 2.5, 3.0, 3.5, 4.0] {
+        let output = home.join(format!("detail-{detail}.ppm"));
+        let request = json!({
+            "source": source, "output": output, "detail": detail,
+            "hatch_density": 0, "paper_texture": 0, "color_retention": 0,
+        });
+        let result = if detail == 2.0 {
+            cli_ok(&home, &request)
+        } else {
+            server.call_ok(request)
+        };
+        assert_eq!(result["pencil_sketch"]["detail"], detail);
+        assert_cpu_execution(&result["pencil_sketch"]);
+        let pixels = read_ppm(&output).2;
+        let expected = reference_sketch_8(
+            &rows, "graphite", 1.0, 0.0, 45.0, detail, 0.0, 0.0, 1.0, 0,
+        );
+        assert_eq!(pixels, expected, "detail {detail}");
+        if let Some(last) = previous {
+            assert_ne!(pixels, last, "detail {detail} had no effect");
+        }
+        previous = Some(pixels);
+    }
 }
 
 /// A pencil that cannot be run refuses the request and says why, over the
@@ -1758,7 +1818,7 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
     )
     .unwrap();
 
-    let sketch = |tag: &str, seed: u64| -> (Value, Vec<Vec<[u16; 4]>>) {
+    let sketch = |tag: &str, seed: u64, detail: f64| -> (Value, Vec<Vec<[u16; 4]>>) {
         let output = home.join(format!("sketch-{tag}.mov"));
         let result = cli_ok(
             &home,
@@ -1767,6 +1827,7 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
                 "output": output,
                 "style": "graphite",
                 "seed": seed,
+                "detail": detail,
             }),
         );
         assert_eq!(result["format"], json!("video"));
@@ -1777,6 +1838,7 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
         assert_eq!(result["frames"], json!(2));
         let measured = &result["pencil_sketch"];
         assert_eq!(measured["pixels"], json!((width * height * 2) as u64));
+        assert_cpu_execution(measured);
         assert_eq!(measured["execution"]["precision"], json!("rgba16_f64"));
         assert!(measured["ink_pixels"].as_u64().expect("the inked pixels") > 0);
 
@@ -1787,7 +1849,7 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
         (result, frames)
     };
 
-    let (first_result, frames) = sketch("first", 5);
+    let (first_result, frames) = sketch("first", 5, 1.0);
     assert_eq!(first_result["pencil_sketch"]["seed"], json!(5));
 
     // The clip does not move, so the sketch must not move either: the grain
@@ -1826,12 +1888,19 @@ fn the_sketch_stands_still_across_a_clip_and_the_seed_changes_it() {
     }
 
     // A different seed draws a different, still stable, variation.
-    let (_, turned) = sketch("turned", 9);
+    let (_, turned) = sketch("turned", 9, 1.0);
     assert_eq!(turned[0], turned[1], "the turned sketch shimmered across frames");
     assert_ne!(
         turned[0], frames[0],
         "the seed changed nothing in the drawing"
     );
+
+    let (_, fine) = sketch("fine", 5, 3.5);
+    let expected = reference_sketch_16(
+        &frame_pixels, width, height, "graphite", 1.0, 1.0, 45.0, 3.5, 1.0, 0.5, 1.0, 5,
+    );
+    assert_eq!(fine[0], expected);
+    assert_eq!(fine[1], expected);
 }
 
 /// An explicit worker count is honoured without clamping: a request above the
