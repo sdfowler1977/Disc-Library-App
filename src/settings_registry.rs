@@ -6364,6 +6364,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "bonus_extras",
+        "Find trailers, featurettes, behind-the-scenes, deleted scenes, interviews and bonus-disc titles, then save them beside the movie (action, source, output, movie, titles, folder, name_template, container, height, replace)",
+        "{}",
+    ),
+    (
         "chroma_key",
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",
@@ -6449,6 +6454,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "playback_preview_thumbnails",
         "Playback preview thumbnails (action generate/regenerate/cancel/export/lookup/status, source, output_dir, interval, chapter thumbnails, thumbnail size, scale filter, fit, background, labels, image format, sheet layout, name patterns, index names, range, workers, force, position)",
+        "{}",
+    ),
+    (
+        "hdr_metadata",
+        "High dynamic range signalling of a movie (action inspect or preserve, source, output, mode off/preserve/strict, overwrite)",
         "{}",
     ),
     (
@@ -8053,6 +8063,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "playback_preview_thumbnails.position_ms", "Playback preview lookup time in milliseconds", ValueType::Int, Unit::Milliseconds,
         SettingValue::Int(0), Rule::NonNegativeU64, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "hdr_metadata.mode", "High dynamic range signalling kept when a movie is copied", ValueType::Text, Unit::Choice,
+        SettingValue::Text("preserve".into()),
+        Rule::Choice(&["off", "preserve", "strict"]),
+        BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
@@ -12728,6 +12744,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["auto", "standard", "performance", "yolo"],
         ),
         (
+            "disc.bonus_extras_policy",
+            "Bonus extras handling (Auto-save, Review before saving, Skip extras)",
+            "review",
+            &["auto", "review", "skip"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -13195,6 +13217,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.overlay_lower_third", "Live motion-graphics lower-third banner (Headline | Subtitle)", ""),
         ("nle.timecode_start", "Recording start timecode", "01:00:00:00"),
         ("disc.preferred_languages", "Preferred audio and subtitle languages", "eng"),
+        (
+            "disc.bonus_extras_folder",
+            "Folder for saved bonus extras (empty keeps them beside the movie)",
+            "",
+        ),
+        (
+            "disc.bonus_extras_name_template",
+            "Bonus extras file name template ({movie}, {kind})",
+            "{movie} - {kind}",
+        ),
         (
             "disc.aacs_keydb_path",
             "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",
@@ -13718,6 +13750,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("tga_sequence_export.")
         || key == "animated_gif"
         || key.starts_with("animated_gif.")
+        || key == "hdr_metadata"
+        || key.starts_with("hdr_metadata.")
     {
         "nle_color"
     } else if key == "autopilot"

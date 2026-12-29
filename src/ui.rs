@@ -4133,6 +4133,563 @@ mod ui_tests {
     }
 
     #[test]
+    fn extras_details_dialog_offers_save_and_skip_during_review() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog");
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let extra = |title: u16, pgc: usize, label: &str, kind: &str| {
+            crate::bonus_extras::Extra {
+                title,
+                set: 1,
+                pgc,
+                label: label.into(),
+                kind: kind.into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            }
+        };
+
+        // A bonus disc under review offers both saving and skipping its extras.
+        let mut review = Job::new(data.path.join("disc"), None);
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "2 bonus extras found. Save them or skip them.".into();
+        review.extras = vec![
+            extra(1, 1, "MAIN FEATURE", "bonus"),
+            extra(2, 2, "TRAILER", "trailer"),
+        ];
+        app.selected = review.id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        for required in ["extras_save", "extras_skip"] {
+            assert!(
+                keys.contains(&required),
+                "the Extras review dialog must expose '{required}', got {keys:?}"
+            );
+        }
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Once saved, the extras can still be saved; skipping is no longer offered.
+        let mut saved = Job::new(data.path.join("disc"), None);
+        saved.name = "SAMPLE MOVIE".into();
+        saved.phase = "Saved".into();
+        saved.note = "1 bonus extra is ready to save beside the movie.".into();
+        saved.extras = vec![extra(3, 3, "TRAILER", "trailer")];
+        app.selected = saved.id.clone();
+        app.title = saved.name.clone();
+        app.jobs.push(saved);
+        app.page = Page::Details;
+
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save"),
+            "a saved job with extras still offers saving them, got {keys:?}"
+        );
+        assert!(
+            !keys.contains(&"extras_skip"),
+            "a saved job no longer offers skipping, got {keys:?}"
+        );
+    }
+
+    #[test]
+    fn extras_save_cleans_scratch_when_every_title_fails() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-scratch");
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let spec = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 9,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(std::slice::from_ref(&spec), &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&spec),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-dialog-test".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![crate::bonus_extras::Extra {
+            title: 1,
+            set: 1,
+            pgc: 1,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 1,
+            source: "bonus_disc".into(),
+        }];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase == "Extras review" {
+                    finished = Some(update);
+                    break;
+                }
+            }
+        }
+        let failed = finished.expect("extras_save worker should report failure back to Extras review");
+        assert!(
+            failed.note.contains("No bonus extra could be exported"),
+            "unexpected failure note: {}",
+            failed.note
+        );
+        let scratch = crate::queue::home()
+            .join("cache")
+            .join(&job_id)
+            .join("extras");
+        assert!(
+            !scratch.exists(),
+            "native extras_save left scratch directory behind on failure: {}",
+            scratch.display()
+        );
+    }
+
+    #[test]
+    fn extras_review_persisted_round_trip_and_empty_selection_refusal() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-persist-empty");
+        let disc = data.path.join("disc");
+        fs::create_dir_all(&disc).unwrap();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "extras-roundtrip-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let extra = crate::bonus_extras::Extra {
+            title: 2,
+            set: 1,
+            pgc: 2,
+            label: "TRAILER".into(),
+            kind: "trailer".into(),
+            secs: 90,
+            source: "bonus_disc".into(),
+        };
+
+        // 1. Persist an Extras review job and verify reload preserves its extras.
+        let mut review = Job::new(disc.clone(), Some(drive.clone()));
+        review.name = "SAMPLE BONUS".into();
+        review.phase = "Extras review".into();
+        review.note = "1 bonus extras found. Review them before saving.".into();
+        review.extras = vec![extra.clone()];
+        review.persist().unwrap();
+
+        let restored = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("persisted Extras review job must appear in history");
+        assert_eq!(restored.phase, "Extras review");
+        assert_eq!(restored.extras, vec![extra]);
+
+        // 2. Skip persists the cleared state so reload does not resurrect Extras review.
+        let mut app = App::new(start(true));
+        app.cfg.dest = data.path.join("out").display().to_string();
+        app.edit = app.cfg.clone();
+        app.selected = restored.id.clone();
+        app.title = restored.name.clone();
+        app.jobs.push(restored);
+        app.page = Page::Details;
+        app.action("extras_skip").unwrap();
+
+        let after_skip = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == review.id)
+            .expect("skipped job remains in history");
+        assert_eq!(after_skip.phase, "Bonus disc");
+        assert!(after_skip.extras.is_empty());
+
+        // 3. An Extras review job with empty extras must NOT offer Save or report Saved/0 saved.
+        let mut empty_review = Job::new(disc, Some(drive));
+        empty_review.name = "EMPTY BONUS".into();
+        empty_review.phase = "Extras review".into();
+        empty_review.note = "Legacy review without extras".into();
+        empty_review.extras.clear();
+        let empty_id = empty_review.id.clone();
+        app.selected = empty_id.clone();
+        app.title = empty_review.name.clone();
+        app.jobs.push(empty_review);
+        app.page = Page::Details;
+
+        let mut c = Canvas::new(1200, 750);
+        app.draw(&mut c);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            !keys.contains(&"extras_save"),
+            "empty Extras review must not offer Save extras, got {keys:?}"
+        );
+        assert!(
+            keys.contains(&"extras_skip"),
+            "empty Extras review should still allow Skip extras, got {keys:?}"
+        );
+        let err = app.action("extras_save").unwrap_err();
+        assert!(
+            err.contains("No bonus extras"),
+            "extras_save on empty selection must be refused, got: {err}"
+        );
+        let unchanged = app.jobs.iter().find(|j| j.id == empty_id).unwrap();
+        assert_eq!(unchanged.phase, "Extras review");
+        assert!(!unchanged.note.contains("0 bonus extras saved"));
+    }
+
+    #[test]
+    fn extras_save_partial_failure_keeps_failed_titles_and_errors_for_retry() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("extras-dialog-partial-retry");
+
+        let clip = crate::media_pipeline::mpeg2::generate_mpeg2_clip(
+            &crate::media_pipeline::mpeg2::Mpeg2ClipSpec {
+                width: 64,
+                height: 48,
+                aspect: crate::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+                frame_count: 4,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            },
+        );
+        let make_sector = |id: u8, payload: &[u8]| -> [u8; 2048] {
+            let mut out = [0xff; 2048];
+            out[..14].copy_from_slice(&[0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0x89, 0xc3, 0xf8, 0]);
+            out[14..18].copy_from_slice(&[0, 0, 1, id]);
+            let size = payload.len() + 8;
+            out[18..20].copy_from_slice(&(size as u16).to_be_bytes());
+            out[20..28].copy_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+            out[28..28 + payload.len()].copy_from_slice(payload);
+            let at = 20 + size;
+            out[at..at + 4].copy_from_slice(&[0, 0, 1, 0xbe]);
+            out[at + 4..at + 6].copy_from_slice(&((2048 - at - 6) as u16).to_be_bytes());
+            out
+        };
+        let mut valid_vob = Vec::new();
+        for chunk in clip.chunks(1900) {
+            valid_vob.extend_from_slice(&make_sector(0xe0, chunk));
+        }
+        let mut spu = vec![
+            0, 0, 0, 4, 0, 0, 0, 0, 1, 3, 0xe1, 0x42, 4, 0xf0, 3, 5, 0, 0, 3, 0, 0, 1, 6, 0, 28,
+            0, 31, 0xff, 0x90, 0, 0x30, 0x90, 0, 0x30,
+        ];
+        let spu_size = spu.len() as u16;
+        spu[..2].copy_from_slice(&spu_size.to_be_bytes());
+        let mut private = vec![0x20];
+        private.extend(spu);
+        valid_vob.extend_from_slice(&make_sector(0xbd, &private));
+        let last_sector = (valid_vob.len() / 2048) as u32 - 1;
+
+        let disc = data.path.join("disc");
+        let video_ts = disc.join("VIDEO_TS");
+        fs::create_dir_all(&video_ts).unwrap();
+        let vts1 = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 1,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![
+                crate::disc_optical::ifo::PgcSpec {
+                    chapters: 2,
+                    cells: vec![
+                        crate::disc_optical::ifo::CellSpec {
+                            vob_id: 1,
+                            cell_id: 1,
+                            first_sector: 0,
+                            last_sector,
+                            duration_secs: 1,
+                        },
+                        crate::disc_optical::ifo::CellSpec {
+                            vob_id: 1,
+                            cell_id: 2,
+                            first_sector: 0,
+                            last_sector,
+                            duration_secs: 1,
+                        },
+                    ],
+                    vm_commands: vec![],
+                },
+                crate::disc_optical::ifo::PgcSpec {
+                    chapters: 1,
+                    cells: vec![crate::disc_optical::ifo::CellSpec {
+                        vob_id: 1,
+                        cell_id: 1,
+                        first_sector: 0,
+                        last_sector,
+                        duration_secs: 1,
+                    }],
+                    vm_commands: vec![],
+                },
+            ],
+        };
+        let vts2_bad = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector: 400,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let vts_list_bad = vec![vts1.clone(), vts2_bad];
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(&vts_list_bad, &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_01_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts1),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_02_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts_list_bad[1]),
+        )
+        .unwrap();
+        fs::write(video_ts.join("VTS_01_1.VOB"), &valid_vob).unwrap();
+        fs::write(video_ts.join("VTS_02_1.VOB"), &valid_vob[..2 * 2048]).unwrap();
+
+        let out_dir = data.path.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut app = App::new(start(true));
+        app.cfg.dest = out_dir.display().to_string();
+        app.edit = app.cfg.clone();
+
+        let drive = Drive {
+            root: disc.clone(),
+            key: "bonus-partial-retry-key".into(),
+            label: "SAMPLE_BONUS".into(),
+            kind: "DVD".into(),
+        };
+        let mut review = Job::new(disc.clone(), Some(drive));
+        review.name = "Sample".into();
+        review.phase = "Extras review".into();
+        review.extras = vec![
+            crate::bonus_extras::Extra {
+                title: 2,
+                set: 1,
+                pgc: 2,
+                label: "TRAILER".into(),
+                kind: "trailer".into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            },
+            crate::bonus_extras::Extra {
+                title: 3,
+                set: 2,
+                pgc: 1,
+                label: "BEHIND THE SCENES".into(),
+                kind: "behind_the_scenes".into(),
+                secs: 1,
+                source: "bonus_disc".into(),
+            },
+        ];
+        let job_id = review.id.clone();
+        app.selected = job_id.clone();
+        app.title = review.name.clone();
+        app.jobs.push(review);
+        app.page = Page::Details;
+
+        // First attempt: title 2 saves, title 3 fails due to truncated VOB.
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut partial = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase != "Bonus extras" {
+                    partial = Some(update);
+                    break;
+                }
+            }
+        }
+        let partial = partial.expect("extras_save worker should report partial save back to UI");
+        assert_eq!(partial.phase, "Extras review");
+        assert_eq!(
+            partial.extras.len(),
+            1,
+            "only the failed title should remain queued for retry: {:?}",
+            partial.extras
+        );
+        assert_eq!(partial.extras[0].title, 3);
+        assert_eq!(partial.extras_failed.len(), 1);
+        assert_eq!(partial.extras_failed[0].title, 3);
+        assert_eq!(partial.extras_failed[0].kind, "behind_the_scenes");
+        assert!(!partial.extras_failed[0].error.is_empty());
+        assert!(
+            partial.note.contains("1 bonus extras saved")
+                && partial.note.contains("1 failed")
+                && partial.note.contains("Title 3 (Behind the Scenes)"),
+            "partial-save note must keep per-title failure detail: {}",
+            partial.note
+        );
+        assert!(
+            out_dir.join("Sample - Trailer.mp4").is_file(),
+            "healthy title 2 must have been saved"
+        );
+        assert!(
+            !out_dir.join("Sample - Behind the Scenes.mp4").exists(),
+            "failed title 3 must not exist yet"
+        );
+
+        // Persisted history also keeps the failed title and per-title error.
+        let persisted = crate::queue::history()
+            .into_iter()
+            .find(|j| j.id == job_id)
+            .expect("partial-save job must persist in history");
+        assert_eq!(persisted.phase, "Extras review");
+        assert_eq!(persisted.extras.len(), 1);
+        assert_eq!(persisted.extras[0].title, 3);
+        assert_eq!(persisted.extras_failed, partial.extras_failed);
+
+        // Update UI state with the worker result and verify retry/skip controls render cleanly.
+        app.jobs[0] = partial;
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        let keys: Vec<&str> = app.hits.iter().map(|h| h.action.as_str()).collect();
+        assert!(
+            keys.contains(&"extras_save") && keys.contains(&"extras_skip"),
+            "partial-failure review dialog must offer retry and skip, got {keys:?}"
+        );
+        for i in 0..app.hits.len() {
+            for j in (i + 1)..app.hits.len() {
+                let a = &app.hits[i];
+                let b = &app.hits[j];
+                let overlap =
+                    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+                assert!(
+                    !overlap,
+                    "Overlapping partial-failure Extras dialog hitboxes: '{}' and '{}'",
+                    a.action, b.action
+                );
+            }
+        }
+
+        // Repair VTS 2 so title 3 is readable, then retry ONLY the failed title via extras_save.
+        let vts2_good = crate::disc_optical::ifo::VtsSpec {
+            vts_number: 2,
+            aspect: crate::disc_optical::ifo::AspectRatio::Ratio4x3,
+            angles: 1,
+            audio_tracks: vec![],
+            pgcs: vec![crate::disc_optical::ifo::PgcSpec {
+                chapters: 1,
+                cells: vec![crate::disc_optical::ifo::CellSpec {
+                    vob_id: 1,
+                    cell_id: 1,
+                    first_sector: 0,
+                    last_sector,
+                    duration_secs: 1,
+                }],
+                vm_commands: vec![],
+            }],
+        };
+        let vts_list_good = vec![vts1, vts2_good];
+        fs::write(
+            video_ts.join("VIDEO_TS.IFO"),
+            crate::disc_optical::ifo::build_vmg_ifo(&vts_list_good, &[]),
+        )
+        .unwrap();
+        fs::write(
+            video_ts.join("VTS_02_0.IFO"),
+            crate::disc_optical::ifo::build_vts_ifo(&vts_list_good[1]),
+        )
+        .unwrap();
+        fs::write(video_ts.join("VTS_02_1.VOB"), &valid_vob).unwrap();
+
+        app.action("extras_save").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut retried = None;
+        while Instant::now() < deadline {
+            if let Ok(update) = app.rx.recv_timeout(Duration::from_millis(50)) {
+                if update.phase != "Bonus extras" {
+                    retried = Some(update);
+                    break;
+                }
+            }
+        }
+        let retried = retried.expect("retry extras_save worker should finish");
+        assert_eq!(retried.phase, "Saved", "unexpected retry phase/note: {}", retried.note);
+        assert!(retried.extras.is_empty(), "extras should clear after retry succeeds");
+        assert!(
+            retried.extras_failed.is_empty(),
+            "extras_failed should clear after retry succeeds"
+        );
+        assert!(
+            out_dir.join("Sample - Behind the Scenes.mp4").is_file(),
+            "retried title 3 must now be saved"
+        );
+        assert!(
+            !out_dir.join("Sample - Trailer (2).mp4").exists(),
+            "retry must only re-export failed title 3, not already-saved title 2"
+        );
+    }
+
+    #[test]
     fn settings_tab_hosts_the_live_config_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("settings-tab");
