@@ -1343,4 +1343,42 @@ mod tests {
         let error = parse_options(&request, true).unwrap_err();
         assert!(error.contains("time range"), "the error named {error}");
     }
+
+    #[test]
+    fn the_preview_carries_the_picture_before_and_the_picture_after() {
+        let width = 8usize;
+        let height = 6usize;
+        let work = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("emboss-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let source = work.join("bump.ppm");
+        let profile = [40u8, 90, 200, 240, 200, 90, 40, 20];
+        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for _ in 0..height {
+            for sample in profile {
+                bytes.extend_from_slice(&[sample, sample, sample]);
+            }
+        }
+        std::fs::write(&source, bytes).unwrap();
+        let request = json!({
+            "source": source,
+            "angle": 45.0,
+            "strength": 70.0,
+            "depth": 60.0,
+            "contrast": 25.0,
+            "blend": 90.0,
+            "grayscale": false,
+        });
+        let preview = preview(&request).expect("the preview reads the picture");
+        assert_eq!(preview.width, width);
+        assert_eq!(preview.height, height);
+        assert_eq!(preview.before.len(), width * height * 4);
+        assert_eq!(preview.after.len(), width * height * 4);
+        assert_eq!(preview.before[0], profile[0], "the source is carried whole");
+        assert_eq!(preview.before[3], 255, "the source is opaque");
+        assert_ne!(preview.after, preview.before, "the relief is cast over it");
+        assert_eq!(preview.after[3], 255, "the relief keeps the alpha");
+        let _ = std::fs::remove_file(&source);
+    }
 }
