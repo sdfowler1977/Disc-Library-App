@@ -199,6 +199,48 @@ impl Image {
     }
 }
 
+/// Read-only borrowed view of a retained picture's dimensions and samples.
+///
+/// This view intentionally does not implement `Clone` or `Copy` and borrows
+/// fixed slices instead of exposing `&Image`, so callers cannot use
+/// `decoded.image().clone()` to duplicate pixel buffers outside the active R16
+/// memory reservation. Copying a retained [`Decoded`] picture goes through
+/// [`Decoded::try_clone`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct ImageView<'a> {
+    /// The width of the picture in pixels.
+    pub width: u32,
+    /// The height of the picture in pixels.
+    pub height: u32,
+    /// Read-only view of the red, green and blue samples of every pixel.
+    pub rgb: &'a [u8],
+    /// Read-only view of the alpha sample of every pixel when present.
+    pub alpha: Option<&'a [u8]>,
+}
+
+impl<'a> ImageView<'a> {
+    /// Total pixel buffer bytes this view references.
+    pub fn retained_bytes(&self) -> usize {
+        self.rgb
+            .len()
+            .saturating_add(self.alpha.map_or(0, <[u8]>::len))
+    }
+
+    /// The number of pixels in the picture.
+    pub fn pixels(&self) -> usize {
+        self.width as usize * self.height as usize
+    }
+
+    /// The colour of one pixel.
+    pub fn colour(&self, pixel: usize) -> [u8; 3] {
+        [
+            self.rgb[pixel * 3],
+            self.rgb[pixel * 3 + 1],
+            self.rgb[pixel * 3 + 2],
+        ]
+    }
+}
+
 /// A written picture.
 #[derive(Clone, Debug)]
 pub struct Encoded {
@@ -264,9 +306,18 @@ impl Decoded {
         })
     }
 
-    /// Read-only view of the retained picture.
-    pub fn image(&self) -> &Image {
-        &self.image
+    /// Read-only borrowed view of the retained picture.
+    ///
+    /// Returns an [`ImageView`] rather than `&Image` so callers cannot call
+    /// `decoded.image().clone()` to copy pixel buffers outside the active R16
+    /// memory reservation.
+    pub fn image(&self) -> ImageView<'_> {
+        ImageView {
+            width: self.image.width,
+            height: self.image.height,
+            rgb: &self.image.rgb,
+            alpha: self.image.alpha.as_deref(),
+        }
     }
 
     /// The width of the retained picture in pixels.
@@ -310,24 +361,27 @@ impl Decoded {
         self.image.alpha.as_deref_mut()
     }
 
-    /// Replace the retained picture after validating its buffers and adjusting
-    /// the live memory reservation to cover the new buffer size.
+    /// Replace the retained picture after validating its buffers and reserving
+    /// peak simultaneous memory (both the currently retained buffers and the
+    /// incoming replacement buffers) before dropping the old buffers and
+    /// shrinking the reservation to the new size.
     pub fn replace_image(&mut self, image: Image) -> Result<(), String> {
         image.validate_buffers()?;
         let next_bytes = image.retained_bytes() as u64;
-        let current_bytes = self.memory_lease.bytes();
-        if next_bytes > current_bytes {
-            self.memory_lease.expand(next_bytes - current_bytes, 0)?;
+        if next_bytes > 0 {
+            self.memory_lease
+                .expand(next_bytes, self.unreserved_resident_bytes() as u64)?;
         }
-        self.image = image;
-        if next_bytes < current_bytes {
-            self.memory_lease.shrink(next_bytes);
-        }
+        let old_image = std::mem::replace(&mut self.image, image);
+        drop(old_image);
+        self.memory_lease.shrink(next_bytes);
         Ok(())
     }
 
-    /// Replace the colour samples while keeping buffer dimensions and the live
-    /// memory reservation in sync.
+    /// Replace the colour samples while reserving peak simultaneous memory
+    /// (both the currently retained picture buffers and the incoming colour
+    /// buffer) before dropping the old colour buffer and shrinking the
+    /// reservation back to the retained size.
     pub fn set_rgb(&mut self, rgb: Vec<u8>) -> Result<(), String> {
         let expected = self
             .image
@@ -337,42 +391,44 @@ impl Decoded {
         if rgb.len() != expected {
             return Err("the picture holds a wrong number of colour samples".into());
         }
+        let incoming_bytes = rgb.len() as u64;
         let next_bytes = rgb
             .len()
             .saturating_add(self.image.alpha.as_ref().map_or(0, Vec::len))
             as u64;
-        let current_bytes = self.memory_lease.bytes();
-        if next_bytes > current_bytes {
-            self.memory_lease.expand(next_bytes - current_bytes, 0)?;
+        if incoming_bytes > 0 {
+            self.memory_lease
+                .expand(incoming_bytes, self.unreserved_resident_bytes() as u64)?;
         }
-        self.image.rgb = rgb;
-        if next_bytes < current_bytes {
-            self.memory_lease.shrink(next_bytes);
-        }
+        let old_rgb = std::mem::replace(&mut self.image.rgb, rgb);
+        drop(old_rgb);
+        self.memory_lease.shrink(next_bytes);
         Ok(())
     }
 
-    /// Replace, add, or remove the alpha plane while adjusting the live memory
-    /// reservation before any growth and releasing headroom on shrink.
+    /// Replace, add, or remove the alpha plane while reserving peak
+    /// simultaneous memory (including both the old and incoming alpha planes
+    /// when replacing an existing plane) before dropping the old buffer and
+    /// shrinking the reservation to the retained size.
     pub fn set_alpha(&mut self, alpha: Option<Vec<u8>>) -> Result<(), String> {
         if let Some(plane) = &alpha {
             if plane.len() != self.image.pixels() {
                 return Err("the picture holds a wrong number of alpha samples".into());
             }
         }
+        let incoming_bytes = alpha.as_ref().map_or(0, Vec::len) as u64;
         let next_bytes = self
             .image
             .rgb
             .len()
             .saturating_add(alpha.as_ref().map_or(0, Vec::len)) as u64;
-        let current_bytes = self.memory_lease.bytes();
-        if next_bytes > current_bytes {
-            self.memory_lease.expand(next_bytes - current_bytes, 0)?;
+        if incoming_bytes > 0 {
+            self.memory_lease
+                .expand(incoming_bytes, self.unreserved_resident_bytes() as u64)?;
         }
-        self.image.alpha = alpha;
-        if next_bytes < current_bytes {
-            self.memory_lease.shrink(next_bytes);
-        }
+        let old_alpha = std::mem::replace(&mut self.image.alpha, alpha);
+        drop(old_alpha);
+        self.memory_lease.shrink(next_bytes);
         Ok(())
     }
 
@@ -383,7 +439,8 @@ impl Decoded {
         if self.image.alpha.is_none() {
             let pixels = self.image.pixels();
             let prev_bytes = self.memory_lease.bytes();
-            self.memory_lease.expand(pixels as u64, 0)?;
+            self.memory_lease
+                .expand(pixels as u64, self.unreserved_resident_bytes() as u64)?;
             let mut plane = Vec::new();
             if let Err(err) = plane.try_reserve_exact(pixels) {
                 self.memory_lease.shrink(prev_bytes);
@@ -402,7 +459,8 @@ impl Decoded {
     /// Remove the alpha plane (if any) and release its reserved bytes from the
     /// live ledger reservation.
     pub fn clear_alpha(&mut self) {
-        self.image.alpha = None;
+        let old_alpha = self.image.alpha.take();
+        drop(old_alpha);
         self.memory_lease.shrink(self.retained_bytes() as u64);
     }
 
