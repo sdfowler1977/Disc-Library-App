@@ -5138,6 +5138,7 @@ mod tests {
 
     #[test]
     fn whep_operation_non_destructive_restart_and_yolo_budget_restore() {
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let ep_name = "non-destructive-test";
         let started = operation(&json!({
             "action": "START",
