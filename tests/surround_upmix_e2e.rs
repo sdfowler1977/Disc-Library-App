@@ -187,6 +187,7 @@ struct Wav {
     samples: Vec<f32>,
     channels: u16,
     rate: u32,
+    channel_mask: Option<u32>,
 }
 
 impl Wav {
@@ -218,6 +219,7 @@ fn read_wav(path: &Path) -> Wav {
     let mut channels = 0u16;
     let mut rate = 0u32;
     let mut bits = 0u16;
+    let mut channel_mask: Option<u32> = None;
     let mut data: Option<(usize, usize)> = None;
     while offset + 8 <= bytes.len() {
         let id = &bytes[offset..offset + 4];
@@ -238,6 +240,20 @@ fn read_wav(path: &Path) -> Wav {
                 bytes[body + 7],
             ]);
             bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            if size >= 24 {
+                let cb_size = u16::from_le_bytes([bytes[body + 16], bytes[body + 17]]);
+                if cb_size >= 22 {
+                    channel_mask = Some(u32::from_le_bytes([
+                        bytes[body + 20],
+                        bytes[body + 21],
+                        bytes[body + 22],
+                        bytes[body + 23],
+                    ]));
+                }
+            }
+            if format == 0xfffe && size >= 26 {
+                format = u16::from_le_bytes([bytes[body + 24], bytes[body + 25]]);
+            }
         } else if id == b"data" {
             data = Some((body, size));
         }
@@ -267,6 +283,7 @@ fn read_wav(path: &Path) -> Wav {
         samples,
         channels,
         rate,
+        channel_mask,
     }
 }
 
@@ -1181,5 +1198,245 @@ fn the_served_surface_publishes_the_operation() {
     assert_eq!(payload["processed"], json!(1));
     assert_eq!(payload["layout"], json!("5.1"));
     assert!(output.exists(), "the served call writes its delivery");
-    assert_eq!(read_wav(&output).channels, 6);
+    let served_wav = read_wav(&output);
+    assert_eq!(served_wav.channels, 6);
+    assert_eq!(
+        served_wav.channel_mask,
+        Some(0x0000_060F),
+        "served 5.1 WAV writes FL FR FC LFE SL SR channel mask"
+    );
+
+    // A scoped missing-source failure over served MCP must not write an output
+    // and must leave the server live for subsequent calls.
+    let missing = root.join("does-not-exist.wav");
+    let bad_out = root.join("never-written.wav");
+    let failure = server.call(
+        "surround_upmix",
+        json!({
+            "source": missing,
+            "output": bad_out,
+            "layout": "5.1",
+        }),
+    );
+    assert_eq!(
+        failure["isError"],
+        json!(true),
+        "missing source returns a scoped MCP tool error: {failure}"
+    );
+    assert!(!bad_out.exists(), "failed call must not write a delivery");
+    let post_tools = server.tools_list();
+    assert!(
+        post_tools["tools"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|t| t["name"] == json!("surround_upmix"))),
+        "server remains healthy after scoped failure"
+    );
+    let recovery_out = root.join("recovered.wav");
+    let recovery = server.call(
+        "surround_upmix",
+        json!({
+            "source": source,
+            "output": recovery_out,
+            "layout": "7.1.4",
+        }),
+    );
+    assert_ne!(recovery["isError"], json!(true), "{recovery}");
+    let rec_wav = read_wav(&recovery_out);
+    assert_eq!(rec_wav.channels, 12);
+    assert_eq!(rec_wav.channel_mask, Some(0x0002_D63F));
+}
+
+#[test]
+fn wav_channel_masks_match_requested_speaker_layouts() {
+    let scratch = Scratch::new("channel-masks");
+    let root = scratch.path();
+    let source = programme_wav(root);
+
+    let cases: &[(&str, u16, u32)] = &[
+        ("5.0", 5, 0x0000_0607),
+        ("5.1", 6, 0x0000_060F),
+        ("6.1", 7, 0x0000_070F),
+        ("7.1", 8, 0x0000_063F),
+        ("5.1.2", 8, 0x0000_560F),
+        ("5.1.4", 10, 0x0002_D60F),
+        ("7.1.4", 12, 0x0002_D63F),
+        ("5.1.6", 12, 0x000E_D60F),
+        ("7.1.6", 14, 0x000E_D63F),
+    ];
+    for &(layout, channels, expected_mask) in cases {
+        let output = root.join(format!("mask-{layout}.wav"));
+        let result = upmix(
+            &scratch.data(),
+            &json!({
+                "source": source,
+                "output": output,
+                "layout": layout,
+            }),
+        );
+        assert_eq!(
+            result["files"][0]["report"]["channel_mask"],
+            json!(expected_mask),
+            "{layout} report channel_mask"
+        );
+        let delivered = read_wav(&output);
+        assert_eq!(delivered.channels, channels, "{layout} channels");
+        assert_eq!(
+            delivered.channel_mask,
+            Some(expected_mask),
+            "{layout} WAV header dwChannelMask must match requested speaker layout"
+        );
+        assert_eq!(
+            expected_mask.count_ones() as u16,
+            channels,
+            "{layout} mask bit count"
+        );
+    }
+    // Same-channel-count layouts write distinct masks.
+    assert_ne!(
+        read_wav(&root.join("mask-7.1.wav")).channel_mask,
+        read_wav(&root.join("mask-5.1.2.wav")).channel_mask
+    );
+    assert_ne!(
+        read_wav(&root.join("mask-7.1.4.wav")).channel_mask,
+        read_wav(&root.join("mask-5.1.6.wav")).channel_mask
+    );
+}
+
+#[test]
+fn standard_memory_budget_refuses_oversized_programme_and_yolo_lifts_ceiling() {
+    let scratch = Scratch::new("memory-budget");
+    let data = scratch.data();
+    let root = scratch.path();
+    let source = programme_wav(root);
+
+    // Configure a tight 1 MiB Standard resident-memory ceiling via saved settings.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=1048576");
+
+    let refused_out = root.join("refused-714.wav");
+    let err = cli_fails(
+        &data,
+        &[
+            "--surround-upmix",
+            &json!({
+                "source": source,
+                "output": refused_out,
+                "layout": "7.1.4",
+                "resource_mode": "standard",
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        err.contains("memory") && err.contains("standard"),
+        "tight Standard ceiling must refuse full-programme upmix: {err}"
+    );
+    assert!(
+        !refused_out.exists(),
+        "refused Standard upmix must not write a partial delivery"
+    );
+
+    // Per-request YOLO mode lifts the software memory ceiling and delivers valid 7.1.4 audio.
+    let yolo_out = root.join("yolo-714.wav");
+    let yolo = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": yolo_out,
+            "layout": "7.1.4",
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(yolo["resource_mode"], json!("yolo"));
+    let report = &yolo["files"][0]["report"];
+    assert!(
+        report["memory_budget_bytes"].as_u64().unwrap_or(0) > 1_048_576,
+        "full-programme memory accounting must exceed the 1 MiB ceiling: {report}"
+    );
+    let delivered = read_wav(&yolo_out);
+    assert_eq!(delivered.channels, 12);
+    assert_eq!(delivered.frames(), FRAMES);
+    assert_eq!(delivered.channel_mask, Some(0x0002_D63F));
+}
+
+#[test]
+fn single_source_respects_runtime_workers_and_is_bit_exact() {
+    let scratch = Scratch::new("single-source-workers");
+    let data = scratch.data();
+    let root = scratch.path();
+    let source = programme_wav(root);
+
+    let out_serial = root.join("single-w1.wav");
+    let serial = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": out_serial,
+            "layout": "7.1.4",
+            "workers": 1,
+        }),
+    );
+    assert_eq!(serial["workers"], json!(1));
+    assert_eq!(serial["files"][0]["report"]["processing_workers"], json!(1));
+
+    let out_parallel = root.join("single-w4.wav");
+    let parallel = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": out_parallel,
+            "layout": "7.1.4",
+            "workers": 4,
+        }),
+    );
+    assert_eq!(parallel["workers"], json!(4));
+    assert_eq!(parallel["files"][0]["report"]["processing_workers"], json!(4));
+
+    // Single-source parallel output must be bit-identical to serial output.
+    let wav1 = read_wav(&out_serial);
+    let wav4 = read_wav(&out_parallel);
+    assert_eq!(wav1.channels, 12);
+    assert_eq!(wav4.channels, 12);
+    assert_eq!(wav1.channel_mask, Some(0x0002_D63F));
+    assert_eq!(wav4.channel_mask, Some(0x0002_D63F));
+    assert_eq!(
+        wav1.samples, wav4.samples,
+        "single-source workers=4 output must be bit-identical to workers=1"
+    );
+
+    // Explicit user-requested worker counts are honored without artificial clamping.
+    let out_high = root.join("single-w32.wav");
+    let high = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": out_high,
+            "layout": "5.1",
+            "workers": 32,
+        }),
+    );
+    assert_eq!(high["workers"], json!(32));
+    assert_eq!(high["files"][0]["report"]["processing_workers"], json!(32));
+
+    // YOLO without explicit workers uses all available CPU cores.
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let out_yolo = root.join("single-yolo.wav");
+    let yolo = upmix(
+        &data,
+        &json!({
+            "source": source,
+            "output": out_yolo,
+            "layout": "5.1",
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(yolo["workers"], json!(host_cores));
+    assert_eq!(
+        yolo["files"][0]["report"]["processing_workers"],
+        json!(host_cores)
+    );
 }
