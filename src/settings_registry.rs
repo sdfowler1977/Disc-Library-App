@@ -6108,6 +6108,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Halftone and print-style screen (source, output, cell_size, angle, angle_step, shape, mode, dither, dither_strength, intensity, ink, paper, black_generation, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
+    (
+        "watercolor_effect",
+        "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
+        "{}",
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (

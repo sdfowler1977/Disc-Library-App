@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7e618e1b0e66d9e0b34ca4bb04f8a51cf26d2c2e09be23dfd84bf41be5ee47b3",
+  "content_digest": "sha256:147fde2110a9c78ee1293a90bbf7fa110dbfcfa442dfda165971b1fd1a2aca0d",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -196,6 +196,22 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "watercolor_effect": {
+      "label": "Watercolour painting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "wash_strength:float",
+        "edge_intensity:float",
+        "palette_detail:uint",
+        "paper_texture:float",
+        "blend:float",
+        "paper_color:text",
+        "temporal_smooth:float",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
