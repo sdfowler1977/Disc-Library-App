@@ -16,6 +16,19 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "target_quality_encoding" => {
+            props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
+            for (key, min, max) in [
+                ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
+                ("keyframe_interval", 1, u32::MAX), ("audio_kbps", 1, u32::MAX),
+                ("histogram_bins", 4, 256), ("block_delta", 0, 255),
+                ("block_change_percent", 0, 100), ("hard_cut_percent", 0, 100),
+            ] {
+                props[key] = json!({"type":"integer", "minimum":min, "maximum":max});
+            }
+            props["block_size"]["minimum"] = json!(2);
+            props["adaptive_window"]["minimum"] = json!(4);
+        }
         "webp_sequence" => {
             props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
             props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
@@ -243,6 +256,57 @@ fn properties(name: &str, props: &mut Value) {
                 "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
             });
         }
+        "adaptive_stream_export" => {
+            props["formats"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["renditions"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "integer", "minimum": 16},
+                        {"type": "object"}
+                    ]}}
+                ]
+            });
+            props["audio_tracks"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 0},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "integer", "minimum": 0}
+                    ]}}
+                ]
+            });
+            props["subtitles"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["subtitle_languages"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["fps"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 1}
+                ]
+            });
+            props["naming"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]
+            });
+        }
         _ => sound::properties(name, props),
     }
 }
@@ -251,6 +315,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "target_quality_encoding" {
+        schema["required"] = json!(["source", "output"]);
+    }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);

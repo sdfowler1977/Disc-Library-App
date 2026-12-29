@@ -5834,8 +5834,9 @@ mod tests {
     /// Every field the operations widget declaration publishes is accepted by
     /// the request table, so a GUI or MCP client can never declare a field the
     /// engine then rejects. Declared `*_file` fields travel under their wire
-    /// name, and an operation that declares actions or roles must accept the
-    /// `action` or `role` key.
+    /// name, conversion profile parameters travel under the `overrides` object
+    /// the panel builds, and an operation that declares actions or roles must
+    /// accept the `action` or `role` key.
     #[test]
     fn the_operations_widget_declaration_and_the_request_table_agree() {
         let document: Value = serde_json::from_str(include_str!(
@@ -5867,8 +5868,14 @@ mod tests {
                     "bindings_file" => "bindings",
                     other => other,
                 };
+                let nested = operation == "conversion_profiles"
+                    && fields
+                        .get("overrides")
+                        .and_then(|value| value.get("properties"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|properties| properties.contains_key(wire));
                 assert!(
-                    fields.contains_key(wire),
+                    fields.contains_key(wire) || nested,
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
@@ -7101,6 +7108,14 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
         };
     }
+    if name == "adaptive_stream_export" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [source, output] =>
+                Ok(json!({"source":source, "output":output}).to_string()),
+            _ => Err("Use --adaptive-stream-export SOURCE OUTPUT or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -7164,6 +7179,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
@@ -7833,6 +7849,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "target_quality_encoding" {
+        crate::scene_cut::target_quality::validate_defaults(&values)?;
+    }
     if name == "beat_analysis" {
         crate::beat_analysis::validate_defaults(&values)?;
     }
@@ -8107,6 +8126,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "target_quality_encoding" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::scene_cut::target_quality::operation(&x, Some(cancel))
+        }
         "watch_folder_auto_convert" => {
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
@@ -8115,6 +8139,11 @@ pub fn operation_cancellable(
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
             crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
+        }
+        "tga_sequence_export" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tga_sequence::operation_with_cancel(&x, Some(cancel))
         }
         _ => execute_operation(name, input, false, None),
     }
@@ -8250,6 +8279,19 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
 /// Resolve the same defaults as execution before the operator has selected media.
 pub(crate) fn voice_panel_defaults() -> R<Value> {
     merged_operation_fields("live_voice_chain", &serde_json::json!({}), true, true)
+}
+
+pub(crate) fn quality_panel_defaults() -> R<Value> {
+    merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn gui_target_quality(
+    input: &str,
+    progress: &crate::scene_cut::target_quality::Progress,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("target_quality_encoding", input, true)?;
+    crate::scene_cut::target_quality::encode(&fields, Some(&progress.cancel), Some(progress))
 }
 
 fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
@@ -8612,6 +8654,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
+                | "target_quality_encoding"
                 | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
@@ -8837,6 +8880,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -9698,6 +9742,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
@@ -9721,6 +9766,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
