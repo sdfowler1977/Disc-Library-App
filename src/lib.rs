@@ -37,6 +37,7 @@ pub mod video_stabilizer;
 pub mod studio_audio_mixer;
 pub mod proxy_smartrender;
 pub mod time_remap;
+pub mod frame_interpolation;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod legacy_intake;
