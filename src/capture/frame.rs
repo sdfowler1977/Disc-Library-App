@@ -77,6 +77,16 @@ pub struct Frame {
     pub bgra: Vec<u8>,
 }
 
+impl disc_library::live_highlight_clips::Canvas for Frame {
+    fn size(&self) -> (usize, usize) {
+        (self.width as usize, self.height as usize)
+    }
+
+    fn bgra(&self) -> &[u8] {
+        &self.bgra
+    }
+}
+
 impl Frame {
     /// A zero-filled frame of the given size.
     pub fn new(width: u32, height: u32, pts_ms: u64) -> Self {

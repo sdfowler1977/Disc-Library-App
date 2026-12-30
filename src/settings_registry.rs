@@ -7056,6 +7056,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"filesystem":"iso9660_udf","write_speed":0,"verify_after_burn":true,"finalize_disc":true,"mp3_bitrate_kbps":192}"#,
     ),
     (
+        "live_highlight_clips",
+        "Live highlight clips. Start on a running capture or stream (feed, output folder), check status, stop or cancel. Process a saved recording with source and output folder. Tune sensitivity, cue weights, baseline, pre-roll, post-roll, merge gap, orientation, crop focus, prefix, workers and yolo.",
+        r#"{"prefix":"Highlight","sensitivity":0.75,"audio_weight":1.0,"visual_weight":1.0,"baseline_ms":3000,"pre_roll_ms":5000,"post_roll_ms":3000,"merge_gap_ms":2000,"orientation":"source","focus_x":0.5,"focus_y":0.5,"workers":0,"yolo":false}"#,
+    ),
+    (
         "live_chapter_markers",
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
         "{}",

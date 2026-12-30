@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:f291f5eff434c9ca70cd0a826a9db2a01abac0a165bc1d7d3a403a40ae25eef1",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -2577,6 +2577,34 @@
         "drift_ppm:int",
         "stems:list:name.text|track.uint|channels.text|offset_ms.int",
         "markers:list:kind.text|frame.uint|end_frame.uint|label.text"
+      ]
+    },
+    "live_highlight_clips": {
+      "label": "Live highlight clips",
+      "actions": [
+        "start",
+        "status",
+        "stop",
+        "cancel",
+        "process"
+      ],
+      "fields": [
+        "feed:choice:capture|stream",
+        "source:path",
+        "output:path",
+        "prefix:text",
+        "sensitivity:float",
+        "pre_roll_ms:uint",
+        "post_roll_ms:uint",
+        "merge_gap_ms:uint",
+        "orientation:choice:source|landscape|portrait",
+        "workers:uint",
+        "audio_weight:float",
+        "visual_weight:float",
+        "baseline_ms:uint",
+        "focus_x:float",
+        "focus_y:float",
+        "yolo:bool"
       ]
     },
     "live_chapter_markers": {

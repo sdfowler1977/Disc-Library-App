@@ -51,6 +51,7 @@ use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
 use disc_library::render_delay_filter::RenderDelayControl;
+use disc_library::live_highlight_clips::{Feed as HighlightFeed, Program as HighlightProgram};
 
 /// Independent streaming encoder configuration resolved from the `stream.*`
 /// keys in `SettingsRegistry`, completely decoupled from local recording
@@ -2643,6 +2644,13 @@ fn run(
     });
 
     let fps = settings.studio.fps;
+    let highlight_feed = |feed| HighlightProgram::new(
+        feed, fps, audio_dsp.sample_rate, audio_dsp.channel_count as u16,
+    );
+    let recording_highlights = (role != Output::Stream)
+        .then(|| highlight_feed(HighlightFeed::Capture));
+    let stream_highlights = (live_dests != 0)
+        .then(|| highlight_feed(HighlightFeed::Stream));
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
     let start = Instant::now();
     let mut count = 0u64;
@@ -3032,6 +3040,24 @@ fn run(
         // One clock drives the monitor, camera and live meters when a stream
         // and recording coexist. The remaining worker takes over on detach.
         let program = Arc::new(frame.canvas);
+        if let Some(feed) = recording_highlights.as_ref().filter(|feed| feed.attached()) {
+            if let Ok(clock) = pause.lock() {
+                let status = clock.status();
+                drop(clock);
+                if status.state != PauseState::Paused && !ad_skip_gate.load(Ordering::Acquire) {
+                    let paused = status.paused_ms();
+                    feed.picture(pts.saturating_sub(paused), &program,
+                        replay_audio_pts.saturating_sub(paused),
+                        chunk.as_ref().map_or(&[], |c| c.samples.as_slice()));
+                }
+            }
+        }
+        if let Some(feed) = &stream_highlights {
+            let sound = aligned_stream.as_ref().map(|(_, c)| c)
+                .or(app_stream_override.as_ref()).or(chunk.as_ref());
+            feed.picture(pts, &program, aligned_stream.as_ref().map_or(replay_audio_pts, |(at, _)| *at),
+                sound.map_or(&[], |c| c.samples.as_slice()));
+        }
         let vcam_feed = control.as_ref().and_then(|control| {
             let ctrl = control.lock().ok()
                 .filter(|c| role != Output::Stream || c.program_recorders == 0)?;
@@ -3262,6 +3288,13 @@ fn run(
             &mut program_aligner,
             &mut stream_aligner,
         )? {
+            if let Some(feed) = &recording_highlights {
+                let paused = pause.lock().map_or(0, |p| p.status().paused_ms());
+                feed.audio_tail(tail_pts_ms.saturating_sub(paused), &tail_chunk.samples);
+            }
+            if let Some(feed) = &stream_highlights {
+                feed.audio_tail(tail_pts_ms, &tail_stream_override.as_ref().unwrap_or(&tail_chunk).samples);
+            }
             let stream_tail_bytes = tail_stream_override
                 .as_ref()
                 .map(super::encoder::audio_packet_bytes);

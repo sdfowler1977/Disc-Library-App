@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::disc::R;
+#[path = "highlight_operation.rs"]
+pub(crate) mod highlights;
 use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
 
 /// Inspect current compute selection with actual device discovery.
@@ -7510,6 +7512,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "conversion_profiles"
             | "jpeg2000"
             | "live_chapter_markers"
+            | "live_highlight_clips"
             | "scene_collections"
             | "scene_cut"
             | "target_quality_encoding"
@@ -7943,6 +7946,11 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == highlights::NAME {
+        let input = Value::Object(values.clone());
+        crate::operation_contract::check(name, &input, true)?;
+        highlights::validate(&input, true)?;
+    }
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
     }
@@ -8501,6 +8509,7 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        highlights::NAME => highlights::operation(&operation_input(name, input, false)?, cancel),
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8679,6 +8688,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    if name == highlights::NAME {
+        highlights::validate(request, defaults)?;
+    }
     if name == "autopilot" {
         autopilot::validate_fields(&explicit, false)?;
     }
@@ -9068,6 +9080,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "live_highlight_clips"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10521,6 +10534,7 @@ fn run_operation_inner(
         }
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
+        highlights::NAME => highlights::operation(&x, &std::sync::atomic::AtomicBool::new(false)),
         "auto_reframe" => {
             sync_memory_budget_settings()?;
             crate::auto_reframe::operation(&x)

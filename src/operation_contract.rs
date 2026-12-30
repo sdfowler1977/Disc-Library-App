@@ -498,7 +498,19 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "watch_state" {
+    if name == "live_highlight_clips" {
+        for key in ["focus_x", "focus_y", "sensitivity"] {
+            props[key]["minimum"] = json!(0);
+            props[key]["maximum"] = json!(1);
+        }
+        for key in ["source", "output", "prefix"] {
+            props[key]["minLength"] = json!(1);
+        }
+        props["audio_weight"]["minimum"] = json!(0);
+        props["visual_weight"]["minimum"] = json!(0);
+        props["baseline_ms"]["minimum"] = json!(1);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "watch_state" {
         schema["required"] = json!(["action"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "motion_graphics" {

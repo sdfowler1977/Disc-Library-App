@@ -497,7 +497,7 @@ fn hevc_frame_to_decoded_yuv(
     )
 }
 
-fn stream_ordered_hevc_frames_from_software(
+pub(crate) fn stream_ordered_hevc_frames_from_software(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
     start: usize,
@@ -654,7 +654,7 @@ where
     sw_res
 }
 
-fn stream_ordered_av1_frames_from_software(
+pub(crate) fn stream_ordered_av1_frames_from_software(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
     start: usize,

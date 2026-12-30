@@ -10383,6 +10383,29 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "live_highlight_clips" {
+            let mut lines = vec![format!(
+                "{}  ·  {} pictures  ·  {} events  ·  {} clips saved  ·  {} workers",
+                resp["state"].as_str().unwrap_or_default(), resp["frames"], resp["events"],
+                resp["clip_count"], resp["workers"],
+            )];
+            if let Some(error) = resp["error"].as_str() {
+                push_wrapped(&mut lines, error.to_owned());
+            } else if resp["pending"] == true {
+                lines.push("Recording a highlight. Stop to save the available footage.".into());
+            } else if resp["state"] == "running" {
+                lines.push("Listening for audio and picture changes. Use Status to refresh.".into());
+            }
+            for clip in resp["clips"].as_array().into_iter().flatten().rev() {
+                lines.push(format!("{:.3} – {:.3} s  ·  {} × {}  ·  {} events  ·  {} audio tracks",
+                    clip["start_ms"].as_f64().unwrap_or_default()/1000.0,
+                    clip["end_ms"].as_f64().unwrap_or_default()/1000.0,
+                    clip["width"], clip["height"], clip["events"],
+                    clip["audio_frames"].as_array().map_or(0, Vec::len)));
+                push_wrapped(&mut lines, clip["path"].as_str().unwrap_or_default().to_owned());
+            }
+            return Some((lines, "Highlights"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11197,6 +11220,7 @@ fn operation_result_lines(
                 | "vhs_calibration"
                 | "vhs_restore"
                 | "auto_reframe"
+                | "live_highlight_clips"
                 | "legacy_intake"
                 | "radio_podcast"
                 | "restore_presets"
@@ -11801,10 +11825,14 @@ struct OperationPanel {
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    highlight_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.highlight_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11905,6 +11933,7 @@ impl Default for OperationPanel {
             movie: None,
             quality: None,
             watch_folder_stop: None,
+            highlight_cancel: None,
             watch_folder_progress_rx: None,
         }
     }
@@ -11912,6 +11941,12 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "live_highlight_clips" {
+            fields.retain(|field| crate::engine_cli::highlights::allowed(
+                self.action, field.split(':').next().unwrap_or_default(),
+            ));
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13188,6 +13223,7 @@ impl OperationPanel {
                 | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
+                | "live_highlight_clips"
                 | "ad_breaks"
                 | "scene_collections"
                 | "disc_mastering"
@@ -14643,6 +14679,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-highlights" {
+            if let Some(cancel) = &self.operation.highlight_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling highlights…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15009,6 +15052,10 @@ impl App {
                 .enumerate()
                 .find(|(_, entry)| *entry == value)
                 .ok_or("Unknown operation")?;
+            if self.operation.kind == "live_highlight_clips" || selected == "live_highlight_clips" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+            }
             if self.operation.kind == "library_export" && selected != "library_export" {
                 // An export folder must never become the next operation's media file.
                 self.operation.source.clear();
@@ -15024,7 +15071,9 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "watch_state" {
+            self.operation.action = if value == "live_highlight_clips" {
+                "start"
+            } else if value == "watch_state" {
                 self.operation.source.clear();
                 "continue"
             } else if value == "transport_srt" {
@@ -15827,6 +15876,14 @@ impl App {
                     .fields
                     .entry("container".into())
                     .or_insert_with(|| "auto".into());
+            }
+            if value == "live_highlight_clips" {
+                let options = crate::engine_cli::operation_input(value, "{}", true)?;
+                self.operation.fields.insert("feed".into(), "capture".into());
+                for (key, v) in options.as_object().into_iter().flatten() {
+                    let text = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
+                    if let Some(field) = self.operation.field_mut(key) { *field = text; }
+                }
             }
             if value == "video_stabilizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -16638,6 +16695,7 @@ impl App {
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
+                || (self.operation.kind == "live_highlight_clips" && field == "output")
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
@@ -16737,7 +16795,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "live_highlight_clips" && self.operation.action == "process" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.highlight_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| crate::engine_cli::highlights::operation(&input, &cancel));
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -17440,6 +17506,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.highlight_cancel = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18324,6 +18391,7 @@ impl App {
                 ("output_projector", "close") => "Close",
                 ("output_projector", "close_all") => "Close all",
                 ("output_projector", "status") => "Status",
+                ("live_highlight_clips", "process") => "From file",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
                 (_, "watch_stop") => "Stop watch",
@@ -18731,6 +18799,8 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("live_highlight_clips", "feed") => "Live source".into(),
+                        ("live_highlight_clips", "orientation") => "Clip framing".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -19268,6 +19338,23 @@ impl App {
                         "default_subtitle_language" => "Subtitle language",
                         _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "live_highlight_clips" {
+                    match key {
+                        "source" => "Recording file",
+                        "output" => "Clip folder",
+                        "prefix" => "File name prefix",
+                        "sensitivity" => "Sensitivity (0–1)",
+                        "pre_roll_ms" => "Pre-roll (ms)",
+                        "post_roll_ms" => "Post-roll (ms)",
+                        "merge_gap_ms" => "Merge gap (ms)",
+                        "audio_weight" => "Audio weight",
+                        "visual_weight" => "Motion weight",
+                        "baseline_ms" => "Baseline (ms)",
+                        "focus_x" => "Crop centre X (0–1)",
+                        "focus_y" => "Crop centre Y (0–1)",
+                        "workers" => "Workers (0 for automatic)",
+                        _ => key,
+                    }.to_owned()
                 } else if self.operation.kind == "clip_color_match" {
                     match key {
                         "reference" => "Reference clip or picture",
@@ -19415,6 +19502,14 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "live_highlight_clips" {
+                match self.operation.action {
+                    "start" => "Start clipping",
+                    "stop" => "Finish clipping",
+                    "cancel" => "Cancel clipping",
+                    "process" => "Save highlights",
+                    _ => "Refresh status",
+                }
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19464,7 +19559,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.highlight_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-highlights", "Cancel export", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -20061,6 +20158,7 @@ impl App {
                                     | "transport_rist"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
+                                    | "live_highlight_clips"
                                     | "ad_breaks"
                                     | "audio_loudness"
                                     | "audio_mastering"
@@ -21401,6 +21499,72 @@ mod operation_tests {
                 .expect("the audio sample is written");
         }
         writer.finish().expect("the panel fixture is finished");
+    }
+
+    #[test]
+    fn live_highlight_clips_panel_tracks_the_selected_action_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("highlights-panel");
+        let source = data.path.join("program.mp4");
+        write_adaptive_panel_movie(&source);
+        fs::write(data.path.join("studio.json"),
+            r#"{"overrides":{"live_highlight_clips":"{\"workers\":2,\"sensitivity\":0.99}"}}"#).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:live_highlight_clips").unwrap();
+        app.draw(&mut canvas);
+        for hit in ["op:action:start", "op:action:status", "op:action:process",
+            "op:action:stop", "op:action:cancel", "op:choice:feed:stream",
+            "op:field:output", "op:field:prefix", "op:field:sensitivity", "op:field:workers",
+            "op:field:pre_roll_ms", "op:field:post_roll_ms", "op:field:merge_gap_ms",
+            "op:choice:orientation:portrait", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+        }
+        assert_eq!(app.operation.field("workers"), "2");
+        assert_eq!(app.operation.field("sensitivity"), "0.99");
+        app.action("op:choice:feed:stream").unwrap();
+        app.action("op:choice:orientation:portrait").unwrap();
+        app.operation.output = data.path.to_string_lossy().into_owned();
+        app.operation.workers = "3".into();
+        let live = crate::engine_cli::operation_input("live_highlight_clips",
+            &app.operation.payload().unwrap(), true).unwrap();
+        assert_eq!(live["feed"], "stream");
+        assert_eq!(live["workers"], 3);
+        assert!(live.get("source").is_none());
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for hit in ["op:field:audio_weight", "op:field:visual_weight", "op:field:baseline_ms",
+            "op:field:focus_x", "op:field:focus_y", "op:toggle:yolo"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+        }
+        app.action("op:action:status").unwrap();
+        assert_eq!(app.operation.payload().unwrap(), r#"{"action":"status"}"#);
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        app.action("op:action:process").unwrap();
+        app.operation.source = data.path.join("absent.mp4").to_string_lossy().into_owned();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("absent.mp4"), "{}", app.operation.result);
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-highlights").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref()
+            .unwrap_or_else(|| panic!("{}", app.operation.result));
+        assert_eq!(response["clip_count"], 1, "{response}");
+        assert_eq!(response["workers_used"], 3);
+        let clip = &response["clips"][0];
+        assert_eq!((clip["width"].as_u64(), clip["height"].as_u64()), (Some(54), Some(96)));
+        assert!(std::path::Path::new(clip["path"].as_str().unwrap()).is_file());
+        assert!(app.operation.result.contains("clips saved"), "{}", app.operation.result);
+        app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_LIBRARY_HIGHLIGHTS_PANEL_PNG") {
+            fs::write(path, crate::snapshot_png::encode(canvas.w as usize, canvas.h as usize,
+                canvas.data(), &[])).unwrap();
+        }
     }
 
     #[test]

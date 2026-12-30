@@ -61,6 +61,7 @@ use super::upscale;
 use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseStatus};
 use crate::sr_engine::SrModel;
+use disc_library::live_highlight_clips::{Feed as HighlightFeed, Program as HighlightProgram};
 
 /// Smallest stationary block that counts as an overlay. A few pixels are
 /// sensor noise or encoder artefacts; a logo or a subtitle fragment is not.
@@ -1740,6 +1741,7 @@ pub fn start_basic_capture_with_pause(
             flag: stop_c.clone(),
             grabber: Some(grabber),
         };
+        let highlights = HighlightProgram::new(HighlightFeed::Capture, fps, 48_000, 2);
 
         while !stop_c.load(Ordering::Relaxed) {
             // A worker that falls behind prefers the freshest picture: the
@@ -1856,6 +1858,12 @@ pub fn start_basic_capture_with_pause(
                         }
                     }
                     write_basic_video(rec, out, recorded_hns)?;
+                    if highlights.attached() {
+                        let fitted = fit_to_encoder(out, rec.width as u32, rec.height as u32)?;
+                        highlights.picture(recorded_hns.max(0) as u64 / 10_000,
+                            &Arc::new(fitted), rec.audio_samples_written / 48,
+                            audio.as_ref().map_or(&[], |chunk| chunk.samples.as_slice()));
+                    }
                     let now_hns = recorded_hns;
                     let frame_dur_hns = 10_000_000 / fps as i64;
                     let target_samples =
@@ -2304,6 +2312,7 @@ pub fn start_basic_capture_with_pause(
             session.start_manual();
         }
         let mut sink_opt: Option<ActiveBasicSink> = None;
+        let highlights = HighlightProgram::new(HighlightFeed::Capture, fps, 48_000, 2);
         let mut last_output: Option<PathBuf> = None;
         let mut last_backend: Option<String> = None;
         let mut last_stop_reason = None;
@@ -2432,6 +2441,12 @@ pub fn start_basic_capture_with_pause(
                     }
                     let elapsed = recorded_now.saturating_sub(active.active_base);
                     let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
+                    if highlights.attached() {
+                        highlights.picture(recorded_now.as_millis() as u64,
+                            &Arc::new(fitted.clone()),
+                            active.active_base.as_millis() as u64 + active.audio_samples_written / 48,
+                            audio.as_ref().map_or(&[], |chunk| chunk.samples.as_slice()));
+                    }
                     if cfr {
                         if active.sink_frames > 0 {
                             let slots_before = ((elapsed.as_nanos() * active.fps_num)

@@ -664,6 +664,11 @@ impl Mp4Writer {
         })
     }
 
+    /// Update a streaming edit once its closing timestamp is known.
+    pub(crate) fn set_chapters(&mut self, chapters: Vec<MarkerSpan>) {
+        self.chapters = chapters;
+    }
+
     /// Supply the XMP document stored as one metadata item at the end of the
     /// media payload. The writer describes its location in the movie header.
     pub fn set_xmp(&mut self, xmp: Vec<u8>) {

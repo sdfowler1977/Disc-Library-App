@@ -221,7 +221,7 @@ pub fn cli(a: &[String]) -> R<String> {
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
         }
-        if name == "tiff_sequence_export" || name == "tga_sequence_export" {
+        if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "live_highlight_clips") {
             disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);
@@ -292,7 +292,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "audio_solo"
             | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset" | "audio_source_mix"
-            | "capture_start" | "capture_stop"
+            | "capture_start" | "capture_stop" | "live_highlight_clips"
             | "capture_pause" | "capture_resume"
             | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
             | "scene_collections" | "settings_get" | "settings_set"
