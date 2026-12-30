@@ -249,19 +249,19 @@ fn video_stbl(
     if let Some((tag, body)) = &format.config {
         entry.extend(atom(tag, body)?);
     }
-    // Replacing the codec does not change the display aperture, pixel
-    // aspect, field order or (for an ungraded export) colour signalling.
-    let descriptions = find(old, b"stsd")?
-        .get(8..)
-        .ok_or("Truncated sample table")?;
-    if let Some((_, start, end)) = children(descriptions)?.first().copied() {
+    // An ungraded review movie keeps the source display and colour
+    // metadata. A grade supplies its own PNG colour information.
+    if format.codec != *b"png " {
+        let descriptions = find(old, b"stsd")?
+            .get(8..)
+            .ok_or("Truncated sample table")?;
+        let (_, start, end) = children(descriptions)?.first().copied()
+            .ok_or("Missing visual sample entry")?;
         let extra = descriptions
             .get(start + 78..end)
             .ok_or("Truncated visual sample")?;
         for (tag, s, e) in children(extra)? {
-            if matches!(&tag, b"pasp" | b"clap" | b"fiel")
-                || (format.codec != *b"png "
-                    && matches!(&tag, b"colr" | b"mdcv" | b"clli" | b"gama"))
+            if matches!(&tag, b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama")
             {
                 entry.extend(atom(&tag, &extra[s..e])?);
             }
@@ -586,7 +586,7 @@ pub(crate) fn rewrite_iso(
             (durations, first_pts) = presentation_durations(stbl)?
         } else if matches!(
             &handler[8..12],
-            b"soun" | b"subt" | b"sbtl" | b"text" | b"clcp"
+            b"soun" | b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp" | b"tmcd"
         ) {
             chunks.extend(audio_chunks(stbl, &media)?);
         } else {

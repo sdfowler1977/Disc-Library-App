@@ -4713,26 +4713,47 @@ fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
 }
 
 fn format_combing_lines(response: &OperationValue) -> Vec<String> {
-    let mut lines = vec![format!(
-        "{} of {} frames affected   ·   {} × {}   ·   {} workers",
-        response["affected_frames"], response["frames"], response["width"],
-        response["height"], response["workers"]
-    ), format!("Combing   {} frames   ·   Blended fields   {} frames",
-        response["combed_frames"], response["blended_frames"])];
-    if let Some(path) = response["output"].as_str() {
-        push_wrapped(&mut lines, format!("Red combs · Cyan blends   {path}"));
-    }
-    if let Some(path) = response["report"].as_str() {
-        push_wrapped(&mut lines, format!("Report   {path}"));
-    }
+    let (comb, blend) = if response["output"].is_string() {
+        ("Combing (red)", "Blended fields (cyan)")
+    } else {
+        ("Combing", "Blended fields")
+    };
+    let mut lines = vec![
+        format!(
+            "{} of {} frames affected   ·   {} × {}   ·   {} workers",
+            response["affected_frames"],
+            response["frames"],
+            response["width"],
+            response["height"],
+            response["workers"]
+        ),
+        format!(
+            "{comb}   {} frames   ·   {blend}   {} frames",
+            response["combed_frames"], response["blended_frames"]
+        ),
+    ];
     for frame in response["findings"].as_array().into_iter().flatten() {
         for r in frame["regions"].as_array().into_iter().flatten() {
-            let kind = if r["artifact"] == "combing" { "Comb" } else { "Blend" };
+            let kind = if r["artifact"] == "combing" {
+                "Comb"
+            } else {
+                "Blend"
+            };
             lines.push(format!(
                 "{:.3} s   ·   Frame {}   ·   {kind}   ·   {} × {} at {}, {}   ·   {:.1} ms",
-                frame["timestamp_ms"].as_f64().unwrap_or_default() / 1000.0, frame["frame"],
-                r["width"], r["height"], r["x"], r["y"], r["duration_ms"].as_f64().unwrap_or_default()
+                frame["timestamp_ms"].as_f64().unwrap_or_default() / 1000.0,
+                frame["frame"],
+                r["width"],
+                r["height"],
+                r["x"],
+                r["y"],
+                r["duration_ms"].as_f64().unwrap_or_default()
             ));
+        }
+    }
+    for (key, label) in [("output", "Preview"), ("report", "Report")] {
+        if let Some(path) = response[key].as_str() {
+            push_wrapped(&mut lines, format!("{label}   {path}"));
         }
     }
     lines
@@ -17276,6 +17297,9 @@ impl App {
                 &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
+            } else if self.operation.kind == "combing_detection" && path_field && !active {
+                std::path::Path::new(&value).file_name()
+                    .and_then(|name| name.to_str()).unwrap_or(&value)
             } else {
                 &value
             },
@@ -18665,6 +18689,8 @@ impl App {
                 ("iso_archive", "verify") => "Verify",
                 ("iso_archive", "browse") => "Browse",
                 ("iso_archive", "extract") => "Extract",
+                ("combing_detection", "analyze") => "Analyze",
+                ("combing_detection", "preview") => "Preview",
                 ("jpeg2000", "probe") => "Probe",
                 ("jpeg2000", "encode_image") => "Encode img",
                 ("jpeg2000", "decode_image") => "Decode img",
@@ -20167,13 +20193,37 @@ impl App {
                 };
                 let lines_y =
                     result_y + 24 + status_offset + queue_offset + progress_offset + archive_progress_offset;
-                let rendered = operation_result_lines(
-                    self.operation.kind,
-                    self.operation.last_response.as_ref(),
-                    &self.operation.result,
-                );
+                let per_page = ((h - 68 - lines_y) / 20).max(1) as usize;
+                let rendered = if self.operation.kind == "combing_detection"
+                    && self.operation.last_response.is_some() && !self.operation.running
+                {
+                    // The completed job already formatted all regions. Avoid
+                    // building a movie's worth of strings on every redraw.
+                    let pages = self.operation.result.lines().count().div_ceil(per_page);
+                    let page = self.operation.job_page.min(pages.saturating_sub(1));
+                    if pages > 1 {
+                        c.txt(x + width - 365, result_y + 6, 180,
+                            &format!("Results {} of {pages}", page + 1), 13, false, SOFT);
+                        if page > 0 {
+                            self.btn(c, x + width - 178, result_y, 70, 32,
+                                &format!("op:jobs:{}", page - 1), "Back", 0);
+                        }
+                        if page + 1 < pages {
+                            self.btn(c, x + width - 100, result_y, 70, 32,
+                                &format!("op:jobs:{}", page + 1), "Next", 0);
+                        }
+                    }
+                    let lines = self.operation.result.lines().skip(page * per_page)
+                        .take(per_page).map(str::to_owned).collect();
+                    Some((lines, "Regions"))
+                } else {
+                    operation_result_lines(
+                        self.operation.kind,
+                        self.operation.last_response.as_ref(),
+                        &self.operation.result,
+                    )
+                };
                 if let Some((lines, label)) = rendered {
-                    let per_page = ((h - 68 - lines_y) / 20).max(1) as usize;
                     let page = self
                         .operation
                         .job_page
@@ -36928,16 +36978,33 @@ mod operation_tests {
         let report = data.path.join("Regions.json");
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
-        app.action(r#"cfg:set:combing_detection:{"workers":3,"sensitivity":0.9,"artifacts":"combing"}"#).unwrap();
-        assert!(app.action(r#"cfg:set:combing_detection:{"report":"redirect.json"}"#).is_err());
-        assert!(app.action(r#"cfg:set:combing_detection:{"overwrite":true}"#).is_err());
-        assert!(app.action("cfg:set:combing_detection.sensitivity:1.01").is_err());
-        app.action("cfg:set:combing_detection.min_pixels:10").unwrap();
+        app.action(
+            r#"cfg:set:combing_detection:{"workers":3,"sensitivity":0.9,"artifacts":"combing"}"#,
+        )
+        .unwrap();
+        assert!(app
+            .action(r#"cfg:set:combing_detection:{"report":"redirect.json"}"#)
+            .is_err());
+        assert!(app
+            .action(r#"cfg:set:combing_detection:{"overwrite":true}"#)
+            .is_err());
+        assert!(app
+            .action("cfg:set:combing_detection.sensitivity:1.01")
+            .is_err());
+        app.action("cfg:set:combing_detection.min_pixels:10")
+            .unwrap();
         app.action("operations_page").unwrap();
-        let page = operation_names().iter().position(|&name| name == "combing_detection").unwrap() / 4;
+        let page = operation_names()
+            .iter()
+            .position(|&name| name == "combing_detection")
+            .unwrap()
+            / 4;
         app.action(&format!("op:page:{page}")).unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:kind:combing_detection"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:kind:combing_detection"));
         app.action("op:kind:combing_detection").unwrap();
         assert_eq!(app.operation.action, "analyze");
         assert_eq!(app.operation.remap_defaults["sensitivity"], 0.9);
@@ -36959,28 +37026,52 @@ mod operation_tests {
             };
             assert!(controls.contains(&hit), "Missing {hit}");
         }
-        for hit in ["op:execute","op:pick:source","op:pick:output","op:pick:report","op:action:analyze"] {
+        for hit in [
+            "op:execute",
+            "op:pick:source",
+            "op:pick:output",
+            "op:pick:report",
+            "op:action:analyze",
+        ] {
             assert!(controls.contains(hit), "Missing {hit}");
         }
         app.action("op:fields:0").unwrap();
-        for (field, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap()),
-            ("report",report.to_str().unwrap()),("sensitivity","0.72"),("region_x","11"),
-            ("region_width","29"),("min_duration_ms","70"),("workers","2")] {
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("report", report.to_str().unwrap()),
+            ("sensitivity", "0.72"),
+            ("region_x", "11"),
+            ("region_width", "29"),
+            ("min_duration_ms", "70"),
+            ("workers", "2"),
+        ] {
             app.action(&format!("op:field:{field}")).unwrap();
             app.input(value);
         }
         app.action("op:choice:artifacts:both").unwrap();
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none() && !output.exists() && !report.exists());
-        assert!(app.operation.result.contains("source"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("source"),
+            "{}",
+            app.operation.result
+        );
         let mut movie = crate::media_pipeline::mp4::Mp4Writer::create(
-            &source, 64, 48, 25, &Default::default(), &[]).unwrap();
-        movie.set_video_codec(*b"b64a", [0;4], Vec::new());
+            &source,
+            64,
+            48,
+            25,
+            &Default::default(),
+            &[],
+        )
+        .unwrap();
+        movie.set_video_codec(*b"b64a", [0; 4], Vec::new());
         for _ in 0..5 {
             let mut pixels = Vec::new();
-            for i in 0..64*48 {
+            for i in 0..64 * 48 {
                 let light = if i / 64 % 2 == 0 { 56000 } else { 12000 };
-                for level in [u16::MAX,light,light,light] {
+                for level in [u16::MAX, light, light, light] {
                     pixels.extend(level.to_be_bytes());
                 }
             }
@@ -36988,33 +37079,88 @@ mod operation_tests {
         }
         movie.finish().unwrap();
         execute(&mut app, &mut canvas);
-        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
-        assert_eq!(result["combed_frames"],5);
-        assert_eq!(result["workers"],2);
-        assert_eq!(result["settings"]["min_pixels"],10);
-        assert_eq!(result["settings"]["sensitivity"],0.72);
-        assert_eq!(result["findings"][0]["regions"][0]["x"],11);
-        assert!(app.operation.result.contains("Frame 0"));
-        assert_eq!(app.operation.preview.as_ref(),Some(&output));
-        assert_eq!(serde_json::from_slice::<OperationValue>(&fs::read(&report).unwrap()).unwrap(),*result);
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(result["combed_frames"], 5);
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["settings"]["min_pixels"], 10);
+        assert_eq!(result["settings"]["sensitivity"], 0.72);
+        assert_eq!(result["findings"][0]["regions"][0]["x"], 11);
+        assert!(app
+            .operation
+            .result
+            .lines()
+            .nth(2)
+            .unwrap()
+            .contains("Frame 0"));
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:1"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:jobs:0"));
+        assert_eq!(app.operation.preview.as_ref(), Some(&output));
+        assert_eq!(
+            serde_json::from_slice::<OperationValue>(&fs::read(&report).unwrap()).unwrap(),
+            *result
+        );
+        let mut preview = crate::footage::PrecisionVideoReader::open(&output, 2).unwrap();
+        let crate::footage::PrecisionFrame::Rgb16(frame) = preview.load_frame(0).unwrap() else {
+            panic!("The review movie lost its 16-bit colour samples");
+        };
+        let border = frame.pixels()[10 * 64 + 11];
+        assert_eq!((border.r, border.g, border.b), (65535, 0, 0));
+        assert_eq!(frame.pixels()[10 * 64 + 10].r, 56000);
+        drop(preview);
         if let Some(path) = std::env::var_os("DISC_LIBRARY_FIELD_PANEL_PNG") {
-            let (w,h) = (canvas.w as usize, canvas.h as usize);
-            fs::write(path,crate::snapshot_png::encode(w,h,canvas.data(),&[])).unwrap();
+            let (w, h) = (canvas.w as usize, canvas.h as usize);
+            fs::write(&path, crate::snapshot_png::encode(w, h, canvas.data(), &[])).unwrap();
+            let rgba = frame
+                .pixels()
+                .iter()
+                .flat_map(|p| [p.r, p.g, p.b, u16::MAX])
+                .collect::<Vec<_>>();
+            fs::write(
+                std::path::Path::new(&path).with_extension("frame.png"),
+                crate::snapshot_png::encode_rgba16(64, 48, &rgba),
+            )
+            .unwrap();
+        }
+        app.action("op:fields:1").unwrap();
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:jobs:0"));
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_FIELD_PANEL_PNG") {
+            fs::write(
+                std::path::Path::new(&path).with_extension("settings.png"),
+                crate::snapshot_png::encode(canvas.w as usize, canvas.h as usize, canvas.data(), &[]),
+            )
+            .unwrap();
         }
         let before = (fs::read(&output).unwrap(), fs::read(&report).unwrap());
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:execute").unwrap();
         assert!(app.operation.combing.is_some());
         app.action("op:cancel-analysis").unwrap();
-        wait_for_operation(&mut app,&mut canvas);
-        assert!(app.operation.result.contains("cancelled"),"{}",app.operation.result);
-        assert_eq!(before,(fs::read(&output).unwrap(),fs::read(&report).unwrap()));
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(
+            before,
+            (fs::read(&output).unwrap(), fs::read(&report).unwrap())
+        );
         app.action("op:action:analyze").unwrap();
         app.operation.fields.remove("report");
         app.action("op:choice:artifacts:blended_fields").unwrap();
-        execute(&mut app,&mut canvas);
-        let clean = app.operation.last_response.as_ref().expect(&app.operation.result);
-        assert_eq!(clean["affected_frames"],0);
+        execute(&mut app, &mut canvas);
+        let clean = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(clean["affected_frames"], 0);
         assert!(app.operation.preview.is_none());
     }
 

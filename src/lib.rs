@@ -35,6 +35,7 @@ pub mod multicam_sync;
 pub mod quality_guard;
 pub mod video_filters;
 pub mod combing_detection;
+pub mod planar_video;
 pub mod video_stabilizer;
 pub mod studio_audio_mixer;
 pub mod proxy_smartrender;

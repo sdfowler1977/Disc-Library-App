@@ -230,6 +230,51 @@ fn cli_preview_matches_real_vfr_samples_audio_and_report() {
 }
 
 #[test]
+fn reordered_samples_keep_the_first_presentation_offset_and_display_order() {
+    let reel = Reel::new("reorder");
+    reel.movie(1);
+    let tracks = mp4::read_tracks(&reel.source()).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut original = File::open(reel.source()).unwrap();
+    let source = reel.0.join("reordered.mp4");
+    let output = reel.0.join("display.mp4");
+    let mut writer =
+        Mp4Writer::create(&source, W as u32, H as u32, 25, &Default::default(), &[]).unwrap();
+    writer.set_video_config(video.avcc_record.clone());
+    writer.set_picture_rate(1000, 40).unwrap();
+    writer.set_video_delay_ms(35).unwrap();
+    for (index, offset) in [(0, 0), (3, 2), (1, -1), (2, -1)] {
+        let packet = mp4::read_sample(&mut original, video, index).unwrap();
+        writer.write_video_sample_at(&packet, true, offset).unwrap();
+    }
+    writer.finish().unwrap();
+    // Unsigned composition offsets add a one-frame lead to the 35 ms delay.
+    let result = reel.success(&[
+        FLAG,
+        &json!({"source":source, "output":output,
+        "min_duration_ms":80, "workers":2})
+        .to_string(),
+    ]);
+    assert_eq!(result["first_timestamp_ms"], 75.0);
+    assert_eq!(result["affected_frames"], 2);
+    for (i, ms) in [115.0, 155.0].into_iter().enumerate() {
+        let finding = &result["findings"][i];
+        assert_eq!(finding["frame"], i + 1);
+        assert_eq!(finding["timestamp_ms"], ms);
+        assert_eq!(finding["regions"][0]["end_ms"], 195.0);
+    }
+    let preview = mp4::read_tracks(&output).unwrap();
+    assert_eq!(preview[0].composition_offsets, [75; 4]);
+    let mut file = File::open(output).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&preview[0].avcc_record).unwrap();
+    for i in 0..4 {
+        let bytes = mp4::read_sample(&mut file, &preview[0], i).unwrap();
+        let frame = decoder.decode_avcc_sample(&bytes).unwrap();
+        assert_eq!(frame.y[20 * W + 20], pixels(i)[20 * W + 20]);
+    }
+}
+
+#[test]
 fn persisted_controls_request_precedence_and_uncapped_workers() {
     let reel = Reel::new("defaults");
     reel.movie(1);
@@ -346,6 +391,84 @@ fn invalid_inputs_destinations_and_aliases_do_not_replace_files() {
 }
 
 #[test]
+fn matroska_review_retains_irregular_picture_intervals_and_aac_packets() {
+    use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+    let reel = Reel::new("matroska");
+    reel.movie(1);
+    let tracks = mp4::read_tracks(&reel.source()).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+    let mut raw = File::open(reel.source()).unwrap();
+    let source = reel.0.join("recording.mkv");
+    let output = reel.0.join("preview.mov");
+    let specs = [
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: video.avcc_record.clone(),
+            language: *b"und",
+            name: String::new(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: W as u32,
+                height: H as u32,
+                default_duration_ns: 60_000_000,
+                colour: Default::default(),
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_AAC".into(),
+            codec_private: audio.aac_config().to_vec(),
+            language: *b"spa",
+            name: "Sound".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48000,
+                channels: 2,
+            },
+        },
+    ];
+    let mut writer = MkvWriter::create(&source, "", &specs).unwrap();
+    let (mut time, mut sample) = (0, 0);
+    for (i, duration) in TIMES.into_iter().enumerate() {
+        let bytes = mp4::read_sample(&mut raw, video, i).unwrap();
+        writer.write_block(1, time, true, &bytes).unwrap();
+        time += u64::from(duration);
+        while sample < audio.sizes.len() && (sample as u64 * 1024 / 48) < time {
+            let bytes = mp4::read_sample(&mut raw, audio, sample).unwrap();
+            writer
+                .write_block(2, sample as u64 * 1024 / 48, true, &bytes)
+                .unwrap();
+            sample += 1;
+        }
+    }
+    writer.finish(Some(time)).unwrap();
+    let run = reel.success(&[
+        FLAG,
+        &json!({"source":source,"output":output,"workers":3}).to_string(),
+    ]);
+    assert_eq!(run["affected_frames"], 3);
+    assert_eq!(run["findings"][2]["timestamp_ms"], 200.0);
+    let result = mp4::read_tracks(&output).unwrap();
+    let movie = result.iter().find(|t| t.is_video()).unwrap();
+    for (actual, expected) in movie.sample_durations.iter().zip(TIMES) {
+        assert_eq!(*actual * 1000, expected * movie.timescale);
+    }
+    let sound = result.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(sound.language, *b"spa");
+    assert_eq!(sound.sizes, audio.sizes);
+    let mut preview = File::open(output).unwrap();
+    for i in 0..sample {
+        assert_eq!(
+            mp4::read_sample(&mut preview, sound, i).unwrap(),
+            mp4::read_sample(&mut raw, audio, i).unwrap()
+        );
+    }
+}
+
+#[test]
 fn high_precision_preview_preserves_ten_bit_fields_and_colour() {
     let reel = Reel::new("precision");
     let color = ColorMetadata {
@@ -414,6 +537,55 @@ fn high_precision_preview_preserves_ten_bit_fields_and_colour() {
     assert_eq!(frames[1].y[20 * W + 20], 881);
     assert_ne!(frames[1].y[20 * W + 12], 881);
     assert_eq!(frames[0].y[20 * W + 12], 81);
+}
+
+#[test]
+fn planar_sixteen_bit_reviews_open_in_the_player_without_losing_samples() {
+    use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+    let reel = Reel::new("planar");
+    for (codec, samples) in [
+        (*b"P016", W * H / 4),
+        (*b"Y216", W * H / 2),
+        (*b"Y416", W * H),
+    ] {
+        let name = std::str::from_utf8(&codec).unwrap();
+        let source = reel.0.join(format!("{name}.mov"));
+        let output = reel.0.join(format!("{name}-review.mov"));
+        let mut writer =
+            Mp4Writer::create(&source, W as u32, H as u32, 25, &Default::default(), &[]).unwrap();
+        writer.set_video_codec(codec, [0; 4], Vec::new());
+        writer.set_color_info(1, 1, 1, false);
+        for i in 0..3 {
+            let bytes = pixels(i)
+                .into_iter()
+                .map(|v| u16::from(v) * 256 + 9)
+                .chain(std::iter::repeat_n(32768, samples * 2))
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+            writer.write_video_sample(&bytes, true).unwrap();
+        }
+        writer.finish().unwrap();
+        let receipt = reel.success(&[
+            FLAG,
+            &json!({"source":source,"output":output,"workers":2}).to_string(),
+        ]);
+        assert_eq!(receipt["preview_codec"], name);
+        assert_eq!(receipt["combed_frames"], 2);
+        let track = &mp4::read_tracks(&output).unwrap()[0];
+        let bytes = mp4::read_sample(&mut File::open(&output).unwrap(), track, 1).unwrap();
+        let j = (20 * W + 20) * 2;
+        assert_eq!(&bytes[j..j + 2], &(220u16 * 256 + 9).to_le_bytes());
+        let selected = FrameSelector {
+            frame: Some(1),
+            ..Default::default()
+        };
+        let frame = read_source_frame(&output, &selected, 0).unwrap();
+        assert_eq!(frame.bit_depth, 16);
+        let k = (20 * W + 12) * 4;
+        assert!(
+            frame.rgba16[k] > 64000 && frame.rgba16[k + 1] < 1024 && frame.rgba16[k + 2] < 1024
+        );
+    }
 }
 
 #[test]

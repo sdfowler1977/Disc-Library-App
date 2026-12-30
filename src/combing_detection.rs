@@ -214,8 +214,22 @@ impl Detector {
         size: (usize, usize),
         ticks: &[u64],
         timescale: u32,
+        read: impl FnMut(usize) -> R<Vec<u16>>,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> R<Vec<Vec<Finding>>> {
+        self.scan_budgeted(size, ticks, timescale, read, cancel, |_| Ok(()))
+    }
+
+    /// Admit the cumulative storage for region lists before retaining them.
+    /// A single held exposure can span thousands of display timestamps.
+    pub fn scan_budgeted(
+        self,
+        size: (usize, usize),
+        ticks: &[u64],
+        timescale: u32,
         mut read: impl FnMut(usize) -> R<Vec<u16>>,
         cancel: &(dyn Fn() -> bool + Sync),
+        mut admit: impl FnMut(usize) -> R<()>,
     ) -> R<Vec<Vec<Finding>>> {
         let (width, height) = size;
         let pixels = width
@@ -301,6 +315,7 @@ impl Detector {
             let mut mask = Vec::new();
             mask.try_reserve_exact(area).map_err(|e| e.to_string())?;
             let mut frame = 0;
+            let mut retained_bytes = 0usize;
             while frame < count {
                 // A repeated exposure is a hold, not a new temporal
                 // reference. Preserve each individual presentation time.
@@ -334,7 +349,26 @@ impl Detector {
                 for item in &mut hits {
                     item.last = end - 1;
                 }
-                frames.resize(end, hits);
+                if !hits.is_empty() {
+                    let capacity = (end - frame - 1)
+                        .checked_mul(hits.len())
+                        .and_then(|copies| copies.checked_add(hits.capacity()))
+                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<Finding>()))
+                        .ok_or("Region list size overflow")?;
+                    retained_bytes = retained_bytes
+                        .checked_add(capacity)
+                        .ok_or("Region list size overflow")?;
+                    admit(retained_bytes)?;
+                }
+                for _ in frame + 1..end {
+                    check(cancel)?;
+                    let mut copy = Vec::new();
+                    copy.try_reserve_exact(hits.len())
+                        .map_err(|e| e.to_string())?;
+                    copy.extend_from_slice(&hits);
+                    frames.push(copy);
+                }
+                frames.push(hits);
                 frame = end;
                 if let Some(next) = next {
                     previous = Some(current);
@@ -431,6 +465,7 @@ impl Detector {
             check(cancel)?;
             let (left, right) = frames.split_at_mut(i);
             for current in &mut right[0] {
+                check(cancel)?;
                 for previous in &left[i - 1] {
                     if matches(current, previous) {
                         current.first = current.first.min(previous.first);
@@ -442,6 +477,7 @@ impl Detector {
             check(cancel)?;
             let (left, right) = frames.split_at_mut(i);
             for current in &mut left[i - 1] {
+                check(cancel)?;
                 for next in &right[0] {
                     if matches(current, next) {
                         current.last = current.last.max(next.last);
@@ -655,6 +691,23 @@ mod tests {
         d.motion_threshold = 0.0;
         d.only = Some(Artifact::BlendedFields);
         assert!(scan(d, &frames).iter().all(Vec::is_empty));
+    }
+
+    #[test]
+    fn held_exposure_reserves_every_region_list_before_expansion() {
+        let clip = [0, 1, 2, 3, 4];
+        let rejected = full().scan_budgeted(
+            SIZE,
+            &clip,
+            25,
+            |_| Ok(comb(3, 130)),
+            &|| false,
+            |bytes| {
+                assert!(bytes >= (clip.len() - 1) * std::mem::size_of::<Finding>());
+                Err("No remaining space for regions".into())
+            },
+        );
+        assert_eq!(rejected.unwrap_err(), "No remaining space for regions");
     }
 
     #[test]

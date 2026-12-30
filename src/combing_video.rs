@@ -337,7 +337,8 @@ pub(crate) fn operation(
     if let Some(p) = progress {
         p.frames.store(header.frame_count, Ordering::Relaxed);
     }
-    let frames = detector.scan(
+    let base_bytes = bytes;
+    let frames = detector.scan_budgeted(
         (header.width, header.height),
         &clock.ticks,
         clock.scale,
@@ -349,6 +350,14 @@ pub(crate) fn operation(
             Ok(luma(picture))
         },
         &cancelled,
+        |retained| {
+            let required = base_bytes.saturating_add(retained as u64);
+            if required > bytes {
+                bytes = required;
+                lease.resize("combing_detection", bytes, yolo)?;
+            }
+            Ok(())
+        },
     )?;
     // The report contains the full finding list (also returned to RPC).
     let regions: usize = frames.iter().map(Vec::len).sum();
