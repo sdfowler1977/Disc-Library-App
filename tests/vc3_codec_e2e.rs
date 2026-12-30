@@ -466,7 +466,7 @@ fn containers_carry_the_vc_3_stream_and_read_back() {
 #[test]
 fn every_operational_setting_is_runtime_configurable() {
     let scratch = ScratchDir::new("settings");
-    let cases: [(&str, &str); 15] = [
+    let cases: [(&str, &str); 16] = [
         ("vc3.family", "vc3_hd"),
         ("vc3.profile", "vc3_hr_hqx_440M"),
         ("vc3.bit_depth", "16"),
@@ -481,6 +481,7 @@ fn every_operational_setting_is_runtime_configurable() {
         ("vc3.quantisation_scale", "16"),
         ("vc3.intra_quantisation_bias", "-2"),
         ("vc3.slice_count", "8"),
+        ("vc3.workers", "6"),
         ("vc3.rate_control", "true"),
     ];
     for (key, value) in cases {
@@ -848,20 +849,57 @@ fn served_cancellation_stops_running_encode_without_replacing_media() {
     let server = ServedServer::start("cancel-service");
     let source = dir.join("motion.yuv");
     let dest = dir.join("existing.vc3");
-    write_planar_422_picture(&source, 320, 240, 48);
+    // Stream 160 frames of 320x240 4:2:2 (~24.6 MB) so the encode stays in flight
+    // long enough on high-core hosts for real coded bytes to land before cancellation.
+    let (w, h, frames) = (320usize, 240usize, 160usize);
+    {
+        let mut raw = fs::File::create(&source).unwrap();
+        let luma_len = w * h;
+        let chroma_len = (w / 2) * h;
+        let mut y = vec![0u8; luma_len];
+        let mut u = vec![0u8; chroma_len];
+        let mut v = vec![0u8; chroma_len];
+        for idx in 0..frames {
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = ((col * 170 / w + row * 40 / h + idx * 11) % 219 + 16) as u8;
+                }
+            }
+            for row in 0..h {
+                for col in 0..(w / 2) {
+                    u[row * (w / 2) + col] = (64 + (col * 80 / (w / 2)) + idx * 5) as u8;
+                    v[row * (w / 2) + col] = (180usize.saturating_sub(row * 96 / h) + idx * 3) as u8;
+                }
+            }
+            raw.write_all(&y).unwrap();
+            raw.write_all(&u).unwrap();
+            raw.write_all(&v).unwrap();
+        }
+    }
     fs::write(&dest, b"prior").unwrap();
     let result = std::thread::scope(|scope| {
         let request = scope.spawn(|| server.call(json!({"input":{
             "action":"encode","source":source,"output":dest,
-            "frames":48,"width":320,"height":240,"bit_depth":8,"raw_layout":"u8"
+            "frames":frames,"width":w,"height":h,"bit_depth":8,"chroma":"422","raw_layout":"u8"
         }})));
         // Wait for real coded bytes, so pre-dispatch cancellation cannot pass.
+        // Open the staged `.partial` file directly to query its live FCB size
+        // (`GetFileInformationByHandle` on Windows NTFS / `fstat` on Unix) rather
+        // than relying on directory-entry metadata which can cache size 0 while open.
         let start = std::time::Instant::now();
         loop {
-            if fs::read_dir(&*dir).unwrap().flatten().any(|entry| {
-                entry.path().extension().is_some_and(|v| v == "partial")
-                    && entry.metadata().is_ok_and(|m| m.len() > 0)
-            }) { break; }
+            let observed_bytes = fs::read_dir(&*dir)
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry.path().extension().is_some_and(|v| v == "partial")
+                        && fs::File::open(entry.path())
+                            .and_then(|f| f.metadata())
+                            .is_ok_and(|m| m.len() > 0)
+                });
+            if observed_bytes {
+                break;
+            }
             if request.is_finished() || start.elapsed() > Duration::from_secs(30) {
                 panic!("No in-flight coded frame: {:?}", request.join().unwrap());
             }
@@ -873,6 +911,11 @@ fn served_cancellation_stops_running_encode_without_replacing_media() {
     assert_eq!(result["result"]["isError"], true, "{result}");
     assert!(result.to_string().to_lowercase().contains("cancel"), "{result}");
     assert_eq!(fs::read(&dest).unwrap(), b"prior");
+    let leftover_partial = fs::read_dir(&*dir)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|v| v == "partial"));
+    assert!(!leftover_partial, "cancelled encode must clean up staged .partial file");
     let healthy = server.call(json!({"input":{"action":"profiles"}}));
     assert_eq!(healthy["result"]["isError"], false);
 }
@@ -3771,4 +3814,149 @@ fn planar_444_rgb_and_embedded_alpha_reference_decode_reports_accurate_psnr() {
             );
         }
     }
+}
+
+/// Regression (R16): YOLO mode without an explicit `slice_count` or `workers`
+/// override must expand default row bands and workers across all usable CPU
+/// cores on eligible frames, and explicit user-requested worker counts must be
+/// honored verbatim without clamping.
+#[test]
+fn yolo_mode_scales_default_slice_bands_and_honors_explicit_workers() {
+    let scratch = ScratchDir::new("r16_yolo_workers");
+    let width = 640usize;
+    let height = 384usize; // 24 macroblock rows
+    let mb_h = height.div_ceil(16);
+    let frames = 2usize;
+    let source = scratch.path().join("src_640x384.yuv");
+    write_planar_422_picture(&source, width, height, frames);
+
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let std_auto = if cores <= 1 {
+        1
+    } else {
+        (cores / 2).max(2).min(cores)
+    };
+
+    // Standard mode (default): scales automatically to 50% of usable cores.
+    let std_out = scratch.path().join("std.vc3");
+    let std_enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": std_out.to_string_lossy(),
+            "frames": frames,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    assert_eq!(std_enc["resource_mode"], json!("standard"), "{std_enc}");
+    assert_eq!(std_enc["slice_count"], json!(std_auto), "{std_enc}");
+    assert_eq!(std_enc["slice_bands"], json!(std_auto.min(mb_h)), "{std_enc}");
+    assert_eq!(std_enc["workers"], json!(std_auto.min(mb_h)), "{std_enc}");
+
+    // YOLO mode with no slice_count or workers override: scales across all usable cores
+    // for both raw VC-3 elementary streams and container outputs.
+    settings_set(scratch.path(), "memory_budget.mode", "yolo");
+    let yolo_vc3 = scratch.path().join("yolo.vc3");
+    let yolo_enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": yolo_vc3.to_string_lossy(),
+            "frames": frames,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    assert_eq!(yolo_enc["resource_mode"], json!("yolo"), "{yolo_enc}");
+    assert_eq!(yolo_enc["slice_count"], json!(cores), "{yolo_enc}");
+    assert_eq!(yolo_enc["slice_bands"], json!(cores.min(mb_h)), "{yolo_enc}");
+    assert_eq!(yolo_enc["workers"], json!(cores.min(mb_h)), "{yolo_enc}");
+    assert_eq!(
+        fs::read(&std_out).unwrap(),
+        fs::read(&yolo_vc3).unwrap(),
+        "Standard and YOLO encodes must remain bit-for-bit deterministic"
+    );
+
+    let yolo_mov = scratch.path().join("yolo.mov");
+    let yolo_mov_enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": yolo_mov.to_string_lossy(),
+            "frames": frames,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    assert_eq!(yolo_mov_enc["resource_mode"], json!("yolo"), "{yolo_mov_enc}");
+    assert_eq!(yolo_mov_enc["slice_count"], json!(cores), "{yolo_mov_enc}");
+    assert_eq!(yolo_mov_enc["slice_bands"], json!(cores.min(mb_h)), "{yolo_mov_enc}");
+    assert_eq!(yolo_mov_enc["workers"], json!(cores.min(mb_h)), "{yolo_mov_enc}");
+
+    let yolo_dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": yolo_mov.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo_dec["resource_mode"], json!("yolo"), "{yolo_dec}");
+    assert_eq!(yolo_dec["workers"], json!(cores.min(mb_h)), "{yolo_dec}");
+    assert!(yolo_dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+
+    // Explicit user-requested worker counts above host core count must be honored without clamping.
+    let explicit_workers = cores + 4;
+    let explicit_out = scratch.path().join("explicit_workers.vc3");
+    let explicit_enc = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": explicit_out.to_string_lossy(),
+            "frames": frames,
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+            "workers": explicit_workers,
+        }),
+    );
+    assert_eq!(explicit_enc["workers"], json!(explicit_workers), "{explicit_enc}");
+    assert_eq!(explicit_enc["slice_count"], json!(explicit_workers), "{explicit_enc}");
+    assert_eq!(
+        explicit_enc["slice_bands"],
+        json!(explicit_workers.min(mb_h)),
+        "{explicit_enc}"
+    );
+    assert_eq!(fs::read(&std_out).unwrap(), fs::read(&explicit_out).unwrap());
+
+    let explicit_dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": explicit_out.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+            "workers": explicit_workers,
+        }),
+    );
+    assert_eq!(explicit_dec["workers"], json!(explicit_workers), "{explicit_dec}");
+    assert!(explicit_dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
 }

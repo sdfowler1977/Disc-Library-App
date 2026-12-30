@@ -384,7 +384,15 @@ fn vc3_settings_from_registry(
     // A profile supplies the defaults. Only a setting actually selected by
     // the user can override them. Keep the tier even for overlapping rates.
     let mut fields = base.to_json();
-    fields.as_object_mut().unwrap().remove("profile");
+    if let Some(obj) = fields.as_object_mut() {
+        obj.remove("profile");
+        if base.slice_count == 0 {
+            obj.remove("slice_count");
+        }
+        if base.workers == 0 {
+            obj.remove("workers");
+        }
+    }
     fields["frame_rate"] = base.frame_rate.0.into();
     fields["frame_rate_denominator"] = base.frame_rate.1.into();
     for descriptor in reg.descriptors() {
@@ -7337,6 +7345,22 @@ impl ContainerMediaSink {
         self.write_video_sample_to_backend(&frame.bytes, true, seg_pts_us, self.options.fps.1)?;
         self.segment_submitted_frames += 1;
         Ok(frame.info)
+    }
+
+    /// Number of row-band slices executed by the active VC-3 mezzanine encoder.
+    pub fn last_vc3_slice_bands(&self) -> usize {
+        match &self.video_coder {
+            VideoCoder::Vc3Mezzanine(enc) => enc.last_slice_bands(),
+            _ => 0,
+        }
+    }
+
+    /// Number of worker threads used by the active VC-3 mezzanine encoder.
+    pub fn last_vc3_workers_used(&self) -> usize {
+        match &self.video_coder {
+            VideoCoder::Vc3Mezzanine(enc) => enc.last_workers_used(),
+            _ => 0,
+        }
     }
 
     /// Encode and mux one planar YUV420p frame directly with zero RGB/BGRA round-trip,

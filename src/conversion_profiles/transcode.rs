@@ -2204,6 +2204,20 @@ pub(super) fn run(
     out: &Path,
     p: &Profile,
     req: &Request,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<Value> {
+    let outcome = transcode(src, out, p, req, progress);
+    if req.action == "apply" {
+        disc_library::job_notifications::conversion(src, &outcome);
+    }
+    outcome
+}
+
+fn transcode(
+    src: &Path,
+    out: &Path,
+    p: &Profile,
+    req: &Request,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<Value> {
     let export = req.action == "export";

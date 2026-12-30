@@ -333,7 +333,13 @@ pub struct Vc3Settings {
     pub frame_rate: (u32, u32),
     pub quantisation_scale: Option<u16>,
     pub intra_quantisation_bias: i32,
+    /// Row-band slice partition count (`0` = automatic, derived from the active
+    /// R16 resource mode and host CPU topology).
     pub slice_count: usize,
+    /// Parallel worker thread count (`0` = automatic, derived from the active
+    /// R16 resource mode and `compute.parallel_encodes`; positive values are
+    /// honored verbatim without clamping).
+    pub workers: usize,
     pub rate_control: bool,
     pub max_slice_bytes: u32,
     /// Optional explicit profile tier override (`lb`, `sq`, `hq`, `hqx`, `444`).
@@ -354,7 +360,8 @@ impl Default for Vc3Settings {
             frame_rate: (25, 1),
             quantisation_scale: None,
             intra_quantisation_bias: 0,
-            slice_count: 4,
+            slice_count: 0,
+            workers: 0,
             rate_control: true,
             max_slice_bytes: 1 << 20,
             profile_tier: None,
@@ -478,6 +485,9 @@ impl Vc3Settings {
         if let Some(val) = input.get("slice_count").filter(|v| !v.is_null()) {
             out.slice_count = parse_json_usize(val, "slice_count")?;
         }
+        if let Some(val) = input.get("workers").filter(|v| !v.is_null()) {
+            out.workers = parse_json_usize(val, "workers")?;
+        }
         if let Some(val) = input.get("rate_control").filter(|v| !v.is_null()) {
             out.rate_control = parse_json_bool(val, "rate_control")?;
         }
@@ -539,8 +549,10 @@ impl Vc3Settings {
             "frame_rate": [self.frame_rate.0, self.frame_rate.1],
             "quantisation_scale": self.quantisation_scale,
             "intra_quantisation_bias": self.intra_quantisation_bias,
-            "slice_count": self.slice_count,
+            "slice_count": self.effective_slice_count(),
             "slice_bands": self.coding_unit_slice_bands().len(),
+            "workers": self.effective_workers(),
+            "resource_mode": crate::memory_budget::shared_mode().key(),
             "rate_control": self.rate_control,
             "max_slice_bytes": self.max_slice_bytes,
         });
@@ -746,13 +758,44 @@ impl Vc3Settings {
         if !(-64..=64).contains(&self.intra_quantisation_bias) {
             return Err("the intra quantisation bias must stay within +/-64".into());
         }
-        if self.slice_count == 0 {
-            return Err("a frame needs at least one slice".into());
-        }
         if self.max_slice_bytes == 0 {
             return Err("max_slice_bytes must be at least 1".into());
         }
         Ok(())
+    }
+
+    /// Explicit user-requested worker count from `settings.workers` or the global
+    /// `compute.parallel_encodes` setting, honored without clamping per R16.
+    pub fn explicit_workers(&self) -> Option<usize> {
+        if self.workers > 0 {
+            Some(self.workers)
+        } else {
+            crate::memory_budget::shared_parallel_encodes().map(|n| n.max(1))
+        }
+    }
+
+    /// Effective parallel worker count: honors explicit requests verbatim without
+    /// clamping, otherwise scales with the active R16 resource mode (half cores
+    /// in Standard, all usable cores in Performance and YOLO).
+    pub fn effective_workers(&self) -> usize {
+        if let Some(requested) = self.explicit_workers() {
+            return requested;
+        }
+        crate::memory_budget::auto_parallel_encodes(
+            crate::memory_budget::shared_mode(),
+            crate::memory_budget::host_cpu_cores(),
+        )
+    }
+
+    /// Effective row-band slice count: honors an explicit positive `slice_count`,
+    /// otherwise scales automatically to `effective_workers()` so YOLO expands
+    /// default row bands across all usable CPU cores on eligible frames.
+    pub fn effective_slice_count(&self) -> usize {
+        if self.slice_count > 0 {
+            self.slice_count
+        } else {
+            self.effective_workers()
+        }
     }
 
     /// SMPTE ST 2019-1 fixed frame size in bytes for the selected CID, raster, and alpha mode.
@@ -767,7 +810,7 @@ impl Vc3Settings {
 
     /// Row-band slice groupings (16-line macroblock row boundaries) for the full frame height.
     pub fn slice_bands(&self) -> Vec<(usize, usize)> {
-        slice_bands_for_height(self.height as usize, self.slice_count)
+        slice_bands_for_height(self.height as usize, self.effective_slice_count())
     }
 
     /// Row-band slice groupings for one coding unit (field height when interlaced,
@@ -778,7 +821,7 @@ impl Vc3Settings {
         } else {
             self.height as usize
         };
-        slice_bands_for_height(unit_height, self.slice_count)
+        slice_bands_for_height(unit_height, self.effective_slice_count())
     }
 }
 
@@ -1043,6 +1086,7 @@ pub struct DecodedVc3Frame {
     pub cb: Vec<u16>,
     pub cr: Vec<u16>,
     pub alpha_plane: Option<Vec<u16>>,
+    pub workers_used: usize,
 }
 
 impl DecodedVc3Frame {
@@ -1936,9 +1980,10 @@ fn encode_smpte_coding_unit(
         usize::MAX
     };
 
-    // Partition macroblock rows according to configured row-band slice_count.
+    // Partition macroblock rows according to configured or mode-derived row-band slice_count.
+    let effective_slices = settings.effective_slice_count();
     let line_bands = if field_coded {
-        slice_bands_for_height(unit_height, settings.slice_count)
+        slice_bands_for_height(unit_height, effective_slices)
     } else {
         settings.slice_bands()
     };
@@ -1962,6 +2007,7 @@ fn encode_smpte_coding_unit(
         mb_w,
         mb_h,
         &row_bands,
+        settings.explicit_workers(),
         is_444,
         mb_act_bit,
         wire_depth,
@@ -2036,6 +2082,7 @@ fn encode_rows_parallel(
     mb_w: usize,
     mb_h: usize,
     row_bands: &[(usize, usize)],
+    explicit_workers: Option<usize>,
     is_444: bool,
     mb_act_bit: u32,
     wire_depth: u8,
@@ -2053,10 +2100,11 @@ fn encode_rows_parallel(
         row_bands
     };
     let band_count = bands.len();
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let workers = cores.min(band_count).max(1);
+    let cores = crate::memory_budget::host_cpu_cores();
+    let workers = match explicit_workers {
+        Some(requested) => requested.max(1),
+        None => cores.min(band_count).max(1),
+    };
 
     type Band = R<Vec<(Vec<u8>, i32)>>;
     let encode_band = |start_row: usize, end_row: usize| -> Band {
@@ -2087,7 +2135,7 @@ fn encode_rows_parallel(
         Ok(band_rows)
     };
 
-    if workers <= 1 || band_count <= 1 {
+    if workers <= 1 || (explicit_workers.is_none() && band_count <= 1) {
         let mut rows = Vec::with_capacity(mb_h);
         let mut q_sum = 0i64;
         for &(start_row, end_row) in bands {
@@ -2100,7 +2148,7 @@ fn encode_rows_parallel(
             rows,
             (q_sum / mb_h.max(1) as i64).max(1) as i32,
             band_count,
-            1,
+            workers,
         ));
     }
 
@@ -2810,6 +2858,7 @@ struct DecodedCodingUnit {
     cr: Vec<u16>,
     alpha: Option<Vec<u16>>,
     mean_q: i32,
+    workers_used: usize,
 }
 
 fn decode_smpte_coding_unit(
@@ -2817,6 +2866,7 @@ fn decode_smpte_coding_unit(
     hdr: &SmpteHeader,
     books: &CompiledCodebooks,
     cos: &[[f64; 8]; 8],
+    explicit_workers: Option<usize>,
     stop: Option<&AtomicBool>,
 ) -> R<DecodedCodingUnit> {
     if hdr.alpha && hdr.lossless_alpha {
@@ -2945,12 +2995,21 @@ fn decode_smpte_coding_unit(
         Ok((ry, rcb, rcr, ralpha, first_q))
     };
 
-    let cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let workers = cores.min(mb_h.max(1));
+    let cores = crate::memory_budget::host_cpu_cores();
+    let explicit = explicit_workers
+        .filter(|&w| w > 0)
+        .or_else(crate::memory_budget::shared_parallel_encodes);
+    let workers = match explicit {
+        Some(requested) => requested.max(1),
+        None => crate::memory_budget::auto_parallel_encodes(
+            crate::memory_budget::shared_mode(),
+            cores,
+        )
+        .min(mb_h.max(1))
+        .max(1),
+    };
 
-    let decoded_rows: Vec<RowOut> = if workers <= 1 || mb_h < 2 {
+    let decoded_rows: Vec<RowOut> = if workers <= 1 || (explicit.is_none() && mb_h < 2) {
         let mut rows = Vec::with_capacity(mb_h);
         for row in 0..mb_h {
             rows.push(decode_row(row)?);
@@ -3004,6 +3063,7 @@ fn decode_smpte_coding_unit(
         cr,
         alpha,
         mean_q: (q_sum / mb_h.max(1) as i64).clamp(1, i64::from(MAX_QUANTISER)) as i32,
+        workers_used: workers,
     })
 }
 
@@ -3011,10 +3071,18 @@ fn decode_smpte_coding_unit(
 /// with or without normative alpha, produced by this product or any conformant
 /// SMPTE ST 2019-1 encoder).
 pub fn decode_vc3_frame(bytes: &[u8]) -> R<DecodedVc3Frame> {
-    decode_vc3_frame_with_cancel(bytes, None)
+    decode_vc3_frame_with_workers(bytes, None, None)
 }
 
 pub fn decode_vc3_frame_with_cancel(bytes: &[u8], stop: Option<&AtomicBool>) -> R<DecodedVc3Frame> {
+    decode_vc3_frame_with_workers(bytes, None, stop)
+}
+
+pub fn decode_vc3_frame_with_workers(
+    bytes: &[u8],
+    explicit_workers: Option<usize>,
+    stop: Option<&AtomicBool>,
+) -> R<DecodedVc3Frame> {
     check_cancel(stop)?;
     let hdr0 = parse_smpte_header(bytes)?;
     let pixels = u64::from(hdr0.width) * u64::from(hdr0.frame_height);
@@ -3027,7 +3095,7 @@ pub fn decode_vc3_frame_with_cancel(bytes: &[u8], stop: Option<&AtomicBool>) -> 
     let height = hdr0.frame_height as usize;
     let wire_cw = if hdr0.wire_444 { width } else { width / 2 };
 
-    let (mut luma, mut cb, mut cr, mut alpha_plane, mean_q) = if hdr0.field_coded {
+    let (mut luma, mut cb, mut cr, mut alpha_plane, mean_q, workers_used) = if hdr0.field_coded {
         let cu0_len = vc3_coding_unit_length(bytes)?;
         if cu0_len + SHORT_HEADER_DATA_OFFSET > bytes.len() {
             return Err(format!(
@@ -3044,8 +3112,10 @@ pub fn decode_vc3_frame_with_cancel(bytes: &[u8], stop: Option<&AtomicBool>) -> 
         {
             return Err("interlaced SMPTE VC-3 second field header does not match first field".into());
         }
-        let cu0 = decode_smpte_coding_unit(&bytes[..cu0_len], &hdr0, &books, &cos, stop)?;
-        let cu1 = decode_smpte_coding_unit(field1_bytes, &hdr1, &books, &cos, stop)?;
+        let cu0 =
+            decode_smpte_coding_unit(&bytes[..cu0_len], &hdr0, &books, &cos, explicit_workers, stop)?;
+        let cu1 =
+            decode_smpte_coding_unit(field1_bytes, &hdr1, &books, &cos, explicit_workers, stop)?;
         let field_h = hdr0.unit_height as usize;
         // FFC=0x02 is top field (even lines), FFC=0x03 is bottom field (odd lines).
         let (top, bot) = if hdr0.ffc == 0x03 {
@@ -3062,15 +3132,16 @@ pub fn decode_vc3_frame_with_cancel(bytes: &[u8], stop: Option<&AtomicBool>) -> 
         };
         let mean_q = ((i64::from(cu0.mean_q) + i64::from(cu1.mean_q) + 1) / 2)
             .clamp(1, i64::from(MAX_QUANTISER)) as u16;
-        (luma, cb, cr, alpha, mean_q)
+        (luma, cb, cr, alpha, mean_q, cu0.workers_used.max(cu1.workers_used))
     } else {
-        let cu = decode_smpte_coding_unit(bytes, &hdr0, &books, &cos, stop)?;
+        let cu = decode_smpte_coding_unit(bytes, &hdr0, &books, &cos, explicit_workers, stop)?;
         (
             cu.luma,
             cu.cb,
             cu.cr,
             cu.alpha,
             cu.mean_q.clamp(1, MAX_QUANTISER) as u16,
+            cu.workers_used,
         )
     };
 
@@ -3114,6 +3185,7 @@ pub fn decode_vc3_frame_with_cancel(bytes: &[u8], stop: Option<&AtomicBool>) -> 
         cb,
         cr,
         alpha_plane,
+        workers_used,
     })
 }
 
@@ -4257,6 +4329,98 @@ mod tests {
                 reference_bytes = Some(frame.bytes);
             }
         }
+    }
+
+    #[test]
+    fn yolo_mode_expands_default_slice_bands_and_workers_across_all_cores() {
+        use crate::memory_budget::{
+            auto_parallel_encodes, enter_local_config, host_cpu_cores, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        let cores = host_cpu_cores();
+        let w = 640u32;
+        let h = 384u32; // 24 macroblock rows so every host up to 24 cores is fully eligible
+        let mb_h = (h as usize).div_ceil(16);
+        let src = test_picture(w, h, 8, Vc3Chroma::Yuv422, false);
+        let settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: w,
+            height: h,
+            bit_depth: 8,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 145,
+            ..Vc3Settings::default()
+        };
+        assert_eq!(settings.slice_count, 0);
+        assert_eq!(settings.workers, 0);
+
+        let std_bytes = {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Auto,
+                reserve: None,
+            });
+            let expected_std = auto_parallel_encodes(ResourceMode::Standard, cores);
+            assert_eq!(settings.effective_slice_count(), expected_std);
+            let mut enc = Vc3Encoder::new(&settings).expect("std enc");
+            let frame = enc.encode_frame(&src).expect("std encode");
+            assert_eq!(enc.last_slice_bands(), expected_std.min(mb_h));
+            assert_eq!(enc.last_workers_used(), expected_std.min(mb_h));
+            frame.bytes
+        };
+
+        let yolo_bytes = {
+            let _guard = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Yolo,
+                ceiling: Ceiling::Auto,
+                reserve: None,
+            });
+            assert_eq!(settings.effective_slice_count(), cores);
+            let mut enc = Vc3Encoder::new(&settings).expect("yolo enc");
+            let frame = enc.encode_frame(&src).expect("yolo encode");
+            assert_eq!(enc.last_slice_bands(), cores.min(mb_h));
+            assert_eq!(enc.last_workers_used(), cores.min(mb_h));
+            let dec = decode_vc3_frame(&frame.bytes).expect("yolo decode");
+            assert_eq!(dec.workers_used, cores.min(mb_h));
+            frame.bytes
+        };
+
+        assert_eq!(
+            std_bytes, yolo_bytes,
+            "Standard and YOLO mode must assemble bit-for-bit deterministic VC-3 output"
+        );
+    }
+
+    #[test]
+    fn explicit_workers_are_honored_without_clamping_to_cores() {
+        let cores = crate::memory_budget::host_cpu_cores();
+        let requested_workers = cores + 4;
+        let w = 640u32;
+        let h = 384u32;
+        let mb_h = (h as usize).div_ceil(16);
+        let src = test_picture(w, h, 8, Vc3Chroma::Yuv422, false);
+        let settings = Vc3Settings {
+            family: Vc3Family::Hr,
+            width: w,
+            height: h,
+            bit_depth: 8,
+            chroma: Vc3Chroma::Yuv422,
+            bitrate_mbps: 145,
+            workers: requested_workers,
+            ..Vc3Settings::default()
+        };
+        assert_eq!(settings.effective_workers(), requested_workers);
+        assert_eq!(settings.effective_slice_count(), requested_workers);
+
+        let mut enc = Vc3Encoder::new(&settings).expect("explicit workers enc");
+        let frame = enc.encode_frame(&src).expect("explicit workers encode");
+        assert_eq!(enc.last_slice_bands(), requested_workers.min(mb_h));
+        assert_eq!(enc.last_workers_used(), requested_workers);
+
+        let dec = decode_vc3_frame_with_workers(&frame.bytes, Some(requested_workers), None)
+            .expect("explicit workers decode");
+        assert_eq!(dec.workers_used, requested_workers);
+        assert!(dec.psnr(&src.luma, Vc3PlaneComponent::Luma) > 34.0);
     }
 
     #[test]

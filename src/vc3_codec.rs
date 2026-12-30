@@ -46,6 +46,7 @@ pub const VC3_OPERATION_FIELDS: &[&str] = &[
     "quantisation_scale",
     "intra_quantisation_bias",
     "slice_count",
+    "workers",
     "rate_control",
     "max_slice_bytes",
 ];
@@ -65,6 +66,7 @@ fn vc3_settings_from_request(map: &Map<String, Value>) -> R<Vc3Settings> {
         "quantisation_scale",
         "intra_quantisation_bias",
         "slice_count",
+        "workers",
         "rate_control",
         "max_slice_bytes",
     ] {
@@ -233,10 +235,11 @@ impl PlanarSource {
                 return Err(format!("VC-3 alpha_source needs one complete plane or one per frame ({plane} bytes each)"));
             }
         }
+        let yolo = disc_library::memory_budget::shared_mode().is_yolo();
         let lease = BudgetLease::reserve(
             "VC-3 planar input",
             (frame_size + pixels * (8 + if alpha.is_some() { step } else { 0 })) as u64,
-            false,
+            yolo,
         )?;
         Ok(Self {
             file,
@@ -508,6 +511,7 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
     let started = std::time::Instant::now();
     let (stage, mut file) = Publication::stage(path)?;
     let active_slice_bands;
+    let active_workers;
     if kind == RecordingContainer::Vc3 {
         let mut encoder = Vc3Encoder::new(&settings)?;
         for _ in 0..input.count {
@@ -517,6 +521,7 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
             infos.push(frame.info);
         }
         active_slice_bands = encoder.last_slice_bands();
+        active_workers = encoder.last_workers_used();
     } else {
         let mut options = ContainerEncodeOptions::basic_default(
             kind,
@@ -536,6 +541,8 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
             let picture = input.picture(&settings, stop)?;
             infos.push(sink.push_vc3_picture_with_info(&picture, stop)?);
         }
+        active_slice_bands = sink.last_vc3_slice_bands();
+        active_workers = sink.last_vc3_workers_used();
         check_cancel(stop)?;
         sink.finish()?;
         file = File::options()
@@ -543,7 +550,6 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
             .write(true)
             .open(&stage.path)
             .map_err(|e| e.to_string())?;
-        active_slice_bands = settings.coding_unit_slice_bands().len();
     }
     let layout = input.layout;
     drop(input);
@@ -557,8 +563,10 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
         "raw_layout": layout.label(),
         "bytes": written,
         "elapsed_us": elapsed,
-        "slice_count": settings.slice_count,
+        "slice_count": settings.effective_slice_count(),
         "slice_bands": active_slice_bands,
+        "workers": active_workers,
+        "resource_mode": disc_library::memory_budget::shared_mode().key(),
         "report": report,
     }))
 }
@@ -566,7 +574,8 @@ fn vc3_encode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
 // Per-frame details, JSON object storage and mux sample tables live longer than
 // the picture. Reserve those separately and never collect a sequence of planes.
 fn report_storage(count: usize) -> R<(BudgetLease, Vec<Vc3FrameInfo>)> {
-    let lease = BudgetLease::reserve("VC-3 report", (count as u64).saturating_mul(8192), false)?;
+    let yolo = disc_library::memory_budget::shared_mode().is_yolo();
+    let lease = BudgetLease::reserve("VC-3 report", (count as u64).saturating_mul(8192), yolo)?;
     let mut infos = Vec::new();
     infos.try_reserve_exact(count).map_err(|e| e.to_string())?;
     Ok((lease, infos))
@@ -590,9 +599,10 @@ impl Stream {
         let mut file = open_source(source)?;
         let path = Path::new(source);
         let ext = container_extension_of(path);
+        let yolo = disc_library::memory_budget::shared_mode().is_yolo();
         let index = match ext {
             Some("mov" | "mp4" | "fmp4") => {
-                let tracks = mp4::read_tracks_budgeted(path, false)?;
+                let tracks = mp4::read_tracks_budgeted(path, yolo)?;
                 if let Some(i) = tracks.iter().position(|t| {
                     matches!(t.codec.as_str(), "AVdn" | "AVdh") && !t.sizes.is_empty()
                 }) {
@@ -603,7 +613,7 @@ impl Stream {
                 }
             }
             Some("mkv" | "webm") => {
-                let index = mkv::index_mkv_video_streaming_budgeted(path, false)?
+                let index = mkv::index_mkv_video_streaming_budgeted(path, yolo)?
                     .ok_or("Container holds no VC-3 video track")?;
                 Index::Matroska(index)
             }
@@ -651,13 +661,14 @@ impl Stream {
 
     fn sample(&mut self, frame: usize, stop: Option<&AtomicBool>) -> R<Vec<u8>> {
         check_cancel(stop)?;
+        let yolo = disc_library::memory_budget::shared_mode().is_yolo();
         let bytes = match &self.index {
             Index::Raw(index) => index.sample_size(frame) as u64,
             Index::Movie(tracks, i) => u64::from(tracks[*i].sizes[frame]),
             Index::Matroska(index) => index.track().packets[frame].byte_len.saturating_mul(2),
         };
         self.packet_lease
-            .resize("VC-3 video packet", bytes, false)?;
+            .resize("VC-3 video packet", bytes, yolo)?;
         match &self.index {
             Index::Raw(index) => index.sample(&mut self.file, frame),
             Index::Movie(tracks, i) => mp4::read_sample(&mut self.file, &tracks[*i], frame),
@@ -672,6 +683,17 @@ impl Stream {
 }
 
 fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> R<Value> {
+    let explicit_workers = match map.get("workers") {
+        None | Some(Value::Null) => None,
+        Some(val) => {
+            let raw = val
+                .as_u64()
+                .ok_or_else(|| format!("invalid VC-3 workers {val}: expected non-negative integer"))?;
+            let count = usize::try_from(raw)
+                .map_err(|_| format!("VC-3 workers {raw} is out of range"))?;
+            (count > 0).then_some(count)
+        }
+    };
     let source = map
         .get("source")
         .and_then(Value::as_str)
@@ -710,6 +732,8 @@ fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
     let mut worst = [f64::INFINITY; 4];
     let mut measured = [0; 4];
     let mut retained = BudgetLease::empty();
+    let mut active_workers = 0usize;
+    let yolo = disc_library::memory_budget::shared_mode().is_yolo();
     for index in 0..count {
         let sample = stream.sample(index, stop)?;
         let info = probe_vc3_frame(&sample)?;
@@ -735,9 +759,10 @@ fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
         retained.resize(
             "VC-3 decoded planes",
             u64::from(info.width) * u64::from(info.height) * 8,
-            false,
+            yolo,
         )?;
-        let frame = vc3::decode_vc3_frame_with_cancel(&sample, stop)?;
+        let frame = vc3::decode_vc3_frame_with_workers(&sample, explicit_workers, stop)?;
+        active_workers = frame.workers_used;
         if let Some(reader) = comparison.as_mut().filter(|r| index < r.count) {
             let pic = reader.picture(&settings, stop)?;
             for (i, (plane, component)) in [
@@ -774,6 +799,8 @@ fn vc3_decode_operation(map: &Map<String, Value>, stop: Option<&AtomicBool>) -> 
         "bit_depth": first.bit_depth, "wire_bit_depth": first.wire_bit_depth,
         "raw_layout": layout.label(), "cid": first.cid, "chroma": first.chroma.label(),
         "alpha": first.alpha, "interlaced": first.interlaced,
+        "workers": active_workers,
+        "resource_mode": disc_library::memory_budget::shared_mode().key(),
     });
     if let Some(reference) = reference {
         report["reference"] = json!(reference);
