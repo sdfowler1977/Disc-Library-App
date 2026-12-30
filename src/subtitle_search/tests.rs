@@ -87,6 +87,11 @@ fn cancellation_and_io_failure_after_staging_preserve_the_existing_destination()
 
 #[test]
 fn subtitle_tags_cannot_escape_the_sidecar_directory() {
+    assert_eq!(iso_code("cy-gb"), Ok(*b"cym"));
+    assert_eq!(iso_code("id"), Ok(*b"ind"));
+    assert!(same_language("is", "ice"));
+    assert!(same_language("fr", "fre-ca"));
+    assert!(same_language("chi-hant", "zho-hant"));
     assert!(same_language("pt", "por-br"));
     assert!(!same_language("pt-br", "pt-pt"));
     assert!(!same_language("en", "es"));
@@ -115,6 +120,24 @@ fn malformed_or_empty_subtitles_do_not_count_as_a_download() {
     )
     .unwrap();
     assert_eq!((cues[0].start_ms, cues[0].end_ms), (42, 780));
+}
+
+#[test]
+fn timed_text_and_preview_show_dialogue_without_formatting_commands() {
+    let vtt = "WEBVTT\n\n00:00.010 --> 00:01.800\n<v Ada><i>This &amp; that</i> <00:00.900>3 < 4\n";
+    assert_eq!(
+        parse_cues(vtt.as_bytes(), "vtt").unwrap()[0].text,
+        "This & that 3 < 4"
+    );
+    let ass = "[Events]\nFormat: Layer, Start, End, Text\nDialogue: 0,0:00:00.10,0:00:01.00,{\\i1}Hello\\Nagain\n";
+    assert_eq!(
+        parse_cues(ass.as_bytes(), "ass").unwrap()[0].text,
+        "Hello\nagain"
+    );
+    assert_eq!(
+        visible_text("<b>One</b><br/>Two &lt;three&gt;"),
+        "One\nTwo <three>"
+    );
 }
 
 #[test]

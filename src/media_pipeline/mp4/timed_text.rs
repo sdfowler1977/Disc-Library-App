@@ -138,6 +138,31 @@ pub(crate) fn append_timed_text(
     let mut moov = top_level_box_budgeted(source, b"moov", yolo)?;
     let (id, duration) = track_header(&mut moov)?;
     let tracks = tracks_from_header_budgeted(&moov, yolo)?;
+    // A readable duration alone does not establish that the referenced
+    // samples will survive the copy. In particular a broken chunk offset
+    // must never start pointing at newly appended data.
+    for track in tracks.tracks() {
+        if track.offsets.len() != track.sizes.len() {
+            return Err("Incomplete movie sample offsets".into());
+        }
+        for (&offset, &size) in track.offsets.iter().zip(&track.sizes) {
+            check()?;
+            if size == 0 {
+                continue;
+            }
+            let next = atoms.partition_point(|atom| atom.pos <= offset);
+            let inside = atoms[..next].last().is_some_and(|atom| {
+                &atom.tag == b"mdat"
+                    && offset >= atom.pos + atom.header_len
+                    && offset
+                        .checked_add(u64::from(size))
+                        .is_some_and(|end| end <= atom.pos + atom.size)
+            });
+            if !inside {
+                return Err("A movie sample is outside its media data".into());
+            }
+        }
+    }
     let video = tracks
         .tracks()
         .iter()

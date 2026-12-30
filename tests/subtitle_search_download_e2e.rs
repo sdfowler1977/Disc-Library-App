@@ -239,6 +239,10 @@ fn verify_movie(input: &Path, output: &Path) {
     let sub = after.last().unwrap();
     assert_eq!(sub.codec, "tx3g");
     assert_eq!(sub.language, *b"fra");
+    assert!(
+        !sub.enabled,
+        "A new track must not override the original selection"
+    );
     assert_eq!(sub.timescale, 1000);
     assert_eq!(sub.sample_durations, [125, 325, 235, 190, 326, 399]);
     for (i, text) in ["", "Voilà!", "Voilà!\nLine two", "Line two", "", "End"]
@@ -289,11 +293,56 @@ fn cli_metadata_selection_sidecar_and_lossless_embedding() {
     );
     assert_eq!(field(&saved, "cues"), &Json::Int(3));
     verify_movie(&lib.source, &out);
+    // A second addition must also preserve offsets in a movie whose
+    // header is now after the media, including the previously saved cues.
+    let extra = lib.dir.join("another.mp4");
+    let args = format!(
+        r#"{{"source":{},"output":{},"match_id":"short","delivery":"embed"}}"#,
+        quoted(&out),
+        quoted(&extra)
+    );
+    lib.cli(&["--subtitle-search", "download", &args], true);
+    let tracks = mp4::read_tracks(&extra).unwrap();
+    assert_eq!(tracks.len(), 5);
+    assert_eq!(tracks[3].sample_durations, [125, 325, 235, 190, 326, 399]);
+    let cues = disc_library::subtitle_search::preview_cues(&extra).unwrap();
+    assert_eq!(cues[0].text, "Short");
+    assert_eq!((cues[0].start_ms, cues[0].end_ms), (200, 789));
     assert_eq!(fs::read(&lib.source).unwrap(), original);
     let none = lib.request("search", r#","language":"ja""#);
     assert_eq!(string(&none, "status"), "no_matches");
     assert!(string(&none, "message").contains("No subtitle matches"));
     assert!(results(&none).is_empty());
+}
+
+#[test]
+fn invalid_sample_offset_cannot_replace_an_existing_movie() {
+    let lib = Library::new("offset");
+    lib.settings();
+    let output = lib.dir.join("existing.mp4");
+    let original = fs::read(&lib.source).unwrap();
+    fs::write(&output, &original).unwrap();
+    let mut movie = original.clone();
+    let offset = movie
+        .windows(4)
+        .position(|v| v == b"stco" || v == b"co64")
+        .unwrap()
+        + 12;
+    movie[offset..offset + 4].fill(0x7f);
+    fs::write(&lib.source, &movie).unwrap();
+    let args = format!(
+        r#"{{"source":{},"output":{},"match_id":"wide","delivery":"embed","overwrite":true}}"#,
+        quoted(&lib.source),
+        quoted(&output)
+    );
+    let failure = lib.cli(&["--subtitle-search", "download", &args], false);
+    assert!(failure.contains("sample"), "{failure}");
+    assert_eq!(fs::read(&output).unwrap(), original);
+    assert_eq!(mp4::read_tracks(&output).unwrap().len(), 3);
+    assert!(!fs::read_dir(&lib.dir)
+        .unwrap()
+        .flatten()
+        .any(|f| f.file_name().to_string_lossy().contains(".tmp-")));
 }
 
 #[test]
@@ -377,10 +426,20 @@ fn served_rpc_download_and_scoped_failure_leave_library_ready() {
         port,
         &key,
         "subtitle_search",
-        &format!(r#"{{"input":{{"action":"search","source":{source}}}}}"#),
+        &format!(
+            r#"{{"input":{{"action":"search","source":{source},"workers":513,"identity":"off"}}}}"#
+        ),
     );
     assert_eq!(field(&result, "isError"), &Json::Bool(false), "{result:?}");
     assert_eq!(results(field(&result, "structuredContent")).len(), 2);
+    assert_eq!(
+        field(field(&result, "structuredContent"), "workers"),
+        &Json::Int(513)
+    );
+    assert_eq!(
+        field(field(&result, "structuredContent"), "moviehash"),
+        &Json::Null
+    );
     let dest = lib.dir.join("chosen.vtt");
     fs::write(&dest, "previous").unwrap();
     let download = |path: &Path| {
@@ -422,6 +481,15 @@ fn served_rpc_download_and_scoped_failure_leave_library_ready() {
 }
 
 fn response(listener: &TcpListener, data: &str, extra: usize) -> String {
+    respond_after(listener, data, extra, || {})
+}
+
+fn respond_after(
+    listener: &TcpListener,
+    data: &str,
+    extra: usize,
+    received: impl FnOnce(),
+) -> String {
     let until = Instant::now() + Duration::from_secs(40);
     let mut stream = loop {
         match listener.accept() {
@@ -444,6 +512,7 @@ fn response(listener: &TcpListener, data: &str, extra: usize) -> String {
             break;
         }
     }
+    received();
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}",
@@ -451,6 +520,50 @@ fn response(listener: &TcpListener, data: &str, extra: usize) -> String {
     )
     .unwrap();
     first
+}
+
+#[test]
+fn cancellation_during_download_preserves_an_existing_movie() {
+    use disc_library::subtitle_search::{run, Download, Request};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let lib = Library::new("cancel");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/search", listener.local_addr().unwrap());
+    let original = fs::read(&lib.source).unwrap();
+    let output = lib.source.with_extension("fr.mp4");
+    fs::write(&output, &original).unwrap();
+    let cancel = AtomicBool::new(false);
+    let request = Request {
+        source: &lib.source,
+        service: &endpoint,
+        online: true,
+        title: None,
+        year: None,
+        language: "fr",
+        identity: "prefer",
+        workers: 0,
+        resource_mode: "auto",
+        timeout_ms: 15000,
+        max_bytes: 0,
+        download: Some(Download {
+            match_id: "wide",
+            embed: true,
+            output: Some(&output),
+            overwrite: true,
+        }),
+    };
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            response(&listener, CATALOG, 0);
+            respond_after(&listener, SRT, 0, || cancel.store(true, Ordering::Release))
+        });
+        let error = run(&request, &cancel).unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert_eq!(server.join().unwrap(), "GET /wide.srt HTTP/1.1\r\n");
+    });
+    assert_eq!(fs::read(&output).unwrap(), original);
+    assert_eq!(fs::read(&lib.source).unwrap(), original);
 }
 
 #[test]

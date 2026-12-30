@@ -11882,6 +11882,7 @@ struct OperationPanel {
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    subtitle_library: Vec<OperationValue>,
     subtitle_cues: Vec<crate::captions_engine::Cue>,
     subtitle_visible: bool,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -11992,6 +11993,7 @@ impl Default for OperationPanel {
             movie: None,
             quality: None,
             subtitle_cancel: None,
+            subtitle_library: Vec::new(),
             subtitle_cues: Vec::new(),
             subtitle_visible: false,
             watch_folder_stop: None,
@@ -15133,6 +15135,7 @@ impl App {
                 self.operation.source.clear();
             }
             self.operation.kind = selected;
+            self.operation.subtitle_library.clear();
             self.operation.subtitle_cues.clear();
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;

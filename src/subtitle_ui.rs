@@ -104,12 +104,13 @@ impl App {
             let catalog = crate::library_catalog::Catalog::open(
                 &crate::engine_cli::library_catalog_config().catalog_dir,
             )?;
-            let files = catalog
+            // Picker state is local to the panel. Operation rows are sent
+            // with the request, which needs only the selected video path.
+            self.operation.subtitle_library = catalog
                 .entries()
                 .values()
                 .map(|entry| OperationValue::String(entry.path.clone()))
                 .collect();
-            self.operation.rows.insert("library".into(), files);
             self.operation.job_page = 0;
             return self.operation_action_inner("op:fields:2");
         }
@@ -121,9 +122,8 @@ impl App {
             "media" => {
                 let source = self
                     .operation
-                    .rows
-                    .get("library")
-                    .and_then(|rows| rows.get(index))
+                    .subtitle_library
+                    .get(index)
                     .and_then(OperationValue::as_str)
                     .ok_or("Refresh the library")?
                     .to_owned();
@@ -215,7 +215,7 @@ impl App {
                 &[
                     ("prefer", "Prefer exact file"),
                     ("require", "Exact file only"),
-                    ("off", "Title only"),
+                    ("off", "Skip file identity"),
                 ],
             );
             c.txt(x, 350, w, "Online searches include the file size and fingerprint unless file identity is off.", 14, false, SOFT);
@@ -412,7 +412,7 @@ impl App {
         library: bool,
     ) {
         let rows = if library {
-            self.operation.rows.get("library")
+            Some(&self.operation.subtitle_library)
         } else {
             self.operation
                 .last_response
@@ -570,7 +570,10 @@ mod subtitle_search_gui {
         .unwrap();
         crate::engine_cli::gui_operation(
             "library_catalog",
-            &serde_json::json!({"action":"scan","root":movies}).to_string(),
+            &format!(
+                r#"{{"action":"scan","root":{}}}"#,
+                OperationValue::String(movies.to_string_lossy().into_owned())
+            ),
         )
         .unwrap();
         let mut app = App::new(start(true));
@@ -580,6 +583,17 @@ mod subtitle_search_gui {
         assert!(app.hits.iter().any(|h| h.action == "op:subtitle:media:0"));
         app.action("op:subtitle:media:0").unwrap();
         assert_eq!(PathBuf::from(&app.operation.source), path);
+        let request =
+            disc_library::hdr_replay_widgets::parse_json(&app.operation.payload().unwrap())
+                .unwrap();
+        let disc_library::hdr_replay_widgets::Json::Object(fields) = request else {
+            panic!("Expected operation fields")
+        };
+        assert!(!fields.contains_key("library"));
+        assert_eq!(
+            fields["source"],
+            disc_library::hdr_replay_widgets::Json::Str(path.to_string_lossy().into_owned())
+        );
         assert_eq!(app.operation.field("service"), catalog.to_str().unwrap());
         app.draw(&mut c);
         for key in ["source", "title", "language", "year", "service"] {

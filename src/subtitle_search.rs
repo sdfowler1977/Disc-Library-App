@@ -1,5 +1,8 @@
 //! Subtitle lookup for an existing library video. Search is read-only.
 //! Delivery resolves the chosen service ID against a fresh filtered result.
+mod language;
+pub use language::language_tag;
+use language::{iso_code, same_language};
 mod service;
 
 use crate::captions_engine::{self as captions, Cue};
@@ -74,33 +77,6 @@ fn check(cancel: &AtomicBool) -> R<()> {
     } else {
         Ok(())
     }
-}
-
-pub fn language_tag(tag: &str) -> R<String> {
-    let tag = tag.trim().to_ascii_lowercase().replace('_', "-");
-    let mut parts = tag.split('-');
-    let primary = parts.next().unwrap_or_default();
-    if !matches!(primary.len(), 2 | 3)
-        || !primary.bytes().all(|b| b.is_ascii_alphabetic())
-        || !parts
-            .all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
-        return Err("Use a subtitle language code such as en, spa or pt-BR".into());
-    }
-    Ok(tag)
-}
-
-fn iso_code(tag: &str) -> R<[u8; 3]> {
-    let base = tag.split('-').next().unwrap_or_default();
-    crate::settings_registry::normalize_audio_language_code(base)
-        .map_err(|_| "Use a three-letter language code for this embedded track".to_string())
-}
-
-fn same_language(request: &str, candidate: &str) -> bool {
-    let (base, variant) = request.split_once('-').unwrap_or((request, ""));
-    let (other, other_variant) = candidate.split_once('-').unwrap_or((candidate, ""));
-    (variant.is_empty() || variant == other_variant)
-        && (base == other || iso_code(base).is_ok_and(|code| iso_code(other) == Ok(code)))
 }
 
 fn title_key(value: &str) -> String {
@@ -325,13 +301,22 @@ fn parse_cues(data: &[u8], format: &str) -> R<Vec<Cue>> {
     if text.contains('\0') {
         return Err("Invalid subtitle text".into());
     }
-    let cues = match format {
+    let mut cues = match format {
         "srt" => captions::parse_srt(text)?,
         "vtt" => captions::parse_vtt(text)?,
         "ass" | "ssa" => captions::parse_ass(text)?.to_cues(),
         "ttml" => captions::parse_ttml(text)?,
         _ => return Err("Unsupported subtitle format".into()),
     };
+    // The saved sidecar keeps the original bytes. The preview and timed
+    // text track need visible text, without renderer-specific directives.
+    for cue in &mut cues {
+        match format {
+            "ass" | "ssa" => cue.text = cue.plain_text(),
+            "srt" | "vtt" => cue.text = visible_text(&cue.text),
+            _ => {}
+        }
+    }
     if cues.is_empty()
         || cues
             .iter()
@@ -340,6 +325,43 @@ fn parse_cues(data: &[u8], format: &str) -> R<Vec<Cue>> {
         return Err("No valid timed subtitles or empty cue in the selected file".into());
     }
     Ok(cues)
+}
+
+fn visible_text(mut input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    while let Some((prefix, rest)) = input.split_once('<') {
+        out.push_str(prefix);
+        let end = rest.find(['<', '>']);
+        if let Some(end) = end.filter(|&i| rest.as_bytes()[i] == b'>') {
+            let tag = rest[..end].trim_matches('/');
+            let name = tag
+                .split([' ', '.'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if name == "br" {
+                out.push('\n');
+            } else if !matches!(
+                name.as_str(),
+                "i" | "u" | "b" | "font" | "v" | "c" | "lang" | "ruby" | "rt"
+            ) && captions::parse_timecode(tag).is_none()
+            {
+                out.push('<');
+                out.push_str(&rest[..=end]);
+            }
+            input = &rest[end + 1..];
+        } else {
+            out.push('<');
+            input = rest;
+        }
+    }
+    out.push_str(input);
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", "\u{a0}")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 /// Reopen the saved sidecar or the last timed-text track added to the
