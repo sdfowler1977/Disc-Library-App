@@ -80,20 +80,16 @@ fn cross_process_slot_dir() -> PathBuf {
     std::env::temp_dir().join("disc-library-compositor-cpu-slots")
 }
 
-/// Resolve the default CPU worker budget for this host and active settings.
+/// Resolve the CPU worker budget for this host and active settings.
+///
+/// Precedence: explicit per-render override > `overrides::resolve_compute_threads`
+/// (CLI > `DISC_COMPUTE_THREADS` > config > `std::thread::available_parallelism()`).
+/// Floor is 1 (at least one worker is required to execute tiles), with no upper ceiling.
 fn resolve_worker_budget(override_budget: Option<usize>) -> usize {
     if let Some(explicit) = override_budget {
         return explicit.max(1);
     }
-    let host_cores = thread::available_parallelism().map_or(1, usize::from).max(1);
-    let configured = overrides::resolve_compute_threads(&overrides::load_extra_settings()).value
-        as usize;
-    let mode = memory_budget::shared_policy().mode;
-    if mode.is_yolo() {
-        configured.max(host_cores).max(1)
-    } else {
-        configured.clamp(1, host_cores)
-    }
+    (overrides::resolve_compute_threads(&overrides::load_extra_settings()).value as usize).max(1)
 }
 
 struct WorkerLease {
@@ -2078,5 +2074,80 @@ mod tests {
         assert!(doc["device_executions"].as_array().unwrap().is_empty());
         assert!(!doc["fallbacks"].as_array().unwrap().is_empty());
         assert_eq!(doc["residency"]["system_bytes"].as_u64(), Some(32 * 32 * 16));
+    }
+
+    #[test]
+    fn configured_compute_threads_above_host_cores_are_not_capped() {
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvRestore {
+            fn capture(key: &'static str) -> Self {
+                Self {
+                    key,
+                    prev: std::env::var_os(key),
+                }
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+
+        let _env_lock = overrides::test_env_lock();
+        let _budget_lock = TEST_BUDGET_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture("DISC_COMPUTE_THREADS");
+        overrides::clear_cli_overrides();
+
+        let host_cores = thread::available_parallelism().map_or(1, usize::from).max(1);
+        let above_cores = host_cores.saturating_add(8);
+
+        // Explicit overrides honor values above host core count and enforce only the floor of 1.
+        assert_eq!(resolve_worker_budget(Some(above_cores)), above_cores);
+        assert_eq!(resolve_worker_budget(Some(0)), 1);
+
+        // Configured DISC_COMPUTE_THREADS above host_cores must never be clamped in any policy mode.
+        std::env::set_var("DISC_COMPUTE_THREADS", above_cores.to_string());
+        for mode in [
+            memory_budget::ResourceMode::Standard,
+            memory_budget::ResourceMode::Performance,
+            memory_budget::ResourceMode::Yolo,
+        ] {
+            let _mode_guard =
+                memory_budget::enter_local_config(memory_budget::BudgetConfig::new(mode));
+            assert_eq!(
+                resolve_worker_budget(None),
+                above_cores,
+                "mode {mode:?} must not cap configured compute threads at host_cores ({host_cores})"
+            );
+        }
+
+        // Render constructed under Standard mode reports and executes with the uncapped budget.
+        {
+            let _mode_guard = memory_budget::enter_local_config(memory_budget::BudgetConfig::new(
+                memory_budget::ResourceMode::Standard,
+            ));
+            let render = Render::with_options(None, Some("cpu"), None, false, false);
+            assert_eq!(render.worker_budget(), above_cores);
+            let surface = Surface::new(&render, 32, 32, [0.25, 0.5, 0.75, 1.0]).unwrap();
+            let report = render
+                .compute_report(std::mem::size_of_val(surface.pixels.as_slice()))
+                .to_json();
+            assert_eq!(report["worker_budget"].as_u64(), Some(above_cores as u64));
+        }
+
+        // Configured zero applies only the genuine floor of 1 worker.
+        std::env::set_var("DISC_COMPUTE_THREADS", "0");
+        {
+            let _mode_guard = memory_budget::enter_local_config(memory_budget::BudgetConfig::new(
+                memory_budget::ResourceMode::Standard,
+            ));
+            assert_eq!(resolve_worker_budget(None), 1);
+        }
     }
 }

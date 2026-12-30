@@ -1239,3 +1239,32 @@ fn audio_bitrate_kbps_renders_below_64_and_above_512_and_merged_widget_keeps_all
         assert!(controls.contains_key(key), "merged operations widget missing {key}");
     }
 }
+
+#[test]
+fn configured_compute_threads_above_host_cores_not_capped_in_standard_mode() {
+    let session = Session::new();
+    let host_cores = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .max(1);
+    let above_cores = host_cores.saturating_add(4);
+
+    let mut req = request("uncapped_threads.ppm");
+    req["width"] = json!(32);
+    req["height"] = json!(32);
+    req["accelerator"] = json!("cpu");
+    req.as_object_mut().unwrap().remove("workers");
+
+    let output = session
+        .command()
+        .env("DISC_COMPUTE_THREADS", above_cores.to_string())
+        .args(["--studio-compositor", &req.to_string()])
+        .output()
+        .unwrap();
+    let report = response(output);
+    assert_eq!(
+        report["compute"]["worker_budget"].as_u64(),
+        Some(above_cores as u64),
+        "DISC_COMPUTE_THREADS={above_cores} must not be clamped to host_cores ({host_cores}) in Standard mode: {report}"
+    );
+    assert!(session.0.join("uncapped_threads.ppm").exists());
+}
