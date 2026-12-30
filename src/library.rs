@@ -2313,17 +2313,24 @@ fn duplicate_groups_json(catalog: &crate::media_organizer::MediaCatalog) -> Vec<
         .collect()
 }
 
-fn organizer_store_for(dir: &Path) -> PathBuf {
-    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let norm_key = key(abs.to_string_lossy().trim_end_matches(['/', '\\']).as_ref());
+fn organizer_store_for_resolved(resolved: &Path) -> PathBuf {
+    let norm_key = key(resolved.to_string_lossy().trim_end_matches(['/', '\\']).as_ref());
     home().join("libraries").join(format!(
         "{:x}",
         Sha256::digest(norm_key.as_bytes())
     ))
 }
 
-fn organizer_lock(dir: &Path) -> R<fs::File> {
-    let store = organizer_store_for(&fs::canonicalize(dir).msg()?);
+fn organizer_store_for(dir: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    organizer_store_for_resolved(&resolved)
+}
+
+fn organizer_lock(dir: &Path) -> R<(PathBuf, fs::File)> {
+    let canonical = fs::canonicalize(dir).msg()?;
+    let store = organizer_store_for_resolved(&canonical);
     fs::create_dir_all(&store).msg()?;
     let f = fs::OpenOptions::new()
         .create(true)
@@ -2336,7 +2343,7 @@ fn organizer_lock(dir: &Path) -> R<fs::File> {
         fs::TryLockError::WouldBlock => "Media organizer journal is busy. Try again shortly.".to_owned(),
         fs::TryLockError::Error(error) => format!("Cannot lock the media organizer journal: {error}"),
     })?;
-    Ok(f)
+    Ok((canonical, f))
 }
 
 fn organizer_journal_path(dir: &Path) -> PathBuf {
@@ -2351,22 +2358,22 @@ pub fn organizer_journal_file(dir: &Path) -> PathBuf {
 /// One directory lock protects planning, file moves, related records and
 /// journal publication. A failed operation restores records and moves in
 /// reverse order while it still owns the lock.
-pub(crate) struct OrganizerBatch<'a> {
-    dir: &'a Path,
+pub(crate) struct OrganizerBatch {
+    dir: PathBuf,
     moves: Vec<(PathBuf, PathBuf)>,
     saved_files: Vec<(PathBuf, String)>,
     snapshotted: HashSet<PathBuf>,
 }
 
-impl<'a> OrganizerBatch<'a> {
+impl OrganizerBatch {
     pub(crate) fn run<T>(
-        dir: &'a Path,
+        dir: &Path,
         action: &str,
         operation: impl FnOnce(&mut Self) -> R<T>,
     ) -> R<T> {
-        let _guard = organizer_lock(dir)?;
+        let (canonical_dir, _guard) = organizer_lock(dir)?;
         let mut batch = Self {
-            dir,
+            dir: canonical_dir,
             moves: Vec::new(),
             saved_files: Vec::new(),
             snapshotted: HashSet::new(),
@@ -2410,9 +2417,13 @@ impl<'a> OrganizerBatch<'a> {
     }
 
     pub(crate) fn append_journal(&self, entries: &[V]) -> R<()> {
-        let mut journal = read_organizer_journal(self.dir)?;
+        let mut journal = read_organizer_journal(&self.dir)?;
         journal.push(json!(entries));
-        write_organizer_journal(self.dir, &journal)
+        write_organizer_journal(&self.dir, &journal)
+    }
+
+    pub(crate) fn locked_dir(&self) -> &Path {
+        &self.dir
     }
 }
 
@@ -2436,7 +2447,7 @@ fn read_organizer_journal(dir: &Path) -> R<Vec<V>> {
 fn write_organizer_journal(dir: &Path, batches: &[V]) -> R<()> {
     let store = organizer_store_for(dir);
     fs::create_dir_all(&store).msg()?;
-    save(&organizer_journal_path(dir), &json!(batches).to_string())
+    save(&store.join("organizer-renames.json"), &json!(batches).to_string())
 }
 
 pub fn organizer_undo_available(dir: &Path) -> bool {
@@ -2740,7 +2751,8 @@ pub fn organizer_undo_dir(dir: &Path, catalog_path: Option<&Path>) -> R<V> {
 }
 
 fn undo_organizer_batch(dir: &Path, catalog_path: Option<&Path>, changes: &mut OrganizerBatch) -> R<V> {
-    let mut journal = read_organizer_journal(dir)?;
+    let locked_dir = changes.locked_dir().to_path_buf();
+    let mut journal = read_organizer_journal(&locked_dir)?;
     let batch = journal
         .last()
         .and_then(V::as_array)
@@ -2879,9 +2891,10 @@ fn undo_organizer_batch(dir: &Path, catalog_path: Option<&Path>, changes: &mut O
         crate::capture_file_names::update_queued_references(&renames, changes)?;
     }
 
-    changes.snapshot_file(&organizer_journal_path(dir))?;
+    let journal_path = organizer_journal_path(&locked_dir);
+    changes.snapshot_file(&journal_path)?;
     journal.pop();
-    write_organizer_journal(dir, &journal)?;
+    write_organizer_journal(&locked_dir, &journal)?;
 
     let resolved_catalog = catalog_path
         .map(PathBuf::from)
@@ -2896,7 +2909,7 @@ fn undo_organizer_batch(dir: &Path, catalog_path: Option<&Path>, changes: &mut O
         "restored": restored_json,
         "remaining_batches": journal.len(),
         "undo_available": !journal.is_empty(),
-        "journal_path": organizer_journal_path(dir).display().to_string(),
+        "journal_path": journal_path.display().to_string(),
         "catalog_path": resolved_catalog.display().to_string(),
         "catalog_entries": refreshed["catalog_entries"],
         "duplicate_groups": refreshed["duplicate_groups"],

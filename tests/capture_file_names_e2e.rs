@@ -1096,7 +1096,16 @@ fn a_journal_write_failure_rolls_back_files_manifest_catalog_and_queue() {
     // Acquire the directory lock once to locate its store, then make journal
     // publication fail *after* the files and connected records have changed.
     cli_err(&data, "undo", json!({"library_dir": dir}));
-    let store = fs::read_dir(data.join("libraries")).unwrap().next().unwrap().unwrap().path();
+    let stores: Vec<PathBuf> = fs::read_dir(data.join("libraries"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        stores.len(),
+        1,
+        "lock acquisition must create exactly one canonical store: {stores:?}"
+    );
+    let store = stores[0].clone();
     let journal = store.join("organizer-renames.json");
     fs::create_dir(&journal).unwrap();
 
@@ -1142,6 +1151,95 @@ fn a_journal_write_failure_rolls_back_files_manifest_catalog_and_queue() {
         job_before,
         "queued job must be rolled back when apply fails"
     );
+    let stores_after: Vec<PathBuf> = fs::read_dir(data.join("libraries"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        stores_after.len(),
+        1,
+        "failed apply must not split lock and journal across multiple stores: {stores_after:?}"
+    );
+}
+
+#[test]
+fn lock_and_journal_share_one_store_across_canonical_and_alias_paths() {
+    let scratch = Scratch::new("storeidentity");
+    let data = scratch.data();
+    let dir = library(scratch.path());
+    manifest(&dir);
+    let nested = dir.join("nested");
+    fs::create_dir_all(&nested).expect("nested directory created");
+    let alias = {
+        #[cfg(unix)]
+        {
+            let link = scratch.path().join("library-link");
+            std::os::unix::fs::symlink(&dir, &link).expect("symlink created");
+            link
+        }
+        #[cfg(not(unix))]
+        {
+            dir.join(".")
+        }
+    };
+
+    let applied = cli_ok(
+        &data,
+        "apply",
+        json!({
+            "library_dir": alias.display().to_string(),
+            "items": [FIRST],
+            "name_template": "{sequence:03} - {title}",
+        }),
+    );
+    assert_eq!(applied["applied"], json!(1));
+    assert_eq!(applied["undo_available"], json!(true));
+
+    let stores: Vec<PathBuf> = fs::read_dir(data.join("libraries"))
+        .expect("libraries dir exists")
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(
+        stores.len(),
+        1,
+        "apply must place lock and journal in a single canonical store: {stores:?}"
+    );
+    let store = &stores[0];
+    assert!(store.join("organizer-renames.lock").is_file());
+    assert!(store.join("organizer-renames.json").is_file());
+    assert_eq!(
+        PathBuf::from(applied["journal_path"].as_str().unwrap()),
+        store.join("organizer-renames.json")
+    );
+
+    let canonical = fs::canonicalize(&dir).expect("library canonicalizes");
+    let undone = cli_ok(
+        &data,
+        "undo",
+        json!({ "library_dir": canonical.display().to_string() }),
+    );
+    assert_eq!(undone["undone"], json!(true));
+    assert!(dir.join(FIRST).is_file());
+
+    // Blocking journal publication in that single canonical store must also
+    // roll back an apply invoked via the alias path.
+    fs::remove_file(store.join("organizer-renames.json")).unwrap();
+    fs::create_dir(store.join("organizer-renames.json")).unwrap();
+    let err = cli_err(
+        &data,
+        "apply",
+        json!({
+            "library_dir": alias.display().to_string(),
+            "items": [FIRST],
+            "name_template": "{sequence:03} - {title}",
+        }),
+    );
+    assert!(
+        err.contains("Apply rolled back"),
+        "alias apply must hit the locked store's journal and roll back: {err}"
+    );
+    assert!(dir.join(FIRST).is_file());
+    assert!(!dir.join("001 - Quiet Town.wav").exists());
 }
 
 #[test]

@@ -75,8 +75,17 @@ impl Scratch {
         command
             .env_clear()
             .env("DISC_LIBRARY_DATA", &self.data)
-            .env("HOME", &self.data)
-            .current_dir(&self.data);
+            .env("HOME", &self.data);
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"] {
+                if let Some(val) = std::env::var_os(key) {
+                    command.env(key, val);
+                }
+            }
+            command.env("USERPROFILE", &self.data);
+        }
+        command.current_dir(&self.data);
         command
     }
 
@@ -203,7 +212,11 @@ fn library_tree(library: &Path) -> Vec<(&'static str, Vec<u8>)> {
 }
 
 fn source(library: &Path, relative: &str) -> String {
-    library.join(relative).display().to_string()
+    relative
+        .split('/')
+        .fold(library.to_path_buf(), |path, part| path.join(part))
+        .display()
+        .to_string()
 }
 
 fn read_bytes(path: &Path) -> Vec<u8> {
@@ -380,7 +393,7 @@ fn the_scan_catalogues_real_files_titles_seasons_and_content_duplicates() {
             .find(|entry| {
                 entry["path"]
                     .as_str()
-                    .is_some_and(|held| held.ends_with(path))
+                    .is_some_and(|held| held.replace('\\', "/").ends_with(path))
             })
             .unwrap_or_else(|| panic!("{} is catalogued", path));
         assert_eq!(
@@ -916,7 +929,8 @@ impl LiveServer {
         let mut rows = vec!["127.0.0.1"; 11];
         rows[9] = "true";
         fs::write(data.join("settings"), rows.join("\n")).expect("the MCP switch is written");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
             .env_clear()
             .env("DISC_LIBRARY_DATA", data)
             .env("HOME", data)
@@ -925,9 +939,17 @@ impl LiveServer {
             .current_dir(data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the served process starts");
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"] {
+                if let Some(val) = std::env::var_os(key) {
+                    command.env(key, val);
+                }
+            }
+            command.env("USERPROFILE", data);
+        }
+        let mut child = command.spawn().expect("the served process starts");
         let stdout = child.stdout.as_mut().expect("the served stdout");
         let mut lines = BufReader::new(stdout);
         let mut banner = String::new();

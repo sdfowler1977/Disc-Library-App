@@ -1923,4 +1923,86 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn organizer_lock_and_journal_share_one_canonical_store_across_path_aliases() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("file-names-canonical-store");
+        let dir = library_with_one_item();
+        let nested = dir.join("sub");
+        fs::create_dir_all(&nested).expect("sub directory created");
+        let dotdot_alias = nested.join("..");
+        let canonical = fs::canonicalize(&dir).expect("library canonicalizes");
+
+        assert_eq!(
+            crate::library::organizer_journal_file(&dir),
+            crate::library::organizer_journal_file(&canonical),
+            "journal path must match canonical path"
+        );
+        assert_eq!(
+            crate::library::organizer_journal_file(&dotdot_alias),
+            crate::library::organizer_journal_file(&canonical),
+            "journal path for relative parent alias must match canonical path"
+        );
+
+        #[cfg(unix)]
+        let symlink_alias = {
+            let link = dir.parent().unwrap().join(format!(
+                "link-{}",
+                dir.file_name().unwrap().to_string_lossy()
+            ));
+            let _ = fs::remove_file(&link);
+            std::os::unix::fs::symlink(&dir, &link).expect("symlink created");
+            assert_eq!(
+                crate::library::organizer_journal_file(&link),
+                crate::library::organizer_journal_file(&canonical),
+                "journal path for symlink alias must match canonical path"
+            );
+            link
+        };
+
+        #[cfg(unix)]
+        let apply_dir = symlink_alias.clone();
+        #[cfg(not(unix))]
+        let apply_dir = dir.join(".");
+
+        let apply_request = FileNameRequest {
+            library_dir: Some(apply_dir.display().to_string()),
+            items: Some(vec!["01 - Quiet Town.wav".into()]),
+            name_template: Some("Field".into()),
+            ..Default::default()
+        };
+        let applied = apply(&apply_request).expect("apply through alias succeeds");
+        assert_eq!(applied["applied"], 1);
+        assert_eq!(
+            applied["journal_path"],
+            crate::library::organizer_journal_file(&canonical)
+                .display()
+                .to_string()
+        );
+
+        let stores: Vec<PathBuf> = fs::read_dir(data.path.join("libraries"))
+            .expect("libraries dir exists")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(
+            stores.len(),
+            1,
+            "lock and journal must share exactly one store directory: {stores:?}"
+        );
+        assert!(stores[0].join("organizer-renames.lock").is_file());
+        assert!(stores[0].join("organizer-renames.json").is_file());
+
+        let undo_request = FileNameRequest {
+            library_dir: Some(canonical.display().to_string()),
+            ..Default::default()
+        };
+        let undone = undo(&undo_request).expect("undo through canonical path finds alias batch");
+        assert_eq!(undone["undone"], true);
+        assert!(dir.join("01 - Quiet Town.wav").is_file());
+
+        #[cfg(unix)]
+        let _ = fs::remove_file(&symlink_alias);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
