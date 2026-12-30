@@ -208,6 +208,16 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
             }
         }
         Some("null") if value.is_null() => {}
+        // This count has no upper bound. Other integer fields still use
+        // their existing machine ranges and schema limits.
+        Some("integer") if path == "kaleidoscope.segments" => {
+            if !value
+                .as_number()
+                .is_some_and(disc_library::kaleidoscope::is_segment_count)
+            {
+                return Err(invalid());
+            }
+        }
         Some(_) if !super::matches_schema_type(schema, value) => {
             if let (Some(text), Some(limit)) = (value.as_str(), schema["maxLength"].as_u64()) {
                 if text.len() as u64 > limit {

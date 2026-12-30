@@ -525,6 +525,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "audio_phaser"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "flanger_effect"

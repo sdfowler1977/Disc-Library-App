@@ -1474,7 +1474,7 @@ fn verify_mp4_playback(path: &std::path::Path) {
     {
         // Exercise the installed system decoder even on hosts without
         // additional command line inspection tools. Decode to end of stream.
-        use disc_os_ffi::media_mf::{C, V, ALL, VID, kind};
+        use disc_os_ffi::media_mf::{kind, ALL, C, V, VID};
         let reader = C::reader(path).unwrap();
         let info = reader.info().unwrap();
         assert!(info.size.0 > 0 && info.size.1 > 0);
@@ -1546,7 +1546,7 @@ fn start_serve_process(
         .local_addr()
         .unwrap()
         .port();
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = std::process::Command::new(workspace_binary::verified(bin));
     cmd.env("DISC_LIBRARY_DATA", data_dir)
         .args(["--serve", &port.to_string()])
         .stdout(std::process::Stdio::piped())
@@ -1639,14 +1639,20 @@ fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
 // Waiting for --serve to exit here hangs as long as other tools are healthy.
 fn check_widget_isolation(bin: &std::path::Path, data: &std::path::Path, cwd: &std::path::Path) {
     let (_server, port, key) = start_serve_process(bin, data, Some(cwd), &[]);
-    let call = |name: &str| rpc_call(port, &key, "tools/call", json!({"name":name, "arguments":{}}));
+    let call = |name: &str| {
+        rpc_call(
+            port,
+            &key,
+            "tools/call",
+            json!({"name":name, "arguments":{}}),
+        )
+    };
     let failed = call("capture_studio_widgets");
     assert_eq!(failed["isError"], true, "{failed}");
     let status = call("studio_status");
     assert_eq!(status["isError"], false, "{status}");
     assert_eq!(status["structuredContent"]["capture"]["running"], false);
 }
-
 
 fn wait_udp_bound(address: std::net::SocketAddr) {
     for _ in 0..150 {
@@ -1710,7 +1716,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
             {"widget": STREAM_DECK_PAD_WIDGET, "command": "set_clip_window", "parameter": "100000"}
         ]
     });
-    let out1 = std::process::Command::new(bin)
+    let out1 = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &commands.to_string()])
         .output()
@@ -1722,7 +1728,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
     );
 
     // Process 2: fresh CLI process with empty input must restore every saved field.
-    let out2 = std::process::Command::new(bin)
+    let out2 = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", "{}"])
         .output()
@@ -1768,7 +1774,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
         store["overrides"]["capture_studio_widgets"] = json!(corrupt_override);
         std::fs::write(&studio_json, store.to_string()).unwrap();
 
-        let bad_cli = std::process::Command::new(bin)
+        let bad_cli = std::process::Command::new(workspace_binary::verified(bin))
             .env("DISC_LIBRARY_DATA", &dir)
             .args(["--capture-studio-widgets", "{}"])
             .output()
@@ -1778,7 +1784,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
             "CLI unexpectedly succeeded on corrupt saved state: {corrupt_override}"
         );
 
-        let bad_gui = std::process::Command::new(bin)
+        let bad_gui = std::process::Command::new(workspace_binary::verified(bin))
             .env("DISC_LIBRARY_DATA", &dir)
             .args([
                 "--snapshot",
@@ -2012,7 +2018,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     assert_eq!(pad2["keys"][0]["command"], "start_capture");
     assert_eq!(pad2["clip_window_seconds"], 2);
 
-    let mut receiver = std::process::Command::new(bin)
+    let mut receiver = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
         .args([
@@ -2072,7 +2078,7 @@ fn assert_widget_entrypoints(
     cwd: &std::path::Path,
     snapshot: &std::path::Path,
 ) {
-    let cli = std::process::Command::new(binary)
+    let cli = std::process::Command::new(workspace_binary::verified(binary))
         .current_dir(cwd)
         .env("DISC_LIBRARY_DATA", data)
         .args(["--capture-studio-widgets", "{}"])
@@ -2119,12 +2125,14 @@ fn assert_widget_entrypoints(
     assert_eq!(settings["value"], 1.0, "{settings}");
     drop(server);
 
-    let gui = bounded_output(std::process::Command::new(binary)
-        .current_dir(cwd)
-        .env("DISC_LIBRARY_DATA", data)
-        .arg("--snapshot")
-        .arg(snapshot)
-        .arg("capture"));
+    let gui = bounded_output(
+        std::process::Command::new(workspace_binary::verified(binary))
+            .current_dir(cwd)
+            .env("DISC_LIBRARY_DATA", data)
+            .arg("--snapshot")
+            .arg(snapshot)
+            .arg("capture"),
+    );
     assert!(
         gui.status.success(),
         "GUI in {cwd:?}: {}",
@@ -2181,11 +2189,16 @@ fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
         std::fs::write(
             widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
             serde_json::to_vec(&declaration).unwrap(),
-        ).unwrap();
-        let run = |args: &[&str]| std::process::Command::new(&reloc_bin)
-            .current_dir(&outside_cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args(args).output().unwrap();
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            std::process::Command::new(&reloc_bin)
+                .current_dir(&outside_cwd)
+                .env("DISC_LIBRARY_DATA", &data)
+                .args(args)
+                .output()
+                .unwrap()
+        };
         let diagnostic = run(&["--widget-diagnostics"]);
         assert_eq!(diagnostic.status.success(), case == "valid",
             "{case}: {}", String::from_utf8_lossy(&diagnostic.stderr));
@@ -2194,10 +2207,17 @@ fn relocated_binary_uses_embedded_widgets_when_disk_copy_is_corrupt() {
         assert!(run(&["--snapshot", snapshot.to_str().unwrap(), "operations-dvd_nav"]).status.success());
         assert!(std::fs::read(snapshot).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
         let (serve, port, key) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
-        let request = |output: &std::path::Path| rpc_call(port, &key, "tools/call", json!({
-            "name":"video_filters", "arguments":{"source":source, "output":output,
-                "effects":[{"effect":"crop_pad","crop_width":1,"crop_height":1}]}
-        }));
+        let request = |output: &std::path::Path| {
+            rpc_call(
+                port,
+                &key,
+                "tools/call",
+                json!({
+                    "name":"video_filters", "arguments":{"source":source, "output":output,
+                        "effects":[{"effect":"crop_pad","crop_width":1,"crop_height":1}]}
+                }),
+            )
+        };
         assert_eq!(request(&source)["isError"], true);
         assert_eq!(std::fs::read(&source).unwrap(), pixels);
         let output = root.join(format!("{case}.ppm"));
@@ -2256,7 +2276,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
             {"widget": STREAM_DECK_PAD_WIDGET, "command": "select_playbook", "parameter": "studio-check"}
         ]
     });
-    let setup_out = std::process::Command::new(bin)
+    let setup_out = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &setup.to_string()])
         .output()
@@ -2300,7 +2320,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
         ]}),
     ];
     for payload in live_cases {
-        let out = std::process::Command::new(bin)
+        let out = std::process::Command::new(workspace_binary::verified(bin))
             .env("DISC_LIBRARY_DATA", &dir)
             .args(["--capture-studio-widgets", &payload.to_string()])
             .output()
@@ -2325,7 +2345,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
             {"widget": CAPTURE_STUDIO_WIDGET, "command": "start_capture"}
         ]
     });
-    let mixed_out = std::process::Command::new(bin)
+    let mixed_out = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &mixed.to_string()])
         .output()
@@ -2342,7 +2362,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
             {"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 6}
         ]
     });
-    let press_out = std::process::Command::new(bin)
+    let press_out = std::process::Command::new(workspace_binary::verified(bin))
         .env("DISC_LIBRARY_DATA", &dir)
         .args(["--capture-studio-widgets", &non_live_press.to_string()])
         .output()
@@ -2661,3 +2681,6 @@ fn clip_receipt_duration_formatting_distinguishes_actual_duration_from_requested
     assert_eq!(unmeasured.pad_summary(), "Requested 60 s (0 pkts)");
     assert_eq!(unmeasured.studio_summary(), "last clip req 60 s (0 pkts)");
 }
+
+#[path = "support/workspace_binary.rs"]
+mod workspace_binary;
