@@ -69,7 +69,11 @@ fn changed_table(
     }
     let yolo = disc_library::memory_budget::shared_mode().is_yolo();
     let mut table = AccountedVec::new("mp4:audio_table", yolo);
-    table.extend_from_slice(&audio_description(&audio.spec, &[], audio.bitrate_bps))?;
+    table.extend_from_slice(&Mp4Writer::audio_sample_description(
+        &audio.spec,
+        &[],
+        audio.bitrate_bps,
+    ))?;
     write_stts_into(&mut table, &durations, count, 1)?;
     table.extend_from_slice(&write_stsc_single_chunk(count))?;
     write_stsz_into(&mut table, &sizes)?;

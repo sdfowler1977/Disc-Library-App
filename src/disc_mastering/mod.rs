@@ -372,6 +372,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
             match item {
                 Value::String(s) => {
                     let p = PathBuf::from(s);
+                    reject_path_traversal(&p, "source")?;
                     raw_sources.push(p.clone());
                     if p.is_dir() {
                         collect_directory_entries(&p, "", &mut entries)?;
@@ -395,6 +396,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| format!("sources[{idx}] requires \"source\" path"))?;
                     let p = PathBuf::from(src_str);
+                    reject_path_traversal(&p, "source")?;
                     raw_sources.push(p.clone());
                     let disc_path = opt_str(m, "disc_path")?.filter(|s| !s.trim().is_empty());
                     if let Some(dp) = disc_path {
@@ -433,6 +435,7 @@ fn parse_iso_entries(obj: &Map<String, Value>) -> Result<(Vec<ImageInputEntry>, 
     }
     if let Some(src_str) = opt_str(obj, "source")?.filter(|s| !s.trim().is_empty()) {
         let p = PathBuf::from(src_str);
+        reject_path_traversal(&p, "source")?;
         raw_sources.push(p.clone());
         if p.is_dir() {
             collect_directory_entries(&p, "", &mut entries)?;
@@ -662,6 +665,21 @@ pub fn operation(input: &Value) -> Result<Value, String> {
 
 /// Execute a `disc_mastering` JSON operation with real live stage & byte progress callbacks.
 pub fn operation_with_progress(
+    input: &Value,
+    on_progress: &mut dyn FnMut(MasteringProgress),
+) -> Result<Value, String> {
+    let outcome = mastering_job(input, on_progress);
+    if matches!(
+        input["action"].as_str(),
+        Some("master_iso" | "append_session" | "author_dvd" | "author_bdmv" |
+             "author_cdda" | "author_mp3_cd" | "verify" | "burn_disc" | "burn_audio_cd")
+    ) {
+        disc_library::job_notifications::disc(input, &outcome);
+    }
+    outcome
+}
+
+fn mastering_job(
     input: &Value,
     on_progress: &mut dyn FnMut(MasteringProgress),
 ) -> Result<Value, String> {

@@ -37,7 +37,7 @@ pub(super) fn decode_still_bytes_with_alpha(
         return decode_jpeg(path, bytes).map(|frame| Some((frame, "jpeg")));
     }
     if looks_like_bmp(bytes) {
-        return decode_bmp(path, bytes).map(|frame| Some((frame, "bmp")));
+        return decode_bmp(path, bytes, preserve).map(|frame| Some((frame, "bmp")));
     }
     if looks_like_netpbm(bytes) {
         return decode_ppm(path, bytes).map(|frame| Some((frame, "ppm")));
@@ -499,6 +499,16 @@ pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
 /// 8-bit RGBA PNG (`color_type = 6`) with zero metadata, reserving working
 /// buffers under the active system memory policy before allocation.
 pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>> {
+    encode_rgba8_png_cicp_direct(w, h, rgba, None, None)
+}
+
+pub(super) fn encode_rgba8_png_cicp_direct(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+) -> R<Vec<u8>> {
     let width = w as usize;
     let height = h as usize;
     let count = width
@@ -549,9 +559,14 @@ pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>>
     }
     let compressed = zlib_compress_fixed(&raw);
     drop(raw);
+    let extra = if primaries.is_some() || transfer.is_some() {
+        80
+    } else {
+        64
+    };
     let out_len = compressed
         .len()
-        .checked_add(64)
+        .checked_add(extra)
         .ok_or("PNG output size overflows")?;
     let mut out = Vec::new();
     out.try_reserve_exact(out_len)
@@ -563,6 +578,13 @@ pub(super) fn encode_rgba8_png_direct(w: u32, h: u32, rgba: &[u8]) -> R<Vec<u8>>
     ihdr[8] = 8;
     ihdr[9] = 6;
     png_chunk(&mut out, b"IHDR", &ihdr);
+    if primaries.is_some() || transfer.is_some() {
+        let p = u8::try_from(primaries.unwrap_or(2))
+            .map_err(|_| "PNG cICP primaries exceed byte range")?;
+        let t = u8::try_from(transfer.unwrap_or(2))
+            .map_err(|_| "PNG cICP transfer exceed byte range")?;
+        png_chunk(&mut out, b"cICP", &[p, t, 0, 1]);
+    }
     png_chunk(&mut out, b"IDAT", &compressed);
     png_chunk(&mut out, b"IEND", &[]);
     Ok(out)
@@ -1455,7 +1477,7 @@ fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
     ((u64::from(raw) * 255 + u64::from(shifted_mask / 2)) / u64::from(shifted_mask)) as u8
 }
 
-pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
+fn decode_bmp(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> {
     if bytes.len() < 26 || &bytes[0..2] != b"BM" {
         return Err(format!("The BMP at {} lacks a valid BM header", path.display()));
     }
@@ -1566,6 +1588,38 @@ pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
     let pixels = width
         .checked_mul(height)
         .ok_or("BMP geometry overflow")?;
+    // Bitfield BMPs can hold 10-bit colour plus two coverage bits. Only
+    // an explicit mask declares alpha (BI_RGB's unused byte is padding).
+    if preserve && bpp == 32 && compression == 3 {
+        let alpha = if dib_size >= 56 {
+            u32::from_le_bytes(bytes[66..70].try_into().unwrap())
+        } else {
+            0
+        };
+        let masks = [r_mask, g_mask, b_mask, alpha];
+        let mut frame = Frame::new(width, height)?;
+        frame.depth = if masks.iter().any(|m| m.count_ones() > 8) { 16 } else { 8 };
+        if alpha != 0 {
+            frame.alpha = Some(try_zeroed_vec(pixels, 0, "BMP alpha plane")?);
+        }
+        for (y, row) in bytes[pixel_offset..pixel_offset + needed].chunks_exact(stride).enumerate() {
+            let dst = if top_down { y } else { height - 1 - y };
+            for (x, pixel) in row.chunks_exact(4).take(width).enumerate() {
+                let word = u32::from_le_bytes(pixel.try_into().unwrap());
+                let [r, g, b, a] = masks.map(|mask| {
+                    if mask == 0 { return 0; }
+                    let max = u64::from(mask >> mask.trailing_zeros());
+                    let value = u64::from((word & mask) >> mask.trailing_zeros());
+                    ((value * 65535 + max / 2) / max) as u16
+                });
+                frame.set(x, dst, [r, g, b]);
+                if let Some(plane) = &mut frame.alpha {
+                    plane[dst * width + x] = a;
+                }
+            }
+        }
+        return Ok(frame);
+    }
     let mut red = try_zeroed_vec(pixels, 0u8, "BMP red plane")?;
     let mut green = try_zeroed_vec(pixels, 0u8, "BMP green plane")?;
     let mut blue = try_zeroed_vec(pixels, 0u8, "BMP blue plane")?;

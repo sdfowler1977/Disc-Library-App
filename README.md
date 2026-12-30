@@ -13,7 +13,52 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **Live Capture & Broadcast Studio**: Standard Mode (automated defaults with full tuning access) and Professional Mode (multi-pane studio workspace), both exposing **[application audio](docs/application_audio.md)** (per-process and per-window capture to separate files or labeled Studio tracks with independent program, stream, VOD, and isolated routing), sources, scenes, transitions, video/audio filters, multi-track audio mixing, hotkeys, replay buffers, output projectors, scene collections/profiles, crash-safe hybrid MP4 recording, virtual camera output, hardware H.264/HEVC/AV1 encoding with multicore CPU fallback, and native RTMP/RTMPS, SRT, WHIP/WHEP, HLS, MPEG-DASH, RTSP, and MPEG-TS stream protocols.
 - **Native Desktop Interface & Headless Automation**: Native Windows GUI and native Linux X11/Wayland wire-protocol GUI (zero external UI toolkits), paired with full CLI parity and local JSON-RPC/MCP/ACP/A2A operation surfaces, measured Autopilot planning with explicit review/acceptance and reversible review-folder undo.
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
+- **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
 
+
+## Job notifications
+
+Choose **Notifications** on the import queue to see recent disc and conversion
+results. **Settings** lets you choose successful jobs, failed jobs, or both.
+Turning off an event excludes it from new history entries and desktop alerts.
+Both events are recorded locally by default. Desktop banners and sound are off.
+The app sends no notification data to a remote service.
+
+Quiet hours use the computer's local clock, including overnight ranges.
+The start minute is quiet and the end minute resumes alerts. Matching times
+mute the full day. Quiet jobs stay in history. Desktop sound requires banners
+and is subject to the operating system's sound and focus settings.
+
+```sh
+disc-library --job-notifications configure '{"desktop":true,"sound":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+disc-library --settings-set job_notifications.success=false
+disc-library --job-notifications history '{"offset":0,"limit":20}'
+disc-library --job-notifications clear '{"confirm_clear":true}'
+```
+
+The `job_notifications` RPC/MCP operation accepts the same fields with
+`"action"` set to `"configure"`, `"history"` or `"clear"`. Configuration
+changes only the supplied fields. On Linux, `bus_timeout_ms` sets the local
+desktop bus timeout in milliseconds. Its default is 5000.
+
+On Windows, open **Notifications → Settings → Shortcut** to adjust Start menu
+shortcut repair. The shell supplies the full target where available. For a
+path-only shortcut, `shortcut_path_units` sets the initial UTF-16 buffer size.
+Zero selects automatic sizing, and the buffer grows as needed. The initial
+write can be followed by `shortcut_retries` more attempts (default 2) spaced
+`shortcut_retry_delay_ms` milliseconds apart (default 25). Zero retries means
+one write. A delay of zero retries immediately.
+
+```sh
+disc-library --job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
+```
+
+History is newest first. A limit of zero returns all remaining entries.
+Each entry records the job name, local time, outcome and delivery status.
+`submitted` means the desktop service accepted the request. `unavailable`
+means desktop submission failed. Neither changes the saved job result.
+**Clear** requires confirmation and leaves queue status, eject settings and
+media files intact.
 
 ## Continue Watching
 
@@ -61,6 +106,78 @@ disc-library --ad-breaks chapters '{"source":"capture.ts"}'
 Times are source milliseconds. Each cut includes its start and excludes its end. For `export`, supplying `cuts` replaces all proposals. An empty array keeps everything. A marker inside a removal is an error. The response separates `proposed_cuts` from actual sample-aligned `cuts` and reports markers on the delivered timeline. Use `--settings-describe` for ranges and defaults or `--settings-set ad_breaks.score=80` to require stronger evidence. Explicit request values take priority.
 
 Wave and native tape exports preserve retained sample words or picture planes. Finalized single-angle MP4, MOV and audio-only M4A files with supported audio, video and subtitle tracks use sample copying with adjusted edit lists and trimmed subtitles. If there is no safe sync point within `snap_ms`, adjust the interval or export chapters. Other decodable audio becomes float WAV. MPEG-2 program and elementary video use lossless FFV1 in Matroska. Other decoded video uses uncompressed RGB in Matroska and preserves trimmed Matroska/transport subtitle tracks; uncompressed video can require substantial memory and disk space. Keep the original for archival metadata. The sidecar holds the full chapter list even when a container cannot embed every marker.
+
+## Bloom lighting
+
+In **Operations → Bloom lighting**, select a photo or movie and a new output
+file. **View bloom** shows the processed photo or the first video frame.
+Use **Run operation** to save it. Cancellation discards the staged file, and
+existing destinations are never replaced.
+
+```sh
+disc-library --bloom-effect '{"source":"evening.mp4","output":"lights.mov","threshold":0.7,"softness":0.2,"radius":12,"intensity":1,"tint":"#ffd4a8","blend":0.8,"workers":0}'
+```
+
+The served `bloom_effect` tool accepts the same fields. Save preferred values
+with `--settings-set 'bloom_effect={"radius":18,"blend":0.6}'`. Paths belong
+to each request. Explicit controls override saved defaults.
+
+- **Threshold** measures the brightest RGB channel in linear light. A value
+  of 1 corresponds to diffuse white, including 203 nits for PQ and 75% signal
+  for HLG. **Softness** sets the half-width of the transition around that
+  level. Zero selects a hard threshold.
+- **Radius** sets the broadest halo in pixels. Two narrower halos at half
+  and quarter radius keep detail near the light source.
+- **Intensity** scales the light added to the original. **Tint** multiplies
+  the red, green and blue contributions, with `#ffffff` preserving their hue.
+  **Blend** ranges from 0 for the original to 1 for the full effect.
+- **CPU workers** uses all available logical CPUs at 0. A positive count
+  selects the worker budget for the effect.
+
+For JPEG, BMP, PNG and binary PPM inputs, choose PNG to retain alpha and
+HDR signalling. PPM is available for opaque SDR pictures. Both retain up
+to 16 bits per channel. Use HDR or RGBE for floating-point Radiance input.
+Video outputs are MOV, MP4 and MKV. MOV and MP4 inputs exported to MOV or
+MP4 keep the original audio packets, presentation timing and timed captions.
+Use MOV for 16-bit RGBA playback or to retain audio edit lists.
+
+## Silence splitting
+
+In **Operations → Silence splitting**, select a recording and choose **Analyze**
+to review the proposed source intervals without creating files. **Split** saves
+numbered tracks in a folder. **Trim** removes just the quiet head and tail,
+keeping internal pauses. **Chapters** writes an ordered Matroska chapter XML
+or a JSON chapter list for the original recording.
+
+```text
+disc-library --silence-splitting analyze '{"source":"talk.wav","threshold_db":-48,"min_silence_ms":500}'
+disc-library --silence-splitting split '{"source":"show.mp4","output":"parts","audio_track":1,"keep_silence_ms":100,"min_segment_ms":1000,"workers":0}'
+disc-library --silence-splitting trim '{"source":"side.wav","output":"edit.wav"}'
+disc-library --silence-splitting chapters '{"source":"show.mp4","output":"show.xml"}'
+```
+
+The served `silence_splitting` operation takes the same fields plus `action`.
+Set defaults with `--settings-set silence_splitting.min_silence_ms=750` or
+in Settings. The examples show the initial values. Zero workers selects all
+available CPU cores. Positive counts request that exact number of workers.
+
+A gap qualifies when every channel of the selected audio track stays at or
+below the threshold in dBFS for the minimum silence duration. The first audio
+track is 1. Padding is kept on each side, dividing a short gap at its midpoint.
+If a cut would create a segment shorter than the selected minimum, the two
+sides remain together with their original pause. Frame positions in the result
+are exact audio sample frames, with the end excluded. Milliseconds are rounded
+down for display. An entirely quiet recording produces no tracks. When the
+selected audio starts late or finishes early, unrecorded picture time stays
+with the adjacent segment.
+
+PCM WAVE retains the original format and sample bytes. Finalized MP4, MOV,
+M4V, M4A and M4B recordings use sample copying and edit lists, so a decoder can start at
+the preceding keyframe while playback starts at the cut. A player must honor
+edit lists for accurate seeking and playback. For MP3, FLAC, Ogg, AIFF and
+single-track Matroska audio, use a .wav destination for decoded float audio.
+The source stays in place. Replacing files requires `"overwrite":true` or
+**Replace files** on that export. Cancel discards the staged set.
 
 ## Photo slideshow movies
 

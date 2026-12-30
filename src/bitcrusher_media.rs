@@ -217,7 +217,7 @@ impl Session<'_> {
                 continue;
             }
             self.check()?;
-            let (mut track, _, _, _) = crate::legacy_footage::read_matroska_audio_track_inner(
+            let (mut track, _, _, _) = crate::legacy_footage::read_matroska_audio_track_with_peak(
                 source,
                 index,
                 Some(self.policy.system_ceiling()),
