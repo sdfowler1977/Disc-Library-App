@@ -2,6 +2,7 @@
 //! bytes, including edit lists, indexes, speaker masks and cues, stay in place.
 
 use super::*;
+use std::collections::{BTreeMap, VecDeque};
 
 pub(super) struct Track {
     pub rate: u32,
@@ -220,37 +221,87 @@ pub(super) fn riff(job: &mut Job<'_>, file: &mut File, header: &[u8; 12]) -> R<(
     let mut pos = 12;
     let mut track = None;
     let mut spans = Vec::new();
-    let mut large = None;
+    let mut ds64_seen = false;
+    let mut large: BTreeMap<[u8; 4], VecDeque<u64>> = BTreeMap::new();
+    let mut _table_lease = None;
     while pos + 8 <= end {
         check(job.stop)?;
         let (tag, mut len) = chunk(file, pos)?;
         pos += 8;
-        if rf64 && &tag == b"data" && len == u32::MAX as u64 {
-            len = large.take().ok_or("Missing RF64 data size")?;
+        if rf64 && len == u32::MAX as u64 {
+            if &tag == b"ds64" {
+                return Err("Invalid RF64 size chunk".into());
+            }
+            len = large
+                .get_mut(&tag)
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(|| {
+                    if &tag == b"data" {
+                        "Missing RF64 data size".to_owned()
+                    } else {
+                        "Missing RF64 chunk size".to_owned()
+                    }
+                })?;
         }
         if len > end - pos {
             return Err("Truncated wave chunk".into());
         }
         match &tag {
-            b"ds64" if rf64 && len >= 28 => {
-                let mut values = [0; 16];
+            b"ds64" if rf64 => {
+                if ds64_seen {
+                    return Err("Multiple RF64 size chunks".into());
+                }
+                if len < 28 {
+                    return Err("Truncated RF64 size chunk".into());
+                }
+                let mut values = [0; 28];
                 file.read_exact(&mut values).msg()?;
                 let riff_size = u64::from_le_bytes(values[..8].try_into().unwrap());
                 if riff_size > size - 8 || riff_size + 8 < pos + len {
                     return Err("Invalid RF64 length".into());
                 }
                 end = riff_size + 8;
-                large = Some(u64::from_le_bytes(values[8..].try_into().unwrap()));
+                let data_size = u64::from_le_bytes(values[8..16].try_into().unwrap());
+                let table_len = u32::from_le_bytes(values[24..28].try_into().unwrap());
+                let table_bytes = u64::from(table_len)
+                    .checked_mul(12)
+                    .ok_or("Invalid RF64 size table")?;
+                if len - 28 < table_bytes {
+                    return Err("Truncated RF64 size table".into());
+                }
+                _table_lease = Some(BudgetLease::reserve(
+                    "RF64 chunk size table",
+                    u64::from(table_len).saturating_mul(24),
+                    false,
+                )?);
+                large.entry(*b"data").or_default().push_back(data_size);
+                let mut entry = [0; 12];
+                for i in 0..table_len {
+                    if i % 4096 == 0 {
+                        check(job.stop)?;
+                    }
+                    file.read_exact(&mut entry).msg()?;
+                    let id: [u8; 4] = entry[..4].try_into().unwrap();
+                    let chunk_size = u64::from_le_bytes(entry[4..12].try_into().unwrap());
+                    large.entry(id).or_default().push_back(chunk_size);
+                }
+                ds64_seen = true;
             }
             b"fmt " if track.is_none() => track = Some(format(file, len)?),
             b"fmt " => return Err("Multiple wave formats".into()),
             b"data" => spans.push((pos, len)),
             _ => {}
         }
-        pos += len + (len & 1);
+        pos = pos
+            .checked_add(len)
+            .and_then(|next| next.checked_add(len & 1))
+            .ok_or("Invalid wave chunk size")?;
     }
     if !(pos == end || pos == end + 1) {
         return Err("Truncated wave chunk header".into());
+    }
+    if rf64 && !ds64_seen {
+        return Err("Missing RF64 size chunk".into());
     }
     let mut track = track.ok_or("Missing wave format")?;
     track.spans = spans;

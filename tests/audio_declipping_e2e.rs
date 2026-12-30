@@ -811,3 +811,164 @@ fn rf64_sizes_and_chunks_survive_and_partial_frames_fail_locally() {
     assert_eq!(restored, fs::read(&output).unwrap());
     assert!(!work.staged());
 }
+
+#[test]
+fn rf64_ds64_table_supports_additional_oversized_metadata_and_data_chunks() {
+    let work = Work::new();
+    let reference = work.path("reference.wav");
+    let reference_out = work.path("reference-repaired.wav");
+    let source = work.path("multi-oversized.wav");
+    let output = work.path("multi-repaired.wav");
+    let raw = wave(&reference, 1, 4800, 24);
+    let fmt_chunk = &raw[12..60];
+    let pcm_bytes = &raw[80..];
+    let split = 2400 * 3;
+    let first_pcm = &pcm_bytes[..split];
+    let second_pcm = &pcm_bytes[split..];
+    // Odd-length oversized JUNK chunk exercises word-alignment padding after a ds64 table size.
+    let junk_one = b"oversized-odd";
+    assert_eq!(junk_one.len(), 13);
+    let junk_two = b"second-meta-note";
+    assert_eq!(junk_two.len(), 16);
+
+    let table_entries: [(&[u8; 4], u64); 3] = [
+        (b"JUNK", junk_one.len() as u64),
+        (b"LIST", junk_two.len() as u64),
+        (b"data", second_pcm.len() as u64),
+    ];
+    let ds64_len = 28u32 + (table_entries.len() as u32) * 12;
+
+    let mut body = Vec::new();
+    body.extend(b"WAVEds64");
+    body.extend(ds64_len.to_le_bytes());
+    let ds64_riff_pos = body.len();
+    body.extend(0u64.to_le_bytes()); // riffSize patched below
+    body.extend((first_pcm.len() as u64).to_le_bytes()); // primary dataSize
+    body.extend(4800u64.to_le_bytes()); // sampleCount
+    body.extend((table_entries.len() as u32).to_le_bytes());
+    for (id, len) in table_entries {
+        body.extend(*id);
+        body.extend(len.to_le_bytes());
+    }
+    body.extend(b"JUNK");
+    body.extend(u32::MAX.to_le_bytes());
+    let junk_one_offset = 8 + body.len();
+    body.extend(junk_one);
+    body.push(0); // pad byte for odd-length chunk
+    body.extend(fmt_chunk);
+    body.extend(b"data");
+    body.extend(u32::MAX.to_le_bytes());
+    let first_data_offset = 8 + body.len();
+    body.extend(first_pcm);
+    body.extend(b"LIST");
+    body.extend(u32::MAX.to_le_bytes());
+    let list_offset = 8 + body.len();
+    body.extend(junk_two);
+    body.extend(b"data");
+    body.extend(u32::MAX.to_le_bytes());
+    let second_data_offset = 8 + body.len();
+    body.extend(second_pcm);
+
+    let riff_size = body.len() as u64;
+    body[ds64_riff_pos..ds64_riff_pos + 8].copy_from_slice(&riff_size.to_le_bytes());
+
+    let mut rf64 = b"RF64\xff\xff\xff\xff".to_vec();
+    rf64.extend(&body);
+    fs::write(&source, &rf64).unwrap();
+
+    let ref_stats = work
+        .run(json!({"source":reference,"output":reference_out,"workers":2}))
+        .unwrap();
+    let stats = work
+        .run(json!({"source":source,"output":output,"overwrite":true,"workers":2}))
+        .unwrap();
+    assert_eq!(stats["tracks"][0]["frames"], 4800);
+    assert_eq!(stats["positive_runs"], ref_stats["positive_runs"]);
+    assert_eq!(stats["negative_runs"], ref_stats["negative_runs"]);
+    assert_eq!(stats["repaired_samples"], ref_stats["repaired_samples"]);
+
+    let expected_pcm = &fs::read(&reference_out).unwrap()[80..];
+    let repaired = fs::read(&output).unwrap();
+    assert_eq!(repaired.len(), rf64.len());
+    // Every header, ds64 table entry, oversized metadata chunk, and chunk header stays intact.
+    assert_eq!(&repaired[..first_data_offset], &rf64[..first_data_offset]);
+    assert_eq!(
+        &repaired[junk_one_offset..junk_one_offset + junk_one.len()],
+        junk_one
+    );
+    assert_eq!(
+        &repaired[first_data_offset + first_pcm.len()..second_data_offset],
+        &rf64[first_data_offset + first_pcm.len()..second_data_offset]
+    );
+    assert_eq!(
+        &repaired[list_offset..list_offset + junk_two.len()],
+        junk_two
+    );
+    // Repaired PCM across both oversized data chunks matches the single-chunk reference bit-for-bit.
+    assert_eq!(
+        &repaired[first_data_offset..first_data_offset + first_pcm.len()],
+        &expected_pcm[..split]
+    );
+    assert_eq!(
+        &repaired[second_data_offset..second_data_offset + second_pcm.len()],
+        &expected_pcm[split..]
+    );
+    assert_ne!(
+        &repaired[first_data_offset..first_data_offset + first_pcm.len()],
+        first_pcm
+    );
+    assert_ne!(
+        &repaired[second_data_offset..second_data_offset + second_pcm.len()],
+        second_pcm
+    );
+
+    // Scoped failure: missing table entry for the second oversized data chunk must preserve output.
+    let missing_second = work.path("missing-second-data.wav");
+    let mut bad_second = rf64.clone();
+    // Claim tableLength = 2 (drops the third entry for the second data chunk).
+    bad_second[44..48].copy_from_slice(&2u32.to_le_bytes());
+    fs::write(&missing_second, &bad_second).unwrap();
+    let err = work
+        .run(json!({"source":missing_second,"output":output,"overwrite":true}))
+        .unwrap_err();
+    assert!(err.contains("Missing RF64 data size"), "{err}");
+    assert_eq!(fs::read(&output).unwrap(), repaired);
+    assert!(!work.staged());
+
+    // Scoped failure: truncated ds64 size table must fail locally and preserve output.
+    let truncated_table = work.path("truncated-ds64-table.wav");
+    let mut bad_table = rf64.clone();
+    bad_table[44..48].copy_from_slice(&4u32.to_le_bytes());
+    fs::write(&truncated_table, &bad_table).unwrap();
+    let err = work
+        .run(json!({"source":truncated_table,"output":output,"overwrite":true}))
+        .unwrap_err();
+    assert!(err.contains("Truncated RF64 size table"), "{err}");
+    assert_eq!(fs::read(&output).unwrap(), repaired);
+    assert!(!work.staged());
+
+    // Scoped failure: oversized non-data chunk absent from ds64 table must fail locally.
+    let missing_meta = work.path("missing-meta-size.wav");
+    let mut bad_meta = rf64.clone();
+    // Change the first table entry ID from JUNK to FOO_ so JUNK has no 64-bit size.
+    bad_meta[48..52].copy_from_slice(b"FOO_");
+    fs::write(&missing_meta, &bad_meta).unwrap();
+    let err = work
+        .run(json!({"source":missing_meta,"output":output,"overwrite":true}))
+        .unwrap_err();
+    assert!(err.contains("Missing RF64 chunk size"), "{err}");
+    assert_eq!(fs::read(&output).unwrap(), repaired);
+    assert!(!work.staged());
+
+    // Scoped failure: RF64 file without a ds64 chunk must fail locally.
+    let no_ds64 = work.path("no-ds64.wav");
+    let mut bad_header = raw.clone();
+    bad_header[..8].copy_from_slice(b"RF64\xff\xff\xff\xff");
+    fs::write(&no_ds64, &bad_header).unwrap();
+    let err = work
+        .run(json!({"source":no_ds64,"output":output,"overwrite":true}))
+        .unwrap_err();
+    assert!(err.contains("Missing RF64 size chunk"), "{err}");
+    assert_eq!(fs::read(&output).unwrap(), repaired);
+    assert!(!work.staged());
+}
