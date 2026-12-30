@@ -247,6 +247,10 @@ fn sanitize_track_sample(t: &Mp4Track, buf: &mut Vec<u8>) -> R<()> {
         *buf = cleaned;
     } else if t.is_audio() && t.codec == "mp4a" && t.audio_specific_config != [0, 0] {
         clean_aac_sample(buf)?;
+    } else if t.is_subtitle() && t.codec == "tx3g" && buf.is_empty() {
+        // A copied gap may be the only sample in a cut. Carry an explicit
+        // zero-length text field so players can parse and clear that cue.
+        buf.extend_from_slice(&0u16.to_be_bytes());
     }
     Ok(())
 }

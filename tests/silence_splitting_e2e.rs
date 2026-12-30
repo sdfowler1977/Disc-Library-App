@@ -302,6 +302,19 @@ fn movie(path: &Path, compressed: bool, delayed: bool) {
             writer.set_audio_lead_ms(id, 125);
         }
         writer.write_pcm_samples(id, &pcm).unwrap();
+        if !delayed {
+            let sub = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+                name: "Captions".into(),
+                language_iso639_2: *b"eng",
+                width: 64,
+                height: 48,
+                palette_yuv: [0; 64],
+                enabled: true,
+            });
+            writer
+                .write_subtitle_sample(sub, 2200, 1800, b"\0\x06Dialog")
+                .unwrap();
+        }
     }
     writer.finish().unwrap();
 }
@@ -340,13 +353,25 @@ fn mov_multi_track_exact_pcm_and_inter_picture_preroll() {
     for (i, start) in [15600usize, 111600].into_iter().enumerate() {
         let path = Path::new(split["files"][i].as_str().unwrap());
         let tracks = mp4::read_tracks(path).unwrap();
-        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks.len(), 4);
         let frames = decode_video(path, &tracks[0]);
         assert_eq!(tracks[0].movie_timescale, 48000);
         let lengths =
             mp4::sample_edits::presentation_lengths(&mp4::top_level_box(path, b"moov").unwrap())
                 .unwrap();
-        assert_eq!(lengths, vec![Some(64800); 3]);
+        assert_eq!(lengths, vec![Some(64800); 4]);
+        let subtitle = &tracks[3];
+        assert_eq!(subtitle.codec, "tx3g");
+        assert_eq!(subtitle.language, *b"eng");
+        assert_eq!(subtitle.sizes.len(), 1);
+        let text = mp4::read_sample(&mut File::open(path).unwrap(), subtitle, 0).unwrap();
+        if i == 0 {
+            assert_eq!(text, b"\0\0");
+            assert_eq!(subtitle.media_start, 15600);
+        } else {
+            assert_eq!(text, b"\0\x06Dialog");
+            assert_eq!(subtitle.media_start, 6000);
+        }
         let video = &tracks[0];
         assert_eq!(video.timescale, 48000);
         assert!(video.sample_durations.iter().all(|&d| d == 4800));
