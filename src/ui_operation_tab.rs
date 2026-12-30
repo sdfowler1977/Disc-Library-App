@@ -5893,6 +5893,44 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_subtitle_image_recognition_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let cues = response["cues"].as_u64().unwrap_or(0);
+    let words = response["words"].as_u64().unwrap_or(0);
+    let repaired = response["repaired"].as_u64().unwrap_or(0);
+    let confidence = response["confidence"].as_f64().unwrap_or(0.0);
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    let kind = response["kind"].as_str().unwrap_or("unknown");
+    let language = response["language"].as_str().unwrap_or("");
+    let format = response["format"].as_str().unwrap_or("unknown");
+    let mode = response["mode"].as_str().unwrap_or("convert");
+    lines.push(format!(
+        "{cues} subtitles from {frames} frames   ·   {words} words   ·   confidence {:.0}%",
+        confidence * 100.0
+    ));
+    lines.push(format!(
+        "Source: {kind} · {language} · written as {format} · {mode}"
+    ));
+    if repaired > 0 {
+        lines.push(format!("{repaired} words repaired"));
+    }
+    lines.push(format!("Read with {workers} worker(s)"));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if let Some(review) = response["review"].as_array() {
+        if !review.is_empty() {
+            lines.push(format!("{} subtitles held for review", review.len()));
+            for cue in review {
+                let text = cue["text"].as_str().unwrap_or("");
+                push_wrapped(&mut lines, format!("  {text}"));
+            }
+        }
+    }
+    lines
+}
+
 fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -10383,6 +10421,42 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "media_metadata" {
+            let mut lines = vec![format!(
+                "Read {}   ·   Failed {}   ·   Workers {}",
+                resp["files_ok"], resp["files_failed"], resp["workers"]
+            )];
+            for file in resp["files"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format!("{}   ·   {} bytes   ·   {}",
+                    file["container"].as_str().unwrap_or_default(), file["size_bytes"],
+                    file["path"].as_str().unwrap_or_default()));
+                for error in file["errors"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+                    push_wrapped(&mut lines, format!("Error: {error}"));
+                }
+                for group in ["descriptive", "technical", "streams", "chapters", "cover_art"] {
+                    let records = &file[group];
+                    let rows = records.as_array().map(Vec::as_slice)
+                        .unwrap_or_else(|| std::slice::from_ref(records));
+                    for row in rows {
+                        let details = row.as_object().into_iter().flatten()
+                            .filter(|(key, _)| key.as_str() != "data")
+                            .map(|(key, value)| {
+                                let text = match value {
+                                    OperationValue::String(text) => text.clone(),
+                                    OperationValue::Array(items) => items.iter().filter_map(OperationValue::as_str).collect::<Vec<_>>().join(", "),
+                                    OperationValue::Object(tags) => tags.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
+                                    other => other.to_string(),
+                                };
+                                format!("{} {text}", key.replace('_', " "))
+                            }).collect::<Vec<_>>().join("   ·   ");
+                        if !details.is_empty() {
+                            push_wrapped(&mut lines, format!("{}   ·   {details}", group.replace('_', " ")));
+                        }
+                    }
+                }
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -10490,6 +10564,12 @@ fn operation_result_lines(
         }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "subtitle_image_recognition" {
+            let lines = format_subtitle_image_recognition_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -11186,6 +11266,7 @@ fn operation_result_lines(
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "intro_credits_markers"
                 | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "cd_rip"
@@ -11998,6 +12079,10 @@ impl OperationPanel {
                     let key = field.split(':').next().unwrap_or_default();
                     allowed.contains(&key)
                 });
+            }
+        } else if self.kind == "library_search" {
+            if let Ok(allowed) = crate::library_search::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
             }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
@@ -13173,12 +13258,14 @@ impl OperationPanel {
                 | "memory_budget"
                 | "autopilot"
                 | "library_catalog"
+                | "library_search"
                 | "preview_viewport"
                 | "per_app_audio"
                 | "game_capture"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "intro_credits_markers"
                 | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
@@ -15096,6 +15183,12 @@ impl App {
                 || value == "sdi_input"
             {
                 "status"
+            } else if value == "library_search" {
+                self.operation.workers.clear();
+                "search"
+            } else if value == "media_metadata" {
+                self.operation.workers.clear();
+                "inspect"
             } else if value == "library_export" {
                 "scan"
             } else if value == "spectral_audio_editor" {
@@ -25217,6 +25310,56 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn media_metadata_operations_panel_reads_files_and_scopes_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("metadata-panel");
+        let root = data.path.join("media");
+        fs::create_dir_all(&root).unwrap();
+        let image = disc_library::jpeg::encode(&[128; 8 * 8 * 3], 8, 8, &Default::default()).unwrap();
+        fs::write(root.join("picture.jpg"), image).unwrap();
+        fs::write(root.join("broken.wav"), b"broken").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:media_metadata").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:field:path"));
+        for (key, value) in [("root", root.to_str().unwrap()), ("fields", "technical"), ("workers", "301")] {
+            let action = format!("op:field:{key}");
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["files_ok"], 1);
+        assert_eq!(report["files_failed"], 1);
+        assert_eq!(report["workers"], 301);
+        assert_eq!(report["fields"], serde_json::json!(["technical"]));
+        let (lines, _) = operation_result_lines("media_metadata", Some(report), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("width 8")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("Error:")), "{lines:?}");
+        if let Some(path) = std::env::var_os("DISC_METADATA_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            let rgb = canvas.data().iter().flat_map(|pixel| {
+                [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8]
+            }).collect::<Vec<_>>();
+            fs::write(path, disc_library::jpeg::encode(&rgb, 1200, 750, &Default::default()).unwrap()).unwrap();
+        }
+
+        app.action("op:kind:library_search").unwrap();
+        app.action("op:action:reindex").unwrap();
+        for (key, value) in [("root", root.to_str().unwrap()), ("fields", "technical"), ("refresh", "always")] {
+            *app.operation.field_mut(key).unwrap() = value.into();
+        }
+        execute(&mut app, &mut canvas);
+        let index = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(index["action"], "reindex");
+        assert_eq!(index["refresh"], "always");
+        assert_eq!(index["documents"], 2);
     }
 
     #[test]
@@ -37433,6 +37576,82 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn subtitle_image_recognition_gui_shows_all_review_cues_and_wires_controls() {
+        // Verify operations widget declaration digest is up to date after merge.
+        let widget_raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let widget_doc: OperationValue = serde_json::from_str(widget_raw).unwrap();
+        let declared_digest = widget_doc["content_digest"].as_str().unwrap().to_owned();
+        let mut canonical = widget_doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed_digest = {
+            use sha2::{Digest, Sha256};
+            format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
+        };
+        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+
+        // Build a response with 8 review cues (>5) and verify every single cue renders.
+        let review: Vec<OperationValue> = (1..=8)
+            .map(|n| {
+                serde_json::json!({
+                    "start_ms": n * 1000,
+                    "end_ms": n * 1000 + 800,
+                    "text": format!("Review cue number {n}"),
+                    "confidence": 0.42,
+                    "forced": false,
+                })
+            })
+            .collect();
+        let response = serde_json::json!({
+            "source": "sample.mkv",
+            "output": "sample.srt",
+            "kind": "matroska-subtitle-track",
+            "language": "eng",
+            "format": "subrip",
+            "mode": "convert",
+            "frames": 8,
+            "cues": 8,
+            "words": 24,
+            "repaired": 2,
+            "confidence": 0.42,
+            "workers": 4,
+            "review": review,
+        });
+        let (lines, label) =
+            operation_result_lines("subtitle_image_recognition", Some(&response), "")
+                .expect("subtitle_image_recognition formats details");
+        assert_eq!(label, "Details");
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("8 subtitles held for review"),
+            "missing review header: {joined}"
+        );
+        for n in 1..=8 {
+            let expected = format!("Review cue number {n}");
+            assert!(
+                joined.contains(&expected),
+                "missing review cue {n} (must show all review cues without a 5-cue cap): {joined}"
+            );
+        }
+
+        // Open the native operations panel on subtitle_image_recognition and verify controls render.
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_image_recognition").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "subtitle_image_recognition");
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "subtitle_image_recognition panel exposes source control"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "subtitle_image_recognition panel exposes output control"
         );
     }
 
