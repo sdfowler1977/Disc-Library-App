@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use disc_library::render_delay_filter::{RenderDelayBuffer, RenderDelayReport, RenderDelaySpec};
+use disc_library::source_scroll_filter::{ScrollEngine, ScrollReport, ScrollSpec};
 use disc_os_ffi::capture_devices::{
     self as devices, list_cameras, probe_sdi_devices, CaptureRect, DeviceKind, MonitorInfo,
     SdiDevice, WindowInfo,
@@ -362,6 +363,30 @@ pub trait FrameSource {
     fn render_delay_report(&self, _source: &str) -> Option<RenderDelayReport> {
         None
     }
+
+    /// Give this source's picture a scroll.
+    ///
+    /// A source that cannot scroll answers false and keeps the behaviour it
+    /// had.
+    fn set_scroll(&mut self, _spec: &ScrollSpec) -> bool {
+        false
+    }
+
+    /// Take this source's picture back to its start, keeping the scroll it
+    /// carries.
+    ///
+    /// A source that cannot reset answers false and keeps the position it
+    /// had.
+    fn reset_scroll(&mut self) -> bool {
+        false
+    }
+
+    /// What this source's scroll is doing right now.
+    ///
+    /// A source that carries no scroll answers nothing.
+    fn scroll_report(&self, _source: &str) -> Option<ScrollReport> {
+        None
+    }
 }
 /// A source whose pictures are held back so it lines up with the other
 /// sources in the mix.
@@ -535,6 +560,91 @@ impl FrameSource for DelayedFrameSource {
             allocation_failures: self.buffer.allocation_failures(),
             last_budget_error: self.buffer.last_budget_error().map(str::to_owned),
         })
+    }
+
+    fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.inner.take_audio_since(start_ms, end_ms)
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.inner.take_audio(pts_ms)
+    }
+}
+
+/// A source whose picture is moved across the screen over time.
+///
+/// The scroll is a displacement integrated from the timeline's own
+/// presentation times, so the preview, the recording and every streaming
+/// output all show the same picture at the same moment: a given timeline
+/// always produces the same displacement, whatever the frame rate or which
+/// output asks for it. Changing a speed, pausing or resuming never restarts
+/// the picture; only an explicit reset takes it back to its start.
+///
+/// The wrapper sits outside the delay wrapper, so a source that is held back
+/// and scrolled scrolls the picture it holds, last.
+pub struct ScrollingFrameSource {
+    inner: Box<dyn FrameSource>,
+    engine: ScrollEngine,
+}
+
+impl ScrollingFrameSource {
+    /// Wrap a source so its picture can be scrolled.
+    pub fn new(inner: Box<dyn FrameSource>) -> Self {
+        Self {
+            inner,
+            engine: ScrollEngine::new(),
+        }
+    }
+}
+
+impl FrameSource for ScrollingFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        self.inner.read_frame()
+    }
+
+    fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
+        let mut frame = match self.inner.read_frame_at(pts_ms)? {
+            Some(frame) => frame,
+            None => return Ok(None),
+        };
+        // Carry the picture forward by the time the timeline has moved since
+        // the last picture. The first sight of a timeline only records where
+        // the clock stands, so a source that comes on air never jumps.
+        self.engine.advance(pts_ms);
+        let Some(spec) = self.engine.spec() else {
+            return Ok(Some(frame));
+        };
+        if !spec.enabled {
+            return Ok(Some(frame));
+        }
+        frame.bgra = disc_library::source_scroll_filter::scroll_pixels(
+            &frame.bgra,
+            frame.width,
+            frame.height,
+            &spec,
+            self.engine.offset(),
+        );
+        Ok(Some(frame))
+    }
+
+    fn set_scroll(&mut self, spec: &ScrollSpec) -> bool {
+        // A scroll the source cannot carry is refused, and the scroll the
+        // source already carries is kept.
+        self.engine.set_spec(*spec).is_ok()
+    }
+
+    fn reset_scroll(&mut self) -> bool {
+        self.engine.reset();
+        true
+    }
+
+    fn scroll_report(&self, source: &str) -> Option<ScrollReport> {
+        // A source that is not scrolling is not listed: the report names the
+        // sources whose pictures are moving.
+        if !self.engine.spec().is_some_and(|spec| spec.enabled) {
+            return None;
+        }
+        self.engine.report(source)
     }
 
     fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
@@ -3864,10 +3974,16 @@ impl SourceRegistry {
     }
 
     pub fn register(&mut self, id: &str, source: Box<dyn FrameSource>) {
-        // Every source is wrapped so it can carry a delay: the wrapper holds
-        // nothing back until a delay is set on it.
-        self.sources
-            .insert(id.into(), Box::new(DelayedFrameSource::new(source)));
+        // Every source is wrapped so it can carry a delay and a scroll: the
+        // wrappers hold nothing back and move nothing until they are given a
+        // delay or a scroll. The scroll wrapper is the outermost, so a source
+        // that is held back and scrolled scrolls the picture it holds, last.
+        self.sources.insert(
+            id.into(),
+            Box::new(ScrollingFrameSource::new(Box::new(DelayedFrameSource::new(
+                source,
+            )))),
+        );
     }
 
     pub fn register_srt(&mut self, id: &str, source: SrtStreamSource) {
@@ -4074,6 +4190,44 @@ impl SourceRegistry {
         let mut reports = Vec::new();
         for (id, source) in &self.sources {
             if let Some(report) = source.render_delay_report(id) {
+                reports.push(report);
+            }
+        }
+        reports.sort_by(|left, right| left.source.cmp(&right.source));
+        reports
+    }
+
+    /// Give a source's picture a scroll.
+    ///
+    /// The scroll takes effect on the source's next picture, so a capture
+    /// that is running picks the change up without being restarted.
+    pub fn set_scroll(&mut self, id: &str, spec: &ScrollSpec) -> bool {
+        match self.sources.get_mut(id) {
+            Some(source) => source.set_scroll(spec),
+            None => false,
+        }
+    }
+
+    /// Take one source's picture back to its start, keeping its scroll.
+    pub fn reset_scroll(&mut self, id: &str) -> bool {
+        match self.sources.get_mut(id) {
+            Some(source) => source.reset_scroll(),
+            None => false,
+        }
+    }
+
+    /// Take every source's picture back to its start, keeping their scrolls.
+    pub fn reset_all_scroll(&mut self) {
+        for source in self.sources.values_mut() {
+            source.reset_scroll();
+        }
+    }
+
+    /// What every source's scroll is doing right now.
+    pub fn scroll_reports(&self) -> Vec<ScrollReport> {
+        let mut reports = Vec::new();
+        for (id, source) in &self.sources {
+            if let Some(report) = source.scroll_report(id) {
                 reports.push(report);
             }
         }

@@ -259,11 +259,18 @@ fn decode_prores_rgba16(
     data: &[u8],
     width: usize,
     height: usize,
+    color: Option<&mut disc_library::time_remap::ColorMetadata>,
 ) -> Result<disc_library::time_remap::Picture, String> {
     let decoded = disc_library::mezzanine_codecs::decode_prores_frame_within_budget(
         data,
         data.len(),
     )?;
+    if let Some(color) = color {
+        color.primaries = u16::from(decoded.primaries);
+        color.transfer_characteristics = u16::from(decoded.transfer);
+        color.matrix_coefficients = u16::from(decoded.matrix);
+        color.full_range = decoded.full_range;
+    }
     if decoded.width as usize != width || decoded.height as usize != height {
         return Err(format!(
             "ProRes frame is {}x{} but the track is {width}x{height}",
@@ -1015,8 +1022,14 @@ fn decode_png_sample_rgb16(
     sample: &[u8],
     width: usize,
     height: usize,
+    color: Option<&mut disc_library::time_remap::ColorMetadata>,
 ) -> Result<disc_library::time_remap::Picture, String> {
     let (decoded, _) = crate::color_scopes::decode_still_picture(path, sample, true)?;
+    if let Some(color) = color {
+        color.primaries = decoded.primaries.unwrap_or(color.primaries);
+        color.transfer_characteristics = decoded.transfer.unwrap_or(color.transfer_characteristics);
+        color.matrix_coefficients = decoded.matrix.unwrap_or(color.matrix_coefficients);
+    }
     if decoded.width != width || decoded.height != height {
         return Err("PNG picture dimensions differ from the track".into());
     }
@@ -1035,21 +1048,46 @@ fn decode_png_sample_rgb16(
         .map_err(|e| e.to_string())
 }
 
-/// Probe the bit depth and alpha flag of a PNG-in-MOV track from its first
-/// sample's IHDR chunk without decoding the pixel body.
-fn probe_mp4_png_depth_alpha(path: &Path, video: &mp4::Mp4Track) -> (u8, bool) {
+/// A PNG movie can carry its transfer and primaries in the sample alone.
+/// Read the ancillary chunks before IDAT without inflating the image.
+fn probe_mp4_png(
+    path: &Path,
+    video: &mp4::Mp4Track,
+) -> (u8, bool, Option<disc_library::time_remap::ColorMetadata>) {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return (8, true);
+        return (8, true, None);
     };
     let Ok(sample) = mp4::read_sample(&mut file, video, 0) else {
-        return (8, true);
+        return (8, true, None);
     };
-    if sample.len() >= 29 && &sample[..8] == b"\x89PNG\r\n\x1a\n" && &sample[12..16] == b"IHDR" {
-        let depth = if sample[24] > 8 { 16u8 } else { 8u8 };
-        let has_alpha = matches!(sample[25], 4 | 6);
-        return (depth, has_alpha);
+    if sample.len() < 33 || !sample.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return (8, true, None);
     }
-    (8, true)
+    let depth = if sample[24] > 8 { 16 } else { 8 };
+    let mut has_alpha = matches!(sample[25], 4 | 6);
+    let mut color = None;
+    let mut rest = &sample[33..];
+    while rest.len() >= 12 {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        if len > rest.len() - 12 {
+            break;
+        }
+        match &rest[4..8] {
+            b"IDAT" | b"IEND" => break,
+            b"tRNS" => has_alpha = true,
+            b"cICP" if len == 4 && rest[10..12] == [0, 1] => {
+                color = Some(disc_library::time_remap::ColorMetadata {
+                    primaries: u16::from(rest[8]),
+                    transfer_characteristics: u16::from(rest[9]),
+                    matrix_coefficients: 0,
+                    full_range: true,
+                });
+            }
+            _ => {}
+        }
+        rest = &rest[len + 12..];
+    }
+    (depth, has_alpha, color)
 }
 
 fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
@@ -1123,7 +1161,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
             }
             (16u8, chroma, false, fallback_color, out)
         } else if video.codec == "png " {
-            let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
+            let (bd, alpha, embedded) = probe_mp4_png(path, video);
             let mut out = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
@@ -1132,13 +1170,14 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                     &sample,
                     video.width as usize,
                     video.height as usize,
+                    None,
                 )?));
             }
             (
                 bd,
                 disc_library::time_remap::ChromaSubsampling::Yuv444,
                 alpha,
-                fallback_color,
+                container_color.or(embedded).unwrap_or(fallback_color),
                 out,
             )
         } else if let Some(profile) = codec_fourcc(&video.codec)
@@ -1151,6 +1190,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                     &sample,
                     video.width as usize,
                     video.height as usize,
+                    None,
                 )?));
             }
             (
@@ -1822,13 +1862,14 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
     } else if let Some(ch) = yuv16_chroma_for_fourcc(video.codec.as_bytes()) {
         (16u8, ch, false, fallback_color, container_color.is_some(), true)
     } else if video.codec == "png " {
-        let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
+        let (bd, alpha, embedded) = probe_mp4_png(path, video);
+        let color = container_color.or(embedded);
         (
             bd,
             disc_library::time_remap::ChromaSubsampling::Yuv444,
             alpha,
-            fallback_color,
-            container_color.is_some(),
+            color.unwrap_or(fallback_color),
+            color.is_some(),
             false,
         )
     } else if video.codec == "b64a" {
@@ -2143,7 +2184,7 @@ enum PrecisionReaderBackend {
 pub struct PrecisionVideoReader {
     header: PrecisionHeader,
     backend: PrecisionReaderBackend,
-    cache: std::collections::HashMap<usize, PrecisionFrame>,
+    cache: std::collections::HashMap<usize, (PrecisionFrame, disc_library::time_remap::ColorMetadata)>,
     lru: std::collections::VecDeque<usize>,
     max_cached_frames: usize,
     bytes_read: u64,
@@ -2353,6 +2394,13 @@ impl PrecisionVideoReader {
         &self.header
     }
 
+    pub(crate) fn hdr_boxes(&self) -> &[([u8; 4], Vec<u8>)] {
+        match &self.backend {
+            PrecisionReaderBackend::Mp4 { video, .. } => &video.hdr_boxes,
+            _ => &[],
+        }
+    }
+
     pub fn is_streaming(&self) -> bool {
         self.header.supports_streaming
     }
@@ -2432,9 +2480,14 @@ impl PrecisionVideoReader {
         }
     }
 
-    fn cache_put(&mut self, index: usize, frame: PrecisionFrame) {
+    fn cache_put(
+        &mut self,
+        index: usize,
+        frame: PrecisionFrame,
+        color: disc_library::time_remap::ColorMetadata,
+    ) {
         let fb = precision_frame_bytes(&frame);
-        if let Some(prev) = self.cache.insert(index, frame) {
+        if let Some((prev, _)) = self.cache.insert(index, (frame, color)) {
             self.cache_bytes = self
                 .cache_bytes
                 .saturating_sub(precision_frame_bytes(&prev))
@@ -2443,7 +2496,7 @@ impl PrecisionVideoReader {
         }
         while self.cache.len() > self.max_cached_frames {
             if let Some(evict) = self.lru.pop_front() {
-                if let Some(old) = self.cache.remove(&evict) {
+                if let Some((old, _)) = self.cache.remove(&evict) {
                     self.cache_bytes = self
                         .cache_bytes
                         .saturating_sub(precision_frame_bytes(&old));
@@ -2457,6 +2510,15 @@ impl PrecisionVideoReader {
     }
 
     pub fn load_frame(&mut self, display_index: usize) -> Result<PrecisionFrame, String> {
+        self.load_frame_with_color(display_index).map(|(frame, _)| frame)
+    }
+
+    /// RGB pictures store pixels only. Keep their decoded colour tags with
+    /// the corresponding frame, including on cache hits and timeline seeks.
+    pub(crate) fn load_frame_with_color(
+        &mut self,
+        display_index: usize,
+    ) -> Result<(PrecisionFrame, disc_library::time_remap::ColorMetadata), String> {
         if display_index >= self.header.frame_count {
             return Err(format!(
                 "Requested source frame {display_index} exceeds clip length {}",
@@ -2467,7 +2529,7 @@ impl PrecisionVideoReader {
         // second copy into the streaming cache wastes memory and distorts
         // cache_resident_bytes().
         if let PrecisionReaderBackend::Loaded { frames, .. } = &self.backend {
-            return Ok(frames[display_index].clone());
+            return Ok((frames[display_index].clone(), self.header.color));
         }
         if let Some(cached) = self.cache.get(&display_index) {
             return Ok(cached.clone());
@@ -2487,18 +2549,23 @@ impl PrecisionVideoReader {
             PrecisionReaderBackend::Loaded { .. } => 0,
         };
         let before_decoded = self.frames_decoded;
-        let decoded = self.decode_frame_uncached(display_index)?;
+        let mut color = self.header.color;
+        let decoded = self.decode_frame_uncached(display_index, &mut color)?;
         if self.frames_decoded == before_decoded
             && !matches!(self.backend, PrecisionReaderBackend::Loaded { .. })
         {
             self.frames_decoded = self.frames_decoded.saturating_add(1);
         }
         self.bytes_read = self.bytes_read.saturating_add(est_read);
-        self.cache_put(display_index, decoded.clone());
-        Ok(decoded)
+        self.cache_put(display_index, decoded.clone(), color);
+        Ok((decoded, color))
     }
 
-    fn decode_frame_uncached(&mut self, display_index: usize) -> Result<PrecisionFrame, String> {
+    fn decode_frame_uncached(
+        &mut self,
+        display_index: usize,
+        frame_color: &mut disc_library::time_remap::ColorMetadata,
+    ) -> Result<PrecisionFrame, String> {
         use std::io::{Read, Seek, SeekFrom};
         use disc_library::parse_budget::{BoundedReader, ParseBudget};
         let read_raw = |file: &mut std::fs::File, offset: u64, len: usize| -> Result<Vec<u8>, String> {
@@ -2534,7 +2601,7 @@ impl PrecisionVideoReader {
                 if video.codec == "png " {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Rgb16(decode_png_sample_rgb16(
-                        path, &sample, w, h,
+                        path, &sample, w, h, (!self.header.color_explicit).then_some(frame_color),
                     )?));
                 }
                 if video.codec == "b64a" {
@@ -2549,7 +2616,7 @@ impl PrecisionVideoReader {
                 {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(
-                        &sample, w, h,
+                        &sample, w, h, (!self.header.color_explicit).then_some(frame_color),
                     )?));
                 }
                 if matches!(video.codec.as_str(), "hvc1" | "hev1") {
@@ -2675,7 +2742,7 @@ impl PrecisionVideoReader {
                 }
                 self.frames_decoded = self.frames_decoded.saturating_add(decoded_here);
                 for (disp_i, pf) in extra_cached {
-                    self.cache_put(disp_i, pf);
+                    self.cache_put(disp_i, pf, self.header.color);
                 }
                 result.ok_or_else(|| "H.264 decoder returned no picture".into())
             }
@@ -2706,7 +2773,9 @@ impl PrecisionVideoReader {
                     }
                     "V_QUICKTIME" => {
                         let raw = read_raw(file, off, len)?;
-                        Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(&raw, w, h)?))
+                        Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(
+                            &raw, w, h, (!self.header.color_explicit).then_some(frame_color),
+                        )?))
                     }
                     "V_MPEGH/ISO/HEVC" => {
                         let gop_start = (0..=dec_idx)
@@ -2780,7 +2849,7 @@ impl PrecisionVideoReader {
                             }
                         }
                         for (idx_i, pf) in extra_cached {
-                            self.cache_put(idx_i, pf);
+                            self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "Matroska AVC returned no frame".into())
                     }
@@ -2894,7 +2963,7 @@ impl PrecisionVideoReader {
                             }
                         }
                         for (idx_i, pf) in extra_cached {
-                            self.cache_put(idx_i, pf);
+                            self.cache_put(idx_i, pf, self.header.color);
                         }
                         result.ok_or_else(|| "AVI H.264 returned no frame".into())
                     }
@@ -3599,6 +3668,7 @@ pub(crate) struct CompressedAudioTrack {
     pub durations: Vec<u32>,
     pub media_start: u64,
     pub video_delay_ms: u64,
+    pub audio_delay_ms: u64,
 }
 
 pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedAudioTrack>>, String> {
@@ -3626,6 +3696,7 @@ pub(crate) fn mp4_compressed_audio(path: &Path) -> Result<Option<Vec<CompressedA
         result.push(CompressedAudioTrack { spec: AudioTrackSpec::aac(
             &track.name, track.language, rate, channels, track.audio_specific_config),
             samples, durations: track.sample_durations.clone(), media_start: track.media_start,
+            audio_delay_ms: track.start_delay_ms,
             video_delay_ms: tracks.iter().find(|track| track.is_video()).map_or(0, |t| t.start_delay_ms) });
     }
     Ok(Some(result))

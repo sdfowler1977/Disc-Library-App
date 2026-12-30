@@ -446,6 +446,15 @@ pub(crate) fn enrich_time_remap_properties(props: &mut V) {
 }
 
 #[inline(never)]
+fn enrich_tool_source_scroll(_name: &str, props: &mut V) {
+    // A null bound axis leaves the bound the scroll already
+    // carries; only a supplied object replaces it.
+    for key in ["bounds_x", "bounds_y"] {
+        props[key] = json!({"type":["object","null"]});
+    }
+}
+
+#[inline(never)]
 fn enrich_tool_bonus_extras(_name: &str, props: &mut V) {
 
                 props["titles"] = json!({"type":"array","items":{"type":"integer","minimum":1}});
@@ -905,6 +914,7 @@ fn enrich_tool_vhs_restore(_name: &str, props: &mut V) {
 }
 
 static ENRICH_TOOL_PATCHERS: &[(&str, fn(&str, &mut V))] = &[
+    ("source_scroll", enrich_tool_source_scroll),
     ("bonus_extras", enrich_tool_bonus_extras),
     ("preview_viewport", enrich_tool_preview_viewport),
     ("dvd_remote", enrich_tool_dvd_remote),
@@ -1028,6 +1038,8 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "loudness_normalizer"
                 | "audio_phaser"
                 | "audio_reverb"
+                | "audio_vibrato"
+                | "audio_stereo_widening"
                 | "surround_upmix"
                 | "library_export"
                 | "media_version_grouping"
