@@ -11,8 +11,7 @@ use disc_library::hdr_replay_widgets::{canonical_json, parse_json, sha256_hex, J
 use disc_library::media_pipeline::{aac, compute, h264, mp4, types};
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs,
+    fmt, fs,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     ops::Index,
@@ -489,11 +488,7 @@ impl Drop for ServeHarness {
 /// The colour of one pixel of the still every test works with: a gradient
 /// that no two rows share, so a pixel that moves says which pixel it was.
 fn still_pixel(x: usize, y: usize) -> [u8; 3] {
-    [
-        (x * 4) as u8,
-        (y * 5) as u8,
-        30 + (x + y) as u8,
-    ]
+    [(x * 4) as u8, (y * 5) as u8, 30 + (x + y) as u8]
 }
 
 /// Writes a P6 plain picture.
@@ -523,13 +518,20 @@ fn read_ppm(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
         }
         tokens.push(String::from_utf8(bytes[start..at].to_vec()).unwrap());
     }
-    assert_eq!(tokens[0], "P6", "the picture is not in the plain sample format");
+    assert_eq!(
+        tokens[0], "P6",
+        "the picture is not in the plain sample format"
+    );
     let width: usize = tokens[1].parse().unwrap();
     let height: usize = tokens[2].parse().unwrap();
     assert_eq!(tokens[3], "255");
     at += 1;
     let need = width * height;
-    assert_eq!(bytes.len() - at, need * 3, "the picture carries the wrong samples");
+    assert_eq!(
+        bytes.len() - at,
+        need * 3,
+        "the picture carries the wrong samples"
+    );
     let pixels = (0..need)
         .map(|index| {
             [
@@ -616,7 +618,11 @@ fn read_png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
         bytes.len() >= 33 && &bytes[..8] == b"\x89PNG\r\n\x1a\n",
         "the file is not a PNG"
     );
-    assert_eq!(&bytes[12..16], b"IHDR", "the first chunk must be the header");
+    assert_eq!(
+        &bytes[12..16],
+        b"IHDR",
+        "the first chunk must be the header"
+    );
     let ihdr = &bytes[16..29];
     let width = u32::from_be_bytes([ihdr[0], ihdr[1], ihdr[2], ihdr[3]]);
     let height = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
@@ -658,14 +664,8 @@ fn write_recording(dir: &Path) -> PathBuf {
         let chroma_u = vec![128u8; chroma_width * chroma_height];
         let chroma_v = vec![128u8; chroma_width * chroma_height];
         let pts_us = (frame as u64) * 1_000_000 / u64::from(VIDEO_FPS);
-        let (sample, _) = encoder.encode_yuv420p(
-            &topology,
-            &luma,
-            &chroma_u,
-            &chroma_v,
-            pts_us,
-            frame == 0,
-        );
+        let (sample, _) =
+            encoder.encode_yuv420p(&topology, &luma, &chroma_u, &chroma_v, pts_us, frame == 0);
         writer
             .write_video_sample(&sample.avcc_sample, sample.keyframe)
             .expect("video sample written");
@@ -684,21 +684,18 @@ fn write_recording(dir: &Path) -> PathBuf {
     let mut pcm = Vec::with_capacity(samples);
     for n in 0..samples {
         pcm.push(
-            ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / rate as f32).sin() * 18_000.0)
-                as i16,
+            ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / rate as f32).sin() * 18_000.0) as i16,
         );
     }
     let mut stream = aac::AacPcmStream::new(audio_encoder);
     for packet in stream.push(&pcm) {
-        writer
-            .set_audio_frame_samples(track, packet.samples_per_channel as u32);
+        writer.set_audio_frame_samples(track, packet.samples_per_channel as u32);
         writer
             .write_audio_sample(track, &packet.data)
             .expect("audio sample written");
     }
     for packet in stream.finish() {
-        writer
-            .set_audio_frame_samples(track, packet.samples_per_channel as u32);
+        writer.set_audio_frame_samples(track, packet.samples_per_channel as u32);
         writer
             .write_audio_sample(track, &packet.data)
             .expect("tail audio sample written");
@@ -714,8 +711,8 @@ fn decode_frames(path: &Path, count: usize) -> Vec<h264::DecodedYuvFrame> {
         .iter()
         .find(|track| track.is_video())
         .expect("the clip carries a picture track");
-    let mut decoder =
-        h264::BaselineH264Decoder::from_avcc(&video.avcc_record).expect("the decoder takes the records");
+    let mut decoder = h264::BaselineH264Decoder::from_avcc(&video.avcc_record)
+        .expect("the decoder takes the records");
     let mut file = fs::File::open(path).unwrap();
     let mut frames = Vec::new();
     for index in 0..count {
@@ -793,7 +790,9 @@ fn over_black(pixel: [u8; 3], alpha: u8) -> [u8; 3] {
     let level = f64::from(alpha) / 255.0;
     let mut out = [0u8; 3];
     for channel in 0..3 {
-        out[channel] = (f64::from(pixel[channel]) * level).round().clamp(0.0, 255.0) as u8;
+        out[channel] = (f64::from(pixel[channel]) * level)
+            .round()
+            .clamp(0.0, 255.0) as u8;
     }
     out
 }
@@ -830,7 +829,10 @@ fn a_real_still_is_masked_and_the_pixels_match_the_published_geometry() {
     assert_eq!(receipt["format"], json!("picture"));
     assert_eq!(receipt["container"], json!("ppm"));
     let measured = &receipt["privacy"];
-    assert_eq!(measured["pixels"], json!((STILL_WIDTH * STILL_HEIGHT) as u64));
+    assert_eq!(
+        measured["pixels"],
+        json!((STILL_WIDTH * STILL_HEIGHT) as u64)
+    );
     assert_eq!(measured["masked_pixels"], json!(RECTANGLE_PIXELS));
     assert_eq!(measured["regions"], json!(1));
     assert_eq!(measured["active_regions"], json!(1));
@@ -885,7 +887,10 @@ fn an_ellipse_lays_its_own_shape_down() {
     );
 
     let expected = ellipse_pixels(STILL_WIDTH, STILL_HEIGHT, 0.4);
-    assert_eq!(receipt["privacy"]["masked_pixels"], json!(expected.len() as u64));
+    assert_eq!(
+        receipt["privacy"]["masked_pixels"],
+        json!(expected.len() as u64)
+    );
     assert!(expected.len() < RECTANGLE_PIXELS as usize);
     let (_, _, written) = read_ppm(&output);
     for y in 0..STILL_HEIGHT {
@@ -1030,11 +1035,13 @@ fn a_blur_softens_the_edge_it_reaches() {
         "the blur did not soften the step"
     );
     assert_eq!(
-        written[row * STILL_WIDTH + 2][0], 0,
+        written[row * STILL_WIDTH + 2][0],
+        0,
         "the blur reached further than its radius"
     );
     assert_eq!(
-        written[row * STILL_WIDTH + 62][0], 255,
+        written[row * STILL_WIDTH + 62][0],
+        255,
         "the blur reached further than its radius"
     );
 }
@@ -1143,12 +1150,13 @@ fn a_png_picture_keeps_its_shape_and_its_alpha() {
             let expected = if columns.contains(&x) && rows.contains(&y) {
                 over_black([255, 0, 0], source[3])
             } else {
-                over_black(
-                    [source[0], source[1], source[2]],
-                    source[3],
-                )
+                over_black([source[0], source[1], source[2]], source[3])
             };
-            assert_eq!(read[y * width + x], expected, "the pixel {x},{y} came back wrong");
+            assert_eq!(
+                read[y * width + x],
+                expected,
+                "the pixel {x},{y} came back wrong"
+            );
         }
     }
 }
@@ -1210,10 +1218,7 @@ fn a_real_recording_is_masked_frame_by_frame_and_keeps_its_sound() {
         // The mark of the recording walks across the top of the picture, so
         // the foot of the picture is clear of it.
         let outside = luma_at(frame, 2, VIDEO_HEIGHT as usize - 4);
-        assert!(
-            inside > 50,
-            "the mask is not on the frame: {inside}"
-        );
+        assert!(inside > 50, "the mask is not on the frame: {inside}");
         assert!(outside < 50, "the mask spread over the frame: {outside}");
     }
 
@@ -1332,7 +1337,10 @@ fn the_served_surface_masks_the_same_picture() {
         "the catalog does not carry the operation: {names:?}"
     );
     let tool = server.tool("privacy_pixelation");
-    assert_eq!(tool["description"].as_str().unwrap().contains("Privacy"), true);
+    assert_eq!(
+        tool["description"].as_str().unwrap().contains("Privacy"),
+        true
+    );
 
     let output = home.join("served.ppm");
     let receipt = server.call_ok(json!({
@@ -1398,7 +1406,10 @@ fn the_saved_defaults_reach_the_operation() {
     );
     assert_eq!(receipt["regions"][0]["shape"], json!("ellipse"));
     let expected = ellipse_pixels(STILL_WIDTH, STILL_HEIGHT, 0.4);
-    assert_eq!(receipt["privacy"]["masked_pixels"], json!(expected.len() as u64));
+    assert_eq!(
+        receipt["privacy"]["masked_pixels"],
+        json!(expected.len() as u64)
+    );
 
     // A request still outranks the saved default.
     let output = home.join("asked.ppm");
@@ -1430,7 +1441,9 @@ fn the_saved_defaults_reach_the_operation() {
     );
     assert_eq!(
         settings_get(&home, "privacy_pixelation")["value"],
-        json!(r##"{"regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000"}]}"##)
+        json!(
+            r##"{"regions":[{"shape":"ellipse","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000"}]}"##
+        )
     );
 
     // The saved defaults may not carry the source or the output.
@@ -1606,13 +1619,21 @@ fn the_operations_widget_carries_the_operation() {
         "accelerator",
         "bitrate_kbps",
     ] {
-        assert!(fields.contains(&field), "the widget carries {field}: {entry}");
+        assert!(
+            fields.contains(&field),
+            "the widget carries {field}: {entry}"
+        );
     }
     let regions_spec = raw_fields
         .iter()
         .find(|spec| spec.starts_with("regions:list:"))
         .expect("regions list spec");
-    for col in ["start_seconds.float", "end_seconds.float", "start_frame.uint", "end_frame.uint"] {
+    for col in [
+        "start_seconds.float",
+        "end_seconds.float",
+        "start_frame.uint",
+        "end_frame.uint",
+    ] {
         assert!(
             regions_spec.contains(col),
             "regions widget spec missing {col}: {regions_spec}"
@@ -2025,7 +2046,12 @@ fn large_block_size_blur_radius_and_feather_and_truthful_workers_work_over_cli_a
     );
     assert_eq!(cli_receipt["privacy"]["workers"], json!(4));
     assert_eq!(cli_receipt["privacy"]["requested_workers"], json!(16));
-    assert!(cli_receipt["privacy"]["reserved_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        cli_receipt["privacy"]["reserved_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
     assert!(cli_out.is_file());
 
     let rpc_out = home.join("rpc_out.bmp");
@@ -2057,8 +2083,8 @@ fn accelerator_dispatch_fallback_and_isolation_over_cli_and_rpc() {
     let server = ServeHarness::start(&home);
 
     let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
-    let masked_gpu = std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|v| v.is_empty() || v == "-1");
+    let accelerators_disabled = std::env::var_os("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .is_some_and(|v| v == "1" || v == "true");
 
     // 1. CLI auto, simd, cpu, and gpu modes produce pixel-identical output and
     // truthful measured execution receipts.
@@ -2119,33 +2145,47 @@ fn accelerator_dispatch_fallback_and_isolation_over_cli_and_rpc() {
     let (_, _, px_simd) = read_ppm(&out_simd);
     let (_, _, px_cpu) = read_ppm(&out_cpu);
     let (_, _, px_gpu) = read_ppm(&out_gpu);
-    assert_eq!(px_simd, px_cpu, "SIMD and scalar outputs must match identically");
+    assert_eq!(
+        px_simd, px_cpu,
+        "SIMD and scalar outputs must match identically"
+    );
     assert_eq!(px_auto, px_cpu);
     assert_eq!(px_gpu, px_cpu);
 
     assert_eq!(rec_simd["privacy"]["backend"], json!(expected_simd));
-    assert_eq!(rec_simd["privacy"]["execution"]["selected"], json!(expected_simd));
-    assert_eq!(rec_cpu["privacy"]["backend"], json!("cpu_scalar"));
-    assert_eq!(rec_cpu["privacy"]["execution"]["selected"], json!("cpu_scalar"));
-    assert_eq!(rec_cpu["privacy"]["execution"]["device_class"], json!("cpu"));
-    assert_eq!(rec_cpu["privacy"]["fallback_used"], json!(false));
-    assert!(
-        !rec_simd["privacy"]["execution"]["cpu_isa"]
-            .as_array()
-            .expect("cpu_isa array")
-            .is_empty()
+    assert_eq!(
+        rec_simd["privacy"]["execution"]["selected"],
+        json!(expected_simd)
     );
-    if masked_gpu {
+    assert_eq!(rec_cpu["privacy"]["backend"], json!("cpu_scalar"));
+    assert_eq!(
+        rec_cpu["privacy"]["execution"]["selected"],
+        json!("cpu_scalar")
+    );
+    assert_eq!(
+        rec_cpu["privacy"]["execution"]["device_class"],
+        json!("cpu")
+    );
+    assert_eq!(rec_cpu["privacy"]["fallback_used"], json!(false));
+    assert!(!rec_simd["privacy"]["execution"]["cpu_isa"]
+        .as_array()
+        .expect("cpu_isa array")
+        .is_empty());
+    if accelerators_disabled {
         assert_eq!(rec_gpu["privacy"]["fallback_used"], json!(true));
         assert_eq!(rec_gpu["privacy"]["execution"]["requested"], json!("gpu"));
-        assert_eq!(rec_gpu["privacy"]["execution"]["selected"], json!(expected_simd));
-        assert_eq!(rec_gpu["privacy"]["execution"]["fallback"]["from"], json!("gpu"));
-        assert!(
-            !rec_gpu["privacy"]["execution"]["fallback"]["reason"]
-                .as_str()
-                .unwrap_or("")
-                .is_empty()
+        assert_eq!(
+            rec_gpu["privacy"]["execution"]["selected"],
+            json!(expected_simd)
         );
+        assert_eq!(
+            rec_gpu["privacy"]["execution"]["fallback"]["from"],
+            json!("gpu")
+        );
+        assert!(!rec_gpu["privacy"]["execution"]["fallback"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
     }
 
     // 2. Served RPC: ordinary success, invalid accelerator scoped refusal,
@@ -2214,7 +2254,7 @@ fn accelerator_dispatch_fallback_and_isolation_over_cli_and_rpc() {
         }],
     }));
     assert!(rpc_ok2.is_file());
-    if masked_gpu {
+    if accelerators_disabled {
         assert_eq!(r2["privacy"]["fallback_used"], json!(true));
         assert_eq!(r2["privacy"]["execution"]["fallback"]["from"], json!("npu"));
     }

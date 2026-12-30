@@ -351,17 +351,21 @@ impl Settings {
     /// Read the whole control set from one parsed pure-Rust JSON request.
     /// A field the request leaves out keeps the product default for it.
     pub fn from_json_value(request: &Json) -> R<Self> {
-        let fields = json_as_object(request)
-            .ok_or("The privacy request must be a JSON object")?;
+        let fields = json_as_object(request).ok_or("The privacy request must be a JSON object")?;
         let mut settings = Settings::default();
         if let Some(value) = fields.get("invert") {
-            settings.invert = json_as_bool(value)
-                .ok_or_else(|| format!("invert must be true or false, got {}", json_display(value)))?;
+            settings.invert = json_as_bool(value).ok_or_else(|| {
+                format!("invert must be true or false, got {}", json_display(value))
+            })?;
         }
         settings.feather = number_field(fields, "feather", settings.feather)?;
         if let Some(value) = fields.get("workers") {
-            let number = json_as_u64(value)
-                .ok_or_else(|| format!("workers must be a whole number, got {}", json_display(value)))?;
+            let number = json_as_u64(value).ok_or_else(|| {
+                format!(
+                    "workers must be a whole number, got {}",
+                    json_display(value)
+                )
+            })?;
             settings.workers = usize::try_from(number)
                 .map_err(|_| format!("workers carries {number}, which is out of range"))?;
         }
@@ -376,8 +380,9 @@ impl Settings {
         match fields.get("regions") {
             None | Some(Json::Null) => {}
             Some(value) => {
-                let list = json_as_array(value)
-                    .ok_or_else(|| format!("regions must be a list, got {}", json_display(value)))?;
+                let list = json_as_array(value).ok_or_else(|| {
+                    format!("regions must be a list, got {}", json_display(value))
+                })?;
                 for (index, entry) in list.iter().enumerate() {
                     settings
                         .regions
@@ -405,13 +410,7 @@ impl Settings {
 
     /// The regions that stand on the given frame, with the place and the
     /// effect they carry at that frame.
-    pub fn placed(
-        &self,
-        frame: u64,
-        fps: f64,
-        width: usize,
-        height: usize,
-    ) -> Vec<Placed> {
+    pub fn placed(&self, frame: u64, fps: f64, width: usize, height: usize) -> Vec<Placed> {
         self.regions
             .iter()
             .filter(|region| region.active_at(frame, fps))
@@ -430,9 +429,15 @@ impl Settings {
                     let mut map = BTreeMap::new();
                     map.insert("index".to_owned(), json_u64(index as u64));
                     map.insert("shape".to_owned(), Json::Str(region.shape.key().to_owned()));
-                    map.insert("effect".to_owned(), Json::Str(region.effect.key().to_owned()));
+                    map.insert(
+                        "effect".to_owned(),
+                        Json::Str(region.effect.key().to_owned()),
+                    );
                     map.insert("invert".to_owned(), Json::Bool(region.invert));
-                    map.insert("keyframes".to_owned(), json_u64(region.keyframes.len() as u64));
+                    map.insert(
+                        "keyframes".to_owned(),
+                        json_u64(region.keyframes.len() as u64),
+                    );
                     map.insert(
                         "start_frame".to_owned(),
                         region.start_frame.map_or(Json::Null, json_u64),
@@ -465,7 +470,10 @@ impl Region {
     /// Read one region out of a request.
     pub fn from_json_value(value: &Json, index: usize, settings: &Settings) -> R<Self> {
         let fields = json_as_object(value).ok_or_else(|| {
-            format!("region {index} must be a JSON object, got {}", json_display(value))
+            format!(
+                "region {index} must be a JSON object, got {}",
+                json_display(value)
+            )
         })?;
         for key in fields.keys() {
             if !REGION_FIELDS.contains(&key.as_str()) {
@@ -479,13 +487,19 @@ impl Region {
         };
         if let Some(value) = fields.get("shape") {
             let text = json_as_str(value).ok_or_else(|| {
-                format!("region {index} shape must be text, got {}", json_display(value))
+                format!(
+                    "region {index} shape must be text, got {}",
+                    json_display(value)
+                )
             })?;
             region.shape = Shape::parse(text)?;
         }
         if let Some(value) = fields.get("effect") {
             let text = json_as_str(value).ok_or_else(|| {
-                format!("region {index} effect must be text, got {}", json_display(value))
+                format!(
+                    "region {index} effect must be text, got {}",
+                    json_display(value)
+                )
             })?;
             region.effect = EffectKind::parse(text)?;
         }
@@ -503,12 +517,16 @@ impl Region {
                     json_display(value)
                 )
             })?;
-            region.block_size = u32::try_from(number)
-                .map_err(|_| format!("region {index} block_size carries {number}, which is out of range"))?;
+            region.block_size = u32::try_from(number).map_err(|_| {
+                format!("region {index} block_size carries {number}, which is out of range")
+            })?;
         }
         if let Some(value) = fields.get("color").or_else(|| fields.get("colour")) {
             let text = json_as_str(value).ok_or_else(|| {
-                format!("region {index} color must be text, got {}", json_display(value))
+                format!(
+                    "region {index} color must be text, got {}",
+                    json_display(value)
+                )
             })?;
             region.colour = parse_colour(text)?;
         }
@@ -584,7 +602,9 @@ impl Region {
             ));
         }
         if self.block_size == 0 {
-            return Err(format!("region {index} block_size must be at least 1 pixel"));
+            return Err(format!(
+                "region {index} block_size must be at least 1 pixel"
+            ));
         }
         if !self.blur_radius.is_finite() || self.blur_radius < 0.0 {
             return Err(format!(
@@ -700,7 +720,12 @@ impl Region {
         track.rotation = blend(lower.rotation, upper.rotation, ratio, base.rotation);
         track.feather = blend(lower.feather, upper.feather, ratio, base.feather);
         track.block_size = blend(lower.block_size, upper.block_size, ratio, base.block_size);
-        track.blur_radius = blend(lower.blur_radius, upper.blur_radius, ratio, base.blur_radius);
+        track.blur_radius = blend(
+            lower.blur_radius,
+            upper.blur_radius,
+            ratio,
+            base.blur_radius,
+        );
         if let Some(colour) = blend_colour(lower.colour, upper.colour, ratio, base.colour) {
             track.colour = colour;
         }
@@ -1028,8 +1053,14 @@ impl ExecutionReceipt {
         let mut map = BTreeMap::new();
         map.insert("requested".to_owned(), Json::Str(self.requested.clone()));
         map.insert("selected".to_owned(), Json::Str(self.selected.clone()));
-        map.insert("device_name".to_owned(), Json::Str(self.device_name.clone()));
-        map.insert("device_class".to_owned(), Json::Str(self.device_class.clone()));
+        map.insert(
+            "device_name".to_owned(),
+            Json::Str(self.device_name.clone()),
+        );
+        map.insert(
+            "device_class".to_owned(),
+            Json::Str(self.device_class.clone()),
+        );
         map.insert(
             "cpu_isa".to_owned(),
             Json::Array(self.cpu_isa.iter().cloned().map(Json::Str).collect()),
@@ -1038,7 +1069,10 @@ impl ExecutionReceipt {
         map.insert("unified_memory".to_owned(), Json::Bool(self.unified_memory));
         map.insert("resident_bytes".to_owned(), json_u64(self.resident_bytes));
         map.insert("transfer_bytes".to_owned(), json_u64(self.transfer_bytes));
-        map.insert("memory_mode".to_owned(), Json::Str(self.memory_mode.clone()));
+        map.insert(
+            "memory_mode".to_owned(),
+            Json::Str(self.memory_mode.clone()),
+        );
         map.insert("precision".to_owned(), Json::Str(self.precision.clone()));
         map.insert("elapsed_us".to_owned(), json_u64(self.elapsed_us));
         map.insert(
@@ -1150,9 +1184,15 @@ impl Report {
         map.insert("pixels".to_owned(), json_u64(self.pixels));
         map.insert("masked_pixels".to_owned(), json_u64(self.masked_pixels));
         map.insert("regions".to_owned(), json_u64(self.regions as u64));
-        map.insert("active_regions".to_owned(), json_u64(self.active_regions as u64));
+        map.insert(
+            "active_regions".to_owned(),
+            json_u64(self.active_regions as u64),
+        );
         map.insert("workers".to_owned(), json_u64(self.workers as u64));
-        map.insert("requested_workers".to_owned(), json_u64(self.requested_workers as u64));
+        map.insert(
+            "requested_workers".to_owned(),
+            json_u64(self.requested_workers as u64),
+        );
         map.insert(
             "elapsed_ms".to_owned(),
             json_u64(self.elapsed_ms.min(u64::MAX as u128) as u64),
@@ -1260,8 +1300,9 @@ fn frame_field(fields: &BTreeMap<String, Json>, key: &str) -> R<Option<u64>> {
     match fields.get(key) {
         None | Some(Json::Null) => Ok(None),
         Some(value) => {
-            let number = json_as_u64(value)
-                .ok_or_else(|| format!("{key} must be a whole number, got {}", json_display(value)))?;
+            let number = json_as_u64(value).ok_or_else(|| {
+                format!("{key} must be a whole number, got {}", json_display(value))
+            })?;
             Ok(Some(number))
         }
     }
@@ -1275,7 +1316,10 @@ fn seconds_field(fields: &BTreeMap<String, Json>, key: &str) -> R<Option<f64>> {
             let number = json_as_f64(value)
                 .filter(|number| *number >= 0.0)
                 .ok_or_else(|| {
-                    format!("{key} must be a number of seconds, got {}", json_display(value))
+                    format!(
+                        "{key} must be a number of seconds, got {}",
+                        json_display(value)
+                    )
                 })?;
             Ok(Some(number))
         }
@@ -1353,8 +1397,7 @@ pub fn validate_request_keys<'a>(keys: impl IntoIterator<Item = &'a str>) -> R<(
 /// Refuse a JSON request string that carries an unknown field.
 pub fn validate_request_json_str(text: &str) -> R<()> {
     let value = parse_json(text)?;
-    let fields = json_as_object(&value)
-        .ok_or("The privacy request must be a JSON object")?;
+    let fields = json_as_object(&value).ok_or("The privacy request must be a JSON object")?;
     validate_request_keys(fields.keys().map(String::as_str))
 }
 
@@ -1369,8 +1412,7 @@ pub fn validate_defaults_str(text: &str) -> R<()> {
 /// reading from `studio.json`. Every control is checked so turning the masks
 /// back on never uncovers invalid saved defaults.
 pub fn validate_defaults_value(input: &Json) -> R<()> {
-    let fields = json_as_object(input)
-        .ok_or("The privacy defaults must be a JSON object")?;
+    let fields = json_as_object(input).ok_or("The privacy defaults must be a JSON object")?;
     for field in ["source", "output"] {
         if fields.contains_key(field) {
             return Err(format!(
@@ -1388,10 +1430,7 @@ pub fn validate_defaults_value(input: &Json) -> R<()> {
 /// Zero selects the policy default (using all available CPU cores in YOLO
 /// mode, or the configured parallel worker target otherwise). An explicit
 /// worker count is honored without artificial clamping.
-pub fn effective_workers(
-    requested: usize,
-    policy: &BudgetPolicy,
-) -> usize {
+pub fn effective_workers(requested: usize, policy: &BudgetPolicy) -> usize {
     if requested > 0 {
         return requested;
     }
@@ -1776,7 +1815,10 @@ fn block_map(
                     let row = top + offset / cols;
                     let col = offset % cols;
                     let y0 = row.saturating_mul(block_usize);
-                    let y1 = row.saturating_add(1).saturating_mul(block_usize).min(height);
+                    let y1 = row
+                        .saturating_add(1)
+                        .saturating_mul(block_usize)
+                        .min(height);
                     let x0 = col.saturating_mul(block_usize);
                     let x1 = col.saturating_add(1).saturating_mul(block_usize).min(width);
                     let mut totals = [0u64; 3];
@@ -1841,7 +1883,10 @@ fn block_map_samples16(
                     let row = top + offset / cols;
                     let col = offset % cols;
                     let y0 = row.saturating_mul(block_usize);
-                    let y1 = row.saturating_add(1).saturating_mul(block_usize).min(height);
+                    let y1 = row
+                        .saturating_add(1)
+                        .saturating_mul(block_usize)
+                        .min(height);
                     let x0 = col.saturating_mul(block_usize);
                     let x1 = col.saturating_add(1).saturating_mul(block_usize).min(width);
                     let mut totals = [0u64; 3];
@@ -1906,7 +1951,10 @@ fn block_map_hdr(
                     let row = top + offset / cols;
                     let col = offset % cols;
                     let y0 = row.saturating_mul(block_usize);
-                    let y1 = row.saturating_add(1).saturating_mul(block_usize).min(height);
+                    let y1 = row
+                        .saturating_add(1)
+                        .saturating_mul(block_usize)
+                        .min(height);
                     let x0 = col.saturating_mul(block_usize);
                     let x1 = col.saturating_add(1).saturating_mul(block_usize).min(width);
                     let mut totals = [0.0f64; 3];
@@ -2042,12 +2090,8 @@ fn blur_plane(
         let scratch_len = width
             .checked_mul(bands.len())
             .ok_or("Privacy vertical blur scratch overflows")?;
-        let mut col_totals_buf = BudgetedVec::filled(
-            scratch_len,
-            [0u64; 3],
-            policy,
-            "vertical blur running sums",
-        )?;
+        let mut col_totals_buf =
+            BudgetedVec::filled(scratch_len, [0u64; 3], policy, "vertical blur running sums")?;
         let peak_with_cols = peak_bytes.saturating_add(col_totals_buf.reserved_bytes());
         let horiz: &[u8] = &horizontal.data;
         let mut rest: &mut [u8] = &mut rgb.data;
@@ -2414,8 +2458,8 @@ fn blur_plane_hdr(
                         let mut sy = first;
                         while sy <= last {
                             if sy % BLOCK == 0 && sy + BLOCK - 1 <= last {
-                                let blk_row = &col_blocks_ref
-                                    [(sy / BLOCK) * width..(sy / BLOCK + 1) * width];
+                                let blk_row =
+                                    &col_blocks_ref[(sy / BLOCK) * width..(sy / BLOCK + 1) * width];
                                 for x in 0..width {
                                     dst_row[x][0] += blk_row[x][0];
                                     dst_row[x][1] += blk_row[x][1];
@@ -2454,21 +2498,24 @@ fn blur_plane_hdr(
 // R20 Compute Topology Discovery, Verified GPU/NPU Offload, and Receipts
 // ---------------------------------------------------------------------------
 
-/// True when the environment explicitly masks GPU devices (`CUDA_VISIBLE_DEVICES=""` or `"-1"`).
-fn gpu_masked_by_env() -> bool {
-    std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|value| value.is_empty() || value == "-1")
+/// True when the runtime environment disables non-CPU accelerators.
+fn accelerators_disabled_by_env() -> bool {
+    std::env::var_os("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .is_some_and(|value| value == "1" || value == "true")
 }
 
 /// Snapshot of discovered non-CPU accelerators without probing masked GPUs.
 fn discover_accelerators_snapshot() -> Vec<DiscoveredAccelerator> {
-    if gpu_masked_by_env() {
+    if accelerators_disabled_by_env() {
         return Vec::new();
     }
     let mut found = disc_os_ffi::accel::accelerators();
     found.sort_by(|a, b| {
-        (a.device.kind.label(), &a.device.name, &a.device.path)
-            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+        (a.device.kind.label(), &a.device.name, &a.device.path).cmp(&(
+            b.device.kind.label(),
+            &b.device.name,
+            &b.device.path,
+        ))
     });
     found
         .into_iter()
@@ -2501,6 +2548,26 @@ struct HardwarePassReceipt {
     transfer_bytes: u64,
 }
 
+fn gpu_block_map_host_output_bytes(out_len: usize) -> R<(u64, u64)> {
+    let channel_bytes = out_len
+        .checked_mul(3)
+        .and_then(|count| count.checked_mul(std::mem::size_of::<f32>()))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or("Privacy GPU block-map channel output byte count overflows")?;
+    let interleaved_bytes = out_len
+        .checked_mul(std::mem::size_of::<[f32; 3]>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or("Privacy GPU block-map interleaved output byte count overflows")?;
+    Ok((channel_bytes, interleaved_bytes))
+}
+
+fn gpu_block_map_host_temporary_bytes(tmp_len: usize) -> R<u64> {
+    tmp_len
+        .checked_mul(std::mem::size_of::<f32>())
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or("Privacy GPU block-map temporary byte count overflows".into())
+}
+
 /// Select a verified compatible GPU or NPU device that fits `resident_bytes`
 /// within the active R16 accelerator memory budget.
 fn select_compute_device(
@@ -2515,8 +2582,8 @@ fn select_compute_device(
     if mode == AcceleratorMode::Npu && !allow_npu {
         return Err("operation kernel is not supported on NPU".into());
     }
-    if gpu_masked_by_env() {
-        return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
+    if accelerators_disabled_by_env() {
+        return Err("Accelerator dispatch disabled by DISC_LIBRARY_DISABLE_ACCELERATORS".into());
     }
     let report = match mode {
         AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
@@ -2622,10 +2689,18 @@ fn try_gpu_npu_blur_3x3(
     for ch in 0..3 {
         let base = ch * plane;
         for y in 0..height {
-            let wy = if y == 0 || y + 1 == height { 2.0f32 } else { 3.0f32 };
+            let wy = if y == 0 || y + 1 == height {
+                2.0f32
+            } else {
+                3.0f32
+            };
             for x in 0..width {
                 if y == 0 || y + 1 == height || x == 0 || x + 1 == width {
-                    let wx = if x == 0 || x + 1 == width { 2.0f32 } else { 3.0f32 };
+                    let wx = if x == 0 || x + 1 == width {
+                        2.0f32
+                    } else {
+                        3.0f32
+                    };
                     output[base + y * width + x] *= 9.0 / (wx * wy);
                 }
             }
@@ -2641,11 +2716,17 @@ fn try_gpu_npu_blur_3x3(
             let got = output[ch * plane + idx];
             let tol = expected[ch].abs().max(1.0) * 1e-3;
             if (got - expected[ch]).abs() > tol {
-                return Err("accelerator blur readback diverged from deterministic reference".into());
+                return Err(
+                    "accelerator blur readback diverged from deterministic reference".into(),
+                );
             }
         }
     }
-    let backend: &'static str = if device.backend == "npu" { "npu" } else { "gpu" };
+    let backend: &'static str = if device.backend == "npu" {
+        "npu"
+    } else {
+        "gpu"
+    };
     Ok((
         output,
         HardwarePassReceipt {
@@ -2669,7 +2750,7 @@ fn try_gpu_block_map(
     policy: &BudgetPolicy,
     fill_channel: impl Fn(usize, &mut [f32]),
     sample_ref_block: impl Fn(usize, usize) -> [f32; 3],
-) -> Result<(Vec<[f32; 3]>, usize, HardwarePassReceipt), String> {
+) -> Result<(BudgetedVec<[f32; 3]>, usize, HardwarePassReceipt), String> {
     if width < 16 || height < 16 {
         return Err("picture dimensions below GPU block-map threshold".into());
     }
@@ -2700,13 +2781,19 @@ fn try_gpu_block_map(
         .saturating_add(tmp_len)
         .saturating_add(out_len);
     let resident_bytes = (resident_elems.saturating_mul(std::mem::size_of::<f32>())) as u64;
-    let transfer_bytes = ((plane.saturating_mul(3)
+    let transfer_bytes = ((plane
+        .saturating_mul(3)
         .saturating_add(pv_len)
         .saturating_add(ph_len)
         .saturating_add(out_len.saturating_mul(3)))
-        .saturating_mul(std::mem::size_of::<f32>())) as u64;
+    .saturating_mul(std::mem::size_of::<f32>())) as u64;
 
     let (device, unified) = select_compute_device(mode, resident_bytes, policy, false)?;
+    let (channel_output_bytes, _) = gpu_block_map_host_output_bytes(out_len)?;
+    let mut channel_output_lease =
+        reserve_dispatch(policy, channel_output_bytes, None).map_err(|err| {
+            format!("Privacy GPU block-map channel outputs ({channel_output_bytes} bytes): {err}")
+        })?;
     let mut pv = BudgetedVec::filled(pv_len, 0.0f32, policy, "GPU vertical block matrix")?;
     for r in 0..rows {
         let y0 = r.saturating_mul(block_usize);
@@ -2731,14 +2818,43 @@ fn try_gpu_block_map(
     let _restore = RestoreJobDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
 
     let mut channels = [Vec::new(), Vec::new(), Vec::new()];
-    for (ch, slot) in channels.iter_mut().enumerate() {
+    let temp_bytes = gpu_block_map_host_temporary_bytes(tmp_len)?;
+    for ch in 0..channels.len() {
+        let mut temp_lease = reserve_dispatch(policy, temp_bytes, None).map_err(|err| {
+            format!("Privacy GPU block-map temporary output ({temp_bytes} bytes): {err}")
+        })?;
         fill_channel(ch, &mut plane_buf.data);
         let tmp = disc_os_ffi::compute::matmul_gpu(&pv.data, &plane_buf.data, rows, height, width)?;
+        let actual_temp_bytes = tmp
+            .capacity()
+            .checked_mul(std::mem::size_of::<f32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or("Privacy GPU block-map live temporary byte count overflows")?;
+        temp_lease.resize(policy, actual_temp_bytes)?;
         let out = disc_os_ffi::compute::matmul_gpu(&tmp, &ph.data, rows, width, cols)?;
         if out.len() != out_len || out.iter().any(|v| !v.is_finite()) {
             return Err("GPU block-map readback returned non-finite or short output".into());
         }
-        *slot = out;
+        let future_output_elems = channels
+            .len()
+            .saturating_sub(ch + 1)
+            .checked_mul(out_len)
+            .ok_or("Privacy GPU block-map projected output capacity overflows")?;
+        let retained_output_elems = channels[..ch]
+            .iter()
+            .try_fold(out.capacity(), |total, channel| {
+                total.checked_add(channel.capacity())
+            })
+            .and_then(|total| total.checked_add(future_output_elems))
+            .ok_or("Privacy GPU block-map live output capacity overflows")?;
+        let actual_channel_bytes = retained_output_elems
+            .checked_mul(std::mem::size_of::<f32>())
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .ok_or("Privacy GPU block-map live channel byte count overflows")?;
+        channel_output_lease.resize(policy, actual_channel_bytes)?;
+        channels[ch] = out;
+        drop(tmp);
+        drop(temp_lease);
     }
     drop(plane_buf);
     drop(ph);
@@ -2759,10 +2875,15 @@ fn try_gpu_block_map(
         }
     }
 
-    let mut combined = Vec::with_capacity(out_len);
+    let mut combined =
+        BudgetedVec::with_capacity(out_len, policy, "GPU interleaved block-map output")?;
     for i in 0..out_len {
-        combined.push([channels[0][i], channels[1][i], channels[2][i]]);
+        combined
+            .data
+            .push([channels[0][i], channels[1][i], channels[2][i]]);
     }
+    drop(channels);
+    drop(channel_output_lease);
     Ok((
         combined,
         cols,
@@ -2842,11 +2963,7 @@ fn finalize_execution_receipt(
 
 /// Record a fallback reason when an explicitly requested hardware tier (`gpu`
 /// or `npu`) could not execute a pass.
-fn record_hw_fallback(
-    mode: AcceleratorMode,
-    slot: &mut Option<(String, String)>,
-    reason: String,
-) {
+fn record_hw_fallback(mode: AcceleratorMode, slot: &mut Option<(String, String)>, reason: String) {
     if matches!(mode, AcceleratorMode::Gpu | AcceleratorMode::Npu) && slot.is_none() {
         *slot = Some((mode.key().to_owned(), reason));
     }
@@ -2962,22 +3079,32 @@ pub fn apply_frame_with_policy(
                                     }
                                 }
                                 let inv = 1.0 / n.max(1) as f64;
-                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                                [
+                                    (sum[0] * inv) as f32,
+                                    (sum[1] * inv) as f32,
+                                    (sum[2] * inv) as f32,
+                                ]
                             },
                         ) {
                             Ok((means, cols, receipt)) => {
                                 let mut colours = BudgetedVec::with_capacity(
-                                    means.len(),
+                                    means.data.len(),
                                     policy,
                                     "GPU block map",
                                 )?;
-                                for px in means {
+                                for &px in &means.data {
                                     colours.data.push([
                                         px[0].round().clamp(0.0, 255.0) as u8,
                                         px[1].round().clamp(0.0, 255.0) as u8,
                                         px[2].round().clamp(0.0, 255.0) as u8,
                                     ]);
                                 }
+                                peak_bytes = peak_bytes.max(
+                                    live_bytes
+                                        .saturating_add(means.reserved_bytes())
+                                        .saturating_add(colours.reserved_bytes()),
+                                );
+                                drop(means);
                                 live_bytes = live_bytes.saturating_add(colours.reserved_bytes());
                                 peak_bytes = peak_bytes.max(live_bytes);
                                 blocks.insert(
@@ -3049,7 +3176,11 @@ pub fn apply_frame_with_policy(
                                     }
                                 }
                                 let inv = 1.0 / n.max(1) as f64;
-                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                                [
+                                    (sum[0] * inv) as f32,
+                                    (sum[1] * inv) as f32,
+                                    (sum[2] * inv) as f32,
+                                ]
                             },
                         ) {
                             Ok((blurred, receipt)) => {
@@ -3060,9 +3191,11 @@ pub fn apply_frame_with_policy(
                                 )?;
                                 for i in 0..count {
                                     rgb.data.push(blurred[i].round().clamp(0.0, 255.0) as u8);
-                                    rgb.data.push(blurred[count + i].round().clamp(0.0, 255.0) as u8);
                                     rgb.data
-                                        .push(blurred[count * 2 + i].round().clamp(0.0, 255.0) as u8);
+                                        .push(blurred[count + i].round().clamp(0.0, 255.0) as u8);
+                                    rgb.data.push(
+                                        blurred[count * 2 + i].round().clamp(0.0, 255.0) as u8
+                                    );
                                 }
                                 live_bytes = live_bytes.saturating_add(rgb.reserved_bytes());
                                 peak_bytes = peak_bytes.max(live_bytes);
@@ -3256,8 +3389,9 @@ pub fn apply_frame(
     workers: usize,
 ) -> R<(Vec<u8>, Report)> {
     let policy = crate::memory_budget::shared_system_policy();
-    let (buf, report) =
-        apply_frame_with_policy(source, width, height, settings, frame, fps, workers, &policy)?;
+    let (buf, report) = apply_frame_with_policy(
+        source, width, height, settings, frame, fps, workers, &policy,
+    )?;
     let (data, _lease) = buf.into_parts();
     Ok((data, report))
 }
@@ -3287,8 +3421,7 @@ pub fn apply_frame_samples_with_policy(
     let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
     let simd_backend = disc_os_ffi::simd_kernels::privacy_vector_backend(allow_simd);
     let placed = settings.placed(frame, fps, width, height);
-    let mut dest =
-        BudgetedVec::from_slice(&source[..count], policy, "output 16-bit RGBA frame")?;
+    let mut dest = BudgetedVec::from_slice(&source[..count], policy, "output 16-bit RGBA frame")?;
     let mut live_bytes = dest.reserved_bytes();
     let mut peak_bytes = live_bytes;
     let mut report = Report {
@@ -3375,22 +3508,32 @@ pub fn apply_frame_samples_with_policy(
                                     }
                                 }
                                 let inv = 1.0 / n.max(1) as f64;
-                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                                [
+                                    (sum[0] * inv) as f32,
+                                    (sum[1] * inv) as f32,
+                                    (sum[2] * inv) as f32,
+                                ]
                             },
                         ) {
                             Ok((means, cols, receipt)) => {
                                 let mut colours = BudgetedVec::with_capacity(
-                                    means.len(),
+                                    means.data.len(),
                                     policy,
                                     "GPU 16-bit block map",
                                 )?;
-                                for px in means {
+                                for &px in &means.data {
                                     colours.data.push([
                                         px[0].round().clamp(0.0, 65535.0) as u16,
                                         px[1].round().clamp(0.0, 65535.0) as u16,
                                         px[2].round().clamp(0.0, 65535.0) as u16,
                                     ]);
                                 }
+                                peak_bytes = peak_bytes.max(
+                                    live_bytes
+                                        .saturating_add(means.reserved_bytes())
+                                        .saturating_add(colours.reserved_bytes()),
+                                );
+                                drop(means);
                                 live_bytes = live_bytes.saturating_add(colours.reserved_bytes());
                                 peak_bytes = peak_bytes.max(live_bytes);
                                 blocks.insert(
@@ -3462,7 +3605,11 @@ pub fn apply_frame_samples_with_policy(
                                     }
                                 }
                                 let inv = 1.0 / n.max(1) as f64;
-                                [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32]
+                                [
+                                    (sum[0] * inv) as f32,
+                                    (sum[1] * inv) as f32,
+                                    (sum[2] * inv) as f32,
+                                ]
                             },
                         ) {
                             Ok((blurred, receipt)) => {
@@ -3475,9 +3622,9 @@ pub fn apply_frame_samples_with_policy(
                                     rgb.data.push(blurred[i].round().clamp(0.0, 65535.0) as u16);
                                     rgb.data
                                         .push(blurred[count + i].round().clamp(0.0, 65535.0) as u16);
-                                    rgb.data.push(
-                                        blurred[count * 2 + i].round().clamp(0.0, 65535.0) as u16,
-                                    );
+                                    rgb.data
+                                        .push(blurred[count * 2 + i].round().clamp(0.0, 65535.0)
+                                            as u16);
                                 }
                                 live_bytes = live_bytes.saturating_add(rgb.reserved_bytes());
                                 peak_bytes = peak_bytes.max(live_bytes);
@@ -3684,8 +3831,7 @@ pub fn apply_frame_hdr_with_policy(
     let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
     let simd_backend = disc_os_ffi::simd_kernels::privacy_vector_backend(allow_simd);
     let placed = settings.placed(frame, fps, width, height);
-    let mut dest =
-        BudgetedVec::from_slice(&source[..count], policy, "output linear HDR frame")?;
+    let mut dest = BudgetedVec::from_slice(&source[..count], policy, "output linear HDR frame")?;
     let mut live_bytes = dest.reserved_bytes();
     let mut peak_bytes = live_bytes;
     let mut report = Report {
@@ -3929,7 +4075,8 @@ pub fn preview_str(request_json: &str) -> R<Preview> {
 /// memory budget BEFORE decoding pixels.
 pub fn preview_value(request: &Json) -> R<Preview> {
     let settings = Settings::from_json_value(request)?;
-    let fields = json_as_object(request).ok_or("The privacy preview request must be a JSON object")?;
+    let fields =
+        json_as_object(request).ok_or("The privacy preview request must be a JSON object")?;
     let source = fields
         .get("source")
         .and_then(json_as_str)
@@ -3959,12 +4106,14 @@ pub fn preview_value(request: &Json) -> R<Preview> {
             .checked_mul(h)
             .and_then(|n| n.checked_mul(4))
             .ok_or("Privacy preview byte count overflows")?;
-        Some(reserve_dispatch(
-            &policy,
-            u64::try_from(rgba_bytes).map_err(|_| "Privacy preview byte count overflows")?,
-            None,
+        Some(
+            reserve_dispatch(
+                &policy,
+                u64::try_from(rgba_bytes).map_err(|_| "Privacy preview byte count overflows")?,
+                None,
+            )
+            .map_err(|err| format!("Privacy preview output buffer ({rgba_bytes} bytes): {err}"))?,
         )
-        .map_err(|err| format!("Privacy preview output buffer ({rgba_bytes} bytes): {err}"))?)
     } else {
         None
     };
@@ -4026,11 +4175,8 @@ pub fn preview_value(request: &Json) -> R<Preview> {
         });
     }
 
-    let decoded = crate::color_scopes::read_source(
-        path,
-        crate::color_scopes::VideoSelection::Default,
-        true,
-    )?;
+    let decoded =
+        crate::color_scopes::read_source(path, crate::color_scopes::VideoSelection::Default, true)?;
     let width = decoded.frame.width;
     let height = decoded.frame.height;
     let count = width
@@ -4111,6 +4257,66 @@ mod tests {
     }
 
     #[test]
+    fn gpu_block_map_output_budget_covers_all_live_host_vectors() {
+        let (channel_bytes, interleaved_bytes) =
+            gpu_block_map_host_output_bytes(7).expect("block-map output byte counts");
+        assert_eq!(channel_bytes, 7 * 3 * std::mem::size_of::<f32>() as u64);
+        assert_eq!(
+            interleaved_bytes,
+            7 * std::mem::size_of::<[f32; 3]>() as u64
+        );
+        assert_eq!(gpu_block_map_host_temporary_bytes(11).unwrap(), 11 * 4);
+    }
+
+    #[test]
+    fn the_accelerator_gate_is_vendor_neutral() {
+        // R15: the privacy feature files gate non-CPU dispatch on the
+        // vendor-neutral token and name no vendor device environment. Vendor
+        // words are assembled at runtime so this test's own literals cannot
+        // match the source scan below.
+        let feature = include_str!("privacy_pixelation.rs");
+        let e2e = include_str!("../tests/privacy_pixelation_e2e.rs");
+        let vendors = [
+            ["c", "u", "d", "a"].concat(),
+            ["n", "v", "i", "d", "i", "a"].concat(),
+            ["r", "o", "c", "m"].concat(),
+            ["m", "e", "t", "a", "l"].concat(),
+            ["v", "u", "l", "k", "a", "n"].concat(),
+            ["o", "p", "t", "i", "x"].concat(),
+            ["o", "p", "e", "n", "c", "l"].concat(),
+        ];
+        for (name, source) in [("feature", feature), ("e2e", e2e)] {
+            assert!(
+                source.contains("DISC_LIBRARY_DISABLE_ACCELERATORS"),
+                "the {name} source carries no neutral accelerator token"
+            );
+            let lowered = source.to_ascii_lowercase();
+            for vendor in &vendors {
+                assert!(
+                    !lowered.contains(vendor.as_str()),
+                    "the {name} source carries the vendor token {vendor}"
+                );
+            }
+        }
+
+        // The neutral token really gates discovery and dispatch, and the
+        // dispatch refusal reports the neutral token instead of a vendor name.
+        let key = "DISC_LIBRARY_DISABLE_ACCELERATORS";
+        let saved = std::env::var_os(key);
+        std::env::set_var(key, "1");
+        assert!(accelerators_disabled_by_env());
+        let policy = crate::memory_budget::shared_system_policy();
+        let refusal = select_compute_device(AcceleratorMode::Gpu, 0, &policy, false)
+            .expect_err("the disabled environment refuses GPU dispatch");
+        assert!(refusal.contains(key));
+        std::env::remove_var(key);
+        assert!(!accelerators_disabled_by_env());
+        if let Some(value) = saved {
+            std::env::set_var(key, value);
+        }
+    }
+
+    #[test]
     fn a_rectangle_covers_the_pixels_it_stands_on() {
         let settings = settings_of(
             r##"{"regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.4,"height":0.4,"effect":"fill","color":"#ff0000"}]}"##,
@@ -4118,7 +4324,8 @@ mod tests {
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
-        let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (out, report) =
+            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(report.pixels, 3072);
         assert_eq!(report.masked_pixels, 520);
         assert_eq!(report.regions, 1);
@@ -4198,7 +4405,8 @@ mod tests {
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 0);
-        let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (out, report) =
+            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(report.masked_pixels, 3072 - 520);
         assert_eq!(red(&out, width, 31, 23), 0);
         assert_eq!(red(&out, width, 0, 0), 255);
@@ -4263,7 +4471,8 @@ mod tests {
         .expect("settings");
         let (width, height) = (64usize, 48usize);
         let picture = flat_picture(width, height, 7);
-        let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (out, report) =
+            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert_eq!(report.masked_pixels, 0);
         assert_eq!(report.active_regions, 0);
         assert_eq!(out, picture);
@@ -4324,7 +4533,8 @@ mod tests {
                 picture[(y * width + x) * 4] = x as u8;
             }
         }
-        let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
+        let (out, report) =
+            apply_frame(&picture, width, height, &settings, 0, 30.0, 0).expect("mask");
         assert!(report.masked_pixels > 0);
         // The left half of the frame sits on one block of sixteen columns, so
         // every covered pixel carries the average of that block.
@@ -4374,21 +4584,30 @@ mod tests {
     fn a_request_with_an_unknown_field_is_refused() {
         let error = validate_request_json_str(r#"{"source":"a","shade":1}"#)
             .expect_err("the request carries a field the engine does not read");
-        assert!(error.contains("Unknown privacy_pixelation field 'shade'"), "{error}");
+        assert!(
+            error.contains("Unknown privacy_pixelation field 'shade'"),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_region_with_an_unknown_field_is_refused() {
         let error = settings_of(r#"{"regions":[{"x":0.5,"shade":1}]}"#)
             .expect_err("the region carries a field the engine does not read");
-        assert!(error.contains("Unknown privacy_pixelation region field 'shade'"), "{error}");
+        assert!(
+            error.contains("Unknown privacy_pixelation region field 'shade'"),
+            "{error}"
+        );
     }
 
     #[test]
     fn a_keyframe_with_an_unknown_field_is_refused() {
         let error = settings_of(r#"{"regions":[{"keyframes":[{"frame":1,"shade":2}]}]}"#)
             .expect_err("the keyframe carries a field the engine does not read");
-        assert!(error.contains("Unknown privacy_pixelation keyframe field 'shade'"), "{error}");
+        assert!(
+            error.contains("Unknown privacy_pixelation keyframe field 'shade'"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -4413,17 +4632,26 @@ mod tests {
         assert!(error.contains("shape carries \"triangle\""), "{error}");
         let error = settings_of(r#"{"regions":[{"color":"reddish"}]}"#)
             .expect_err("the region names a colour the engine cannot read");
-        assert!(error.contains("is not a colour written as six hexadecimal digits"), "{error}");
+        assert!(
+            error.contains("is not a colour written as six hexadecimal digits"),
+            "{error}"
+        );
     }
 
     #[test]
     fn the_saved_defaults_may_not_carry_the_source_or_the_output() {
         let error = validate_defaults_str(r#"{"source":"/tmp/a.ppm"}"#)
             .expect_err("the saved defaults carry a source");
-        assert!(error.contains("Provide source with the operation"), "{error}");
+        assert!(
+            error.contains("Provide source with the operation"),
+            "{error}"
+        );
         let error = validate_defaults_str(r#"{"output":"/tmp/b.ppm"}"#)
             .expect_err("the saved defaults carry an output");
-        assert!(error.contains("Provide output with the operation"), "{error}");
+        assert!(
+            error.contains("Provide output with the operation"),
+            "{error}"
+        );
         validate_defaults_str(r#"{"regions":[{"x":0.5,"y":0.5,"width":0.2,"height":0.2}]}"#)
             .expect("the saved defaults carry a region the engine can work with");
     }
@@ -4488,7 +4716,12 @@ mod tests {
         let mut picture = Vec::with_capacity(width * height * 4);
         for y in 0..height {
             for x in 0..width {
-                picture.extend_from_slice(&[((x * 16) % 256) as u8, ((y * 20) % 256) as u8, 100, 255]);
+                picture.extend_from_slice(&[
+                    ((x * 16) % 256) as u8,
+                    ((y * 20) % 256) as u8,
+                    100,
+                    255,
+                ]);
             }
         }
         let (out, report) = apply_frame(&picture, width, height, &settings, 0, 30.0, 2)
@@ -4576,13 +4809,18 @@ mod tests {
         }
 
         let expected_simd = disc_os_ffi::simd_kernels::privacy_vector_backend(true);
-        let (out_auto, rep_auto) = apply_frame(&picture, width, height, &auto_s, 0, 30.0, 2).unwrap();
-        let (out_simd, rep_simd) = apply_frame(&picture, width, height, &simd_s, 0, 30.0, 2).unwrap();
+        let (out_auto, rep_auto) =
+            apply_frame(&picture, width, height, &auto_s, 0, 30.0, 2).unwrap();
+        let (out_simd, rep_simd) =
+            apply_frame(&picture, width, height, &simd_s, 0, 30.0, 2).unwrap();
         let (out_cpu, rep_cpu) = apply_frame(&picture, width, height, &cpu_s, 0, 30.0, 2).unwrap();
         let (out_gpu, rep_gpu) = apply_frame(&picture, width, height, &gpu_s, 0, 30.0, 2).unwrap();
         let (out_npu, rep_npu) = apply_frame(&picture, width, height, &npu_s, 0, 30.0, 2).unwrap();
 
-        assert_eq!(out_simd, out_cpu, "SIMD and scalar outputs must match identically");
+        assert_eq!(
+            out_simd, out_cpu,
+            "SIMD and scalar outputs must match identically"
+        );
         assert_eq!(out_auto, out_cpu);
         assert_eq!(out_gpu, out_cpu);
         assert_eq!(rep_simd.backend, expected_simd);
@@ -4595,8 +4833,11 @@ mod tests {
 
         // Under CPU-only / masked GPU environments, requesting GPU or NPU falls
         // back truthfully to deterministic multicore CPU SIMD with a recorded reason.
-        if gpu_masked_by_env() {
-            assert!(rep_gpu.fallback_used, "masked GPU request must record fallback");
+        if accelerators_disabled_by_env() {
+            assert!(
+                rep_gpu.fallback_used,
+                "masked GPU request must record fallback"
+            );
             assert_eq!(rep_gpu.execution.requested, "gpu");
             assert_eq!(rep_gpu.execution.selected, expected_simd);
             let (from, reason) = rep_gpu
@@ -4607,7 +4848,10 @@ mod tests {
             assert_eq!(from, "gpu");
             assert!(!reason.is_empty());
 
-            assert!(rep_npu.fallback_used, "masked NPU request must record fallback");
+            assert!(
+                rep_npu.fallback_used,
+                "masked NPU request must record fallback"
+            );
             let (from_npu, reason_npu) = rep_npu
                 .execution
                 .fallback
@@ -4628,9 +4872,10 @@ mod tests {
                 a: 0x9012,
             })
             .collect();
-        let (o16_simd, r16_simd) =
-            apply_frame_samples_with_policy(&src16, width, height, &simd_s, 0, 30.0, 2, 16, &policy)
-                .unwrap();
+        let (o16_simd, r16_simd) = apply_frame_samples_with_policy(
+            &src16, width, height, &simd_s, 0, 30.0, 2, 16, &policy,
+        )
+        .unwrap();
         let (o16_cpu, r16_cpu) =
             apply_frame_samples_with_policy(&src16, width, height, &cpu_s, 0, 30.0, 2, 16, &policy)
                 .unwrap();
@@ -4639,7 +4884,13 @@ mod tests {
         assert_eq!(r16_cpu.backend, "cpu_scalar");
 
         let src_hdr: Vec<[f64; 3]> = (0..width * height)
-            .map(|i| [1.5 + (i % 17) as f64 * 0.25, 0.4 + (i % 11) as f64 * 0.1, 3.2])
+            .map(|i| {
+                [
+                    1.5 + (i % 17) as f64 * 0.25,
+                    0.4 + (i % 11) as f64 * 0.1,
+                    3.2,
+                ]
+            })
             .collect();
         let (oh_simd, rh_simd) =
             apply_frame_hdr_with_policy(&src_hdr, width, height, &simd_s, 0, 30.0, 2, &policy)
@@ -4690,10 +4941,8 @@ mod tests {
             0,
             false,
         );
-        let std_policy =
-            BudgetPolicy::new(crate::memory_budget::ResourceMode::Standard, cap);
-        let yolo_policy =
-            BudgetPolicy::new(crate::memory_budget::ResourceMode::Yolo, cap);
+        let std_policy = BudgetPolicy::new(crate::memory_budget::ResourceMode::Standard, cap);
+        let yolo_policy = BudgetPolicy::new(crate::memory_budget::ResourceMode::Yolo, cap);
         let host_cores = yolo_policy.runtime_limits().cpu_cores.max(1);
         assert_eq!(effective_workers(0, &yolo_policy), host_cores);
         assert_eq!(effective_workers(32, &std_policy), 32);
@@ -4746,10 +4995,9 @@ mod tests {
             r#"{"regions":[{"shape":"rectangle","x":0.5,"y":0.5,"width":0.5,"height":0.5,"effect":"blur","blur_radius":2.0}]}"#,
         )
         .expect("settings");
-        let (out, report) = apply_frame_hdr_with_policy(
-            &source, width, height, &settings, 0, 30.0, 2, &policy,
-        )
-        .expect("hdr blur");
+        let (out, report) =
+            apply_frame_hdr_with_policy(&source, width, height, &settings, 0, 30.0, 2, &policy)
+                .expect("hdr blur");
         assert_eq!(report.bit_depth, 32);
         assert_eq!(report.precision, "f64_hdr");
         assert!((out.data[0][0] - 12.5).abs() < 1e-9);
@@ -4765,8 +5013,8 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner());
             guard.status().resident_system
         };
-        let baseline = resident_system
-            .saturating_add(crate::memory_budget::shared_dispatch_host_bytes());
+        let baseline =
+            resident_system.saturating_add(crate::memory_budget::shared_dispatch_host_bytes());
         // Give 2 MiB of headroom (far above any tiny sibling test, smaller than 4 MiB
         // output or 1 MiB output + 1.5 MiB blur scratch).
         let headroom = 2 * 1024 * 1024u64;
@@ -4812,14 +5060,23 @@ mod tests {
     fn still_header_probe_reads_dimensions_without_decoding() {
         let ppm8 = b"P6\n32 24\n255\n";
         let h8 = probe_still_header(ppm8).expect("ppm8 header");
-        assert_eq!((h8.width, h8.height, h8.depth, h8.is_hdr), (32, 24, 8, false));
+        assert_eq!(
+            (h8.width, h8.height, h8.depth, h8.is_hdr),
+            (32, 24, 8, false)
+        );
 
         let ppm16 = b"P6\n40 30\n65535\n";
         let h16 = probe_still_header(ppm16).expect("ppm16 header");
-        assert_eq!((h16.width, h16.height, h16.depth, h16.is_hdr), (40, 30, 16, false));
+        assert_eq!(
+            (h16.width, h16.height, h16.depth, h16.is_hdr),
+            (40, 30, 16, false)
+        );
 
         let hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 12 +X 20\n";
         let hhdr = probe_still_header(hdr).expect("hdr header");
-        assert_eq!((hhdr.width, hhdr.height, hhdr.depth, hhdr.is_hdr), (20, 12, 32, true));
+        assert_eq!(
+            (hhdr.width, hhdr.height, hhdr.depth, hhdr.is_hdr),
+            (20, 12, 32, true)
+        );
     }
 }
