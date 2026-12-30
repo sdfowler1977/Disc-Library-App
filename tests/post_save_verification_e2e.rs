@@ -101,6 +101,15 @@ impl Drop for Scratch {
 /// Real H264 video with an optional AC3 commentary track and a chapter
 /// table — the material the verification engine measures.
 fn movie(path: &Path, chapters: usize, audio: bool, frames: usize) {
+    movie_with_audio_language(path, chapters, audio.then_some(*b"eng"), frames);
+}
+
+fn movie_with_audio_language(
+    path: &Path,
+    chapters: usize,
+    audio_language: Option<[u8; 3]>,
+    frames: usize,
+) {
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut config = H264EncoderConfig::new(64, 48, 30, 1500);
     config.use_cabac = false;
@@ -131,8 +140,8 @@ fn movie(path: &Path, chapters: usize, audio: bool, frames: usize) {
     }
     let durations = vec![1001u32; frames];
     writer.set_video_durations(&durations).expect("the durations are set");
-    if audio {
-        let track = writer.add_audio(AudioTrackSpec::ac3("Commentary", *b"eng", 48000, 2));
+    if let Some(lang) = audio_language {
+        let track = writer.add_audio(AudioTrackSpec::ac3("Commentary", lang, 48000, 2));
         writer.set_audio_frame_samples(track, 1536);
         let frame = ac3::build_silent_frame(48000, 2, 192).expect("the silent frame builds");
         for _ in 0..4 {
@@ -140,6 +149,33 @@ fn movie(path: &Path, chapters: usize, audio: bool, frames: usize) {
         }
     }
     writer.finish().expect("the fixture is finalized");
+}
+
+fn write_wav_fixture(path: &Path, sample_rate: u32, channels: u16, frames: usize) {
+    let block_align = channels * 2;
+    let data_bytes = (frames * usize::from(block_align)) as u32;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let riff_size = 36u32 + data_bytes;
+    let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&riff_size.to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    for frame in 0..frames {
+        let sample = ((frame as f64 * 0.05).sin() * 12_000.0).round() as i16;
+        for _ in 0..channels {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    fs::write(path, bytes).expect("the WAV fixture writes");
 }
 
 fn find_check(receipt: &Value, name: &str) -> Value {
@@ -784,4 +820,169 @@ fn uncapped_tolerances_samples_and_workers_run_across_settings_cli_and_rpc() {
     assert_eq!(rpc_receipt["settings"]["timing_tolerance_ms"], 400_000);
     assert_eq!(rpc_receipt["settings"]["quality_samples"], 2_048);
     assert_eq!(rpc_receipt["settings"]["workers"], 8_192);
+}
+
+/// Streaming audio conversions (WAV -> FLAC) invoke automatic post-save
+/// verification, probe both containers truthfully, and honor `auto_verify`.
+#[test]
+fn auto_verify_fires_after_streaming_wav_to_flac_conversion() {
+    let scratch = Scratch::new("streaming-wav-flac");
+    let source = scratch.0.join("tone.wav");
+    write_wav_fixture(&source, 48_000, 2, 9_600);
+    let source_before = fs::read(&source).expect("the WAV source reads");
+    let output = scratch.0.join("tone.flac");
+
+    let run = scratch.cli_raw(&[
+        "--convert",
+        source.to_str().expect("a path"),
+        output.to_str().expect("a path"),
+    ]);
+    assert!(
+        run.status.success(),
+        "streaming WAV-to-FLAC conversion failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(output.is_file(), "the FLAC output was saved");
+    let output_before = fs::read(&output).expect("the FLAC output reads");
+
+    let listing = scratch.verify(json!({"action": "list"}));
+    assert_eq!(
+        listing["count"], 1,
+        "streaming WAV-to-FLAC conversion must record an automatic verification: {listing}"
+    );
+    let summary = &listing["records"][0];
+    assert_eq!(summary["job"], "tone");
+    assert!(summary["output"]
+        .as_str()
+        .unwrap_or_default()
+        .ends_with("tone.flac"));
+    assert_ne!(
+        summary["status"], "error",
+        "WAV and FLAC must both probe cleanly: {summary}"
+    );
+
+    // Re-verifying the recorded entry with only audio-applicable checks enabled
+    // measures both WAV and FLAC durations and timing and passes cleanly.
+    let rechecked = scratch.verify(json!({
+        "action": "reverify",
+        "id": summary["id"],
+        "check_chapters": false,
+        "check_tracks": false,
+        "check_languages": false,
+        "check_quality": false,
+    }));
+    assert_eq!(rechecked["status"], "passed", "{rechecked}");
+    assert_eq!(rechecked["probe"]["source"]["readable"], true);
+    assert_eq!(rechecked["probe"]["source"]["container"], "wav");
+    assert_eq!(rechecked["probe"]["output"]["readable"], true);
+    assert_eq!(rechecked["probe"]["output"]["container"], "flac");
+    assert_eq!(find_check(&rechecked, "runtime")["status"], "passed");
+    assert_eq!(find_check(&rechecked, "timing")["status"], "passed");
+
+    // Disabling auto_verify suppresses automatic verification for streaming saves too.
+    scratch.settings_set("post_save_verification.auto_verify=false");
+    let second = scratch.0.join("tone_second.flac");
+    let second_run = scratch.cli_raw(&[
+        "--convert",
+        source.to_str().expect("a path"),
+        second.to_str().expect("a path"),
+    ]);
+    assert!(second_run.status.success());
+    assert!(second.is_file());
+    let listing_after = scratch.verify(json!({"action": "list"}));
+    assert_eq!(listing_after["count"], 1, "{listing_after}");
+
+    // Verification never mutates the source or saved audio.
+    assert_eq!(fs::read(&source).expect("source re-reads"), source_before);
+    assert_eq!(fs::read(&output).expect("output re-reads"), output_before);
+}
+
+/// Enabling only the language check against an output that dropped or changed
+/// the expected language must fail rather than returning a false pass.
+#[test]
+fn language_check_fails_when_expected_language_is_absent_or_wrong() {
+    let scratch = Scratch::new("language-isolation");
+    let data = scratch.0.clone();
+    let source = data.join("source_eng.mp4");
+    movie_with_audio_language(&source, 2, Some(*b"eng"), 8);
+    let no_audio = data.join("no_audio.mp4");
+    movie_with_audio_language(&no_audio, 2, None, 8);
+    let french = data.join("french.mp4");
+    movie_with_audio_language(&french, 2, Some(*b"fra"), 8);
+
+    let source_before = fs::read(&source).expect("source reads");
+    let no_audio_before = fs::read(&no_audio).expect("no-audio reads");
+
+    let missing_lang = scratch.verify(json!({
+        "action": "verify",
+        "source": source,
+        "output": no_audio,
+        "audio_languages": "eng",
+        "check_languages": true,
+        "check_tracks": false,
+        "check_chapters": false,
+    }));
+    assert_eq!(missing_lang["status"], "issues", "{missing_lang}");
+    assert_eq!(find_check(&missing_lang, "tracks")["status"], "disabled");
+    assert_eq!(find_check(&missing_lang, "chapters")["status"], "disabled");
+    let lang_check = find_check(&missing_lang, "languages");
+    assert_eq!(lang_check["status"], "failed", "{lang_check}");
+    assert!(
+        lang_check["issue"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("eng"),
+        "{lang_check}"
+    );
+    assert_eq!(
+        lang_check["detail"]["missing"],
+        json!([{"kind": "audio", "language": "eng"}]),
+        "{lang_check}"
+    );
+
+    let wrong_lang = scratch.verify(json!({
+        "action": "verify",
+        "source": source,
+        "output": french,
+        "audio_languages": "eng",
+        "check_languages": true,
+        "check_tracks": false,
+        "check_chapters": false,
+    }));
+    assert_eq!(wrong_lang["status"], "issues", "{wrong_lang}");
+    let wrong_check = find_check(&wrong_lang, "languages");
+    assert_eq!(wrong_check["status"], "failed", "{wrong_check}");
+    assert_eq!(
+        wrong_check["detail"]["missing"],
+        json!([{"kind": "audio", "language": "eng"}]),
+        "{wrong_check}"
+    );
+
+    // Served RPC enforces the same language check and keeps the catalog healthy.
+    let server = Serve::start(&data);
+    let rpc_res = server.call(
+        "post_save_verification",
+        json!({
+            "action": "verify",
+            "source": source,
+            "output": no_audio,
+            "audio_languages": "eng",
+            "check_languages": true,
+            "check_tracks": false,
+            "check_chapters": false,
+        }),
+    );
+    assert_eq!(rpc_res["isError"], Value::Bool(false), "{rpc_res}");
+    let rpc_receipt = &rpc_res["structuredContent"];
+    assert_eq!(rpc_receipt["status"], "issues", "{rpc_receipt}");
+    assert_eq!(find_check(rpc_receipt, "languages")["status"], "failed");
+    assert!(server.tools().as_array().unwrap().len() > 1);
+
+    // Scoped failure isolation: unrelated settings reads still succeed and media is untouched.
+    assert_eq!(
+        scratch.cli(&["--settings-get", "post_save_verification.auto_verify"])["value"],
+        true
+    );
+    assert_eq!(fs::read(&source).expect("source re-reads"), source_before);
+    assert_eq!(fs::read(&no_audio).expect("no-audio re-reads"), no_audio_before);
 }

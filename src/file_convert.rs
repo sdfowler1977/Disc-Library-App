@@ -665,18 +665,16 @@ fn convert_scheduled(
     })?;
     // Keep the published path in the review queue. The temporary conversion
     // directory no longer exists when the user requests another measurement.
-    if !streaming {
-        let job_name = if req.tags.title.trim().is_empty() {
-            req.source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("conversion")
-        } else {
-            req.tags.title.trim()
-        };
-        crate::post_save_verification::verify_after_save(
-            &req.output,
-            crate::post_save_verification::Reference::Media(&req.source),
-            job_name,
-        );
-    }
+    let job_name = if req.tags.title.trim().is_empty() {
+        req.source.file_stem().and_then(|stem| stem.to_str()).unwrap_or("conversion")
+    } else {
+        req.tags.title.trim()
+    };
+    crate::post_save_verification::verify_after_save(
+        &req.output,
+        crate::post_save_verification::Reference::Media(&req.source),
+        job_name,
+    );
     Ok((receipt, job.receipt()))
 }
 

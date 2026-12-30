@@ -541,9 +541,165 @@ fn probe_generic(path: &Path, kind: SourceKind) -> MediaProbe {
     probe
 }
 
+fn probe_wav(path: &Path) -> MediaProbe {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return MediaProbe::unreadable(format!("Cannot open WAV: {error}")),
+    };
+    let file_len = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => return MediaProbe::unreadable(format!("Cannot stat WAV: {error}")),
+    };
+    let mut header = [0u8; 12];
+    if file.read_exact(&mut header).is_err()
+        || &header[0..4] != b"RIFF"
+        || &header[8..12] != b"WAVE"
+    {
+        return MediaProbe::unreadable("Invalid RIFF WAVE header".into());
+    }
+    let mut format: Option<(u32, u16, u16, u16, u16)> = None;
+    loop {
+        let mut chunk = [0u8; 8];
+        if file.read_exact(&mut chunk).is_err() {
+            return MediaProbe::unreadable("WAV file has no data chunk".into());
+        }
+        let len = u32::from_le_bytes(chunk[4..].try_into().unwrap());
+        let start = match file.stream_position() {
+            Ok(pos) => pos,
+            Err(error) => return MediaProbe::unreadable(format!("Cannot seek WAV: {error}")),
+        };
+        match &chunk[..4] {
+            b"fmt " if len >= 16 => {
+                let mut fmt = [0u8; 26];
+                let n = (len as usize).min(fmt.len());
+                if file.read_exact(&mut fmt[..n]).is_err() {
+                    return MediaProbe::unreadable("Truncated WAV fmt chunk".into());
+                }
+                let word = |at: usize| u16::from_le_bytes([fmt[at], fmt[at + 1]]);
+                let tag = if word(0) == 0xfffe && n >= 26 {
+                    word(24)
+                } else {
+                    word(0)
+                };
+                let channels = word(2);
+                let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                let block_align = word(12);
+                let bits = word(14);
+                format = Some((rate, channels, bits, block_align, tag));
+            }
+            b"data" => {
+                let Some((rate, channels, bits, block_align, tag)) = format else {
+                    return MediaProbe::unreadable("WAV file has incomplete fmt chunk".into());
+                };
+                let frame_bytes = if block_align > 0 {
+                    u64::from(block_align)
+                } else {
+                    u64::from(channels).saturating_mul(u64::from(bits / 8))
+                };
+                if rate == 0 || channels == 0 || frame_bytes == 0 || u64::from(len) % frame_bytes != 0
+                {
+                    return MediaProbe::unreadable("Incomplete WAV format or sample frame".into());
+                }
+                if start.saturating_add(u64::from(len)) > file_len {
+                    return MediaProbe::unreadable("Truncated WAV sample data".into());
+                }
+                let frames = u64::from(len) / frame_bytes;
+                let duration_ms = (frames > 0)
+                    .then(|| (u128::from(frames) * 1000 / u128::from(rate)) as u64);
+                let codec = match (tag, bits) {
+                    (1, 8) => "pcm_u8",
+                    (1, 16) => "pcm_s16le",
+                    (1, 24) => "pcm_s24le",
+                    (1, 32) => "pcm_s32le",
+                    (3, 32) => "pcm_f32le",
+                    (3, 64) => "pcm_f64le",
+                    _ => "pcm",
+                };
+                return MediaProbe {
+                    container: "wav".into(),
+                    readable: true,
+                    note: None,
+                    duration_ms,
+                    video_frames: None,
+                    chapters: Vec::new(),
+                    streams: vec![StreamInfo {
+                        kind: "audio",
+                        language: None,
+                        codec: codec.into(),
+                        duration_ms,
+                        start_ms: Some(0),
+                    }],
+                };
+            }
+            _ => {}
+        }
+        let next = start
+            .saturating_add(u64::from(len))
+            .saturating_add(u64::from(len & 1));
+        if next > file_len || file.seek(SeekFrom::Start(next)).is_err() {
+            return MediaProbe::unreadable("Truncated WAV chunk".into());
+        }
+    }
+}
+
+fn probe_flac(path: &Path) -> MediaProbe {
+    use std::io::{BufReader, Read};
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return MediaProbe::unreadable(format!("Cannot open FLAC: {error}")),
+    };
+    let mut reader = BufReader::new(file);
+    let header = match disc_library::audio_codecs::flac::read_flac_header(&mut reader) {
+        Ok(header) => header,
+        Err(error) => return MediaProbe::unreadable(error),
+    };
+    if header.info.total_samples > 0 {
+        let mut sync = [0u8; 2];
+        if reader.read_exact(&mut sync).is_err()
+            || sync[0] != 0xFF
+            || (sync[1] & 0xFC) != 0xF8
+        {
+            return MediaProbe::unreadable(
+                "Truncated or invalid FLAC audio frame data after metadata".into(),
+            );
+        }
+    }
+    let duration_ms = (header.info.total_samples > 0 && header.info.sample_rate > 0).then(|| {
+        (u128::from(header.info.total_samples) * 1000 / u128::from(header.info.sample_rate)) as u64
+    });
+    MediaProbe {
+        container: "flac".into(),
+        readable: true,
+        note: None,
+        duration_ms,
+        video_frames: None,
+        chapters: Vec::new(),
+        streams: vec![StreamInfo {
+            kind: "audio",
+            language: language_of(&header.language),
+            codec: "flac".into(),
+            duration_ms,
+            start_ms: Some(0),
+        }],
+    }
+}
+
 fn probe_media(path: &Path) -> MediaProbe {
+    use std::io::Read;
     if !path.is_file() {
         return MediaProbe::unreadable(format!("{} is not a file", path.display()));
+    }
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let mut head = [0u8; 12];
+        if let Ok(n) = file.read(&mut head) {
+            if n >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+                return probe_wav(path);
+            }
+            if n >= 4 && &head[0..4] == b"fLaC" {
+                return probe_flac(path);
+            }
+        }
     }
     let kind = match disc_library::media_pipeline::source::detect(path) {
         Ok(kind) => kind,
@@ -937,9 +1093,14 @@ fn check_languages(request: &Map<String, Value>, src: &MediaProbe, out: &MediaPr
         return disabled_outcome("languages");
     }
     let mut expected: Vec<String> = Vec::new();
+    let mut expected_by_kind: Vec<(&'static str, String)> = Vec::new();
     let mut unresolvable: Vec<String> = Vec::new();
     for (key, kind) in [("audio_languages", "audio"), ("subtitle_languages", "subtitle")] {
-        if let Some(text) = request.get(key).and_then(Value::as_str) {
+        if let Some(text) = request
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+        {
             for token in text
                 .split([',', ';', '|', '\n'])
                 .map(str::trim)
@@ -949,14 +1110,32 @@ fn check_languages(request: &Map<String, Value>, src: &MediaProbe, out: &MediaPr
                 let normalized = String::from_utf8_lossy(&code).into_owned();
                 if normalized == "und" {
                     unresolvable.push(token.to_owned());
-                } else if !expected.contains(&normalized) {
-                    expected.push(normalized);
+                } else {
+                    if !expected.contains(&normalized) {
+                        expected.push(normalized.clone());
+                    }
+                    if !expected_by_kind
+                        .iter()
+                        .any(|(existing_kind, existing_lang)| {
+                            *existing_kind == kind && existing_lang == &normalized
+                        })
+                    {
+                        expected_by_kind.push((kind, normalized));
+                    }
                 }
             }
         } else {
             for language in src.languages_of(kind) {
                 if !expected.contains(&language) {
-                    expected.push(language);
+                    expected.push(language.clone());
+                }
+                if !expected_by_kind
+                    .iter()
+                    .any(|(existing_kind, existing_lang)| {
+                        *existing_kind == kind && existing_lang == &language
+                    })
+                {
+                    expected_by_kind.push((kind, language));
                 }
             }
         }
@@ -974,6 +1153,7 @@ fn check_languages(request: &Map<String, Value>, src: &MediaProbe, out: &MediaPr
         })
         .collect();
     let mut issues: Vec<String> = Vec::new();
+    let mut missing: Vec<Value> = Vec::new();
     for token in &unresolvable {
         issues.push(format!("language tag \"{token}\" could not be identified"));
     }
@@ -985,6 +1165,15 @@ fn check_languages(request: &Map<String, Value>, src: &MediaProbe, out: &MediaPr
                     stream.kind
                 ));
             }
+        }
+    }
+    for (kind, language) in &expected_by_kind {
+        let measured = out.languages_of(kind);
+        if !measured.iter().any(|found| found == language) {
+            missing.push(json!({"kind": kind, "language": language}));
+            issues.push(format!(
+                "expected {kind} language \"{language}\" is missing from the output"
+            ));
         }
     }
     if expected.is_empty() && unresolvable.is_empty() {
@@ -1019,10 +1208,10 @@ fn check_languages(request: &Map<String, Value>, src: &MediaProbe, out: &MediaPr
         Value::Null,
         Some(issues.join("; ")),
         Some(
-            "set the track languages on the output (output.audio_track_languages or the source track names) so every track carries an identified language"
+            "include the expected audio and subtitle tracks and set their track languages on the output (output.audio_track_languages or the source track names) so every expected language is present and identified"
                 .into(),
         ),
-        json!({"unresolvable": unresolvable}),
+        json!({"unresolvable": unresolvable, "missing": missing}),
     )
 }
 
@@ -1749,6 +1938,10 @@ mod tests {
     }
 
     fn fixture(path: &Path, chapters: usize, audio: bool) {
+        fixture_with_audio_language(path, chapters, audio.then_some(*b"eng"));
+    }
+
+    fn fixture_with_audio_language(path: &Path, chapters: usize, audio_language: Option<[u8; 3]>) {
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let mut config = H264EncoderConfig::new(64, 48, 30, 1500);
         config.use_cabac = false;
@@ -1776,8 +1969,8 @@ mod tests {
                 .expect("the video sample is written");
         }
         writer.set_video_durations(&[1001; 8]).expect("the durations are set");
-        if audio {
-            let track = writer.add_audio(AudioTrackSpec::ac3("Mix", *b"eng", 48000, 2));
+        if let Some(lang) = audio_language {
+            let track = writer.add_audio(AudioTrackSpec::ac3("Mix", lang, 48000, 2));
             let frame = disc_library::media_pipeline::ac3::build_silent_frame(48000, 2, 192)
                 .expect("the silent frame builds");
             writer.set_audio_frame_samples(track, 1536);
@@ -1786,6 +1979,33 @@ mod tests {
             }
         }
         writer.finish().expect("the fixture is finalized");
+    }
+
+    fn write_pcm16_wav(path: &Path, sample_rate: u32, channels: u16, frames: usize) {
+        let block_align = channels * 2;
+        let data_bytes = (frames * usize::from(block_align)) as u32;
+        let byte_rate = sample_rate * u32::from(block_align);
+        let riff_size = 36u32 + data_bytes;
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for frame in 0..frames {
+            let sample = ((frame as f64 * 0.05).sin() * 12_000.0).round() as i16;
+            for _ in 0..channels {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        std::fs::write(path, bytes).expect("the WAV fixture writes");
     }
 
     fn verify_request(source: &Path, output: &Path, queue: &Path) -> Value {
@@ -2173,5 +2393,175 @@ mod tests {
         assert_eq!(record["settings"]["timing_tolerance_ms"], json!(300_000));
         assert_eq!(record["settings"]["quality_samples"], json!(1_000));
         assert_eq!(record["settings"]["workers"], json!(4_096));
+    }
+
+    #[test]
+    fn probe_reads_wav_and_flac_and_rejects_truncated_audio() {
+        let dir = scratch("wav-flac-probe");
+        let wav = dir.join("source.wav");
+        write_pcm16_wav(&wav, 48_000, 2, 9_600);
+        let wav_probe = probe_media(&wav);
+        assert!(wav_probe.readable, "{:?}", wav_probe.note);
+        assert_eq!(wav_probe.container, "wav");
+        assert_eq!(wav_probe.duration_ms, Some(200));
+        assert_eq!(wav_probe.streams_of("audio").len(), 1);
+        assert_eq!(wav_probe.streams_of("audio")[0].codec, "pcm_s16le");
+
+        let mut track = disc_library::audio_codecs::PcmTrack::new(
+            48_000,
+            2,
+            vec![0.125; 9_600 * 2],
+        );
+        track.language = *b"eng";
+        let flac_bytes = disc_library::audio_codecs::flac::encode_flac(&track)
+            .expect("the FLAC fixture encodes");
+        let flac = dir.join("output.flac");
+        std::fs::write(&flac, &flac_bytes).expect("the FLAC fixture writes");
+        let flac_probe = probe_media(&flac);
+        assert!(flac_probe.readable, "{:?}", flac_probe.note);
+        assert_eq!(flac_probe.container, "flac");
+        assert_eq!(flac_probe.duration_ms, Some(200));
+        assert_eq!(flac_probe.streams_of("audio").len(), 1);
+        assert_eq!(flac_probe.streams_of("audio")[0].language.as_deref(), Some("eng"));
+
+        let queue = dir.join("queue");
+        let record = operation(&json!({
+            "action": "verify",
+            "source": wav,
+            "output": flac,
+            "queue_dir": queue,
+            "audio_languages": "eng",
+            "check_chapters": false,
+            "check_quality": false,
+        }))
+        .expect("WAV-to-FLAC verification runs");
+        assert_eq!(record["status"], "passed", "{record}");
+
+        let trunc_wav = dir.join("truncated.wav");
+        let wav_raw = std::fs::read(&wav).unwrap();
+        std::fs::write(&trunc_wav, &wav_raw[..wav_raw.len() / 2]).unwrap();
+        assert!(!probe_media(&trunc_wav).readable);
+
+        let trunc_flac = dir.join("truncated.flac");
+        std::fs::write(&trunc_flac, &flac_bytes[..42]).unwrap();
+        assert!(!probe_media(&trunc_flac).readable);
+    }
+
+    #[test]
+    fn language_check_fails_when_expected_language_is_missing_or_mismatched() {
+        let dir = scratch("language-check");
+        let queue = dir.join("queue");
+        let source = dir.join("source_eng.mp4");
+        fixture_with_audio_language(&source, 1, Some(*b"eng"));
+
+        // Output has no audio stream at all: isolated language check must fail.
+        let no_audio = dir.join("no_audio.mp4");
+        fixture_with_audio_language(&no_audio, 1, None);
+        let record = operation(&json!({
+            "action": "verify",
+            "source": source,
+            "output": no_audio,
+            "queue_dir": queue,
+            "audio_languages": "eng",
+            "check_languages": true,
+            "check_tracks": false,
+            "check_chapters": false,
+            "check_quality": false,
+        }))
+        .expect("isolated language check runs");
+        assert_eq!(record["status"], "issues", "{record}");
+        let languages = record["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "languages")
+            .expect("the languages check runs");
+        assert_eq!(languages["status"], "failed", "{languages}");
+        assert!(
+            languages["issue"].as_str().unwrap_or_default().contains("eng"),
+            "{languages}"
+        );
+        assert_eq!(
+            languages["detail"]["missing"],
+            json!([{"kind": "audio", "language": "eng"}]),
+            "{languages}"
+        );
+
+        // Output carries French audio when English was expected: must fail.
+        let french = dir.join("french_audio.mp4");
+        fixture_with_audio_language(&french, 1, Some(*b"fra"));
+        let mismatch = operation(&json!({
+            "action": "verify",
+            "source": source,
+            "output": french,
+            "queue_dir": queue,
+            "audio_languages": "eng",
+            "check_languages": true,
+            "check_tracks": false,
+            "check_chapters": false,
+            "check_quality": false,
+        }))
+        .expect("mismatched language check runs");
+        assert_eq!(mismatch["status"], "issues", "{mismatch}");
+        let languages = mismatch["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "languages")
+            .expect("the languages check runs");
+        assert_eq!(languages["status"], "failed", "{languages}");
+        assert_eq!(
+            languages["detail"]["missing"],
+            json!([{"kind": "audio", "language": "eng"}]),
+            "{languages}"
+        );
+
+        // Output carries untagged audio when English was expected: must fail.
+        let untagged = dir.join("untagged_audio.mp4");
+        fixture_with_audio_language(&untagged, 1, Some(*b"und"));
+        let untagged_rec = operation(&json!({
+            "action": "verify",
+            "source": source,
+            "output": untagged,
+            "queue_dir": queue,
+            "audio_languages": "eng",
+            "check_languages": true,
+            "check_tracks": false,
+            "check_chapters": false,
+            "check_quality": false,
+        }))
+        .expect("untagged language check runs");
+        assert_eq!(untagged_rec["status"], "issues", "{untagged_rec}");
+        let languages = untagged_rec["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "languages")
+            .expect("the languages check runs");
+        assert_eq!(languages["status"], "failed", "{languages}");
+
+        // Output carries matching English audio: isolated language check passes.
+        let matching = dir.join("matching_eng.mp4");
+        fixture_with_audio_language(&matching, 1, Some(*b"eng"));
+        let ok = operation(&json!({
+            "action": "verify",
+            "source": source,
+            "output": matching,
+            "queue_dir": queue,
+            "audio_languages": "eng",
+            "check_languages": true,
+            "check_tracks": false,
+            "check_chapters": false,
+            "check_quality": false,
+        }))
+        .expect("matching language check runs");
+        assert_eq!(ok["status"], "passed", "{ok}");
+        let languages = ok["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "languages")
+            .expect("the languages check runs");
+        assert_eq!(languages["status"], "passed", "{languages}");
     }
 }
