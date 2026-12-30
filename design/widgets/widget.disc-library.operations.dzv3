@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b2041de5a3ac0151ca87942007999139302955acc87a1d7d3f362b43e5fa9826",
+  "content_digest": "sha256:3abd206bda55c50347454f7980f213ddf95ad18f040202f4bc942b6d45da76f5",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -27,6 +27,28 @@
         "final_hold_ms:uint",
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
+    "combing_detection": {
+      "label": "Combing detection",
+      "actions": ["analyze", "preview"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "sensitivity:float",
+        "min_duration_ms:uint",
+        "artifacts:choice:both|combing|blended_fields",
+        "region_x:uint",
+        "region_y:uint",
+        "region_width:uint",
+        "region_height:uint",
+        "motion_threshold:float",
+        "min_pixels:uint",
+        "tracking_radius:uint",
+        "outline_width:uint",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "rolling_shutter": {
