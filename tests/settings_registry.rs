@@ -4,6 +4,7 @@
 pub use disc_library::audio_ducking;
 pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
+pub use disc_library::intro_credits_markers;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::frame_interpolation;
@@ -2777,6 +2778,34 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
     assert_eq!(restored.get_float("watch_state.threshold_percent").unwrap(), 81.25);
     assert!(!restored.get_bool("watch_state.auto_resume").unwrap());
     assert_eq!(restored.get_int("watch_state.checkpoint_ms").unwrap(), 0);
+}
+
+#[test]
+fn intro_credits_markers_workers_has_no_256_cap() {
+    let mut registry = SettingsRegistry::new();
+    let descriptor = registry
+        .descriptor("intro_credits_markers.workers")
+        .expect("intro_credits_markers.workers is registered");
+    assert_eq!(descriptor.rule, Rule::NonNegative);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Explicit worker counts above 256 are accepted without clamping so YOLO
+    // and high-core runs are never artificially capped.
+    registry
+        .set_user("intro_credits_markers.workers", SettingValue::Int(512))
+        .expect("workers above 256 must be accepted");
+    assert_eq!(
+        registry.get_int("intro_credits_markers.workers").unwrap(),
+        512
+    );
+
+    // Negative worker counts remain refused.
+    assert!(
+        registry
+            .set_user("intro_credits_markers.workers", SettingValue::Int(-1))
+            .is_err(),
+        "negative worker counts must be refused"
+    );
 }
 
 #[test]
