@@ -72,7 +72,8 @@ fn publish(path: &Path, replace: bool, result: &Value, cancel: &AtomicBool) -> R
     if replace {
         fs::rename(&guard.0, path).map_err(|e| format!("Replace report: {e}"))
     } else {
-        disc_os_ffi::fs::publish_no_replace(&guard.0, path)
+        disc_os_ffi::fs::atomic_move_no_replace(&guard.0, path)
+            .map_err(|e| format!("Publish report: {e}"))
     }
 }
 
@@ -151,4 +152,30 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool, frames: &AtomicUsize) ->
         publish(path, overwrite, &result, cancel)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_loss_publication_rechecks_collisions_and_cancellation_after_staging() {
+        let dir = std::env::temp_dir().join(format!("report-stage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("shots.json");
+        let cancel = AtomicBool::new(false);
+        let report = json!({"frames": 1});
+        publish(&path, false, &report, &cancel).unwrap();
+        let original = fs::read(&path).unwrap();
+        let newer = json!({"frames": 2});
+        assert!(publish(&path, false, &newer, &cancel).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        cancel.store(true, Ordering::Release);
+        assert!(publish(&path, true, &newer, &cancel)
+            .unwrap_err()
+            .contains("cancelled"));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

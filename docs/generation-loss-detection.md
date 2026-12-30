@@ -31,12 +31,28 @@ The served tool `generation_loss_detection` accepts the same object directly or 
 
 Frame and tick intervals include their start and exclude their end. The array `affected_shots` holds zero-based indexes into `shots`. The panel numbers shots from one. Divide a tick by `timescale` to obtain seconds from the first video presentation. ISO media tracks use their composition timestamps, Matroska uses block timestamps in milliseconds, and elementary or disc MPEG-2 uses the sequence rate with field repeats. Decoding may begin earlier for references. Measurements only cover the selected range.
 
-The scanner accepts AVC, HEVC and AV1 in MP4, MOV and Matroska, and MPEG-2 elementary, program and transport streams. Decoder support depends on the stream profile. Analysis of indexed movies requires a displayed picture per sample. Use the reported `quantizer_unit` when comparing shots. AVC counts coded macroblock QPs, HEVC counts minimum coding block QPs, AV1 reports the displayed frame header base index, and MPEG-2 reports slice quantizer scales. A missing distribution has a null mean. Quantizer numbers from different codecs have different meanings.
+The scanner accepts AVC, HEVC and AV1 in MP4, MOV and Matroska, and MPEG-2 elementary, program and transport streams. Decoder support depends on the stream profile. Analysis of indexed movies requires a displayed picture per sample. Use the reported `quantizer_unit` when comparing shots. AVC counts coded macroblock QPs, HEVC counts minimum coding block QPs, AV1 reports the displayed frame header base index, and MPEG-2 counts coded macroblock quantizer scales, including scale changes within a slice. A missing distribution has a null mean. Quantizer numbers from different codecs have different meanings.
 
 - **Prediction** records current keyframes and intervals and measures recurring peaks between them. The detector compares like picture types within a GOP, using coded sizes, decoded change and available skip, prediction, residual and motion data. A regular current keyframe interval alone provides no evidence of an earlier pass.
-- **Quantization** includes the observed histogram and its mean and standard deviation. For AVC the scanner groups absolute luma AC levels by QP, prediction mode and transform size before inverse quantization. It looks for repeated peaks above the local background and counting noise. A second check measures directional AC terms in decoded 8×8 blocks. The reported periods describe histogram spacing or frame spacing, according to their section.
+- **Quantization** includes the observed histogram and its mean and standard deviation. For AVC and MPEG-2 the scanner groups absolute luma AC levels by QP, prediction mode and transform size before inverse quantization. It looks for repeated peaks above the local background and counting noise. A second check measures directional AC terms in decoded 8×8 blocks. The reported periods describe histogram spacing or frame spacing, according to their section.
 - **Damage** measures excess discontinuity across 4, 8 and 16 pixel grids relative to interior differences and oscillations near strong edges. Values are expressed in 8-bit-equivalent luma levels. Higher-depth pictures retain their native samples through measurement. Severity ranges from 0 to 100. A shot can have visible damage without evidence of a second encode.
 - **Advice** always preserves an original stream copy. Filter percentages are starting points for a separate restoration preview. Compare edges and fine texture with the original before rendering. Recompression cannot recover discarded detail.
+
+## How the scores work
+
+Each shot starts at the selected range boundary, a change in geometry or sample depth, or a cut. The cut measure is 100 times the geometric mean of the normalized luma histogram distance and mean absolute pixel change. This suppresses cuts caused by small brightness shifts across histogram bins.
+
+For a shot, let `E` be the largest of the three mean grid excesses, `T` the mean interior gradient and `R` the mean edge ripple. Blocking is `B = E / (E + 2 + T/2)` and ringing is `G = R / (R + 2)`. Severity is `100 × (1 − (1 − B)(1 − G))`. When a shot needs attention, the suggested filter percentages are the rounded values of `100B` and `100G`.
+
+The coefficient test considers the first 63 nonzero magnitudes. It requires at least two regularly spaced peaks that exceed neighboring bins by more than the estimated counting noise. The prediction test looks for recurrent peaks in coded size accompanied by increased coding activity or decoded change. A shot needs at least one of these signals to receive a nonzero double compression score. The decoded AC histogram and measured damage can strengthen that score. In HEVC and AV1, which expose quantizers and decoded pixels without coded AC histograms here, the prediction test supplies this signal.
+
+| Sensitivity | Minimum double compression score | Minimum severity |
+| --- | ---: | ---: |
+| 0 | 85 | 65 |
+| 50 | 50 | 37.5 |
+| 100 | 15 | 10 |
+
+The thresholds vary linearly between these values. Either threshold marks the shot as affected. Only the first marks suspected double compression.
 
 These are no-reference indicators. The double compression score is a heuristic index. It cannot establish the exact number of generations or certify edit history. Similar quantizers, aligned GOPs, frequent cuts, resizing and short samples can hide evidence. Repeated motion, graphics with a regular grid, textured edges and animation can imitate it. Check the measurements and neighboring shots before acting.
 

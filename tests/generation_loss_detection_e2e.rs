@@ -1,5 +1,7 @@
 //! The application itself is the only executable used by these tests.
 //! All movies are encoded, muxed and independently read back in process.
+#[path = "support/generation_movie.rs"]
+mod generation_movie;
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
 
@@ -200,6 +202,42 @@ fn presentation_range_and_affected_shots_preserve_playable_picture_sound_and_tag
 }
 
 #[test]
+fn matched_transcode_is_distinct_from_coarse_single_pass_in_cli_and_served_report() {
+    use movie_rpc::*;
+    let files = Files::new();
+    let source = files.0.join("motion.mp4");
+    let mut request = json!({"source":source,"workers":2});
+    let scan = |x: &Value| files.ok(&[FLAG, "analyze", &x.to_string()]);
+    generation_movie::encode(&source, None, 30);
+    let coarse = scan(&request);
+    assert_eq!(coarse["suspected_double_compression"], false);
+    assert_eq!(coarse["shots"][0]["quantization"]["mean"], 30.0);
+    // Changing sensitivity moves the decision boundary, leaving the
+    // measurements on this very same single-pass file unchanged.
+    request["sensitivity"] = json!(0);
+    let strict = scan(&request);
+    request["sensitivity"] = json!(100);
+    let sensitive = scan(&request);
+    assert_eq!(strict["maximum_severity"], sensitive["maximum_severity"]);
+    assert_eq!(strict["affected_shots"], json!([]));
+    assert_eq!(sensitive["affected_shots"], json!([0]));
+    fs::remove_file(&source).unwrap();
+    request["sensitivity"] = json!(50);
+    generation_movie::encode(&source, Some(30), 18);
+    let twice = scan(&request);
+    assert_eq!(twice["double_compression_shots"], 1);
+    assert_eq!(twice["affected_shots"], json!([0]));
+    let shot = &twice["shots"][0];
+    assert_eq!(shot["suspected_double_compression"], true);
+    assert_eq!(shot["quantization"]["mean"], 18.0);
+    assert_eq!(shot["quantization"]["coded_period"], 4);
+    assert_eq!(shot["recommendation"]["preserve_original"], "stream_copy");
+    enable_mcp_settings(&files.0);
+    let (_child, port, key) = start_serve(&files.0);
+    assert_eq!(tool_call(port, &key, OP, request), twice);
+}
+
+#[test]
 fn live_rpc_discards_a_bad_source_and_keeps_this_operation_and_unrelated_tools_available() {
     use movie_rpc::*;
     let files = Files::new();
@@ -233,7 +271,7 @@ fn live_rpc_discards_a_bad_source_and_keeps_this_operation_and_unrelated_tools_a
     let request = json!({"source":source,"workers":2,"action":"analyze"});
     let normal = tool_call(port, &key, OP, request.clone());
     assert_eq!(normal["frames"], 26);
-    assert_eq!(normal["quantizer_unit"], "slice_quantizer_scale");
+    assert_eq!(normal["quantizer_unit"], "macroblock_quantizer_scale");
     assert_eq!(normal["suspected_double_compression"], false);
     assert_eq!(normal["shots"][0]["quantization"]["mean"], 16.0);
     assert_eq!(normal["shots"][0]["gop"]["intervals"][0], 12);
@@ -382,6 +420,47 @@ fn matroska_remux_preserves_measurements() {
 }
 
 #[test]
+fn analysis_clock_distinguishes_repeated_frames_and_pulldown_fields() {
+    let files = Files::new();
+    for telecined in [true, false] {
+        let source = files.0.join("repeat.m2v");
+        let mut data = mpeg2::generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 96,
+            height: 64,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 4,
+            telecined,
+            letterboxed: false,
+            luma_level: 95,
+        });
+        if !telecined {
+            // In a progressive sequence repeat_first_field calls for whole
+            // repeats. top_field_first selects three displays instead of two.
+            let headers: Vec<_> = data
+                .windows(5)
+                .enumerate()
+                .filter(|(_, w)| w[..4] == [0, 0, 1, 0xb5] && w[4] >> 4 == 8)
+                .map(|(index, _)| index + 7)
+                .collect();
+            assert_eq!(headers.len(), 4);
+            data[headers[0]] |= 0x82;
+            data[headers[1]] |= 0x02;
+        }
+        assert_eq!(mpeg2::decode_mpeg2(&data).unwrap().len(), 4);
+        fs::write(&source, data).unwrap();
+        let result = files.ok(&[
+            FLAG,
+            &json!({"source":source,"frame_start":1,"workers":2}).to_string(),
+        ]);
+        assert_eq!(result["timescale"], 60000);
+        assert_eq!(result["frames"], 3);
+        let shot = &result["shots"][0];
+        assert_eq!(shot["start_tick"], if telecined { 2002 } else { 6006 });
+        assert_eq!(shot["end_tick"], if telecined { 10010 } else { 14014 });
+    }
+}
+
+#[test]
 fn ten_bit_movies_retain_native_samples_and_codec_quantizer_units() {
     use disc_library::media_pipeline::{
         av1_cpu::Av1SoftwareEncoder, hevc::HevcPrecisionIntraEncoder,
@@ -421,6 +500,9 @@ fn ten_bit_movies_retain_native_samples_and_codec_quantizer_units() {
         assert_eq!(result["frames"], 3);
         let s = &result["shots"][0];
         assert_eq!(s["bit_depth"], 10);
+        assert_eq!(s["gop"]["keyframes"], json!([0, 1, 2]));
+        assert_eq!(s["gop"]["b_frames"], 0);
+        assert!(s["quantization"]["mean"].is_number());
         if codec == "AV1" {
             assert_eq!(result["quantizer_unit"], "displayed_base_qindex");
             assert_eq!(s["quantization"]["mean"], 48.0);

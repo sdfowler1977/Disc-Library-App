@@ -3614,10 +3614,24 @@ pub struct HvccStreamDecoder {
     len_size: usize,
 }
 
+pub(crate) struct HevcCoding<'a> {
+    pub quantizers: &'a [i8],
+    pub skips: &'a [bool],
+    pub intra: bool,
+    pub bidirectional: bool,
+}
+
 impl HvccStreamDecoder {
     /// Quantizers for the last submitted access unit, before DPB reordering.
-    pub fn coding_units(&self) -> Option<(&[i8], &[bool])> {
-        self.dec.active.as_ref().map(|p| (p.cb_qp_y.as_slice(), p.cb_skip.as_slice()))
+    pub(crate) fn coding_units(&self) -> Option<HevcCoding<'_>> {
+        let p = self.dec.active.as_ref()?;
+        let kind = self.dec.prev_indep_hdr.as_ref()?.slice_type;
+        Some(HevcCoding {
+            quantizers: &p.cb_qp_y,
+            skips: &p.cb_skip,
+            intra: kind == SLICE_I,
+            bidirectional: kind == SLICE_B,
+        })
     }
 
     pub fn from_hvcc(configuration: &[u8]) -> R<Self> {

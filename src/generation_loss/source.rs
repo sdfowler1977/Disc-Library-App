@@ -263,6 +263,7 @@ fn indexed(
                     .decode_obu_sample(&samples)?
                     .ok_or("AV1 sample has no displayed picture")?;
                 if include {
+                    coding.key |= d.displayed_keyframe;
                     if let Some(q) = d.displayed_qindex {
                         coding.quantizers.insert(i16::from(q), 1);
                     }
@@ -272,9 +273,11 @@ fn indexed(
             Decoder::Hevc(d) => {
                 let mut output = d.push_signal(&samples)?;
                 if include {
-                    if let Some((qps, skips)) = d.coding_units() {
-                        coding.stats.blocks = qps.len() as u64;
-                        for (&q, &skip) in qps.iter().zip(skips) {
+                    if let Some(units) = d.coding_units() {
+                        coding.key |= units.intra;
+                        coding.stats.bidirectional = units.bidirectional;
+                        coding.stats.blocks = units.quantizers.len() as u64;
+                        for (&q, &skip) in units.quantizers.iter().zip(units.skips) {
                             coding.stats.skipped += u64::from(skip);
                             if !skip {
                                 *coding.quantizers.entry(i16::from(q)).or_default() += 1;
@@ -330,10 +333,10 @@ fn mpeg(
     mut feed: impl FnMut(&mut Mpeg2Reader, &mut BudgetLease, bool) -> Result<bool>,
 ) -> Result<()> {
     a.report.codec = "MPEG-2";
-    a.report.quantizer_unit = "slice_quantizer_scale";
+    a.report.quantizer_unit = "macroblock_quantizer_scale";
     a.report.clock = "sequence_rate";
     let yolo = a.report.yolo;
-    let mut input = Mpeg2Reader::with_coding_stats();
+    let mut input = Mpeg2Reader::with_coding_stats(a.options.workers);
     let mut workspace = BudgetLease::empty();
     let mut eof = false;
     let mut index = 0;
@@ -362,7 +365,7 @@ fn mpeg(
                 return Err("Inconsistent MPEG-2 sequence clock".into());
             }
             a.report.timescale = num * 2;
-            let fields = if f.repeat_first_field { 3 } else { 2 };
+            let fields = u64::from(stats.display_fields);
             let end = tick
                 .checked_add(u64::from(den) * fields)
                 .ok_or("MPEG-2 timestamp overflow")?;
@@ -373,6 +376,13 @@ fn mpeg(
                     ..Coding::default()
                 };
                 coding.stats.bidirectional = f.coding_type == 3;
+                coding.stats.intra = stats.intra;
+                coding.stats.skipped = stats.skipped;
+                coding.stats.blocks = stats.skipped + stats.scales.values().sum::<u64>();
+                coding.stats.residual_blocks = stats.residual;
+                for ((scale, intra), hist) in stats.ac {
+                    coding.stats.ac.insert((scale, true, intra), hist);
+                }
                 coding.quantizers = stats
                     .scales
                     .into_iter()
