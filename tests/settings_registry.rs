@@ -1397,6 +1397,25 @@ fn music_video_rip_settings_match_effective_defaults() {
 }
 
 #[test]
+fn audio_bass_enhancement_preferences_retain_numeric_controls_and_worker_selection() {
+    let key = "audio_bass_enhancement";
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    for field in ["gain_db", "cutoff_hz", "original_bass", "harmonics", "output_db"] {
+        assert!(defaults[field].is_number(), "{field}");
+    }
+    assert_eq!(defaults["protect_peaks"], true);
+    assert_eq!(defaults["workers"], 0);
+    assert_eq!(defaults["resource_mode"], "auto");
+    for field in ["source", "output", "track", "overwrite", "hardware", "action"] {
+        assert!(defaults.get(field).is_none(), "{field}");
+    }
+    let text = r#"{"gain_db":-3.75,"workers":311,"resource_mode":"yolo"}"#;
+    registry.set_user(key, SettingValue::Text(text.into())).unwrap();
+    assert_eq!(registry.get_text(key).unwrap(), text);
+}
+
+#[test]
 fn desktop_audio_loopback_ships_a_valid_saved_default() {
     let (_, _, default) = settings_registry::OPERATIONS
         .iter()

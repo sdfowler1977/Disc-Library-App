@@ -10904,7 +10904,8 @@ fn operation_result_lines(
                 resp["original_bass"].as_f64().unwrap_or_default() * 100.0,
                 resp["harmonics"].as_f64().unwrap_or_default() * 100.0, resp["output_db"]));
             for track in resp["tracks"].as_array().into_iter().flatten() {
-                lines.push(format!("Track {}   ·   {} channels   ·   {} Hz   ·   {} frames",
+                let channel_label = if track["channels"] == 1 { "channel" } else { "channels" };
+                lines.push(format!("Track {}   ·   {} {channel_label}   ·   {} Hz   ·   {} frames",
                     track["track"], track["channels"], track["sample_rate"], track["frames"]));
                 lines.push(format!("Peak {:.4} → {:.4}   ·   Bass change {:.1}%",
                     track["input_peak"].as_f64().unwrap_or_default(), track["output_peak"].as_f64().unwrap_or_default(),
@@ -10914,10 +10915,11 @@ fn operation_result_lines(
                     lines.push(format!("{mode}   ·   {backend}"));
                 }
             }
-            lines.push(format!("{} CPU workers   ·   {}",
+            let worker_label = if resp["workers_used"] == 1 { "worker" } else { "workers" };
+            lines.push(format!("{} CPU {worker_label}   ·   {}",
                 resp["workers_used"], resp["resource_mode"].as_str().unwrap_or_default()));
             if let Some(path) = resp["output"].as_str() { push_wrapped(&mut lines, format!("Saved   {path}")); }
-            return Some((lines, "Soundtrack"));
+            return Some((lines, "Page"));
         }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
@@ -16352,7 +16354,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "audio_bass_enhancement") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -16414,6 +16416,11 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if self.operation.kind == "audio_bass_enhancement" && field == "action" {
+                self.operation.fields.remove("overwrite");
+                self.operation.editing = "";
+                self.operation.dynamic_editing.clear();
+            }
             if self.operation.kind == "ab_compare" && matches!(field, "reference" | "alignment") {
                 self.operation.ab_pair = None;
                 crate::comparison::clear_preview();
@@ -16783,7 +16790,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let bass_output = self.operation.kind == "audio_bass_enhancement" && field == "output";
+            let folder = color_report || timecode_report || movie || bass_output || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16792,7 +16800,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if bass_output {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16800,7 +16810,13 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if bass_output {
+                    let input = std::path::Path::new(&self.operation.source);
+                    let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("wav");
+                    path.push(format!("{stem}-bass.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -17251,13 +17267,20 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_bass_enhancement")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
+        };
+        // Keep the filename and extension visible even under a deep folder.
+        let value = if path_field && self.operation.kind == "audio_bass_enhancement" {
+            let tail = value.chars().rev().collect::<String>();
+            crate::ui_font::fit_text(&tail, entry_width - 12, 13, true).chars().rev().collect()
+        } else {
+            value
         };
         self.btn(
             c,
@@ -19050,6 +19073,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "audio_bass_enhancement"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19124,7 +19148,13 @@ impl App {
                 }
                 for (n, choice) in choices.iter().enumerate() {
                     let choice_label = if self.operation.kind == "audio_bass_enhancement" {
-                        match *choice { "preview" => "Preview", "render" => "Render", other => other }
+                        match *choice {
+                            "preview" => "Preview", "render" => "Render",
+                            "auto" => "Auto", "yolo" => "YOLO",
+                            "standard" if col < 390 => "Std", "standard" => "Standard",
+                            "performance" if col < 530 => "Perf.", "performance" => "Performance",
+                            other => other,
+                        }
                     } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
@@ -19536,8 +19566,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "audio_bass_enhancement");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19556,7 +19586,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19570,7 +19600,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -31207,6 +31237,15 @@ mod operation_tests {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
             audio_panel_snapshot(&mut canvas, if page == 0 { "bass-controls" } else { "bass-output" });
+            let actions: &[&str] = if page == 0 {
+                &["op:pick:source", "op:pick:output", "op:fields:1"]
+            } else {
+                &["op:choice:resource_mode:auto", "op:choice:resource_mode:standard",
+                  "op:choice:resource_mode:performance", "op:choice:resource_mode:yolo", "op:fields:0"]
+            };
+            for &action in actions {
+                assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+            }
             for spec in app.operation.visible_fields().into_iter().skip(page*9).take(9) {
                 let mut parts = spec.split(':');
                 let key = parts.next().unwrap();
@@ -31228,13 +31267,17 @@ mod operation_tests {
             app.input(text);
         }
         app.action("op:choice:resource_mode:performance").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
         app.action("op:fields:0").unwrap();
         app.action("op:toggle:protect_peaks").unwrap();
         app.action("op:choice:action:preview").unwrap();
+        assert!(!app.operation.effective_bool("overwrite"));
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:toggle:hardware"));
         app.action("op:toggle:hardware").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "bass-preview");
         execute(&mut app,&mut canvas);
         let report = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(report["tracks"][0]["preview"]["frames"],48_000);
@@ -31266,7 +31309,7 @@ mod operation_tests {
         assert_eq!(out.frames(),48_000);
         assert!(out.samples.iter().any(|&v| v.abs() > 0.17));
         let (lines,_) = operation_result_lines("audio_bass_enhancement",Some(report),&app.operation.result).unwrap();
-        assert!(lines.iter().any(|l| l.contains("48000 frames")));
+        assert!(lines.iter().any(|l| l.contains("1 channel   ") && l.contains("48000 frames")));
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "bass-result");
         app.operation.source = data.path.join("missing.wav").display().to_string();

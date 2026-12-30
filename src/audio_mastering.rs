@@ -1908,8 +1908,15 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
-    let WavePayload { code, channels, rate, bits, mask, data } = wave_payload(bytes)?;
-    let mut track = decode_samples(&bytes[data], channels, rate, bits, code)?;
+    let WavePayload { code, channels, rate, bits, mask, data, .. } = wave_payload(bytes)?;
+    let joined;
+    let samples = if let [span] = data.as_slice() {
+        &bytes[span.clone()]
+    } else {
+        joined = data.iter().map(|span| &bytes[span.clone()]).collect::<Vec<_>>().concat();
+        &joined[..]
+    };
+    let mut track = decode_samples(samples, channels, rate, bits, code)?;
     track.channel_mask = mask;
     Ok(track)
 }
@@ -1920,7 +1927,8 @@ pub(crate) struct WavePayload {
     pub rate: u32,
     pub bits: u16,
     pub mask: Option<u32>,
-    pub data: std::ops::Range<usize>,
+    pub data: Vec<std::ops::Range<usize>>,
+    pub valid_bits: u16,
 }
 
 pub(crate) fn wave_payload(bytes: &[u8]) -> R<WavePayload> {
@@ -1932,7 +1940,8 @@ pub(crate) fn wave_payload(bytes: &[u8]) -> R<WavePayload> {
         return Err("The file is not a wave file".into());
     }
     let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
-    let mut sound = None;
+    let mut data = Vec::new();
+    let mut valid_bits = 0;
     let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -1957,8 +1966,13 @@ pub(crate) fn wave_payload(bytes: &[u8]) -> R<WavePayload> {
                     body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
                 ]));
             }
-            b"fmt " => format = Some(parse_format(body)?),
-            b"data" => sound = Some(start..end),
+            b"fmt " => {
+                format = Some(parse_format(body)?);
+                if body.starts_with(&0xfffeu16.to_le_bytes()) && body.len() >= 40 {
+                    valid_bits = u16::from_le_bytes([body[18], body[19]]);
+                }
+            }
+            b"data" => data.push(start..end),
             _ => {}
         }
         if size % 2 == 1 {
@@ -1967,8 +1981,10 @@ pub(crate) fn wave_payload(bytes: &[u8]) -> R<WavePayload> {
         }
     }
     let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
-    let data = sound.ok_or("The wave file carries no sound")?;
-    Ok(WavePayload { code, channels, rate, bits, mask, data })
+    if data.is_empty() {
+        return Err("The wave file carries no sound".into());
+    }
+    Ok(WavePayload { code, channels, rate, bits, mask, data, valid_bits })
 }
 
 /// Stream at most `max_frames` frames from a WAV file without reading the full

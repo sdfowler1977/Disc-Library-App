@@ -816,9 +816,86 @@ pub enum AudioSamples {
     Packets(AudioTrackSpec, Vec<(Vec<u8>, u32)>),
 }
 
+// AAC's overlap buffer introduces a frame of decoder priming. Shift media
+// offsets, including any pre-existing trims, without moving a presentation
+// time. Empty edits stay empty. Emit wide offsets even on a narrow source.
+fn primed_edits(trak: &[u8], priming: u64) -> R<Vec<u8>> {
+    let mut entries = Vec::new();
+    if let Some(edts) = find_box(trak, b"edts") {
+        let list = required(edts, b"elst")?;
+        let count = u32::from_be_bytes(
+            list.get(4..8)
+                .ok_or("Invalid edit list")?
+                .try_into()
+                .unwrap(),
+        );
+        let width = match list[0] {
+            0 => 12,
+            1 => 20,
+            _ => return Err("Unsupported edit list version".into()),
+        };
+        if (list.len() - 8) / width < count as usize {
+            return Err("Truncated edit list".into());
+        }
+        for entry in list[8..].chunks_exact(width).take(count as usize) {
+            let (duration, offset) = if width == 12 {
+                (
+                    u64::from(u32::from_be_bytes(entry[..4].try_into().unwrap())),
+                    i64::from(i32::from_be_bytes(entry[4..8].try_into().unwrap())),
+                )
+            } else {
+                (
+                    u64::from_be_bytes(entry[..8].try_into().unwrap()),
+                    i64::from_be_bytes(entry[8..16].try_into().unwrap()),
+                )
+            };
+            let offset = if offset < 0 {
+                offset
+            } else {
+                offset
+                    .checked_add_unsigned(priming)
+                    .ok_or("Audio edit overflow")?
+            };
+            entries.extend(duration.to_be_bytes());
+            entries.extend(offset.to_be_bytes());
+            entries.extend(&entry[width - 4..]);
+        }
+    }
+    if entries.is_empty() {
+        let tkhd = required(trak, b"tkhd")?;
+        let duration = if tkhd.first() == Some(&1) {
+            u64::from_be_bytes(
+                tkhd.get(28..36)
+                    .ok_or("Invalid track duration")?
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            u64::from(u32::from_be_bytes(
+                tkhd.get(20..24)
+                    .ok_or("Invalid track duration")?
+                    .try_into()
+                    .unwrap(),
+            ))
+        };
+        entries.extend(duration.to_be_bytes());
+        entries.extend(priming.to_be_bytes());
+        entries.extend(0x00010000u32.to_be_bytes());
+    }
+    let mut list = ((entries.len() / 20) as u32).to_be_bytes().to_vec();
+    list.extend(entries);
+    Ok(box_wrap(b"edts", &full_box(b"elst", 1, 0, &list)))
+}
+
 // This edit keeps the original timeline, including non-integral composition
 // offsets, variable frame durations, empty edits, priming and end trims.
-fn soundtrack_header(container: &[u8], level: usize, table: &[u8]) -> R<Vec<u8>> {
+fn soundtrack_header(
+    container: &[u8],
+    level: usize,
+    table: &[u8],
+    priming: u64,
+    duration: u64,
+) -> R<Vec<u8>> {
     let mut result = Vec::new();
     let child = [b"mdia", b"minf", b"stbl"][level];
     for (id, (a, b)) in iter_boxes(container) {
@@ -827,12 +904,22 @@ fn soundtrack_header(container: &[u8], level: usize, table: &[u8]) -> R<Vec<u8>>
             if level == 2 {
                 result.extend(box_wrap(child, table));
             } else {
-                result.extend(box_wrap(child, &soundtrack_header(payload, level + 1, table)?));
+                result.extend(box_wrap(
+                    child,
+                    &soundtrack_header(payload, level + 1, table, priming, duration)?,
+                ));
             }
+        } else if priming > 0 && &id == b"edts" {
+            continue;
+        } else if priming > 0 && &id == b"mdhd" {
+            result.extend(timed_header(&id, payload, duration)?);
         } else if &id == b"hdlr" {
             result.extend(sanitize_hdlr(payload));
         } else if matches!(&id, b"tkhd" | b"mdhd") {
             result.extend(undated_header(&id, payload)?);
+            if &id == b"tkhd" && priming > 0 {
+                result.extend(primed_edits(container, priming)?);
+            }
         } else if !is_provenance_box(&id) {
             result.extend(box_wrap(&id, payload));
         }
@@ -840,7 +927,7 @@ fn soundtrack_header(container: &[u8], level: usize, table: &[u8]) -> R<Vec<u8>>
     Ok(result)
 }
 
-fn undated_header(id: &[u8;4], payload: &[u8]) -> R<Vec<u8>> {
+fn undated_header(id: &[u8; 4], payload: &[u8]) -> R<Vec<u8>> {
     let mut body = payload.to_vec();
     let end = if body.first() == Some(&1) { 20 } else { 12 };
     body.get_mut(4..end).ok_or("Truncated movie clock")?.fill(0);
@@ -851,34 +938,55 @@ fn undated_header(id: &[u8;4], payload: &[u8]) -> R<Vec<u8>> {
 /// on their own clocks. Only the offsets and the selected sound sample
 /// tables change. Pictures are streamed directly from the source.
 pub fn replace_soundtracks(
-    source: &Path, output: File, tracks: &[Mp4Track],
-    mut replacements: Vec<Option<AudioSamples>>, check: impl Fn() -> R<()>,
+    source: &Path,
+    output: File,
+    tracks: &[Mp4Track],
+    mut replacements: Vec<Option<AudioSamples>>,
+    check: impl Fn() -> R<()>,
 ) -> R<()> {
     let moov = top_level_box(source, b"moov")?;
     let original: Vec<_> = iter_boxes(&moov).filter(|(id, _)| id == b"trak").collect();
-    if tracks.len() != original.len() || tracks.len() != replacements.len() || find_box(&moov, b"mvex").is_some() {
+    if tracks.len() != original.len()
+        || tracks.len() != replacements.len()
+        || find_box(&moov, b"mvex").is_some()
+    {
         return Err("Soundtrack edits need complete, finalized movie tracks".into());
     }
     let mut file = File::open(source).map_err(|e| e.to_string())?;
     let mut out = BufWriter::new(output);
     let ftyp = box_wrap(b"ftyp", &top_level_box(source, b"ftyp")?);
     let start = ftyp.len() as u64;
-    out.write_all(&ftyp).and_then(|_| out.write_all(b"\0\0\0\x01mdat\0\0\0\0\0\0\0\0")).map_err(|e| e.to_string())?;
+    out.write_all(&ftyp)
+        .and_then(|_| out.write_all(b"\0\0\0\x01mdat\0\0\0\0\0\0\0\0"))
+        .map_err(|e| e.to_string())?;
     let mut offset = start + 16;
     let mut header = undated_header(b"mvhd", required(&moov, b"mvhd")?)?;
     let mut buf = Vec::new();
-    for ((track, (_, (a, b))), replacement) in tracks.iter().zip(original).zip(replacements.drain(..)) {
+    for ((track, (_, (a, b))), replacement) in
+        tracks.iter().zip(original).zip(replacements.drain(..))
+    {
         check()?;
         let trak = &moov[a..b];
-        let stbl = required(required(required(trak,b"mdia")?,b"minf")?, b"stbl")?;
+        let stbl = required(required(required(trak, b"mdia")?, b"minf")?, b"stbl")?;
         let stsd = required(stbl, b"stsd")?;
-        if stsd.get(4..8) != Some(&1u32.to_be_bytes()) || find_box(stbl, b"senc").is_some()
-            || (replacement.is_some() && !track.is_audio()) {
+        if stsd.get(4..8) != Some(&1u32.to_be_bytes())
+            || find_box(stbl, b"senc").is_some()
+            || (replacement.is_some() && !track.is_audio())
+        {
             return Err("Invalid, protected or changing movie sample description".into());
         }
         let mut sizes = Vec::new();
         let mut tables = Vec::new();
+        let mut priming = 0;
+        let mut duration = track.duration_ticks;
         if let Some(AudioSamples::Packets(spec, packets)) = replacement {
+            if matches!(spec.codec, AudioCodec::Aac { .. }) {
+                let rate = u64::from(spec.sample_rate.max(1));
+                priming = (1024 * u64::from(track.timescale) + rate / 2) / rate;
+                duration = duration
+                    .checked_add(priming)
+                    .ok_or("Audio duration overflow")?;
+            }
             let mut durations = Vec::new();
             let mut frames = 0u64;
             let mut ticks = 0u64;
@@ -886,22 +994,25 @@ pub fn replace_soundtracks(
                 check()?;
                 sizes.push(u32::try_from(data.len()).map_err(|_| "Movie packet too large")?);
                 frames += u64::from(count);
-                let end = (u128::from(frames) * u128::from(track.timescale) + u128::from(spec.sample_rate/2))
+                let end = (u128::from(frames) * u128::from(track.timescale)
+                    + u128::from(spec.sample_rate / 2))
                     / u128::from(spec.sample_rate.max(1));
                 let end = u64::try_from(end).map_err(|_| "Audio clock overflow")?;
                 durations.push(u32::try_from(end - ticks).map_err(|_| "Audio duration overflow")?);
                 ticks = end;
-                out.write_all(&data).map_err(|e|e.to_string())?;
+                out.write_all(&data).map_err(|e| e.to_string())?;
             }
-            if ticks != track.duration_ticks || durations.contains(&0) {
+            if ticks != duration || durations.contains(&0) {
                 return Err("Encoded soundtrack does not match the original movie clock".into());
             }
-            let avg = sizes.iter().map(|&s| u64::from(s)).sum::<u64>() as f64 * 8.0
-                * f64::from(spec.sample_rate) / frames.max(1) as f64;
+            let avg = sizes.iter().map(|&s| u64::from(s)).sum::<u64>() as f64
+                * 8.0
+                * f64::from(spec.sample_rate)
+                / frames.max(1) as f64;
             tables.extend(audio_sample_description(&spec, &[], avg as u32));
             tables.extend(timing(b"stts", 0, durations.into_iter()));
         } else {
-            for (id,(a,b)) in iter_boxes(stbl) {
+            for (id, (a, b)) in iter_boxes(stbl) {
                 match &id {
                     b"stsd" => tables.extend(sanitize_stsd(stsd, track.is_video())?),
                     b"stco" | b"co64" | b"stsc" | b"stsz" | b"stz2" => (),
@@ -911,7 +1022,9 @@ pub fn replace_soundtracks(
             }
             if let Some(AudioSamples::Pcm(samples)) = replacement {
                 let format = track.pcm.ok_or("Missing movie PCM description")?;
-                if samples.len() as u64 * u64::from(format.depth.bits()/8) != track.sizes.iter().map(|&s|u64::from(s)).sum::<u64>() {
+                if samples.len() as u64 * u64::from(format.depth.bits() / 8)
+                    != track.sizes.iter().map(|&s| u64::from(s)).sum::<u64>()
+                {
                     return Err("PCM length changed during soundtrack edit".into());
                 }
                 for chunk in samples.chunks(16384) {
@@ -931,16 +1044,66 @@ pub fn replace_soundtracks(
                 }
             }
         }
-        tables.extend(write_stsc_single_chunk(u32::try_from(sizes.len()).map_err(|_| "Too many movie samples")?));
+        tables.extend(write_stsc_single_chunk(
+            u32::try_from(sizes.len()).map_err(|_| "Too many movie samples")?,
+        ));
         tables.extend(write_stsz(&sizes));
         tables.extend(write_stco_or_co64(offset, true));
-        offset = offset.checked_add(sizes.iter().map(|&s|u64::from(s)).sum()).ok_or("Movie length overflow")?;
-        header.extend(box_wrap(b"trak", &soundtrack_header(trak, 0, &tables)?));
+        offset = offset
+            .checked_add(sizes.iter().map(|&s| u64::from(s)).sum())
+            .ok_or("Movie length overflow")?;
+        header.extend(box_wrap(
+            b"trak",
+            &soundtrack_header(trak, 0, &tables, priming, duration)?,
+        ));
     }
-    if let Some(chapters) = find_box(&moov,b"udta").and_then(|b| find_box(b,b"chpl")) {
-        header.extend(box_wrap(b"udta",&box_wrap(b"chpl",chapters)));
+    // Keep navigation and player-facing tags, without carrying across
+    // authoring information or file offsets into the previous mdat.
+    let udta = find_box(&moov, b"udta").unwrap_or(&[]);
+    let mut playback = Vec::new();
+    if let Some(chapters) = find_box(udta, b"chpl") {
+        playback.extend(box_wrap(b"chpl", chapters));
     }
-    out.write_all(&box_wrap(b"moov", &header)).map_err(|e|e.to_string())?;
-    out.seek(SeekFrom::Start(start + 8)).map_err(|e|e.to_string())?;
-    out.write_all(&(offset-start).to_be_bytes()).and_then(|_|out.flush()).map_err(|e|e.to_string())
+    if let Some(meta) = find_box(udta, b"meta").or_else(|| find_box(&moov, b"meta")) {
+        if let Some(ilst) = meta.get(4..).and_then(|b| find_box(b, b"ilst")) {
+            let mut items = Vec::new();
+            for (id, (a, b)) in iter_boxes(ilst) {
+                if matches!(
+                    &id,
+                    b"\xa9nam"
+                        | b"\xa9alb"
+                        | b"\xa9gen"
+                        | b"gnre"
+                        | b"trkn"
+                        | b"disk"
+                        | b"tvsn"
+                        | b"tvsh"
+                        | b"tves"
+                        | b"tven"
+                        | b"stik"
+                        | b"pgap"
+                        | b"cpil"
+                        | b"hdvd"
+                        | b"tmpo"
+                ) {
+                    items.extend(box_wrap(&id, &ilst[a..b]));
+                }
+            }
+            if !items.is_empty() {
+                let mut body = full_box(b"hdlr", 0, 0, b"\0\0\0\0mdir\0\0\0\0\0\0\0\0\0\0\0\0\0");
+                body.extend(box_wrap(b"ilst", &items));
+                playback.extend(full_box(b"meta", 0, 0, &body));
+            }
+        }
+    }
+    if !playback.is_empty() {
+        header.extend(box_wrap(b"udta", &playback));
+    }
+    out.write_all(&box_wrap(b"moov", &header))
+        .map_err(|e| e.to_string())?;
+    out.seek(SeekFrom::Start(start + 8))
+        .map_err(|e| e.to_string())?;
+    out.write_all(&(offset - start).to_be_bytes())
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())
 }

@@ -12,6 +12,7 @@ struct Pcm {
     rate: u32,
     channels: usize,
     bits: u16,
+    valid_bits: u16,
 }
 
 impl Pcm {
@@ -29,8 +30,10 @@ impl Pcm {
 
     fn encode(&self, x: f64, dst: &mut [u8]) -> R<()> {
         if self.code == 1 {
-            let scale = 1i64 << (self.bits - 1);
-            let sample = ((x * scale as f64).round() as i64).clamp(-scale, scale - 1);
+            let scale = 1i64 << (self.valid_bits - 1);
+            // Extensible integer samples are left-aligned inside their container.
+            let sample = ((x * scale as f64).round() as i64).clamp(-scale, scale - 1)
+                << (self.bits - self.valid_bits);
             if self.bits == 8 {
                 dst[0] = (sample + 128) as u8;
             } else {
@@ -49,6 +52,44 @@ impl Pcm {
 }
 
 impl Render<'_> {
+    pub(super) fn matroska_pcm(
+        &mut self,
+        index: usize,
+        track: &crate::media_pipeline::mkv::MkvDemuxTrack,
+        bytes: &mut [u8],
+    ) -> R<()> {
+        let spans =
+            crate::media_pipeline::mkv::soundtrack::pcm_spans(bytes, track.track_number, || {
+                check_cancel(self.cancel)
+            })?;
+        let fmt = Pcm {
+            code: if track.codec_id == "A_PCM/FLOAT/IEEE" {
+                3
+            } else {
+                1
+            },
+            rate: track.sample_rate,
+            channels: usize::from(track.channels),
+            bits: track.bit_depth,
+            valid_bits: track.bit_depth,
+        };
+        let endian = |data: &mut [u8]| {
+            if track.codec_id == "A_PCM/INT/BIG" && track.bit_depth >= 16 {
+                for span in &spans {
+                    for word in
+                        data[span.clone()].chunks_exact_mut(usize::from(track.bit_depth / 8))
+                    {
+                        word.reverse();
+                    }
+                }
+            }
+        };
+        endian(bytes);
+        self.edit_pcm(index, fmt, bytes, &spans)?;
+        endian(bytes);
+        Ok(())
+    }
+
     fn edit_pcm(
         &mut self,
         index: usize,
@@ -58,6 +99,8 @@ impl Render<'_> {
     ) -> R<()> {
         if !matches!((fmt.code, fmt.bits), (1, 8 | 16 | 24 | 32) | (3, 32 | 64))
             || fmt.channels == 0
+            || fmt.valid_bits == 0
+            || fmt.valid_bits > fmt.bits
             || fmt.rate == 0
         {
             return Err("Expected integer or floating-point PCM audio".into());
@@ -116,8 +159,13 @@ impl Render<'_> {
             rate: wave.rate,
             channels: wave.channels,
             bits: wave.bits,
+            valid_bits: if wave.valid_bits == 0 {
+                wave.bits
+            } else {
+                wave.valid_bits
+            },
         };
-        self.edit_pcm(0, fmt, &mut bytes, &[wave.data])?;
+        self.edit_pcm(0, fmt, &mut bytes, &wave.data)?;
         if let Some(output) = dest {
             self.write_pcm(output, &bytes)?;
         }
@@ -150,6 +198,7 @@ impl Render<'_> {
                     channels,
                     rate,
                     bits,
+                    valid_bits: bits,
                 },
                 &mut bytes,
                 &track.chunks,

@@ -8,6 +8,7 @@ mod pcm;
 use crate::audio_io;
 use crate::audio_mastering::Soundtrack;
 use crate::conversion_resources::{self, Job, Profile};
+use crate::media_pipeline::mp4;
 use crate::memory_budget::{self, ResourceMode};
 use disc_library::audio_codecs::AudioFormat;
 use disc_os_ffi::audio_out::AudioOutputSink;
@@ -37,6 +38,14 @@ pub(crate) fn arguments(args: &[String]) -> R<String> {
             .ok_or_else(|| format!("Missing value for {flag}"))?;
         let value = match key.as_str() {
             "source" | "output" | "action" | "resource_mode" => json!(raw),
+            "gain_db" | "cutoff_hz" | "harmonics" | "original_bass" | "output_db" => {
+                let number = raw
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| format!("Invalid number for {flag}"))?;
+                json!(number)
+            }
             _ => serde_json::from_str(raw).map_err(|_| format!("Invalid value for {flag}"))?,
         };
         if fields.insert(key, value).is_some() {
@@ -258,7 +267,13 @@ impl Render<'_> {
         Ok(())
     }
 
-    fn run(&mut self, source: &Path, dest: Option<&Path>, header: &[u8; 12]) -> R<()> {
+    fn run(
+        &mut self,
+        source: &Path,
+        dest: Option<&Path>,
+        header: &[u8; 12],
+        movie: Option<&[mp4::Mp4Track]>,
+    ) -> R<()> {
         let avi = header.starts_with(b"RIFF") && &header[8..] == b"AVI ";
         if avi {
             return self.avi(source, dest);
@@ -276,11 +291,7 @@ impl Render<'_> {
         {
             return self.wave(source, dest);
         }
-        if matches!(
-            &header[4..8],
-            b"ftyp" | b"moov" | b"free" | b"wide" | b"mdat" | b"skip"
-        ) {
-            let tracks = crate::media_pipeline::mp4::read_tracks(source)?;
+        if let Some(tracks) = movie {
             if tracks.iter().any(|t| t.is_video())
                 || matches!(
                     fmt,
@@ -289,7 +300,7 @@ impl Render<'_> {
                     )
                 )
             {
-                return self.movie(source, dest, fmt, &tracks);
+                return self.movie(source, dest, fmt, tracks);
             }
         }
         if header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]) {
@@ -398,22 +409,26 @@ pub(crate) fn operation(fields: &Value, cancel: Option<&AtomicBool>) -> R<Value>
     let mut profile = Profile::from_policy(policy);
     profile.workers = workers;
     let (bytes, mut resident) = conversion_resources::audio_footprint(source);
-    if matches!(&header[4..8], b"ftyp" | b"moov") {
+    let movie = matches!(
+        &header[4..8],
+        b"ftyp" | b"moov" | b"free" | b"wide" | b"mdat" | b"skip"
+    )
+    .then(|| mp4::read_tracks(source))
+    .transpose()?;
+    if let Some(tracks) = movie.as_ref() {
         // Pictures are copied one packet at a time, never decoded into RAM.
-        resident = crate::media_pipeline::mp4::read_tracks(source)?
-            .iter()
-            .fold(0u64, |total, t| {
-                let pcm = if t.is_audio() {
-                    t.duration_ticks.saturating_mul(u64::from(t.sample_rate))
-                        / u64::from(t.timescale.max(1))
-                } else {
-                    0
-                };
-                total
-                    .saturating_add((t.sizes.len() as u64).saturating_mul(64))
-                    .saturating_add(pcm.saturating_mul(u64::from(t.channels)).saturating_mul(24))
-                    .saturating_add(u64::from(*t.sizes.iter().max().unwrap_or(&0)) * 4)
-            });
+        resident = tracks.iter().fold(0u64, |total, t| {
+            let pcm = if t.is_audio() {
+                t.duration_ticks.saturating_mul(u64::from(t.sample_rate))
+                    / u64::from(t.timescale.max(1))
+            } else {
+                0
+            };
+            total
+                .saturating_add((t.sizes.len() as u64).saturating_mul(64))
+                .saturating_add(pcm.saturating_mul(u64::from(t.channels)).saturating_mul(24))
+                .saturating_add(u64::from(*t.sizes.iter().max().unwrap_or(&0)) * 4)
+        });
     }
     if (workers as u64)
         .checked_mul(512 << 10)
@@ -440,8 +455,14 @@ pub(crate) fn operation(fields: &Value, cancel: Option<&AtomicBool>) -> R<Value>
         tracks: 0,
     };
     let stage = output.map(Stage::new).transpose()?;
-    job.schedule
-        .run(|| render.run(source, stage.as_ref().map(|s| s.0.as_path()), &header))?;
+    job.schedule.run(|| {
+        render.run(
+            source,
+            stage.as_ref().map(|s| s.0.as_path()),
+            &header,
+            movie.as_deref(),
+        )
+    })?;
     check_cancel(cancel)?;
     let mut response = fields.clone();
     response["action"] = json!(if preview { "preview" } else { "render" });
@@ -645,6 +666,53 @@ mod tests {
             1
         )
         .is_err());
+    }
+
+    #[test]
+    fn avi_pcm_preserves_picture_and_all_bytes_outside_selected_audio() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bass-avi");
+        let source = data.path.join("source.avi");
+        let dest = data.path.join("soundtrack.avi");
+        let pictures = (0..25)
+            .map(|i| vec![32 + i * 6; 16 * 16 * 3])
+            .collect::<Vec<_>>();
+        let tone = Soundtrack::new(
+            RATE as u32,
+            1,
+            (0..RATE).map(|i| (0.1 * signal(48.0, i)) as f32).collect(),
+        );
+        crate::legacy_footage::write_avi(
+            &source,
+            16,
+            16,
+            (25, 1),
+            crate::legacy_footage::AviVideoCodec::Rgb24,
+            &pictures,
+            &[(&tone, 24), (&tone, 16)],
+        )
+        .unwrap();
+        let report = crate::engine_cli::operation_cancellable(
+            "audio_bass_enhancement",
+            &json!({"source":source, "output":dest, "track":0, "gain_db":6.020599913279624,"harmonics":0, "workers":3}).to_string(),
+            &AtomicBool::new(false)
+        ).unwrap();
+        assert_eq!(report["tracks"][0]["frames"], RATE);
+        assert_eq!(report["video_preserved"], true);
+        let mut expected = fs::read(&source).unwrap();
+        let actual = fs::read(&dest).unwrap();
+        for span in &crate::legacy_footage::avi_audio_chunks(&source).unwrap().1[0].chunks {
+            expected[span.clone()].copy_from_slice(&actual[span.clone()]);
+        }
+        assert_eq!(expected, actual);
+        let decoded = crate::footage::read(&dest).unwrap();
+        assert_eq!(decoded.frames.len(), 25);
+        assert_eq!(decoded.fps, (25, 1));
+        assert_eq!(decoded.audio.len(), 2);
+        for (track, expected) in decoded.audio.iter().zip([0.2, 0.1]) {
+            let samples: Vec<_> = track.samples.iter().map(|&v| f64::from(v)).collect();
+            assert!((component(&samples, 48.) - expected).abs() < 0.0001);
+        }
     }
 
     #[test]

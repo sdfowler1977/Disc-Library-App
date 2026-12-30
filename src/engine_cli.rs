@@ -9874,6 +9874,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             fields.remove("spill");
         }
     }
+    if name == "audio_bass_enhancement" && explicit.get("action").is_some_and(|v| v == "preview") {
+        // A saved encoder preference only applies when writing a file.
+        fields.remove("bitrate_kbps");
+    }
     if name == "capture_studio_widgets" {
         merge_widget_state_layer(&mut fields, explicit);
     } else {

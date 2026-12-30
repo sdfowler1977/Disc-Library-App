@@ -15,6 +15,8 @@ pub struct Track {
 struct Cursor {
     first_tick: Option<i128>,
     last_block: usize,
+    blocks: usize,
+    laced: bool,
     frames: u64,
     packet: usize,
 }
@@ -81,8 +83,8 @@ fn tracks(data: &[u8], edits: &BTreeMap<u64, Track>) -> R<Vec<u8>> {
     Ok(header)
 }
 
-fn block(id: u32, payload: &[u8]) -> R<Option<(u64, i16, bool)>> {
-    let body = match id {
+fn block_body(id: u32, payload: &[u8]) -> R<Option<&[u8]>> {
+    Ok(Some(match id {
         0xa3 => payload,
         0xa0 => {
             elements(payload)?
@@ -92,6 +94,57 @@ fn block(id: u32, payload: &[u8]) -> R<Option<(u64, i16, bool)>> {
                 .1
         }
         _ => return Ok(None),
+    }))
+}
+
+/// The payload of each lace is a separate PCM packet. Preserve the block
+/// header, time, lacing, duration, discard padding and frame representation.
+pub fn pcm_spans(
+    bytes: &[u8],
+    track: u64,
+    check: impl Fn() -> R<()>,
+) -> R<Vec<std::ops::Range<usize>>> {
+    let mut spans = Vec::new();
+    let segment = elements(bytes)?
+        .into_iter()
+        .find(|(id, _)| *id == 0x18538067)
+        .ok_or("Missing Matroska segment")?
+        .1;
+    for (id, data) in elements(segment)? {
+        check()?;
+        if id == 0x1654ae6b {
+            for (_, entry) in elements(data)?.into_iter().filter(|(key, _)| *key == 0xae) {
+                let fields = elements(entry)?;
+                if fields
+                    .iter()
+                    .any(|(key, value)| *key == 0xd7 && read_be_uint(value) == track)
+                    && fields.iter().any(|(key, _)| *key == 0x6d80)
+                {
+                    return Err("Matroska PCM content encoding is unsupported".into());
+                }
+            }
+        } else if id == 0x1f43b675 {
+            for (key, payload) in elements(data)? {
+                let Some(body) = block_body(key, payload)? else {
+                    continue;
+                };
+                if read_vint_raw(body, 0).map(|v| v.0) != Some(track) {
+                    continue;
+                }
+                let (_, _, _, packets) = parse_block_frames(body).ok_or("Invalid PCM lacing")?;
+                for packet in packets {
+                    let at = packet.as_ptr() as usize - bytes.as_ptr() as usize;
+                    spans.push(at..at + packet.len());
+                }
+            }
+        }
+    }
+    Ok(spans)
+}
+
+fn block(id: u32, payload: &[u8]) -> R<Option<(u64, i16, bool)>> {
+    let Some(body) = block_body(id, payload)? else {
+        return Ok(None);
     };
     let (number, at, _) = read_vint_raw(body, 0).ok_or("Missing block track number")?;
     let fields = body.get(at..at + 3).ok_or("Truncated block timestamp")?;
@@ -102,15 +155,41 @@ fn block(id: u32, payload: &[u8]) -> R<Option<(u64, i16, bool)>> {
     )))
 }
 
+// When the packet cadence is unchanged, retain the source time of every
+// block, including deliberate gaps and sub-millisecond clock rounding.
+fn timed_block(id: u32, payload: &[u8], packet: &[u8]) -> R<Vec<u8>> {
+    let body = block_body(id, payload)?.ok_or("Missing audio block")?;
+    let (_, at, _) = read_vint_raw(body, 0).ok_or("Missing track number")?;
+    let mut data = body
+        .get(..at + 3)
+        .ok_or("Missing audio timestamp")?
+        .to_vec();
+    data.extend(packet);
+    if id == 0xa3 {
+        return Ok(elem_bytes(id, &data));
+    }
+    let mut group = Vec::new();
+    for (key, value) in elements(payload)? {
+        match key {
+            0xbf => (),
+            0xa1 => group.extend(elem_bytes(key, &data)),
+            _ => group.extend(elem_bytes(key, value)),
+        }
+    }
+    Ok(elem_bytes(id, &group))
+}
+
 pub fn replace(
-    source: &Path,
+    bytes: &[u8],
     file: File,
     scale: u64,
     edits: BTreeMap<u64, Track>,
     check: impl Fn() -> R<()>,
 ) -> R<()> {
-    let bytes = read_mkv_file_within_budget(source, 0)?;
-    let top = elements(&bytes)?;
+    let top = elements(bytes)?;
+    if top.iter().filter(|(id, _)| *id == 0x18538067).count() != 1 {
+        return Err("Expected one finalized Matroska segment".into());
+    }
     let ebml = top
         .iter()
         .find(|(k, _)| *k == 0x1a45dfa3)
@@ -144,6 +223,10 @@ pub fn replace(
                 if let Some((number, _, _)) = block(key, payload)? {
                     if let Some(cursor) = cursors.get_mut(&number) {
                         cursor.last_block = position;
+                        cursor.blocks += 1;
+                        let body = block_body(key, payload)?.ok_or("Missing audio block")?;
+                        let (_, at, _) = read_vint_raw(body, 0).ok_or("Missing track number")?;
+                        cursor.laced |= body[at + 2] & 6 != 0;
                     }
                 }
             }
@@ -181,6 +264,15 @@ pub fn replace(
                         let tick = i128::from(base) + i128::from(relative);
                         if let Some(cursor) = cursors.get_mut(&number) {
                             let track = &edits[&number];
+                            if !cursor.laced && cursor.blocks == track.packets.len() {
+                                cluster.extend(timed_block(
+                                    key,
+                                    payload,
+                                    &track.packets[cursor.packet].0,
+                                )?);
+                                cursor.packet += 1;
+                                continue;
+                            }
                             let first = *cursor.first_tick.get_or_insert(tick);
                             while let Some((packet, count)) = track.packets.get(cursor.packet) {
                                 let time = first
@@ -213,9 +305,28 @@ pub fn replace(
                             cues.extend(elem_bytes(0xbb, &point));
                         }
                     }
-                    cluster.extend(elem_bytes(key, payload));
+                    if key == 0xa0 {
+                        let mut group = Vec::new();
+                        for (tag, body) in elements(payload)? {
+                            if tag != 0xbf {
+                                group.extend(elem_bytes(tag, body));
+                            }
+                        }
+                        cluster.extend(elem_bytes(key, &group));
+                    } else {
+                        cluster.extend(elem_bytes(key, payload));
+                    }
                 }
                 cluster
+            }
+            0x1549a966 => {
+                let mut info = Vec::new();
+                for (tag, body) in elements(data)? {
+                    if !matches!(tag, 0xbf | 0x4d80 | 0x5741 | 0x4461 | 0x73a4) {
+                        info.extend(elem_bytes(tag, body));
+                    }
+                }
+                info
             }
             _ => data.to_vec(),
         };

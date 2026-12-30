@@ -128,6 +128,14 @@ fn cli_levels_defaults_workers_and_publication() {
     let case = Case::new("wave");
     let source = case.0.join("study.wav");
     let input = wave(&source);
+    for invalid in [
+        r#"audio_bass_enhancement={"harmonics":2}"#,
+        r#"audio_bass_enhancement={"cutoff_hz":0}"#,
+        r#"audio_bass_enhancement={"overwrite":true}"#,
+        r#"audio_bass_enhancement={"gain_db":99999}"#,
+    ] {
+        case.cli(&["--settings-set", invalid], false);
+    }
     case.cli(
         &[
             "--settings-set",
@@ -176,16 +184,31 @@ fn cli_levels_defaults_workers_and_publication() {
     let mix = read_wave(&case.0.join("mix.wav"), &input);
     measure(&mix, 0, 48., 0.03 * 10f64.powf(3. / 20.));
     measure(&mix, 0, 1800., 0.035);
+    case.cli(
+        &[
+            "--settings-set",
+            r#"audio_bass_enhancement={"workers":311,"bitrate_kbps":192}"#,
+        ],
+        true,
+    );
     let preview = case.render(&[
         FLAG,
         "study.wav",
+        "--workers",
+        "2",
         "--action",
         "preview",
         "--hardware",
         "false",
     ]);
     assert_eq!(preview["tracks"][0]["preview"]["frames"], RATE);
+    assert!(preview.get("bitrate_kbps").is_none());
+    assert_eq!(preview["workers_used"], 2);
     assert_eq!(preview["tracks"][0]["preview"]["hardware_active"], false);
+    case.cli(
+        &["--settings-set", r#"audio_bass_enhancement={"workers":1}"#],
+        true,
+    );
     let dest = case.0.join("mix.wav");
     let original = fs::read(&dest).unwrap();
     case.cli(&[FLAG, "study.wav", "mix.wav"], false);
@@ -467,6 +490,14 @@ fn movie_selection_clocks_text_default_track_and_video_decode() {
         "3",
     ]);
     assert_eq!(result["tracks"].as_array().unwrap().len(), 2);
+    let coded = mp4::read_tracks(&case.0.join("both.mp4")).unwrap();
+    for (initial, audio) in original.iter().zip(&coded).filter(|(t, _)| t.is_audio()) {
+        assert_eq!(audio.codec, "mp4a");
+        assert_eq!(initial.media_start + 1024, audio.media_start);
+        assert_eq!(initial.duration_ticks + 1024, audio.duration_ticks);
+        assert_eq!(initial.edit_delay_ticks, audio.edit_delay_ticks);
+        assert!(audio.sample_durations.iter().all(|&d| d > 0));
+    }
     let preview = case.render(&[
         FLAG,
         "both.mp4",
@@ -479,6 +510,47 @@ fn movie_selection_clocks_text_default_track_and_video_decode() {
         assert_eq!(track["frames"], RATE);
         assert!(track["input_peak"].as_f64().unwrap() > 0.05);
     }
+    case.render(&[
+        FLAG,
+        "both.mp4",
+        "from-aac.mp4",
+        "--gain-db",
+        "2",
+        "--workers",
+        "2",
+    ]);
+    let recoded = mp4::read_tracks(&case.0.join("from-aac.mp4")).unwrap();
+    for (source, track) in coded.iter().zip(&recoded).filter(|(t, _)| t.is_audio()) {
+        assert_eq!(track.codec, "alac");
+        assert_eq!(track.duration_ticks, source.duration_ticks);
+        assert_eq!(track.media_start, source.media_start);
+        assert_eq!(track.edit_delay_ticks, source.edit_delay_ticks);
+    }
+}
+
+#[test]
+fn standalone_lossless_audio_keeps_program_length_channels_and_treble() {
+    let case = Case::new("lossless");
+    let source = case.0.join("recording.flac");
+    fs::write(&source, flac::encode_flac(&stereo()).unwrap()).unwrap();
+    let result = case.render(&[
+        FLAG,
+        "recording.flac",
+        "mix.flac",
+        "--gain-db",
+        "6.020599913279624",
+        "--harmonics",
+        "0",
+    ]);
+    let cores = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(result["workers"], cores);
+    assert_eq!(result["workers_used"], cores);
+    let sound = flac::decode_flac(&fs::read(case.0.join("mix.flac")).unwrap()).unwrap();
+    assert_eq!(sound.frames(), RATE as usize);
+    assert_eq!((sound.channels, sound.sample_rate), (2, RATE));
+    measure(&sound.samples, 0, 48., 0.24);
+    measure(&sound.samples, 0, 1800., 0.07);
+    measure(&sound.samples, 1, 720., 0.16);
 }
 
 #[test]
@@ -503,7 +575,7 @@ fn matroska_picture_and_delayed_lossless_audio() {
                 let timestamp_ms = clock / 48;
                 clock += u64::from(frames);
                 MkvPacket {
-                    timestamp_ms: timestamp_ms + 80,
+                    timestamp_ms: timestamp_ms + 80 + if timestamp_ms >= 500 { 110 } else { 0 },
                     duration_ms: clock / 48 - timestamp_ms,
                     keyframe: true,
                     data,
@@ -537,6 +609,15 @@ fn matroska_picture_and_delayed_lossless_audio() {
         .filter(|b| b.track_number == track.track_number)
         .collect();
     assert_eq!(blocks[0].pts_ms, 80);
+    let original = mkv::read_mkv_media(&source).unwrap();
+    let times = |m: &mkv::MkvDemuxResult| {
+        m.blocks
+            .iter()
+            .filter(|b| b.track_number == track.track_number)
+            .map(|b| (b.pts_ms, b.duration_ms))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(times(&demux), times(&original));
     let data: Vec<_> = blocks.iter().map(|b| b.data.clone()).collect();
     let sound = flac::decode_flac_packets(&track.codec_private, &data).unwrap();
     assert_eq!(sound.frames(), 48000);
@@ -549,4 +630,227 @@ fn matroska_picture_and_delayed_lossless_audio() {
         assert_eq!(a.data, b.data);
         assert_eq!(a.timestamp_ms, b.timestamp_ms);
     }
+}
+
+#[test]
+fn matroska_float_precision_and_discontinuous_packet_times() {
+    let case = Case::new("float");
+    let video = pictures();
+    let packets = (0..10)
+        .map(|block| {
+            let data = (block * 4800..(block + 1) * 4800)
+                .flat_map(|i| {
+                    (0.11999999983112 * sine(i as usize, 50.)
+                        + 0.11345120301235 * sine(i as usize, 800.))
+                    .to_le_bytes()
+                })
+                .collect();
+            MkvPacket {
+                timestamp_ms: 100 * block + if block >= 5 { 120 } else { 0 },
+                duration_ms: 100,
+                keyframe: true,
+                data,
+            }
+        })
+        .collect();
+    let audio = MkvAudioTrack {
+        codec_id: "A_PCM/FLOAT/IEEE".into(),
+        codec_private: vec![],
+        channels: 1,
+        sample_rate: RATE,
+        bit_depth: 64,
+        language: *b"eng",
+        name: "Concert".into(),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets,
+    };
+    let source = case.0.join("float.mkv");
+    mkv::write_mkv(&source, Some(&video), &[audio]).unwrap();
+    let output = case.0.join("result.mkv");
+    let result = case.render(&[
+        FLAG,
+        "float.mkv",
+        "result.mkv",
+        "--gain-db",
+        "0",
+        "--harmonics",
+        "0",
+        "--output-db",
+        "-1",
+        "--workers",
+        "3",
+    ]);
+    assert_eq!(result["tracks"][0]["frames"], RATE);
+    let before = mkv::read_mkv_media(&source).unwrap();
+    let after = mkv::read_mkv_media(&output).unwrap();
+    let track = after.tracks.iter().find(|t| t.track_type == 2).unwrap();
+    assert_eq!(track.codec_id, "A_PCM/FLOAT/IEEE");
+    assert_eq!(track.bit_depth, 64);
+    assert_eq!(before.blocks.len(), after.blocks.len());
+    let factor = 10f64.powf(-1. / 20.);
+    for (a, b) in before.blocks.iter().zip(&after.blocks) {
+        assert_eq!(
+            (a.track_number, a.pts_ms, a.duration_ms),
+            (b.track_number, b.pts_ms, b.duration_ms)
+        );
+        assert_eq!(a.data.len(), b.data.len());
+        if a.track_number == track.track_number {
+            for (x, y) in a.data.chunks_exact(8).zip(b.data.chunks_exact(8)) {
+                let expected = f64::from_le_bytes(x.try_into().unwrap()) * factor;
+                assert!((f64::from_le_bytes(y.try_into().unwrap()) - expected).abs() < 1e-15);
+            }
+        } else {
+            assert_eq!(a.data, b.data);
+        }
+    }
+}
+
+#[test]
+fn served_cancellation_during_processing_releases_staging_and_keeps_output() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+    let case = Case::new("cancel");
+    let source = case.0.join("long.wav");
+    let output = case.0.join("keep.wav");
+    let short = wave(&source);
+    let mut audio = short[..44].to_vec();
+    for _ in 0..12 {
+        audio.extend_from_slice(&short[44..44 + RATE as usize * 4]);
+    }
+    let len = audio.len() as u32;
+    audio[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+    audio[40..44].copy_from_slice(&(len - 44).to_le_bytes());
+    fs::write(&source, audio).unwrap();
+    fs::write(&output, b"original destination").unwrap();
+    rpc::enable_mcp_settings(&case.0);
+    let (_server, port, key) = rpc::start_serve(&case.0);
+    let args = json!({"source":source,"output":output,"overwrite":true,"workers":1});
+    let auth = key.clone();
+    let render = std::thread::spawn(move || {
+        rpc::rpc_reply(
+            port,
+            &auth,
+            "tools/call",
+            json!({"name":EFFECT,"arguments":args}),
+        )
+    });
+    let staging = || {
+        fs::read_dir(&case.0).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".bass-")
+        })
+    };
+    let start = Instant::now();
+    while !staging() && !render.is_finished() && start.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(staging(), "render never entered its working directory");
+    let body = json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+        .to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    write!(stream,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+    let reply = render.join().unwrap();
+    assert!(
+        reply.to_string().to_lowercase().contains("cancelled"),
+        "{reply}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"original destination");
+    assert!(!staging());
+    let pref = rpc::tool_call(port, &key, "settings_get", json!({"key":EFFECT}));
+    assert_eq!(pref["key"], EFFECT);
+}
+
+#[test]
+fn extensible_wave_keeps_channel_mask_padding_and_multiple_data_chunks() {
+    let case = Case::new("extensible");
+    let mut wave = b"RIFF\0\0\0\0WAVEfmt \x28\0\0\0\xfe\xff\x01\0".to_vec();
+    wave.extend(RATE.to_le_bytes());
+    wave.extend((RATE * 4).to_le_bytes());
+    wave.extend(b"\x04\0\x20\0\x16\0\x18\0\x04\0\0\0");
+    wave.extend(b"\x01\0\0\0\0\0\x10\0\x80\0\0\xaa\x00\x38\x9b\x71");
+    let mut spans = Vec::new();
+    for part in 0..2 {
+        wave.extend(b"data");
+        wave.extend((RATE * 2).to_le_bytes());
+        let start = wave.len();
+        for i in part * 24000..(part + 1) * 24000 {
+            let sample = (sine(i, 48.) * 800_000.).round() as i32;
+            wave.extend((sample << 8).to_le_bytes());
+        }
+        spans.push(start..wave.len());
+        wave.extend(b"JUNK\x03\0\0\0xyz\0");
+    }
+    let length = wave.len() as u32 - 8;
+    wave[4..8].copy_from_slice(&length.to_le_bytes());
+    fs::write(case.0.join("source.wav"), &wave).unwrap();
+    let result = case.render(&[
+        FLAG,
+        "source.wav",
+        "mix.wav",
+        "--gain-db",
+        "+3",
+        "--harmonics",
+        "0",
+        "--workers",
+        "2",
+    ]);
+    assert_eq!(result["tracks"][0]["frames"], RATE);
+    let rendered = fs::read(case.0.join("mix.wav")).unwrap();
+    // File edges have a reflection transient, so compare every frame to
+    // one continuous render and measure gain on whole cycles in the middle.
+    let mut plain = wave[..60].to_vec();
+    plain.extend(b"data");
+    plain.extend((RATE * 4).to_le_bytes());
+    for span in &spans {
+        plain.extend(&wave[span.clone()]);
+    }
+    let length = plain.len() as u32 - 8;
+    plain[4..8].copy_from_slice(&length.to_le_bytes());
+    fs::write(case.0.join("plain.wav"), plain).unwrap();
+    case.render(&[
+        FLAG,
+        "plain.wav",
+        "single.wav",
+        "--gain-db",
+        "3",
+        "--harmonics",
+        "0",
+        "--workers",
+        "1",
+    ]);
+    let single = fs::read(case.0.join("single.wav")).unwrap();
+    let mut offset = 68;
+    for span in spans {
+        assert!(rendered[span.clone()].chunks_exact(4).all(|v| v[0] == 0));
+        assert_eq!(
+            &rendered[span.clone()],
+            &single[offset..offset + span.len()]
+        );
+        offset += span.len();
+        wave[span.clone()].copy_from_slice(&rendered[span]);
+    }
+    let amplitude = (12000..36000)
+        .map(|i| {
+            let pos = 68 + 4 * i;
+            let value = i32::from_le_bytes(single[pos..pos + 4].try_into().unwrap()) >> 8;
+            f64::from(value) * sine(i, 48.)
+        })
+        .sum::<f64>()
+        / 12000.;
+    let expected = 800_000. * 10f64.powf(3. / 20.);
+    assert!(
+        (amplitude - expected).abs() < 10.,
+        "{amplitude} vs {expected}"
+    );
+    assert_eq!(rendered, wave);
 }

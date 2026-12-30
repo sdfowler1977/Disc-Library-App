@@ -37,7 +37,12 @@ impl Render<'_> {
             return Err("This track requires lossless audio. Omit bitrate_kbps".into());
         }
         let encoder = AacEncoder::new(rate, channels, self.bitrate);
-        let mut remaining = sound.frames();
+        // The first AAC frame primes the overlap buffer. The sample editor
+        // hides this frame from playback and retains the final partial frame.
+        let mut remaining = sound
+            .frames()
+            .checked_add(1024)
+            .ok_or("AAC duration overflow")?;
         let spec = AudioTrackSpec::aac(
             sound.name,
             sound.language,
@@ -98,6 +103,14 @@ impl Render<'_> {
                     sound
                         .samples
                         .truncate(frames.saturating_mul(sound.channels));
+                    if self.preview && track.media_start > 0 {
+                        let skip = usize::try_from(track.media_start)
+                            .ok()
+                            .and_then(|v| v.checked_mul(sound.channels))
+                            .filter(|&v| v < sound.samples.len())
+                            .ok_or("Invalid audio edit")?;
+                        sound.samples.drain(..skip);
+                    }
                 }
                 self.sound(audio_index, &mut sound)?;
                 if !self.preview {
@@ -116,10 +129,11 @@ impl Render<'_> {
                 || tracks.iter().zip(&actual).any(|(a, b)| {
                     a.handler != b.handler
                         || a.timescale != b.timescale
-                        || a.duration_ticks != b.duration_ticks
+                        || a.duration_ticks.checked_sub(a.media_start)
+                            != b.duration_ticks.checked_sub(b.media_start)
                         || a.language != b.language
                         || a.enabled != b.enabled
-                        || a.media_start != b.media_start
+                        || ((!a.is_audio() || self.bitrate == 0) && a.media_start != b.media_start)
                         || a.edit_delay_ticks != b.edit_delay_ticks
                         || a.channels != b.channels
                         || a.width != b.width
@@ -151,9 +165,17 @@ impl Render<'_> {
         let tracks: Vec<_> = meta.tracks.iter().filter(|t| t.track_type == 2).collect();
         self.check_tracks(tracks.len())?;
         let mut replacement = std::collections::BTreeMap::new();
+        let mut bytes = crate::conversion_resources::read(source)?;
         for (index, track) in tracks.iter().enumerate() {
             check_cancel(self.cancel)?;
             if !self.selected(index) {
+                continue;
+            }
+            if matches!(
+                track.codec_id.as_str(),
+                "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_PCM/INT/BIG"
+            ) {
+                self.matroska_pcm(index, track, &mut bytes)?;
                 continue;
             }
             let (mut sound, _, _, _) = crate::legacy_footage::read_matroska_audio_track_inner(
@@ -181,7 +203,7 @@ impl Render<'_> {
         if let Some(output) = dest {
             let file =
                 disc_os_ffi::fs::create_exclusive_output(output).map_err(|e| e.to_string())?;
-            mkv::soundtrack::replace(source, file, meta.timestamp_scale, replacement, || {
+            mkv::soundtrack::replace(&bytes, file, meta.timestamp_scale, replacement, || {
                 check_cancel(self.cancel)
             })?;
             let actual = mkv::read_mkv_metadata(output)?;
