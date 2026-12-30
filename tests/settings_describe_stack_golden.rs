@@ -95,7 +95,7 @@ fn settings_describe_runs_on_default_windows_stack() {
     }
 
     let scratch = ScratchDir::new("default-stack");
-    let output = Command::new(exe)
+    let output = Command::new(bin_path())
         .arg("--settings-describe")
         .env("DISC_LIBRARY_DATA", scratch.path())
         .env_remove("RUST_MIN_STACK")
@@ -154,7 +154,7 @@ fn settings_describe_runs_on_default_windows_stack() {
     // Exercise --settings-set -> --settings-get -> --settings-describe on the
     // same default stack to confirm persisted studio.json loading and validation
     // also stay well within the default 1 MiB stack.
-    let set_out = Command::new(exe)
+    let set_out = Command::new(bin_path())
         .args(["--settings-set", "video.fps_num=60"])
         .env("DISC_LIBRARY_DATA", scratch.path())
         .env_remove("RUST_MIN_STACK")
@@ -166,7 +166,7 @@ fn settings_describe_runs_on_default_windows_stack() {
         String::from_utf8_lossy(&set_out.stderr)
     );
 
-    let after_out = Command::new(exe)
+    let after_out = Command::new(bin_path())
         .arg("--settings-describe")
         .env("DISC_LIBRARY_DATA", scratch.path())
         .env_remove("RUST_MIN_STACK")
@@ -236,7 +236,7 @@ fn settings_describe_scoped_error_does_not_affect_subsequent_describe() {
     let exe = Path::new(bin_path());
     let scratch = ScratchDir::new("scoped-error");
 
-    let bad = Command::new(exe)
+    let bad = Command::new(bin_path())
         .args(["--settings-describe", "unexpected-extra-arg"])
         .env("DISC_LIBRARY_DATA", scratch.path())
         .env_remove("RUST_MIN_STACK")
@@ -247,7 +247,7 @@ fn settings_describe_scoped_error_does_not_affect_subsequent_describe() {
         "unexpected extra argument to --settings-describe must fail cleanly"
     );
 
-    let good = Command::new(exe)
+    let good = Command::new(bin_path())
         .arg("--settings-describe")
         .env("DISC_LIBRARY_DATA", scratch.path())
         .env_remove("RUST_MIN_STACK")
