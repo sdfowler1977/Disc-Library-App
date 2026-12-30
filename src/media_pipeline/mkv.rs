@@ -257,26 +257,50 @@ impl MkvWriter {
     ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, tags, attachments, false, "matroska")
+        Self::with_file(file, title, tracks, &[], tags, attachments, false, "matroska")
     }
 
     /// Start a WebM file (`DocType = "webm"`).
     pub fn create_webm(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create WebM file {}: {e}", output.display()))?;
-        Self::with_file(file, title, tracks, &[], &[], false, "webm")
+        Self::with_file(file, title, tracks, &[], &[], &[], false, "webm")
     }
 
     /// A seekable output owned by the caller. Emit each block directly in
     /// its own sized cluster instead of buffering copies of media payloads.
     pub fn streaming(file: File, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
-        Self::with_file(file, title, tracks, &[], &[], true, "matroska")
+        Self::with_file(file, title, tracks, &[], &[], &[], true, "matroska")
+    }
+
+    /// Create a Matroska or WebM writer over a caller-owned seekable file,
+    /// carrying explicit per-track audio bit depths, tags, and attachments.
+    pub fn create_with_options(
+        file: File,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+        audio_bit_depths: &[(u64, u16)],
+        tags: &[(String, String)],
+        attachments: &[MkvAttachment],
+        doc_type: &str,
+    ) -> R<Self> {
+        Self::with_file(
+            file,
+            title,
+            tracks,
+            audio_bit_depths,
+            tags,
+            attachments,
+            false,
+            doc_type,
+        )
     }
 
     fn with_file(
         file: File,
         title: &str,
         tracks: &[MkvTrackSpec],
+        audio_bit_depths: &[(u64, u16)],
         tags: &[(String, String)],
         attachments: &[MkvAttachment],
         direct_blocks: bool,
@@ -406,7 +430,12 @@ impl MkvWriter {
                     let mut abody = Vec::new();
                     abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
-                    if tr.codec_id == "A_PCM/FLOAT/IEEE" {
+                    if let Some(&(_, bits)) = audio_bit_depths
+                        .iter()
+                        .find(|&&(num, bits)| num == tr.track_number && bits > 0)
+                    {
+                        abody.extend_from_slice(&elem_uint(0x6264, u64::from(bits)));
+                    } else if tr.codec_id == "A_PCM/FLOAT/IEEE" {
                         abody.extend_from_slice(&elem_uint(0x6264, 32));
                     }
                     entry.extend_from_slice(&elem_bytes(0xE1, &abody));
@@ -3642,7 +3671,6 @@ fn build_simple_block(track_num: u64, rel_ts: i16, keyframe: bool, data: &[u8]) 
 
 /// Build an Xiph-laced `CodecPrivate` blob for Matroska `A_VORBIS` from the
 /// 3 Vorbis header packets (`\x01vorbis`, `\x03vorbis`, `\x05vorbis`).
-#[cfg(test)]
 pub fn xiph_lace_vorbis_headers(headers: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if headers.len() != 3 {
         return Err("Matroska A_VORBIS requires exactly 3 header packets".into());

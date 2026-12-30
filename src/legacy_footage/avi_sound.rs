@@ -70,25 +70,99 @@ impl AudioLayout {
             }
             Ok(())
         })?;
+        let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+        let header = MediaSpan { start: 0, end: file_len }.prefix::<12>(file)?;
+        let first_end = 8 + u64::from(u32le(&header, 4)?);
+        if first_end > file_len {
+            return Err("Truncated AVI RIFF segment".into());
+        }
+        let mut segment_spans = vec![MediaSpan {
+            start: 12,
+            end: first_end,
+        }];
+        let mut pos = first_end.checked_add(first_end & 1).unwrap_or(file_len);
+        while pos < file_len {
+            if file_len - pos < 8 {
+                return Err("Truncated trailing AVI chunk".into());
+            }
+            let chunk_hdr = MediaSpan {
+                start: pos,
+                end: file_len,
+            }
+            .prefix::<8>(file)?;
+            let tag: [u8; 4] = chunk_hdr[..4].try_into().unwrap();
+            let size = u64::from(u32le(&chunk_hdr, 4)?);
+            let body_start = pos + 8;
+            let body_end = body_start
+                .checked_add(size)
+                .ok_or("AVI segment size overflow")?;
+            if body_end > file_len {
+                return Err("Trailing AVI segment exceeds file length".into());
+            }
+            if &tag == b"RIFF" {
+                if size < 4 {
+                    return Err("Truncated OpenDML AVIX segment".into());
+                }
+                let form = MediaSpan {
+                    start: body_start,
+                    end: body_end,
+                }
+                .prefix::<4>(file)?;
+                if &form != b"AVIX" {
+                    return Err("Unsupported trailing RIFF form in AVI".into());
+                }
+                let seg_body = MediaSpan {
+                    start: body_start + 4,
+                    end: body_end,
+                };
+                segment_spans.push(seg_body);
+                avi_chunks(file, seg_body, |file, sub_tag, sub_span| {
+                    if sub_tag == b"LIST" {
+                        let (kind, body) = avi_list(file, sub_span)?;
+                        if &kind == b"movi" {
+                            avi_movie(file, body, |_, mtag, mspan| {
+                                if &mtag[2..] == b"wb"
+                                    && std::str::from_utf8(&mtag[..2])
+                                        .ok()
+                                        .and_then(|s| s.parse().ok())
+                                        == Some(idx)
+                                {
+                                    let len = mspan.len()?;
+                                    if len % (channels * depth) != 0 {
+                                        return Err("Partial AVI audio frame".into());
+                                    }
+                                    frames += len / (channels * depth);
+                                    budget.push(&mut spans, mspan)?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                    }
+                    Ok(())
+                })?;
+            } else if &tag != b"JUNK" {
+                return Err("Unexpected trailing chunk outside AVI RIFF segments".into());
+            }
+            pos = body_end
+                .checked_add(size & 1)
+                .ok_or("AVI segment padding overflow")?;
+        }
         if frames == 0 {
             return Err("Empty AVI audio track".into());
         }
-        let end = file.metadata().map_err(|e| e.to_string())?.len();
-        let header = MediaSpan { start: 0, end }.prefix::<12>(file)?;
-        if 8 + u64::from(u32le(&header, 4)?) != end {
-            return Err("Expected a single complete AVI segment".into());
-        }
         let mut metadata = Vec::new();
-        avi_chunks(file, MediaSpan { start: 12, end }, |file, tag, span| {
-            if matches!(
-                tag,
-                b"ISFT" | b"ICMT" | b"IDIT" | b"ID3 " | b"ID32" | b"JUNK"
-            ) || (tag == b"LIST" && &avi_list(file, span)?.0 == b"INFO")
-            {
-                budget.push(&mut metadata, span)?;
-            }
-            Ok(())
-        })?;
+        for seg in segment_spans {
+            avi_chunks(file, seg, |file, tag, span| {
+                if matches!(
+                    tag,
+                    b"ISFT" | b"ICMT" | b"IDIT" | b"ID3 " | b"ID32" | b"JUNK"
+                ) || (tag == b"LIST" && &avi_list(file, span)?.0 == b"INFO")
+                {
+                    budget.push(&mut metadata, span)?;
+                }
+                Ok(())
+            })?;
+        }
         Ok(Self {
             rate,
             channels,
@@ -100,6 +174,18 @@ impl AudioLayout {
             metadata,
             frames,
         })
+    }
+
+    pub fn bit_depth_label(&self) -> &'static str {
+        match (self.float, self.depth) {
+            (false, 1) => "8",
+            (false, 2) => "16",
+            (false, 3) => "24",
+            (false, 4) => "32",
+            (true, 4) => "32f",
+            (true, 8) => "64f",
+            _ => "16",
+        }
     }
 
     pub fn frames(&self) -> usize {

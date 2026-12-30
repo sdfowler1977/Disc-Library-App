@@ -39,6 +39,33 @@ fn properties(name: &str, props: &mut Value) {
             props["offset_ms"]["description"] = json!("Manual audio lag in ms. Positive means sound arrives late.");
             props["target_ms"]["description"] = json!("Desired audio lag after correction in ms.");
             props["audio_track"]["description"] = json!("Zero-based audio track in container order.");
+            props["audio_codec"]["description"] = json!("Output audio codec: auto preserves lossless source codec/precision, or choose pcm, alac, flac, aac, ac3, opus, or vorbis.");
+            props["audio_bit_depth"] = json!({
+                "type": ["string", "integer"],
+                "enum": ["auto", "16", "24", "32", "32f", "64f", 16, 24, 32],
+                "description": "Output sample depth/format for PCM, ALAC, or FLAC (auto preserves source precision)."
+            });
+            props["audio_bitrate_kbps"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": u32::MAX,
+                "description": "Output bitrate in kbps for lossy codecs (0 selects codec default)."
+            });
+            props["segments"] = json!({
+                "type": "array",
+                "description": "Optional ordered non-overlapping timing segments for abrupt timing changes.",
+                "items": {
+                    "type": "object",
+                    "required": ["start_ms", "end_ms"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "start_ms": {"type": "number", "minimum": 0},
+                        "end_ms": {"type": "number", "exclusiveMinimum": 0},
+                        "offset_ms": {"type": "number"},
+                        "drift_ppm": {"type": "number", "exclusiveMinimum": -1000000}
+                    }
+                }
+            });
             props["source"]["minLength"] = json!(1);
             props["output"]["minLength"] = json!(1);
         }

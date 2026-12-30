@@ -12,7 +12,10 @@ use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
 #[path = "audio_replacement.rs"]
 mod audio_replacement;
-pub use audio_replacement::{replace_soundtrack, presentation_span};
+pub use audio_replacement::{
+    presentation_span, replace_soundtrack, replace_soundtrack_with_spec, AudioOutputSpec,
+    OutputBitDepth, OutputCodec,
+};
 
 /// One output sample for an MP4 track copy.
 #[derive(Clone, Debug, PartialEq, Eq)]

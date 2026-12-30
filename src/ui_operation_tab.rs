@@ -7090,7 +7090,16 @@ fn format_lip_sync_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(ms) = response["applied_offset_ms"].as_f64() {
         let direction = if ms < 0.0 { "Delayed" } else { "Advanced" };
-        lines.push(format!("{direction} {:.1} ms   ·   Clock correction {:+.1} ppm   ·   Pitch preserved",
+        let codec = response["audio_codec"].as_str().unwrap_or("");
+        let depth = response["audio_bit_depth"].as_str().unwrap_or("");
+        let fmt = if !codec.is_empty() && !depth.is_empty() {
+            format!("   ·   {codec} ({depth})")
+        } else if !codec.is_empty() {
+            format!("   ·   {codec}")
+        } else {
+            String::new()
+        };
+        lines.push(format!("{direction} {:.1} ms   ·   Clock {:+.1} ppm{fmt}",
             ms.abs(), response["applied_drift_ppm"].as_f64().unwrap_or_default()));
     }
     lines.push(format!("{} × {}   ·   {} pictures   ·   Track {}   ·   {} Hz   ·   {} channels",
@@ -7098,6 +7107,23 @@ fn format_lip_sync_lines(response: &OperationValue) -> Vec<String> {
         response["sample_rate"], response["channels"]));
     if let Some(path) = response["output"].as_str() {
         push_wrapped(&mut lines, path.to_owned());
+    }
+    for seg in response["segments"].as_array().into_iter().flatten() {
+        if let (Some(a), Some(b)) = (seg["start_ms"].as_f64(), seg["end_ms"].as_f64()) {
+            let lag = seg["applied_offset_ms"]
+                .as_f64()
+                .or_else(|| seg["offset_ms"].as_f64())
+                .unwrap_or(0.0);
+            let drift = seg["applied_drift_ppm"]
+                .as_f64()
+                .or_else(|| seg["drift_ppm"].as_f64())
+                .unwrap_or(0.0);
+            lines.push(format!(
+                "Segment {:.2}–{:.2} s   ·   Lag {lag:+.1} ms   ·   Drift {drift:+.1} ppm",
+                a / 1000.0,
+                b / 1000.0
+            ));
+        }
     }
     for window in response["observations"].as_array().into_iter().flatten() {
         if let (Some(time), Some(lag), Some(confidence)) =
@@ -13737,6 +13763,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "lip_sync_correction" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -17777,9 +17805,10 @@ impl App {
         let hint = if self.operation.kind == "lip_sync_correction" {
             let default = &self.operation.remap_defaults[key];
             match key {
-                "source" => "MP4, MOV or PCM AVI".into(),
-                "output" => "Same format as source".into(),
+                "source" => "MP4, MOV, MKV, WebM or AVI".into(),
+                "output" => "Matching container path".into(),
                 "workers" if default == 0 => "Automatic (0)".into(),
+                "audio_bitrate_kbps" if default == 0 => "Automatic (0)".into(),
                 _ => format!("Default   {default}"),
             }
         } else if self.operation.kind == "target_quality_encoding" {
@@ -19584,6 +19613,8 @@ impl App {
                     "Photos in order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
+                } else if self.operation.kind == "lip_sync_correction" && key == "segments" {
+                    "Timing segments".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
                     "Reel sources".into()
                 } else {
@@ -19710,6 +19741,8 @@ impl App {
                         ("lip_sync_correction", "mode") => "Correction".into(),
                         ("lip_sync_correction", "offset_mode") => "Audio lag".into(),
                         ("lip_sync_correction", "mouth_mode") => "Mouth location".into(),
+                        ("lip_sync_correction", "audio_codec") => "Output audio codec".into(),
+                        ("lip_sync_correction", "audio_bit_depth") => "Output bit depth".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -19874,6 +19907,28 @@ impl App {
                             "surround_5_1" => "5.1 Surround".to_owned(),
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
+                        }
+                    } else if self.operation.kind == "lip_sync_correction" && key == "audio_codec" {
+                        match current {
+                            "" | "auto" => "Auto (preserve)".to_owned(),
+                            "pcm" => "PCM".to_owned(),
+                            "alac" => "ALAC".to_owned(),
+                            "flac" => "FLAC".to_owned(),
+                            "aac" => "AAC".to_owned(),
+                            "ac3" => "AC-3".to_owned(),
+                            "opus" => "Opus".to_owned(),
+                            "vorbis" => "Vorbis".to_owned(),
+                            other => other.to_owned(),
+                        }
+                    } else if self.operation.kind == "lip_sync_correction" && key == "audio_bit_depth" {
+                        match current {
+                            "" | "auto" => "Auto (source)".to_owned(),
+                            "16" => "16-bit int".to_owned(),
+                            "24" => "24-bit int".to_owned(),
+                            "32" => "32-bit int".to_owned(),
+                            "32f" => "32-bit float".to_owned(),
+                            "64f" => "64-bit float".to_owned(),
+                            other => other.to_owned(),
                         }
                     } else if self.operation.kind == "live_voice_chain" && key == "format" {
                         if current.is_empty() || current == "auto" {
@@ -20084,6 +20139,7 @@ impl App {
                         "max_offset_ms" => "Search either side (ms)", "step_ms" => "Lag step (ms)",
                         "window_ms" => "Drift window (ms)", "min_confidence" => "Minimum confidence (0–1)",
                         "analysis_width" => "Analysis width (px, 0 = source)", "audio_track" => "Audio track (first = 0)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps, 0 = auto)",
                         "speech_low_hz" => "Speech band low (Hz)", "speech_high_hz" => "Speech band high (Hz)",
                         "mouth_x" => "Region left (0–1)", "mouth_y" => "Region top (0–1)",
                         "mouth_width" => "Region width (0–1)", "mouth_height" => "Region height (0–1)",
@@ -25607,8 +25663,15 @@ mod operation_tests {
                 canvas.save_snapshot(path.to_str().unwrap(), name);
             }
         };
-        app.action(r#"cfg:set:lip_sync_correction:{"mode":"constant","workers":2,"sensitivity":0.8}"#).unwrap();
-        for invalid in [r#"{"source":"x.mov"}"#, r#"{"overwrite":true}"#, r#"{"min_confidence":1.01}"#] {
+        app.action(r#"cfg:set:lip_sync_correction:{"mode":"constant","workers":2,"sensitivity":0.8,"audio_codec":"auto","audio_bit_depth":"auto"}"#).unwrap();
+        for invalid in [
+            r#"{"source":"x.mov"}"#,
+            r#"{"overwrite":true}"#,
+            r#"{"min_confidence":1.01}"#,
+            r#"{"audio_codec":"invalid"}"#,
+            r#"{"audio_bit_depth":"99"}"#,
+            r#"{"segments":[{"start_ms":2000,"end_ms":1000}]}"#,
+        ] {
             assert!(app.action(&format!("cfg:set:lip_sync_correction:{invalid}")).is_err());
         }
         app.action("operations_page").unwrap();
@@ -25618,24 +25681,55 @@ mod operation_tests {
         assert!(app.hits.iter().any(|h| h.action == "op:kind:lip_sync_correction"));
         app.action("op:kind:lip_sync_correction").unwrap();
         assert_eq!(app.operation.remap_defaults["mode"], "constant");
+        let page_names = ["timing", "output", "mouth", "speech"];
         for (page, fields) in widget_list("lip_sync_correction", "fields").chunks(9).enumerate() {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
             for spec in fields {
                 let parts: Vec<_> = spec.split(':').collect();
-                let controls = match parts[1] {
-                    "choice" => parts[2].split('|').map(|v| format!("op:choice:{}:{v}",parts[0])).collect(),
+                let controls: Vec<String> = match parts[1] {
+                    "choice" => {
+                        let opts: Vec<_> = parts[2].split('|').collect();
+                        if opts.len() > 3 {
+                            // Compact cycle button advances from active choice to the next option.
+                            vec![format!("op:choice:{}:{}", parts[0], opts[1])]
+                        } else {
+                            opts.iter().map(|v| format!("op:choice:{}:{v}", parts[0])).collect()
+                        }
+                    }
+                    "list" => vec![format!("op:list:{}", parts[0])],
                     "bool" => vec![format!("op:toggle:{}", parts[0])],
-                    _ => vec![format!("op:field:{}",parts[0])],
+                    _ => vec![format!("op:field:{}", parts[0])],
                 };
                 for action in controls {
                     let hit = app.hits.iter().find(|h| h.action == action).expect(&action);
                     assert!(hit.w > 0 && hit.y + hit.h <= 900, "{action}");
                 }
             }
-            snapshot(&mut canvas, ["timing", "mouth", "speech"][page]);
+            snapshot(&mut canvas, page_names[page]);
         }
+        // Exercise output codec/bit-depth cycle buttons and segments list popup.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:choice:audio_codec:pcm").unwrap();
+        app.action("op:choice:audio_bit_depth:24").unwrap();
+        assert_eq!(app.operation.field("audio_codec"), "pcm");
+        assert_eq!(app.operation.field("audio_bit_depth"), "24");
+        app.action("op:choice:audio_codec:auto").unwrap();
+        app.action("op:choice:audio_bit_depth:auto").unwrap();
+
         app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:list:segments").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:cell:start_ms").unwrap();
+        app.input("0");
+        app.action("op:cell:end_ms").unwrap();
+        app.input("2000");
+        app.action("op:row").unwrap();
+        assert_eq!(app.operation.rows["segments"].len(), 1);
+        app.action("op:row-close").unwrap();
+        app.operation.rows.clear();
         app.draw(&mut canvas);
         for (key, path) in [("source", &source), ("output", &output)] {
             app.action(&format!("op:field:{key}")).unwrap();

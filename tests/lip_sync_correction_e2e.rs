@@ -366,3 +366,315 @@ fn lossless_audio_edits_and_variable_picture_times_are_applied_once() {
     assert!(reason.contains("declared duration"), "{reason}");
     assert_eq!(fs::read(&output).unwrap(), saved);
 }
+
+#[test]
+fn cli_preserves_32bit_alac_precision_and_honors_configurable_output_codec_and_depth() {
+    use disc_library::audio_codecs::alac::{AlacStreamDecoder, AlacStreamEncoder};
+    use disc_library::media_pipeline::{
+        mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer},
+        types::MediaTags,
+    };
+    let data = Workspace::new("precision-codec");
+    let source = data.0.join("alac32.mov");
+    let auto_out = data.0.join("alac32-auto.mov");
+    let flac16_out = data.0.join("flac16.mov");
+    let pcm64_out = data.0.join("pcm64.mov");
+    let aac_out = data.0.join("aac.mov");
+
+    let rate = 16000u32;
+    let frames = 16000usize;
+    let scale = 2_147_483_648.0f64;
+    // Samples include low 8-bit values that cannot survive an f32 downcast.
+    let samples_f64: Vec<f64> = (0..frames)
+        .map(|i| {
+            let raw = (((i as i32) * 19_661) % 1_000_000_000 - 500_000_000) & !0xFF
+                | (((i as i32 * 13 + 7) & 0xFF));
+            f64::from(raw) / scale
+        })
+        .collect();
+    let mut enc = AlacStreamEncoder::new_with_bit_depth(rate, 1, 32).unwrap();
+    let mut writer = Mp4Writer::create(&source, 32, 24, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", *b"    ", Vec::new());
+    writer.set_video_sample_depth(64);
+    let aid = writer.add_audio(AudioTrackSpec::alac(
+        "Master",
+        *b"eng",
+        rate,
+        1,
+        enc.magic_cookie(),
+    ));
+    let mut packets = enc.push_f64(&samples_f64).unwrap();
+    packets.extend(enc.finish().unwrap());
+    for (bytes, n) in packets {
+        writer
+            .write_audio_sample_with_duration(aid, &bytes, n)
+            .unwrap();
+    }
+    for _ in 0..25 {
+        writer
+            .write_video_sample(&vec![128; 32 * 24 * 8], true)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    // 1. Default auto mode preserves 32-bit ALAC precision bit-for-bit without f32 loss.
+    let auto_report = data.run(json!({
+        "source": source,
+        "output": auto_out,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 50
+    }));
+    assert_eq!(auto_report["source_audio_codec"], "alac");
+    assert_eq!(auto_report["source_audio_bit_depth"], "32");
+    assert_eq!(auto_report["audio_codec"], "alac");
+    assert_eq!(auto_report["audio_bit_depth"], "32");
+
+    let tracks = mp4::read_tracks(&auto_out).unwrap();
+    let dec = AlacStreamDecoder::new(&tracks[1].alac_cookie).unwrap();
+    assert_eq!(dec.bit_depth(), 32);
+    let mut f = File::open(&auto_out).unwrap();
+    let mut decoded = Vec::new();
+    for i in 0..tracks[1].sizes.len() {
+        let pkt = mp4::read_sample(&mut f, &tracks[1], i).unwrap();
+        dec.decode_packet_f64(&pkt, &mut decoded).unwrap();
+    }
+    assert_eq!(decoded.len(), frames);
+    // 50 ms at 16 kHz = 800 samples shifted left; every remaining sample matches exact 32-bit int.
+    for i in 0..(frames - 800) {
+        assert_eq!(
+            (decoded[i] * scale).round() as i64,
+            (samples_f64[i + 800] * scale).round() as i64,
+            "32-bit ALAC LSB lost at sample {i}"
+        );
+    }
+    assert!(decoded[frames - 800..].iter().all(|&x| x == 0.0));
+
+    // 2. Explicit FLAC 16-bit via CLI flags.
+    let flac_report = parse(
+        data.command()
+            .args([
+                "--source",
+                source.to_str().unwrap(),
+                "--output",
+                flac16_out.to_str().unwrap(),
+                "--mode",
+                "constant",
+                "--offset-mode",
+                "manual",
+                "--offset-ms",
+                "25",
+                "--audio-codec",
+                "flac",
+                "--audio-bit-depth",
+                "16",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(flac_report["audio_codec"], "fLaC");
+    assert_eq!(flac_report["audio_bit_depth"], "16");
+    let flac_tracks = mp4::read_tracks(&flac16_out).unwrap();
+    assert_eq!(flac_tracks[1].codec, "fLaC");
+
+    // 3. Explicit PCM 64-bit float output.
+    let pcm64_report = data.run(json!({
+        "source": source,
+        "output": pcm64_out,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 0,
+        "audio_codec": "pcm",
+        "audio_bit_depth": "64f"
+    }));
+    assert_eq!(pcm64_report["audio_codec"], "fl64");
+    assert_eq!(pcm64_report["audio_bit_depth"], "64f");
+    let pcm64_tracks = mp4::read_tracks(&pcm64_out).unwrap();
+    let mut pf = File::open(&pcm64_out).unwrap();
+    let pcm64_samples = pcm64_tracks[1].read_pcm_samples_f64(&mut pf).unwrap();
+    assert_eq!(pcm64_samples.len(), frames);
+    assert!((pcm64_samples[100] - samples_f64[100]).abs() < 1e-12);
+
+    // 4. Explicit AAC-LC with custom bitrate.
+    let aac_report = data.run(json!({
+        "source": source,
+        "output": aac_out,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 0,
+        "audio_codec": "aac",
+        "audio_bitrate_kbps": 192
+    }));
+    assert_eq!(aac_report["audio_codec"], "mp4a");
+    let aac_tracks = mp4::read_tracks(&aac_out).unwrap();
+    assert_eq!(aac_tracks[1].codec, "mp4a");
+
+    // 5. Scoped failures for invalid codec/depth/container combinations leave existing file intact.
+    fs::write(&aac_out, b"keep-me").unwrap();
+    for bad in [
+        json!({"source": source, "output": aac_out, "overwrite": true, "offset_mode": "manual", "audio_codec": "opus"}),
+        json!({"source": source, "output": aac_out, "overwrite": true, "offset_mode": "manual", "audio_codec": "alac", "audio_bit_depth": "32f"}),
+        json!({"source": source, "output": aac_out, "overwrite": true, "offset_mode": "manual", "audio_codec": "flac", "audio_bitrate_kbps": 128}),
+    ] {
+        data.fail(bad);
+        assert_eq!(fs::read(&aac_out).unwrap(), b"keep-me");
+    }
+}
+
+#[test]
+fn cli_mkv_container_corrects_lag_preserves_tracks_and_supports_codec_selection() {
+    use disc_library::media_pipeline::mkv;
+    let data = Workspace::new("mkv");
+    let source = data.0.join("dialogue.mkv");
+    let aligned_flac = data.0.join("aligned-flac.mkv");
+    let aligned_pcm = data.0.join("aligned-pcm.mkv");
+    let aligned_opus = data.0.join("aligned-opus.mkv");
+    fixture::mkv_movie(&source, 140, 5);
+
+    // 1. Auto-mode MKV correction preserves lossless FLAC and reduces lag.
+    let report = data.run(json!({
+        "source": source,
+        "output": aligned_flac,
+        "mode": "constant",
+        "max_offset_ms": 400
+    }));
+    eprintln!("mkv flac {report}");
+    assert_eq!(report["source_audio_codec"], "A_FLAC");
+    assert_eq!(report["audio_codec"], "A_FLAC");
+    assert_eq!(report["audio_bit_depth"], "24");
+    assert!((report["applied_offset_ms"].as_f64().unwrap() - 140.0).abs() < 35.0);
+
+    let meta = mkv::read_mkv_metadata(&aligned_flac).unwrap();
+    assert_eq!(meta.tracks.len(), 4);
+    assert_eq!(meta.tracks[0].codec_id, "V_MPEG4/ISO/AVC");
+    assert_eq!(meta.tracks[1].codec_id, "A_FLAC");
+    assert_eq!(meta.tracks[2].codec_id, "A_PCM/INT/LIT");
+    assert_eq!(meta.tracks[3].codec_id, "S_TEXT/UTF8");
+    assert_eq!(meta.chapters.len(), 1);
+    assert_eq!(meta.title.as_deref(), Some("MKV Dialogue"));
+
+    let residual = data.run(json!({
+        "source": aligned_flac,
+        "mode": "analyze",
+        "max_offset_ms": 400
+    }));
+    assert!(
+        residual["constant_ms"].as_f64().unwrap().abs() < 25.0,
+        "MKV residual too large: {residual}"
+    );
+
+    // 2. Explicit PCM 32-bit float output in MKV.
+    let pcm_report = data.run(json!({
+        "source": source,
+        "output": aligned_pcm,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 140,
+        "audio_codec": "pcm",
+        "audio_bit_depth": "32f"
+    }));
+    assert_eq!(pcm_report["audio_codec"], "A_PCM/FLOAT/IEEE");
+    assert_eq!(pcm_report["audio_bit_depth"], "32f");
+    let pcm_meta = mkv::read_mkv_metadata(&aligned_pcm).unwrap();
+    assert_eq!(pcm_meta.tracks[1].codec_id, "A_PCM/FLOAT/IEEE");
+    assert_eq!(pcm_meta.tracks[1].bit_depth, 32);
+
+    // 3. Explicit Opus output in MKV with custom bitrate.
+    let opus_report = data.run(json!({
+        "source": source,
+        "output": aligned_opus,
+        "mode": "constant",
+        "offset_mode": "manual",
+        "offset_ms": 140,
+        "audio_codec": "opus",
+        "audio_bitrate_kbps": 128
+    }));
+    assert_eq!(opus_report["audio_codec"], "A_OPUS");
+    let opus_meta = mkv::read_mkv_metadata(&aligned_opus).unwrap();
+    assert_eq!(opus_meta.tracks[1].codec_id, "A_OPUS");
+}
+
+#[test]
+fn cli_and_rpc_multi_segment_timing_corrects_abrupt_sync_jump() {
+    let data = Workspace::new("segments");
+    let source = data.0.join("abrupt-jump.mov");
+    let output = data.0.join("abrupt-fixed.mov");
+    // 10-second clip: [0, 5000ms) has +160ms lag; [5000, 10000ms) abruptly jumps to -150ms.
+    fixture::segmented_movie(&source, &[(5000, 160), (10000, -150)], 10);
+
+    let segments = json!([
+        {"start_ms": 0.0, "end_ms": 5000.0},
+        {"start_ms": 5000.0, "end_ms": 10000.0}
+    ]);
+    let report = data.run(json!({
+        "source": source,
+        "output": output,
+        "mode": "constant",
+        "max_offset_ms": 400,
+        "segments": segments
+    }));
+    eprintln!("segmented {report}");
+    let segs = report["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 2);
+    assert!(
+        (segs[0]["applied_offset_ms"].as_f64().unwrap() - 160.0).abs() < 35.0,
+        "segment 0: {report}"
+    );
+    assert!(
+        (segs[1]["applied_offset_ms"].as_f64().unwrap() + 150.0).abs() < 35.0,
+        "segment 1: {report}"
+    );
+
+    // Re-analyze the corrected movie across both segments to prove residual alignment.
+    let check_report = data.run(json!({
+        "source": output,
+        "mode": "analyze",
+        "max_offset_ms": 400,
+        "segments": segments
+    }));
+    eprintln!("segmented residual {check_report}");
+    let check_segs = check_report["segments"].as_array().unwrap();
+    assert_eq!(check_segs.len(), 2);
+    assert!(
+        check_segs[0]["constant_ms"].as_f64().unwrap().abs() < 30.0,
+        "segment 0 residual: {check_report}"
+    );
+    assert!(
+        check_segs[1]["constant_ms"].as_f64().unwrap().abs() < 30.0,
+        "segment 1 residual: {check_report}"
+    );
+
+    // Verify served RPC exposes and executes segments + output codec/depth controls.
+    rpc::enable_mcp_settings(&data.0);
+    let (_server, port, key) = rpc::start_serve(&data.0);
+    let catalog = rpc::rpc_call(port, &key, "tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == NAME)
+        .unwrap();
+    let props = &tool["inputSchema"]["properties"];
+    for field in ["audio_codec", "audio_bit_depth", "audio_bitrate_kbps", "segments"] {
+        assert!(props.get(field).is_some(), "missing RPC schema field {field}");
+    }
+    let rpc_out = data.0.join("rpc-fixed.mov");
+    let rpc_report = rpc::tool_call(
+        port,
+        &key,
+        NAME,
+        json!({
+            "source": source,
+            "output": rpc_out,
+            "mode": "constant",
+            "max_offset_ms": 400,
+            "audio_codec": "alac",
+            "audio_bit_depth": "24",
+            "segments": segments
+        }),
+    );
+    assert_eq!(rpc_report["audio_codec"], "alac");
+    assert_eq!(rpc_report["audio_bit_depth"], "24");
+    assert_eq!(rpc_report["segments"].as_array().unwrap().len(), 2);
+}

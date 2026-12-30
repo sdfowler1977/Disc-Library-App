@@ -3614,6 +3614,10 @@ fn lip_sync_correction_settings_retain_signed_values_and_worker_count() {
     assert_eq!(options["offset_mode"], "auto");
     assert_eq!(options["mode"], "drift");
     assert_eq!(options["workers"], 0);
+    assert_eq!(options["audio_codec"], "auto");
+    assert_eq!(options["audio_bit_depth"], "auto");
+    assert_eq!(options["audio_bitrate_kbps"], 0);
+    assert_eq!(options["segments"], json!([]));
     for transient in ["source", "output", "overwrite"] {
         assert!(options.get(transient).is_none());
     }
@@ -3621,6 +3625,13 @@ fn lip_sync_correction_settings_retain_signed_values_and_worker_count() {
     options["offset_ms"] = json!(-17.125);
     options["drift_ppm"] = json!(-512.0625);
     options["workers"] = json!(521);
+    options["audio_codec"] = json!("alac");
+    options["audio_bit_depth"] = json!("32");
+    options["audio_bitrate_kbps"] = json!(0);
+    options["segments"] = json!([
+        {"start_ms": 0.0, "end_ms": 5000.0, "offset_ms": 120.5},
+        {"start_ms": 5000.0, "end_ms": 10000.0, "offset_ms": -80.25, "drift_ppm": 250.0}
+    ]);
     registry.set_user(key, SettingValue::Text(options.to_string())).unwrap();
     let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
     let loaded: Value = serde_json::from_str(&restored.get_text(key).unwrap()).unwrap();

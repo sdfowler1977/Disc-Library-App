@@ -5181,7 +5181,7 @@ pub(crate) fn write_rgba_mkv_with_audio(
                 mp4::AudioCodec::Ac3 => ("A_AC3", Vec::new()),
                 mp4::AudioCodec::Pcm { depth } => (
                     match depth {
-                        mp4::PcmDepth::Bits24 => "A_PCM/INT/BIG",
+                        mp4::PcmDepth::Bits24 | mp4::PcmDepth::Bits32 => "A_PCM/INT/BIG",
                         mp4::PcmDepth::Float32 | mp4::PcmDepth::Float64 => "A_PCM/FLOAT/IEEE",
                         mp4::PcmDepth::Bits16 => "A_PCM/INT/LIT",
                     },

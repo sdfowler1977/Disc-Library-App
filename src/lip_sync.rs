@@ -8,7 +8,7 @@ mod timing;
 pub use alignment::{estimate, measure, Estimate, Measurement, Observation};
 pub use mouth::{MouthTracker, Picture};
 use std::sync::atomic::{AtomicBool, Ordering};
-pub use timing::correct;
+pub use timing::{correct, correct_segments};
 
 type R<T> = Result<T, String>;
 
@@ -64,7 +64,7 @@ impl Analysis {
 
 /// Milliseconds of lag at presentation time zero and its rate of change.
 /// A thousand ppm adds one millisecond of lag every second.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Lag {
     pub offset_ms: f64,
     pub drift_ppm: f64,
@@ -83,6 +83,66 @@ impl Lag {
             drift_ppm: self.drift_ppm,
         }
     }
+}
+
+/// Optional user-specified timing segment for abrupt timing changes.
+/// Lag inside a segment is anchored at `start_ms`:
+/// `lag(t) = offset_ms + (t - start_ms) * drift_ppm * 1e-6`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentSpec {
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub offset_ms: Option<f64>,
+    pub drift_ppm: Option<f64>,
+}
+
+/// Resolved timing segment ready for piecewise audio correction.
+/// `lag.offset_ms` is the lag at `start_ms`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SegmentPlan {
+    pub start_ms: f64,
+    pub end_ms: f64,
+    pub lag: Lag,
+}
+
+impl SegmentPlan {
+    pub fn correction(self, target_ms: f64) -> Self {
+        Self {
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            lag: self.lag.correction(target_ms),
+        }
+    }
+}
+
+pub fn validate_segments(segments: &[SegmentSpec]) -> R<()> {
+    let mut prev_end: Option<f64> = None;
+    for seg in segments {
+        if !seg.start_ms.is_finite()
+            || !seg.end_ms.is_finite()
+            || seg.start_ms < 0.0
+            || seg.end_ms <= seg.start_ms
+        {
+            return Err("Each timing segment needs 0 <= start_ms < end_ms".into());
+        }
+        if let Some(prev) = prev_end {
+            if seg.start_ms < prev {
+                return Err("Timing segments must be ordered and non-overlapping".into());
+            }
+        }
+        if let Some(offset) = seg.offset_ms {
+            if !offset.is_finite() {
+                return Err("Segment offset_ms must be finite".into());
+            }
+        }
+        if let Some(drift) = seg.drift_ppm {
+            if !drift.is_finite() || drift <= -1e6 {
+                return Err("Segment drift_ppm must be finite and preserve a forward clock".into());
+            }
+        }
+        prev_end = Some(seg.end_ms);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -327,5 +387,64 @@ mod tests {
             assert!(((r.y + r.height / 2.) * 112. - 70.).abs() < 6., "{r:?}");
             assert!(((r.x + r.width / 2.) * 96. - x as f64).abs() < 6., "{r:?}");
         }
+    }
+
+    #[test]
+    fn correct_segments_handles_abrupt_offset_jumps_and_validates_order() {
+        assert!(validate_segments(&[
+            SegmentSpec { start_ms: 500., end_ms: 1000., offset_ms: Some(0.), drift_ppm: None },
+            SegmentSpec { start_ms: 400., end_ms: 900., offset_ms: Some(0.), drift_ppm: None },
+        ])
+        .is_err());
+        assert!(validate_segments(&[SegmentSpec {
+            start_ms: 100.,
+            end_ms: 100.,
+            offset_ms: None,
+            drift_ppm: None,
+        }])
+        .is_err());
+
+        // 2 seconds at 8000 Hz stereo = 16000 frames.
+        // First half [0, 1000ms) has +100ms offset; second half [1000, 2000ms) jumps to -150ms.
+        let frames = 16_000usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let v = (i as f64) / (frames as f64);
+            samples.push(v);
+            samples.push(-v);
+        }
+        let plans = [
+            SegmentPlan {
+                start_ms: 0.,
+                end_ms: 1000.,
+                lag: Lag {
+                    offset_ms: 100.,
+                    drift_ppm: 0.,
+                },
+            },
+            SegmentPlan {
+                start_ms: 1000.,
+                end_ms: 2000.,
+                lag: Lag {
+                    offset_ms: -150.,
+                    drift_ppm: 0.,
+                },
+            },
+        ];
+        let out = correct_segments(
+            voice(&samples),
+            &plans,
+            40.,
+            8.,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(out.len(), samples.len());
+        // Inside segment 1 (frame 4000 = 500ms), +100ms = +800 frames => source frame 4800.
+        assert!((out[4000 * 2] - samples[4800 * 2]).abs() < 1e-12);
+        assert_eq!(out[4000 * 2], -out[4000 * 2 + 1]);
+        // Inside segment 2 (frame 12000 = 1500ms), -150ms = -1200 frames => source frame 10800.
+        assert!((out[12000 * 2] - samples[10800 * 2]).abs() < 1e-12);
+        assert_eq!(out[12000 * 2], -out[12000 * 2 + 1]);
     }
 }

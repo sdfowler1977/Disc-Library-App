@@ -721,6 +721,103 @@ fn build_vorbis_comment(language: [u8; 3], name: &str) -> Vec<u8> {
     body
 }
 
+fn f64_to_flac_i64(sample: f64, bps: u8) -> i64 {
+    if !sample.is_finite() {
+        return 0;
+    }
+    let half = (1i64 << (bps - 1)) as f64;
+    let min = -(1i64 << (bps - 1));
+    let max = (1i64 << (bps - 1)) - 1;
+    ((sample * half).round() as i64).clamp(min, max)
+}
+
+/// Encode interleaved `f64` samples into `(fLaC + STREAMINFO header, Vec<(raw_flac_frame, frame_samples)>)`
+/// at an explicit bit depth (`8`, `16`, or `24`) without downcasting through `f32`.
+pub fn encode_flac_packets_f64(
+    samples: &[f64],
+    sample_rate: u32,
+    channels: usize,
+    bps: u8,
+) -> Result<(Vec<u8>, Vec<(Vec<u8>, u32)>), String> {
+    if channels == 0 || samples.is_empty() || samples.len() % channels != 0 {
+        return Err("FLAC track has no complete audio frames".into());
+    }
+    if channels > 8 {
+        return Err(format!("FLAC supports 1 to 8 channels, got {channels}"));
+    }
+    if sample_rate == 0 || sample_rate > 655_350 {
+        return Err(format!("Unsupported FLAC sample rate {sample_rate}"));
+    }
+    if !matches!(bps, 8 | 16 | 24) {
+        return Err(format!(
+            "FLAC supports 8, 16, or 24-bit integer samples, got {bps}"
+        ));
+    }
+    let total_frames = samples.len() / channels;
+    let bytes_per_sample = usize::from(bps / 8);
+    let mut md5 = Md5::new();
+    let mut packets = Vec::with_capacity(total_frames.div_ceil(DEFAULT_BLOCK_SIZE));
+    let mut min_frame = u32::MAX;
+    let mut max_frame = 0u32;
+    let mut min_block = u16::MAX;
+    let mut max_block = 0u16;
+    let schedule = crate::media_pipeline::compute::ConversionSchedule::current();
+    let encode = |frame_index: usize| {
+        let pos = frame_index * DEFAULT_BLOCK_SIZE;
+        let count = (total_frames - pos).min(DEFAULT_BLOCK_SIZE);
+        let mut ch_blocks = vec![Vec::with_capacity(count); channels];
+        let mut raw = Vec::with_capacity(bytes_per_sample * channels * count);
+        for i in 0..count {
+            let base = (pos + i) * channels;
+            for ch in 0..channels {
+                let sample = f64_to_flac_i64(samples[base + ch], bps);
+                ch_blocks[ch].push(sample);
+                raw.extend_from_slice(&sample.to_le_bytes()[..bytes_per_sample]);
+            }
+        }
+        (
+            encode_frame(&ch_blocks, sample_rate, frame_index as u64, bps),
+            count,
+            raw,
+        )
+    };
+    let width = schedule.as_ref().map_or(1, |s| s.workers);
+    let blocks = total_frames.div_ceil(DEFAULT_BLOCK_SIZE);
+    for base in (0..blocks).step_by(width) {
+        let frames = match &schedule {
+            Some(s) => s.ordered(width.min(blocks - base), |i| encode(base + i)),
+            None => vec![encode(base)],
+        };
+        for (frame_bytes, count, raw) in frames {
+            md5.update(&raw);
+            let len = frame_bytes.len() as u32;
+            min_frame = min_frame.min(len);
+            max_frame = max_frame.max(len);
+            min_block = min_block.min(count as u16);
+            max_block = max_block.max(count as u16);
+            packets.push((frame_bytes, count as u32));
+        }
+    }
+    let digest = md5.finalize();
+    let streaminfo = build_streaminfo(
+        sample_rate,
+        channels,
+        bps,
+        total_frames as u64,
+        min_block,
+        max_block,
+        min_frame.min(0xFF_FFFF),
+        max_frame.min(0xFF_FFFF),
+        digest,
+    );
+    let mut header = Vec::with_capacity(42);
+    header.extend_from_slice(b"fLaC");
+    header.push(0x80);
+    header.extend_from_slice(&[0x00, 0x00, 34]);
+    header.extend_from_slice(&streaminfo);
+    Ok((header, packets))
+}
+
 /// Encode a `PcmTrack` into `(fLaC + STREAMINFO header, Vec<(raw_flac_frame, frame_samples)>)`
 /// suitable for both native `.flac` files and Matroska `A_FLAC` / Ogg FLAC containers.
 pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u32)>), String> {
@@ -1552,6 +1649,72 @@ pub fn decode_flac(bytes: &[u8]) -> Result<PcmTrack, String> {
     track.language = language;
     track.name = name;
     Ok(track)
+}
+
+/// Decode standalone FLAC frames directly into `f64` samples without downcasting
+/// through `f32`, returning `(sample_rate, channels, bits_per_sample, samples)`.
+pub fn decode_flac_packets_f64(
+    header: &[u8],
+    packets: &[Vec<u8>],
+) -> Result<(u32, usize, u8, Vec<f64>), String> {
+    let mut language = *b"und";
+    let mut name = "Sound".to_owned();
+    let info = if header.len() >= 42 && &header[..4] == b"fLaC" {
+        let mut pos = 4usize;
+        let mut found = None;
+        while pos + 4 <= header.len() {
+            let h = header[pos];
+            let last = (h & 0x80) != 0;
+            let btype = h & 0x7F;
+            let len = (usize::from(header[pos + 1]) << 16)
+                | (usize::from(header[pos + 2]) << 8)
+                | usize::from(header[pos + 3]);
+            pos += 4;
+            if pos + len > header.len() {
+                break;
+            }
+            if btype == 0 {
+                found = Some(parse_streaminfo(&header[pos..pos + len])?);
+            } else if btype == 4 {
+                parse_vorbis_comments(&header[pos..pos + len], &mut language, &mut name);
+            }
+            pos += len;
+            if last {
+                break;
+            }
+        }
+        found.ok_or("FLAC codec header missing STREAMINFO")?
+    } else if header.len() >= 34 {
+        parse_streaminfo(&header[..34])?
+    } else {
+        return Err("FLAC codec private data is truncated".into());
+    };
+    let mut samples = Vec::new();
+    for packet in packets {
+        if packet.is_empty() {
+            continue;
+        }
+        let (_, ch_data, bps) = decode_one_frame(packet, 0, info)?;
+        let channels = ch_data.len();
+        let frames = ch_data[0].len();
+        let scale = (1u64 << (bps - 1)) as f64;
+        samples.reserve(frames * channels);
+        for i in 0..frames {
+            for ch in 0..channels {
+                samples.push(ch_data[ch][i] as f64 / scale);
+            }
+        }
+    }
+    if samples.is_empty() {
+        return Err("FLAC track decoded zero frames".into());
+    }
+    if info.total_samples > 0 {
+        let expected = (info.total_samples as usize).saturating_mul(info.channels);
+        if samples.len() > expected {
+            samples.truncate(expected);
+        }
+    }
+    Ok((info.sample_rate, info.channels, info.bps, samples))
 }
 
 /// Decode standalone FLAC frames given a `fLaC` + `STREAMINFO` (or raw 34-byte
