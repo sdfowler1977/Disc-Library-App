@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:64e40e9fbb3367cf7147e4a7ed05597ad6e3a7ad98fd13a66d55ed61fead83ba",
+  "content_digest": "sha256:7cc9674ba213349c9de2b02d3f005eab310c8c6d8e5c5d7ed4e812f3421e2637",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -338,6 +338,43 @@
         "keyframes:list:time_seconds.float|position.float|angle.float|focus_width.float|transition_width.float|max_blur.float|saturation.float|contrast.float|easing.text",
         "workers:uint",
         "bitrate_kbps:uint"
+      ]
+    },
+    "motion_blur": {
+      "label": "Motion blur",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:directional|radial|zoom",
+        "strength:float",
+        "angle:float",
+        "center_x:float",
+        "center_y:float",
+        "sample_quality:choice:draft|balanced|high|ultra|custom",
+        "samples:uint",
+        "shutter_angle:float",
+        "blend:float",
+        "temporal:bool",
+        "temporal_frames:uint",
+        "temporal_decay:float",
+        "keyframes:list:frame.uint|strength.float|angle.float|center_x.float|center_y.float",
+        "workers:uint",
+        "max_cached_frames:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "bloom_effect": {
+      "label": "Bloom lighting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold:float",
+        "softness:float",
+        "radius:float",
+        "intensity:float",
+        "tint:text",
+        "blend:float",
+        "workers:uint"
       ]
     },
     "watercolor_effect": {
@@ -1708,6 +1745,48 @@
         "dynamics_ratio:float"
       ]
     },
+    "audio_tremolo": {
+      "label": "Tremolo and stereo pan",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:tremolo|auto_pan",
+        "waveform:choice:sine|triangle|smoothed_square",
+        "rate_hz:float",
+        "depth:float",
+        "phase_deg:float",
+        "stereo_offset_deg:float",
+        "mix:float",
+        "square_smoothing:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "buffer_frames:uint",
+        "overwrite:bool"
+      ]
+    },
+    "audio_phaser": {
+      "label": "Audio phaser",
+      "description": "Sweep the sound of an audio or video file. Leave Track blank for all soundtracks.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "stages:uint",
+        "rate_hz:float",
+        "depth:float",
+        "center_hz:float",
+        "feedback:float",
+        "stereo_phase_deg:float",
+        "mix:float",
+        "track:uint",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
+      ]
+    },
     "audio_reverb": {
       "label": "Room acoustics and reverb",
       "fields": [
@@ -2654,6 +2733,28 @@
         "enabled:bool",
         "frame_rate_num:uint",
         "frame_rate_den:uint"
+      ]
+    },
+    "source_scroll": {
+      "label": "Source scroll",
+      "actions": [
+        "set",
+        "clear",
+        "pause",
+        "resume",
+        "reset",
+        "status",
+        "list"
+      ],
+      "fields": [
+        "source:text",
+        "speed_x:float",
+        "speed_y:float",
+        "edge_mode:choice:wrap|transparent",
+        "bounds_x:object",
+        "bounds_y:object",
+        "paused:bool",
+        "enabled:bool"
       ]
     },
     "conversion_profiles": {

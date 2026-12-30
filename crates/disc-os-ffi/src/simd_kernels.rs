@@ -150,8 +150,7 @@ pub fn active_vector_backend(allow_simd: bool) -> &'static str {
         if std::arch::is_x86_feature_detected!("avx512f") {
             return "cpu_avx512f";
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return "cpu_avx2_fma";
         }
@@ -263,8 +262,7 @@ pub fn resample_horizontal_rgba_f32(
             }
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA availability verified at runtime; slice lengths validated above.
             unsafe {
@@ -696,8 +694,7 @@ pub fn resample_vertical_rgba_f32(
             }
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA availability verified at runtime; slice lengths checked above.
             unsafe {
@@ -911,11 +908,7 @@ unsafe fn resample_vertical_rgba_f32_avx2(rows: &[&[f32]], weights: &[f32], dst_
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn resample_vertical_rgba_f32_sse42(
-    rows: &[&[f32]],
-    weights: &[f32],
-    dst_row: &mut [f32],
-) {
+unsafe fn resample_vertical_rgba_f32_sse42(rows: &[&[f32]], weights: &[f32], dst_row: &mut [f32]) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -1208,10 +1201,9 @@ unsafe fn diff_metrics_rgba16_avx512bw(a: &[u16], b: &[u16]) -> RowDiffAccum {
     let n = a.len();
     let mut i = 0usize;
     let rgb_mask_arr: [u16; 32] = [
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
-        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
+        0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF,
+        0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0, 0xFFFF, 0xFFFF,
+        0xFFFF, 0, 0xFFFF, 0xFFFF, 0xFFFF, 0,
     ];
     let rgb_mask = _mm512_loadu_si512(rgb_mask_arr.as_ptr() as *const _);
     let mut max_vec = _mm512_setzero_si512();
@@ -1274,9 +1266,7 @@ unsafe fn diff_metrics_rgba16_avx2(a: &[u16], b: &[u16]) -> RowDiffAccum {
     let mut acc = RowDiffAccum::default();
     let n = a.len();
     let mut i = 0usize;
-    let rgb_mask = _mm256_setr_epi16(
-        -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0,
-    );
+    let rgb_mask = _mm256_setr_epi16(-1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0);
     let mut max_vec = _mm256_setzero_si256();
     while i + 16 <= n {
         let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
@@ -2061,9 +2051,18 @@ unsafe fn jxl_scale_deinterleave_rgb16_avx512f(
             let shifted = _mm512_srli_epi32::<16>(num);
             _mm512_srli_epi32::<16>(_mm512_add_epi32(_mm512_add_epi32(num, vone), shifted))
         };
-        _mm512_storeu_si512(r_out.as_mut_ptr().add(base_px) as *mut __m512i, scale_vec(vr));
-        _mm512_storeu_si512(g_out.as_mut_ptr().add(base_px) as *mut __m512i, scale_vec(vg));
-        _mm512_storeu_si512(b_out.as_mut_ptr().add(base_px) as *mut __m512i, scale_vec(vb));
+        _mm512_storeu_si512(
+            r_out.as_mut_ptr().add(base_px) as *mut __m512i,
+            scale_vec(vr),
+        );
+        _mm512_storeu_si512(
+            g_out.as_mut_ptr().add(base_px) as *mut __m512i,
+            scale_vec(vg),
+        );
+        _mm512_storeu_si512(
+            b_out.as_mut_ptr().add(base_px) as *mut __m512i,
+            scale_vec(vb),
+        );
         if let Some(a_src) = alpha16 {
             for lane in 0..16 {
                 a_tmp[lane] = i32::from(a_src.get(base_px + lane).copied().unwrap_or(0xffff));
@@ -2134,9 +2133,18 @@ unsafe fn jxl_scale_deinterleave_rgb16_avx2(
             let shifted = _mm256_srli_epi32(num, 16);
             _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(num, vone), shifted), 16)
         };
-        _mm256_storeu_si256(r_out.as_mut_ptr().add(base_px) as *mut __m256i, scale_vec(vr));
-        _mm256_storeu_si256(g_out.as_mut_ptr().add(base_px) as *mut __m256i, scale_vec(vg));
-        _mm256_storeu_si256(b_out.as_mut_ptr().add(base_px) as *mut __m256i, scale_vec(vb));
+        _mm256_storeu_si256(
+            r_out.as_mut_ptr().add(base_px) as *mut __m256i,
+            scale_vec(vr),
+        );
+        _mm256_storeu_si256(
+            g_out.as_mut_ptr().add(base_px) as *mut __m256i,
+            scale_vec(vg),
+        );
+        _mm256_storeu_si256(
+            b_out.as_mut_ptr().add(base_px) as *mut __m256i,
+            scale_vec(vb),
+        );
         if let Some(a_src) = alpha16 {
             for lane in 0..8 {
                 a_tmp[lane] = i32::from(a_src.get(base_px + lane).copied().unwrap_or(0xffff));
@@ -2189,7 +2197,8 @@ unsafe fn jxl_scale_deinterleave_rgb16_sse42(
     let chunks = pixel_count / 4;
     for c in 0..chunks {
         let base_px = c * 4;
-        let idx = |l: usize, ch: usize| i32::from(*pixels_rgb16.get_unchecked((base_px + l) * 3 + ch));
+        let idx =
+            |l: usize, ch: usize| i32::from(*pixels_rgb16.get_unchecked((base_px + l) * 3 + ch));
         let vr = _mm_setr_epi32(idx(0, 0), idx(1, 0), idx(2, 0), idx(3, 0));
         let vg = _mm_setr_epi32(idx(0, 1), idx(1, 1), idx(2, 1), idx(3, 1));
         let vb = _mm_setr_epi32(idx(0, 2), idx(1, 2), idx(2, 2), idx(3, 2));
@@ -2198,13 +2207,25 @@ unsafe fn jxl_scale_deinterleave_rgb16_sse42(
             let shifted = _mm_srli_epi32(num, 16);
             _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(num, vone), shifted), 16)
         };
-        _mm_storeu_si128(r_out.as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(vr));
-        _mm_storeu_si128(g_out.as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(vg));
-        _mm_storeu_si128(b_out.as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(vb));
+        _mm_storeu_si128(
+            r_out.as_mut_ptr().add(base_px) as *mut __m128i,
+            scale_vec(vr),
+        );
+        _mm_storeu_si128(
+            g_out.as_mut_ptr().add(base_px) as *mut __m128i,
+            scale_vec(vg),
+        );
+        _mm_storeu_si128(
+            b_out.as_mut_ptr().add(base_px) as *mut __m128i,
+            scale_vec(vb),
+        );
         if let Some(a_src) = alpha16 {
             let av = |l: usize| i32::from(a_src.get(base_px + l).copied().unwrap_or(0xffff));
             let va = _mm_setr_epi32(av(0), av(1), av(2), av(3));
-            _mm_storeu_si128(rest[0].as_mut_ptr().add(base_px) as *mut __m128i, scale_vec(va));
+            _mm_storeu_si128(
+                rest[0].as_mut_ptr().add(base_px) as *mut __m128i,
+                scale_vec(va),
+            );
         }
     }
     let tail = chunks * 4;
@@ -2406,23 +2427,20 @@ pub fn jxl_modular_gradient_residuals_tile(
         {
             if std::arch::is_x86_feature_detected!("avx512f") {
                 // SAFETY: AVX-512F verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_avx512f(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_avx512f(planes, stride, x0, y0, tw, th) };
                 return (tokens, "x86_64_avx512f");
             }
             if std::arch::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_avx2(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_avx2(planes, stride, x0, y0, tw, th) };
                 return (tokens, "x86_64_avx2");
             }
             if (channels == 3 || channels == 4) && std::arch::is_x86_feature_detected!("sse4.2") {
                 // SAFETY: SSE4.2 verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_sse42(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_sse42(planes, stride, x0, y0, tw, th) };
                 return (tokens, "x86_64_sse4.2");
             }
         }
@@ -2431,32 +2449,26 @@ pub fn jxl_modular_gradient_residuals_tile(
             let (_, has_sme2) = detect_arm_sme_os();
             if has_sme2 && std::arch::is_aarch64_feature_detected!("sve2") {
                 // SAFETY: SME2+SVE2 verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_sve2(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_sve2(planes, stride, x0, y0, tw, th) };
                 return (tokens, "arm64_sme2_sve2");
             }
             if std::arch::is_aarch64_feature_detected!("sve2") {
                 // SAFETY: SVE2 verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_sve2(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_sve2(planes, stride, x0, y0, tw, th) };
                 return (tokens, "arm64_sve2");
             }
             if std::arch::is_aarch64_feature_detected!("sve") {
                 // SAFETY: SVE verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_sve(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_sve(planes, stride, x0, y0, tw, th) };
                 return (tokens, "arm64_sve");
             }
-            if (channels == 3 || channels == 4)
-                && std::arch::is_aarch64_feature_detected!("neon")
-            {
+            if (channels == 3 || channels == 4) && std::arch::is_aarch64_feature_detected!("neon") {
                 // SAFETY: NEON verified at runtime; all plane lengths validated above.
-                let tokens = unsafe {
-                    jxl_modular_gradient_tile_neon(planes, stride, x0, y0, tw, th)
-                };
+                let tokens =
+                    unsafe { jxl_modular_gradient_tile_neon(planes, stride, x0, y0, tw, th) };
                 return (tokens, "arm64_neon");
             }
         }
@@ -2554,10 +2566,8 @@ unsafe fn jxl_modular_gradient_tile_avx512f(
             let sample = _mm512_loadu_si512(plane.as_ptr().add(row0 + dx) as *const __m512i);
             let west = _mm512_loadu_si512(plane.as_ptr().add(row0 + dx - 1) as *const __m512i);
             let res = _mm512_sub_epi32(sample, west);
-            let packed = _mm512_xor_si512(
-                _mm512_slli_epi32::<1>(res),
-                _mm512_srai_epi32::<31>(res),
-            );
+            let packed =
+                _mm512_xor_si512(_mm512_slli_epi32::<1>(res), _mm512_srai_epi32::<31>(res));
             _mm512_storeu_si512(out.as_mut_ptr().add(dx) as *mut __m512i, packed);
             dx += 16;
         }
@@ -2586,10 +2596,8 @@ unsafe fn jxl_modular_gradient_tile_avx512f(
                 let hi = _mm512_max_epi32(west, north);
                 let pred = _mm512_min_epi32(_mm512_max_epi32(sum, lo), hi);
                 let res = _mm512_sub_epi32(sample, pred);
-                let packed = _mm512_xor_si512(
-                    _mm512_slli_epi32::<1>(res),
-                    _mm512_srai_epi32::<31>(res),
-                );
+                let packed =
+                    _mm512_xor_si512(_mm512_slli_epi32::<1>(res), _mm512_srai_epi32::<31>(res));
                 _mm512_storeu_si512(out.as_mut_ptr().add(out_row + dx) as *mut __m512i, packed);
                 dx += 16;
             }
@@ -2701,7 +2709,11 @@ unsafe fn jxl_modular_gradient_tile_sse42(
     let p0 = &planes[0];
     let p1 = &planes[1];
     let p2 = &planes[2];
-    let p3 = if channels == 4 { Some(&planes[3]) } else { None };
+    let p3 = if channels == 4 {
+        Some(&planes[3])
+    } else {
+        None
+    };
 
     for dy in 0..th {
         let row = (y0 + dy) * stride + x0;
@@ -2894,7 +2906,11 @@ unsafe fn jxl_modular_gradient_tile_neon(
     let p0 = &planes[0];
     let p1 = &planes[1];
     let p2 = &planes[2];
-    let p3 = if channels == 4 { Some(&planes[3]) } else { None };
+    let p3 = if channels == 4 {
+        Some(&planes[3])
+    } else {
+        None
+    };
 
     for dy in 0..th {
         let row = (y0 + dy) * stride + x0;
@@ -3260,15 +3276,27 @@ unsafe fn jxl_linear_rgb_to_xyb_avx2_fma(
         let bv = _mm256_loadu_ps(b.as_ptr().add(off));
 
         let lv = _mm256_max_ps(
-            _mm256_fmadd_ps(m00, rv, _mm256_fmadd_ps(m01, gv, _mm256_fmadd_ps(m02, bv, bias))),
+            _mm256_fmadd_ps(
+                m00,
+                rv,
+                _mm256_fmadd_ps(m01, gv, _mm256_fmadd_ps(m02, bv, bias)),
+            ),
             zero,
         );
         let mv = _mm256_max_ps(
-            _mm256_fmadd_ps(m10, rv, _mm256_fmadd_ps(m11, gv, _mm256_fmadd_ps(m12, bv, bias))),
+            _mm256_fmadd_ps(
+                m10,
+                rv,
+                _mm256_fmadd_ps(m11, gv, _mm256_fmadd_ps(m12, bv, bias)),
+            ),
             zero,
         );
         let sv = _mm256_max_ps(
-            _mm256_fmadd_ps(m20, rv, _mm256_fmadd_ps(m21, gv, _mm256_fmadd_ps(m22, bv, bias))),
+            _mm256_fmadd_ps(
+                m20,
+                rv,
+                _mm256_fmadd_ps(m21, gv, _mm256_fmadd_ps(m22, bv, bias)),
+            ),
             zero,
         );
         _mm256_storeu_ps(l_buf.as_mut_ptr(), lv);
@@ -3417,9 +3445,24 @@ unsafe fn jxl_linear_rgb_to_xyb_sve(
     // Pass 1: Vector-length-agnostic SVE predicated opsin 3x3 matrix + bias + clamp >= 0
     // for L, M, S written directly into out_x, out_y, out_b.
     let rows: [(f32, f32, f32, *mut f32); 3] = [
-        (JXL_OPSIN_M00, JXL_OPSIN_M01, JXL_OPSIN_M02, out_x.as_mut_ptr()),
-        (JXL_OPSIN_M10, JXL_OPSIN_M11, JXL_OPSIN_M12, out_y.as_mut_ptr()),
-        (JXL_OPSIN_M20, JXL_OPSIN_M21, JXL_OPSIN_M22, out_b.as_mut_ptr()),
+        (
+            JXL_OPSIN_M00,
+            JXL_OPSIN_M01,
+            JXL_OPSIN_M02,
+            out_x.as_mut_ptr(),
+        ),
+        (
+            JXL_OPSIN_M10,
+            JXL_OPSIN_M11,
+            JXL_OPSIN_M12,
+            out_y.as_mut_ptr(),
+        ),
+        (
+            JXL_OPSIN_M20,
+            JXL_OPSIN_M21,
+            JXL_OPSIN_M22,
+            out_b.as_mut_ptr(),
+        ),
     ];
     for (c0, c1, c2, dst_ptr) in rows {
         let m0 = c0.to_bits();
@@ -4220,8 +4263,8 @@ fn halftone_pixel_scalar(
     stats: &mut HalftoneBandStats,
 ) -> [f64; 3] {
     let tones = if !params.is_cmyk {
-        let luma = precomputed_luma
-            .unwrap_or_else(|| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
+        let luma =
+            precomputed_luma.unwrap_or_else(|| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
         [(1.0 - luma).clamp(0.0, 1.0), 0.0, 0.0, 0.0]
     } else {
         let c = 1.0 - rgb[0];
@@ -4295,14 +4338,7 @@ fn halftone_span_f64_scalar(
     let n = r.len();
     for i in 0..n {
         let luma = precomputed_luma.map(|slice| f64::from(slice[i]));
-        let out = halftone_pixel_scalar(
-            [r[i], g[i], b[i]],
-            x_start + i,
-            row,
-            params,
-            luma,
-            stats,
-        );
+        let out = halftone_pixel_scalar([r[i], g[i], b[i]], x_start + i, row, params, luma, stats);
         r[i] = out[0];
         g[i] = out[1];
         b[i] = out[2];
@@ -4387,17 +4423,26 @@ unsafe fn halftone_span_f64_avx2(
             let safe_denom = _mm256_blendv_pd(one, vdenom, valid);
             tones[0] = _mm256_blendv_pd(
                 zero,
-                _mm256_min_pd(_mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vc, vk), safe_denom), zero), one),
+                _mm256_min_pd(
+                    _mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vc, vk), safe_denom), zero),
+                    one,
+                ),
                 valid,
             );
             tones[1] = _mm256_blendv_pd(
                 zero,
-                _mm256_min_pd(_mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vm, vk), safe_denom), zero), one),
+                _mm256_min_pd(
+                    _mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vm, vk), safe_denom), zero),
+                    one,
+                ),
                 valid,
             );
             tones[2] = _mm256_blendv_pd(
                 zero,
-                _mm256_min_pd(_mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vy, vk), safe_denom), zero), one),
+                _mm256_min_pd(
+                    _mm256_max_pd(_mm256_div_pd(_mm256_sub_pd(vy, vk), safe_denom), zero),
+                    one,
+                ),
                 valid,
             );
             tones[3] = _mm256_blendv_pd(one, vk, valid);
@@ -4410,7 +4455,10 @@ unsafe fn halftone_span_f64_avx2(
                 bayer_row[(x0 + 1) & 7],
                 bayer_row[x0 & 7],
             );
-            _mm256_mul_pd(dither_strength, _mm256_sub_pd(_mm256_mul_pd(bv, inv_64), half))
+            _mm256_mul_pd(
+                dither_strength,
+                _mm256_sub_pd(_mm256_mul_pd(bv, inv_64), half),
+            )
         } else {
             zero
         };
@@ -4469,7 +4517,10 @@ unsafe fn halftone_span_f64_avx2(
                     let lo = _mm256_mul_pd(two, _mm256_mul_pd(rank, rank));
                     let omr = _mm256_sub_pd(one, rank);
                     let hi = _mm256_min_pd(
-                        _mm256_max_pd(_mm256_sub_pd(one, _mm256_mul_pd(two, _mm256_mul_pd(omr, omr))), zero),
+                        _mm256_max_pd(
+                            _mm256_sub_pd(one, _mm256_mul_pd(two, _mm256_mul_pd(omr, omr))),
+                            zero,
+                        ),
                         one,
                     );
                     _mm256_blendv_pd(hi, lo, le_half)
@@ -4501,9 +4552,18 @@ unsafe fn halftone_span_f64_avx2(
                 any_mask |= mask;
                 stats.coverage[ink] += f64::from(mask.count_ones());
                 let vcov = _mm256_and_pd(inked, one);
-                let fr = _mm256_sub_pd(one, _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][0])));
-                let fg = _mm256_sub_pd(one, _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][1])));
-                let fb = _mm256_sub_pd(one, _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][2])));
+                let fr = _mm256_sub_pd(
+                    one,
+                    _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][0])),
+                );
+                let fg = _mm256_sub_pd(
+                    one,
+                    _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][1])),
+                );
+                let fb = _mm256_sub_pd(
+                    one,
+                    _mm256_mul_pd(vcov, _mm256_set1_pd(1.0 - params.ink_reflectance[ink][2])),
+                );
                 out_r = _mm256_mul_pd(out_r, fr);
                 out_g = _mm256_mul_pd(out_g, fg);
                 out_b = _mm256_mul_pd(out_b, fb);
@@ -4613,17 +4673,26 @@ unsafe fn halftone_span_f64_avx512f(
             tones[0] = _mm512_mask_blend_pd(
                 valid,
                 zero,
-                _mm512_min_pd(_mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vc, vk), safe_denom), zero), one),
+                _mm512_min_pd(
+                    _mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vc, vk), safe_denom), zero),
+                    one,
+                ),
             );
             tones[1] = _mm512_mask_blend_pd(
                 valid,
                 zero,
-                _mm512_min_pd(_mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vm, vk), safe_denom), zero), one),
+                _mm512_min_pd(
+                    _mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vm, vk), safe_denom), zero),
+                    one,
+                ),
             );
             tones[2] = _mm512_mask_blend_pd(
                 valid,
                 zero,
-                _mm512_min_pd(_mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vy, vk), safe_denom), zero), one),
+                _mm512_min_pd(
+                    _mm512_max_pd(_mm512_div_pd(_mm512_sub_pd(vy, vk), safe_denom), zero),
+                    one,
+                ),
             );
             tones[3] = _mm512_mask_blend_pd(valid, one, vk);
         }
@@ -4639,7 +4708,10 @@ unsafe fn halftone_span_f64_avx512f(
                 bayer_row[(x0 + 1) & 7],
                 bayer_row[x0 & 7],
             );
-            _mm512_mul_pd(dither_strength, _mm512_sub_pd(_mm512_mul_pd(bv, inv_64), half))
+            _mm512_mul_pd(
+                dither_strength,
+                _mm512_sub_pd(_mm512_mul_pd(bv, inv_64), half),
+            )
         } else {
             zero
         };
@@ -4704,7 +4776,10 @@ unsafe fn halftone_span_f64_avx512f(
                     let lo = _mm512_mul_pd(two, _mm512_mul_pd(rank, rank));
                     let omr = _mm512_sub_pd(one, rank);
                     let hi = _mm512_min_pd(
-                        _mm512_max_pd(_mm512_sub_pd(one, _mm512_mul_pd(two, _mm512_mul_pd(omr, omr))), zero),
+                        _mm512_max_pd(
+                            _mm512_sub_pd(one, _mm512_mul_pd(two, _mm512_mul_pd(omr, omr))),
+                            zero,
+                        ),
                         one,
                     );
                     _mm512_mask_blend_pd(le_half, hi, lo)
@@ -4734,9 +4809,18 @@ unsafe fn halftone_span_f64_avx512f(
                 any_mask |= mask;
                 stats.coverage[ink] += f64::from(mask.count_ones());
                 let vcov = _mm512_mask_blend_pd(mask, zero, one);
-                let fr = _mm512_sub_pd(one, _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][0])));
-                let fg = _mm512_sub_pd(one, _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][1])));
-                let fb = _mm512_sub_pd(one, _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][2])));
+                let fr = _mm512_sub_pd(
+                    one,
+                    _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][0])),
+                );
+                let fg = _mm512_sub_pd(
+                    one,
+                    _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][1])),
+                );
+                let fb = _mm512_sub_pd(
+                    one,
+                    _mm512_mul_pd(vcov, _mm512_set1_pd(1.0 - params.ink_reflectance[ink][2])),
+                );
                 out_r = _mm512_mul_pd(out_r, fr);
                 out_g = _mm512_mul_pd(out_g, fg);
                 out_b = _mm512_mul_pd(out_b, fb);
@@ -4840,17 +4924,26 @@ unsafe fn halftone_span_f64_sse41(
             let safe_denom = _mm_blendv_pd(one, vdenom, valid);
             tones[0] = _mm_blendv_pd(
                 zero,
-                _mm_min_pd(_mm_max_pd(_mm_div_pd(_mm_sub_pd(vc, vk), safe_denom), zero), one),
+                _mm_min_pd(
+                    _mm_max_pd(_mm_div_pd(_mm_sub_pd(vc, vk), safe_denom), zero),
+                    one,
+                ),
                 valid,
             );
             tones[1] = _mm_blendv_pd(
                 zero,
-                _mm_min_pd(_mm_max_pd(_mm_div_pd(_mm_sub_pd(vm, vk), safe_denom), zero), one),
+                _mm_min_pd(
+                    _mm_max_pd(_mm_div_pd(_mm_sub_pd(vm, vk), safe_denom), zero),
+                    one,
+                ),
                 valid,
             );
             tones[2] = _mm_blendv_pd(
                 zero,
-                _mm_min_pd(_mm_max_pd(_mm_div_pd(_mm_sub_pd(vy, vk), safe_denom), zero), one),
+                _mm_min_pd(
+                    _mm_max_pd(_mm_div_pd(_mm_sub_pd(vy, vk), safe_denom), zero),
+                    one,
+                ),
                 valid,
             );
             tones[3] = _mm_blendv_pd(one, vk, valid);
@@ -4947,9 +5040,18 @@ unsafe fn halftone_span_f64_sse41(
                 any_mask |= mask;
                 stats.coverage[ink] += f64::from(mask.count_ones());
                 let vcov = _mm_and_pd(inked, one);
-                let fr = _mm_sub_pd(one, _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][0])));
-                let fg = _mm_sub_pd(one, _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][1])));
-                let fb = _mm_sub_pd(one, _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][2])));
+                let fr = _mm_sub_pd(
+                    one,
+                    _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][0])),
+                );
+                let fg = _mm_sub_pd(
+                    one,
+                    _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][1])),
+                );
+                let fb = _mm_sub_pd(
+                    one,
+                    _mm_mul_pd(vcov, _mm_set1_pd(1.0 - params.ink_reflectance[ink][2])),
+                );
                 out_r = _mm_mul_pd(out_r, fr);
                 out_g = _mm_mul_pd(out_g, fg);
                 out_b = _mm_mul_pd(out_b, fb);
@@ -5050,17 +5152,26 @@ unsafe fn halftone_span_f64_neon(
             let safe_denom = vbslq_f64(valid, vdenom, one);
             tones[0] = vbslq_f64(
                 valid,
-                vminq_f64(vmaxq_f64(vdivq_f64(vsubq_f64(vc, vk), safe_denom), zero), one),
+                vminq_f64(
+                    vmaxq_f64(vdivq_f64(vsubq_f64(vc, vk), safe_denom), zero),
+                    one,
+                ),
                 zero,
             );
             tones[1] = vbslq_f64(
                 valid,
-                vminq_f64(vmaxq_f64(vdivq_f64(vsubq_f64(vm, vk), safe_denom), zero), one),
+                vminq_f64(
+                    vmaxq_f64(vdivq_f64(vsubq_f64(vm, vk), safe_denom), zero),
+                    one,
+                ),
                 zero,
             );
             tones[2] = vbslq_f64(
                 valid,
-                vminq_f64(vmaxq_f64(vdivq_f64(vsubq_f64(vy, vk), safe_denom), zero), one),
+                vminq_f64(
+                    vmaxq_f64(vdivq_f64(vsubq_f64(vy, vk), safe_denom), zero),
+                    one,
+                ),
                 zero,
             );
             tones[3] = vbslq_f64(valid, vk, one);
@@ -5156,9 +5267,18 @@ unsafe fn halftone_span_f64_neon(
                 any_mask |= mask;
                 stats.coverage[ink] += f64::from(m0 + m1);
                 let vcov = vbslq_f64(inked, one, zero);
-                let fr = vsubq_f64(one, vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][0])));
-                let fg = vsubq_f64(one, vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][1])));
-                let fb = vsubq_f64(one, vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][2])));
+                let fr = vsubq_f64(
+                    one,
+                    vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][0])),
+                );
+                let fg = vsubq_f64(
+                    one,
+                    vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][1])),
+                );
+                let fb = vsubq_f64(
+                    one,
+                    vmulq_f64(vcov, vdupq_n_f64(1.0 - params.ink_reflectance[ink][2])),
+                );
                 out_r = vmulq_f64(out_r, fr);
                 out_g = vmulq_f64(out_g, fg);
                 out_b = vmulq_f64(out_b, fb);
@@ -5216,7 +5336,16 @@ fn dispatch_halftone_span_f64(
             if std::arch::is_x86_feature_detected!("avx512f") {
                 // SAFETY: AVX-512F detected at runtime; slice lengths verified by caller.
                 unsafe {
-                    halftone_span_f64_avx512f(r, g, b, x_start, row, params, precomputed_luma, stats);
+                    halftone_span_f64_avx512f(
+                        r,
+                        g,
+                        b,
+                        x_start,
+                        row,
+                        params,
+                        precomputed_luma,
+                        stats,
+                    );
                 }
                 return "cpu_avx512f";
             }
@@ -5371,6 +5500,19 @@ pub struct ContinuousScaleKnot {
     pub dy: f64,
 }
 
+fn continuous_scale_arm_kernel_label(
+    neon_available: bool,
+    _sve_available: bool,
+    _sve2_available: bool,
+    _sme2_available: bool,
+) -> &'static str {
+    if neon_available {
+        "cpu_neon"
+    } else {
+        "cpu_scalar"
+    }
+}
+
 /// Active runtime-dispatched CPU vector backend for continuous-scale
 /// reconstruction kernels. Always matches the exact ISA tier executed.
 pub fn continuous_scale_vector_backend(allow_simd: bool) -> &'static str {
@@ -5380,26 +5522,19 @@ pub fn continuous_scale_vector_backend(allow_simd: bool) -> &'static str {
     #[cfg(target_arch = "aarch64")]
     {
         let (_, has_sme2) = detect_arm_sme_os();
-        if has_sme2 && std::arch::is_aarch64_feature_detected!("sve2") {
-            return "cpu_sme2_sve2";
-        }
-        if std::arch::is_aarch64_feature_detected!("sve2") {
-            return "cpu_sve2";
-        }
-        if std::arch::is_aarch64_feature_detected!("sve") {
-            return "cpu_sve";
-        }
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            return "cpu_neon";
-        }
+        return continuous_scale_arm_kernel_label(
+            std::arch::is_aarch64_feature_detected!("neon"),
+            std::arch::is_aarch64_feature_detected!("sve"),
+            std::arch::is_aarch64_feature_detected!("sve2"),
+            has_sme2,
+        );
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx512f") {
             return "cpu_avx512f";
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return "cpu_avx2_fma";
         }
@@ -5475,7 +5610,13 @@ unsafe fn continuous_scale_accumulate_knots_avx512f(knots: &[ContinuousScaleKnot
     }
 
     #[inline(always)]
-    unsafe fn tangent_512(a: __m512d, v: __m512d, b: __m512d, zero: __m512d, two: __m512d) -> __m512d {
+    unsafe fn tangent_512(
+        a: __m512d,
+        v: __m512d,
+        b: __m512d,
+        zero: __m512d,
+        two: __m512d,
+    ) -> __m512d {
         let l = _mm512_sub_pd(v, a);
         let r = _mm512_sub_pd(b, v);
         let prod = _mm512_mul_pd(l, r);
@@ -5734,18 +5875,6 @@ unsafe fn continuous_scale_accumulate_knots_sse42(knots: &[ContinuousScaleKnot])
 }
 
 #[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve2")]
-unsafe fn continuous_scale_accumulate_knots_sve2(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
-    continuous_scale_accumulate_knots_neon(knots)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "sve")]
-unsafe fn continuous_scale_accumulate_knots_sve(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
-    continuous_scale_accumulate_knots_neon(knots)
-}
-
-#[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn continuous_scale_accumulate_knots_neon(knots: &[ContinuousScaleKnot]) -> [f64; 4] {
     use std::arch::aarch64::*;
@@ -5835,7 +5964,7 @@ unsafe fn continuous_scale_accumulate_knots_neon(knots: &[ContinuousScaleKnot]) 
 ///
 /// Returns `(rgba_sum, backend_label)` where `backend_label` reports the exact
 /// ISA tier executed (`cpu_avx512f`, `cpu_avx2_fma`, `cpu_avx2`, `cpu_sse42`,
-/// `cpu_sme2_sve2`, `cpu_sve2`, `cpu_sve`, `cpu_neon`, or `cpu_scalar`).
+/// `cpu_neon`, or `cpu_scalar`).
 pub fn continuous_scale_accumulate_knots_f64(
     knots: &[ContinuousScaleKnot],
     allow_simd: bool,
@@ -5847,22 +5976,18 @@ pub fn continuous_scale_accumulate_knots_f64(
     #[cfg(target_arch = "aarch64")]
     if allow_simd {
         let (_, has_sme2) = detect_arm_sme_os();
-        if std::arch::is_aarch64_feature_detected!("sve2") {
-            let label = if has_sme2 {
-                "cpu_sme2_sve2"
-            } else {
-                "cpu_sve2"
-            };
-            // SAFETY: SVE2 availability verified at runtime.
-            return (unsafe { continuous_scale_accumulate_knots_sve2(knots) }, label);
-        }
-        if std::arch::is_aarch64_feature_detected!("sve") {
-            // SAFETY: SVE availability verified at runtime.
-            return (unsafe { continuous_scale_accumulate_knots_sve(knots) }, "cpu_sve");
-        }
-        if std::arch::is_aarch64_feature_detected!("neon") {
+        let label = continuous_scale_arm_kernel_label(
+            std::arch::is_aarch64_feature_detected!("neon"),
+            std::arch::is_aarch64_feature_detected!("sve"),
+            std::arch::is_aarch64_feature_detected!("sve2"),
+            has_sme2,
+        );
+        if label == "cpu_neon" {
             // SAFETY: NEON availability verified at runtime.
-            return (unsafe { continuous_scale_accumulate_knots_neon(knots) }, "cpu_neon");
+            return (
+                unsafe { continuous_scale_accumulate_knots_neon(knots) },
+                label,
+            );
         }
     }
 
@@ -5875,8 +6000,7 @@ pub fn continuous_scale_accumulate_knots_f64(
                 "cpu_avx512f",
             );
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             // SAFETY: AVX2+FMA availability verified at runtime.
             return (
@@ -5901,7 +6025,10 @@ pub fn continuous_scale_accumulate_knots_f64(
     }
 
     let _ = allow_simd;
-    (continuous_scale_accumulate_knots_scalar(knots), "cpu_scalar")
+    (
+        continuous_scale_accumulate_knots_scalar(knots),
+        "cpu_scalar",
+    )
 }
 
 /// Accumulate separable precomputed `(value, tangent_x, tangent_y)` knots in
@@ -5928,7 +6055,8 @@ pub fn continuous_scale_accumulate_precomputed_f64(
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if allow_simd && std::arch::is_x86_feature_detected!("avx2")
+    if allow_simd
+        && std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
     {
         #[target_feature(enable = "avx2", enable = "fma")]
@@ -6143,8 +6271,7 @@ mod tests {
             let mut planes = vec![vec![sentinel; n_px]; 3];
             planes[short_idx].truncate(4);
             let before = planes.clone();
-            let backend =
-                jxl_scale_deinterleave_rgb16(&rgb16, None, 10, 1, &mut planes, true);
+            let backend = jxl_scale_deinterleave_rgb16(&rgb16, None, 10, 1, &mut planes, true);
             assert_eq!(backend, "cpu_scalar");
             assert_eq!(
                 planes, before,
@@ -6157,14 +6284,8 @@ mod tests {
             let mut planes = vec![vec![sentinel; n_px]; 4];
             planes[3].truncate(3);
             let before = planes.clone();
-            let backend = jxl_scale_deinterleave_rgb16(
-                &rgb16,
-                Some(&alpha16),
-                12,
-                1,
-                &mut planes,
-                true,
-            );
+            let backend =
+                jxl_scale_deinterleave_rgb16(&rgb16, Some(&alpha16), 12, 1, &mut planes, true);
             assert_eq!(backend, "cpu_scalar");
             assert_eq!(
                 planes, before,
@@ -6180,21 +6301,16 @@ mod tests {
             planes[short_idx].truncate(w * 2);
             let (tokens, backend) =
                 jxl_modular_gradient_residuals_tile(&planes, w, 0, 0, w, h, 12, true);
-            assert!(tokens.is_empty(), "shorter plane {short_idx} must produce empty tokens");
+            assert!(
+                tokens.is_empty(),
+                "shorter plane {short_idx} must produce empty tokens"
+            );
             assert_eq!(backend, "cpu_scalar");
         }
         // Overflowing coordinates refused safely.
         let ok_planes = vec![vec![0u32; 64]; 3];
-        let (ov_tokens, ov_backend) = jxl_modular_gradient_residuals_tile(
-            &ok_planes,
-            usize::MAX,
-            0,
-            1,
-            4,
-            4,
-            12,
-            true,
-        );
+        let (ov_tokens, ov_backend) =
+            jxl_modular_gradient_residuals_tile(&ok_planes, usize::MAX, 0, 1, 4, 4, 12, true);
         assert!(ov_tokens.is_empty());
         assert_eq!(ov_backend, "cpu_scalar");
 
@@ -6206,15 +6322,8 @@ mod tests {
             let mut out_x = vec![-99.0f32; if short_out == 0 { 5 } else { 20 }];
             let mut out_y = vec![-99.0f32; if short_out == 1 { 5 } else { 20 }];
             let mut out_b = vec![-99.0f32; if short_out == 2 { 5 } else { 20 }];
-            let backend = jxl_linear_rgb_to_xyb(
-                &r,
-                &g,
-                &b,
-                &mut out_x,
-                &mut out_y,
-                &mut out_b,
-                true,
-            );
+            let backend =
+                jxl_linear_rgb_to_xyb(&r, &g, &b, &mut out_x, &mut out_y, &mut out_b, true);
             assert_eq!(backend, "cpu_scalar");
             assert!(out_x.iter().all(|&v| v == -99.0));
             assert!(out_y.iter().all(|&v| v == -99.0));
@@ -6235,7 +6344,9 @@ mod tests {
         let rgb16: Vec<u16> = (0..n_px * 3)
             .map(|i| ((i * 5113 + 17) % 65_536) as u16)
             .collect();
-        let alpha16: Vec<u16> = (0..n_px).map(|i| ((i * 5461 + 3) % 65_536) as u16).collect();
+        let alpha16: Vec<u16> = (0..n_px)
+            .map(|i| ((i * 5461 + 3) % 65_536) as u16)
+            .collect();
         let mut scale_ref = vec![vec![0u32; n_px]; 4];
         jxl_scale_deinterleave_rgb16_scalar(&rgb16, Some(&alpha16), n_px, 12, 1, &mut scale_ref);
 
@@ -6279,9 +6390,7 @@ mod tests {
                 }
                 assert_eq!(p, scale_ref, "avx512f scale mismatch");
 
-                let tok = unsafe {
-                    jxl_modular_gradient_tile_avx512f(&mod_planes, w, 1, 1, 21, 7)
-                };
+                let tok = unsafe { jxl_modular_gradient_tile_avx512f(&mod_planes, w, 1, 1, 21, 7) };
                 assert_eq!(tok, mod_ref, "avx512f modular mismatch");
 
                 let (mut x, mut y, mut zb) = (vec![0.0; n_px], vec![0.0; n_px], vec![0.0; n_px]);
@@ -6458,10 +6567,8 @@ mod tests {
 
         // Verify the public dispatcher selects the host's highest supported tier.
         let mut p_pub = vec![vec![0u32; n_px]; 4];
-        let b_scale =
-            jxl_scale_deinterleave_rgb16(&rgb16, Some(&alpha16), 12, 1, &mut p_pub, true);
-        let (_, b_mod) =
-            jxl_modular_gradient_residuals_tile(&mod_planes, w, 1, 1, 21, 7, 16, true);
+        let b_scale = jxl_scale_deinterleave_rgb16(&rgb16, Some(&alpha16), 12, 1, &mut p_pub, true);
+        let (_, b_mod) = jxl_modular_gradient_residuals_tile(&mod_planes, w, 1, 1, 21, 7, 16, true);
         let (mut xp, mut yp, mut bp) = (vec![0.0; n_px], vec![0.0; n_px], vec![0.0; n_px]);
         let b_xyb = jxl_linear_rgb_to_xyb(&r, &g, &b, &mut xp, &mut yp, &mut bp, true);
         let mut d_pub = dct_orig.clone();
@@ -6651,7 +6758,9 @@ mod tests {
         assert!(!active_vector_backend(true).is_empty());
 
         let a: Vec<u16> = (0..136).map(|i| ((i * 1021) % 65_536) as u16).collect();
-        let b: Vec<u16> = (0..136).map(|i| ((i * 2039 + 77) % 65_536) as u16).collect();
+        let b: Vec<u16> = (0..136)
+            .map(|i| ((i * 2039 + 77) % 65_536) as u16)
+            .collect();
         let simd = diff_metrics_rgba16(&a, &b, true);
         let scalar = diff_metrics_rgba16(&a, &b, false);
         assert_eq!(simd, scalar);
@@ -6680,8 +6789,8 @@ mod tests {
             0u32, 1, 2, 1, 2, 3, 4, 5, 6, 5, 6, 7, 8, 9, 10, 11, 12, 13, 13, 14, 15,
         ];
         let w = [
-            0.25f32, 0.5, 0.25, 0.2, 0.6, 0.2, 0.3, 0.4, 0.3, 0.1, 0.8, 0.1, 0.25, 0.5, 0.25,
-            0.15, 0.7, 0.15, 0.33, 0.34, 0.33,
+            0.25f32, 0.5, 0.25, 0.2, 0.6, 0.2, 0.3, 0.4, 0.3, 0.1, 0.8, 0.1, 0.25, 0.5, 0.25, 0.15,
+            0.7, 0.15, 0.33, 0.34, 0.33,
         ];
         let mut dst_simd = vec![0.0f32; 28];
         let mut dst_scalar = vec![0.0f32; 28];
@@ -6761,5 +6870,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn continuous_scale_arm_report_matches_the_implemented_kernel_tier() {
+        assert_eq!(
+            continuous_scale_arm_kernel_label(true, true, true, true),
+            "cpu_neon",
+            "SVE, SVE2, or SME2 capability cannot label NEON execution"
+        );
+        assert_eq!(
+            continuous_scale_arm_kernel_label(false, true, true, true),
+            "cpu_scalar",
+            "unimplemented Arm vector tiers must fall back truthfully"
+        );
     }
 }

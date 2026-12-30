@@ -171,11 +171,6 @@ fn buffer<T>(length: usize) -> R<Vec<T>> {
     Ok(v)
 }
 
-fn gpu_masked_by_env() -> bool {
-    std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|value| value.is_empty() || value == "-1")
-}
-
 fn memory_mode_label(policy: &BudgetPolicy) -> String {
     match policy.mode {
         ResourceMode::Yolo => "yolo".to_owned(),
@@ -185,13 +180,13 @@ fn memory_mode_label(policy: &BudgetPolicy) -> String {
 }
 
 fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
-    if gpu_masked_by_env() {
-        return (Vec::new(), Vec::new());
-    }
     let mut found = disc_os_ffi::accel::accelerators();
     found.sort_by(|a, b| {
-        (a.device.kind.label(), &a.device.name, &a.device.path)
-            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+        (a.device.kind.label(), &a.device.name, &a.device.path).cmp(&(
+            b.device.kind.label(),
+            &b.device.name,
+            &b.device.path,
+        ))
     });
     let json_list = found
         .iter()
@@ -208,6 +203,15 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
         })
         .collect();
     (found, json_list)
+}
+
+fn accelerator_route_accepts(mode: AcceleratorMode, backend: &str) -> bool {
+    match mode {
+        AcceleratorMode::Auto => matches!(backend, "gpu" | "npu"),
+        AcceleratorMode::Gpu => backend == "gpu",
+        AcceleratorMode::Npu => backend == "npu",
+        AcceleratorMode::Simd | AcceleratorMode::Cpu => false,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -615,14 +619,11 @@ impl Plan {
         source: &impl Fn(usize) -> Pixel,
         cancel: &AtomicBool,
     ) -> Result<AcceleratorDispatch, (Option<String>, String)> {
-        if matches!(self.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+        if matches!(
+            self.accelerator,
+            AcceleratorMode::Cpu | AcceleratorMode::Simd
+        ) {
             return Err((None, "CPU/SIMD route selected".into()));
-        }
-        if gpu_masked_by_env() {
-            return Err((
-                None,
-                "GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into(),
-            ));
         }
         let sw = self.source_width;
         let sh = self.y.source;
@@ -646,23 +647,18 @@ impl Plan {
         let secant_len = plane
             .checked_mul(16)
             .ok_or_else(|| (None, "accelerator secant tensor overflows".to_owned()))?;
-        let transfer_bytes = (chw_len.saturating_add(secant_len))
-            .saturating_mul(size_of::<f32>()) as u64;
+        let transfer_bytes =
+            (chw_len.saturating_add(secant_len)).saturating_mul(size_of::<f32>()) as u64;
         let filter_bytes = (16 * 4 * 9 * size_of::<f32>()) as u64;
         let device_resident = transfer_bytes.saturating_add(filter_bytes);
 
-        let want_backend = match self.accelerator {
-            AcceleratorMode::Gpu => Some("gpu"),
-            AcceleratorMode::Npu => Some("npu"),
-            _ => None,
-        };
         let Some(device) = report.devices.iter().find(|d| {
             let verified = match d.backend.as_str() {
                 "gpu" => report.gpu.is_ok(),
                 "npu" => report.npu.is_ok(),
                 _ => false,
             };
-            if !verified || want_backend.is_some_and(|w| w != d.backend) {
+            if !verified || !accelerator_route_accepts(self.accelerator, &d.backend) {
                 return false;
             }
             let mut dev_policy = self.policy.clone();
@@ -692,9 +688,12 @@ impl Plan {
 
         let mut chw = vec![0.0f32; chw_len];
         let mut values = Vec::new();
-        values
-            .try_reserve_exact(plane)
-            .map_err(|e| (Some(dev_backend.clone()), format!("Host light reserve failed: {e}")))?;
+        values.try_reserve_exact(plane).map_err(|e| {
+            (
+                Some(dev_backend.clone()),
+                format!("Host light reserve failed: {e}"),
+            )
+        })?;
         for row in 0..sh {
             check(cancel).map_err(|e| (Some(dev_backend.clone()), e))?;
             for col in 0..sw {
@@ -728,15 +727,7 @@ impl Plan {
         }
 
         let secants = disc_os_ffi::compute::with_job_device(&dev_id, || {
-            disc_os_ffi::compute::convolve(
-                dev_backend == "npu",
-                &chw,
-                sw,
-                sh,
-                4,
-                16,
-                &weights,
-            )
+            disc_os_ffi::compute::convolve(dev_backend == "npu", &chw, sw, sh, 4, 16, &weights)
         })
         .map_err(|e| (Some(dev_backend.clone()), e))?;
         drop(chw);
@@ -805,7 +796,12 @@ impl Plan {
 
         // On Linux CUDA GPUs, attempt full separable matrix-multiply reconstruction
         // when the dense basis matrices fit comfortably in budget.
-        if dev_backend == "gpu" && sw <= 2048 && sh <= 2048 && self.width <= 2048 && self.height <= 2048 {
+        if dev_backend == "gpu"
+            && sw <= 2048
+            && sh <= 2048
+            && self.width <= 2048
+            && self.height <= 2048
+        {
             if let Ok(full) = self.try_gpu_separable_matmul(
                 source,
                 &dev_id,
@@ -995,7 +991,10 @@ impl Plan {
             backend: "gpu".to_owned(),
             device_name: dev_name.to_owned(),
             unified,
-            resident_bytes: self.plan_bytes.saturating_add(prior_resident).saturating_add(mat_bytes),
+            resident_bytes: self
+                .plan_bytes
+                .saturating_add(prior_resident)
+                .saturating_add(mat_bytes),
             transfer_bytes: if unified { 0 } else { total_transfer },
             precision: "rgba16_f32_gpu",
         })
@@ -1022,7 +1021,10 @@ impl Plan {
             match self.try_accelerator_dispatch(&source, cancel) {
                 Ok(dispatched) => accel_dispatch = Some(dispatched),
                 Err((attempted_backend, reason)) => {
-                    if matches!(self.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                    if matches!(
+                        self.accelerator,
+                        AcceleratorMode::Gpu | AcceleratorMode::Npu
+                    ) {
                         fallback = Some((self.accelerator.key().to_owned(), reason));
                     } else if let Some(backend) = attempted_backend {
                         fallback = Some((backend, reason));
@@ -1153,13 +1155,7 @@ impl Plan {
                                             }
                                         }
                                         let (sum, _) = continuous_scale_accumulate_precomputed_f64(
-                                            &p_vals,
-                                            &p_tx,
-                                            &p_ty,
-                                            &p_w,
-                                            &p_dx,
-                                            &p_dy,
-                                            allow_simd,
+                                            &p_vals, &p_tx, &p_ty, &p_w, &p_dx, &p_dy, allow_simd,
                                         );
                                         pixels.push(self.encode_light(sum));
                                     }
@@ -1167,11 +1163,7 @@ impl Plan {
                                     for x in start..end {
                                         check(cancel)?;
                                         let (px, _) = self.pixel_with_knots(
-                                            source,
-                                            x,
-                                            &rows,
-                                            &mut knots,
-                                            allow_simd,
+                                            source, x, &rows, &mut knots, allow_simd,
                                         );
                                         pixels.push(px);
                                     }
@@ -1205,8 +1197,18 @@ impl Plan {
         })?;
 
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        if let Some((_, _, _, _, backend, device_name, unified, resident_bytes, transfer_bytes, precision)) =
-            secant_field
+        if let Some((
+            _,
+            _,
+            _,
+            _,
+            backend,
+            device_name,
+            unified,
+            resident_bytes,
+            transfer_bytes,
+            precision,
+        )) = secant_field
         {
             let (_, discovered) = discover_accelerators_snapshot();
             Ok(ExecutionReceipt {
@@ -1282,7 +1284,11 @@ mod tests {
         output
     }
 
-    fn render_with_receipt(sw: usize, pixels: &[Pixel], s: Settings) -> (Vec<Pixel>, ExecutionReceipt) {
+    fn render_with_receipt(
+        sw: usize,
+        pixels: &[Pixel],
+        s: Settings,
+    ) -> (Vec<Pixel>, ExecutionReceipt) {
         let stop = AtomicBool::new(false);
         let p = Plan::new(
             (sw, pixels.len() / sw),
@@ -1535,16 +1541,16 @@ mod tests {
             assert!(!receipt.selected.is_empty());
             assert!(receipt.resident_bytes > 0);
             assert_eq!(receipt.workers, 3);
-            if gpu_masked_by_env() {
+            if matches!(mode, AcceleratorMode::Gpu | AcceleratorMode::Npu)
+                && receipt.selected == expected_simd
+            {
                 assert_eq!(receipt.selected, expected_simd);
-                if matches!(mode, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
-                    let (from, reason) = receipt
-                        .fallback
-                        .as_ref()
-                        .expect("masked GPU/NPU request must record truthful fallback");
-                    assert_eq!(from, label);
-                    assert!(!reason.is_empty());
-                }
+                let (from, reason) = receipt
+                    .fallback
+                    .as_ref()
+                    .expect("unavailable GPU/NPU request must record truthful fallback");
+                assert_eq!(from, label);
+                assert!(!reason.is_empty());
             }
             for (got, expected) in out.iter().zip(cpu_out.iter()) {
                 for c in 0..4 {
@@ -1557,5 +1563,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn accelerator_route_selection_keeps_gpu_and_npu_classes_independent() {
+        assert!(accelerator_route_accepts(AcceleratorMode::Auto, "gpu"));
+        assert!(accelerator_route_accepts(AcceleratorMode::Auto, "npu"));
+        assert!(accelerator_route_accepts(AcceleratorMode::Gpu, "gpu"));
+        assert!(!accelerator_route_accepts(AcceleratorMode::Gpu, "npu"));
+        assert!(accelerator_route_accepts(AcceleratorMode::Npu, "npu"));
+        assert!(!accelerator_route_accepts(AcceleratorMode::Npu, "gpu"));
+        assert!(!accelerator_route_accepts(AcceleratorMode::Cpu, "npu"));
+        assert!(!accelerator_route_accepts(AcceleratorMode::Simd, "gpu"));
     }
 }

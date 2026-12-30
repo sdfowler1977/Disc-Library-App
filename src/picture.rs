@@ -4484,6 +4484,1001 @@ fn tilt_shift_high_depth_video(
     Ok(result)
 }
 
+/// Apply directional, radial, zoom, or temporal motion blur to a still picture
+/// or video clip while preserving alpha (where supported), audio, timing, and
+/// resolution.
+fn motion_blur_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
+    let fields = x
+        .as_object()
+        .ok_or("The motion_blur request must be a JSON object")?;
+    crate::motion_blur::validate_request_object(fields)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let settings = crate::motion_blur::Settings::from_json(x)?;
+    refuse_key_destination(output)?;
+    let out_ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    if is_still_source(source) {
+        let format = match out_ext.as_deref() {
+            Some("png") => "png",
+            Some("ppm") => "ppm",
+            other => {
+                return Err(format!(
+                    "Motion blur picture output must be a PNG or PPM file, not {}",
+                    other.unwrap_or("a file without an extension")
+                ))
+            }
+        };
+        let is_ppm_source = source
+            .extension()
+            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
+        if is_ppm_source {
+            use std::io::Read;
+            let (w, h, mut reader) = open_ppm_stream(source)?;
+            let width = w as usize;
+            let height = h as usize;
+            let count = width
+                .checked_mul(height)
+                .ok_or("Picture dimensions overflow")?;
+            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
+            let total_bytes = u64::try_from(
+                rgba_bytes
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_add(row_bytes))
+                    .ok_or("Picture buffer byte count overflows")?,
+            )
+            .map_err(|_| "Picture buffer byte count overflows")?;
+            let _frame_lease = reserve_picture_memory(
+                "Motion blur",
+                &policy,
+                total_bytes,
+                "decoded RGBA picture buffers",
+            )?;
+            let mut src_rgba = Vec::new();
+            src_rgba
+                .try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Motion blur could not allocate RGBA picture: {e}"))?;
+            src_rgba.resize(rgba_bytes, 0);
+            let mut dst_rgba = Vec::new();
+            dst_rgba
+                .try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Motion blur could not allocate RGBA output picture: {e}"))?;
+            dst_rgba.resize(rgba_bytes, 0);
+            let mut row_rgb = Vec::new();
+            row_rgb
+                .try_reserve_exact(row_bytes)
+                .map_err(|e| format!("Motion blur could not allocate PPM row buffer: {e}"))?;
+            row_rgb.resize(row_bytes, 0);
+            for y in 0..height {
+                reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+                let dst_row = &mut src_rgba[y * width * 4..(y + 1) * width * 4];
+                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                    dst[3] = 255;
+                }
+            }
+            let report = crate::motion_blur::blur_rgba8_frame(
+                &src_rgba,
+                &mut dst_rgba,
+                width,
+                height,
+                &settings,
+                0,
+                &policy,
+            )?;
+            if format == "png" {
+                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &dst_rgba)?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 8,
+                    "frames": 1,
+                    "alpha": true,
+                    "motion_blur": report.to_json(&settings),
+                }));
+            }
+            write_rgba_as_ppm_streaming(output, w, h, &dst_rgba, &mut row_rgb)?;
+            let mut result = ppm_result(output, w, h);
+            result["bit_depth"] = json!(8);
+            result["alpha"] = json!(false);
+            result["motion_blur"] = report.to_json(&settings);
+            return Ok(result);
+        }
+
+        let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
+        let (w, h, source_depth, has_alpha, primaries, transfer, src_samples, src_lease) = {
+            let _file_lease =
+                reserve_picture_memory("Motion blur", &policy, file_len, "source picture file")?;
+            let bytes = fs::read(source).map_err(|e| e.to_string())?;
+            let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
+            drop(bytes);
+            drop(_file_lease);
+            let w = u32::try_from(frame.width)
+                .map_err(|_| "Picture width exceeds renderer range")?;
+            let h = u32::try_from(frame.height)
+                .map_err(|_| "Picture height exceeds renderer range")?;
+            let source_depth = frame.depth;
+            let has_alpha = frame.alpha.is_some();
+            let primaries = frame.primaries;
+            let transfer = frame.transfer;
+            let count = frame
+                .width
+                .checked_mul(frame.height)
+                .ok_or("Picture dimensions overflow")?;
+            let samples_bytes = u64::try_from(
+                count
+                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                    .ok_or("16-bit picture byte count overflows")?,
+            )
+            .map_err(|_| "16-bit picture byte count overflows")?;
+            let samples_lease = reserve_picture_memory(
+                "Motion blur",
+                &policy,
+                samples_bytes,
+                "16-bit still source buffer",
+            )?;
+            let mut samples = Vec::new();
+            samples
+                .try_reserve_exact(count)
+                .map_err(|e| format!("Motion blur could not allocate 16-bit picture: {e}"))?;
+            for i in 0..count {
+                samples.push(crate::video_filters::Sample16 {
+                    r: frame.red[i],
+                    g: frame.green[i],
+                    b: frame.blue[i],
+                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
+                });
+            }
+            (
+                w,
+                h,
+                source_depth,
+                has_alpha,
+                primaries,
+                transfer,
+                samples,
+                samples_lease,
+            )
+        };
+        let count = (w as usize) * (h as usize);
+        let samples_bytes = u64::try_from(
+            count
+                .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+                .ok_or("16-bit picture byte count overflows")?,
+        )
+        .map_err(|_| "16-bit picture byte count overflows")?;
+        let dst_lease = reserve_picture_memory(
+            "Motion blur",
+            &policy,
+            samples_bytes,
+            "16-bit still output buffer",
+        )?;
+        let mut dst_samples = Vec::new();
+        dst_samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("Motion blur could not allocate 16-bit output picture: {e}"))?;
+        dst_samples.resize(
+            count,
+            crate::video_filters::Sample16 {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 0,
+            },
+        );
+        let report = crate::motion_blur::blur_samples16_frame(
+            &src_samples,
+            &mut dst_samples,
+            w as usize,
+            h as usize,
+            &settings,
+            0,
+            &policy,
+        )?;
+        drop(src_samples);
+        drop(src_lease);
+
+        if format == "png" {
+            if source_depth > 8 {
+                let png_bytes = crate::color_scopes::encode_samples16_png(
+                    w,
+                    h,
+                    |i| {
+                        let s = dst_samples[i];
+                        [s.r, s.g, s.b, s.a]
+                    },
+                    has_alpha,
+                    primaries,
+                    transfer,
+                )?;
+                drop(dst_samples);
+                drop(dst_lease);
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 16,
+                    "frames": 1,
+                    "alpha": has_alpha,
+                    "motion_blur": report.to_json(&settings),
+                }));
+            }
+            let rgba_bytes = count
+                .checked_mul(4)
+                .ok_or("RGBA8 output byte count overflows")?;
+            let _rgba_lease = reserve_picture_memory(
+                "Motion blur",
+                &policy,
+                rgba_bytes as u64,
+                "RGBA8 PNG conversion buffer",
+            )?;
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(rgba_bytes)
+                .map_err(|e| format!("Motion blur could not allocate RGBA8 buffer: {e}"))?;
+            for sample in &dst_samples {
+                rgba.extend_from_slice(&sample.to_rgba8());
+            }
+            drop(dst_samples);
+            drop(dst_lease);
+            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+            write_new(output, &png_bytes)?;
+            return Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": "png",
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": true,
+                "motion_blur": report.to_json(&settings),
+            }));
+        }
+        if source_depth > 8 {
+            write_samples16_as_ppm_streaming(output, w, h, &dst_samples, &policy)?;
+        } else {
+            write_samples_as_ppm_streaming("Motion blur", output, w, h, &dst_samples, &policy)?;
+        }
+        drop(dst_samples);
+        drop(dst_lease);
+        let mut result = ppm_result(output, w, h);
+        result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
+        result["alpha"] = json!(false);
+        result["motion_blur"] = report.to_json(&settings);
+        return Ok(result);
+    }
+
+    let container = match out_ext.as_deref() {
+        Some("mov") => "mov",
+        Some("mkv") => "mkv",
+        Some("mp4") => "mp4",
+        _ => return Err("Motion blur video output must be an MOV, MKV, or MP4 file".into()),
+    };
+    use crate::media_pipeline::source::{detect, SourceKind};
+    let compressed_audio = match detect(source) {
+        Ok(SourceKind::Mp4) => crate::footage::mp4_compressed_audio(source)?,
+        Ok(SourceKind::Matroska) => crate::legacy_footage::matroska_compressed_audio(source)?,
+        _ => None,
+    };
+    let initial_cache = crate::motion_blur::resolve_max_cached_frames(
+        settings.max_cached_frames,
+        policy.mode,
+        0,
+    );
+    if let Ok(reader) = crate::footage::PrecisionVideoReader::open(source, initial_cache) {
+        let header = reader.header();
+        if header.bit_depth > 8 || header.color.is_hdr() {
+            let effective_cache = crate::motion_blur::resolve_max_cached_frames(
+                settings.max_cached_frames,
+                policy.mode,
+                header.frame_count,
+            );
+            let reader = if reader.cache_capacity() != effective_cache {
+                reader.with_cache_capacity(effective_cache)
+            } else {
+                reader
+            };
+            return motion_blur_high_depth_video(
+                reader,
+                output,
+                container,
+                bitrate_kbps,
+                &settings,
+                &policy,
+                compressed_audio.as_deref(),
+            );
+        }
+    }
+
+    let mut rgba_clip = crate::footage::read_rgba(source, compressed_audio.is_none())?;
+    if rgba_clip.width == 0 || rgba_clip.height == 0 || rgba_clip.frames.is_empty() {
+        return Err("Source has no video frames".into());
+    }
+    let width =
+        u32::try_from(rgba_clip.width).map_err(|_| "Video width exceeds renderer range")?;
+    let height =
+        u32::try_from(rgba_clip.height).map_err(|_| "Video height exceeds renderer range")?;
+    let count = rgba_clip.frames.len();
+    let frame_bytes = rgba_clip
+        .width
+        .checked_mul(rgba_clip.height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Video RGBA frame size overflows")?;
+    let keep_back = if settings.temporal && settings.temporal_frames > 1 && count > 1 {
+        (settings.temporal_frames / 2).min(count - 1)
+    } else {
+        0
+    };
+    let total_frames_reserved = count
+        .checked_add(1)
+        .and_then(|n| n.checked_add(keep_back))
+        .ok_or("Video frame reservation overflows")?;
+    let clip_bytes = u64::try_from(
+        frame_bytes
+            .checked_mul(total_frames_reserved)
+            .ok_or("Video RGBA clip size overflows")?,
+    )
+    .map_err(|_| "Video RGBA clip size overflows")?;
+    let _clip_lease = reserve_picture_memory(
+        "Motion blur",
+        &policy,
+        clip_bytes,
+        "decoded RGBA video clip and working buffers",
+    )?;
+
+    let mut dst_frame = Vec::new();
+    dst_frame
+        .try_reserve_exact(frame_bytes)
+        .map_err(|e| format!("Motion blur could not allocate output video frame: {e}"))?;
+    dst_frame.resize(frame_bytes, 0);
+
+    let mut prev_originals: std::collections::VecDeque<(usize, Vec<u8>)> =
+        std::collections::VecDeque::with_capacity(keep_back);
+    let mut blur_report: Option<crate::motion_blur::Report> = None;
+
+    for frame_idx in 0..count {
+        let weights = crate::motion_blur::temporal_neighbor_weights(frame_idx, count, &settings);
+        let measured = {
+            let mut neighbors: Vec<(&[u8], f64)> = Vec::with_capacity(weights.len());
+            let mut center_pos = 0usize;
+            for (pos, &(n_idx, w)) in weights.iter().enumerate() {
+                if n_idx == frame_idx {
+                    center_pos = pos;
+                }
+                let slice: &[u8] = if n_idx < frame_idx {
+                    prev_originals
+                        .iter()
+                        .find(|(idx, _)| *idx == n_idx)
+                        .map(|(_, buf)| buf.as_slice())
+                        .ok_or("Internal temporal history frame missing")?
+                } else {
+                    rgba_clip.frames[n_idx].as_slice()
+                };
+                neighbors.push((slice, w));
+            }
+            crate::motion_blur::blur_rgba8_temporal_frame(
+                &neighbors,
+                center_pos,
+                &mut dst_frame,
+                rgba_clip.width,
+                rgba_clip.height,
+                &settings,
+                frame_idx as u64,
+                &policy,
+            )?
+        };
+        blur_report = Some(match blur_report {
+            Some(mut into) => {
+                into.merge(&measured);
+                into
+            }
+            None => measured,
+        });
+
+        if keep_back > 0 {
+            let original = std::mem::replace(&mut rgba_clip.frames[frame_idx], dst_frame);
+            if prev_originals.len() >= keep_back {
+                let (_, recycled) = prev_originals.pop_front().unwrap();
+                dst_frame = recycled;
+            } else {
+                dst_frame = Vec::new();
+                dst_frame
+                    .try_reserve_exact(frame_bytes)
+                    .map_err(|e| format!("Motion blur could not allocate working frame: {e}"))?;
+                dst_frame.resize(frame_bytes, 0);
+            }
+            prev_originals.push_back((frame_idx, original));
+        } else {
+            std::mem::swap(&mut rgba_clip.frames[frame_idx], &mut dst_frame);
+        }
+    }
+    drop(prev_originals);
+    drop(dst_frame);
+
+    let audio_preserved = compressed_audio
+        .as_ref()
+        .is_some_and(|tracks| !tracks.is_empty())
+        || !rgba_clip.audio.is_empty();
+    let (codec, alpha) = write_rgba_clip(
+        output,
+        container,
+        rgba_clip,
+        bitrate_kbps,
+        compressed_audio.as_deref(),
+    )?;
+    let mut result = json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "frames": count,
+        "format": "video",
+        "container": container,
+        "codec": codec,
+        "bit_depth": 8,
+        "alpha": alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+    });
+    if let Some(report) = &blur_report {
+        result["motion_blur"] = report.to_json(&settings);
+    }
+    Ok(result)
+}
+
+/// Apply motion blur to a high-depth (10/12/16-bit) or HDR video clip at full
+/// 16-bit precision with optional sliding-window temporal frame accumulation.
+fn motion_blur_high_depth_video(
+    mut reader: crate::footage::PrecisionVideoReader,
+    output: &Path,
+    container: &str,
+    bitrate_kbps: u32,
+    settings: &crate::motion_blur::Settings,
+    policy: &crate::memory_budget::BudgetPolicy,
+    compressed_audio: Option<&[crate::footage::CompressedAudioTrack]>,
+) -> R<Value> {
+    use crate::container_recording::{
+        ContainerEncodeOptions, PrecisionMatroskaSink, RecordingAudioCodec, RecordingContainer,
+        TimedPacket,
+    };
+    use crate::footage::{pack_b64a, pack_v210, pack_yuv16, yuv16_fourcc, PrecisionFrame};
+    use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
+    use crate::media_pipeline::{
+        aac::AacEncoder,
+        mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer},
+        types::MediaTags,
+    };
+    use disc_library::time_remap::{ChromaSubsampling, Colour, Picture, YuvPicture};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum HighDepthCodec {
+        Rgba16,
+        Yuv16,
+        V210,
+        HevcIntra,
+    }
+
+    struct StagedOutput(std::path::PathBuf);
+    impl Drop for StagedOutput {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    let reader_cache_capacity = reader.cache_capacity();
+    let header = reader.header().clone();
+    if header.width == 0 || header.height == 0 || header.frame_count == 0 {
+        return Err("Source has no video frames".into());
+    }
+    if header.fps.0 == 0 || header.fps.1 == 0 {
+        return Err("Source has an invalid picture rate".into());
+    }
+    let width = header.width;
+    let height = header.height;
+    let width_u32 = u32::try_from(width).map_err(|_| "Video width exceeds renderer range")?;
+    let height_u32 = u32::try_from(height).map_err(|_| "Video height exceeds renderer range")?;
+    let frame_count = header.frame_count;
+    let fps = header.fps;
+    let color = header.color;
+
+    let hevc_aligned = |chroma: ChromaSubsampling| -> bool {
+        let (sw, sh) = match chroma {
+            ChromaSubsampling::Yuv420 => (2usize, 2usize),
+            ChromaSubsampling::Yuv422 => (2usize, 1usize),
+            ChromaSubsampling::Yuv444 => (1usize, 1usize),
+        };
+        width >= 2 && height >= 2 && width % sw == 0 && height % sh == 0
+    };
+
+    let (codec_kind, target_depth, target_chroma, out_alpha) = if header.has_alpha {
+        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+    } else if header.bit_depth >= 16 {
+        if header.is_native_yuv {
+            (HighDepthCodec::Yuv16, 16u8, header.chroma, false)
+        } else {
+            (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+        }
+    } else if header.bit_depth == 10
+        && header.chroma == ChromaSubsampling::Yuv422
+        && width % 2 == 0
+        && container != "mp4"
+    {
+        (HighDepthCodec::V210, 10u8, ChromaSubsampling::Yuv422, false)
+    } else if hevc_aligned(header.chroma) {
+        (
+            HighDepthCodec::HevcIntra,
+            header.bit_depth.clamp(8, 12),
+            header.chroma,
+            false,
+        )
+    } else {
+        (HighDepthCodec::Rgba16, 16u8, ChromaSubsampling::Yuv444, true)
+    };
+
+    let codec_label = match codec_kind {
+        HighDepthCodec::Rgba16 => "b64a",
+        HighDepthCodec::Yuv16 => "yuv16",
+        HighDepthCodec::V210 => "v210",
+        HighDepthCodec::HevcIntra => "hevc_intra",
+    };
+
+    let pixel_count = width
+        .checked_mul(height)
+        .ok_or("Video frame dimensions overflow")?;
+    let window_cap = if settings.temporal && settings.temporal_frames > 1 {
+        settings.temporal_frames.min(frame_count)
+    } else {
+        1
+    };
+    let sample_frame_bytes = u64::try_from(
+        pixel_count
+            .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+            .ok_or("16-bit video frame byte size overflows")?,
+    )
+    .map_err(|_| "16-bit video frame byte size overflows")?;
+    let total_working_bytes = sample_frame_bytes
+        .checked_mul((window_cap + 1) as u64)
+        .ok_or("16-bit video working window overflows")?;
+    let _frame_lease = reserve_picture_memory(
+        "Motion blur",
+        policy,
+        total_working_bytes,
+        "16-bit high-depth video working frames",
+    )?;
+    let mut dst_samples = Vec::new();
+    dst_samples
+        .try_reserve_exact(pixel_count)
+        .map_err(|e| format!("Motion blur could not allocate 16-bit video frame: {e}"))?;
+    dst_samples.resize(
+        pixel_count,
+        crate::video_filters::Sample16 {
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0,
+        },
+    );
+
+    let use_compressed_audio =
+        container != "mkv" && compressed_audio.is_some_and(|tracks| !tracks.is_empty());
+    let decoded_audio = if !use_compressed_audio && header.audio_tracks > 0 {
+        reader.read_audio_tracks()?
+    } else {
+        Vec::new()
+    };
+    let audio_preserved = use_compressed_audio || !decoded_audio.is_empty();
+
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = output
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("motion_blur");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staged_path = parent.join(format!(
+        ".{file_name}.motion-blur-stage-{}-{nanos}.{container}",
+        std::process::id()
+    ));
+    let _staged_guard = StagedOutput(staged_path.clone());
+
+    let fps_rounded =
+        ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1)).max(1) as u32;
+    let frame_dur_ns = (u128::from(fps.1) * 1_000_000_000 / u128::from(fps.0.max(1))) as u64;
+
+    enum HighDepthSink {
+        Mp4 {
+            writer: Mp4Writer,
+            hevc: Option<HevcPrecisionIntraEncoder>,
+            audio_encoders: Vec<(usize, AacEncoder)>,
+        },
+        Mkv {
+            sink: PrecisionMatroskaSink,
+            hevc: Option<HevcPrecisionIntraEncoder>,
+        },
+    }
+
+    let mut active_sink = if container == "mkv" {
+        let mut enc_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            decoded_audio.first().map(|a| (a.sample_rate, a.channels)),
+        );
+        enc_opts.video_bit_depth = target_depth;
+        enc_opts.color_primaries = color.primaries;
+        enc_opts.transfer_characteristics = color.transfer_characteristics;
+        enc_opts.matrix_coefficients = color.matrix_coefficients;
+        enc_opts.full_range = color.full_range;
+        enc_opts.write_colr_nclx = true;
+        enc_opts.audio_codec = RecordingAudioCodec::Aac;
+        enc_opts.audio_bitrate_kbps = (bitrate_kbps / 8).max(64);
+        let audio_meta: Vec<(u32, usize, [u8; 3], String)> = decoded_audio
+            .iter()
+            .map(|s| (s.sample_rate, s.channels, s.language, s.name.clone()))
+            .collect();
+        let mut hevc = None;
+        let (fourcc, cfg): ([u8; 4], Vec<u8>) = match codec_kind {
+            HighDepthCodec::Rgba16 => (*b"b64a", Vec::new()),
+            HighDepthCodec::Yuv16 => (yuv16_fourcc(target_chroma), Vec::new()),
+            HighDepthCodec::V210 => (*b"v210", Vec::new()),
+            HighDepthCodec::HevcIntra => {
+                let enc = HevcPrecisionIntraEncoder::new(
+                    width,
+                    height,
+                    fps,
+                    target_depth,
+                    target_chroma,
+                    color,
+                )?;
+                let hvcc = enc.hvcc();
+                hevc = Some(enc);
+                (*b"hvc1", hvcc)
+            }
+        };
+        let sink = PrecisionMatroskaSink::create(&staged_path, &enc_opts, fourcc, &cfg, &audio_meta)?;
+        HighDepthSink::Mkv { sink, hevc }
+    } else {
+        let mut writer = Mp4Writer::create_exclusive(
+            &staged_path,
+            width_u32,
+            height_u32,
+            fps_rounded,
+            &MediaTags::default(),
+            &[],
+        )?;
+        writer.set_yolo(policy.mode.is_yolo())?;
+        writer.set_brand(if container == "mov" {
+            Mp4Brand::QuickTime
+        } else {
+            Mp4Brand::Isom
+        });
+        writer.set_picture_rate(fps.0, fps.1)?;
+        writer.set_color_info(
+            color.primaries,
+            color.transfer_characteristics,
+            color.matrix_coefficients,
+            color.full_range,
+        );
+        let mut hevc = None;
+        match codec_kind {
+            HighDepthCodec::Rgba16 => {
+                writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+                writer.set_video_sample_depth(0x0040);
+            }
+            HighDepthCodec::Yuv16 => {
+                writer.set_video_codec(yuv16_fourcc(target_chroma), [0; 4], Vec::new());
+            }
+            HighDepthCodec::V210 => {
+                writer.set_video_codec(*b"v210", [0; 4], Vec::new());
+            }
+            HighDepthCodec::HevcIntra => {
+                let enc = HevcPrecisionIntraEncoder::new(
+                    width,
+                    height,
+                    fps,
+                    target_depth,
+                    target_chroma,
+                    color,
+                )?;
+                writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+                hevc = Some(enc);
+            }
+        }
+        let mut audio_encoders = Vec::new();
+        if use_compressed_audio {
+            if let Some(tracks) = compressed_audio {
+                if let Some(first) = tracks.first() {
+                    writer.set_video_delay_ms(first.video_delay_ms)?;
+                }
+                for track in tracks {
+                    let index = writer.add_audio(track.spec.clone());
+                    writer.set_audio_media_start(index, track.media_start)?;
+                }
+            }
+        } else {
+            for track in &decoded_audio {
+                let rate = if matches!(
+                    track.sample_rate,
+                    32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+                ) {
+                    track.sample_rate
+                } else {
+                    48_000
+                };
+                let enc = AacEncoder::new(rate, track.channels as u16, (bitrate_kbps / 8).max(64));
+                let index = writer.add_audio(AudioTrackSpec::aac(
+                    &track.name,
+                    track.language,
+                    enc.sample_rate,
+                    enc.channels,
+                    enc.audio_specific_config(),
+                ));
+                audio_encoders.push((index, enc));
+            }
+        }
+        HighDepthSink::Mp4 {
+            writer,
+            hevc,
+            audio_encoders,
+        }
+    };
+
+    let load_sample16_frame = |reader: &mut crate::footage::PrecisionVideoReader,
+                               idx: usize|
+     -> R<Vec<crate::video_filters::Sample16>> {
+        let pframe = reader.load_frame(idx)?;
+        let pic_in = match pframe {
+            PrecisionFrame::Rgb16(pic) => pic,
+            PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
+        };
+        let src_rgb = pic_in.pixels();
+        let src_alpha = pic_in.alpha();
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(pixel_count)
+            .map_err(|e| format!("Motion blur could not allocate 16-bit frame {idx}: {e}"))?;
+        for i in 0..pixel_count {
+            let c = src_rgb[i];
+            buf.push(crate::video_filters::Sample16 {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+                a: src_alpha.map_or(65535, |plane| plane[i]),
+            });
+        }
+        Ok(buf)
+    };
+
+    let mut cache: std::collections::VecDeque<(usize, Vec<crate::video_filters::Sample16>)> =
+        std::collections::VecDeque::with_capacity(window_cap);
+    let mut blur_report: Option<crate::motion_blur::Report> = None;
+
+    for frame_index in 0..frame_count {
+        let weights =
+            crate::motion_blur::temporal_neighbor_weights(frame_index, frame_count, settings);
+        let min_needed = weights.iter().map(|(i, _)| *i).min().unwrap_or(frame_index);
+        while cache.front().is_some_and(|(idx, _)| *idx < min_needed) {
+            cache.pop_front();
+        }
+        for &(n_idx, _) in &weights {
+            if !cache.iter().any(|(idx, _)| *idx == n_idx) {
+                let loaded = load_sample16_frame(&mut reader, n_idx)?;
+                cache.push_back((n_idx, loaded));
+            }
+        }
+
+        let measured = {
+            let mut neighbors: Vec<(&[crate::video_filters::Sample16], f64)> =
+                Vec::with_capacity(weights.len());
+            let mut center_pos = 0usize;
+            for (pos, &(n_idx, w)) in weights.iter().enumerate() {
+                if n_idx == frame_index {
+                    center_pos = pos;
+                }
+                let slice = cache
+                    .iter()
+                    .find(|(idx, _)| *idx == n_idx)
+                    .map(|(_, buf)| buf.as_slice())
+                    .ok_or("Internal high-depth temporal cache frame missing")?;
+                neighbors.push((slice, w));
+            }
+            crate::motion_blur::blur_samples16_temporal_frame(
+                &neighbors,
+                center_pos,
+                &mut dst_samples,
+                width,
+                height,
+                settings,
+                frame_index as u64,
+                policy,
+            )?
+        };
+        blur_report = Some(match blur_report {
+            Some(mut into) => {
+                into.merge(&measured);
+                into
+            }
+            None => measured,
+        });
+
+        let mut rgb_out = Vec::with_capacity(pixel_count);
+        let mut alpha_out = if out_alpha {
+            Some(Vec::with_capacity(pixel_count))
+        } else {
+            None
+        };
+        for s in &dst_samples {
+            rgb_out.push(Colour::new(s.r, s.g, s.b));
+            if let Some(ref mut a) = alpha_out {
+                a.push(s.a);
+            }
+        }
+        let pic_out = Picture::with_alpha(width_u32, height_u32, rgb_out, alpha_out)
+            .map_err(|e| e.to_string())?;
+        let pts_ns = (frame_index as u128 * 1_000_000_000 * u128::from(fps.1)
+            / u128::from(fps.0.max(1))) as u64;
+
+        match &mut active_sink {
+            HighDepthSink::Mp4 { writer, hevc, .. } => match codec_kind {
+                HighDepthCodec::Rgba16 => {
+                    let packed = pack_b64a(&pic_out);
+                    writer.write_video_sample(&packed, true)?;
+                }
+                HighDepthCodec::Yuv16 => {
+                    let yuv = YuvPicture::from_picture(&pic_out, 16, target_chroma, color);
+                    let (_, packed) = pack_yuv16(&yuv)?;
+                    writer.write_video_sample(&packed, true)?;
+                }
+                HighDepthCodec::V210 => {
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, 10, ChromaSubsampling::Yuv422, color);
+                    let packed = pack_v210(&yuv)?;
+                    writer.write_video_sample(&packed, true)?;
+                }
+                HighDepthCodec::HevcIntra => {
+                    let yuv =
+                        YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                    let sample = hevc
+                        .as_ref()
+                        .expect("HEVC intra encoder")
+                        .encode_idr_hvcc(&yuv)?;
+                    writer.write_video_sample(&sample, true)?;
+                }
+            },
+            HighDepthSink::Mkv { sink, hevc } => {
+                let packet = match codec_kind {
+                    HighDepthCodec::Rgba16 => pack_b64a(&pic_out),
+                    HighDepthCodec::Yuv16 => {
+                        let yuv = YuvPicture::from_picture(&pic_out, 16, target_chroma, color);
+                        let (_, packed) = pack_yuv16(&yuv)?;
+                        packed
+                    }
+                    HighDepthCodec::V210 => {
+                        let yuv = YuvPicture::from_picture(
+                            &pic_out,
+                            10,
+                            ChromaSubsampling::Yuv422,
+                            color,
+                        );
+                        pack_v210(&yuv)?
+                    }
+                    HighDepthCodec::HevcIntra => {
+                        let yuv =
+                            YuvPicture::from_picture(&pic_out, target_depth, target_chroma, color);
+                        hevc.as_ref()
+                            .expect("HEVC intra encoder")
+                            .encode_idr_hvcc(&yuv)?
+                    }
+                };
+                sink.write_video_packet(TimedPacket {
+                    data: &packet,
+                    pts_ns,
+                    duration_ns: frame_dur_ns,
+                    keyframe: true,
+                })?;
+            }
+        }
+    }
+
+    match active_sink {
+        HighDepthSink::Mp4 {
+            mut writer,
+            audio_encoders,
+            ..
+        } => {
+            if use_compressed_audio {
+                if let Some(tracks) = compressed_audio {
+                    for (index, track) in tracks.iter().enumerate() {
+                        for (sample, duration) in track.samples.iter().zip(&track.durations) {
+                            let mut sample = sample.clone();
+                            mp4::clean_aac_sample(&mut sample)?;
+                            writer.write_audio_sample_with_duration(index, &sample, *duration)?;
+                        }
+                    }
+                }
+            } else {
+                for ((track, enc), sound) in audio_encoders.iter().zip(&decoded_audio) {
+                    let mut pcm: Vec<i16> = sound
+                        .samples
+                        .iter()
+                        .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                        .collect();
+                    if enc.sample_rate != sound.sample_rate {
+                        pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                            &pcm,
+                            sound.channels,
+                            sound.sample_rate,
+                            enc.sample_rate,
+                        );
+                    }
+                    let frame_len = 1024 * sound.channels;
+                    if pcm.len() % frame_len != 0 {
+                        pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+                    }
+                    for sample in enc.encode_pcm(&pcm, 0) {
+                        writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
+                        writer.write_audio_sample(*track, &sample.data)?;
+                    }
+                }
+            }
+            writer.finish()?;
+        }
+        HighDepthSink::Mkv { mut sink, .. } => {
+            if !decoded_audio.is_empty() {
+                let pcm_tracks: Vec<disc_library::audio_codecs::PcmTrack> = decoded_audio
+                    .into_iter()
+                    .map(|s| disc_library::audio_codecs::PcmTrack {
+                        sample_rate: s.sample_rate,
+                        channels: s.channels,
+                        samples: s.samples,
+                        language: s.language,
+                        name: s.name,
+                    })
+                    .collect();
+                sink.write_audio_tracks(&pcm_tracks)?;
+            }
+            sink.finish()?;
+        }
+    }
+
+    crate::queue::publish(&staged_path, output)
+        .map_err(|e| format!("Cannot publish {} without overwriting: {e}", output.display()))?;
+
+    let mut result = json!({
+        "output": output,
+        "width": width_u32,
+        "height": height_u32,
+        "frames": frame_count,
+        "format": "video",
+        "container": container,
+        "codec": codec_label,
+        "bit_depth": target_depth,
+        "alpha": out_alpha,
+        "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
+    });
+    if let Some(mut report) = blur_report {
+        report.max_cached_frames = reader_cache_capacity;
+        result["motion_blur"] = report.to_json(settings);
+    }
+    Ok(result)
+}
+
 fn filter_color(x: &Value, key: &str, default: &str) -> R<crate::video_filters::Rgb16> {
     let value = x
         .get(key)
@@ -4689,6 +5684,9 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
     }
     if name == "tilt_shift" {
         return tilt_shift_operation(source, output, x);
+    }
+    if name == "motion_blur" {
+        return motion_blur_operation(source, output, x);
     }
     if name == "watercolor_effect" {
         return watercolor_effect_operation(source, output, x);

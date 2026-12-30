@@ -5,10 +5,6 @@ fn main() {
     println!("cargo:rerun-if-changed=design");
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
-        // The CLI dispatch and nested streaming configuration frames exceed
-        // the default 1 MiB main stack in unoptimized builds. Reserve address
-        // space for the main thread only. Pages are committed on demand.
-        println!("cargo:rustc-link-arg-bin=disc-library=/STACK:8388608");
         // Without an execution level, Windows can misidentify test names
         // such as media_dispatch as installers and refuse an ordinary run.
         println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");

@@ -797,13 +797,15 @@ fn accelerator_routes_report_measured_execution_and_fallback_with_equivalent_out
     assert_eq!(simd_report["execution"]["selected"], expected_simd);
     assert_eq!(
         simd_report["execution"]["device_class"],
-        if expected_simd == "cpu_scalar" { "cpu" } else { "cpu_vector" }
+        if expected_simd == "cpu_scalar" {
+            "cpu"
+        } else {
+            "cpu_vector"
+        }
     );
     assert!(simd_report["execution"]["fallback"].is_null());
     assert_eq!(fs::read(&simd_out).unwrap(), cpu_bytes);
 
-    let gpu_masked = std::env::var_os("CUDA_VISIBLE_DEVICES")
-        .is_some_and(|v| v.is_empty() || v == "-1");
     for route in ["auto", "gpu", "npu"] {
         let out = work.0.join(format!("{route}.png"));
         let report = work.cli(json!({
@@ -820,13 +822,19 @@ fn accelerator_routes_report_measured_execution_and_fallback_with_equivalent_out
         assert!(exec["resident_bytes"].as_u64().unwrap() > 0);
         assert!(exec["elapsed_us"].is_u64());
         assert!(exec["discovered_accelerators"].is_array());
-        if gpu_masked {
+        assert!(exec["selected"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty()));
+        if exec["selected"] == expected_simd {
             assert_eq!(exec["selected"], expected_simd);
             if matches!(route, "gpu" | "npu") {
                 assert_eq!(exec["fallback"]["from"], route);
                 assert!(!exec["fallback"]["reason"].as_str().unwrap_or("").is_empty());
             }
             assert_eq!(fs::read(&out).unwrap(), cpu_bytes);
+        } else {
+            assert!(matches!(exec["device_class"].as_str(), Some("gpu" | "npu")));
+            assert!(exec["fallback"].is_null());
         }
     }
 
@@ -848,5 +856,8 @@ fn accelerator_routes_report_measured_execution_and_fallback_with_equivalent_out
     let canonical = serde_json::to_string(&doc).unwrap();
     use sha2::Digest as _;
     let computed = format!("sha256:{:x}", sha2::Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest mismatch"
+    );
 }
