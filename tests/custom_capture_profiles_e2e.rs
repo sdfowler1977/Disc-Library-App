@@ -113,7 +113,8 @@ fn author_real_media_mp4(path: &Path, width: usize, height: usize, frames: usize
         let mut y = vec![0u8; width * height];
         for r in 0..height {
             for c in 0..width {
-                y[r * width + c] = ((40 + (c * 140 / width) + (r * 40 / height) + i * 15) % 235) as u8;
+                y[r * width + c] =
+                    ((40 + (c * 140 / width) + (r * 40 / height) + i * 15) % 235) as u8;
             }
         }
         let uv = vec![128u8; (width / 2) * (height / 2)];
@@ -141,7 +142,8 @@ fn free_port() -> u16 {
 }
 
 fn seed_serve_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("write settings");
 }
 
@@ -176,8 +178,7 @@ impl ServedNode {
 
     fn post_mcp(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream =
-            TcpStream::connect(("127.0.0.1", self.port)).expect("connect to --serve");
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to --serve");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("set timeout");
@@ -188,7 +189,9 @@ impl ServedNode {
             payload.len()
         );
         stream.write_all(head.as_bytes()).expect("write HTTP head");
-        stream.write_all(payload.as_bytes()).expect("write HTTP body");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("write HTTP body");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("read HTTP response");
         let split = raw
@@ -219,7 +222,10 @@ impl ServedNode {
     }
 
     fn call_tool(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -253,12 +259,18 @@ fn cli_full_lifecycle_preserves_builtin_delivery_profiles() {
         &s.dir,
         json!({ "action": "create", "name": "archival-master" }),
     );
-    assert!(err_create_builtin.to_ascii_lowercase().contains("built-in"), "{err_create_builtin}");
+    assert!(
+        err_create_builtin.to_ascii_lowercase().contains("built-in"),
+        "{err_create_builtin}"
+    );
     let err_del_builtin = profile_op_err(
         &s.dir,
         json!({ "action": "delete", "profile": "living-room-1080p" }),
     );
-    assert!(err_del_builtin.to_ascii_lowercase().contains("built-in"), "{err_del_builtin}");
+    assert!(
+        err_del_builtin.to_ascii_lowercase().contains("built-in"),
+        "{err_del_builtin}"
+    );
 
     // 3. Create a custom profile seeded from a built-in delivery profile with fractional fps and custom audio.
     let created = profile_op(
@@ -425,7 +437,10 @@ fn real_media_apply_basic_studio_streaming_and_scoped_failures() {
     );
     assert_eq!(basic_res["action"], "apply");
     assert_eq!(basic_res["target"], "basic");
-    assert_eq!(basic_res["applied_settings"]["capture.basic_profile"], "Basic-Scaled-NTSC");
+    assert_eq!(
+        basic_res["applied_settings"]["capture.basic_profile"],
+        "Basic-Scaled-NTSC"
+    );
     assert_eq!(basic_res["applied_settings"]["video.fps_num"], 30000);
     assert_eq!(basic_res["applied_settings"]["video.fps_den"], 1001);
     assert_eq!(basic_res["execution"]["frames_encoded"], 6);
@@ -437,8 +452,14 @@ fn real_media_apply_basic_studio_streaming_and_scoped_failures() {
 
     // Parse real MP4 output to confirm real video + audio tracks and exact scaled geometry.
     let mp4_tracks = mp4::read_tracks(&basic_out).expect("parse encoded MP4");
-    let vtrack = mp4_tracks.iter().find(|t| t.is_video()).expect("video track");
-    let atrack = mp4_tracks.iter().find(|t| !t.is_video()).expect("audio track");
+    let vtrack = mp4_tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("video track");
+    let atrack = mp4_tracks
+        .iter()
+        .find(|t| !t.is_video())
+        .expect("audio track");
     assert_eq!(vtrack.width, 128);
     assert_eq!(vtrack.height, 80);
     assert_eq!(vtrack.sizes.len(), 6);
@@ -479,7 +500,10 @@ fn real_media_apply_basic_studio_streaming_and_scoped_failures() {
         }),
     );
     assert_eq!(studio_res["target"], "studio");
-    assert_eq!(studio_res["applied_settings"]["capture.studio_profile"], "Studio-FFV1-Surround");
+    assert_eq!(
+        studio_res["applied_settings"]["capture.studio_profile"],
+        "Studio-FFV1-Surround"
+    );
     assert_eq!(studio_res["execution"]["container"], "mkv");
     assert_eq!(studio_res["execution"]["video_codec"], "ffv1");
     assert_eq!(studio_res["execution"]["audio_channels"], 6);
@@ -494,213 +518,220 @@ fn real_media_apply_basic_studio_streaming_and_scoped_failures() {
     assert_eq!(mkv_video.width, 64);
     assert_eq!(mkv_video.height, 48);
 
-/// Minimal real RTMP loopback server used to verify live wire transmission
-/// of `onMetaData`, AVC sequence header/frames, and AAC sequence header/frames.
-fn start_loopback_rtmp_server(
-    assigned_stream_id: u32,
-) -> (u16, thread::JoinHandle<Vec<(u8, Vec<u8>)>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind RTMP loopback");
-    let port = listener.local_addr().unwrap().port();
-    let handle = thread::spawn(move || {
-        fn amf0_str(s: &str) -> Vec<u8> {
-            let mut v = Vec::with_capacity(3 + s.len());
-            v.push(0x02);
-            v.extend_from_slice(&(s.len() as u16).to_be_bytes());
-            v.extend_from_slice(s.as_bytes());
-            v
-        }
-        fn amf0_num(n: f64) -> Vec<u8> {
-            let mut v = Vec::with_capacity(9);
-            v.push(0x00);
-            v.extend_from_slice(&n.to_be_bytes());
-            v
-        }
-        fn amf0_obj(props: &[(&str, Vec<u8>)]) -> Vec<u8> {
-            let mut v = vec![0x03];
-            for (k, val) in props {
-                v.extend_from_slice(&(k.len() as u16).to_be_bytes());
-                v.extend_from_slice(k.as_bytes());
-                v.extend_from_slice(val);
+    /// Minimal real RTMP loopback server used to verify live wire transmission
+    /// of `onMetaData`, AVC sequence header/frames, and AAC sequence header/frames.
+    fn start_loopback_rtmp_server(
+        assigned_stream_id: u32,
+    ) -> (u16, thread::JoinHandle<Vec<(u8, Vec<u8>)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind RTMP loopback");
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            fn amf0_str(s: &str) -> Vec<u8> {
+                let mut v = Vec::with_capacity(3 + s.len());
+                v.push(0x02);
+                v.extend_from_slice(&(s.len() as u16).to_be_bytes());
+                v.extend_from_slice(s.as_bytes());
+                v
             }
-            v.extend_from_slice(&[0x00, 0x00, 0x09]);
-            v
-        }
-        fn chunk_msg(
-            csid: u8,
-            msg_type: u8,
-            stream_id: u32,
-            chunk_size: usize,
-            payload: &[u8],
-        ) -> Vec<u8> {
-            let mut out = Vec::new();
-            let mut offset = 0usize;
-            while offset < payload.len() || (offset == 0 && payload.is_empty()) {
-                if offset == 0 {
-                    out.push(csid & 0x3F);
-                    out.extend_from_slice(&[0, 0, 0]); // timestamp
-                    let len = payload.len() as u32;
-                    out.push(((len >> 16) & 0xFF) as u8);
-                    out.push(((len >> 8) & 0xFF) as u8);
-                    out.push((len & 0xFF) as u8);
-                    out.push(msg_type);
-                    out.extend_from_slice(&stream_id.to_le_bytes());
-                } else {
-                    out.push(0xC0 | (csid & 0x3F));
-                }
-                let take = (payload.len() - offset).min(chunk_size);
-                out.extend_from_slice(&payload[offset..offset + take]);
-                offset += take;
-                if payload.is_empty() {
-                    break;
-                }
+            fn amf0_num(n: f64) -> Vec<u8> {
+                let mut v = Vec::with_capacity(9);
+                v.push(0x00);
+                v.extend_from_slice(&n.to_be_bytes());
+                v
             }
-            out
-        }
-        fn read_rtmp_msg(
-            stream: &mut TcpStream,
-            chunk_size: usize,
-            prev: &mut HashMap<u32, (u32, u8)>,
-        ) -> std::io::Result<(u8, Vec<u8>)> {
-            let mut assembled: Option<(u32, u8, Vec<u8>)> = None;
-            loop {
-                let mut b0 = [0u8; 1];
-                stream.read_exact(&mut b0)?;
-                let fmt = (b0[0] >> 6) & 0x03;
-                let mut csid = u32::from(b0[0] & 0x3F);
-                if csid == 0 {
-                    let mut b1 = [0u8; 1];
-                    stream.read_exact(&mut b1)?;
-                    csid = 64 + u32::from(b1[0]);
-                } else if csid == 1 {
-                    let mut b2 = [0u8; 2];
-                    stream.read_exact(&mut b2)?;
-                    csid = 64 + u32::from(b2[0]) + 256 * u32::from(b2[1]);
+            fn amf0_obj(props: &[(&str, Vec<u8>)]) -> Vec<u8> {
+                let mut v = vec![0x03];
+                for (k, val) in props {
+                    v.extend_from_slice(&(k.len() as u16).to_be_bytes());
+                    v.extend_from_slice(k.as_bytes());
+                    v.extend_from_slice(val);
                 }
-                let (msg_len, msg_type) = match fmt {
-                    0 => {
-                        let mut h = [0u8; 11];
-                        stream.read_exact(&mut h)?;
-                        let ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
-                        let len = ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
-                        let ty = h[6];
-                        if ts == 0xFF_FFFF {
-                            let mut ext = [0u8; 4];
-                            stream.read_exact(&mut ext)?;
-                        }
-                        prev.insert(csid, (len, ty));
-                        (len, ty)
-                    }
-                    1 => {
-                        let mut h = [0u8; 7];
-                        stream.read_exact(&mut h)?;
-                        let ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
-                        let len = ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
-                        let ty = h[6];
-                        if ts == 0xFF_FFFF {
-                            let mut ext = [0u8; 4];
-                            stream.read_exact(&mut ext)?;
-                        }
-                        prev.insert(csid, (len, ty));
-                        (len, ty)
-                    }
-                    2 => {
-                        let mut h = [0u8; 3];
-                        stream.read_exact(&mut h)?;
-                        let ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
-                        if ts == 0xFF_FFFF {
-                            let mut ext = [0u8; 4];
-                            stream.read_exact(&mut ext)?;
-                        }
-                        *prev.get(&csid).unwrap_or(&(0, 0))
-                    }
-                    _ => *prev.get(&csid).unwrap_or(&(0, 0)),
-                };
-                let state = assembled.get_or_insert_with(|| (msg_len, msg_type, Vec::with_capacity(msg_len as usize)));
-                let rem = (state.0 as usize).saturating_sub(state.2.len());
-                let take = rem.min(chunk_size);
-                let mut part = vec![0u8; take];
-                stream.read_exact(&mut part)?;
-                state.2.extend_from_slice(&part);
-                if state.2.len() >= state.0 as usize {
-                    let (_, ty, buf) = assembled.take().unwrap();
-                    return Ok((ty, buf));
-                }
+                v.extend_from_slice(&[0x00, 0x00, 0x09]);
+                v
             }
-        }
-
-        let (mut stream, _) = listener.accept().expect("accept RTMP client");
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        let mut c0c1 = vec![0u8; 1 + 1536];
-        stream.read_exact(&mut c0c1).expect("read C0+C1");
-        assert_eq!(c0c1[0], 3, "RTMP version 3");
-        let s1 = vec![0x5Au8; 1536];
-        let mut s0s1s2 = Vec::with_capacity(1 + 1536 + 1536);
-        s0s1s2.push(3);
-        s0s1s2.extend_from_slice(&s1);
-        s0s1s2.extend_from_slice(&c0c1[1..]);
-        stream.write_all(&s0s1s2).expect("write S0+S1+S2");
-        let mut c2 = vec![0u8; 1536];
-        stream.read_exact(&mut c2).expect("read C2");
-
-        let mut in_chunk = 128usize;
-        let out_chunk = 128usize;
-        let mut prev = HashMap::new();
-        let mut received = Vec::new();
-        while let Ok((msg_type, payload)) = read_rtmp_msg(&mut stream, in_chunk, &mut prev) {
-            match msg_type {
-                1 if payload.len() >= 4 => {
-                    in_chunk = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-                }
-                20 => {
-                    // AMF0 command
-                    let name = if payload.len() >= 3 && payload[0] == 0x02 {
-                        let n = u16::from_be_bytes([payload[1], payload[2]]) as usize;
-                        String::from_utf8_lossy(&payload[3..(3 + n).min(payload.len())]).into_owned()
+            fn chunk_msg(
+                csid: u8,
+                msg_type: u8,
+                stream_id: u32,
+                chunk_size: usize,
+                payload: &[u8],
+            ) -> Vec<u8> {
+                let mut out = Vec::new();
+                let mut offset = 0usize;
+                while offset < payload.len() || (offset == 0 && payload.is_empty()) {
+                    if offset == 0 {
+                        out.push(csid & 0x3F);
+                        out.extend_from_slice(&[0, 0, 0]); // timestamp
+                        let len = payload.len() as u32;
+                        out.push(((len >> 16) & 0xFF) as u8);
+                        out.push(((len >> 8) & 0xFF) as u8);
+                        out.push((len & 0xFF) as u8);
+                        out.push(msg_type);
+                        out.extend_from_slice(&stream_id.to_le_bytes());
                     } else {
-                        String::new()
-                    };
-                    if name == "connect" {
-                        let mut reply = amf0_str("_result");
-                        reply.extend_from_slice(&amf0_num(1.0));
-                        reply.extend_from_slice(&amf0_obj(&[("fmsVer", amf0_str("FMS/3,5"))]));
-                        reply.extend_from_slice(&amf0_obj(&[(
-                            "code",
-                            amf0_str("NetConnection.Connect.Success"),
-                        )]));
-                        stream
-                            .write_all(&chunk_msg(3, 20, 0, out_chunk, &reply))
-                            .unwrap();
-                    } else if name == "createStream" {
-                        let mut reply = amf0_str("_result");
-                        reply.extend_from_slice(&amf0_num(2.0));
-                        reply.push(0x05); // null
-                        reply.extend_from_slice(&amf0_num(f64::from(assigned_stream_id)));
-                        stream
-                            .write_all(&chunk_msg(3, 20, 0, out_chunk, &reply))
-                            .unwrap();
-                    } else if name == "publish" {
-                        let mut reply = amf0_str("onStatus");
-                        reply.extend_from_slice(&amf0_num(0.0));
-                        reply.push(0x05); // null
-                        reply.extend_from_slice(&amf0_obj(&[
-                            ("level", amf0_str("status")),
-                            ("code", amf0_str("NetStream.Publish.Start")),
-                        ]));
-                        stream
-                            .write_all(&chunk_msg(5, 20, assigned_stream_id, out_chunk, &reply))
-                            .unwrap();
+                        out.push(0xC0 | (csid & 0x3F));
+                    }
+                    let take = (payload.len() - offset).min(chunk_size);
+                    out.extend_from_slice(&payload[offset..offset + take]);
+                    offset += take;
+                    if payload.is_empty() {
+                        break;
                     }
                 }
-                8 | 9 | 18 => {
-                    received.push((msg_type, payload));
-                }
-                _ => {}
+                out
             }
-        }
-        received
-    });
-    (port, handle)
-}
+            fn read_rtmp_msg(
+                stream: &mut TcpStream,
+                chunk_size: usize,
+                prev: &mut HashMap<u32, (u32, u8)>,
+            ) -> std::io::Result<(u8, Vec<u8>)> {
+                let mut assembled: Option<(u32, u8, Vec<u8>)> = None;
+                loop {
+                    let mut b0 = [0u8; 1];
+                    stream.read_exact(&mut b0)?;
+                    let fmt = (b0[0] >> 6) & 0x03;
+                    let mut csid = u32::from(b0[0] & 0x3F);
+                    if csid == 0 {
+                        let mut b1 = [0u8; 1];
+                        stream.read_exact(&mut b1)?;
+                        csid = 64 + u32::from(b1[0]);
+                    } else if csid == 1 {
+                        let mut b2 = [0u8; 2];
+                        stream.read_exact(&mut b2)?;
+                        csid = 64 + u32::from(b2[0]) + 256 * u32::from(b2[1]);
+                    }
+                    let (msg_len, msg_type) = match fmt {
+                        0 => {
+                            let mut h = [0u8; 11];
+                            stream.read_exact(&mut h)?;
+                            let ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
+                            let len = ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
+                            let ty = h[6];
+                            if ts == 0xFF_FFFF {
+                                let mut ext = [0u8; 4];
+                                stream.read_exact(&mut ext)?;
+                            }
+                            prev.insert(csid, (len, ty));
+                            (len, ty)
+                        }
+                        1 => {
+                            let mut h = [0u8; 7];
+                            stream.read_exact(&mut h)?;
+                            let ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
+                            let len = ((h[3] as u32) << 16) | ((h[4] as u32) << 8) | (h[5] as u32);
+                            let ty = h[6];
+                            if ts == 0xFF_FFFF {
+                                let mut ext = [0u8; 4];
+                                stream.read_exact(&mut ext)?;
+                            }
+                            prev.insert(csid, (len, ty));
+                            (len, ty)
+                        }
+                        2 => {
+                            let mut h = [0u8; 3];
+                            stream.read_exact(&mut h)?;
+                            let ts = ((h[0] as u32) << 16) | ((h[1] as u32) << 8) | (h[2] as u32);
+                            if ts == 0xFF_FFFF {
+                                let mut ext = [0u8; 4];
+                                stream.read_exact(&mut ext)?;
+                            }
+                            *prev.get(&csid).unwrap_or(&(0, 0))
+                        }
+                        _ => *prev.get(&csid).unwrap_or(&(0, 0)),
+                    };
+                    let state = assembled.get_or_insert_with(|| {
+                        (msg_len, msg_type, Vec::with_capacity(msg_len as usize))
+                    });
+                    let rem = (state.0 as usize).saturating_sub(state.2.len());
+                    let take = rem.min(chunk_size);
+                    let mut part = vec![0u8; take];
+                    stream.read_exact(&mut part)?;
+                    state.2.extend_from_slice(&part);
+                    if state.2.len() >= state.0 as usize {
+                        let (_, ty, buf) = assembled.take().unwrap();
+                        return Ok((ty, buf));
+                    }
+                }
+            }
+
+            let (mut stream, _) = listener.accept().expect("accept RTMP client");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut c0c1 = vec![0u8; 1 + 1536];
+            stream.read_exact(&mut c0c1).expect("read C0+C1");
+            assert_eq!(c0c1[0], 3, "RTMP version 3");
+            let s1 = vec![0x5Au8; 1536];
+            let mut s0s1s2 = Vec::with_capacity(1 + 1536 + 1536);
+            s0s1s2.push(3);
+            s0s1s2.extend_from_slice(&s1);
+            s0s1s2.extend_from_slice(&c0c1[1..]);
+            stream.write_all(&s0s1s2).expect("write S0+S1+S2");
+            let mut c2 = vec![0u8; 1536];
+            stream.read_exact(&mut c2).expect("read C2");
+
+            let mut in_chunk = 128usize;
+            let out_chunk = 128usize;
+            let mut prev = HashMap::new();
+            let mut received = Vec::new();
+            while let Ok((msg_type, payload)) = read_rtmp_msg(&mut stream, in_chunk, &mut prev) {
+                match msg_type {
+                    1 if payload.len() >= 4 => {
+                        in_chunk =
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                as usize;
+                    }
+                    20 => {
+                        // AMF0 command
+                        let name = if payload.len() >= 3 && payload[0] == 0x02 {
+                            let n = u16::from_be_bytes([payload[1], payload[2]]) as usize;
+                            String::from_utf8_lossy(&payload[3..(3 + n).min(payload.len())])
+                                .into_owned()
+                        } else {
+                            String::new()
+                        };
+                        if name == "connect" {
+                            let mut reply = amf0_str("_result");
+                            reply.extend_from_slice(&amf0_num(1.0));
+                            reply.extend_from_slice(&amf0_obj(&[("fmsVer", amf0_str("FMS/3,5"))]));
+                            reply.extend_from_slice(&amf0_obj(&[(
+                                "code",
+                                amf0_str("NetConnection.Connect.Success"),
+                            )]));
+                            stream
+                                .write_all(&chunk_msg(3, 20, 0, out_chunk, &reply))
+                                .unwrap();
+                        } else if name == "createStream" {
+                            let mut reply = amf0_str("_result");
+                            reply.extend_from_slice(&amf0_num(2.0));
+                            reply.push(0x05); // null
+                            reply.extend_from_slice(&amf0_num(f64::from(assigned_stream_id)));
+                            stream
+                                .write_all(&chunk_msg(3, 20, 0, out_chunk, &reply))
+                                .unwrap();
+                        } else if name == "publish" {
+                            let mut reply = amf0_str("onStatus");
+                            reply.extend_from_slice(&amf0_num(0.0));
+                            reply.push(0x05); // null
+                            reply.extend_from_slice(&amf0_obj(&[
+                                ("level", amf0_str("status")),
+                                ("code", amf0_str("NetStream.Publish.Start")),
+                            ]));
+                            stream
+                                .write_all(&chunk_msg(5, 20, assigned_stream_id, out_chunk, &reply))
+                                .unwrap();
+                        }
+                    }
+                    8 | 9 | 18 => {
+                        received.push((msg_type, payload));
+                    }
+                    _ => {}
+                }
+            }
+            received
+        });
+        (port, handle)
+    }
 
     // 3. Ordinary success: Streaming profile (RTMP + H.264 + AAC CBR) actually connects and transmits
     // real RTMP metadata, AVC sequence header/frames, and AAC sequence header/frames to a live peer.
@@ -740,39 +771,70 @@ fn start_loopback_rtmp_server(
         }),
     );
     assert_eq!(stream_res["target"], "streaming");
-    assert_eq!(stream_res["applied_settings"]["capture.stream_profile"], "Stream-RTMP-CBR");
+    assert_eq!(
+        stream_res["applied_settings"]["capture.stream_profile"],
+        "Stream-RTMP-CBR"
+    );
     assert_eq!(stream_res["execution"]["container"], "flv");
     assert_eq!(stream_res["execution"]["stream_protocol"], "rtmp");
     assert_eq!(stream_res["execution"]["frames_encoded"], 6);
     assert_eq!(stream_res["execution"]["transport"]["connected"], true);
     assert_eq!(stream_res["execution"]["transport"]["stream_id"], 9);
-    assert!(stream_res["execution"]["transport"]["wire_bytes"].as_u64().unwrap() > 0);
-    assert!(stream_res["execution"]["transport"]["video_packets_sent"].as_u64().unwrap() >= 7);
-    assert!(stream_res["execution"]["transport"]["audio_packets_sent"].as_u64().unwrap() >= 1);
+    assert!(
+        stream_res["execution"]["transport"]["wire_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        stream_res["execution"]["transport"]["video_packets_sent"]
+            .as_u64()
+            .unwrap()
+            >= 7
+    );
+    assert!(
+        stream_res["execution"]["transport"]["audio_packets_sent"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
 
     let received = rtmp_server.join().expect("RTMP loopback server finished");
     assert!(
-        received.iter().any(|(t, p)| *t == 18 && String::from_utf8_lossy(p).contains("onMetaData")),
+        received
+            .iter()
+            .any(|(t, p)| *t == 18 && String::from_utf8_lossy(p).contains("onMetaData")),
         "RTMP peer must receive onMetaData"
     );
     assert!(
-        received.iter().any(|(t, p)| *t == 9 && p.len() >= 5 && &p[0..2] == &[0x17, 0x00]),
+        received
+            .iter()
+            .any(|(t, p)| *t == 9 && p.len() >= 5 && &p[0..2] == &[0x17, 0x00]),
         "RTMP peer must receive AVC sequence header"
     );
     assert!(
-        received.iter().any(|(t, p)| *t == 9 && p.len() >= 5 && &p[0..2] == &[0x17, 0x01]),
+        received
+            .iter()
+            .any(|(t, p)| *t == 9 && p.len() >= 5 && &p[0..2] == &[0x17, 0x01]),
         "RTMP peer must receive AVC keyframe"
     );
     assert!(
-        received.iter().any(|(t, p)| *t == 8 && p.len() >= 4 && &p[0..2] == &[0xAF, 0x00]),
+        received
+            .iter()
+            .any(|(t, p)| *t == 8 && p.len() >= 4 && &p[0..2] == &[0xAF, 0x00]),
         "RTMP peer must receive AAC sequence header"
     );
     assert!(
-        received.iter().any(|(t, p)| *t == 8 && p.len() > 4 && &p[0..2] == &[0xAF, 0x01]),
+        received
+            .iter()
+            .any(|(t, p)| *t == 8 && p.len() > 4 && &p[0..2] == &[0xAF, 0x01]),
         "RTMP peer must receive encoded AAC audio frames"
     );
     let flv_bytes = fs::read(&stream_out).expect("read optional FLV mirror output");
-    assert!(flv_bytes.starts_with(b"FLV\x01"), "optional mirror output must carry a real FLV header");
+    assert!(
+        flv_bytes.starts_with(b"FLV\x01"),
+        "optional mirror output must carry a real FLV header"
+    );
 
     // Unreachable streaming endpoint MUST fail truthfully and roll back stream_profile without clobbering local files.
     let closed_port = free_port();
@@ -850,7 +912,9 @@ fn start_loopback_rtmp_server(
     );
     assert!(
         bad_stream_apply.to_ascii_lowercase().contains("streaming")
-            || bad_stream_apply.to_ascii_lowercase().contains("not enabled"),
+            || bad_stream_apply
+                .to_ascii_lowercase()
+                .contains("not enabled"),
         "{bad_stream_apply}"
     );
 
@@ -876,7 +940,9 @@ fn start_loopback_rtmp_server(
         }),
     );
     assert!(
-        bad_codec_stream.to_ascii_lowercase().contains("incompatible"),
+        bad_codec_stream
+            .to_ascii_lowercase()
+            .contains("incompatible"),
         "{bad_codec_stream}"
     );
     let bad_codec_basic = profile_op_err(
@@ -888,7 +954,9 @@ fn start_loopback_rtmp_server(
         }),
     );
     assert!(
-        bad_codec_basic.to_ascii_lowercase().contains("incompatible"),
+        bad_codec_basic
+            .to_ascii_lowercase()
+            .contains("incompatible"),
         "{bad_codec_basic}"
     );
 
@@ -958,7 +1026,11 @@ fn served_rpc_advertises_executes_ordinary_and_isolates_scoped_failure() {
             "audio_codec": "aac"
         }),
     );
-    assert_eq!(fail_resp["isError"], json!(true), "incompatible WebM/H.264 must fail: {fail_resp}");
+    assert_eq!(
+        fail_resp["isError"],
+        json!(true),
+        "incompatible WebM/H.264 must fail: {fail_resp}"
+    );
 
     // 4. Server remains healthy and executes real-media recording via RPC immediately after the scoped failure.
     let record_resp = server.call_tool(
@@ -1024,7 +1096,10 @@ fn overwrite_atomic_publish_apply_rollback_and_scaling_mode_persistence() {
             "target": "all"
         }),
     );
-    assert_eq!(base_applied["applied_settings"]["video.scaling_mode"], "fit");
+    assert_eq!(
+        base_applied["applied_settings"]["video.scaling_mode"],
+        "fit"
+    );
     assert_eq!(
         cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
         "fit"
@@ -1147,8 +1222,8 @@ fn overwrite_atomic_publish_apply_rollback_and_scaling_mode_persistence() {
         cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
         "fit"
     );
-    let cap_settings_after_fail = fs::read_to_string(s.dir.join("capture-settings"))
-        .expect("capture-settings rolled back");
+    let cap_settings_after_fail =
+        fs::read_to_string(s.dir.join("capture-settings")).expect("capture-settings rolled back");
     assert!(cap_settings_after_fail.contains("cap.adv.scaling_mode=fit"));
     assert!(!cap_settings_after_fail.contains("cap.adv.scaling_mode=upscale"));
 
@@ -1165,7 +1240,10 @@ fn overwrite_atomic_publish_apply_rollback_and_scaling_mode_persistence() {
             "overwrite": true
         }),
     );
-    assert_eq!(ok_apply["applied_settings"]["video.scaling_mode"], "upscale");
+    assert_eq!(
+        ok_apply["applied_settings"]["video.scaling_mode"],
+        "upscale"
+    );
     assert_eq!(ok_apply["execution"]["frames_encoded"], 5);
     assert_eq!(ok_apply["execution"]["width"], 128);
     assert_eq!(ok_apply["execution"]["height"], 96);
@@ -1173,8 +1251,8 @@ fn overwrite_atomic_publish_apply_rollback_and_scaling_mode_persistence() {
         cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
         "upscale"
     );
-    let cap_settings_ok = fs::read_to_string(s.dir.join("capture-settings"))
-        .expect("capture-settings updated");
+    let cap_settings_ok =
+        fs::read_to_string(s.dir.join("capture-settings")).expect("capture-settings updated");
     assert!(cap_settings_ok.contains("cap.basic.scaling_mode=upscale"));
     assert!(cap_settings_ok.contains("cap.adv.scaling_mode=upscale"));
 
@@ -1203,8 +1281,15 @@ fn author_color_banded_mp4(path: &Path) {
         ..H264EncoderConfig::new(width, height, 30, 3_000)
     };
     let mut enc = RealH264Encoder::with_config(cfg);
-    let mut writer = Mp4Writer::create(path, width as u32, height as u32, 30, &MediaTags::default(), &[])
-        .expect("create Mp4Writer");
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        30,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create Mp4Writer");
     writer.set_video_config(enc.avcc_record());
     let mut rgb = vec![0u8; width * height * 3];
     for r in 0..height {
@@ -1242,7 +1327,8 @@ fn decode_first_mp4_rgb_frame(path: &Path) -> (usize, usize, Vec<u8>) {
     let sample = mp4::read_sample(&mut file, vtrack, 0).unwrap();
     let mut dec = BaselineH264Decoder::from_avcc(&vtrack.avcc_record).unwrap();
     let frame = dec.decode_avcc_sample(&sample).unwrap();
-    let rgb = color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height).unwrap();
+    let rgb =
+        color::yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height).unwrap();
     (frame.width, frame.height, rgb)
 }
 
@@ -1276,7 +1362,10 @@ fn cli_audit_regressions_defaults_fill_accelerators_and_mkv_audio_preservation()
     assert_eq!(from_defaults["profile"]["video"]["codec"], "ffv1");
     assert_eq!(from_defaults["profile"]["audio"]["codec"], "flac");
     assert_eq!(from_defaults["profile"]["video"]["scaling_mode"], "upscale");
-    assert_eq!(from_defaults["profile"]["video"]["scaling_filter"], "bicubic");
+    assert_eq!(
+        from_defaults["profile"]["video"]["scaling_filter"],
+        "bicubic"
+    );
 
     // 2. Fill scaling mode preserves aspect ratio and center-crops (distinct from stretch).
     let banded_src = s.dir.join("banded-96x64.mp4");
@@ -1334,7 +1423,12 @@ fn cli_audit_regressions_defaults_fill_accelerators_and_mkv_audio_preservation()
     // Verify accelerator policy and measured compute receipt are truthfully reported (not hardcoded false).
     assert_eq!(fill_res["compute"]["accelerators_enabled"], true);
     assert!(fill_res["compute"]["bytes_processed"].as_u64().unwrap() > 0);
-    assert!(fill_res["compute"]["resident_ceiling_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        fill_res["compute"]["resident_ceiling_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert!(fill_res["compute"]["batch_frames"].as_u64().unwrap() >= 1);
 
     let stretch_res = profile_op(
@@ -1387,7 +1481,12 @@ fn cli_audit_regressions_defaults_fill_accelerators_and_mkv_audio_preservation()
     });
     let cpu_res = cli_json(
         &s.dir,
-        &["--accelerator", "cpu", "--custom-capture-profiles", &cpu_req.to_string()],
+        &[
+            "--accelerator",
+            "cpu",
+            "--custom-capture-profiles",
+            &cpu_req.to_string(),
+        ],
     );
     assert_eq!(cpu_res["compute"]["accelerators_enabled"], false);
     assert_eq!(cpu_res["compute"]["fallback_used"], true);
@@ -1438,16 +1537,29 @@ fn cli_audit_regressions_defaults_fill_accelerators_and_mkv_audio_preservation()
     assert_eq!(mkv_ingested["audio_present"], true);
     assert!(mkv_ingested["audio_samples_encoded"].as_u64().unwrap() > 0);
     let out_tracks = mp4::read_tracks(&mp4_from_mkv).expect("parse MP4 recorded from MKV");
-    assert!(out_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 5));
+    assert!(out_tracks
+        .iter()
+        .any(|t| t.is_video() && t.sizes.len() == 5));
     assert!(
-        out_tracks.iter().any(|t| !t.is_video() && !t.sizes.is_empty()),
+        out_tracks
+            .iter()
+            .any(|t| !t.is_video() && !t.sizes.is_empty()),
         "recording from MKV source must preserve non-empty audio track"
     );
 
     // 4. Standard memory budget ceiling is enforced end-to-end via CLI; YOLO lifts the software ceiling;
     // unrelated workflows (--memory-budget-status) remain completely healthy after scoped refusal.
-    assert!(run_raw(&s.dir, &["--settings-set", "memory_budget.mode=standard"]).status.success());
-    assert!(run_raw(&s.dir, &["--settings-set", "memory_budget.ceiling_bytes=32768"]).status.success());
+    assert!(
+        run_raw(&s.dir, &["--settings-set", "memory_budget.mode=standard"])
+            .status
+            .success()
+    );
+    assert!(run_raw(
+        &s.dir,
+        &["--settings-set", "memory_budget.ceiling_bytes=32768"]
+    )
+    .status
+    .success());
     let budget_fail_out = s.dir.join("budget-refused.mp4");
     let budget_err = profile_op_err(
         &s.dir,
@@ -1468,7 +1580,10 @@ fn cli_audit_regressions_defaults_fill_accelerators_and_mkv_audio_preservation()
 
     // Unrelated workflow succeeds immediately after the scoped failure.
     let mb_status = cli_json(&s.dir, &["--memory-budget-status"]);
-    assert!(mb_status.is_object(), "unrelated --memory-budget-status must succeed: {mb_status}");
+    assert!(
+        mb_status.is_object(),
+        "unrelated --memory-budget-status must succeed: {mb_status}"
+    );
 
     // Explicit YOLO mode lifts the software ceiling cap and completes cleanly.
     let yolo_out = s.dir.join("budget-yolo.mp4");
@@ -1486,4 +1601,225 @@ fn cli_audit_regressions_defaults_fill_accelerators_and_mkv_audio_preservation()
     assert_eq!(yolo_res["resource_mode"], "yolo");
     assert_eq!(yolo_res["frames_encoded"], 3);
     assert!(yolo_out.is_file());
+}
+
+#[test]
+fn cli_and_rpc_runtime_queue_io_network_options_uncapped_and_scoped_failure() {
+    let s = Scratch::new("runtime-queue-io-network");
+    let source = s.dir.join("real-36f.mp4");
+    author_real_media_mp4(&source, 64, 48, 36);
+
+    // Create a local profile used across CLI and served RPC checks.
+    profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "Runtime-Tune-Profile",
+            "container": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "rate_control": "cbr",
+            "bitrate_kbps": 2000,
+            "width": 64,
+            "height": 48,
+            "scaling_mode": "source",
+            "fps_num": 30000,
+            "fps_den": 1001,
+            "stream_protocol": "rtmp"
+        }),
+    );
+
+    // 1. CLI YOLO mode lifts the former 32-frame cap and processes all 36 frames in one batch.
+    let cli_yolo_out = s.dir.join("cli-yolo-36f.mp4");
+    let cli_yolo = profile_op(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "Runtime-Tune-Profile",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": cli_yolo_out.to_string_lossy(),
+            "resource_mode": "yolo"
+        }),
+    );
+    assert_eq!(cli_yolo["frames_encoded"], 36);
+    assert_eq!(cli_yolo["compute"]["batch_frames"], 36);
+    assert!(cli_yolo_out.is_file());
+    let yolo_tracks = mp4::read_tracks(&cli_yolo_out).expect("parse YOLO MP4 output");
+    assert!(yolo_tracks
+        .iter()
+        .any(|t| t.is_video() && t.sizes.len() == 36));
+
+    // 2. CLI Standard mode honors explicit batch_frames (>16), audio_packet_batch (>32),
+    // and digest_buffer_bytes without artificial caps.
+    let cli_std_out = s.dir.join("cli-std-explicit.mp4");
+    let cli_std = profile_op(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "Runtime-Tune-Profile",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": cli_std_out.to_string_lossy(),
+            "resource_mode": "standard",
+            "workers": 2,
+            "batch_frames": 24,
+            "audio_packet_batch": 64,
+            "digest_buffer_bytes": 4096
+        }),
+    );
+    assert_eq!(cli_std["frames_encoded"], 36);
+    assert_eq!(cli_std["compute"]["batch_frames"], 24);
+    assert_eq!(cli_std["compute"]["audio_packet_batch"], 64);
+    assert_eq!(cli_std["compute"]["digest_buffer_bytes"], 4096);
+    assert!(cli_std_out.is_file());
+
+    // 3. SettingsRegistry defaults via --settings-set govern CLI runs when request omits them.
+    for kv in [
+        "custom_capture_profiles.batch_frames=20",
+        "custom_capture_profiles.audio_packet_batch=48",
+        "custom_capture_profiles.stream_connect_timeout_ms=250",
+        "custom_capture_profiles.digest_buffer_bytes=8192",
+    ] {
+        let out = run_raw(&s.dir, &["--settings-set", kv]);
+        assert!(
+            out.status.success(),
+            "--settings-set {kv} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let cli_reg_out = s.dir.join("cli-from-settings.mp4");
+    let cli_reg = profile_op(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "Runtime-Tune-Profile",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": cli_reg_out.to_string_lossy(),
+            "resource_mode": "standard"
+        }),
+    );
+    assert_eq!(cli_reg["compute"]["batch_frames"], 20);
+    assert_eq!(cli_reg["compute"]["audio_packet_batch"], 48);
+    assert_eq!(cli_reg["compute"]["stream_connect_timeout_ms"], 250);
+    assert_eq!(cli_reg["compute"]["digest_buffer_bytes"], 8192);
+
+    // 4. Served --serve RPC: verify uncapped tool schema, scoped failure isolation,
+    // runtime stream_connect_timeout_ms against a stalled loopback socket, and ordinary success.
+    let node = ServedNode::start(&s.dir);
+    let _ = node.rpc(
+        "initialize",
+        json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "1.0" }
+        }),
+    );
+    let tools = node.rpc("tools/list", json!({}));
+    let ccp_tool = tools["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "custom_capture_profiles")
+        .expect("custom_capture_profiles tool registered");
+    let props = &ccp_tool["inputSchema"]["properties"];
+    for key in [
+        "batch_frames",
+        "audio_packet_batch",
+        "stream_connect_timeout_ms",
+        "digest_buffer_bytes",
+    ] {
+        assert!(props[key].is_object(), "RPC schema missing property {key}");
+        assert!(
+            props[key].get("maximum").is_none(),
+            "RPC schema property {key} must not have an artificial maximum ceiling"
+        );
+    }
+
+    // Scoped failure via RPC: zero stream_connect_timeout_ms is rejected without hurting the server.
+    let bad_rpc = node.call_tool(
+        "custom_capture_profiles",
+        json!({
+            "action": "record",
+            "profile": "Runtime-Tune-Profile",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": s.dir.join("rpc-bad.mp4").to_string_lossy(),
+            "stream_connect_timeout_ms": 0
+        }),
+    );
+    assert_eq!(
+        bad_rpc["isError"], true,
+        "expected scoped RPC error: {bad_rpc}"
+    );
+
+    // Stalled loopback socket proves runtime stream_connect_timeout_ms=150ms overrides 5s default.
+    let stall_listener = TcpListener::bind("127.0.0.1:0").expect("bind silent listener");
+    let stall_port = stall_listener.local_addr().unwrap().port();
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop_flag);
+    let srv_handle = thread::spawn(move || {
+        if let Ok((_sock, _)) = stall_listener.accept() {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while !stop_srv.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    let t0 = std::time::Instant::now();
+    let timeout_rpc = node.call_tool(
+        "custom_capture_profiles",
+        json!({
+            "action": "record",
+            "profile": "Runtime-Tune-Profile",
+            "target": "streaming",
+            "endpoint": format!("rtmp://127.0.0.1:{stall_port}/live/stall"),
+            "source": source.to_string_lossy(),
+            "stream_connect_timeout_ms": 150
+        }),
+    );
+    let elapsed = t0.elapsed();
+    stop_flag.store(true, Ordering::Release);
+    let _ = srv_handle.join();
+    assert_eq!(
+        timeout_rpc["isError"], true,
+        "stalled loopback stream must return scoped RPC error: {timeout_rpc}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "expected configured 150ms connect timeout rather than 5s default; elapsed={elapsed:?}"
+    );
+
+    // Subsequent ordinary RPC record on real media succeeds with uncapped runtime options.
+    let rpc_ok_out = s.dir.join("rpc-ok-36f.mp4");
+    let ok_rpc = node.call_tool(
+        "custom_capture_profiles",
+        json!({
+            "action": "record",
+            "profile": "Runtime-Tune-Profile",
+            "target": "studio",
+            "source": source.to_string_lossy(),
+            "output": rpc_ok_out.to_string_lossy(),
+            "resource_mode": "yolo",
+            "batch_frames": 36,
+            "audio_packet_batch": 64,
+            "digest_buffer_bytes": 16384
+        }),
+    );
+    assert_ne!(
+        ok_rpc["isError"], true,
+        "subsequent RPC record must succeed: {ok_rpc}"
+    );
+    let rpc_body: Value = serde_json::from_str(
+        ok_rpc["content"][0]["text"]
+            .as_str()
+            .expect("RPC text content"),
+    )
+    .expect("parse RPC record JSON");
+    assert_eq!(rpc_body["frames_encoded"], 36);
+    assert_eq!(rpc_body["compute"]["batch_frames"], 36);
+    assert_eq!(rpc_body["compute"]["audio_packet_batch"], 64);
+    assert_eq!(rpc_body["compute"]["digest_buffer_bytes"], 16384);
+    assert!(rpc_ok_out.is_file());
 }

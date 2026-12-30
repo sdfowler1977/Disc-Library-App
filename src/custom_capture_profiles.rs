@@ -165,9 +165,8 @@ pub const ENCODER_PRESETS: &[&str] = &[
 ];
 
 /// Every bitstream profile choice accepted by custom capture profiles.
-pub const BITSTREAM_PROFILES: &[&str] = &[
-    "baseline", "main", "high", "main10", "high422", "high444",
-];
+pub const BITSTREAM_PROFILES: &[&str] =
+    &["baseline", "main", "high", "main10", "high422", "high444"];
 
 /// Every resolution scaling mode accepted by custom capture profiles.
 pub const SCALING_MODES: &[&str] = &["source", "fit", "fill", "stretch", "upscale"];
@@ -240,6 +239,10 @@ pub const FIELDS: &[&str] = &[
     "force",
     "workers",
     "resource_mode",
+    "batch_frames",
+    "audio_packet_batch",
+    "stream_connect_timeout_ms",
+    "digest_buffer_bytes",
 ];
 
 /// Saved operation default fields accepted in `studio.json` under `custom_capture_profiles`.
@@ -272,6 +275,10 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "stream_protocol",
     "workers",
     "resource_mode",
+    "batch_frames",
+    "audio_packet_batch",
+    "stream_connect_timeout_ms",
+    "digest_buffer_bytes",
 ];
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -583,7 +590,10 @@ impl CaptureProfile {
             ));
         }
         if self.targets.is_empty() {
-            return Err("Capture profile must allow at least one target (basic, studio, or streaming)".into());
+            return Err(
+                "Capture profile must allow at least one target (basic, studio, or streaming)"
+                    .into(),
+            );
         }
 
         let container = RecordingContainer::parse(&self.container).ok_or_else(|| {
@@ -623,7 +633,9 @@ impl CaptureProfile {
             "cbr" | "vbr" | "vbr_1pass" | "vbr_2pass"
         ) && self.video.bitrate_kbps == 0
         {
-            return Err("Video bitrate_kbps must be positive for bitrate-targeted rate control".into());
+            return Err(
+                "Video bitrate_kbps must be positive for bitrate-targeted rate control".into(),
+            );
         }
         if let Some(max_kbps) = self.video.max_bitrate_kbps {
             if max_kbps == 0 {
@@ -905,10 +917,7 @@ impl CaptureProfile {
                 }
 
                 // Streaming rate control compatibility.
-                if matches!(
-                    self.video.rate_control.as_str(),
-                    "lossless" | "vbr_2pass"
-                ) {
+                if matches!(self.video.rate_control.as_str(), "lossless" | "vbr_2pass") {
                     return Err(format!(
                         "Incompatible combination for {} streaming: rate control {:?} is not supported for live streaming (use cbr, vbr, vbr_1pass, crf, or cqp)",
                         protocol.label(),
@@ -1193,11 +1202,13 @@ pub fn seed_from_builtin(builtin_id: &str, new_name: &str) -> R<CaptureProfile> 
             .map(|c| c.key().to_owned())
             .unwrap_or_else(|| "mp4".to_owned());
         profile.video.codec = match RecordingVideoCodec::parse(&preset.video.codec) {
-            Ok(vc) if validate_video_codec_container(
-                vc,
-                RecordingContainer::parse(&profile.container).unwrap_or(RecordingContainer::Mp4),
-            )
-            .is_ok() =>
+            Ok(vc)
+                if validate_video_codec_container(
+                    vc,
+                    RecordingContainer::parse(&profile.container)
+                        .unwrap_or(RecordingContainer::Mp4),
+                )
+                .is_ok() =>
             {
                 vc.key().to_owned()
             }
@@ -1232,9 +1243,7 @@ pub fn seed_from_builtin(builtin_id: &str, new_name: &str) -> R<CaptureProfile> 
         profile.normalize();
         return Ok(profile);
     }
-    Err(format!(
-        "Unknown built-in delivery profile {builtin_id:?}"
-    ))
+    Err(format!("Unknown built-in delivery profile {builtin_id:?}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1585,7 +1594,9 @@ pub fn resolve_export_path(path: &Path, store_dir: &Path) -> R<PathBuf> {
         return Err("An export path is required".to_owned());
     }
     if trimmed.chars().any(char::is_control) {
-        return Err(format!("Export path {trimmed:?} contains control characters"));
+        return Err(format!(
+            "Export path {trimmed:?} contains control characters"
+        ));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir))
         || trimmed.split(['/', '\\']).any(|s| s == "..")
@@ -1599,7 +1610,9 @@ pub fn resolve_export_path(path: &Path, store_dir: &Path) -> R<PathBuf> {
         || trimmed.ends_with('\\')
         || trimmed == "."
     {
-        return Err(format!("Export path {trimmed:?} must name a destination file"));
+        return Err(format!(
+            "Export path {trimmed:?} must name a destination file"
+        ));
     }
     let resolved = if path.is_absolute() {
         PathBuf::from(trimmed)
@@ -1635,8 +1648,12 @@ pub fn list_profiles(dir: &Path) -> R<Vec<CaptureProfile>> {
         return Ok(Vec::new());
     }
     let mut profiles = Vec::new();
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("Cannot read capture profiles folder '{}': {e}", dir.display()))?;
+    let entries = fs::read_dir(dir).map_err(|e| {
+        format!(
+            "Cannot read capture profiles folder '{}': {e}",
+            dir.display()
+        )
+    })?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
@@ -1647,7 +1664,11 @@ pub fn list_profiles(dir: &Path) -> R<Vec<CaptureProfile>> {
             profiles.push(profile);
         }
     }
-    profiles.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    profiles.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
     Ok(profiles)
 }
 
@@ -1765,9 +1786,7 @@ pub fn rename_profile(dir: &Path, from: &str, to: &str) -> R<(CaptureProfile, Pa
     let (mut profile, old_path) = find_profile(dir, from)?;
     let new_path = profile_path(dir, &target_name)?;
     if old_path != new_path && (new_path.exists() || find_profile(dir, &target_name).is_ok()) {
-        return Err(format!(
-            "Capture profile {target_name:?} already exists"
-        ));
+        return Err(format!("Capture profile {target_name:?} already exists"));
     }
     profile.name = target_name;
     profile.normalize();
@@ -1804,8 +1823,12 @@ pub fn delete_profile(
         ));
     }
     let archive_dir = dir.join(ARCHIVED_FOLDER);
-    fs::create_dir_all(&archive_dir)
-        .map_err(|e| format!("Cannot create archive folder '{}': {e}", archive_dir.display()))?;
+    fs::create_dir_all(&archive_dir).map_err(|e| {
+        format!(
+            "Cannot create archive folder '{}': {e}",
+            archive_dir.display()
+        )
+    })?;
     let mut archived = archive_dir.join(format!("{}.json", profile.name));
     let mut suffix = 1u64;
     while archived.exists() {
@@ -1860,13 +1883,10 @@ pub fn import_profile(
     overwrite: bool,
 ) -> R<(CaptureProfile, PathBuf)> {
     if !src.is_file() {
-        return Err(format!(
-            "Import file '{}' was not found",
-            src.display()
-        ));
+        return Err(format!("Import file '{}' was not found", src.display()));
     }
-    let bytes = fs::read(src)
-        .map_err(|e| format!("Cannot read import file '{}': {e}", src.display()))?;
+    let bytes =
+        fs::read(src).map_err(|e| format!("Cannot read import file '{}': {e}", src.display()))?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("Import file '{}' is not valid UTF-8", src.display()))?;
     crate::engine_cli::reject_duplicate_json_keys(&text)?;
@@ -1908,7 +1928,8 @@ pub fn apply_profile_to_registry(
     // Validate ALL requested targets before mutating a single setting.
     let mut validated = Vec::new();
     for one in target.targets() {
-        let compat = profile.validate_for_target(one, stream_protocol_override, endpoint_override)?;
+        let compat =
+            profile.validate_for_target(one, stream_protocol_override, endpoint_override)?;
         validated.push((one, compat));
     }
 
@@ -2045,10 +2066,7 @@ pub fn apply_profile_to_registry(
                         ));
                     }
                 } else {
-                    updates.push((
-                        "cap.basic.upscale",
-                        SettingValue::Text("none".to_owned()),
-                    ));
+                    updates.push(("cap.basic.upscale", SettingValue::Text("none".to_owned())));
                 }
             }
             CaptureTarget::Studio => {
@@ -2209,9 +2227,9 @@ pub fn apply_profile_to_engine_settings(
                 probe.basic.keyframe_interval_frames = kf_frames;
                 probe.basic.timing = profile.video.frame_timing.clone();
                 probe.basic.container = profile.container.clone();
-                probe.basic.upscale_target =
-                    (profile.video.scaling_mode == "upscale" && profile.video.height > 0)
-                        .then_some(profile.video.height);
+                probe.basic.upscale_target = (profile.video.scaling_mode == "upscale"
+                    && profile.video.height > 0)
+                    .then_some(profile.video.height);
                 probe.basic.scaling_mode = profile.video.scaling_mode.clone();
                 if let Some(track) = audio_track.clone() {
                     probe.basic.audio_tracks = vec![track];
@@ -2237,9 +2255,9 @@ pub fn apply_profile_to_engine_settings(
                     probe.studio.output_height = profile.video.height;
                 }
                 probe.studio.scaling_mode = profile.video.scaling_mode.clone();
-                probe.studio.upscale_target =
-                    (profile.video.scaling_mode == "upscale" && profile.video.height > 0)
-                        .then_some(profile.video.height);
+                probe.studio.upscale_target = (profile.video.scaling_mode == "upscale"
+                    && profile.video.height > 0)
+                    .then_some(profile.video.height);
                 probe.studio.scaling_mode = profile.video.scaling_mode.clone();
                 if let Some(track) = audio_track.clone() {
                     probe.studio.audio_tracks = vec![track];
@@ -2291,9 +2309,79 @@ pub fn apply_profile_to_engine_settings(
 // local container recording, and live network streaming transport
 // ---------------------------------------------------------------------------
 
-const STREAM_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
-const STREAM_AUDIO_PACKET_BATCH: usize = 32;
-const STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default streaming file digest I/O buffer size in bytes (runtime-configurable, uncapped).
+pub const DEFAULT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
+/// Default audio packet chunk size for Standard/Performance modes (runtime-configurable, uncapped).
+pub const DEFAULT_AUDIO_PACKET_BATCH: usize = 32;
+/// Default live streaming transport connect timeout in milliseconds (runtime-configurable, uncapped).
+pub const DEFAULT_STREAM_CONNECT_TIMEOUT_MS: u64 = 5_000;
+
+/// Runtime-configurable queue, I/O, and network parameters for real-media
+/// profile execution (`apply` with media and `record`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionRuntimeOptions {
+    /// Explicit video frame batch size (`None` or `Some(0)` = automatic).
+    pub batch_frames: Option<usize>,
+    /// Explicit audio packet chunk size (`None` or `Some(0)` = automatic).
+    pub audio_packet_batch: Option<usize>,
+    /// Live streaming transport connect timeout in milliseconds (`None` = default 5000 ms).
+    pub stream_connect_timeout_ms: Option<u64>,
+    /// Streaming output file digest I/O buffer size in bytes (`None` = default 65536 bytes).
+    pub digest_buffer_bytes: Option<usize>,
+}
+
+impl ExecutionRuntimeOptions {
+    /// Resolve execution runtime parameters from a request map with fallback to
+    /// registered runtime settings (`custom_capture_profiles.*`).
+    pub fn resolve(map: &Map<String, Value>, registry: Option<&SettingsRegistry>) -> R<Self> {
+        let batch_frames = match usize_opt(map, "batch_frames")? {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => registry
+                .and_then(|r| r.get_int("custom_capture_profiles.batch_frames").ok())
+                .and_then(|v| (v > 0).then(|| usize::try_from(v).ok()).flatten()),
+        };
+        let audio_packet_batch = match usize_opt(map, "audio_packet_batch")? {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => registry
+                .and_then(|r| r.get_int("custom_capture_profiles.audio_packet_batch").ok())
+                .and_then(|v| (v > 0).then(|| usize::try_from(v).ok()).flatten()),
+        };
+        let stream_connect_timeout_ms = match u64_opt(map, "stream_connect_timeout_ms")? {
+            Some(0) => {
+                return Err(
+                    "Field 'stream_connect_timeout_ms' must be at least 1 millisecond".into(),
+                );
+            }
+            Some(ms) => Some(ms),
+            None => registry
+                .and_then(|r| {
+                    r.get_int("custom_capture_profiles.stream_connect_timeout_ms")
+                        .ok()
+                })
+                .and_then(|v| (v > 0).then(|| u64::try_from(v).ok()).flatten()),
+        };
+        let digest_buffer_bytes = match usize_opt(map, "digest_buffer_bytes")? {
+            Some(0) => {
+                return Err("Field 'digest_buffer_bytes' must be at least 1 byte".into());
+            }
+            Some(bytes) => Some(bytes),
+            None => registry
+                .and_then(|r| {
+                    r.get_int("custom_capture_profiles.digest_buffer_bytes")
+                        .ok()
+                })
+                .and_then(|v| (v > 0).then(|| usize::try_from(v).ok()).flatten()),
+        };
+        Ok(Self {
+            batch_frames,
+            audio_packet_batch,
+            stream_connect_timeout_ms,
+            digest_buffer_bytes,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SourceContainerKind {
@@ -2315,7 +2403,12 @@ fn detect_source_container(source: &Path) -> R<SourceContainerKind> {
     if n >= 3 && &magic[..3] == b"FLV" {
         return Ok(SourceContainerKind::Flv);
     }
-    if n >= 8 && matches!(&magic[4..8], b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide") {
+    if n >= 8
+        && matches!(
+            &magic[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"wide"
+        )
+    {
         return Ok(SourceContainerKind::Mp4);
     }
     let ext = source
@@ -2384,10 +2477,17 @@ fn index_flv_media(source: &Path) -> R<FlvIndex> {
         .map_err(|e| format!("Cannot stat FLV source '{}': {e}", source.display()))?
         .len();
     let mut hdr = [0u8; 9];
-    file.read_exact(&mut hdr)
-        .map_err(|e| format!("FLV source '{}' has truncated header: {e}", source.display()))?;
+    file.read_exact(&mut hdr).map_err(|e| {
+        format!(
+            "FLV source '{}' has truncated header: {e}",
+            source.display()
+        )
+    })?;
     if &hdr[..3] != b"FLV" {
-        return Err(format!("Source '{}' is not a valid FLV stream", source.display()));
+        return Err(format!(
+            "Source '{}' is not a valid FLV stream",
+            source.display()
+        ));
     }
     let data_offset = u64::from(u32::from_be_bytes([hdr[5], hdr[6], hdr[7], hdr[8]]));
     let mut pos = data_offset.saturating_add(4); // skip PreviousTagSize0
@@ -2412,7 +2512,9 @@ fn index_flv_media(source: &Path) -> R<FlvIndex> {
         let ts_ext = th[7] as u32;
         let pts_ms = u64::from((ts_ext << 24) | ts_low);
         let payload_offset = pos + 11;
-        let next_pos = payload_offset.saturating_add(data_size as u64).saturating_add(4);
+        let next_pos = payload_offset
+            .saturating_add(data_size as u64)
+            .saturating_add(4);
         if payload_offset + (data_size as u64) > file_len {
             break;
         }
@@ -2559,9 +2661,27 @@ impl StreamingVideoReader {
         }
     }
 
+    fn remaining_frames(&self) -> usize {
+        match self {
+            Self::Mp4 {
+                track, next_idx, ..
+            } => track.sizes.len().saturating_sub(*next_idx),
+            Self::Mkv {
+                spans, next_idx, ..
+            } => spans.len().saturating_sub(*next_idx),
+            Self::Flv { tags, next_idx, .. } => tags.len().saturating_sub(*next_idx),
+        }
+    }
+
     fn next_batch(&mut self, max_frames: usize) -> R<Vec<Frame>> {
-        let mut out = Vec::with_capacity(max_frames.max(1));
-        for _ in 0..max_frames.max(1) {
+        let limit = max_frames.max(1).min(self.remaining_frames());
+        let mut out = Vec::new();
+        out.try_reserve(limit).map_err(|_| {
+            format!(
+                "custom_capture_profiles: insufficient memory to allocate video frame batch of {limit} frame(s)"
+            )
+        })?;
+        for _ in 0..limit {
             let Some(frame) = self.next_frame()? else {
                 break;
             };
@@ -2631,9 +2751,9 @@ impl StreamingVideoReader {
                         let mut annex = AnnexBH264StreamDecoder::new(4);
                         annex.push(scratch)?;
                         annex.finish()?;
-                        let d = annex
-                            .next_frame()
-                            .ok_or_else(|| "Decoded MKV H.264 sample yielded no picture".to_owned())?;
+                        let d = annex.next_frame().ok_or_else(|| {
+                            "Decoded MKV H.264 sample yielded no picture".to_owned()
+                        })?;
                         (d.width, d.height, d.y, d.u, d.v)
                     }
                     MkvVideoDecoderState::Ffv1 {
@@ -2695,17 +2815,33 @@ impl StreamingVideoReader {
 enum Mp4AudioDecoderState {
     Aac(aac_lc::AacLcStreamDecoder),
     Ac3(ac3::Ac3StreamDecoder),
-    Flac { header: Vec<u8> },
-    Pcm { bps: usize, le: bool, is_float: bool },
+    Flac {
+        header: Vec<u8>,
+    },
+    Pcm {
+        bps: usize,
+        le: bool,
+        is_float: bool,
+    },
 }
 
 enum MkvAudioDecoderState {
     Aac(aac_lc::AacLcStreamDecoder),
     Ac3(ac3::Ac3StreamDecoder),
-    Flac { codec_private: Vec<u8> },
-    Vorbis { codec_private: Vec<u8> },
-    Opus { codec_private: Vec<u8> },
-    Pcm { bits: u16, big_endian: bool, is_float: bool },
+    Flac {
+        codec_private: Vec<u8>,
+    },
+    Vorbis {
+        codec_private: Vec<u8>,
+    },
+    Opus {
+        codec_private: Vec<u8>,
+    },
+    Pcm {
+        bits: u16,
+        big_endian: bool,
+        is_float: bool,
+    },
 }
 
 enum FlvAudioDecoderState {
@@ -2842,6 +2978,15 @@ impl StreamingAudioReader {
         }
     }
 
+    fn total_packets(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Mp4 { track, .. } => track.sizes.len(),
+            Self::Mkv { spans, .. } => spans.len(),
+            Self::Flv { tags, .. } => tags.len(),
+        }
+    }
+
     /// Decode the next bounded chunk of interleaved `f32` PCM samples.
     fn next_chunk(&mut self, max_packets: usize) -> R<Option<Vec<f32>>> {
         let batch_limit = max_packets.max(1);
@@ -2857,7 +3002,7 @@ impl StreamingAudioReader {
                 if *next_idx >= track.sizes.len() {
                     return Ok(None);
                 }
-                let end = (*next_idx + batch_limit).min(track.sizes.len());
+                let end = next_idx.saturating_add(batch_limit).min(track.sizes.len());
                 let mut pcm = Vec::new();
                 match decoder {
                     Mp4AudioDecoderState::Aac(dec) => {
@@ -2883,7 +3028,13 @@ impl StreamingAudioReader {
                     Mp4AudioDecoderState::Pcm { bps, le, is_float } => {
                         for idx in *next_idx..end {
                             let raw = mp4::read_sample(file, track, idx)?;
-                            decode_pcm_bytes_to_f32(&raw, (*bps * 8) as u16, *le, *is_float, &mut pcm)?;
+                            decode_pcm_bytes_to_f32(
+                                &raw,
+                                (*bps * 8) as u16,
+                                *le,
+                                *is_float,
+                                &mut pcm,
+                            )?;
                         }
                     }
                 }
@@ -2904,7 +3055,7 @@ impl StreamingAudioReader {
                 let mut pcm = Vec::new();
                 match decoder {
                     MkvAudioDecoderState::Aac(dec) => {
-                        let end = (*next_idx + batch_limit).min(spans.len());
+                        let end = next_idx.saturating_add(batch_limit).min(spans.len());
                         for span in &spans[*next_idx..end] {
                             mkv::read_mkv_block_span(file, span, scratch)?;
                             dec.decode_frame(scratch, &mut pcm)?;
@@ -2912,7 +3063,7 @@ impl StreamingAudioReader {
                         *next_idx = end;
                     }
                     MkvAudioDecoderState::Ac3(dec) => {
-                        let end = (*next_idx + batch_limit).min(spans.len());
+                        let end = next_idx.saturating_add(batch_limit).min(spans.len());
                         for span in &spans[*next_idx..end] {
                             mkv::read_mkv_block_span(file, span, scratch)?;
                             dec.decode_chunk(scratch, &mut pcm)?;
@@ -2920,7 +3071,7 @@ impl StreamingAudioReader {
                         *next_idx = end;
                     }
                     MkvAudioDecoderState::Flac { codec_private } => {
-                        let end = (*next_idx + batch_limit).min(spans.len());
+                        let end = next_idx.saturating_add(batch_limit).min(spans.len());
                         let mut packets = Vec::with_capacity(end - *next_idx);
                         for span in &spans[*next_idx..end] {
                             mkv::read_mkv_block_span(file, span, scratch)?;
@@ -2943,11 +3094,7 @@ impl StreamingAudioReader {
                             split_xiph_laced(codec_private).filter(|h| h.len() >= 3)
                         {
                             ogg_codec::decode_vorbis_packets(
-                                headers[0],
-                                headers[1],
-                                headers[2],
-                                &packets,
-                                None,
+                                headers[0], headers[1], headers[2], &packets, None,
                             )?
                         } else if packets.len() >= 4 {
                             ogg_codec::decode_vorbis_packets(
@@ -2958,13 +3105,16 @@ impl StreamingAudioReader {
                                 None,
                             )?
                         } else {
-                            return Err("Matroska Vorbis track carries insufficient header/audio packets".into());
+                            return Err(
+                                "Matroska Vorbis track carries insufficient header/audio packets"
+                                    .into(),
+                            );
                         };
                         pcm = decoded.samples;
                         *next_idx = end;
                     }
                     MkvAudioDecoderState::Opus { codec_private } => {
-                        let end = (*next_idx + batch_limit).min(spans.len());
+                        let end = next_idx.saturating_add(batch_limit).min(spans.len());
                         let mut packets = Vec::with_capacity(end - *next_idx);
                         for span in &spans[*next_idx..end] {
                             mkv::read_mkv_block_span(file, span, scratch)?;
@@ -2973,7 +3123,9 @@ impl StreamingAudioReader {
                         let decoded = if codec_private.starts_with(b"OpusHead") {
                             opus_codec::decode_opus_packets(codec_private, &packets, None)?
                         } else {
-                            return Err("Matroska Opus track is missing OpusHead CodecPrivate".into());
+                            return Err(
+                                "Matroska Opus track is missing OpusHead CodecPrivate".into()
+                            );
                         };
                         pcm = decoded.samples;
                         *next_idx = end;
@@ -2983,10 +3135,16 @@ impl StreamingAudioReader {
                         big_endian,
                         is_float,
                     } => {
-                        let end = (*next_idx + batch_limit).min(spans.len());
+                        let end = next_idx.saturating_add(batch_limit).min(spans.len());
                         for span in &spans[*next_idx..end] {
                             mkv::read_mkv_block_span(file, span, scratch)?;
-                            decode_pcm_bytes_to_f32(scratch, *bits, !*big_endian, *is_float, &mut pcm)?;
+                            decode_pcm_bytes_to_f32(
+                                scratch,
+                                *bits,
+                                !*big_endian,
+                                *is_float,
+                                &mut pcm,
+                            )?;
                         }
                         *next_idx = end;
                     }
@@ -3004,7 +3162,7 @@ impl StreamingAudioReader {
                 if *next_idx >= tags.len() {
                     return Ok(None);
                 }
-                let end = (*next_idx + batch_limit).min(tags.len());
+                let end = next_idx.saturating_add(batch_limit).min(tags.len());
                 let mut pcm = Vec::new();
                 for tag in &tags[*next_idx..end] {
                     scratch.resize(tag.data_len, 0);
@@ -3020,7 +3178,13 @@ impl StreamingAudioReader {
                             bits,
                             little_endian,
                         } => {
-                            decode_pcm_bytes_to_f32(scratch, *bits, *little_endian, false, &mut pcm)?;
+                            decode_pcm_bytes_to_f32(
+                                scratch,
+                                *bits,
+                                *little_endian,
+                                false,
+                                &mut pcm,
+                            )?;
                         }
                     }
                 }
@@ -3057,7 +3221,10 @@ fn open_mp4_streaming_source(source: &Path) -> R<StreamingMediaSource> {
         .cloned()
         .ok_or_else(|| format!("Source '{}' carries no video track", source.display()))?;
     if video_track.sizes.is_empty() {
-        return Err(format!("Source '{}' yielded zero video frames", source.display()));
+        return Err(format!(
+            "Source '{}' yielded zero video frames",
+            source.display()
+        ));
     }
     let width = video_track.width;
     let height = video_track.height;
@@ -3370,11 +3537,7 @@ pub fn plan_output_dimensions(
     (plan.output_width, plan.output_height)
 }
 
-fn remap_audio_channels(
-    input: &[f32],
-    in_channels: usize,
-    out_channels: usize,
-) -> Vec<f32> {
+fn remap_audio_channels(input: &[f32], in_channels: usize, out_channels: usize) -> Vec<f32> {
     if in_channels == 0 || out_channels == 0 || input.is_empty() {
         return Vec::new();
     }
@@ -3414,12 +3577,7 @@ fn remap_audio_channels(
     out
 }
 
-fn resample_pcm_linear(
-    input: &[f32],
-    channels: usize,
-    src_rate: u32,
-    dst_rate: u32,
-) -> Vec<f32> {
+fn resample_pcm_linear(input: &[f32], channels: usize, src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if channels == 0 || input.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
         return input.to_vec();
     }
@@ -3445,7 +3603,10 @@ fn resample_pcm_linear(
     out
 }
 
-fn resolve_worker_count(requested_workers: Option<usize>, resource_mode: &str) -> R<(usize, ResourceMode)> {
+fn resolve_worker_count(
+    requested_workers: Option<usize>,
+    resource_mode: &str,
+) -> R<(usize, ResourceMode)> {
     let mode = match resource_mode.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => crate::memory_budget::shared_mode(),
         other => ResourceMode::parse(other)
@@ -3471,13 +3632,20 @@ fn resolve_worker_count(requested_workers: Option<usize>, resource_mode: &str) -
     Ok((workers, mode))
 }
 
-/// Stream file bytes through a fixed 64 KiB buffer to compute `(bytes, sha256_hex)`
+/// Stream file bytes through a runtime-configured buffer to compute `(bytes, sha256_hex)`
 /// without loading the encoded output into resident RAM.
-fn stream_file_sha256(path: &Path) -> R<(u64, String)> {
+fn stream_file_sha256(path: &Path, buffer_bytes: usize) -> R<(u64, String)> {
+    let cap = buffer_bytes.max(1);
     let mut file = fs::File::open(path)
         .map_err(|e| format!("Cannot inspect encoded output '{}': {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; STREAM_DIGEST_BUFFER_BYTES];
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap).map_err(|_| {
+        format!(
+            "custom_capture_profiles: insufficient memory to allocate digest I/O buffer of {cap} bytes"
+        )
+    })?;
+    buf.resize(cap, 0);
     let mut total = 0u64;
     loop {
         let n = file
@@ -3490,6 +3658,73 @@ fn stream_file_sha256(path: &Path) -> R<(u64, String)> {
         total = total.saturating_add(n as u64);
     }
     Ok((total, format!("{:x}", hasher.finalize())))
+}
+
+/// Resolve the video frame batch size according to R16 memory policy and any
+/// explicit user override, with zero artificial batch caps:
+/// - In YOLO mode, software batch caps and resident memory ceilings are lifted;
+///   automatic mode batches all `total_video_frames` without throttling, and an
+///   explicit `requested_batch_frames` is honored directly.
+/// - In Standard/Performance modes, an explicit `requested_batch_frames` is
+///   honored whenever it fits within `resident_ceiling` (refusing cleanly when
+///   it exceeds R16 memory headroom), and automatic mode scales with
+///   `workers * 2` bounded only by `max_by_mem` and `total_video_frames`.
+#[allow(clippy::too_many_arguments)]
+fn choose_video_batch_frames(
+    mem_policy: MemoryPolicy,
+    mode: ResourceMode,
+    workers: usize,
+    total_video_frames: usize,
+    resident_ceiling: u64,
+    retained_bytes: u64,
+    per_worker_bytes: u64,
+    requested_batch_frames: Option<usize>,
+) -> R<usize> {
+    let total = total_video_frames.max(1);
+    let explicit = requested_batch_frames.filter(|&n| n > 0);
+    if mem_policy == MemoryPolicy::Yolo {
+        return Ok(explicit.map_or(total, |req| req.min(total).max(1)));
+    }
+    let headroom = resident_ceiling.saturating_sub(retained_bytes);
+    let max_by_mem = (headroom / per_worker_bytes.max(1)) as usize;
+    if max_by_mem == 0 {
+        return Err(format!(
+            "custom_capture_profiles: resident memory ceiling ({resident_ceiling} bytes) cannot admit a single frame working set ({per_worker_bytes} bytes) in {} mode",
+            mode.key()
+        ));
+    }
+    if let Some(req) = explicit {
+        let effective = req.min(total).max(1);
+        if effective > max_by_mem {
+            let needed =
+                retained_bytes.saturating_add(per_worker_bytes.saturating_mul(effective as u64));
+            return Err(format!(
+                "custom_capture_profiles: requested batch_frames ({effective}) requires {needed} bytes ({effective} frame(s) x {per_worker_bytes} bytes + {retained_bytes} retained bytes), exceeding resident memory ceiling of {resident_ceiling} bytes in {} mode",
+                mode.key()
+            ));
+        }
+        return Ok(effective);
+    }
+    let worker_target = workers.saturating_mul(2).max(1);
+    Ok(max_by_mem.min(worker_target).min(total).max(1))
+}
+
+/// Resolve the audio packet chunk size: honors any explicit positive override
+/// without a ceiling, lifts the default batch cap in YOLO auto mode, and uses
+/// `DEFAULT_AUDIO_PACKET_BATCH` in Standard/Performance auto mode.
+fn choose_audio_packet_batch(
+    mem_policy: MemoryPolicy,
+    total_audio_packets: usize,
+    requested_audio_packet_batch: Option<usize>,
+) -> usize {
+    if let Some(req) = requested_audio_packet_batch.filter(|&n| n > 0) {
+        return req;
+    }
+    if mem_policy == MemoryPolicy::Yolo {
+        total_audio_packets.max(1)
+    } else {
+        DEFAULT_AUDIO_PACKET_BATCH
+    }
 }
 
 /// Check whether GPU/accelerator probing is explicitly blocked by environment
@@ -3618,11 +3853,9 @@ fn try_accelerate_scale_frame(
         bgra[idx * 4 + 2] = out_chw[idx].round().clamp(0.0, 255.0) as u8;
         bgra[idx * 4 + 3] = 255;
     }
-    let out_frame = Frame::from_bgra(plan.output_width, plan.output_height, frame.pts_ms, bgra).ok()?;
-    let device_id = receipt["device"]
-        .as_str()
-        .unwrap_or(backend)
-        .to_owned();
+    let out_frame =
+        Frame::from_bgra(plan.output_width, plan.output_height, frame.pts_ms, bgra).ok()?;
+    let device_id = receipt["device"].as_str().unwrap_or(backend).to_owned();
     let engine = format!("{backend}-accelerator");
     let bytes = (frame.bgra.len() + out_frame.bgra.len()) as u64;
     Some((
@@ -3816,7 +4049,9 @@ impl LiveStreamVideoEncoder {
             .saturating_mul(fps)
             .max(1);
         match RecordingVideoCodec::parse(&profile.video.codec)? {
-            RecordingVideoCodec::H264 | RecordingVideoCodec::H264Intra | RecordingVideoCodec::AvcIntra => {
+            RecordingVideoCodec::H264
+            | RecordingVideoCodec::H264Intra
+            | RecordingVideoCodec::AvcIntra => {
                 let rate_control = match profile.video.rate_control.as_str() {
                     "cbr" => RateControlMode::Cbr,
                     "crf" => RateControlMode::Crf {
@@ -3902,7 +4137,14 @@ impl LiveStreamVideoEncoder {
                 Ok((sample, true))
             }
             Self::Av1(enc) => {
-                let obu = enc.encode_yuv420p(&y, &u, &v, force_key, true, if force_key { 0xFF } else { 0x01 })?;
+                let obu = enc.encode_yuv420p(
+                    &y,
+                    &u,
+                    &v,
+                    force_key,
+                    true,
+                    if force_key { 0xFF } else { 0x01 },
+                )?;
                 Ok((obu, force_key))
             }
             Self::Vp8(enc) => {
@@ -3956,6 +4198,7 @@ impl LiveStreamSession {
         width: u32,
         height: u32,
         has_audio: bool,
+        connect_timeout: Duration,
     ) -> R<Self> {
         let parsed = Endpoint::parse(endpoint_url)?;
         let tracks = StreamTracks {
@@ -3989,7 +4232,7 @@ impl LiveStreamSession {
                     tracks,
                     meta,
                     RtmpAudioMode::AacLc,
-                    STREAM_CONNECT_TIMEOUT,
+                    connect_timeout,
                 )?;
                 LiveTransportSink::Rtmp(rtmp)
             }
@@ -4002,7 +4245,7 @@ impl LiveStreamSession {
                     &parsed,
                     tracks,
                     &pass,
-                    STREAM_CONNECT_TIMEOUT,
+                    connect_timeout,
                 )?;
                 let aac = has_audio.then(|| {
                     AacPcmStream::new(AacEncoder::new(
@@ -4022,7 +4265,7 @@ impl LiveStreamSession {
                     &parsed,
                     tracks,
                     &pass,
-                    STREAM_CONNECT_TIMEOUT,
+                    connect_timeout,
                 )?;
                 let aac = has_audio.then(|| {
                     AacPcmStream::new(AacEncoder::new(
@@ -4042,7 +4285,7 @@ impl LiveStreamSession {
                     profile.video.bitrate_kbps.max(100),
                     None,
                     feedback,
-                    STREAM_CONNECT_TIMEOUT,
+                    connect_timeout,
                 )?;
                 LiveTransportSink::Whip(whip)
             }
@@ -4085,7 +4328,9 @@ impl LiveStreamSession {
             }
             self.config_sent = true;
         }
-        let (sample, keyframe) = self.encoder.encode_bgra(topology, frame, pts_us, force_key)?;
+        let (sample, keyframe) = self
+            .encoder
+            .encode_bgra(topology, frame, pts_us, force_key)?;
         let kind = if keyframe {
             PacketKind::KeyFrame
         } else {
@@ -4093,7 +4338,10 @@ impl LiveStreamSession {
         };
         let pts_ms = pts_us / 1_000;
         let payload = match (&self.sink, &self.encoder) {
-            (LiveTransportSink::Srt { .. } | LiveTransportSink::Rist { .. }, LiveStreamVideoEncoder::H264(_)) => {
+            (
+                LiveTransportSink::Srt { .. } | LiveTransportSink::Rist { .. },
+                LiveStreamVideoEncoder::H264(_),
+            ) => {
                 let ps = if keyframe {
                     self.config_record
                         .as_deref()
@@ -4194,7 +4442,9 @@ impl LiveStreamSession {
                     protocol: self.protocol.id().to_owned(),
                     endpoint: self.endpoint_url,
                     wire_bytes,
-                    packets_sent: self.video_packets_sent.saturating_add(self.audio_packets_sent),
+                    packets_sent: self
+                        .video_packets_sent
+                        .saturating_add(self.audio_packets_sent),
                     video_packets_sent: self.video_packets_sent,
                     audio_packets_sent: self.audio_packets_sent,
                     stream_id: Some(sid),
@@ -4217,7 +4467,9 @@ impl LiveStreamSession {
                     protocol: self.protocol.id().to_owned(),
                     endpoint: self.endpoint_url,
                     wire_bytes,
-                    packets_sent: self.video_packets_sent.saturating_add(self.audio_packets_sent),
+                    packets_sent: self
+                        .video_packets_sent
+                        .saturating_add(self.audio_packets_sent),
                     video_packets_sent: self.video_packets_sent,
                     audio_packets_sent: self.audio_packets_sent,
                     stream_id: None,
@@ -4240,7 +4492,9 @@ impl LiveStreamSession {
                     protocol: self.protocol.id().to_owned(),
                     endpoint: self.endpoint_url,
                     wire_bytes,
-                    packets_sent: self.video_packets_sent.saturating_add(self.audio_packets_sent),
+                    packets_sent: self
+                        .video_packets_sent
+                        .saturating_add(self.audio_packets_sent),
                     video_packets_sent: self.video_packets_sent,
                     audio_packets_sent: self.audio_packets_sent,
                     stream_id: None,
@@ -4253,7 +4507,9 @@ impl LiveStreamSession {
                     protocol: self.protocol.id().to_owned(),
                     endpoint: self.endpoint_url,
                     wire_bytes,
-                    packets_sent: self.video_packets_sent.saturating_add(self.audio_packets_sent),
+                    packets_sent: self
+                        .video_packets_sent
+                        .saturating_add(self.audio_packets_sent),
                     video_packets_sent: self.video_packets_sent,
                     audio_packets_sent: self.audio_packets_sent,
                     stream_id: None,
@@ -4292,7 +4548,7 @@ pub fn execute_profile_on_media(
 
 /// Execute `profile` on real media `source` with an optional local `output`
 /// (required for `basic`/`studio`; optional local mirror alongside live network
-/// transmission for `streaming`).
+/// transmission for `streaming`) using default runtime options.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_profile_on_media_opt(
     profile: &CaptureProfile,
@@ -4305,7 +4561,83 @@ pub fn execute_profile_on_media_opt(
     requested_workers: Option<usize>,
     resource_mode: &str,
 ) -> R<Value> {
-    let compat = profile.validate_for_target(target, stream_protocol_override, endpoint_override)?;
+    execute_profile_on_media_with_options(
+        profile,
+        target,
+        stream_protocol_override,
+        endpoint_override,
+        source,
+        output,
+        overwrite,
+        requested_workers,
+        resource_mode,
+        ExecutionRuntimeOptions::default(),
+    )
+}
+
+/// Execute `profile` on real media `source` with an optional local `output` and
+/// explicit runtime-configurable queue, I/O, and network parameters.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub fn execute_profile_on_media_with_options(
+    profile: &CaptureProfile,
+    target: CaptureTarget,
+    stream_protocol_override: Option<&str>,
+    endpoint_override: Option<&str>,
+    source: &Path,
+    output: Option<&Path>,
+    overwrite: bool,
+    requested_workers: Option<usize>,
+    resource_mode: &str,
+    runtime_options: ExecutionRuntimeOptions,
+) -> R<Value> {
+    // Capture the caller thread's local R16 budget config before running the
+    // media decode/scale/encode pipeline on a scoped worker thread with an
+    // 8 MiB stack (Windows main threads default to 1 MiB, which unoptimized
+    // multi-codec frames can exceed).
+    let inherited_budget_config = crate::memory_budget::effective_config();
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("custom-capture-profile-exec".to_owned())
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                execute_profile_on_media_inner(
+                    profile,
+                    target,
+                    stream_protocol_override,
+                    endpoint_override,
+                    source,
+                    output,
+                    overwrite,
+                    requested_workers,
+                    resource_mode,
+                    runtime_options,
+                    inherited_budget_config,
+                )
+            })
+            .map_err(|e| format!("custom_capture_profiles: start execution worker: {e}"))?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_profile_on_media_inner(
+    profile: &CaptureProfile,
+    target: CaptureTarget,
+    stream_protocol_override: Option<&str>,
+    endpoint_override: Option<&str>,
+    source: &Path,
+    output: Option<&Path>,
+    overwrite: bool,
+    requested_workers: Option<usize>,
+    resource_mode: &str,
+    runtime_options: ExecutionRuntimeOptions,
+    mut budget_config: crate::memory_budget::BudgetConfig,
+) -> R<Value> {
+    let compat =
+        profile.validate_for_target(target, stream_protocol_override, endpoint_override)?;
 
     let effective_endpoint = endpoint_override
         .map(str::trim)
@@ -4350,7 +4682,6 @@ pub fn execute_profile_on_media_opt(
     // Resolve R16 resource mode and bind per-request local budget config without
     // mutating process-wide shared state.
     let (workers, mode) = resolve_worker_count(requested_workers, resource_mode)?;
-    let mut budget_config = crate::memory_budget::effective_config();
     budget_config.mode = mode;
     let _local_budget_guard = crate::memory_budget::enter_local_config(budget_config);
     let policy_budget = budget_config.to_policy(crate::memory_budget::measure_cached());
@@ -4374,7 +4705,7 @@ pub fn execute_profile_on_media_opt(
     topology.memory.unified_memory = policy_budget.capacity.unified;
 
     // Open source in streaming mode (metadata + block index only; zero media payloads in RAM).
-    let mut media = open_streaming_media_source(source)?;
+    let mut media = Box::new(open_streaming_media_source(source)?);
     let scale_plan = plan_output_geometry(
         media.width,
         media.height,
@@ -4412,9 +4743,8 @@ pub fn execute_profile_on_media_opt(
         topology.memory.resident_ceiling_bytes
     };
     let min_workers_required = requested_workers.filter(|&w| w > 0).unwrap_or(1);
-    let min_required_bytes = retained_bytes.saturating_add(
-        per_worker_bytes.saturating_mul(min_workers_required as u64),
-    );
+    let min_required_bytes =
+        retained_bytes.saturating_add(per_worker_bytes.saturating_mul(min_workers_required as u64));
     if mem_policy != MemoryPolicy::Yolo && min_required_bytes > resident_ceiling {
         return Err(format!(
             "custom_capture_profiles: requires {min_required_bytes} bytes ({min_workers_required} worker(s) x {per_worker_bytes} bytes + {retained_bytes} retained bytes), exceeding resident memory ceiling of {resident_ceiling} bytes in {} mode",
@@ -4431,23 +4761,29 @@ pub fn execute_profile_on_media_opt(
     };
 
     let total_video_frames = media.video.total_frames().max(1);
-    let batch_frames = if mem_policy == MemoryPolicy::Yolo {
-        workers.saturating_mul(2).clamp(1, 32).min(total_video_frames)
-    } else {
-        let headroom = resident_ceiling.saturating_sub(retained_bytes);
-        let max_by_mem = (headroom / per_worker_bytes) as usize;
-        if max_by_mem == 0 {
-            return Err(format!(
-                "custom_capture_profiles: resident memory ceiling ({resident_ceiling} bytes) cannot admit a single frame working set ({per_worker_bytes} bytes) in {} mode",
-                mode.key()
-            ));
-        }
-        max_by_mem
-            .min(workers.saturating_mul(2).max(1))
-            .min(16)
-            .min(total_video_frames)
-            .max(1)
-    };
+    let batch_frames = choose_video_batch_frames(
+        mem_policy,
+        mode,
+        workers,
+        total_video_frames,
+        resident_ceiling,
+        retained_bytes,
+        per_worker_bytes,
+        runtime_options.batch_frames,
+    )?;
+    let audio_packet_batch = choose_audio_packet_batch(
+        mem_policy,
+        media.audio.total_packets(),
+        runtime_options.audio_packet_batch,
+    );
+    let connect_timeout_ms = runtime_options
+        .stream_connect_timeout_ms
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_STREAM_CONNECT_TIMEOUT_MS);
+    let digest_buffer_bytes = runtime_options
+        .digest_buffer_bytes
+        .filter(|&b| b > 0)
+        .unwrap_or(DEFAULT_DIGEST_BUFFER_BYTES);
 
     let container = RecordingContainer::parse(&compat.effective_container).ok_or_else(|| {
         format!(
@@ -4482,9 +4818,15 @@ pub fn execute_profile_on_media_opt(
         let protocol = StreamProtocol::parse(proto_id)
             .ok_or_else(|| format!("Unsupported streaming protocol {proto_id:?}"))?;
         let ep_url = effective_endpoint.expect("validated endpoint above");
-        Some(LiveStreamSession::connect(
-            profile, protocol, ep_url, out_w, out_h, has_audio,
-        )?)
+        Some(Box::new(LiveStreamSession::connect(
+            profile,
+            protocol,
+            ep_url,
+            out_w,
+            out_h,
+            has_audio,
+            Duration::from_millis(connect_timeout_ms),
+        )?))
     } else {
         None
     };
@@ -4496,8 +4838,9 @@ pub fn execute_profile_on_media_opt(
     let mut local_sink = if let (Some(out), Some(staged)) = (output, staged_path.as_ref()) {
         if let Some(parent) = out.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create output folder '{}': {e}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!("Cannot create output folder '{}': {e}", parent.display())
+                })?;
             }
         }
         let audio_format = has_audio.then_some((target_rate, target_ch));
@@ -4531,7 +4874,7 @@ pub fn execute_profile_on_media_opt(
             opts.target_sample_rate_hz = Some(target_rate);
             opts.target_audio_channels = Some(target_ch);
         }
-        Some(ContainerMediaSink::create(staged, opts)?)
+        Some(Box::new(ContainerMediaSink::create(staged, opts)?))
     } else {
         None
     };
@@ -4578,7 +4921,7 @@ pub fn execute_profile_on_media_opt(
     let src_audio_ch = media.audio.channels();
     let src_audio_rate = media.audio.sample_rate();
     if has_audio {
-        while let Some(chunk) = media.audio.next_chunk(STREAM_AUDIO_PACKET_BATCH)? {
+        while let Some(chunk) = media.audio.next_chunk(audio_packet_batch)? {
             if chunk.is_empty() {
                 continue;
             }
@@ -4604,32 +4947,31 @@ pub fn execute_profile_on_media_opt(
     };
 
     // Finish and atomically publish optional local container file, computing SHA-256 via streaming I/O.
-    let (report_opt, out_bytes, sha256) = if let (Some(sink), Some(out), Some(staged)) =
-        (local_sink, output, staged_path.as_ref())
-    {
-        let report = sink.finish_with_report()?;
-        if out.exists() && !overwrite {
-            return Err(format!(
-                "Output path '{}' already exists (set overwrite: true to replace it)",
-                out.display()
-            ));
-        }
-        fs::rename(staged, out).map_err(|e| {
-            format!(
-                "Cannot atomically publish '{}' to '{}': {e}",
-                staged.display(),
-                out.display()
-            )
-        })?;
-        if let Some(ref mut guard) = staging_guard {
-            guard.disarm();
-        }
-        let (bytes, digest) = stream_file_sha256(out)?;
-        (Some(report), bytes, Some(digest))
-    } else {
-        let bytes = transport_stats.as_ref().map_or(0, |t| t.wire_bytes);
-        (None, bytes, None)
-    };
+    let (report_opt, out_bytes, sha256) =
+        if let (Some(sink), Some(out), Some(staged)) = (local_sink, output, staged_path.as_ref()) {
+            let report = sink.finish_with_report()?;
+            if out.exists() && !overwrite {
+                return Err(format!(
+                    "Output path '{}' already exists (set overwrite: true to replace it)",
+                    out.display()
+                ));
+            }
+            fs::rename(staged, out).map_err(|e| {
+                format!(
+                    "Cannot atomically publish '{}' to '{}': {e}",
+                    staged.display(),
+                    out.display()
+                )
+            })?;
+            if let Some(ref mut guard) = staging_guard {
+                guard.disarm();
+            }
+            let (bytes, digest) = stream_file_sha256(out, digest_buffer_bytes)?;
+            (Some(report), bytes, Some(digest))
+        } else {
+            let bytes = transport_stats.as_ref().map_or(0, |t| t.wire_bytes);
+            (None, bytes, None)
+        };
 
     let frames_encoded = report_opt
         .as_ref()
@@ -4689,6 +5031,9 @@ pub fn execute_profile_on_media_opt(
         "resident_ceiling_bytes": resident_ceiling,
         "peak_admitted_bytes": telemetry.peak_admitted_bytes,
         "batch_frames": batch_frames,
+        "audio_packet_batch": audio_packet_batch,
+        "stream_connect_timeout_ms": connect_timeout_ms,
+        "digest_buffer_bytes": digest_buffer_bytes,
         "workers_admitted": telemetry.workers_admitted,
     });
 
@@ -4857,7 +5202,14 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
     ];
     const RENAME: &[&str] = &["action", "directory", "profile", "name", "new_name"];
     const DELETE: &[&str] = &["action", "directory", "profile", "name", "force"];
-    const EXPORT: &[&str] = &["action", "directory", "profile", "name", "path", "overwrite"];
+    const EXPORT: &[&str] = &[
+        "action",
+        "directory",
+        "profile",
+        "name",
+        "path",
+        "overwrite",
+    ];
     const IMPORT: &[&str] = &[
         "action",
         "directory",
@@ -4913,6 +5265,10 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
         "overwrite",
         "workers",
         "resource_mode",
+        "batch_frames",
+        "audio_packet_batch",
+        "stream_connect_timeout_ms",
+        "digest_buffer_bytes",
     ];
     Ok(match canonical {
         "list" => LIST,
@@ -4951,9 +5307,7 @@ pub fn validate_request_object(fields: &Map<String, Value>) -> R<()> {
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     for (k, v) in values {
         if !SAVED_DEFAULT_FIELDS.contains(&k.as_str()) {
-            return Err(format!(
-                "Unknown saved default field {k:?} for {OPERATION}"
-            ));
+            return Err(format!("Unknown saved default field {k:?} for {OPERATION}"));
         }
         match k.as_str() {
             "target" => {
@@ -5001,6 +5355,19 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
                     })?;
                 }
             }
+            "workers" | "batch_frames" | "audio_packet_batch" => {
+                if v.as_u64().is_none() {
+                    return Err(format!("Default {k} must be a non-negative integer"));
+                }
+            }
+            "stream_connect_timeout_ms" | "digest_buffer_bytes" => {
+                let n = v
+                    .as_u64()
+                    .ok_or_else(|| format!("Default {k} must be a positive integer"))?;
+                if n == 0 {
+                    return Err(format!("Default {k} must be at least 1"));
+                }
+            }
             _ => {}
         }
     }
@@ -5034,12 +5401,39 @@ fn u32_opt(map: &Map<String, Value>, key: &str) -> R<Option<u32>> {
                 .map(Some)
                 .map_err(|_| format!("Field {key:?} exceeds 32-bit unsigned integer range"))
         }
-        Some(Value::String(s)) if !s.trim().is_empty() => s
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => s
             .trim()
             .parse::<u32>()
             .map(Some)
             .map_err(|_| format!("Field {key:?} must be a non-negative integer, got {s:?}")),
         Some(_) => Err(format!("Field {key:?} must be a non-negative integer")),
+    }
+}
+
+fn u64_opt(map: &Map<String, Value>, key: &str) -> R<Option<u64>> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("Field {key:?} must be a non-negative integer")),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("Field {key:?} must be a non-negative integer, got {s:?}")),
+        Some(_) => Err(format!("Field {key:?} must be a non-negative integer")),
+    }
+}
+
+fn usize_opt(map: &Map<String, Value>, key: &str) -> R<Option<usize>> {
+    match u64_opt(map, key)? {
+        None => Ok(None),
+        Some(v) => usize::try_from(v)
+            .map(Some)
+            .map_err(|_| format!("Field {key:?} exceeds addressable integer range")),
     }
 }
 
@@ -5072,7 +5466,10 @@ fn parse_targets_value(value: &Value) -> R<Vec<CaptureTarget>> {
             }
             Ok(out)
         }
-        _ => Err("Field 'targets' must be a list or comma-separated text of basic, studio, streaming".into()),
+        _ => Err(
+            "Field 'targets' must be a list or comma-separated text of basic, studio, streaming"
+                .into(),
+        ),
     }
 }
 
@@ -5186,7 +5583,9 @@ pub fn apply_field_overrides(profile: &mut CaptureProfile, map: &Map<String, Val
     }
     if let Some(bd) = u32_opt(map, "audio_bit_depth")? {
         if !matches!(bd, 16 | 24) {
-            return Err(format!("Field 'audio_bit_depth' must be 16 or 24, got {bd}"));
+            return Err(format!(
+                "Field 'audio_bit_depth' must be 16 or 24, got {bd}"
+            ));
         }
         profile.audio.bit_depth = bd as u16;
     }
@@ -5250,7 +5649,9 @@ pub fn operation(request: &Value) -> R<Value> {
                 .and_then(|reg| reg.get_text("custom_capture_profiles.directory").ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
-            configured.map(PathBuf::from).unwrap_or_else(default_directory)
+            configured
+                .map(PathBuf::from)
+                .unwrap_or_else(default_directory)
         }
     };
     let overwrite = bool_opt(map, "overwrite")?.unwrap_or(false);
@@ -5297,7 +5698,9 @@ pub fn operation(request: &Value) -> R<Value> {
                 let found = builtin_delivery_profiles_json()
                     .into_iter()
                     .find(|v| {
-                        v["id"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+                        v["id"]
+                            .as_str()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
                             || v["label"]
                                 .as_str()
                                 .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
@@ -5316,30 +5719,30 @@ pub fn operation(request: &Value) -> R<Value> {
         "create" => {
             let name = select_profile_name(map)?;
             let runtime_reg = crate::engine_cli::runtime_settings().ok();
-            let mut profile =
-                if let Some(builtin_id) = text_opt(map, "from_builtin")?.filter(|s| !s.trim().is_empty())
-                {
-                    let mut seeded = seed_from_builtin(&builtin_id, &name)?;
-                    if let Some(ref reg) = runtime_reg {
-                        if let Ok(sm) = reg.get_text("custom_capture_profiles.default_scaling_mode") {
-                            let t = sm.trim();
-                            if !t.is_empty() {
-                                seeded.video.scaling_mode = t.to_owned();
-                            }
-                        }
-                        if let Ok(sf) = reg.get_text("custom_capture_profiles.default_scaling_filter") {
-                            let t = sf.trim();
-                            if !t.is_empty() {
-                                seeded.video.scaling_filter = t.to_owned();
-                            }
+            let mut profile = if let Some(builtin_id) =
+                text_opt(map, "from_builtin")?.filter(|s| !s.trim().is_empty())
+            {
+                let mut seeded = seed_from_builtin(&builtin_id, &name)?;
+                if let Some(ref reg) = runtime_reg {
+                    if let Ok(sm) = reg.get_text("custom_capture_profiles.default_scaling_mode") {
+                        let t = sm.trim();
+                        if !t.is_empty() {
+                            seeded.video.scaling_mode = t.to_owned();
                         }
                     }
-                    seeded
-                } else if let Some(ref reg) = runtime_reg {
-                    CaptureProfile::from_registry_defaults(&name, reg)
-                } else {
-                    CaptureProfile::new(&name)
-                };
+                    if let Ok(sf) = reg.get_text("custom_capture_profiles.default_scaling_filter") {
+                        let t = sf.trim();
+                        if !t.is_empty() {
+                            seeded.video.scaling_filter = t.to_owned();
+                        }
+                    }
+                }
+                seeded
+            } else if let Some(ref reg) = runtime_reg {
+                CaptureProfile::from_registry_defaults(&name, reg)
+            } else {
+                CaptureProfile::new(&name)
+            };
             apply_field_overrides(&mut profile, map)?;
             profile.normalize();
             profile.validate()?;
@@ -5524,8 +5927,7 @@ pub fn operation(request: &Value) -> R<Value> {
             profile.normalize();
             profile.validate()?;
             let target_opt = text_opt(map, "target")?.filter(|s| !s.trim().is_empty());
-            let proto_override =
-                text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
+            let proto_override = text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
             let endpoint_override = text_opt(map, "endpoint")?.filter(|s| !s.trim().is_empty());
             if let Some(target_str) = target_opt {
                 let apply_target = ApplyTarget::parse(&target_str)?;
@@ -5565,24 +5967,29 @@ pub fn operation(request: &Value) -> R<Value> {
                 })
                 .unwrap_or_else(|| "studio".to_owned());
             let apply_target = ApplyTarget::parse(&target_str)?;
-            let proto_override =
-                text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
+            let proto_override = text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
             let endpoint_override = text_opt(map, "endpoint")?.filter(|s| !s.trim().is_empty());
 
-            // Validate optional real-media execution parameters BEFORE mutating or saving settings.
+            // Validate runtime execution options and optional real-media execution parameters
+            // BEFORE mutating or saving settings.
+            let prev_reg = crate::engine_cli::runtime_settings()?;
+            let runtime_options = ExecutionRuntimeOptions::resolve(map, Some(&prev_reg))?;
             let source_opt = text_opt(map, "source")?.filter(|s| !s.trim().is_empty());
             let output_opt = text_opt(map, "output")?.filter(|s| !s.trim().is_empty());
-            let is_streaming_apply = matches!(apply_target, ApplyTarget::One(CaptureTarget::Streaming));
+            let is_streaming_apply =
+                matches!(apply_target, ApplyTarget::One(CaptureTarget::Streaming));
             let media_exec = match (source_opt, output_opt) {
                 (Some(src), Some(dst)) => {
-                    let workers = u32_opt(map, "workers")?.map(|w| w as usize);
-                    let rmode = text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
+                    let workers = usize_opt(map, "workers")?;
+                    let rmode =
+                        text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
                     let _ = resolve_worker_count(workers, &rmode)?;
                     Some((src, Some(dst), workers, rmode))
                 }
                 (Some(src), None) if is_streaming_apply => {
-                    let workers = u32_opt(map, "workers")?.map(|w| w as usize);
-                    let rmode = text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
+                    let workers = usize_opt(map, "workers")?;
+                    let rmode =
+                        text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
                     let _ = resolve_worker_count(workers, &rmode)?;
                     Some((src, None, workers, rmode))
                 }
@@ -5593,7 +6000,6 @@ pub fn operation(request: &Value) -> R<Value> {
             };
 
             // Validate & apply cleanly into cloned SettingsRegistry and EngineSettings before saving either.
-            let prev_reg = crate::engine_cli::runtime_settings()?;
             let mut next_reg = prev_reg.clone();
             let updates = apply_profile_to_registry(
                 &profile,
@@ -5627,7 +6033,7 @@ pub fn operation(request: &Value) -> R<Value> {
                         ApplyTarget::One(t) => t,
                         ApplyTarget::All => CaptureTarget::Studio,
                     };
-                    match execute_profile_on_media_opt(
+                    match execute_profile_on_media_with_options(
                         &profile,
                         exec_target,
                         proto_override.as_deref(),
@@ -5637,6 +6043,7 @@ pub fn operation(request: &Value) -> R<Value> {
                         overwrite,
                         workers,
                         &rmode,
+                        runtime_options,
                     ) {
                         Ok(res) => Some(res),
                         Err(err) => {
@@ -5675,8 +6082,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 })
                 .unwrap_or_else(|| "studio".to_owned());
             let target = CaptureTarget::parse(&target_str)?;
-            let proto_override =
-                text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
+            let proto_override = text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
             let endpoint_override = text_opt(map, "endpoint")?.filter(|s| !s.trim().is_empty());
             let src = text_opt(map, "source")?
                 .filter(|s| !s.trim().is_empty())
@@ -5685,9 +6091,11 @@ pub fn operation(request: &Value) -> R<Value> {
             if target != CaptureTarget::Streaming && dst.is_none() {
                 return Err("Field 'output' is required for record".into());
             }
-            let workers = u32_opt(map, "workers")?.map(|w| w as usize);
+            let runtime_reg = crate::engine_cli::runtime_settings().ok();
+            let runtime_options = ExecutionRuntimeOptions::resolve(map, runtime_reg.as_ref())?;
+            let workers = usize_opt(map, "workers")?;
             let rmode = text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
-            let mut result = execute_profile_on_media_opt(
+            let mut result = execute_profile_on_media_with_options(
                 &profile,
                 target,
                 proto_override.as_deref(),
@@ -5697,6 +6105,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 overwrite,
                 workers,
                 &rmode,
+                runtime_options,
             )?;
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("action".to_owned(), json!("record"));
@@ -5790,7 +6199,9 @@ mod tests {
         assert_eq!(imported.audio.codec, "flac");
 
         // Delete refuses active profile unless forced, and archives non-destructively.
-        assert!(delete_profile(&store, "Imported-Lossless", &["Imported-Lossless"], false).is_err());
+        assert!(
+            delete_profile(&store, "Imported-Lossless", &["Imported-Lossless"], false).is_err()
+        );
         let (_orig, archived) = delete_profile(&store, "Imported-Lossless", &[], false).unwrap();
         assert!(archived.is_file());
         assert!(find_profile(&store, "Imported-Lossless").is_err());
@@ -5951,9 +6362,15 @@ mod tests {
             "target": "all"
         }))
         .unwrap();
-        assert_eq!(applied_base["applied_settings"]["video.scaling_mode"], "fit");
+        assert_eq!(
+            applied_base["applied_settings"]["video.scaling_mode"],
+            "fit"
+        );
         let reg_after_base = crate::engine_cli::runtime_settings().unwrap();
-        assert_eq!(reg_after_base.get_text("video.scaling_mode").unwrap(), "fit");
+        assert_eq!(
+            reg_after_base.get_text("video.scaling_mode").unwrap(),
+            "fit"
+        );
         assert_eq!(
             reg_after_base.get_text("capture.studio_profile").unwrap(),
             "Baseline-Fit"
@@ -6047,10 +6464,16 @@ mod tests {
             "target": "all"
         }))
         .unwrap();
-        assert_eq!(ok_upscale["applied_settings"]["video.scaling_mode"], "upscale");
+        assert_eq!(
+            ok_upscale["applied_settings"]["video.scaling_mode"],
+            "upscale"
+        );
         assert_eq!(ok_upscale["applied_settings"]["cap.basic.upscale"], "1080");
         let reg_upscale = crate::engine_cli::runtime_settings().unwrap();
-        assert_eq!(reg_upscale.get_text("video.scaling_mode").unwrap(), "upscale");
+        assert_eq!(
+            reg_upscale.get_text("video.scaling_mode").unwrap(),
+            "upscale"
+        );
         assert_eq!(reg_upscale.get_text("cap.basic.upscale").unwrap(), "1080");
         let engine_upscale = EngineSettings::load();
         assert_eq!(engine_upscale.basic.scaling_mode, "upscale");
@@ -6080,10 +6503,7 @@ mod tests {
         let profile = CaptureProfile::new("Label-Check");
         let matrix = profile.compatibility_matrix();
         for target in CaptureTarget::ALL {
-            assert_eq!(
-                matrix[target.key()]["label"].as_str(),
-                Some(target.label())
-            );
+            assert_eq!(matrix[target.key()]["label"].as_str(), Some(target.label()));
         }
     }
 
@@ -6114,8 +6534,7 @@ mod tests {
                 .write_video_sample(&coded.avcc_sample, coded.keyframe)
                 .unwrap();
         }
-        let audio_track =
-            writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        let audio_track = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
         let ac3_stream = ac3::generate_ac3_stream(6, ac3::Ac3Role::Main);
         for packet in ac3::split_syncframes(&ac3_stream).frames {
             writer.set_audio_frame_samples(audio_track, 1536);
@@ -6230,8 +6649,14 @@ mod tests {
         assert!(!stretch_plan.preserves_aspect_ratio);
         let stretched = scale_bgra_frame_with_plan(&src, stretch_plan, "lanczos").unwrap();
         // Stretch squashes the entire 96px frame into 64px so left stays red and right stays blue.
-        assert!(stretched.pixel(2, 32)[2] > 200, "left edge should stay red under stretch");
-        assert!(stretched.pixel(61, 32)[0] > 200, "right edge should stay blue under stretch");
+        assert!(
+            stretched.pixel(2, 32)[2] > 200,
+            "left edge should stay red under stretch"
+        );
+        assert!(
+            stretched.pixel(61, 32)[0] > 200,
+            "right edge should stay blue under stretch"
+        );
     }
 
     #[test]
@@ -6465,7 +6890,10 @@ mod tests {
             "standard",
         )
         .expect_err("streaming target without endpoint must fail");
-        assert!(err_missing.to_ascii_lowercase().contains("endpoint"), "{err_missing}");
+        assert!(
+            err_missing.to_ascii_lowercase().contains("endpoint"),
+            "{err_missing}"
+        );
         assert_eq!(fs::read(&sentinel_out).unwrap(), sentinel);
 
         // Unreachable local loopback port must fail cleanly without touching sentinel output.
@@ -6490,5 +6918,290 @@ mod tests {
         assert_eq!(fs::read(&sentinel_out).unwrap(), sentinel);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uncapped_batch_frames_and_runtime_options_honor_explicit_and_yolo_modes() {
+        // 1. Direct batch sizing policy: zero artificial 16-frame or 32-frame caps.
+        assert_eq!(
+            choose_video_batch_frames(
+                MemoryPolicy::Yolo,
+                ResourceMode::Yolo,
+                4,
+                64,
+                32 * 1024,
+                16 * 1024,
+                8 * 1024,
+                None,
+            )
+            .unwrap(),
+            64,
+            "YOLO automatic mode must lift 16/32 caps and batch all frames"
+        );
+        assert_eq!(
+            choose_video_batch_frames(
+                MemoryPolicy::Yolo,
+                ResourceMode::Yolo,
+                4,
+                64,
+                32 * 1024,
+                16 * 1024,
+                8 * 1024,
+                Some(40),
+            )
+            .unwrap(),
+            40,
+            "YOLO explicit batch_frames > 32 must be honored"
+        );
+        assert_eq!(
+            choose_video_batch_frames(
+                MemoryPolicy::Standard,
+                ResourceMode::Standard,
+                24,
+                64,
+                16 * 1024 * 1024 * 1024,
+                1024 * 1024,
+                1024 * 1024,
+                None,
+            )
+            .unwrap(),
+            48,
+            "Standard automatic mode must scale with workers*2 without a 16-frame cap"
+        );
+        assert_eq!(
+            choose_video_batch_frames(
+                MemoryPolicy::Performance,
+                ResourceMode::Performance,
+                4,
+                64,
+                16 * 1024 * 1024 * 1024,
+                1024 * 1024,
+                1024 * 1024,
+                Some(40),
+            )
+            .unwrap(),
+            40,
+            "Performance explicit batch_frames > 32 must be honored when memory admits it"
+        );
+        let tight_explicit_err = choose_video_batch_frames(
+            MemoryPolicy::Standard,
+            ResourceMode::Standard,
+            4,
+            64,
+            5 * 1024 * 1024,
+            1024 * 1024,
+            1024 * 1024,
+            Some(40),
+        )
+        .expect_err("Standard explicit batch_frames exceeding R16 ceiling must be refused");
+        assert!(
+            tight_explicit_err.contains("resident memory ceiling"),
+            "{tight_explicit_err}"
+        );
+
+        // 2. Audio packet batch sizing: uncapped explicit override and YOLO auto lift.
+        assert_eq!(
+            choose_audio_packet_batch(MemoryPolicy::Standard, 64, None),
+            DEFAULT_AUDIO_PACKET_BATCH
+        );
+        assert_eq!(choose_audio_packet_batch(MemoryPolicy::Yolo, 64, None), 64);
+        assert_eq!(
+            choose_audio_packet_batch(MemoryPolicy::Standard, 64, Some(128)),
+            128
+        );
+
+        // 3. Real-media execution on a 36-frame clip (>32) proves uncapped batch_frames,
+        // runtime-configurable audio_packet_batch, and runtime-configurable digest_buffer_bytes.
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("custom-capture-profiles-runtime-opts");
+        let root = data.path.join("media");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("src-36f.mp4");
+        let out_yolo = root.join("out-yolo.mp4");
+        let out_std_a = root.join("out-std-a.mp4");
+        let out_std_b = root.join("out-std-b.mp4");
+        author_test_mp4(&src, 64, 48, 36);
+
+        let mut profile = CaptureProfile::new("Uncapped-Runtime-Test");
+        profile.video.width = 64;
+        profile.video.height = 48;
+        profile.video.scaling_mode = "source".to_owned();
+
+        let yolo_res = execute_profile_on_media_with_options(
+            &profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src,
+            Some(&out_yolo),
+            false,
+            None,
+            "yolo",
+            ExecutionRuntimeOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(yolo_res["frames_encoded"], 36);
+        assert_eq!(yolo_res["compute"]["batch_frames"], 36);
+        assert!(yolo_res["compute"]["batch_frames"].as_u64().unwrap() > 32);
+
+        let std_a = execute_profile_on_media_with_options(
+            &profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src,
+            Some(&out_std_a),
+            false,
+            Some(2),
+            "standard",
+            ExecutionRuntimeOptions {
+                batch_frames: Some(24),
+                audio_packet_batch: Some(64),
+                stream_connect_timeout_ms: Some(1250),
+                digest_buffer_bytes: Some(4096),
+            },
+        )
+        .unwrap();
+        assert_eq!(std_a["frames_encoded"], 36);
+        assert_eq!(std_a["compute"]["batch_frames"], 24);
+        assert_eq!(std_a["compute"]["audio_packet_batch"], 64);
+        assert_eq!(std_a["compute"]["stream_connect_timeout_ms"], 1250);
+        assert_eq!(std_a["compute"]["digest_buffer_bytes"], 4096);
+
+        let std_b = execute_profile_on_media_with_options(
+            &profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &src,
+            Some(&out_std_b),
+            false,
+            Some(2),
+            "standard",
+            ExecutionRuntimeOptions {
+                batch_frames: Some(24),
+                audio_packet_batch: Some(64),
+                stream_connect_timeout_ms: Some(1250),
+                digest_buffer_bytes: Some(131_072),
+            },
+        )
+        .unwrap();
+        assert_eq!(std_b["compute"]["digest_buffer_bytes"], 131_072);
+        assert_eq!(
+            std_a["sha256"], std_b["sha256"],
+            "digest_buffer_bytes must change only I/O buffering, never output SHA-256"
+        );
+
+        // 4. SettingsRegistry fallback and invalid-value refusal via operation().
+        let store = data.path.join("profiles");
+        create_profile(&store, &profile, false).unwrap();
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set_user(
+            "custom_capture_profiles.batch_frames",
+            SettingValue::Int(20),
+        )
+        .unwrap();
+        reg.set_user(
+            "custom_capture_profiles.audio_packet_batch",
+            SettingValue::Int(48),
+        )
+        .unwrap();
+        reg.set_user(
+            "custom_capture_profiles.stream_connect_timeout_ms",
+            SettingValue::Int(250),
+        )
+        .unwrap();
+        reg.set_user(
+            "custom_capture_profiles.digest_buffer_bytes",
+            SettingValue::Int(8192),
+        )
+        .unwrap();
+        crate::engine_cli::save_runtime_settings(&reg).unwrap();
+
+        let out_reg = root.join("out-from-registry.mp4");
+        let reg_rec = operation(&json!({
+            "action": "record",
+            "directory": store.to_string_lossy(),
+            "profile": "Uncapped-Runtime-Test",
+            "target": "studio",
+            "source": src.to_string_lossy(),
+            "output": out_reg.to_string_lossy(),
+            "resource_mode": "standard"
+        }))
+        .unwrap();
+        assert_eq!(reg_rec["compute"]["batch_frames"], 20);
+        assert_eq!(reg_rec["compute"]["audio_packet_batch"], 48);
+        assert_eq!(reg_rec["compute"]["stream_connect_timeout_ms"], 250);
+        assert_eq!(reg_rec["compute"]["digest_buffer_bytes"], 8192);
+
+        // Reject invalid zero timeout/digest buffer cleanly without mutating settings.
+        let bad_timeout = operation(&json!({
+            "action": "apply",
+            "directory": store.to_string_lossy(),
+            "profile": "Uncapped-Runtime-Test",
+            "target": "studio",
+            "stream_connect_timeout_ms": 0
+        }))
+        .expect_err("zero stream_connect_timeout_ms must be refused");
+        assert!(
+            bad_timeout.contains("stream_connect_timeout_ms"),
+            "{bad_timeout}"
+        );
+        let bad_buf = operation(&json!({
+            "action": "record",
+            "directory": store.to_string_lossy(),
+            "profile": "Uncapped-Runtime-Test",
+            "target": "studio",
+            "source": src.to_string_lossy(),
+            "output": root.join("never.mp4").to_string_lossy(),
+            "digest_buffer_bytes": 0
+        }))
+        .expect_err("zero digest_buffer_bytes must be refused");
+        assert!(bad_buf.contains("digest_buffer_bytes"), "{bad_buf}");
+
+        // 5. Runtime stream_connect_timeout_ms actually governs live socket handshake timeout:
+        // a silent loopback listener accepts TCP but never replies to RTMP C0/C1.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let srv = std::thread::spawn(move || {
+            if let Ok((_sock, _)) = listener.accept() {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let mut stream_prof = CaptureProfile::new("Timeout-Proof");
+        stream_prof.video.rate_control = "cbr".to_owned();
+        stream_prof.video.bitrate_kbps = 2_000;
+        stream_prof.streaming.protocol = "rtmp".to_owned();
+        stream_prof.streaming.endpoint = format!("rtmp://127.0.0.1:{port}/live/stall");
+        let start = Instant::now();
+        let timeout_err = execute_profile_on_media_with_options(
+            &stream_prof,
+            CaptureTarget::Streaming,
+            None,
+            None,
+            &src,
+            None,
+            false,
+            None,
+            "standard",
+            ExecutionRuntimeOptions {
+                stream_connect_timeout_ms: Some(150),
+                ..ExecutionRuntimeOptions::default()
+            },
+        )
+        .expect_err("stalled RTMP handshake must fail after runtime connect timeout");
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+        assert!(!timeout_err.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected ~150ms configured timeout rather than hardcoded 5s, elapsed={elapsed:?}, err={timeout_err}"
+        );
     }
 }
