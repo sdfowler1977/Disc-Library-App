@@ -546,3 +546,57 @@ fn concurrent_served_rpc_requests_share_the_worker_pool_and_preserve_unrelated_t
 
     drop(server);
 }
+
+/// Requesting more workers than host CPU parallelism is honoured end-to-end
+/// without clamping by the default disc scheduler.
+#[test]
+fn explicit_workers_above_host_parallelism_are_honoured_end_to_end() {
+    let dir = scratch("workers-above-cpu");
+    let out = dir.join("library");
+    fs::create_dir_all(&out).unwrap();
+    let dvd = dvd_tree(&dir);
+    let note = dir.join("notes.txt");
+    fs::write(&note, b"not a disc").unwrap();
+
+    let requested = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1)
+        .saturating_add(4);
+
+    let receipt = intake(
+        &dir,
+        json!({
+            "action": "start",
+            "workers": requested,
+            "drives": [
+                {
+                    "source": path_text(&dvd),
+                    "title": "Uncapped Workers Movie",
+                    "feature": 1,
+                    "height": 1080,
+                    "output_dir": path_text(&out)
+                },
+                {
+                    "source": path_text(&note),
+                    "title": "Invalid Source",
+                    "output_dir": path_text(&out)
+                }
+            ]
+        }),
+    );
+
+    assert_eq!(
+        receipt["workers"],
+        json!(requested),
+        "explicit workers above host CPU parallelism must be honoured: {receipt}"
+    );
+    assert_eq!(receipt["completed"], json!(1), "{receipt}");
+    assert_eq!(receipt["failed"], json!(1), "{receipt}");
+    let results = receipt["results"].as_array().expect("results array");
+    let saved = results
+        .iter()
+        .find(|item| item["phase"] == "Saved")
+        .expect("real disc must save");
+    assert!(PathBuf::from(saved["output"].as_str().unwrap()).is_file());
+}

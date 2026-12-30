@@ -557,6 +557,40 @@ mod linux_dbus {
         )
     }
 
+    pub(crate) fn notification(title: &str, message: &str, sound: bool) -> Vec<u8> {
+        let mut body = Vec::new();
+        push_dbus_string(&mut body, "Disc Library");
+        body.extend_from_slice(&0u32.to_le_bytes()); // new notification
+        push_dbus_string(&mut body, "");
+        push_dbus_string(&mut body, title);
+        push_dbus_string(&mut body, message);
+        pad_to(&mut body, 4);
+        body.extend_from_slice(&0u32.to_le_bytes()); // no actions
+
+        // The length of a{sv} excludes the padding before its first entry.
+        let size = body.len();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        pad_to(&mut body, 8);
+        let start = body.len();
+        if sound {
+            push_dbus_string(&mut body, "sound-name");
+            body.extend_from_slice(&[1, b's', 0]);
+            push_dbus_string(&mut body, "complete");
+        } else {
+            push_dbus_string(&mut body, "suppress-sound");
+            body.extend_from_slice(&[1, b'b', 0]);
+            pad_to(&mut body, 4);
+            body.extend_from_slice(&1u32.to_le_bytes());
+        }
+        let length = (body.len() - start) as u32;
+        body[size..size + 4].copy_from_slice(&length.to_le_bytes());
+        pad_to(&mut body, 4);
+        body.extend_from_slice(&(-1i32).to_le_bytes()); // desktop's expiry policy
+        const SERVICE: &str = "org.freedesktop.Notifications";
+        build_method_call(2, "/org/freedesktop/Notifications", SERVICE, "Notify",
+            SERVICE, Some("susssasa{sv}i"), &body)
+    }
+
     pub(crate) fn build_show_folders_message(serial: u32, uri: &str) -> Vec<u8> {
         let mut elem_buf = Vec::new();
         push_dbus_string(&mut elem_buf, uri);
@@ -670,19 +704,33 @@ mod linux_dbus {
 /// zero external libraries (`dlopen`) and zero external subprocesses (R1 compliant).
 #[cfg(target_os = "linux")]
 pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+    let uri = linux_dbus::encode_file_uri(canonical.as_os_str().as_bytes());
+    desktop_request(&linux_dbus::build_show_folders_message(2, &uri), std::time::Duration::from_secs(5))
+        .map(|_| ())
+        .map_err(|e| format!("Cannot open folder: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn desktop_notification(title: &str, message: &str, sound: bool, timeout: std::time::Duration) -> Result<(), String> {
+    let reply = desktop_request(&linux_dbus::notification(title, message, sound), timeout)?;
+    // Notify returns the server-assigned nonzero uint32 identifier.
+    if reply.len() != 4 || reply == [0; 4] {
+        return Err("Missing desktop notification identifier".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_request(request: &[u8], timeout: std::time::Duration) -> Result<Vec<u8>, String> {
     use linux_dbus::{
-        build_hello_message, build_show_folders_message, encode_external_auth, encode_file_uri,
+        build_hello_message, encode_external_auth,
         extract_reply_serial, parse_fixed_header, parse_session_address, DbusUnixTarget,
     };
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr, UnixStream};
-    use std::time::Duration;
-
-    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
-    let uri = encode_file_uri(canonical.as_os_str().as_bytes());
-
     let target = std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .ok()
         .and_then(|v| parse_session_address(&v))
@@ -692,21 +740,22 @@ pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
                 .map(|d| DbusUnixTarget::Path(format!("{}/bus", d.trim_end_matches('/'))))
         })
         .ok_or_else(|| {
-            "Cannot open folder: desktop session D-Bus address is unavailable".to_owned()
+            "desktop session D-Bus address is unavailable".to_owned()
         })?;
 
     let mut stream = match target {
         DbusUnixTarget::Path(p) => UnixStream::connect(&p),
         DbusUnixTarget::Abstract(name) => {
             let addr = SocketAddr::from_abstract_name(name.as_bytes())
-                .map_err(|e| format!("Cannot open folder: invalid abstract bus address: {e}"))?;
+                .map_err(|e| format!("invalid abstract bus address: {e}"))?;
             UnixStream::connect_addr(&addr)
         }
     }
-    .map_err(|e| format!("Cannot open folder: session D-Bus unavailable ({e})"))?;
+    .map_err(|e| format!("session D-Bus unavailable ({e})"))?;
 
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let started = std::time::Instant::now();
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
 
     let uid = std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -727,72 +776,72 @@ pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
     let auth = encode_external_auth(uid);
     stream
         .write_all(&auth)
-        .map_err(|e| format!("Cannot open folder: D-Bus auth send failed ({e})"))?;
+        .map_err(|e| format!("D-Bus auth send failed ({e})"))?;
     let mut reader = BufReader::new(
         stream
             .try_clone()
-            .map_err(|e| format!("Cannot open folder: socket clone failed ({e})"))?,
+            .map_err(|e| format!("socket clone failed ({e})"))?,
     );
     let mut line = String::new();
     reader
         .read_line(&mut line)
-        .map_err(|e| format!("Cannot open folder: D-Bus auth reply failed ({e})"))?;
+        .map_err(|e| format!("D-Bus auth reply failed ({e})"))?;
     if !line.starts_with("OK ") {
         return Err(format!(
-            "Cannot open folder: D-Bus authentication refused ({})",
+            "D-Bus authentication refused ({})",
             line.trim()
         ));
     }
     stream
         .write_all(b"BEGIN\r\n")
-        .map_err(|e| format!("Cannot open folder: D-Bus BEGIN failed ({e})"))?;
+        .map_err(|e| format!("D-Bus BEGIN failed ({e})"))?;
 
-    let read_reply_for = |reader: &mut BufReader<UnixStream>, expected_serial: u32| -> Result<(), String> {
-        for _ in 0..16 {
+    let read_reply_for = |reader: &mut BufReader<UnixStream>, expected_serial: u32| -> Result<Vec<u8>, String> {
+        while started.elapsed() < timeout {
+            reader.get_ref().set_read_timeout(Some(timeout.saturating_sub(started.elapsed()))).map_err(|e| e.to_string())?;
             let mut fixed = [0u8; 16];
             reader
                 .read_exact(&mut fixed)
-                .map_err(|e| format!("Cannot open folder: D-Bus reply header failed ({e})"))?;
+                .map_err(|e| format!("D-Bus reply header failed ({e})"))?;
             let hdr = parse_fixed_header(&fixed)?;
             if hdr.fields_len > 1_048_576 || hdr.body_len > 1_048_576 {
-                return Err("Cannot open folder: oversized D-Bus reply".into());
+                return Err("oversized D-Bus reply".into());
             }
             let padded_fields = (hdr.fields_len + 7) & !7;
             let mut fields = vec![0u8; padded_fields];
             if padded_fields > 0 {
                 reader
                     .read_exact(&mut fields)
-                    .map_err(|e| format!("Cannot open folder: D-Bus header fields failed ({e})"))?;
+                    .map_err(|e| format!("D-Bus header fields failed ({e})"))?;
             }
             let mut body = vec![0u8; hdr.body_len];
             if hdr.body_len > 0 {
                 reader
                     .read_exact(&mut body)
-                    .map_err(|e| format!("Cannot open folder: D-Bus reply body failed ({e})"))?;
+                    .map_err(|e| format!("D-Bus reply body failed ({e})"))?;
             }
             let reply_serial = extract_reply_serial(&fields[..hdr.fields_len], hdr.little_endian);
             if reply_serial != Some(expected_serial) {
                 continue;
             }
             return match hdr.msg_type {
-                2 => Ok(()), // METHOD_RETURN
-                3 => Err("Cannot open folder: desktop FileManager1 service returned an error".into()),
-                other => Err(format!("Cannot open folder: unexpected D-Bus reply type {other}")),
+                2 => Ok(body), // METHOD_RETURN
+                3 => Err("desktop service returned an error".into()),
+                other => Err(format!("unexpected D-Bus reply type {other}")),
             };
         }
-        Err("Cannot open folder: timed out waiting for desktop FileManager1 reply".into())
+        Err("timed out waiting for desktop reply".into())
     };
 
     let hello = build_hello_message(1);
     stream
         .write_all(&hello)
-        .map_err(|e| format!("Cannot open folder: D-Bus Hello failed ({e})"))?;
+        .map_err(|e| format!("D-Bus Hello failed ({e})"))?;
     read_reply_for(&mut reader, 1)?;
 
-    let show = build_show_folders_message(2, &uri);
     stream
-        .write_all(&show)
-        .map_err(|e| format!("Cannot open folder: FileManager1 ShowFolders send failed ({e})"))?;
+        .write_all(request)
+        .map_err(|e| format!("desktop request failed ({e})"))?;
     read_reply_for(&mut reader, 2)
 }
 
@@ -1086,6 +1135,128 @@ pub fn install_shutdown_handler() {
 #[cfg(not(any(unix, windows)))]
 pub fn install_shutdown_handler() {}
 
+/// Extract a NUL-terminated UTF-16 drive prefix (`[drive, ':', 0]`) from a
+/// Windows directory path such as `C:\Windows`.
+#[cfg(any(windows, test))]
+fn windows_drive_prefix_utf16(win_dir: &[u16]) -> Option<[u16; 3]> {
+    if win_dir.len() < 2 || win_dir[1] != u16::from(b':') {
+        return None;
+    }
+    let drive = win_dir[0];
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&drive)
+        || (u16::from(b'a')..=u16::from(b'z')).contains(&drive)
+    {
+        Some([drive, u16::from(b':'), 0])
+    } else {
+        None
+    }
+}
+
+/// Ensure baseline Windows system environment variables (`SystemRoot`,
+/// `WINDIR`, and `SystemDrive`) are populated from the Windows kernel
+/// directory when this process was launched with a stripped environment
+/// (for example `Command::env_clear()`).
+///
+/// Win32 networking (`ws2_32.dll` / Winsock2) expands `%SystemRoot%\system32\...`
+/// from registry protocol-provider paths via `ExpandEnvironmentStringsW`; when
+/// `SystemRoot` is absent, socket creation fails with `WSAEPROVIDERFAILEDINIT`
+/// (10106) and headless `--serve` exits before printing its endpoint banner.
+#[cfg(windows)]
+pub fn ensure_system_env() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetEnvironmentVariableW(
+            lp_name: *const u16,
+            lp_buffer: *mut u16,
+            n_size: u32,
+        ) -> u32;
+        fn SetEnvironmentVariableW(lp_name: *const u16, lp_value: *const u16) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn env_is_set(name_w: &[u16]) -> bool {
+        let mut probe = [0u16; 32];
+        // SAFETY: `name_w` is NUL-terminated UTF-16 and `probe` holds 32 elements.
+        let len = unsafe {
+            GetEnvironmentVariableW(name_w.as_ptr(), probe.as_mut_ptr(), probe.len() as u32)
+        } as usize;
+        if len == 0 {
+            return false;
+        }
+        if len >= probe.len() {
+            return true;
+        }
+        probe[..len]
+            .iter()
+            .any(|&ch| ch != u16::from(b' ') && ch != u16::from(b'\t'))
+    }
+
+    fn query_windows_dir() -> Option<Vec<u16>> {
+        fn query_with(f: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<Vec<u16>> {
+            let mut buf = vec![0u16; 260];
+            // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` elements.
+            let mut len = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if len == 0 {
+                return None;
+            }
+            if len >= buf.len() {
+                buf.resize(len + 1, 0);
+                // SAFETY: `buf` was resized to at least `len + 1` elements.
+                len = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+                if len == 0 || len >= buf.len() {
+                    return None;
+                }
+            }
+            buf.truncate(len);
+            buf.push(0);
+            Some(buf)
+        }
+        query_with(GetSystemWindowsDirectoryW).or_else(|| query_with(GetWindowsDirectoryW))
+    }
+
+    let system_root_key = to_wide("SystemRoot");
+    let windir_key = to_wide("WINDIR");
+    let system_drive_key = to_wide("SystemDrive");
+    let need_system_root = !env_is_set(&system_root_key);
+    let need_windir = !env_is_set(&windir_key);
+    let need_system_drive = !env_is_set(&system_drive_key);
+    if !need_system_root && !need_windir && !need_system_drive {
+        return;
+    }
+    let Some(win_dir_w) = query_windows_dir() else {
+        return;
+    };
+    if need_system_root {
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings.
+        unsafe {
+            let _ = SetEnvironmentVariableW(system_root_key.as_ptr(), win_dir_w.as_ptr());
+        }
+    }
+    if need_windir {
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings.
+        unsafe {
+            let _ = SetEnvironmentVariableW(windir_key.as_ptr(), win_dir_w.as_ptr());
+        }
+    }
+    if need_system_drive {
+        if let Some(drive_w) = windows_drive_prefix_utf16(&win_dir_w) {
+            // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings.
+            unsafe {
+                let _ = SetEnvironmentVariableW(system_drive_key.as_ptr(), drive_w.as_ptr());
+            }
+        }
+    }
+}
+
+/// No-op outside Windows; POSIX socket APIs do not expand `%SystemRoot%`.
+#[cfg(not(windows))]
+pub fn ensure_system_env() {}
+
 /// Return `(total_physical_bytes, available_physical_bytes)` on Windows via GlobalMemoryStatusEx.
 #[cfg(windows)]
 pub fn system_memory_bytes() -> Option<(u64, u64)> {
@@ -1287,6 +1458,35 @@ pub fn terminate_stale_worker_pid(_pid: u32) {}
 
 #[cfg(test)]
 mod dbus_tests {
+    #[test]
+    fn job_notifications_encode_sound_hints_and_aligned_empty_actions() {
+        for (sound, hint) in [(true, "sound-name"), (false, "suppress-sound")] {
+            let msg = notification("Conversion finished", "Title &amp; chapter", sound);
+            let header = parse_fixed_header(&msg[..16].try_into().unwrap()).unwrap();
+            let start = 16 + (header.fields_len + 7) / 8 * 8;
+            let body = &msg[start..];
+            assert_eq!(header.body_len, body.len());
+            assert!(msg.windows(13).any(|w|w==b"susssasa{sv}i"));
+            assert!(body.windows(hint.len()).any(|w| w == hint.as_bytes()));
+            let read = |i| u32::from_le_bytes(body[i..i+4].try_into().unwrap()) as usize;
+            let after_string = |i| (i + 5 + read(i) + 3) & !3;
+            let mut at = after_string(0);
+            assert_eq!(read(at), 0);
+            at += 4;
+            for _ in 0..3 { at = after_string(at); }
+            assert_eq!(read(at), 0);
+            let bytes = read(at + 4);
+            let first = (at + 15) & !7;
+            assert_eq!((first + bytes + 3) & !3, body.len() - 4);
+            assert_eq!(read(first), hint.len());
+            if sound {
+                assert!(body.windows(8).any(|w|w==b"complete"));
+            } else {
+                assert_eq!(read(body.len() - 8), 1);
+            }
+        }
+    }
+
     use super::linux_dbus::*;
 
     #[test]
@@ -1907,5 +2107,46 @@ mod atomic_move_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod system_env_tests {
+    use super::{ensure_system_env, windows_drive_prefix_utf16};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn windows_drive_prefix_extracts_ascii_drive_and_rejects_other_paths() {
+        assert_eq!(
+            windows_drive_prefix_utf16(&wide(r"C:\Windows")),
+            Some([u16::from(b'C'), u16::from(b':'), 0])
+        );
+        assert_eq!(
+            windows_drive_prefix_utf16(&wide(r"d:\WinNT")),
+            Some([u16::from(b'd'), u16::from(b':'), 0])
+        );
+        assert_eq!(windows_drive_prefix_utf16(&wide(r"\\server\share")), None);
+        assert_eq!(windows_drive_prefix_utf16(&wide("/usr/bin")), None);
+        assert_eq!(windows_drive_prefix_utf16(&wide("")), None);
+        assert_eq!(windows_drive_prefix_utf16(&wide("1:\\Windows")), None);
+    }
+
+    #[test]
+    fn ensure_system_env_is_safe_and_idempotent() {
+        ensure_system_env();
+        ensure_system_env();
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
+                let val = std::env::var_os(key).unwrap_or_default();
+                assert!(!val.is_empty(), "{key} must be populated after ensure_system_env");
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("loopback socket binds once system environment is populated");
+            assert_ne!(listener.local_addr().unwrap().port(), 0);
+        }
     }
 }

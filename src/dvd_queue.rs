@@ -864,6 +864,8 @@ pub fn resume_queen(id: &str, title: &str) -> R<String> {
         let _=job.persist();
     }
     crate::reliability::finish(&job);
+    drop(_owner);
+    job.notify_outcome();
     result
 }
 fn resume_from_cache(job:&mut Job,cfg:&Config)->R<String>{
@@ -1069,7 +1071,11 @@ pub fn collect_queen(job: &Path, dest: &Path, title: &str) -> R<String> {
         thread::sleep(Duration::from_secs(3));
     }
     let (tx, _rx) = std::sync::mpsc::channel();
-    j.finish_queen(&tx, &cfg, &job)?;
+    let result = j.finish_queen(&tx, &cfg, &job);
+    use disc_library::job_notifications::{finished, Kind, Event};
+    let event = if result.is_ok() { Event::Success } else { Event::Failure };
+    finished(Kind::Disc, event, &j.title(), Some(&j.id), "collect");
+    result?;
     Ok(j.saved.display().to_string())
 }
 

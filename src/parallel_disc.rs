@@ -1000,4 +1000,153 @@ mod tests {
         assert_eq!(queued, 0);
         assert!(spawned <= 1 && peak_live <= 1 && peak_active <= 1);
     }
+
+    #[test]
+    fn default_scheduler_honours_explicit_workers_above_host_parallelism() {
+        use std::sync::{atomic::AtomicUsize, Barrier};
+
+        let host_cpus = available_workers();
+        let requested = host_cpus.saturating_add(4);
+        let default_batch = queue::default_job_scheduler().register_batch(requested);
+        assert_eq!(
+            default_batch.limit(),
+            requested,
+            "default_job_scheduler must honour explicit worker counts above host CPU parallelism"
+        );
+        drop(default_batch);
+
+        // An unbounded pool with unbatched_limit = 1 must still execute all 4
+        // workers of an explicit batch concurrently (exceeding unbatched_limit)
+        // while enforcing the batch's own limit of 4 on extra queued tasks.
+        let scheduler = JobScheduler::unbounded(1).unwrap();
+        let batch = scheduler.register_batch(4);
+        assert_eq!(batch.limit(), 4);
+
+        let barrier = Arc::new(Barrier::new(4));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak_running = Arc::new(AtomicUsize::new(0));
+        let (done_tx, done_rx) = mpsc::channel();
+
+        for idx in 0..6usize {
+            let stop = Arc::new(AtomicBool::new(false));
+            let barrier = (idx < 4).then(|| Arc::clone(&barrier));
+            let running = Arc::clone(&running);
+            let peak_running = Arc::clone(&peak_running);
+            let done_tx = done_tx.clone();
+            scheduler
+                .submit_task(
+                    Some(batch.id()),
+                    stop,
+                    move |_permit| {
+                        let cur = running.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_running.fetch_max(cur, Ordering::SeqCst);
+                        if let Some(gate) = barrier {
+                            gate.wait();
+                        } else {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        running.fetch_sub(1, Ordering::SeqCst);
+                        let _ = done_tx.send(idx);
+                    },
+                    || {},
+                    |err| panic!("unexpected worker spawn failure: {err}"),
+                )
+                .unwrap();
+        }
+        drop(done_tx);
+
+        let mut finished = Vec::new();
+        while let Ok(idx) = done_rx.recv_timeout(Duration::from_secs(5)) {
+            finished.push(idx);
+        }
+        assert_eq!(finished.len(), 6);
+        assert_eq!(
+            peak_running.load(Ordering::SeqCst),
+            4,
+            "all 4 requested batch workers must run concurrently without exceeding batch limit"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while scheduler.stats().0 != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (live, _spawned, _peak_live, peak_active, queued) = scheduler.stats();
+        assert_eq!(live, 0);
+        assert_eq!(queued, 0);
+        assert_eq!(peak_active, 4);
+    }
+
+    #[test]
+    fn worker_policy_honours_explicit_workers_above_host_cpus_and_yolo_default() {
+        let _lock = test_env_lock();
+        let _budget_lock = crate::memory_budget::shared_budget_test_lock();
+        let data = TestDataDir::new("parallel-disc-policy-uncapped");
+        let saved_budget = crate::memory_budget::shared_config();
+        struct RestoreBudget(crate::memory_budget::BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(saved_budget);
+
+        let host_cpus = available_workers();
+        let above_host = host_cpus.saturating_add(4);
+
+        let (workers, _yolo) = worker_policy(&json!({"workers": above_host})).unwrap();
+        assert_eq!(
+            workers, above_host,
+            "explicit workers above host CPU count must not be clamped"
+        );
+
+        let mut settings_cfg = crate::memory_budget::BudgetConfig::default();
+        settings_cfg.mode = crate::memory_budget::ResourceMode::Yolo;
+        crate::memory_budget::apply_shared_config(settings_cfg);
+
+        let (yolo_default, yolo_flag) = worker_policy(&json!({})).unwrap();
+        assert!(yolo_flag);
+        assert_eq!(
+            yolo_default, host_cpus,
+            "YOLO without an explicit worker count uses all available host CPU workers"
+        );
+
+        let (yolo_explicit, yolo_flag) = worker_policy(&json!({"workers": above_host})).unwrap();
+        assert!(yolo_flag);
+        assert_eq!(yolo_explicit, above_host);
+
+        // A configured disc.parallel_workers value above host CPU count is also honoured.
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set_user(
+            "disc.parallel_workers",
+            crate::settings_registry::SettingValue::Int(above_host as i128),
+        )
+        .unwrap();
+        fs::write(data.path.join("studio.json"), reg.to_json_string()).unwrap();
+        let (configured, _) = worker_policy(&json!({})).unwrap();
+        assert_eq!(configured, above_host);
+    }
+
+    #[test]
+    fn operations_widget_declares_parallel_disc_intake_and_merged_controls() {
+        let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let doc: Value = serde_json::from_str(raw).expect("operations widget must parse as JSON");
+        let declared = doc["content_digest"]
+            .as_str()
+            .expect("operations widget must declare content_digest");
+        let mut canonical = doc.clone();
+        canonical.as_object_mut().unwrap().remove("content_digest");
+        let canonical_json = serde_json::to_string(&canonical).unwrap();
+        let computed = format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()));
+        assert_eq!(declared, computed, "operations widget content_digest must match");
+
+        let intake = &doc["controls"]["parallel_disc_intake"];
+        assert_eq!(intake["label"], json!("Parallel disc intake"));
+        let fields = intake["fields"].as_array().expect("parallel_disc_intake fields");
+        assert!(fields.iter().any(|f| f == "workers:uint"));
+        assert!(fields.iter().any(|f| f == "all_drives:bool"));
+        assert!(fields.iter().any(|f| f.as_str().is_some_and(|s| s.starts_with("drives:list:"))));
+
+        let intro = &doc["controls"]["intro_credits_markers"];
+        assert_eq!(intro["label"], json!("Intro/credits markers"));
+    }
 }

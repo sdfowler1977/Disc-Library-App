@@ -290,7 +290,9 @@ pub fn cli(a: &[String]) -> R<String> {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
-            | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
+            | "source_switch" | "audio_gain" | "audio_mute" | "audio_solo"
+            | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset" | "audio_source_mix"
+            | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
             | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
             | "scene_collections" | "settings_get" | "settings_set"
@@ -986,7 +988,9 @@ pub fn cli(a: &[String]) -> R<String> {
      }
      if let Some(i)=a.iter().position(|s|s=="--backend"){request.picture=pipeline::PictureRoute::Backend(arg(i+1)?.to_owned());}
      if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(explicit_weights(arg(i+1)?)?);}
-     let report=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note))?;
+     let outcome=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note));
+     disc_library::job_notifications::conversion(&source,&outcome);
+     let report=outcome?;
      Ok(serde_json::json!({
          "output":output.display().to_string(),
          "profile":report.plan.profile.id(),

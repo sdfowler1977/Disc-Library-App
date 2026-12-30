@@ -85,6 +85,7 @@ struct QueuedTask {
 
 struct SchedulerState {
     active: usize,
+    unbatched_active: usize,
     live_threads: usize,
     spawned_threads: usize,
     peak_live_threads: usize,
@@ -105,7 +106,22 @@ impl SchedulerState {
         }
     }
 
-    fn increment_batch(&mut self, batch_id: Option<u64>) {
+    fn total_batch_limit(&self) -> usize {
+        self.batches
+            .values()
+            .fold(0usize, |acc, batch| acc.saturating_add(batch.limit))
+    }
+
+    fn has_queued_for_batch(&self, id: u64) -> bool {
+        self.queue.iter().any(|task| task.batch_id == Some(id))
+    }
+
+    fn increment_active(&mut self, batch_id: Option<u64>) {
+        self.active += 1;
+        if batch_id.is_none() {
+            self.unbatched_active += 1;
+        }
+        self.peak_active = self.peak_active.max(self.active);
         if let Some(id) = batch_id {
             if let Some(batch) = self.batches.get_mut(&id) {
                 batch.active += 1;
@@ -113,17 +129,36 @@ impl SchedulerState {
         }
     }
 
-    fn decrement_batch(&mut self, batch_id: Option<u64>) {
+    fn decrement_active(&mut self, batch_id: Option<u64>) {
+        self.active = self.active.saturating_sub(1);
+        if batch_id.is_none() {
+            self.unbatched_active = self.unbatched_active.saturating_sub(1);
+        }
         if let Some(id) = batch_id {
+            let queued = self.has_queued_for_batch(id);
             let remove = if let Some(batch) = self.batches.get_mut(&id) {
                 batch.active = batch.active.saturating_sub(1);
-                batch.released && batch.active == 0
+                batch.released && batch.active == 0 && !queued
             } else {
                 false
             };
             if remove {
                 self.batches.remove(&id);
             }
+        }
+    }
+
+    fn cleanup_released_batches(&mut self) {
+        let removable: Vec<u64> = self
+            .batches
+            .iter()
+            .filter_map(|(&id, batch)| {
+                (batch.released && batch.active == 0 && !self.has_queued_for_batch(id))
+                    .then_some(id)
+            })
+            .collect();
+        for id in removable {
+            self.batches.remove(&id);
         }
     }
 
@@ -138,14 +173,24 @@ impl SchedulerState {
                 idx += 1;
             }
         }
+        if !stopped.is_empty() {
+            self.cleanup_released_batches();
+        }
         stopped
     }
 }
 
-/// A bounded worker pool for independent disc jobs. A zero limit is never
-/// constructed, and no worker thread is ever spawned before acquiring a permit.
+/// A worker pool for independent disc jobs.
+///
+/// Pools created with `JobScheduler::new(limit)` enforce a fixed pool bound
+/// across all permits and worker threads. The default pool created with
+/// `JobScheduler::unbounded(unbatched_limit)` bounds unbatched default work
+/// while honouring every explicit batch's requested worker count without
+/// clamping it to host CPU parallelism. No worker thread is ever spawned
+/// before acquiring a permit.
 pub(crate) struct JobScheduler {
-    limit: usize,
+    limit: Option<usize>,
+    unbatched_limit: usize,
     state: Mutex<SchedulerState>,
     available: Condvar,
 }
@@ -174,9 +219,10 @@ impl Drop for BatchHandle {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let queued = state.has_queued_for_batch(self.id);
         let remove = if let Some(batch) = state.batches.get_mut(&self.id) {
             batch.released = true;
-            batch.active == 0
+            batch.active == 0 && !queued
         } else {
             false
         };
@@ -209,14 +255,16 @@ impl Drop for WorkerThreadGuard {
 }
 
 impl JobScheduler {
-    pub(crate) fn new(limit: usize) -> R<Arc<Self>> {
-        if limit == 0 {
+    fn with_limits(limit: Option<usize>, unbatched_limit: usize) -> R<Arc<Self>> {
+        if limit == Some(0) || unbatched_limit == 0 {
             return Err("Disc worker count must be positive".into());
         }
         Ok(Arc::new(Self {
             limit,
+            unbatched_limit,
             state: Mutex::new(SchedulerState {
                 active: 0,
+                unbatched_active: 0,
                 live_threads: 0,
                 spawned_threads: 0,
                 peak_live_threads: 0,
@@ -229,13 +277,52 @@ impl JobScheduler {
         }))
     }
 
+    pub(crate) fn new(limit: usize) -> R<Arc<Self>> {
+        Self::with_limits(Some(limit), limit)
+    }
+
+    pub(crate) fn unbounded(unbatched_limit: usize) -> R<Arc<Self>> {
+        Self::with_limits(None, unbatched_limit)
+    }
+
     #[allow(dead_code)]
-    pub(crate) fn limit(&self) -> usize {
+    pub(crate) fn limit(&self) -> Option<usize> {
         self.limit
     }
 
+    fn can_activate(&self, state: &SchedulerState, batch_id: Option<u64>) -> bool {
+        if !state.batch_allows(batch_id) {
+            return false;
+        }
+        match self.limit {
+            Some(limit) => state.active < limit,
+            None => match batch_id {
+                Some(_) => true,
+                None => state.unbatched_active < self.unbatched_limit,
+            },
+        }
+    }
+
+    fn can_spawn_thread(&self, state: &SchedulerState, batch_id: Option<u64>) -> bool {
+        if !self.can_activate(state, batch_id) {
+            return false;
+        }
+        match self.limit {
+            Some(limit) => state.live_threads < limit,
+            None => {
+                let cap = self
+                    .unbatched_limit
+                    .saturating_add(state.total_batch_limit());
+                state.live_threads < cap
+            }
+        }
+    }
+
     pub(crate) fn register_batch(self: &Arc<Self>, requested: usize) -> BatchHandle {
-        let effective = requested.max(1).min(self.limit);
+        let effective = match self.limit {
+            Some(limit) => requested.max(1).min(limit),
+            None => requested.max(1),
+        };
         let mut state = self
             .state
             .lock()
@@ -284,10 +371,8 @@ impl JobScheduler {
             if stop.load(Ordering::Acquire) {
                 return None;
             }
-            if state.active < self.limit && state.batch_allows(batch_id) {
-                state.active += 1;
-                state.peak_active = state.peak_active.max(state.active);
-                state.increment_batch(batch_id);
+            if self.can_activate(&state, batch_id) {
+                state.increment_active(batch_id);
                 return Some(JobPermit {
                     scheduler: Arc::clone(self),
                     batch_id,
@@ -324,19 +409,13 @@ impl JobScheduler {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let stopped = state.drain_stopped();
-            let found = if state.active < self.limit {
-                state
-                    .queue
-                    .iter()
-                    .position(|task| state.batch_allows(task.batch_id))
-            } else {
-                None
-            };
+            let found = state
+                .queue
+                .iter()
+                .position(|task| self.can_activate(&state, task.batch_id));
             let next = found.map(|idx| {
                 let task = state.queue.remove(idx).expect("runnable queued task");
-                state.active += 1;
-                state.peak_active = state.peak_active.max(state.active);
-                state.increment_batch(task.batch_id);
+                state.increment_active(task.batch_id);
                 let permit = JobPermit {
                     scheduler: Arc::clone(self),
                     batch_id: task.batch_id,
@@ -391,19 +470,13 @@ impl JobScheduler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let stopped = state.drain_stopped();
-                let found = if state.active < self.limit && state.live_threads < self.limit {
-                    state
-                        .queue
-                        .iter()
-                        .position(|task| state.batch_allows(task.batch_id))
-                } else {
-                    None
-                };
+                let found = state
+                    .queue
+                    .iter()
+                    .position(|task| self.can_spawn_thread(&state, task.batch_id));
                 let candidate = found.map(|idx| {
                     let task = state.queue.remove(idx).expect("runnable queued task");
-                    state.active += 1;
-                    state.peak_active = state.peak_active.max(state.active);
-                    state.increment_batch(task.batch_id);
+                    state.increment_active(task.batch_id);
                     state.live_threads += 1;
                     state.spawned_threads += 1;
                     state.peak_live_threads = state.peak_live_threads.max(state.live_threads);
@@ -456,13 +529,8 @@ impl JobScheduler {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if state.active < self.limit
-                && state.live_threads < self.limit
-                && state.batch_allows(batch_id)
-            {
-                state.active += 1;
-                state.peak_active = state.peak_active.max(state.active);
-                state.increment_batch(batch_id);
+            if self.can_spawn_thread(&state, batch_id) {
+                state.increment_active(batch_id);
                 state.live_threads += 1;
                 state.spawned_threads += 1;
                 state.peak_live_threads = state.peak_live_threads.max(state.live_threads);
@@ -523,8 +591,7 @@ impl Drop for JobPermit {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.active = state.active.saturating_sub(1);
-            state.decrement_batch(self.batch_id);
+            state.decrement_active(self.batch_id);
             self.scheduler.available.notify_all();
         }
         if !self.from_worker {
@@ -540,7 +607,7 @@ pub(crate) fn default_job_scheduler() -> Arc<JobScheduler> {
             .map(usize::from)
             .unwrap_or(1)
             .max(1);
-        JobScheduler::new(workers).expect("the detected worker count is positive")
+        JobScheduler::unbounded(workers).expect("the detected worker count is positive")
     }))
 }
 
@@ -1170,6 +1237,22 @@ impl Job {
         }
         let _ = tx.send(self.clone());
     }
+    fn notify_outcome(&self) {
+        use disc_library::job_notifications::{finished, Event, Kind};
+        // A review, cancellation, duplicate or bonus disc is not a failed
+        // conversion. The parent owns the single result for multi-title jobs.
+        let event = match self.phase.as_str() {
+            "Saved" | "Archived" => Event::Success,
+            "Attention" | "Needs file" | "Needs selection" => Event::Failure,
+            _ => return,
+        };
+        let kind = if self.drive.is_some() || self.source.is_dir() {
+            Kind::Disc
+        } else {
+            Kind::Conversion
+        };
+        finished(kind, event, &self.title(), Some(&self.id), &self.phase);
+    }
     pub fn spawn(mut self, tx: Sender<Job>, cfg: Config, approve: bool) {
         let mut fallback = self.clone();
         if let Err(error) =
@@ -1245,6 +1328,8 @@ impl Job {
                         &format!("Cannot write local job history. {e}"),
                     );
                     crate::reliability::finish(&job);
+                    drop(_owner);
+                    job.notify_outcome();
                     return;
                 }
                 let outcome = job.run(&tx, &cfg, approve, &run_scheduler, permit);
@@ -1281,6 +1366,8 @@ impl Job {
                 if job.drive.is_some() {
                     crate::reliability::finish(&job);
                 }
+                drop(_owner);
+                job.notify_outcome();
             },
             move || {
                 stopped_job.event(
@@ -1704,8 +1791,11 @@ impl Job {
                         | crate::media_pipeline::source::SourceKind::Mpeg2Elementary
                 )
             );
-            let in_process =
-                guided || cfg!(not(windows)) || cfg.quality.cleanup() || in_process_source;
+            let multi_track_in_process = !cfg.remote && in_process_preserves_multitrack(&input);
+            let in_process = guided
+                || cfg!(not(windows))
+                || in_process_source
+                || (!cfg.remote && (cfg.quality.cleanup() || multi_track_in_process));
             for attempt in plan.attempts() {
                 let hw = attempt.hardware;
                 let label = if in_process {
@@ -1730,7 +1820,7 @@ impl Job {
                         &input, &local, &info, effective_height, cfg.quality, cfg.detail,
                         None, &mut notify, crate::guided::encode_dvd,
                     )
-                } else if !cfg.remote && cfg.quality.cleanup() {
+                } else if !cfg.remote && (cfg.quality.cleanup() || multi_track_in_process) {
                     crate::quality::encode(
                         &input,
                         &local,
@@ -2852,6 +2942,34 @@ fn yolo_mode_lifts_default_parallel_encode_slots_to_host_cores() {
 /// stored pixel dimension below the source (or keep both identical), return `0`
 /// so the pipeline keeps the source's native dimensions untouched (preserving
 /// 1080p, 2K DCI 2048×1080, 1440p, 4K UHD/DCI, and 8K at full resolution).
+/// True when the source carries multiple audio tracks that the in-process
+/// pure-Rust encoder can preserve intact, whereas the single-stream platform
+/// encoder on Windows would drop additional audio tracks.
+pub(crate) fn in_process_preserves_multitrack(path: &Path) -> bool {
+    match crate::media_pipeline::source::detect(path) {
+        Ok(crate::media_pipeline::source::SourceKind::Mp4) => {
+            crate::media_pipeline::mp4::read_tracks(path).is_ok_and(|tracks| {
+                let video_ok = tracks.iter().any(|t| {
+                    t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01")
+                });
+                let audio_tracks: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+                let audio_ok = audio_tracks.iter().all(|t| {
+                    t.is_ac3
+                        || t.codec == "mp4a"
+                        || matches!(t.codec.as_str(), ".mp2" | ".mp3")
+                });
+                video_ok && audio_tracks.len() > 1 && audio_ok
+            })
+        }
+        Ok(crate::media_pipeline::source::SourceKind::Matroska) => {
+            crate::media_pipeline::profile::profile(path).is_ok_and(|prof| {
+                prof.audio_tracks > 1 && matches!(prof.video.as_str(), "h264" | "mpeg2video")
+            })
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn effective_target_height(info: &media::Info, requested_height: u32) -> u32 {
     if requested_height == 0 {
         return 0;
