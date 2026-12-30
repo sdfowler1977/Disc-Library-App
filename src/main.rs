@@ -45,6 +45,7 @@ mod loudness_normalizer;
 mod audio_reverb;
 mod surround_upmix;
 mod clip_color_match;
+mod faded_color_media;
 mod command;
 mod conversion_resources;
 pub use disc_library::content_match;

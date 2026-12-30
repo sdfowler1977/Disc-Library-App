@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:af6b1e1c055ae1abf477e2e3c1a808be56dd08f742e29a6f32b974ebd14fb614",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -2933,6 +2933,34 @@
         "start_utc:text",
         "now_utc:text",
         "recurrence:choice:once|daily|weekly|weekdays|weekends"
+      ]
+    },
+    "faded_color_restoration": {
+      "label": "Faded color restoration",
+      "actions": [
+        "analyze",
+        "restore"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "strength:float",
+        "black_percentile:float",
+        "white_percentile:float",
+        "temporal_smoothing:float",
+        "lighting_protection:float",
+        "workers:uint",
+        "balance_strength:float",
+        "contrast_strength:float",
+        "color_strength:float",
+        "neutral_radius:float",
+        "target_black:float",
+        "target_white:float",
+        "target_chroma:float",
+        "cut_threshold:float",
+        "drift_tracking:float",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
       ]
     },
     "clip_color_match": {

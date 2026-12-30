@@ -1,0 +1,792 @@
+//! Media boundary for shot-based color restoration. ISO movies keep their
+//! original presentation clock, edits and audio samples. Other sources use
+//! their measured timeline and the product's PCM or packet-preserving muxer.
+use crate::engine_cli::scope_movie::{render_intra, IntraFormat};
+use crate::footage::{self, PrecisionFrame, PrecisionVideoReader};
+use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
+use crate::media_pipeline::{
+    active_topology,
+    compute::ComputeTopology,
+    h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+    mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Writer, PcmDepth},
+};
+use crate::memory_budget::{effective_config, BudgetLease};
+use crate::tape_media::{self, LoadedMedia, MediaFieldOrder};
+use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+use disc_library::faded_color_restoration::{Analysis, Plan, Settings};
+use serde_json::{json, Map, Value};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type R<T> = Result<T, String>;
+
+pub const OPERATION: &str = "faded_color_restoration";
+
+fn tuning(input: &Map<String, Value>) -> R<(Settings, u32)> {
+    let mut config = Settings::default();
+    let mut bitrate = 0;
+    for (name, value) in input {
+        let number = || {
+            value
+                .as_f64()
+                .ok_or_else(|| format!("{name} needs a number"))
+        };
+        let unsigned = || {
+            value
+                .as_u64()
+                .ok_or_else(|| format!("{name} needs an unsigned integer"))
+        };
+        match name.as_str() {
+            "strength" => config.strength = number()?,
+            "balance_strength" => config.balance_strength = number()?,
+            "contrast_strength" => config.contrast_strength = number()?,
+            "color_strength" => config.color_strength = number()?,
+            "black_percentile" => config.black_percentile = number()?,
+            "white_percentile" => config.white_percentile = number()?,
+            "target_black" => config.target_black = number()?,
+            "target_white" => config.target_white = number()?,
+            "target_chroma" => config.target_chroma = number()?,
+            "neutral_radius" => config.neutral_radius = number()?,
+            "lighting_protection" => config.lighting_protection = number()?,
+            "cut_threshold" => config.cut_threshold = number()?,
+            "temporal_smoothing" => config.temporal_smoothing = number()?,
+            "drift_tracking" => config.drift_tracking = number()?,
+            "workers" => {
+                config.workers =
+                    usize::try_from(unsigned()?).map_err(|_| "Worker count overflows")?
+            }
+            "bitrate_kbps" => {
+                bitrate = u32::try_from(unsigned()?).map_err(|_| "Video bitrate overflows")?
+            }
+            _ => return Err(format!("{name} is not a color restoration setting")),
+        }
+    }
+    config.validate()?;
+    Ok((config, bitrate))
+}
+
+pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
+    tuning(values).map(|_| ())
+}
+
+fn check_cancel(cancel: &dyn Fn() -> bool) -> R<()> {
+    if cancel() {
+        Err("Color restoration cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+enum Decoder {
+    Movie(PrecisionVideoReader),
+    Tape(LoadedMedia),
+}
+
+struct Source {
+    decoder: Decoder,
+    count: usize,
+    rate: (u32, u32),
+    audio: usize,
+    format: &'static str,
+    _memory: BudgetLease,
+}
+
+impl Source {
+    fn open(path: &Path, settings: Settings, topology: &ComputeTopology) -> R<Self> {
+        let mut file =
+            File::open(path).map_err(|e| format!("Cannot open source {}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err("Source must be a nonempty media file".into());
+        }
+        let mut head = [0; 320];
+        let n = file.read(&mut head).map_err(|e| e.to_string())?;
+        let is_tape = head[..n].starts_with(&tape_media::TAPE_CONTAINER_MAGIC)
+            || tape_media::is_iec_dv_frame(&head[..n]);
+        let format = crate::engine_cli::scope_container(path)?;
+        let yolo = effective_config().mode.is_yolo();
+        let mut memory = BudgetLease::empty();
+        let (decoder, count, rate, audio, width, height, depth, retained) = if is_tape {
+            memory.resize(OPERATION, meta.len().saturating_mul(8), yolo)?;
+            let tape = tape_media::load_media(
+                path.to_str().ok_or("Invalid tape path")?,
+                None,
+                MediaFieldOrder::Unknown,
+            )?;
+            let info = (
+                tape.frames.len(),
+                tape.fps,
+                tape.audio_tracks.len(),
+                tape.width,
+                tape.height,
+            );
+            (
+                Decoder::Tape(tape),
+                info.0,
+                info.1,
+                info.2,
+                info.3,
+                info.4,
+                8,
+                memory.reserved_bytes(),
+            )
+        } else {
+            let probe = footage::probe_precision_header(path)?;
+            let pixels = (probe.width as u64).saturating_mul(probe.height as u64);
+            let estimate = if probe.supports_streaming {
+                0
+            } else {
+                pixels
+                    .saturating_mul(probe.frame_count as u64)
+                    .saturating_mul(16)
+                    .saturating_add(meta.len().saturating_mul(3))
+                    .saturating_add(probe.estimated_audio_bytes)
+            };
+            memory.resize(
+                OPERATION,
+                estimate.saturating_add(pixels.saturating_mul(64)),
+                yolo,
+            )?;
+            let reader = PrecisionVideoReader::open(path, 2)?;
+            let header = reader.header();
+            let info = (
+                header.frame_count,
+                header.fps,
+                header.audio_tracks,
+                header.width,
+                header.height,
+                if header.is_native_yuv {
+                    header.bit_depth
+                } else {
+                    16
+                },
+            );
+            let retained = estimate
+                .max(reader.cache_resident_bytes())
+                .saturating_add(reader.decode_group_bytes()?);
+            (
+                Decoder::Movie(reader),
+                info.0,
+                info.1,
+                info.2,
+                info.3,
+                info.4,
+                info.5,
+                retained,
+            )
+        };
+        if count == 0 || rate.0 == 0 || rate.1 == 0 {
+            return Err("Source needs timed video pictures".into());
+        }
+        let pixels = width.checked_mul(height).ok_or("Picture size overflow")?;
+        // Both frame passes stream. Reserve decoder surfaces, simultaneous
+        // source, chunks and assembled planes, encoder scratch and the plan.
+        let peak = retained
+            .saturating_add((pixels as u64).saturating_mul(128))
+            .saturating_add((count as u64).saturating_mul(512))
+            .saturating_add(settings.histogram_bytes(topology, depth, pixels));
+        memory.resize(OPERATION, peak, yolo)?;
+        Ok(Self {
+            decoder,
+            count,
+            rate,
+            audio,
+            format,
+            _memory: memory,
+        })
+    }
+
+    fn time(&self, i: usize) -> f64 {
+        if let Decoder::Movie(reader) = &self.decoder {
+            if let Some(times) = reader.header().presentation_ns() {
+                if let Some(t) = times.get(i) {
+                    return *t as f64 * 1e-9;
+                }
+            }
+        }
+        i as f64 * f64::from(self.rate.1) / f64::from(self.rate.0)
+    }
+
+    fn frame(&mut self, i: usize) -> R<YuvPicture> {
+        match &mut self.decoder {
+            Decoder::Movie(reader) => match reader.load_frame(i)? {
+                PrecisionFrame::Yuv(pic) => Ok(pic),
+                PrecisionFrame::Rgb16(pic) => {
+                    let header = reader.header();
+                    Ok(YuvPicture::from_picture(
+                        &pic,
+                        16,
+                        ChromaSubsampling::Yuv444,
+                        header.color,
+                    ))
+                }
+            },
+            Decoder::Tape(tape) => {
+                let frame = &tape.frames[i];
+                YuvPicture::from_yuv420p8(
+                    frame.width,
+                    frame.height,
+                    ColorMetadata::bt601(),
+                    &frame.luma,
+                    &frame.cb,
+                    &frame.cr,
+                )
+                .map_err(|e| e.to_string())
+            }
+        }
+    }
+
+    fn analyze(
+        &mut self,
+        settings: Settings,
+        topology: &ComputeTopology,
+        cancel: &dyn Fn() -> bool,
+    ) -> R<Plan> {
+        let first = self.frame(0)?;
+        let mut analysis = Analysis::new(settings, &first)?;
+        analysis.push(&first, self.time(0), topology)?;
+        drop(first);
+        for i in 1..self.count {
+            check_cancel(cancel)?;
+            analysis.push(&self.frame(i)?, self.time(i), topology)?;
+        }
+        check_cancel(cancel)?;
+        analysis.finish()
+    }
+}
+
+enum Encoder {
+    Avc(Box<RealH264Encoder>),
+    Hevc(Box<HevcPrecisionIntraEncoder>, u8),
+    Rgba,
+    Planar,
+}
+
+impl Encoder {
+    fn new(first: &YuvPicture, source: &Source, mov: bool, bitrate: u32) -> R<(Self, IntraFormat)> {
+        let w = first.width() as usize;
+        let h = first.height() as usize;
+        let color = first.color();
+        let fps = source.rate;
+        let rgb_depth = match &source.decoder {
+            Decoder::Movie(reader) if !reader.header().is_native_yuv => {
+                Some(reader.header().bit_depth)
+            }
+            _ => None,
+        };
+        let depth = rgb_depth.map_or(first.bit_depth(), |d| if d <= 12 { 12 } else { 16 });
+        let mut format = IntraFormat {
+            dimensions: (first.width(), first.height(), 24),
+            codec: *b"avc1",
+            config: None,
+            color: Some(color),
+        };
+        let mode = if bitrate == 0 {
+            RateControlMode::Lossless
+        } else {
+            RateControlMode::Vbr
+        };
+        let encoder = if first.alpha().is_some() || depth == 16 {
+            if !mov || bitrate != 0 {
+                return Err("Use lossless MOV (bitrate_kbps 0) for 16-bit video or alpha".into());
+            }
+            if first.alpha().is_some() || rgb_depth.is_some() {
+                format.codec = *b"b64a";
+                format.dimensions.2 = 32;
+                Self::Rgba
+            } else {
+                format.codec = footage::yuv16_fourcc(first.chroma());
+                Self::Planar
+            }
+        } else if depth == 8
+            && first.chroma() == ChromaSubsampling::Yuv420
+            && w % 2 == 0
+            && h % 2 == 0
+            && w >= 16
+            && h >= 16
+        {
+            let mut cfg = H264EncoderConfig::new_rational(w, h, fps.0, fps.1, bitrate);
+            cfg.rate_control = mode;
+            cfg.color_primaries = u8::try_from(color.primaries).ok();
+            cfg.transfer_characteristics = u8::try_from(color.transfer_characteristics).ok();
+            cfg.matrix_coefficients = u8::try_from(color.matrix_coefficients).ok();
+            cfg.full_range = color.full_range;
+            let encoder = RealH264Encoder::with_config(cfg);
+            format.config = Some((*b"avcC", encoder.avcc_record()));
+            Self::Avc(Box::new(encoder))
+        } else {
+            let encoder = HevcPrecisionIntraEncoder::with_rate_control(
+                w,
+                h,
+                fps,
+                depth,
+                first.chroma(),
+                color,
+                bitrate,
+                None,
+                mode,
+            )?;
+            format.codec = *b"hvc1";
+            format.config = Some((*b"hvcC", encoder.hvcc()));
+            Self::Hevc(Box::new(encoder), depth)
+        };
+        Ok((encoder, format))
+    }
+
+    fn encode(&mut self, frame: &YuvPicture, time: f64, topology: &ComputeTopology) -> R<Vec<u8>> {
+        match self {
+            Self::Avc(encoder) => {
+                let (y, u, v) = frame.to_yuv420p8();
+                let (sample, _) = encoder.encode_yuv420p_checked(
+                    topology,
+                    &y,
+                    &u,
+                    &v,
+                    (time * 1e6).round() as u64,
+                    true,
+                )?;
+                if !sample.keyframe {
+                    return Err("Expected an independently decodable video frame".into());
+                }
+                Ok(sample.avcc_sample)
+            }
+            Self::Hevc(encoder, depth) => {
+                let converted;
+                let pic = if frame.bit_depth() != *depth {
+                    converted = frame.convert(*depth, frame.chroma());
+                    &converted
+                } else {
+                    frame
+                };
+                Ok(encoder.encode_idr_hvcc_rc(pic)?.0)
+            }
+            Self::Rgba => Ok(footage::pack_b64a(&frame.to_picture16())),
+            Self::Planar => Ok(footage::pack_yuv16(frame)?.1),
+        }
+    }
+}
+
+fn write_audio(
+    source: &mut Source,
+    path: &Path,
+    writer: &mut Mp4Writer,
+    cancel: &dyn Fn() -> bool,
+) -> R<()> {
+    let yolo = effective_config().mode.is_yolo();
+    if source.format == "mkv" && source.audio > 0 {
+        if let Decoder::Movie(reader) = &source.decoder {
+            let total = reader
+                .header()
+                .audio_track_compressed_bytes
+                .iter()
+                .fold(0u64, |sum, value| sum.saturating_add(*value));
+            let _memory = BudgetLease::reserve(OPERATION, total.saturating_mul(3), yolo)?;
+            if let Some(tracks) = crate::legacy_footage::matroska_compressed_audio(path)? {
+                if tracks.len() != source.audio {
+                    return Err("Missing Matroska soundtrack".into());
+                }
+                let delay = tracks.iter().map(|t| t.video_delay_ms).max().unwrap_or(0);
+                writer.set_video_delay_ms(delay)?;
+                for track in tracks {
+                    let id = writer.add_audio(track.spec);
+                    writer.set_audio_lead_ms(id, delay - track.video_delay_ms);
+                    writer.set_audio_media_start(id, track.media_start)?;
+                    if track.samples.len() != track.durations.len() {
+                        return Err("Invalid audio timing".into());
+                    }
+                    for (sample, duration) in track.samples.iter().zip(track.durations) {
+                        check_cancel(cancel)?;
+                        writer.write_audio_sample_with_duration(id, sample, duration)?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+    for i in 0..source.audio {
+        check_cancel(cancel)?;
+        let _audio_memory;
+        let sound = match &mut source.decoder {
+            Decoder::Movie(reader) => {
+                let size = *reader
+                    .header()
+                    .audio_track_decode_peak_bytes
+                    .get(i)
+                    .ok_or("Missing audio track geometry")?;
+                _audio_memory = BudgetLease::reserve(OPERATION, size, yolo)?;
+                reader.read_audio_track(i, None)?.0
+            }
+            Decoder::Tape(tape) => {
+                let pcm = tape_media::decode_preserved_track_to_pcm(&tape.audio_tracks[i])?
+                    .ok_or("Empty tape soundtrack")?;
+                let mut sound = crate::audio_mastering::Soundtrack::new(
+                    pcm.sample_rate,
+                    pcm.channels,
+                    pcm.samples,
+                );
+                sound.language = pcm.language;
+                sound
+            }
+        };
+        let depth = if sound.source_f64_samples.is_some() {
+            PcmDepth::Float64
+        } else if sound.source_pcm_float {
+            PcmDepth::Float32
+        } else {
+            sound
+                .source_pcm_bits
+                .map(PcmDepth::from)
+                .unwrap_or(PcmDepth::Float32)
+        };
+        if sound.channels == 0
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("Invalid audio track".into());
+        }
+        let id = writer.add_audio(AudioTrackSpec::pcm(
+            "",
+            sound.language,
+            sound.sample_rate,
+            u16::try_from(sound.channels).map_err(|_| "Too many audio channels")?,
+            depth,
+        ));
+        if let Some(samples) = &sound.source_f64_samples {
+            writer.write_pcm_samples_f64(id, samples)?;
+        } else {
+            writer.write_pcm_samples(id, &sound.samples)?;
+        }
+    }
+    Ok(())
+}
+
+fn timeline(writer: &mut Mp4Writer, source: &Source) -> R<()> {
+    if let Decoder::Movie(reader) = &source.decoder {
+        if let Some(times) = reader.header().presentation_ns() {
+            if times.len() != source.count + 1 {
+                return Err("Video timeline length mismatch".into());
+            }
+            let mut unit = 1_000_000_000u64;
+            for pair in times.windows(2) {
+                let mut delta = pair[1]
+                    .checked_sub(pair[0])
+                    .filter(|v| *v > 0)
+                    .ok_or("Invalid video duration")?;
+                while delta != 0 {
+                    (unit, delta) = (delta, unit % delta);
+                }
+            }
+            let durations = times
+                .windows(2)
+                .map(|p| {
+                    u32::try_from((p[1] - p[0]) / unit)
+                        .map_err(|_| "Picture duration exceeds the movie clock".to_owned())
+                })
+                .collect::<R<Vec<_>>>()?;
+            writer.set_picture_rate((1_000_000_000 / unit) as u32, durations[0])?;
+            return writer.set_video_durations(&durations);
+        }
+    }
+    writer.set_picture_rate(source.rate.0, source.rate.1)
+}
+
+struct Stage(PathBuf);
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn destination(path: &Path, source: &Path, overwrite: bool) -> R<bool> {
+    let mov = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => false,
+        "mov" => true,
+        _ => return Err("Choose a .mov, .mp4 or .m4v output".into()),
+    };
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() || disc_os_ffi::fs::same_file_identity(path, source) => {
+            return Err("Output must be a regular file distinct from the source".into());
+        }
+        Ok(_) if !overwrite => {
+            return Err("Output already exists. Choose another path or enable overwrite".into())
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("Cannot inspect output: {e}"))
+        }
+        _ => {}
+    }
+    Ok(mov)
+}
+
+struct Export<'a> {
+    source: &'a Path,
+    output: &'a Path,
+    overwrite: bool,
+    mov: bool,
+    bitrate: u32,
+}
+
+impl Export<'_> {
+    fn render(
+        &self,
+        source: &mut Source,
+        plan: &Plan,
+        topology: &ComputeTopology,
+        cancel: &dyn Fn() -> bool,
+    ) -> R<Value> {
+        check_cancel(cancel)?;
+        let first = source.frame(0)?;
+        let (mut encoder, format) = Encoder::new(&first, source, self.mov, self.bitrate)?;
+        let codec = String::from_utf8_lossy(&format.codec).into_owned();
+        let (temporary, mut file) =
+            mp4::open_unique_scratch_file(self.output, if self.mov { "mov" } else { "mp4" })?;
+        let stage = Stage(temporary);
+        let iso = matches!(source.format, "mp4" | "mov");
+        let field_order = match &source.decoder {
+            Decoder::Tape(tape) => match tape.frames[0].field_order {
+                MediaFieldOrder::TopFieldFirst => Some((2, 9)),
+                MediaFieldOrder::BottomFieldFirst => Some((2, 14)),
+                MediaFieldOrder::Progressive => Some((1, 0)),
+                MediaFieldOrder::Unknown => None,
+            },
+            _ => None,
+        };
+        let mut write_frames = |count: usize, write: &mut dyn FnMut(&[u8]) -> R<()>| -> R<()> {
+            if count != source.count {
+                return Err("Source frame count changed".into());
+            }
+            for i in 0..count {
+                check_cancel(cancel)?;
+                // An untouched RGB sample must avoid even the last bit of
+                // rounding from a round trip through the working matrix.
+                if matches!(encoder, Encoder::Rgba) && plan.corrections[i] == Default::default() {
+                    if let Decoder::Movie(reader) = &mut source.decoder {
+                        if let PrecisionFrame::Rgb16(pic) = reader.load_frame(i)? {
+                            write(&footage::pack_b64a(&pic))?;
+                            continue;
+                        }
+                    }
+                }
+                let frame = source.frame(i)?;
+                let restored = plan.restore(i, &frame, topology)?;
+                let sample = encoder.encode(&restored, source.time(i), topology)?;
+                check_cancel(cancel)?;
+                write(&sample)?;
+            }
+            Ok(())
+        };
+        if iso {
+            render_intra(
+                self.source,
+                &mut file,
+                self.mov,
+                cancel,
+                |_, count, write| {
+                    write_frames(count, write)?;
+                    Ok(format)
+                },
+            )?;
+        } else {
+            let mut writer = Mp4Writer::create_with_file(
+                &stage.0,
+                file.try_clone().map_err(|e| e.to_string())?,
+                first.width(),
+                first.height(),
+                1,
+                &Default::default(),
+                &[],
+            )?;
+            writer.set_yolo(effective_config().mode.is_yolo())?;
+            if self.mov {
+                writer.set_brand(Mp4Brand::QuickTime);
+            }
+            let (tag, data) = format.config.unwrap_or_default();
+            writer.set_video_codec(format.codec, tag, data);
+            if let Some((count, order)) = field_order {
+                writer.set_field_order(count, order);
+            }
+            let color = first.color();
+            writer.set_color_info(
+                color.primaries,
+                color.transfer_characteristics,
+                color.matrix_coefficients,
+                color.full_range,
+            );
+            write_frames(plan.corrections.len(), &mut |sample| {
+                writer.write_video_sample(sample, true)
+            })?;
+            timeline(&mut writer, source)?;
+            write_audio(source, self.source, &mut writer, cancel)?;
+            check_cancel(cancel)?;
+            writer.finish()?;
+        }
+        file.sync_all()
+            .map_err(|e| format!("Cannot sync video: {e}"))?;
+        drop(file);
+        check_cancel(cancel)?;
+        let header = footage::probe_precision_header(&stage.0)?;
+        if (header.width, header.height) != (first.width() as usize, first.height() as usize)
+            || header.frame_count != source.count
+            || header.audio_tracks != source.audio
+        {
+            return Err("Staged video dimensions, frame count or soundtrack count changed".into());
+        }
+        let mut verification = PrecisionVideoReader::open(&stage.0, 2)?;
+        verification.load_frame(0)?;
+        verification.load_frame(source.count - 1)?;
+        drop(verification);
+        let result = json!({"path":self.output, "codec":codec, "bit_depth":header.bit_depth,
+            "chroma":header.chroma.label(), "audio_tracks":header.audio_tracks,
+            "bytes":fs::metadata(&stage.0).map_err(|e| e.to_string())?.len()});
+        destination(self.output, self.source, self.overwrite)?;
+        check_cancel(cancel)?;
+        if self.overwrite {
+            fs::rename(&stage.0, self.output)
+        } else {
+            fs::hard_link(&stage.0, self.output)
+        }
+        .map_err(|e| format!("Cannot publish video: {e}"))?;
+        Ok(result)
+    }
+}
+
+pub fn operation(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
+    run(input, &|| {
+        stop.is_some_and(|flag| flag.load(Ordering::Acquire)) || crate::net::operation_cancelled()
+    })
+}
+
+fn run(input: &Value, cancel: &dyn Fn() -> bool) -> R<Value> {
+    check_cancel(cancel)?;
+    let mut options = input
+        .as_object()
+        .ok_or("Expected color restoration settings")?
+        .clone();
+    for field in ["action", "source", "output", "overwrite"] {
+        options.remove(field);
+    }
+    let (settings, bitrate) = tuning(&options)?;
+    let path = |key: &str| {
+        input[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new)
+            .ok_or_else(|| format!("Provide a {key} path"))
+    };
+    let input_path = path("source")?;
+    let action = input["action"].as_str().unwrap_or("restore");
+    let export = match action {
+        "analyze" => {
+            if input.get("output").is_some() || input.get("overwrite").is_some() {
+                return Err("Output and overwrite belong to restore".into());
+            }
+            None
+        }
+        "restore" => {
+            let output = path("output")?;
+            let overwrite = input["overwrite"].as_bool().unwrap_or(false);
+            Some(Export {
+                source: input_path,
+                output,
+                overwrite,
+                bitrate,
+                mov: destination(output, input_path, overwrite)?,
+            })
+        }
+        _ => return Err("Choose analyze or restore".into()),
+    };
+    let topology = active_topology(false);
+    let mut source = Source::open(input_path, settings, &topology)?;
+    let plan = source.analyze(settings, &topology, cancel)?;
+    let shots: Vec<_> = plan.shots.iter().map(|shot| {
+        let correction = plan.corrections[(shot.start + shot.end) / 2];
+        json!({
+            "start_frame":shot.start, "end_frame_exclusive":shot.end,
+            "start_seconds":source.time(shot.start), "end_seconds":source.time(shot.end),
+            "cut_score":shot.cut_score, "black_point":shot.black, "white_point":shot.white,
+            "white_balance":{"shadow_cb_cr":shot.balance.axis[0],"highlight_cb_cr":shot.balance.axis[1],
+                             "neutral_support":shot.balance.support},
+            "chroma_rms":shot.chroma_rms, "color_fade":shot.fade,
+            "confidence":shot.confidence,
+            "midpoint_correction":{"shadow_cb_cr":correction.cast[0],"highlight_cb_cr":correction.cast[1],
+                "chroma_gain":1.0 + correction.chroma_boost,
+                "black_shift":-correction.shadows, "white_shift":correction.highlights}
+        })
+    }).collect();
+    let mut response = json!({"operation":OPERATION, "action":action, "source":input_path,
+        "frames":source.count, "frame_rate":source.rate, "audio_tracks":source.audio,
+        "duration_seconds":source.time(source.count), "shot_count":shots.len(), "shots":shots,
+        "settings":options, "workers":settings.worker_count(&topology), "threads_used":plan.threads,
+        "resource_mode":effective_config().mode.key()});
+    check_cancel(cancel)?;
+    if let Some(export) = export {
+        response["video"] = export.render(&mut source, &plan, &topology, cancel)?;
+        response["output"] = input["output"].clone();
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn faded_color_restoration_cancel_after_encoding_keeps_existing_file() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-publication");
+        let source = data.path.join("input.mov");
+        let output = data.path.join("output.mov");
+        let mut movie = Mp4Writer::create(&source, 32, 32, 25, &Default::default(), &[]).unwrap();
+        movie.set_brand(Mp4Brand::QuickTime);
+        movie.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        let bytes: Vec<_> = (0..1024)
+            .flat_map(|x| {
+                let light = 8000 + x * 44;
+                [u16::MAX, light + 2048, light, light - 1024]
+                    .into_iter()
+                    .flat_map(u16::to_be_bytes)
+            })
+            .collect();
+        for _ in 0..3 {
+            movie.write_video_sample(&bytes, true).unwrap();
+        }
+        movie.finish().unwrap();
+        fs::write(&output, b"existing recording").unwrap();
+        let request = json!({"source":source,"output":output,"overwrite":true,"strength":0.0});
+        let staged = || {
+            fs::read_dir(&data.path).unwrap().flatten().find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".output.mov.tmp-")
+            })
+        };
+        let cancelled = run(&request, &|| {
+            staged().is_some_and(|e| e.metadata().unwrap().len() > bytes.len() as u64 * 2)
+        });
+        assert!(cancelled.unwrap_err().contains("cancelled"));
+        assert!(staged().is_none());
+        assert_eq!(fs::read(&output).unwrap(), b"existing recording");
+        let stop = AtomicBool::new(true);
+        assert!(
+            crate::engine_cli::operation_cancellable(OPERATION, &request.to_string(), &stop)
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"existing recording");
+        run(&request, &|| false).unwrap();
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let mut file = File::open(&output).unwrap();
+        for i in 0..3 {
+            assert_eq!(mp4::read_sample(&mut file, &tracks[0], i).unwrap(), bytes);
+        }
+    }
+}

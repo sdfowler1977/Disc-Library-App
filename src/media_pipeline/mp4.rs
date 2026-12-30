@@ -496,6 +496,7 @@ pub struct Mp4Writer {
     video_fourcc: [u8; 4],
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
+    field_order: Option<(u8, u8)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_icc: Option<Vec<u8>>,
     /// The boxes of the visual sample entry that carry the high dynamic
@@ -636,6 +637,7 @@ impl Mp4Writer {
             video_fourcc: *b"avc1",
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
+            field_order: None,
             color_nclx: None,
             color_icc: None,
             hdr_boxes: Vec::new(),
@@ -734,6 +736,11 @@ impl Mp4Writer {
     /// `0x0030` = 48-bit for 16-bit-per-channel PNG frames in QuickTime `.mov`).
     pub fn set_video_sample_depth(&mut self, depth: u16) {
         self.video_sample_depth = depth;
+    }
+
+    /// Carry the field count and temporal ordering of a captured picture.
+    pub fn set_field_order(&mut self, fields: u8, ordering: u8) {
+        self.field_order = Some((fields, ordering));
     }
 
     /// Select the container brand written into the leading `ftyp` box (`isom`, `M4A `, or `qt  `).
@@ -1686,6 +1693,9 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&visual_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
+        if let Some((count, order)) = self.field_order {
+            vis_body.extend_from_slice(&box_wrap(b"fiel", &[count, order]));
+        }
         vis_body.extend_from_slice(&self.spherical_boxes);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
             let mut colr_body = Vec::with_capacity(11);

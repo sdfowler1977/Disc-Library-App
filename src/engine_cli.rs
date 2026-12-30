@@ -7233,6 +7233,7 @@ pub fn help() -> String {
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
+         --faded-color-restoration [analyze|restore] JSON           Measure shot colors or restore a movie\n\
          --legacy-intake [--workers N] FILE [FILE ...]              Survey and demux legacy tape/disc files in parallel\n\
          --legacy-intake [probe|inspect|demux|convert|remux] JSON    Inspect packets, extract streams or write a container\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
@@ -7498,6 +7499,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "caption_burn_in"
             | "spherical_video"
+            | "faded_color_restoration"
             | "clip_color_match"
             | "library_export"
             | "library_search"
@@ -8188,6 +8190,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "faded_color_restoration" {
+        crate::faded_color_media::validate_defaults(&values)?;
+    }
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8501,6 +8506,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "faded_color_restoration" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::faded_color_media::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8670,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn color_restoration_defaults() -> R<Value> {
+    merged_operation_fields("faded_color_restoration", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9068,6 +9082,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "faded_color_restoration"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10537,6 +10552,10 @@ fn run_operation_inner(
             register_scope_codecs();
             color_scopes::operation(&x)
         }
+        "faded_color_restoration" => {
+            sync_memory_budget_settings()?;
+            crate::faded_color_media::operation(&x, None)
+        }
         "rolling_shutter" => {
             sync_memory_budget_settings()?;
             crate::rolling_shutter::operation(&x)
@@ -10637,7 +10656,7 @@ fn run_operation_inner(
 }
 
 #[path = "scope_movie.rs"]
-mod scope_movie;
+pub(crate) mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
@@ -10889,7 +10908,7 @@ fn select_color_scopes_video_frame(
     Ok((selected, timestamp_ms))
 }
 
-fn scope_container(path: &std::path::Path) -> R<&'static str> {
+pub(crate) fn scope_container(path: &std::path::Path) -> R<&'static str> {
     use std::io::Read;
     let mut head = [0u8; 16];
     let head_len = std::fs::File::open(path)

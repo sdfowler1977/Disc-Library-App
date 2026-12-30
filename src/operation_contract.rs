@@ -405,6 +405,20 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "faded_color_restoration" => {
+            for key in ["strength", "balance_strength", "contrast_strength", "color_strength",
+                "target_black", "target_white", "target_chroma", "neutral_radius", "lighting_protection",
+                "cut_threshold", "drift_tracking"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            for key in ["black_percentile", "white_percentile"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+            }
+            props["temporal_smoothing"] = json!({"type":"number","minimum":0,"description":"Time constant in seconds, zero disables smoothing"});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Zero selects lossless video"});
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+        }
         "rolling_shutter" => {
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
@@ -492,6 +506,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "faded_color_restoration" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
     }
