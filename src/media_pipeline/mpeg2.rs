@@ -692,6 +692,7 @@ fn read_block(
     qscale: i32,
     alternate: bool,
     table_one: bool,
+    mut ac: Option<&mut [u64; 64]>,
 ) -> Result<[i16; 64], String> {
     let mut coeff = [0i32; 64];
     if intra {
@@ -715,6 +716,13 @@ fn read_block(
         } else {
             ZIGZAG[scan_pos]
         };
+        if idx != 0 {
+            if let Some(hist) = ac.as_deref_mut() {
+                if let Some(bin) = hist.get_mut(level.unsigned_abs() as usize) {
+                    *bin += 1;
+                }
+            }
+        }
         coeff[idx] = inverse_quantize(level, matrix[idx], qscale, intra);
         count += 1;
         if count > 64 {
@@ -1081,11 +1089,10 @@ impl Picture {
     fn field(&self) -> bool {
         self.structure != 3
     }
-    fn display_extension(&self, b: &mut BitReader, progressive_sequence: bool) -> VideoResult<()> {
-        if self.structure == 0 {
-            return Err("picture display extension before picture coding extension".into());
-        }
-        let offsets = if progressive_sequence {
+    // Display offsets count whole frames in a progressive sequence, fields
+    // otherwise. This is also the presentation duration of this picture.
+    fn display_offsets(&self, progressive_sequence: bool) -> u8 {
+        if progressive_sequence {
             if self.repeat {
                 if self.top { 3 } else { 2 }
             } else {
@@ -1097,8 +1104,13 @@ impl Picture {
             3
         } else {
             2
-        };
-        for _ in 0..offsets {
+        }
+    }
+    fn display_extension(&self, b: &mut BitReader, progressive_sequence: bool) -> VideoResult<()> {
+        if self.structure == 0 {
+            return Err("picture display extension before picture coding extension".into());
+        }
+        for _ in 0..self.display_offsets(progressive_sequence) {
             b.bits(16)?; // signed horizontal offset
             if b.bit()? != 1 {
                 return Err("missing picture display marker".into());
@@ -1404,6 +1416,15 @@ impl Reconstruction<'_> {
         Ok(dst)
     }
     fn slice(&self, row: usize, data: &[u8]) -> SliceResult<(usize, Vec<Pixels>, Vec<MbMotion>)> {
+        self.slice_with_coding(row, data, None)
+    }
+
+    fn slice_with_coding(
+        &self,
+        row: usize,
+        data: &[u8],
+        mut coding: Option<&mut MpegCodingStats>,
+    ) -> SliceResult<(usize, Vec<Pixels>, Vec<MbMotion>)> {
         let p = self.pic;
         let mut b = BitReader::new(data);
         if self.seq.info.height > 2800 {
@@ -1525,6 +1546,12 @@ impl Reconstruction<'_> {
                 } else {
                     0
                 };
+                let mut histogram = coding.as_deref_mut().map(|stats| {
+                    *stats.scales.entry(q as u8).or_default() += 1;
+                    stats.intra += u64::from(intra);
+                    stats.residual += u64::from(pattern & 60 != 0);
+                    stats.ac.entry((q as u8, intra)).or_insert([0; 64])
+                });
                 for k in 0..6 {
                     if pattern & (32 >> k) == 0 {
                         continue;
@@ -1541,6 +1568,7 @@ impl Reconstruction<'_> {
                         q,
                         p.alternate,
                         p.table,
+                        if k < 4 { histogram.as_deref_mut() } else { None },
                     )?;
                     let (offset, stride) = if k >= 4 {
                         (256 + 64 * (k - 4), 8)
@@ -1594,6 +1622,9 @@ impl Reconstruction<'_> {
                 ));
             }
             if inc > 1 {
+                if let Some(stats) = coding.as_deref_mut() {
+                    stats.skipped += (inc - 1) as u64;
+                }
                 // P skips reset to zero displacement. B skips retain the last
                 // directions and predictors, with frame or same-parity sampling.
                 dc = base;
@@ -1821,19 +1852,26 @@ impl Reconstruction<'_> {
         }
     }
 
-    fn render(&self, slices: &[(usize, &[u8])], out: &mut DecodedFrame) -> SliceResult<()> {
+    fn render(
+        &self,
+        slices: &[(usize, &[u8])],
+        out: &mut DecodedFrame,
+        mut coding: Option<&mut CodingQueue>,
+    ) -> SliceResult<()> {
         let total = self.cols * self.rows;
         if slices.is_empty() || slices.len() > total {
             return Err("invalid number of picture slices".into());
         }
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8)
-            .min(slices.len());
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let measure = coding.is_some();
+        let workers = coding.as_ref().map_or(cpus.min(8), |q| q.workers).min(slices.len());
         let mut next = 0;
-        let mut publish = |(start, blocks): (usize, Vec<Pixels>)| -> SliceResult<()> {
+        let mut publish = |(start, blocks, stats): (usize, Vec<Pixels>, Option<MpegCodingStats>)| -> SliceResult<()> {
             if start != next {
                 return Err(format!("slice discontinuity at {start}, expected {next}").into());
+            }
+            if let (Some(queue), Some(stats)) = (coding.as_deref_mut(), stats) {
+                queue.field.add_slice(stats);
             }
             for mb in blocks {
                 let step = 1 + usize::from(self.pic.field());
@@ -1855,7 +1893,13 @@ impl Reconstruction<'_> {
         };
         std::thread::scope(|scope| -> SliceResult<()> {
             let decode = |&(r, data): &(usize, &[u8])| {
-                self.slice(r, data).map(|(start, blocks, _)| (start, blocks)).map_err(|e| match e {
+                let mut stats = measure.then(MpegCodingStats::default);
+                self.slice_with_coding(r, data, stats.as_mut()).map(|(start, blocks, _)| {
+                    if let Some(stats) = &mut stats {
+                        stats.slice_bytes = data.len() as u64;
+                    }
+                    (start, blocks, stats)
+                }).map_err(|e| match e {
                     SliceError::Syntax(msg) => {
                         SliceError::Syntax(format!("slice {}: {msg}", r + 1))
                     }
@@ -1873,12 +1917,12 @@ impl Reconstruction<'_> {
                         chunk
                             .iter()
                             .map(|s| {
-                                let (start, blocks) = decode(s)?;
+                                let (start, blocks, stats) = decode(s)?;
                                 if expected.is_some_and(|i| i != start) {
                                     return Err("overlapping or missing slice".into());
                                 }
                                 expected = Some(start + blocks.len());
-                                Ok((start, blocks))
+                                Ok((start, blocks, stats))
                             })
                             .collect::<SliceResult<Vec<_>>>()
                     })
@@ -2011,8 +2055,49 @@ const MAX_HEAVY_RUN: u32 = 90;
 /// Picture packets that may be skipped before the source is declared damaged.
 const MAX_SKIPPED_PACKETS: u64 = 240;
 
+/// Macroblock quantizers and payload sizes, paired with the displayed picture
+/// across B-picture reordering and across the two fields of a frame.
+#[derive(Default)]
+pub struct MpegCodingStats {
+    pub scales: std::collections::BTreeMap<u8, u64>,
+    pub ac: std::collections::BTreeMap<(u8, bool), [u64; 64]>,
+    pub intra: u64,
+    pub skipped: u64,
+    pub residual: u64,
+    pub slice_bytes: u64,
+    pub frame_rate: (u32, u32),
+    pub display_fields: u8,
+}
+
+impl MpegCodingStats {
+    fn add_slice(&mut self, slice: Self) {
+        self.slice_bytes += slice.slice_bytes;
+        self.intra += slice.intra;
+        self.skipped += slice.skipped;
+        self.residual += slice.residual;
+        for (scale, count) in slice.scales {
+            *self.scales.entry(scale).or_default() += count;
+        }
+        for (key, hist) in slice.ac {
+            let total = self.ac.entry(key).or_insert([0; 64]);
+            for (bin, count) in total.iter_mut().zip(hist) {
+                *bin += count;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodingQueue {
+    workers: usize,
+    field: MpegCodingStats,
+    anchor: Option<MpegCodingStats>,
+    displayed: Vec<MpegCodingStats>,
+}
+
 #[derive(Default)]
 struct Decoder {
+    coding: Option<Box<CodingQueue>>,
     anchor: u32,
     picture_index: usize,
     seq: Option<Sequence>,
@@ -2116,6 +2201,11 @@ impl Decoder {
         }
         if let (Some(frame), Some(info)) = (self.latest.take(), self.geometry.take()) {
             let shown = visible(&frame, info)?;
+            if let Some(q) = &mut self.coding {
+                if let Some(stats) = q.anchor.take() {
+                    q.displayed.push(stats);
+                }
+            }
             let meta = self.latest_meta;
             self.emit(out, shown, meta);
         }
@@ -2304,10 +2394,11 @@ impl Decoder {
         };
         let total = recon.cols * recon.rows;
         let info = seq.info;
+        let progressive = seq.progressive;
         let result = if self.resilient {
             recon.render_resilient(&slices, &mut frame)
         } else {
-            recon.render(&slices, &mut frame).map(|()| 0)
+            recon.render(&slices, &mut frame, self.coding.as_deref_mut()).map(|()| 0)
         };
         match result {
             Ok(concealed) => {
@@ -2337,6 +2428,18 @@ impl Decoder {
                     _ => "?",
                 };
                 return Err(format!("picture {} ({kind}): {msg}", self.picture_index));
+            }
+        }
+        if let Some(q) = &mut self.coding {
+            q.field.frame_rate = (info.frame_rate_num, info.frame_rate_den);
+            q.field.display_fields += p.display_offsets(progressive) * if progressive { 2 } else { 1 };
+            if !p.field() || self.pending.is_some() {
+                let stats = std::mem::take(&mut q.field);
+                if p.kind == 3 {
+                    q.displayed.push(stats);
+                } else if let Some(prev) = q.anchor.replace(stats) {
+                    q.displayed.push(prev);
+                }
             }
         }
         if p.field() && self.pending.is_none() {
@@ -2508,6 +2611,21 @@ pub struct Mpeg2Reader {
     decoded_any: bool,
 }
 impl Mpeg2Reader {
+    pub fn with_coding_stats(workers: usize) -> Self {
+        let mut reader = Self::new();
+        let workers = if workers == 0 {
+            std::thread::available_parallelism().map_or(1, usize::from)
+        } else {
+            workers
+        };
+        reader.decoder.coding = Some(Box::new(CodingQueue { workers, ..CodingQueue::default() }));
+        reader
+    }
+
+    pub fn take_coding_stats(&mut self) -> Vec<MpegCodingStats> {
+        self.decoder.coding.as_mut().map(|q| std::mem::take(&mut q.displayed)).unwrap_or_default()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -3083,6 +3201,7 @@ mod tests {
         w.write_bits(2, 2);
         let bytes = w.finish();
         for alternate in [false, true] {
+            let mut ac = [0; 64];
             let block = read_block(
                 &mut BitReader::new(&bytes),
                 true,
@@ -3093,8 +3212,11 @@ mod tests {
                 32,
                 alternate,
                 false,
+                Some(&mut ac),
             )
             .unwrap();
+            assert_eq!(ac[1], 1);
+            assert_eq!(ac.iter().sum::<u64>(), 1);
             let mut expected = [0; 64];
             expected[0] = 1024;
             expected[if alternate { 8 } else { 1 }] = 32;
@@ -3376,6 +3498,34 @@ mod tests {
         let data = w.finish();
         assert!(decode_mpeg2(&data).is_err());
     }
+    #[test]
+    fn generation_loss_captures_mid_slice_quantizer_changes_without_altering_pixels() {
+        let mut w = BitWriter::new();
+        write_sequence_header(&mut w, &Mpeg2ClipSpec {
+            width: 32, height: 16, aspect: VideoAspect::Ratio4x3, frame_count: 1,
+            telecined: false, letterboxed: false, luma_level: 16,
+        });
+        picture_with_flags(&mut w, 1, 0, 3, true, false, true);
+        let mut dc = [128; 3];
+        w.write_bits(0b11, 2); // first address, intra
+        intra_blocks(&mut w, 40, true, &mut dc);
+        w.write_bits(0b101, 3); // next address, intra with quantizer update
+        w.write_bits(12, 5);
+        intra_blocks(&mut w, 80, true, &mut dc);
+        w.write_start_code(0xb7);
+        let es = w.finish();
+        let ordinary = decode_mpeg2(&es).unwrap();
+        let mut reader = Mpeg2Reader::with_coding_stats(2);
+        reader.push(&es);
+        reader.finish();
+        let measured = reader.next_pictures().unwrap();
+        assert_eq!(measured[0].y, ordinary[0].y);
+        let stats = reader.take_coding_stats();
+        assert_eq!(stats[0].scales, [(16, 1), (24, 1)].into_iter().collect());
+        assert_eq!(stats[0].ac[&(16, true)][1], 1);
+        assert_eq!(stats[0].ac[&(24, true)][1], 0);
+    }
+
     #[test]
     fn intra_table_one_keeps_following_macroblock_aligned() {
         let spec = Mpeg2ClipSpec {

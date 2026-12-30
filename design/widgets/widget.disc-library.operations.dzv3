@@ -4,8 +4,31 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c3fc9511718de8631706fc7ea112edeff85102e5fae97a110803134050a9cc94",
+  "content_digest": "sha256:9fa2765fb2a533613b10dcfcfff3f2cd9057554440ec7cfd80c78d6d6a9fe1ae",
   "controls": {
+    "teletext_subtitles": {
+      "label": "Teletext subtitles",
+      "actions": [
+        "inspect",
+        "extract",
+        "embed"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "page:uint",
+        "language:text",
+        "format:choice:srt|vtt|ttml",
+        "pid:uint",
+        "output_pid:uint",
+        "charset:text",
+        "boxes:choice:auto|boxed|all",
+        "timeline:choice:media|pts",
+        "final_hold_ms:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "combing_detection": {
       "label": "Combing detection",
       "actions": ["analyze", "preview"],
@@ -1552,6 +1575,35 @@
         "recorded_at_ms:uint"
       ]
     },
+    "capture_performance": {
+      "label": "Capture performance",
+      "actions": [
+        "status",
+        "thresholds",
+        "enable",
+        "disable",
+        "reset",
+        "summary"
+      ],
+      "fields": [
+        "cpu_warn_percent:float",
+        "cpu_critical_percent:float",
+        "memory_warn_percent:float",
+        "memory_critical_percent:float",
+        "encoder_ms_warn:float",
+        "encoder_ms_critical:float",
+        "render_ms_warn:float",
+        "render_ms_critical:float",
+        "write_lag_ms_warn:float",
+        "write_lag_ms_critical:float",
+        "dropped_frames_warn:uint",
+        "dropped_frames_critical:uint",
+        "audio_underruns_warn:uint",
+        "audio_underruns_critical:uint",
+        "window_frames:uint",
+        "ring_capacity:uint"
+      ]
+    },
     "jpeg2000": {
       "label": "Wavelet codec",
       "actions": [
@@ -1788,6 +1840,29 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_stereo_widening": {
+      "label": "Stereo widening",
+      "actions": ["render", "preview", "mono"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "width:float",
+        "mix:float",
+        "bass_mono_hz:float",
+        "low_width:float",
+        "mid_width:float",
+        "high_width:float",
+        "low_crossover_hz:float",
+        "high_crossover_hz:float",
+        "meter_window_ms:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "hardware:bool"
       ]
     },
     "audio_tremolo": {
@@ -3307,6 +3382,24 @@
         "guide_colour:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "generation_loss_detection": {
+      "label": "Generation loss detection",
+      "actions": [
+        "analyze"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "frame_start:uint",
+        "frame_count:uint",
+        "sensitivity:float",
+        "cut_threshold:float",
+        "min_repetitions:uint",
+        "workers:uint",
+        "yolo:bool",
+        "overwrite:bool"
       ]
     },
     "target_quality_encoding": {
