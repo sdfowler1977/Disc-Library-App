@@ -21,6 +21,7 @@ mod autopilot;
 mod beat_analysis;
 mod bridge;
 mod capture;
+mod capture_performance;
 mod capture_select;
 mod universal_auto_capture;
 mod audio_sub_widgets;
@@ -49,6 +50,7 @@ mod loudness_normalizer;
 mod audio_phaser;
 mod audio_reverb;
 mod tremolo_media;
+mod vibrato;
 mod surround_upmix;
 mod clip_color_match;
 mod audio_fingerprint;
@@ -79,6 +81,7 @@ mod library_catalog;
 mod library_search;
 mod media_metadata;
 pub use disc_library::library_export;
+pub use disc_library::library_playlists;
 pub use disc_library::intro_credits_markers;
 mod per_app_audio;
 mod game_capture;
@@ -91,6 +94,7 @@ mod ad_breaks;
 #[path = "../tests/support/recorded_break.rs"]
 mod recorded_break;
 mod scene_cut;
+mod silence_splitting;
 mod scene_qc;
 mod combing_video;
 mod smart_crop;
@@ -211,6 +215,9 @@ mod remote_disc;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
+#[cfg(test)]
+#[path = "../tests/support/teletext.rs"]
+mod teletext_recording;
 fn main() {
     disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);

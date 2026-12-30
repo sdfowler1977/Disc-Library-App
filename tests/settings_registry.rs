@@ -40,6 +40,26 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
+    let mut settings = SettingsRegistry::new();
+    assert!(settings.get_bool("capture_performance.enabled").unwrap());
+    assert!(!settings.get_bool("capture_performance.record_summary").unwrap());
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        let key = format!("capture_performance.{name}");
+        assert!(settings.set_user(&key, SettingValue::Int(0)).is_err());
+        settings.set_user(&key, SettingValue::Int(7777)).unwrap();
+    }
+    settings.set_user("capture_performance.record_summary", SettingValue::Bool(true)).unwrap();
+    settings.set_user("capture_performance.ring_capacity", SettingValue::Int(0)).unwrap();
+    let saved = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert!(saved.get_bool("capture_performance.record_summary").unwrap());
+    assert_eq!(saved.get_u64("capture_performance.ring_capacity").unwrap(), 0);
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        assert_eq!(saved.get_u64(&format!("capture_performance.{name}")).unwrap(), 7777);
+    }
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 
@@ -1420,6 +1440,35 @@ fn desktop_audio_loopback_ships_a_valid_saved_default() {
 }
 
 #[test]
+fn silence_splitting_defaults_persist_and_respect_physical_bounds() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS.iter().find(|op| op.0 == "silence_splitting").unwrap().2
+    ).unwrap();
+    for (field, setting) in defaults.as_object().unwrap() {
+        let key = format!("silence_splitting.{field}");
+        assert_eq!(registry.get_with_origin(&key).unwrap().0.to_json(), *setting);
+    }
+    for (field, value) in [
+        ("workers", 513), ("min_silence_ms", 60001), ("keep_silence_ms", 40000),
+        ("min_segment_ms", 630000), ("audio_track", 4)
+    ] {
+        registry.set_user(&format!("silence_splitting.{field}"), SettingValue::Int(value)).unwrap();
+    }
+    registry.set_user("silence_splitting.threshold_db", SettingValue::Float(-125.25)).unwrap();
+    assert!(registry.set_user("silence_splitting.threshold_db", SettingValue::Float(0.25)).is_err());
+    for (field, invalid) in [
+        ("min_silence_ms", 0), ("keep_silence_ms", -1), ("min_segment_ms", -1),
+        ("workers", -1), ("audio_track", 0)
+    ] {
+        assert!(registry.set_user(&format!("silence_splitting.{field}"), SettingValue::Int(invalid)).is_err());
+    }
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get_float("silence_splitting.threshold_db").unwrap(), -125.25);
+    assert_eq!(loaded.get_int("silence_splitting.workers").unwrap(), 513);
+}
+
+#[test]
 fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
     use std::collections::BTreeSet;
 
@@ -2765,6 +2814,18 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn teletext_subtitles_settings_keep_service_and_worker_preferences() {
+    let mut registry = SettingsRegistry::new();
+    let key = "teletext_subtitles";
+    let defaults = registry.get_text(key).unwrap();
+    let preferences = r#"{"page":777,"language":"deu","pid":258,"format":"vtt","workers":512,"resource_mode":"yolo"}"#;
+    registry.set_user(key, SettingValue::Text(preferences.into())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(restored.get_text(key).unwrap(), preferences);
+    assert_eq!(SettingsRegistry::new().get_text(key).unwrap(), defaults);
+}
+
+#[test]
 fn intro_credits_markers_workers_has_no_256_cap() {
     let mut registry = SettingsRegistry::new();
     let descriptor = registry
@@ -2836,6 +2897,42 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
             assert!(!label.contains("shoutcast"), "{}", desc.label);
         }
     }
+}
+
+#[test]
+fn the_library_playlist_mode_setting_carries_the_four_playback_orders() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every order the built-in player understands is accepted.
+    for mode in ["sequential", "shuffle", "repeat_one", "repeat_all"] {
+        registry
+            .set_user("library_playlists.mode", SettingValue::Text(mode.into()))
+            .unwrap_or_else(|e| panic!("library_playlists.mode={mode} is refused: {e}"));
+        assert_eq!(registry.get_text("library_playlists.mode").unwrap(), mode);
+    }
+
+    // An order the player does not have is refused, and the last good one
+    // survives the refusal.
+    assert!(registry
+        .set_user("library_playlists.mode", SettingValue::Text("random".into()))
+        .is_err());
+    assert_eq!(
+        registry.get_text("library_playlists.mode").unwrap(),
+        "repeat_all"
+    );
+
+    // The setting round-trips through saved JSON.
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(
+        loaded.get_text("library_playlists.mode").unwrap(),
+        "repeat_all"
+    );
+
+    // The operation is described alongside the other published operations.
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == "library_playlists"));
 }
 
 #[test]
@@ -3784,4 +3881,135 @@ fn motion_blur_max_cached_frames_setting_validates_and_roundtrips_cli_rpc_and_js
     let doc = via_rpc.to_json_string();
     let reloaded = SettingsRegistry::from_json(&doc).unwrap();
     assert_eq!(reloaded.get_u64("motion_blur.max_cached_frames").unwrap(), 24);
+}
+
+#[test]
+fn audio_vibrato_job_notifications_and_audio_fingerprint_validations_coexist() {
+    let mut reg = SettingsRegistry::new();
+
+    // Valid values for all three merged validators succeed.
+    reg.set_user(
+        "audio_vibrato",
+        SettingValue::Text(r#"{"waveform":"triangle","rate_hz":5.5,"depth_cents":35,"mix":0.75}"#.into()),
+    )
+    .expect("valid audio_vibrato preset");
+    reg.set_user(
+        "job_notifications.quiet_start",
+        SettingValue::Text("22:30".into()),
+    )
+    .expect("valid job_notifications.quiet_start");
+    reg.set_user(
+        "job_notifications.quiet_end",
+        SettingValue::Text("07:15".into()),
+    )
+    .expect("valid job_notifications.quiet_end");
+    reg.set_user(
+        "audio_fingerprint.audio_track",
+        SettingValue::Text("1".into()),
+    )
+    .expect("valid audio_fingerprint.audio_track");
+
+    // Invalid values for each merged validator are still refused without corrupting state.
+    assert!(
+        reg.set_user(
+            "audio_vibrato",
+            SettingValue::Text(r#"{"waveform":"pulse"}"#.into()),
+        )
+        .is_err()
+    );
+    assert!(
+        reg.set_user(
+            "audio_vibrato",
+            SettingValue::Text(r#"{"source":"voice.wav"}"#.into()),
+        )
+        .is_err()
+    );
+    assert!(
+        reg.set_user(
+            "job_notifications.quiet_start",
+            SettingValue::Text("25:99".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        reg.set_user(
+            "audio_fingerprint.audio_track",
+            SettingValue::Text("not-a-track".into()),
+        )
+        .is_err()
+    );
+
+    assert_eq!(reg.get_text("job_notifications.quiet_start").unwrap(), "22:30");
+    assert_eq!(reg.get_text("audio_fingerprint.audio_track").unwrap(), "1");
+    assert!(reg.get_text("audio_vibrato").unwrap().contains("triangle"));
+}
+
+#[test]
+fn speech_boost_enabled_reflects_flv_single_track_default_and_explicit_override() {
+    let mut reg = SettingsRegistry::new();
+
+    // Default MP4 (Standard) and Hybrid MP4 (Professional): speech_boost.enabled defaults to true
+    // with no FLV compatibility notice.
+    let mp4_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(mp4_view.value, SettingValue::Bool(true));
+    assert_eq!(mp4_view.default, SettingValue::Bool(true));
+    assert_eq!(mp4_view.origin, Origin::BuiltInDefault);
+    assert!(mp4_view.notice.is_none());
+
+    // Selecting FLV flips the built-in default and effective value truthfully to false
+    // and attaches a clear FLV single-track compatibility notice.
+    reg.set_user("output.container", SettingValue::Text("flv".into()))
+        .unwrap();
+    assert!(reg.is_flv_container());
+    assert!(!reg.get_bool("speech_boost.enabled").unwrap());
+    let flv_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(flv_view.value, SettingValue::Bool(false));
+    assert_eq!(flv_view.default, SettingValue::Bool(false));
+    assert_eq!(flv_view.origin, Origin::BuiltInDefault);
+    assert!(flv_view.notice.is_some_and(|n| n.contains("FLV")));
+    let flv_json = settings_registry::view_to_json(&flv_view);
+    assert_eq!(flv_json["value"], json!(false));
+    assert_eq!(flv_json["default"], json!(false));
+    assert!(flv_json["notice"].as_str().is_some_and(|n| n.contains("FLV")));
+
+    // CLI `--settings-get speech_boost.enabled` matches the same view.
+    match cli_dispatch(
+        &["--settings-get".to_owned(), "speech_boost.enabled".to_owned()],
+        &mut reg,
+    ) {
+        CliOutcome::Got(view) => {
+            assert_eq!(view.value, SettingValue::Bool(false));
+            assert_eq!(view.default, SettingValue::Bool(false));
+            assert!(view.notice.is_some_and(|n| n.contains("FLV")));
+        }
+        other => panic!("expected Got for speech_boost.enabled under FLV: {other:?}"),
+    }
+
+    // Explicit user override speech_boost.enabled=true on FLV is honored and reports the
+    // FLV multitrack override notice while keeping effective default=false.
+    reg.set_user("speech_boost.enabled", SettingValue::Bool(true))
+        .unwrap();
+    assert!(reg.get_bool("speech_boost.enabled").unwrap());
+    let override_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(override_view.value, SettingValue::Bool(true));
+    assert_eq!(override_view.default, SettingValue::Bool(false));
+    assert_eq!(override_view.origin, Origin::UserOverride);
+    assert!(override_view.notice.is_some_and(|n| n.contains("multitrack")));
+
+    // Clearing the user override restores the truthful FLV built-in default (false).
+    reg.clear_user_override("speech_boost.enabled");
+    assert!(!reg.get_bool("speech_boost.enabled").unwrap());
+    let reset_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(reset_view.value, SettingValue::Bool(false));
+    assert_eq!(reset_view.origin, Origin::BuiltInDefault);
+
+    // Switching back to MKV restores the general multitrack default (true) with no FLV notice.
+    reg.set_user("output.container", SettingValue::Text("mkv".into()))
+        .unwrap();
+    assert!(!reg.is_flv_container());
+    let mkv_view = reg.view("speech_boost.enabled").unwrap();
+    assert_eq!(mkv_view.value, SettingValue::Bool(true));
+    assert_eq!(mkv_view.default, SettingValue::Bool(true));
+    assert_eq!(mkv_view.origin, Origin::BuiltInDefault);
+    assert!(mkv_view.notice.is_none());
 }
