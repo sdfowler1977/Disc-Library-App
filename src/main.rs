@@ -66,6 +66,7 @@ mod css;
 mod dvd_reader;
 #[allow(dead_code)] mod dvd_subtitles;
 pub use disc_library::pgs_subtitles;
+pub use disc_library::ui_font;
 mod library;
 mod library_catalog;
 mod library_search;
@@ -73,7 +74,9 @@ mod archive_moment_search;
 #[cfg(test)]
 #[path = "../tests/support/moment_media.rs"]
 mod moment_media;
+mod media_metadata;
 pub use disc_library::library_export;
+pub use disc_library::intro_credits_markers;
 mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
@@ -91,6 +94,7 @@ mod rolling_shutter;
 mod spherical_video;
 mod series;
 mod subtitles_chapters;
+mod subtitle_image_recognition;
 mod series_planner;
 mod timecode_slate;
 #[allow(dead_code)] mod sr_engine;
