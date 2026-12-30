@@ -32669,7 +32669,9 @@ mod operation_tests {
         app.action("op:kind:audio_fingerprint").unwrap();
         app.draw(&mut canvas);
         let fingerprint: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
-        assert!(fingerprint.contains("op:field:source"), "{fingerprint:?}");
+        for field in ["op:field:index_path", "op:field:threshold_percent"] {
+            assert!(fingerprint.contains(field), "{field}: {fingerprint:?}");
+        }
         app.action("op:kind:audio_stereo_widening").unwrap();
         app.draw(&mut canvas);
         let widening: BTreeSet<String> = app.hits.iter().map(|h| h.action.clone()).collect();
@@ -32678,6 +32680,7 @@ mod operation_tests {
             !fingerprint.contains("op:field:bass_mono_hz"),
             "{fingerprint:?}"
         );
+        assert!(!widening.contains("op:field:index_path"), "{widening:?}");
         // Both kinds stay on the operation kind list, so both requests carry
         // the action the operation needs.
         for kind in ["audio_fingerprint", "audio_stereo_widening"] {
