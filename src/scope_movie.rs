@@ -255,14 +255,18 @@ fn video_stbl(
         let descriptions = find(old, b"stsd")?
             .get(8..)
             .ok_or("Truncated sample table")?;
-        let (_, start, end) = children(descriptions)?.first().copied()
+        let (_, start, end) = children(descriptions)?
+            .first()
+            .copied()
             .ok_or("Missing visual sample entry")?;
         let extra = descriptions
             .get(start + 78..end)
             .ok_or("Truncated visual sample")?;
         for (tag, s, e) in children(extra)? {
-            if matches!(&tag, b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama")
-            {
+            if matches!(
+                &tag,
+                b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama"
+            ) {
                 entry.extend(atom(&tag, &extra[s..e])?);
             }
         }

@@ -16,7 +16,9 @@ use disc_library::video_stabilizer::{
 };
 
 use crate::audio_mastering::Soundtrack;
-use crate::legacy_footage::matroska_stream::{Packet as MkvPacket, Stream as MkvStream, Timing as MkvTiming};
+use crate::legacy_footage::matroska_stream::{
+    Packet as MkvPacket, Stream as MkvStream, Timing as MkvTiming,
+};
 use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
     color,
@@ -124,7 +126,10 @@ fn fps_from_mkv_default_duration_ns(default_dur_ns: u64) -> (u32, u32) {
 
 fn total_output_ticks(info: &SourceStreamInfo, frame_count: usize) -> u128 {
     if info.sample_durations.len() == frame_count && !info.sample_durations.is_empty() {
-        info.sample_durations.iter().map(|&d| u128::from(d.max(1))).sum()
+        info.sample_durations
+            .iter()
+            .map(|&d| u128::from(d.max(1)))
+            .sum()
     } else {
         (frame_count as u128).saturating_mul(u128::from(info.default_duration.max(1)))
     }
@@ -248,11 +253,7 @@ fn probe_mp4(path: &Path) -> R<SourceStreamInfo> {
         )?;
         let mut decode_tick = 0i128;
         for (index, &delta) in video.sample_durations.iter().enumerate() {
-            let offset = video
-                .composition_offsets
-                .get(index)
-                .copied()
-                .unwrap_or(0) as i128;
+            let offset = video.composition_offsets.get(index).copied().unwrap_or(0) as i128;
             order.push((decode_tick + offset, index))?;
             decode_tick += i128::from(delta);
         }
@@ -262,7 +263,9 @@ fn probe_mp4(path: &Path) -> R<SourceStreamInfo> {
         let end_pts = first_pts + total_ticks;
 
         let _timing = BudgetLease::reserve(
-            "video_stabilizer:probe_timing", (order.len() * size_of::<u32>()) as u64, yolo,
+            "video_stabilizer:probe_timing",
+            (order.len() * size_of::<u32>()) as u64,
+            yolo,
         )?;
         let mut pres_durations = Vec::with_capacity(order.len());
         for i in 0..order.len() {
@@ -281,7 +284,10 @@ fn probe_mp4(path: &Path) -> R<SourceStreamInfo> {
             };
             pres_durations.push(dur);
         }
-        let first_dur = pres_durations.first().copied().unwrap_or(video.sample_delta.max(1));
+        let first_dur = pres_durations
+            .first()
+            .copied()
+            .unwrap_or(video.sample_delta.max(1));
         let all_equal = pres_durations.iter().all(|&d| d == first_dur);
         if all_equal {
             (
@@ -303,11 +309,7 @@ fn probe_mp4(path: &Path) -> R<SourceStreamInfo> {
                 num = (num / 2).max(1);
                 den = (den / 2).max(1);
             }
-            (
-                (num as u32, den as u32),
-                first_dur,
-                pres_durations,
-            )
+            ((num as u32, den as u32), first_dur, pres_durations)
         }
     };
 
@@ -365,14 +367,15 @@ impl Mp4FrameReader {
                 _ => 8,
             })
             .ok_or("Decoder working-set byte count overflows")?;
-        let decoder_lease = BudgetLease::reserve("video_stabilizer:mp4_decoder", decoder_bytes, yolo)?;
+        let decoder_lease =
+            BudgetLease::reserve("video_stabilizer:mp4_decoder", decoder_bytes, yolo)?;
         let decoder = open_mp4_decoder(video)?;
         let largest = video.sizes.iter().copied().max().unwrap_or(0) as usize;
-        let sample_buf_lease = BudgetLease::reserve(
-            "video_stabilizer:mp4_sample_buf", largest as u64, yolo,
-        )?;
+        let sample_buf_lease =
+            BudgetLease::reserve("video_stabilizer:mp4_sample_buf", largest as u64, yolo)?;
         let mut sample_buf = Vec::new();
-        sample_buf.try_reserve_exact(largest)
+        sample_buf
+            .try_reserve_exact(largest)
             .map_err(|e| format!("Cannot allocate movie sample: {e}"))?;
 
         let has_ctts = video.composition_offsets.iter().any(|&o| o != 0);
@@ -531,14 +534,20 @@ impl FrameReader for Mp4FrameReader {
             Mp4DecoderKind::V210(color_meta) => {
                 let meta = *color_meta;
                 self.read_sample_leased(target)?;
-                let yuv = crate::footage::unpack_v210(&self.sample_buf, self.width, self.height, meta)?;
+                let yuv =
+                    crate::footage::unpack_v210(&self.sample_buf, self.width, self.height, meta)?;
                 Ok(Some(yuv.to_rgb24()))
             }
             Mp4DecoderKind::Yuv16(chroma, color_meta) => {
                 let (ch, meta) = (*chroma, *color_meta);
                 self.read_sample_leased(target)?;
-                let yuv =
-                    crate::footage::unpack_yuv16(&self.sample_buf, self.width, self.height, ch, meta)?;
+                let yuv = crate::footage::unpack_yuv16(
+                    &self.sample_buf,
+                    self.width,
+                    self.height,
+                    ch,
+                    meta,
+                )?;
                 Ok(Some(yuv.to_rgb24()))
             }
             Mp4DecoderKind::B64a => {
@@ -574,8 +583,11 @@ impl FrameReader for Mp4FrameReader {
             }
             Mp4DecoderKind::Png => {
                 self.read_sample_leased(target)?;
-                let (frame, _) =
-                    crate::color_scopes::decode_still_picture(&self.source_path, &self.sample_buf, false)?;
+                let (frame, _) = crate::color_scopes::decode_still_picture(
+                    &self.source_path,
+                    &self.sample_buf,
+                    false,
+                )?;
                 if frame.width != self.width || frame.height != self.height {
                     return Err("PNG picture dimensions differ from the track".into());
                 }
@@ -667,7 +679,9 @@ fn avi_walk_chunks(
         file.read_exact(&mut hdr).map_err(|e| e.to_string())?;
         let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
         let data_start = pos + 8;
-        let data_end = data_start.checked_add(size).ok_or("AVI chunk size overflow")?;
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or("AVI chunk size overflow")?;
         pos = data_end
             .checked_add(size & 1)
             .ok_or("AVI chunk padding overflow")?;
@@ -709,7 +723,8 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
         if tag != b"LIST" || end - start < 4 {
             return Ok(());
         }
-        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| e.to_string())?;
         let mut kind = [0u8; 4];
         file.read_exact(&mut kind).map_err(|e| e.to_string())?;
         let body_start = start + 4;
@@ -750,7 +765,8 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
                             file.seek(SeekFrom::Start(c_start))
                                 .map_err(|e| e.to_string())?;
                             stream.format.resize_filled(len, 0, "AVI format")?;
-                            file.read_exact(&mut stream.format).map_err(|e| e.to_string())?;
+                            file.read_exact(&mut stream.format)
+                                .map_err(|e| e.to_string())?;
                         }
                         _ => {}
                     }
@@ -788,60 +804,62 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
         return Ok(None);
     }
 
-    let (codec, expected_bytes) = if matches!(&video.handler, b"v210" | b"V210")
-        || matches!(&bitmap, b"v210" | b"V210")
-    {
-        let expected = width
-            .div_ceil(48)
-            .checked_mul(128)
-            .and_then(|r| r.checked_mul(height))
-            .ok_or("AVI v210 picture size overflow")?;
-        (AviVideoCodec::V210, Some(expected))
-    } else if let Some(chroma) = crate::footage::yuv16_chroma_for_fourcc(&video.handler)
-        .or_else(|| crate::footage::yuv16_chroma_for_fourcc(&bitmap))
-    {
-        let bpp = match chroma {
-            disc_library::time_remap::ChromaSubsampling::Yuv420 => 3,
-            disc_library::time_remap::ChromaSubsampling::Yuv422 => 4,
-            disc_library::time_remap::ChromaSubsampling::Yuv444 => 6,
-        };
-        let expected = width
-            .checked_mul(height)
-            .and_then(|p| p.checked_mul(bpp))
-            .ok_or("AVI YUV16 picture size overflow")?;
-        (AviVideoCodec::Yuv16(chroma), Some(expected))
-    } else if matches!(&video.handler, b"H264" | b"h264" | b"AVC1" | b"avc1") {
-        let header_len = read_u32_le(&video.format, 0)? as usize;
-        let Some(config) = video.format.get(header_len..) else {
+    let (codec, expected_bytes) =
+        if matches!(&video.handler, b"v210" | b"V210") || matches!(&bitmap, b"v210" | b"V210") {
+            let expected = width
+                .div_ceil(48)
+                .checked_mul(128)
+                .and_then(|r| r.checked_mul(height))
+                .ok_or("AVI v210 picture size overflow")?;
+            (AviVideoCodec::V210, Some(expected))
+        } else if let Some(chroma) = crate::footage::yuv16_chroma_for_fourcc(&video.handler)
+            .or_else(|| crate::footage::yuv16_chroma_for_fourcc(&bitmap))
+        {
+            let bpp = match chroma {
+                disc_library::time_remap::ChromaSubsampling::Yuv420 => 3,
+                disc_library::time_remap::ChromaSubsampling::Yuv422 => 4,
+                disc_library::time_remap::ChromaSubsampling::Yuv444 => 6,
+            };
+            let expected = width
+                .checked_mul(height)
+                .and_then(|p| p.checked_mul(bpp))
+                .ok_or("AVI YUV16 picture size overflow")?;
+            (AviVideoCodec::Yuv16(chroma), Some(expected))
+        } else if matches!(&video.handler, b"H264" | b"h264" | b"AVC1" | b"avc1") {
+            let header_len = read_u32_le(&video.format, 0)? as usize;
+            let Some(config) = video.format.get(header_len..) else {
+                return Ok(None);
+            };
+            if config.first() != Some(&1) {
+                // Annex-B AVI falls back to budgeted legacy reader.
+                return Ok(None);
+            }
+            let mut avcc = AccountedVec::try_with_exact_capacity(
+                config.len(),
+                "video_stabilizer:avi_avcc",
+                "AVI codec configuration",
+                yolo,
+            )?;
+            avcc.extend_from_slice(config)?;
+            (AviVideoCodec::Avcc(avcc), None)
+        } else if (video.handler == [0; 4] || video.handler == *b"DIB ")
+            && bitmap == [0; 4]
+            && matches!(depth, 24 | 32)
+        {
+            let bpp = usize::from(depth / 8);
+            let stride = width
+                .checked_mul(bpp)
+                .and_then(|r| r.checked_add(3))
+                .ok_or("AVI DIB row overflow")?
+                & !3;
+            let expected = stride
+                .checked_mul(height)
+                .ok_or("AVI DIB frame size overflow")?;
+            (AviVideoCodec::Dib, Some(expected))
+        } else {
+            // Other legacy AVI codecs fall back to budgeted legacy reader.
             return Ok(None);
         };
-        if config.first() != Some(&1) {
-            // Annex-B AVI falls back to budgeted legacy reader.
-            return Ok(None);
-        }
-        let mut avcc = AccountedVec::try_with_exact_capacity(
-            config.len(), "video_stabilizer:avi_avcc", "AVI codec configuration", yolo,
-        )?;
-        avcc.extend_from_slice(config)?;
-        (AviVideoCodec::Avcc(avcc), None)
-    } else if (video.handler == [0; 4] || video.handler == *b"DIB ")
-        && bitmap == [0; 4]
-        && matches!(depth, 24 | 32)
-    {
-        let bpp = usize::from(depth / 8);
-        let stride = width
-            .checked_mul(bpp)
-            .and_then(|r| r.checked_add(3))
-            .ok_or("AVI DIB row overflow")?
-            & !3;
-        let expected = stride
-            .checked_mul(height)
-            .ok_or("AVI DIB frame size overflow")?;
-        (AviVideoCodec::Dib, Some(expected))
-    } else {
-        // Other legacy AVI codecs fall back to budgeted legacy reader.
-        return Ok(None);
-    };
 
     let audio_stream_count = streams.iter().filter(|s| s.kind == *b"auds").count();
     Ok(Some(AviHeaderInfo {
@@ -859,7 +877,13 @@ fn parse_avi_headers(path: &Path) -> R<Option<AviHeaderInfo>> {
     }))
 }
 
-fn avi_dib_to_rgb24(data: &[u8], width: usize, height: usize, depth: u16, top_down: bool) -> R<Vec<u8>> {
+fn avi_dib_to_rgb24(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    depth: u16,
+    top_down: bool,
+) -> R<Vec<u8>> {
     let pixel_bytes = usize::from(depth / 8);
     let stride = (width * pixel_bytes + 3) & !3;
     let needed = stride * height;
@@ -945,10 +969,14 @@ impl AviFrameReader {
 
         let packet_buf = AccountedVec::try_with_exact_capacity(
             spans.iter().map(|&(_, len)| len).max().unwrap_or(0),
-            "video_stabilizer:avi_packet", "AVI packet", yolo,
+            "video_stabilizer:avi_packet",
+            "AVI packet",
+            yolo,
         )?;
         let decoder_bytes = if matches!(info.codec, AviVideoCodec::Avcc(_)) {
-            (info.width as u64).saturating_mul(info.height as u64).saturating_mul(12)
+            (info.width as u64)
+                .saturating_mul(info.height as u64)
+                .saturating_mul(12)
         } else {
             0
         };
@@ -1018,10 +1046,7 @@ impl FrameReader for AviFrameReader {
                 Ok(Some(yuv.to_rgb24()))
             }
             AviVideoCodec::Avcc(_) => {
-                let dec = self
-                    .avc_decoder
-                    .as_mut()
-                    .ok_or("AVI AVC decoder missing")?;
+                let dec = self.avc_decoder.as_mut().ok_or("AVI AVC decoder missing")?;
                 let pic = dec.decode_avcc_sample(&self.packet_buf)?;
                 if (pic.width, pic.height) != (self.info.width, self.info.height) {
                     return Err("AVI AVC picture dimensions differ from header".into());
@@ -1085,7 +1110,8 @@ impl MkvFrameReader {
         // AVC can delay up to one decoded picture buffer. Monotonic streams
         // need no reorder storage. HEVC returns display-ordered signals.
         let reorder = if timing.reordered && !hevc { 16 } else { 0 };
-        let bytes = (width as u64).checked_mul(height as u64)
+        let bytes = (width as u64)
+            .checked_mul(height as u64)
             .and_then(|p| p.checked_mul(if hevc { 24 } else { 12 + 3 * reorder as u64 }))
             .and_then(|n| n.checked_add(timing.largest as u64))
             .ok_or("Matroska decoder workspace overflow")?;
@@ -1102,13 +1128,16 @@ impl MkvFrameReader {
                 crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&video.private)?,
             ),
             "V_UNCOMPRESSED" => {
-                let meta = video.color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+                let meta = video
+                    .color
+                    .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
                 match &video.fourcc() {
                     b"b64a" => Mp4DecoderKind::B64a,
                     b"v210" => Mp4DecoderKind::V210(meta),
                     other => Mp4DecoderKind::Yuv16(
                         crate::footage::yuv16_chroma_for_fourcc(other)
-                            .ok_or("Unsupported Matroska uncompressed FourCC")?, meta,
+                            .ok_or("Unsupported Matroska uncompressed FourCC")?,
+                        meta,
                     ),
                 }
             }
@@ -1116,8 +1145,14 @@ impl MkvFrameReader {
         };
         Ok(Self {
             pictures: timing.pictures,
-            stream, decoder, _decoder_lease: lease, width, height, reorder,
-            pending: Vec::with_capacity(reorder + 1), ended: false,
+            stream,
+            decoder,
+            _decoder_lease: lease,
+            width,
+            height,
+            reorder,
+            pending: Vec::with_capacity(reorder + 1),
+            ended: false,
         })
     }
 }
@@ -1157,9 +1192,12 @@ impl FrameReader for MkvFrameReader {
                     let (matrix, full) = crate::legacy_footage::mkv_avc_colour(dec, colour, w, h);
                     color::yuv420p_matrix_to_rgb24(&pic.y, &pic.u, &pic.v, w, h, matrix, full)?
                 }
-                Mp4DecoderKind::V210(meta) => crate::footage::unpack_v210(data, w, h, *meta)?.to_rgb24(),
-                Mp4DecoderKind::Yuv16(chroma, meta) =>
-                    crate::footage::unpack_yuv16(data, w, h, *chroma, *meta)?.to_rgb24(),
+                Mp4DecoderKind::V210(meta) => {
+                    crate::footage::unpack_v210(data, w, h, *meta)?.to_rgb24()
+                }
+                Mp4DecoderKind::Yuv16(chroma, meta) => {
+                    crate::footage::unpack_yuv16(data, w, h, *chroma, *meta)?.to_rgb24()
+                }
                 Mp4DecoderKind::B64a => crate::footage::unpack_b64a(data, w, h)?.to_rgb24(),
                 _ => return Err("Unexpected Matroska decoder".into()),
             };
@@ -1219,7 +1257,8 @@ impl FrameReader for BudgetedFallbackReader {
     fn next_frame(&mut self) -> R<Option<Vec<u8>>> {
         let frame = self.frames.pop_front();
         let live_bytes: u64 = self.frames.iter().map(|f| f.capacity() as u64).sum();
-        self.lease.resize("video_stabilizer:fallback_frames", live_bytes, self.yolo)?;
+        self.lease
+            .resize("video_stabilizer:fallback_frames", live_bytes, self.yolo)?;
         Ok(frame)
     }
 }
@@ -1229,7 +1268,9 @@ impl FrameReader for BudgetedFallbackReader {
 // ---------------------------------------------------------------------------
 
 fn read_source_audio_budgeted(
-    path: &Path, count: usize, yolo: bool,
+    path: &Path,
+    count: usize,
+    yolo: bool,
 ) -> R<(Vec<Soundtrack>, BudgetLease)> {
     let matroska = is_mkv_path(path);
     let mut lease = BudgetLease::empty();
@@ -1241,18 +1282,29 @@ fn read_source_audio_budgeted(
         } else {
             crate::legacy_footage::read_avi_audio_track
         };
-        let mut retained = (count as u64).checked_mul(size_of::<Soundtrack>() as u64)
+        let mut retained = (count as u64)
+            .checked_mul(size_of::<Soundtrack>() as u64)
             .ok_or("Audio track storage overflow")?;
         lease.resize("video_stabilizer:audio_read", retained, yolo)?;
         let mut tracks = Vec::with_capacity(count);
         for index in 0..count {
-            let available = if yolo { None } else { Some(memory_budget::cached_shared_status().headroom_system) };
+            let available = if yolo {
+                None
+            } else {
+                Some(memory_budget::cached_shared_status().headroom_system)
+            };
             if let Some(bytes) = available {
-                lease.resize("video_stabilizer:audio_read", retained.checked_add(bytes)
-                    .ok_or("Audio reservation overflow")?, false)?;
+                lease.resize(
+                    "video_stabilizer:audio_read",
+                    retained
+                        .checked_add(bytes)
+                        .ok_or("Audio reservation overflow")?,
+                    false,
+                )?;
             }
             let (track, _, _) = read_track(path, index, available)?;
-            retained = retained.checked_add((track.samples.capacity() as u64) * 4)
+            retained = retained
+                .checked_add((track.samples.capacity() as u64) * 4)
                 .ok_or("Audio storage overflow")?;
             lease.resize("video_stabilizer:audio_pcm", retained, yolo)?;
             tracks.push(track);
@@ -1270,7 +1322,11 @@ fn read_source_audio_budgeted(
     if tracks.len() != count {
         return Err("The source audio track count changed during stabilisation".into());
     }
-    if tracks.is_empty() || tracks.iter().any(|t| t.channels == 0 || t.samples.is_empty()) {
+    if tracks.is_empty()
+        || tracks
+            .iter()
+            .any(|t| t.channels == 0 || t.samples.is_empty())
+    {
         return Err("The source audio track has no decodable samples".into());
     }
     for tr in &mut tracks {
@@ -1284,9 +1340,12 @@ fn read_source_audio_budgeted(
     );
     let live_bytes = tracks.iter().try_fold(
         (tracks.capacity() * size_of::<Soundtrack>()) as u64,
-        |total, t| total.checked_add((t.samples.capacity() * size_of::<f32>()) as u64)
-            .and_then(|n| n.checked_add(t.name.capacity() as u64))
-            .ok_or("Audio storage overflow"),
+        |total, t| {
+            total
+                .checked_add((t.samples.capacity() * size_of::<f32>()) as u64)
+                .and_then(|n| n.checked_add(t.name.capacity() as u64))
+                .ok_or("Audio storage overflow")
+        },
     )?;
     lease.resize("video_stabilizer:audio_pcm", live_bytes, yolo)?;
     Ok((tracks, lease))
@@ -1372,7 +1431,10 @@ struct AudioRoute {
     output: usize,
     written: bool,
     priority: (bool, bool),
-    transcode: Option<(crate::media_pipeline::aac_lc::AacLcStreamDecoder, AacPcmStream)>,
+    transcode: Option<(
+        crate::media_pipeline::aac_lc::AacLcStreamDecoder,
+        AacPcmStream,
+    )>,
 }
 
 impl MatroskaAudio {
@@ -1385,8 +1447,10 @@ impl MatroskaAudio {
             if t.codec == "A_FLAC" && !iso && bitrate == 0 && !t.private.is_empty() {
                 continue;
             }
-            if !matches!(t.codec.as_str(), "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC")
-                || t.private.len() != 2
+            if !matches!(
+                t.codec.as_str(),
+                "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC"
+            ) || t.private.len() != 2
             {
                 return Ok(None);
             }
@@ -1400,8 +1464,13 @@ impl MatroskaAudio {
         for track in stream.audio() {
             // Per-channel overlap, spectral workspace, PCM and encoder
             // buffers for one AAC access unit, never a full track of PCM.
-            let scratch = if bitrate == 0 { 0 } else { track.channels as u64 * 1024 * 32 };
-            bytes = bytes.checked_add(size_of::<AudioRoute>() as u64 + scratch)
+            let scratch = if bitrate == 0 {
+                0
+            } else {
+                track.channels as u64 * 1024 * 32
+            };
+            bytes = bytes
+                .checked_add(size_of::<AudioRoute>() as u64 + scratch)
                 .ok_or("Matroska audio workspace overflow")?;
         }
         let workspace = BudgetLease::reserve("video_stabilizer:mkv_audio", bytes, yolo)?;
@@ -1411,7 +1480,8 @@ impl MatroskaAudio {
                 None
             } else {
                 let decoder = crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(
-                    track.channels, track.rate,
+                    track.channels,
+                    track.rate,
                 )?;
                 let encoder = AacEncoder::new(track.rate, track.channels as u16, bitrate);
                 Some((decoder, AacPcmStream::new(encoder)))
@@ -1420,7 +1490,10 @@ impl MatroskaAudio {
                 input: track.number,
                 output: 0,
                 written: false,
-                priority: (!track.language.eq_ignore_ascii_case(b"eng"), !track.default_track),
+                priority: (
+                    !track.language.eq_ignore_ascii_case(b"eng"),
+                    !track.default_track,
+                ),
                 transcode,
             });
         }
@@ -1428,7 +1501,12 @@ impl MatroskaAudio {
             return Err("Matroska audio tracks changed during stabilisation".into());
         }
         routes.sort_by_key(|r| r.priority);
-        Ok(Some(Self { stream, routes, pending: None, _workspace: workspace }))
+        Ok(Some(Self {
+            stream,
+            routes,
+            pending: None,
+            _workspace: workspace,
+        }))
     }
 
     fn copy_until(
@@ -1455,16 +1533,23 @@ impl MatroskaAudio {
                 self.pending = Some(p);
                 return Ok(());
             }
-            let route = self.routes.iter_mut().find(|r| r.input == p.track)
+            let route = self
+                .routes
+                .iter_mut()
+                .find(|r| r.input == p.track)
                 .ok_or("Unknown Matroska audio track")?;
             let data = self.stream.read(p)?;
             if let Some((decoder, encoder)) = &mut route.transcode {
                 let mut pcm = Vec::new();
                 decoder.decode_frame(data, &mut pcm)?;
-                let samples: Vec<_> = pcm.iter()
+                let samples: Vec<_> = pcm
+                    .iter()
                     .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
                     .collect();
-                let frame = encoder.push(&samples).pop().ok_or("Missing transcoded audio packet")?;
+                let frame = encoder
+                    .push(&samples)
+                    .pop()
+                    .ok_or("Missing transcoded audio packet")?;
                 write(route.output, ms, &frame.data)?;
             } else {
                 write(route.output, ms, data)?;
@@ -1508,10 +1593,15 @@ fn streaming_encoder(
     workers: usize,
     yolo: bool,
 ) -> R<(RealH264Encoder, ComputeTopology, BudgetLease)> {
-    let mut topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+    let mut topology =
+        crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     topology.default_workers = workers.max(1);
     let config = H264EncoderConfig::new_rational(
-        info.width, info.height, info.fps.0, info.fps.1, bitrate_kbps,
+        info.width,
+        info.height,
+        info.fps.0,
+        info.fps.1,
+        bitrate_kbps,
     );
     let bytes = RealH264Encoder::streaming_working_bytes(&config, &topology)?
         .checked_add((info.sample_durations.len() as u64) * size_of::<u32>() as u64)
@@ -1531,7 +1621,13 @@ struct PendingOutput {
 impl PendingOutput {
     fn open(output: &Path) -> R<(Self, File)> {
         let (scratch, file) = mp4::open_unique_scratch_file(output, "program")?;
-        Ok((Self { scratch, destination: output.to_owned() }, file))
+        Ok((
+            Self {
+                scratch,
+                destination: output.to_owned(),
+            },
+            file,
+        ))
     }
 
     fn publish(mut self) -> R<()> {
@@ -1616,8 +1712,7 @@ impl IsoStreamingSink {
                 asc,
             ));
             let total_ticks = total_output_ticks(info, frame_count);
-            let total_samples = ((total_ticks
-                .saturating_mul(u128::from(SILENT_AUDIO_SAMPLE_RATE))
+            let total_samples = ((total_ticks.saturating_mul(u128::from(SILENT_AUDIO_SAMPLE_RATE))
                 + u128::from(timescale) / 2)
                 / u128::from(timescale))
             .max(1) as u64;
@@ -1626,11 +1721,19 @@ impl IsoStreamingSink {
                 encoder: aac,
                 total_samples_per_channel: total_samples,
             }
-        } else if let Some(mut copy) = MatroskaAudio::open(source, audio_bitrate_kbps, true, yolo)? {
+        } else if let Some(mut copy) = MatroskaAudio::open(source, audio_bitrate_kbps, true, yolo)?
+        {
             for route in &mut copy.routes {
-                let track = copy.stream.audio().find(|t| t.number == route.input).ok_or("Missing audio track")?;
+                let track = copy
+                    .stream
+                    .audio()
+                    .find(|t| t.number == route.input)
+                    .ok_or("Missing audio track")?;
                 route.output = writer.add_audio(AudioTrackSpec::aac(
-                    &clean_track_name(&track.name), track.language, track.rate, track.channels as u16,
+                    &clean_track_name(&track.name),
+                    track.language,
+                    track.rate,
+                    track.channels as u16,
                     [track.private[0], track.private[1]],
                 ));
                 writer.set_audio_frame_samples(route.output, 1024);
@@ -1790,7 +1893,9 @@ fn build_decoded_iso_audio_plan(
         let scratch = u64::try_from(4 * resampled + tr.channels as u128 * block * 32)
             .map_err(|_| "Audio encoder workspace overflow")?;
         encode_lease.resize(
-            "video_stabilizer:audio_encode", scratch.max(encode_lease.reserved_bytes()), yolo,
+            "video_stabilizer:audio_encode",
+            scratch.max(encode_lease.reserved_bytes()),
+            yolo,
         )?;
         if use_alac {
             let cookie = alac::AlacStreamEncoder::new(tr.sample_rate, tr.channels)?.magic_cookie();
@@ -1860,7 +1965,8 @@ impl ProgramSink for IsoStreamingSink {
         match self.audio_plan {
             IsoAudioPlan::Matroska(mut copy) => {
                 copy.copy_until(u64::MAX, |out, _, data| {
-                    self.writer.write_audio_sample_with_duration(out, data, 1024)
+                    self.writer
+                        .write_audio_sample_with_duration(out, data, 1024)
                 })?;
             }
             IsoAudioPlan::SilentAac {
@@ -1873,8 +1979,15 @@ impl ProgramSink for IsoStreamingSink {
                 let mut remaining = total_samples_per_channel;
                 while remaining > 0 {
                     let take = remaining.min(1024) as usize;
-                    let pkt = stream.push(&zeros).pop().ok_or("Missing encoded silent audio packet")?;
-                    self.writer.write_audio_sample_with_duration(track_index, &pkt.data, take as u32)?;
+                    let pkt = stream
+                        .push(&zeros)
+                        .pop()
+                        .ok_or("Missing encoded silent audio packet")?;
+                    self.writer.write_audio_sample_with_duration(
+                        track_index,
+                        &pkt.data,
+                        take as u32,
+                    )?;
                     remaining -= take as u64;
                 }
             }
@@ -1888,9 +2001,7 @@ impl ProgramSink for IsoStreamingSink {
                     .map_err(|e| format!("Cannot read {}: {e}", source_path.display()))?;
                 let mut buf = Vec::new();
                 let mut buf_lease = BudgetLease::empty();
-                for (src_idx, out_idx) in
-                    source_track_indices.into_iter().zip(out_track_indices)
-                {
+                for (src_idx, out_idx) in source_track_indices.into_iter().zip(out_track_indices) {
                     let track = &tracks[src_idx];
                     let default_spf = match track.codec.as_str() {
                         "ac-3" => 1536,
@@ -1932,17 +2043,19 @@ impl ProgramSink for IsoStreamingSink {
                 audio_bitrate_kbps,
             } => {
                 for (tr, out_idx) in tracks.into_iter().zip(out_track_indices) {
-                    let use_alac =
-                        prefer_alac || !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8);
+                    let use_alac = prefer_alac || !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8);
                     if use_alac {
-                        let mut encoder = alac::AlacStreamEncoder::new(tr.sample_rate, tr.channels)?;
+                        let mut encoder =
+                            alac::AlacStreamEncoder::new(tr.sample_rate, tr.channels)?;
                         for chunk in tr.samples.chunks(4096 * tr.channels) {
                             for (packet, duration) in encoder.push_f32(chunk)? {
-                                self.writer.write_audio_sample_with_duration(out_idx, &packet, duration)?;
+                                self.writer
+                                    .write_audio_sample_with_duration(out_idx, &packet, duration)?;
                             }
                         }
                         if let Some((packet, duration)) = encoder.finish()? {
-                            self.writer.write_audio_sample_with_duration(out_idx, &packet, duration)?;
+                            self.writer
+                                .write_audio_sample_with_duration(out_idx, &packet, duration)?;
                         }
                     } else {
                         let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
@@ -1958,15 +2071,24 @@ impl ProgramSink for IsoStreamingSink {
                         for slice in samples.chunks(chunk_len) {
                             i16_chunk.clear();
                             for &s in slice {
-                                i16_chunk.push((f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16);
+                                i16_chunk
+                                    .push((f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16);
                             }
                             for frame in stream.push(&i16_chunk) {
-                                self.writer.write_audio_sample_with_duration(out_idx, &frame.data, 1024)?;
+                                self.writer.write_audio_sample_with_duration(
+                                    out_idx,
+                                    &frame.data,
+                                    1024,
+                                )?;
                             }
                         }
                         for frame in stream.finish() {
                             let tail = (samples.len() / tr.channels) % 1024;
-                            self.writer.write_audio_sample_with_duration(out_idx, &frame.data, tail as u32)?;
+                            self.writer.write_audio_sample_with_duration(
+                                out_idx,
+                                &frame.data,
+                                tail as u32,
+                            )?;
                         }
                     }
                 }
@@ -2049,9 +2171,8 @@ impl MkvStreamingSink {
         let (encoder, topology, working_lease) =
             streaming_encoder(info, bitrate_kbps, workers, yolo)?;
 
-        let default_duration_ns =
-            ((1_000_000_000u128 * u128::from(fps.1) + u128::from(fps.0) / 2) / u128::from(fps.0))
-                as u64;
+        let default_duration_ns = ((1_000_000_000u128 * u128::from(fps.1) + u128::from(fps.0) / 2)
+            / u128::from(fps.0)) as u64;
         let mut specs = vec![MkvTrackSpec {
             track_number: 1,
             codec_id: "V_MPEG4/ISO/AVC".to_owned(),
@@ -2085,8 +2206,7 @@ impl MkvStreamingSink {
                 },
             });
             let total_ticks = total_output_ticks(info, frame_count);
-            let total_samples = ((total_ticks
-                .saturating_mul(u128::from(SILENT_AUDIO_SAMPLE_RATE))
+            let total_samples = ((total_ticks.saturating_mul(u128::from(SILENT_AUDIO_SAMPLE_RATE))
                 + u128::from(timescale) / 2)
                 / u128::from(timescale))
             .max(1) as u64;
@@ -2096,9 +2216,14 @@ impl MkvStreamingSink {
                 written_samples: 0,
                 total_samples,
             }
-        } else if let Some(mut copy) = MatroskaAudio::open(source, audio_bitrate_kbps, false, yolo)? {
+        } else if let Some(mut copy) = MatroskaAudio::open(source, audio_bitrate_kbps, false, yolo)?
+        {
             for (i, route) in copy.routes.iter_mut().enumerate() {
-                let track = copy.stream.audio().find(|t| t.number == route.input).ok_or("Missing audio track")?;
+                let track = copy
+                    .stream
+                    .audio()
+                    .find(|t| t.number == route.input)
+                    .ok_or("Missing audio track")?;
                 route.output = i + 2;
                 specs.push(MkvTrackSpec {
                     track_number: route.output as u64,
@@ -2109,7 +2234,8 @@ impl MkvStreamingSink {
                     default_track: i == 0,
                     kind: MkvTrackKind::Audio {
                         sample_rate: track.rate,
-                        channels: u16::try_from(track.channels).map_err(|_| "Invalid audio channel count")?,
+                        channels: u16::try_from(track.channels)
+                            .map_err(|_| "Invalid audio channel count")?,
                     },
                 });
             }
@@ -2120,38 +2246,64 @@ impl MkvStreamingSink {
             let mut encoded = Vec::with_capacity(tracks.len());
             for (i, tr) in tracks.into_iter().enumerate() {
                 if !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8) {
-                    return Err("The requested AAC bitrate requires a supported channel layout".into());
+                    return Err(
+                        "The requested AAC bitrate requires a supported channel layout".into(),
+                    );
                 }
                 let number = i as u64 + 2;
                 let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
                 let resampled = if rate == tr.sample_rate {
                     0
                 } else {
-                    (tr.samples.len() as u128 * u128::from(rate)).div_ceil(u128::from(tr.sample_rate))
+                    (tr.samples.len() as u128 * u128::from(rate))
+                        .div_ceil(u128::from(tr.sample_rate))
                         + tr.channels as u128
                 };
                 let extra = u64::try_from(4 * resampled + (tr.channels as u128 * 1024 * 32))
                     .map_err(|_| "AAC workspace overflow")?;
-                scratch.resize("video_stabilizer:audio_encode", scratch.reserved_bytes()
-                    .checked_add(extra).ok_or("Audio workspace overflow")?, yolo)?;
+                scratch.resize(
+                    "video_stabilizer:audio_encode",
+                    scratch
+                        .reserved_bytes()
+                        .checked_add(extra)
+                        .ok_or("Audio workspace overflow")?,
+                    yolo,
+                )?;
                 let encoder = AacEncoder::new(rate, tr.channels as u16, audio_bitrate_kbps);
                 specs.push(MkvTrackSpec {
-                    track_number: number, codec_id: "A_AAC".into(),
+                    track_number: number,
+                    codec_id: "A_AAC".into(),
                     codec_private: encoder.audio_specific_config().to_vec(),
-                    language: tr.language, name: clean_track_name(&tr.name), default_track: i == 0,
-                    kind: MkvTrackKind::Audio { sample_rate: rate, channels: tr.channels as u16 },
+                    language: tr.language,
+                    name: clean_track_name(&tr.name),
+                    default_track: i == 0,
+                    kind: MkvTrackKind::Audio {
+                        sample_rate: rate,
+                        channels: tr.channels as u16,
+                    },
                 });
-                let samples = if rate == tr.sample_rate { tr.samples } else {
+                let samples = if rate == tr.sample_rate {
+                    tr.samples
+                } else {
                     resample_f32(&tr.samples, tr.channels, tr.sample_rate, rate)
                 };
                 encoded.push(MkvAacTrack {
-                    number, samples, position: 0, rate, channels: tr.channels,
+                    number,
+                    samples,
+                    position: 0,
+                    rate,
+                    channels: tr.channels,
                     encoder: AacPcmStream::new(encoder),
                 });
             }
-            MkvAudioState::Aac { tracks: encoded, _pcm: pcm, _scratch: scratch }
+            MkvAudioState::Aac {
+                tracks: encoded,
+                _pcm: pcm,
+                _scratch: scratch,
+            }
         } else {
-            let (tracks, pcm_lease) = read_source_audio_budgeted(source, info.audio_track_count, yolo)?;
+            let (tracks, pcm_lease) =
+                read_source_audio_budgeted(source, info.audio_track_count, yolo)?;
             let mut pkt_lease = BudgetLease::empty();
             let mut prepared = Vec::with_capacity(tracks.len());
             let mut total_pkt_bytes = 0u64;
@@ -2160,7 +2312,8 @@ impl MkvStreamingSink {
                 let pcm = soundtrack_to_pcm(tr);
                 // Quantised i64 samples, per-channel blocks, packet and queue
                 // storage overlap the input PCM during lossless encoding.
-                let peak = (pcm.samples.len() as u64).checked_mul(32)
+                let peak = (pcm.samples.len() as u64)
+                    .checked_mul(32)
                     .and_then(|n| n.checked_add(total_pkt_bytes))
                     .ok_or("Matroska lossless audio storage overflow")?;
                 pkt_lease.resize("video_stabilizer:mkv_audio_pkts", peak, yolo)?;
@@ -2180,9 +2333,9 @@ impl MkvStreamingSink {
                 let rate = u64::from(pcm.sample_rate.max(1));
                 let mut pos = 0u64;
                 let mut queue = VecDeque::with_capacity(frames.len());
-                total_pkt_bytes = total_pkt_bytes.checked_add(
-                    (queue.capacity() * size_of::<(u64, Vec<u8>)>()) as u64,
-                ).ok_or("Audio packet table overflow")?;
+                total_pkt_bytes = total_pkt_bytes
+                    .checked_add((queue.capacity() * size_of::<(u64, Vec<u8>)>()) as u64)
+                    .ok_or("Audio packet table overflow")?;
                 for (data, frame_samples) in frames {
                     let pts_ms = (pos.saturating_mul(1000)) / rate;
                     pos = pos.saturating_add(u64::from(frame_samples));
@@ -2224,9 +2377,10 @@ impl MkvStreamingSink {
     fn flush_audio_up_to(&mut self, up_to_ms: u64, flush_all: bool) -> R<()> {
         match &mut self.audio {
             MkvAudioState::Matroska(copy) => {
-                copy.copy_until(if flush_all { u64::MAX } else { up_to_ms }, |out, ms, data| {
-                    self.writer.write_block(out as u64, ms, true, data)
-                })?;
+                copy.copy_until(
+                    if flush_all { u64::MAX } else { up_to_ms },
+                    |out, ms, data| self.writer.write_block(out as u64, ms, true, data),
+                )?;
             }
             MkvAudioState::SilentAac {
                 track_number,
@@ -2236,14 +2390,17 @@ impl MkvStreamingSink {
             } => {
                 let zeros = [0i16; 1024 * 2];
                 while *written_samples < *total_samples {
-                    let next_ms =
-                        (*written_samples * 1000) / u64::from(SILENT_AUDIO_SAMPLE_RATE);
+                    let next_ms = (*written_samples * 1000) / u64::from(SILENT_AUDIO_SAMPLE_RATE);
                     if !flush_all && next_ms > up_to_ms {
                         break;
                     }
                     let take = (*total_samples - *written_samples).min(1024);
-                    let pkt = stream.push(&zeros).pop().ok_or("Missing encoded silent audio packet")?;
-                    self.writer.write_block(*track_number, next_ms, true, &pkt.data)?;
+                    let pkt = stream
+                        .push(&zeros)
+                        .pop()
+                        .ok_or("Missing encoded silent audio packet")?;
+                    self.writer
+                        .write_block(*track_number, next_ms, true, &pkt.data)?;
                     *written_samples += take;
                 }
             }
@@ -2260,8 +2417,13 @@ impl MkvStreamingSink {
                         for (dst, src) in block.iter_mut().zip(&tr.samples[tr.position..end]) {
                             *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         }
-                        let packet = tr.encoder.push(&block).pop().ok_or("Missing encoded audio packet")?;
-                        self.writer.write_block(tr.number, pts, true, &packet.data)?;
+                        let packet = tr
+                            .encoder
+                            .push(&block)
+                            .pop()
+                            .ok_or("Missing encoded audio packet")?;
+                        self.writer
+                            .write_block(tr.number, pts, true, &packet.data)?;
                         tr.position = end;
                     }
                 }
