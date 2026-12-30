@@ -218,12 +218,11 @@ fn png_size(p: &[u8]) -> R<(u32, u32, u16)> {
     }
     Ok((w, h, depth * channels))
 }
-/// An independently decodable picture format for a replacement video track.
-pub(super) struct VideoEntry {
+/// All samples delivered by this writer are independently decodable.
+pub(crate) struct IntraFormat {
     pub dimensions: (u32, u32, u16),
     pub codec: [u8; 4],
-    pub config: [u8; 4],
-    pub record: Vec<u8>,
+    pub config: Option<([u8; 4], Vec<u8>)>,
 }
 
 fn video_stbl(
@@ -232,11 +231,11 @@ fn video_stbl(
     durations: &[u32],
     first_pts: i32,
     offset: u64,
-    format: &VideoEntry,
+    format: &IntraFormat,
 ) -> R<Vec<u8>> {
     let (w, h, depth) = format.dimensions;
     if w > 65535 || h > 65535 {
-        return Err("PNG dimensions exceed MOV sample entry".into());
+        return Err("Picture dimensions exceed movie sample entry".into());
     }
     let mut entry = vec![0u8; 78];
     entry[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -247,25 +246,27 @@ fn video_stbl(
     entry[40..42].copy_from_slice(&1u16.to_be_bytes());
     entry[74..76].copy_from_slice(&depth.to_be_bytes());
     entry[76..78].copy_from_slice(&0xffffu16.to_be_bytes());
-    if !format.record.is_empty() {
-        entry.extend(atom(&format.config, &format.record)?);
+    if let Some((tag, body)) = &format.config {
+        entry.extend(atom(tag, body)?);
     }
-    // An in-place correction keeps the source geometry and colour space.
-    // Grading exports, on the other hand, may change both.
+    // An ungraded review movie keeps the source display and colour
+    // metadata. A grade supplies its own PNG colour information.
     if format.codec != *b"png " {
-        let sd = find(old, b"stsd")?
+        let descriptions = find(old, b"stsd")?
             .get(8..)
-            .ok_or("Missing sample description")?;
-        let (_, begin, end) = *children(sd)?.first().ok_or("Missing visual sample entry")?;
-        let boxes = sd[begin..end]
-            .get(78..)
-            .ok_or("Short visual sample entry")?;
-        for (tag, start, end) in children(boxes)? {
+            .ok_or("Truncated sample table")?;
+        let (_, start, end) = children(descriptions)?.first().copied()
+            .ok_or("Missing visual sample entry")?;
+        let extra = descriptions
+            .get(start + 78..end)
+            .ok_or("Truncated visual sample")?;
+        for (tag, s, e) in children(extra)? {
             if matches!(
                 &tag,
-                b"colr" | b"clap" | b"pasp" | b"fiel" | b"mdcv" | b"clli" | b"st3d" | b"sv3d"
-            ) {
-                entry.extend(atom(&tag, &boxes[start..end])?);
+                b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama" | b"st3d" | b"sv3d"
+            )
+            {
+                entry.extend(atom(&tag, &extra[s..e])?);
             }
         }
     }
@@ -434,13 +435,13 @@ fn transform_trak(
     first_pts: i32,
     video_offset: u64,
     mapping: &HashMap<u64, u64>,
-    dim: &VideoEntry,
+    format: &IntraFormat,
 ) -> R<Vec<u8>> {
     replace(trak, b"mdia", &mut |mdia| {
         replace(mdia, b"minf", &mut |minf| {
             replace(minf, b"stbl", &mut |stbl| {
                 if video {
-                    video_stbl(stbl, sizes, durations, first_pts, video_offset, dim)
+                    video_stbl(stbl, sizes, durations, first_pts, video_offset, format)
                 } else {
                     audio_stbl(stbl, mapping)
                 }
@@ -503,33 +504,38 @@ pub(super) fn render(
     if !matches!(format, "mp4" | "mov") {
         return render_timeline(source, output, out, format, cancelled, grade);
     }
-    render_iso(source, out, true, cancelled, |input, count, write| {
+    rewrite_iso(source, out, true, cancelled, |input, out, count| {
+        let mut sizes = Vec::with_capacity(count);
         let mut dimensions = None;
         visit_iso(source, input, preserve, count, cancelled, &mut |picture| {
             let p = grade(picture)?;
             let dim = png_size(&p)?;
-            if dimensions.replace(dim).is_some_and(|old| old != dim) {
-                return Err("movie frame dimensions changed".into());
+            if dimensions.is_some_and(|old| old != dim) {
+                return Err("Movie frame dimensions changed".into());
             }
-            write(&p)
+            dimensions = Some(dim);
+            sizes.push(u32::try_from(p.len()).map_err(|_| "PNG sample exceeds 4 GiB")?);
+            out.write_all(&p).map_err(|e| e.to_string())
         })?;
-        Ok(VideoEntry {
-            dimensions: dimensions.ok_or("Movie has no display pictures")?,
-            codec: *b"png ",
-            config: [0; 4],
-            record: Vec::new(),
-        })
+        Ok((
+            IntraFormat {
+                dimensions: dimensions.ok_or("Movie has no display pictures")?,
+                codec: *b"png ",
+                config: None,
+            },
+            sizes,
+        ))
     })
 }
 
-/// Replace only video samples. Keep source edit lists, track clocks, display
-/// matrices, chapters, subtitle samples and all audio tracks in source order.
-pub(super) fn render_iso(
+/// Feed newly encoded pictures in display order. Keep edit lists, track
+/// clocks, chapters and the original audio samples, even with VFR or B frames.
+pub(crate) fn rewrite_iso(
     source: &Path,
     out: &mut File,
     quicktime: bool,
     cancelled: &dyn Fn() -> bool,
-    encode: impl FnOnce(&mut File, usize, &mut dyn FnMut(&[u8]) -> R<()>) -> R<VideoEntry>,
+    encode: impl FnOnce(&mut File, &mut File, usize) -> R<(IntraFormat, Vec<u32>)>,
 ) -> R<usize> {
     let mut input = File::open(source).map_err(|e| e.to_string())?;
     let len = input.metadata().map_err(|e| e.to_string())?.len();
@@ -583,7 +589,7 @@ pub(super) fn render_iso(
             (durations, first_pts) = presentation_durations(stbl)?
         } else if matches!(
             &handler[8..12],
-            b"soun" | b"subt" | b"sbtl" | b"text" | b"clcp" | b"tmcd"
+            b"soun" | b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp" | b"tmcd"
         ) {
             chunks.extend(audio_chunks(stbl, &media)?);
         } else {
@@ -591,7 +597,7 @@ pub(super) fn render_iso(
         }
     }
     if video_count != 1 {
-        return Err("Movie requires exactly one video track".into());
+        return Err("Movie export requires exactly one video track".into());
     }
     let ftyp_box = atom(
         b"ftyp",
@@ -607,19 +613,15 @@ pub(super) fn render_iso(
     let video_header = out.stream_position().map_err(|e| e.to_string())?;
     out.write_all(&[0; 16]).map_err(|e| e.to_string())?;
     let video_offset = video_header + 16;
-    let mut sizes = Vec::with_capacity(durations.len());
-    let format = encode(&mut input, durations.len(), &mut |p| {
-        sizes.push(u32::try_from(p.len()).map_err(|_| "Video sample exceeds 4 GiB")?);
-        out.write_all(p).map_err(|e| e.to_string())
-    })?;
-    if sizes.is_empty() || sizes.len() != durations.len() {
-        return Err("Encoded picture count does not match source timing".into());
+    let (format, sizes) = encode(&mut input, out, durations.len())?;
+    if sizes.is_empty() || sizes.len() != durations.len() || sizes.contains(&0) {
+        return Err("Encoded samples do not match the video timeline".into());
     }
     chunks.sort_unstable_by_key(|c| c.0);
     let mut mapping = HashMap::new();
     for (old, bytes) in chunks {
         if cancelled() {
-            return Err("Movie grade cancelled".into());
+            return Err("Movie export cancelled".into());
         }
         if mapping.contains_key(&old) {
             continue;
@@ -894,7 +896,7 @@ pub(super) fn matroska_sound(
     Ok(())
 }
 
-pub(super) fn write_sound(
+pub(crate) fn write_sound(
     writer: &mut Mp4Writer,
     audio: &[crate::audio_mastering::Soundtrack],
     cancelled: &dyn Fn() -> bool,

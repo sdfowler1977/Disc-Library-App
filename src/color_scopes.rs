@@ -3930,6 +3930,18 @@ pub(crate) fn encode_rgba8_png(width: u32, height: u32, rgba: &[u8]) -> R<Vec<u8
     media::encode_rgba8_png_direct(width, height, rgba)
 }
 
+/// Encode straight-alpha 8-bit RGBA pixels as an 8-bit RGBA PNG preserving
+/// optional `cICP` primaries/transfer metadata needed for playback.
+pub(crate) fn encode_rgba8_png_with_cicp(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+) -> R<Vec<u8>> {
+    media::encode_rgba8_png_cicp_direct(width, height, rgba, primaries, transfer)
+}
+
 /// Encode 16-bit RGB or straight-alpha RGBA samples (`width * height` pixels)
 /// as a standards-compliant 16-bit PNG (`bit_depth = 16`, `color_type = 2` or
 /// `6`), preserving optional `cICP` color metadata.
