@@ -7085,7 +7085,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "dts_decode",
         "DTS Coherent Acoustics core decoder (status, inspect, decode) for a bare DTS core stream; the core is decoded to a wave file and the extension substreams of DTS-HD and of DTS-ES are reported but not reconstructed",
-        r#"{"action":"status","source":"","output":"","mode":"decode","channels":0,"workers":0}"#,
+        r#"{"mode":"decode","channels":0,"workers":0}"#,
     ),
     (
         "disc_mastering",

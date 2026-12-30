@@ -489,6 +489,7 @@ fn properties(name: &str, props: &mut Value) {
             // the channel count names a layout the mixer can reach.
             props["channels"] = json!({"type":"integer","minimum":0,"maximum":8});
             props["mode"] = json!({"type":"string","enum":["decode","passthrough"]});
+            props["workers"] = json!({"type":"integer","minimum":0});
         }
         _ => sound::properties(name, props),
     }
