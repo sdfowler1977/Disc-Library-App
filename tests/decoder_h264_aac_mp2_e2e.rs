@@ -38,8 +38,6 @@ pub mod metadata;
 pub mod mp2;
 #[path = "../src/media_pipeline/mp4.rs"]
 pub mod mp4;
-#[path = "../src/media_pipeline/ac3.rs"]
-pub mod ac3;
 #[path = "../src/media_pipeline/dts.rs"]
 pub mod dts;
 #[path = "../src/media_pipeline/dts_tables.rs"]
