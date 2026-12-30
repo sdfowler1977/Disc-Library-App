@@ -4,6 +4,7 @@
 pub use disc_library::audio_ducking;
 pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
+pub use disc_library::intro_credits_markers;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::frame_interpolation;
@@ -2793,6 +2794,34 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn intro_credits_markers_workers_has_no_256_cap() {
+    let mut registry = SettingsRegistry::new();
+    let descriptor = registry
+        .descriptor("intro_credits_markers.workers")
+        .expect("intro_credits_markers.workers is registered");
+    assert_eq!(descriptor.rule, Rule::NonNegative);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Explicit worker counts above 256 are accepted without clamping so YOLO
+    // and high-core runs are never artificially capped.
+    registry
+        .set_user("intro_credits_markers.workers", SettingValue::Int(512))
+        .expect("workers above 256 must be accepted");
+    assert_eq!(
+        registry.get_int("intro_credits_markers.workers").unwrap(),
+        512
+    );
+
+    // Negative worker counts remain refused.
+    assert!(
+        registry
+            .set_user("intro_credits_markers.workers", SettingValue::Int(-1))
+            .is_err(),
+        "negative worker counts must be refused"
+    );
+}
+
+#[test]
 fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
@@ -3090,6 +3119,23 @@ fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
 }
 
 #[test]
+fn media_metadata_refresh_fields_and_sort_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("library.search.refresh").unwrap(), "incremental");
+    assert_eq!(reg.get_text("library.search.fields").unwrap(), "");
+    for field in ["artist", "album", "bitrate", "track"] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into())).unwrap();
+    }
+    reg.set_user("library.search.refresh", SettingValue::Text("always".into())).unwrap();
+    reg.set_user("library.search.fields", SettingValue::Text("streams,cover_art".into())).unwrap();
+    assert!(reg.set_user("library.search.refresh", SettingValue::Text("never".into())).is_err());
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(loaded.get_text("library.search.refresh").unwrap(), "always");
+    assert_eq!(loaded.get_text("library.search.fields").unwrap(), "streams,cover_art");
+    assert_eq!(loaded.get_text("library.search.default_sort").unwrap(), "track");
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
@@ -3203,6 +3249,153 @@ fn library_search_settings_validate_the_default_sort_and_saved_path() {
         reloaded_workers.get_int("library.search.workers").unwrap(),
         1024
     );
+}
+
+#[test]
+fn audio_fingerprint_track_selection_round_trips_and_rejects_invalid_positions() {
+    let mut registry = SettingsRegistry::new();
+    let key = "audio_fingerprint.audio_track";
+    assert_eq!(registry.get_text(key).unwrap(), "primary");
+    for selection in ["2", "all", "primary", "1234"] {
+        registry.set_user(key, SettingValue::Text(selection.into())).unwrap();
+        let saved = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+        assert_eq!(saved.get_text(key).unwrap(), selection);
+        assert!(saved.audit().is_empty());
+    }
+    for bad in ["", "0", "-1", "1.5", "1,2", "second", "18446744073709551616"] {
+        assert!(registry.set_user(key, SettingValue::Text(bad.into())).is_err(), "{bad}");
+    }
+    assert_eq!(registry.get_text(key).unwrap(), "1234");
+}
+
+#[test]
+fn audio_fingerprint_operational_parameters_register_validate_and_audit_cleanly() {
+    let mut reg = SettingsRegistry::new();
+
+    // Every newly exposed peak-selection, hashing, and alignment parameter is
+    // registered with its exact documented built-in default.
+    assert_eq!(reg.get_float("audio_fingerprint.min_freq_hz").unwrap(), 70.0);
+    assert_eq!(
+        reg.get_float("audio_fingerprint.max_freq_fraction").unwrap(),
+        0.92
+    );
+    assert_eq!(
+        reg.get_float("audio_fingerprint.relative_floor").unwrap(),
+        0.30
+    );
+    assert_eq!(
+        reg.get_float("audio_fingerprint.frame_dynamic_floor").unwrap(),
+        0.001
+    );
+    assert_eq!(reg.get_int("audio_fingerprint.peak_neighbours").unwrap(), 2);
+    assert_eq!(
+        reg.get_int("audio_fingerprint.floor_window_bins").unwrap(),
+        16
+    );
+    assert_eq!(
+        reg.get_text("audio_fingerprint.pair_frame_distances").unwrap(),
+        "1,2,4"
+    );
+    assert_eq!(
+        reg.get_int("audio_fingerprint.max_pair_frame_distance").unwrap(),
+        4
+    );
+    assert_eq!(
+        reg.get_int("audio_fingerprint.frequency_bins_per_bucket").unwrap(),
+        32
+    );
+    assert_eq!(reg.get_float("audio_fingerprint.hash_dt_hz").unwrap(), 16.0);
+    assert_eq!(reg.get_float("audio_fingerprint.offset_hz").unwrap(), 64.0);
+
+    // Valid overrides are accepted across all 11 settings.
+    reg.set_user("audio_fingerprint.min_freq_hz", SettingValue::Float(100.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.max_freq_fraction", SettingValue::Float(0.8))
+        .unwrap();
+    reg.set_user("audio_fingerprint.relative_floor", SettingValue::Float(0.45))
+        .unwrap();
+    reg.set_user("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(0.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.peak_neighbours", SettingValue::Int(3))
+        .unwrap();
+    reg.set_user("audio_fingerprint.floor_window_bins", SettingValue::Int(24))
+        .unwrap();
+    reg.set_user(
+        "audio_fingerprint.pair_frame_distances",
+        SettingValue::Text("1, 3, 6".into()),
+    )
+    .unwrap();
+    reg.set_user("audio_fingerprint.max_pair_frame_distance", SettingValue::Int(0))
+        .unwrap();
+    reg.set_user(
+        "audio_fingerprint.frequency_bins_per_bucket",
+        SettingValue::Int(16),
+    )
+    .unwrap();
+    reg.set_user("audio_fingerprint.hash_dt_hz", SettingValue::Float(32.0))
+        .unwrap();
+    reg.set_user("audio_fingerprint.offset_hz", SettingValue::Float(128.0))
+        .unwrap();
+
+    assert!(reg.audit().is_empty(), "valid audio_fingerprint settings audit cleanly");
+
+    // Persistence round-trip preserves all 11 overrides.
+    let reloaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_fingerprint.min_freq_hz").unwrap(), 100.0);
+    assert_eq!(
+        reloaded.get_float("audio_fingerprint.max_freq_fraction").unwrap(),
+        0.8
+    );
+    assert_eq!(
+        reloaded.get_text("audio_fingerprint.pair_frame_distances").unwrap(),
+        "1, 3, 6"
+    );
+    assert_eq!(
+        reloaded.get_int("audio_fingerprint.max_pair_frame_distance").unwrap(),
+        0
+    );
+    assert_eq!(
+        reloaded.get_int("audio_fingerprint.frequency_bins_per_bucket").unwrap(),
+        16
+    );
+    assert_eq!(reloaded.get_float("audio_fingerprint.hash_dt_hz").unwrap(), 32.0);
+    assert_eq!(reloaded.get_float("audio_fingerprint.offset_hz").unwrap(), 128.0);
+
+    // Invalid values are refused by every setting's rule.
+    for (key, bad) in [
+        ("audio_fingerprint.min_freq_hz", SettingValue::Float(-1.0)),
+        ("audio_fingerprint.max_freq_fraction", SettingValue::Float(0.0)),
+        ("audio_fingerprint.max_freq_fraction", SettingValue::Float(1.1)),
+        ("audio_fingerprint.relative_floor", SettingValue::Float(-0.5)),
+        ("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(-0.1)),
+        ("audio_fingerprint.frame_dynamic_floor", SettingValue::Float(1.1)),
+        ("audio_fingerprint.peak_neighbours", SettingValue::Int(0)),
+        ("audio_fingerprint.floor_window_bins", SettingValue::Int(0)),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text(String::new()),
+        ),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text("0,2".into()),
+        ),
+        (
+            "audio_fingerprint.pair_frame_distances",
+            SettingValue::Text("1,abc".into()),
+        ),
+        ("audio_fingerprint.max_pair_frame_distance", SettingValue::Int(-1)),
+        (
+            "audio_fingerprint.frequency_bins_per_bucket",
+            SettingValue::Int(0),
+        ),
+        ("audio_fingerprint.hash_dt_hz", SettingValue::Float(0.0)),
+        ("audio_fingerprint.offset_hz", SettingValue::Float(-4.0)),
+    ] {
+        assert!(
+            reg.set_user(key, bad.clone()).is_err(),
+            "{key}={bad:?} must be refused"
+        );
+    }
 }
 
 #[test]

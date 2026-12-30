@@ -331,3 +331,113 @@ fn movie_keeps_varying_picture_timing_edits_chapters_and_unselected_track() {
         old.duration_ticks - old.media_start
     );
 }
+
+#[test]
+fn flush_staged_file_uses_writable_handle_without_truncating_and_rejects_readonly() {
+    let _guard = crate::overrides::test_env_lock();
+    let dir = crate::overrides::TestDataDir::new("chorus-flush");
+    let staged = dir.path.join("staged.wav");
+    let payload = b"RIFF\x24\x00\x00\x00WAVEfmt chorus-staged-bytes";
+    fs::write(&staged, payload).unwrap();
+
+    let size = flush_staged_file(&staged).unwrap();
+    assert_eq!(size, payload.len() as u64);
+    assert_eq!(fs::read(&staged).unwrap(), payload);
+
+    // Regression check for Windows FlushFileBuffers (os error 5 on read-only handles):
+    // opening with write access must reject a read-only file rather than succeeding
+    // via a read-only descriptor.
+    let mut perms = fs::metadata(&staged).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&staged, perms).unwrap();
+    let err = flush_staged_file(&staged).unwrap_err();
+    let mut restore = fs::metadata(&staged).unwrap().permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        restore.set_mode(0o644);
+    }
+    #[cfg(not(unix))]
+    {
+        restore.set_readonly(false);
+    }
+    let _ = fs::set_permissions(&staged, restore);
+    assert!(
+        err.contains("Cannot open chorus output for flush"),
+        "expected writable open check error, got: {err}"
+    );
+    assert_eq!(stage_parent(Path::new("ensemble.wav")), Path::new("."));
+    assert_eq!(
+        stage_parent(Path::new("out/ensemble.wav")),
+        Path::new("out")
+    );
+}
+
+#[test]
+fn publish_creates_new_output_and_overwrites_when_explicitly_permitted() {
+    let _guard = crate::overrides::test_env_lock();
+    let dir = crate::overrides::TestDataDir::new("chorus-publish");
+    let source = dir.path.join("source.wav");
+    let output = dir.path.join("published.wav");
+    let samples: Vec<f32> = (0..4800)
+        .map(|i| (i as f32 * 0.05).sin() * 0.2)
+        .collect();
+    crate::audio_mastering::write_wave(
+        &source,
+        &Soundtrack::new(48000, 1, samples),
+        crate::audio_mastering::WaveFormat::Pcm16,
+    )
+    .unwrap();
+
+    let first = crate::engine_cli::operation(
+        "audio_chorus",
+        &json!({
+            "source": source,
+            "output": output,
+            "voices": 3,
+            "delay_ms": 12.0,
+            "depth_ms": 2.0,
+            "mix": 0.4,
+            "workers": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let first_bytes = fs::read(&output).unwrap();
+    assert_eq!(first["bytes"], first_bytes.len() as u64);
+    assert_ne!(first_bytes, fs::read(&source).unwrap());
+
+    let refused = crate::engine_cli::operation(
+        "audio_chorus",
+        &json!({
+            "source": source,
+            "output": output,
+            "mix": 0.8
+        })
+        .to_string(),
+    )
+    .unwrap_err();
+    assert!(refused.contains("Output already exists"), "{refused}");
+    assert_eq!(fs::read(&output).unwrap(), first_bytes);
+
+    let second = crate::engine_cli::operation(
+        "audio_chorus",
+        &json!({
+            "source": source,
+            "output": output,
+            "mix": 0.8,
+            "overwrite": true,
+            "workers": 2
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let second_bytes = fs::read(&output).unwrap();
+    assert_eq!(second["bytes"], second_bytes.len() as u64);
+    assert_ne!(second_bytes, first_bytes);
+    assert!(fs::read_dir(&dir.path).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".chorus-")));
+}

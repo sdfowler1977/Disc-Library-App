@@ -83,6 +83,28 @@ fn check_target(source: &Path, output: &Path, overwrite: bool) -> R<()> {
     }
 }
 
+fn stage_parent(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn flush_staged_file(part: &Path) -> R<u64> {
+    // Open with write access without truncating so FlushFileBuffers succeeds
+    // on Windows as well as fsync on Unix.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(part)
+        .map_err(|e| format!("Cannot open chorus output for flush: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Cannot flush chorus output: {e}"))?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    drop(file);
+    Ok(size)
+}
+
 // Own a private directory on the destination filesystem. Even the encoders
 // which create several scratch files never open the destination for writing.
 struct Stage(PathBuf);
@@ -90,7 +112,7 @@ struct Stage(PathBuf);
 impl Stage {
     fn new(output: &Path) -> R<Self> {
         static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let dir = output.parent().ok_or("Missing output directory")?;
+        let dir = stage_parent(output);
         fs::create_dir_all(dir).map_err(|e| format!("Cannot create output directory: {e}"))?;
         loop {
             let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -369,11 +391,7 @@ impl Render<'_> {
         video: bool,
     ) -> R<Value> {
         check_cancel(self.cancel)?;
-        let file = fs::File::open(part).map_err(|e| e.to_string())?;
-        file.sync_all()
-            .map_err(|e| format!("Cannot flush chorus output: {e}"))?;
-        let size = file.metadata().map_err(|e| e.to_string())?.len();
-        drop(file);
+        let size = flush_staged_file(part)?;
         let effect = self.effect;
         let response = json!({
             "output": self.output, "bytes": size, "format": self.format.extension(),
