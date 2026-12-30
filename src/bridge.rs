@@ -10592,6 +10592,11 @@ fn operation_tool_audio_vibrato(entry: &mut V) {
 }
 
 #[inline(never)]
+fn operation_tool_audio_stereo_widening(entry: &mut V) {
+    entry["inputSchema"] = crate::stereo_media::schema();
+}
+
+#[inline(never)]
 fn operation_tool_audio_phaser(entry: &mut V) {
                 entry["inputSchema"] = json!({
                     "type":"object", "additionalProperties":false,
@@ -12520,6 +12525,7 @@ static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
     ("loudness_normalizer", operation_tool_loudness_normalizer),
     ("audio_phaser", operation_tool_audio_phaser),
     ("audio_reverb", operation_tool_audio_reverb),
+    ("audio_stereo_widening", operation_tool_audio_stereo_widening),
     ("surround_upmix", operation_tool_surround_upmix),
     ("clip_color_match", operation_tool_clip_color_match),
     ("radio_hub", operation_tool_radio_hub),
@@ -12711,6 +12717,10 @@ impl App for Desktop {
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if k == "audio_stereo_widening" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::stereo_media::operation(&merged, cancel);
         }
         if k == "bloom_effect" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
