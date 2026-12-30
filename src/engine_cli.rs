@@ -3713,6 +3713,16 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "media_metadata" => {
+            // The module's own field set: the path or root to read, the
+            // field groups to read, and the worker count.
+            let allowed: &[&str] = &["path", "root", "fields", "workers"];
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown media_metadata field {key:?}"));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -8597,7 +8607,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
-        "library_search" => validate_strict_operation_fields(name, fields),
+        "library_search" | "media_metadata" => validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "watch_folder_auto_convert" => {
@@ -10370,6 +10380,7 @@ fn run_operation_inner(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
+        "media_metadata" => crate::media_metadata::operation(&x),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -11241,6 +11252,11 @@ fn decode_color_scopes_video(
 /// writes to.
 pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     let settings = runtime_settings().unwrap_or_default();
+    let mut extensions = crate::library::configured_extensions();
+    // Include photos in the default catalog without widening custom scan lists.
+    if extensions == crate::media_organizer::DEFAULT_MEDIA_EXTENSIONS {
+        extensions.extend(crate::media_metadata::IMAGE_EXTENSIONS.iter().map(|ext| ext.to_string()));
+    }
     let catalog_dir = settings
         .get_text("library.catalog_dir")
         .ok()
@@ -11251,7 +11267,7 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
     crate::library_catalog::Config {
         catalog_dir,
         scan: crate::library_catalog::ScanOptions {
-            extensions: crate::library::configured_extensions(),
+            extensions,
             probe_content: crate::library::configured_probe_content(),
         },
         digest_content: settings
