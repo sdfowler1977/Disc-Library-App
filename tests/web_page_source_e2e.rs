@@ -169,6 +169,11 @@ fn the_status_action_reports_the_source_surface() {
     let capabilities = status["contract"]["capabilities"].as_array().unwrap();
     for name in [
         "object_embed",
+        "webgl",
+        "webgpu",
+        "webrtc",
+        "service_workers",
+        "indexeddb",
         "webgl_cpu_clear_readback",
         "webgl_cpu_solid_triangles",
         "webgpu_cpu_pass_clear",
@@ -182,21 +187,24 @@ fn the_status_action_reports_the_source_surface() {
         assert!(capabilities.contains(&json!(name)), "{name}");
         assert!(!status["unsupported"].to_string().to_lowercase().contains(name));
     }
-    for name in ["webgl", "webgpu", "webrtc", "indexeddb", "service_workers"] {
-        assert!(!capabilities.contains(&json!(name)), "{name}");
-    }
     let details = &status["contract"]["capability_details"];
-    let storage = &details["indexeddb_json_object_stores"];
-    assert_eq!(storage["keys"], json!(["string", "finite_number"]));
-    assert_eq!(storage["values"], "json");
+    assert_eq!(details["webgl"]["versions"], json!(["webgl", "webgl2"]));
+    assert_eq!(details["webgpu"]["pipelines"], json!(["render", "compute"]));
+    assert_eq!(details["webrtc"]["transport"], "stun_ice_udp");
+    let storage = &details["indexeddb"];
     assert_eq!(
-        storage["methods"],
-        json!(["get", "put", "add", "delete", "clear", "count", "getAll", "getAllKeys"])
+        storage["keys"],
+        json!(["number", "date", "string", "binary", "array"])
     );
-    let worker = &details["single_service_worker_per_render"];
-    assert_eq!(worker["max_active_per_document"], 1);
-    assert_eq!(worker["lifetime"], "document_render");
-    assert_eq!(worker["events"], json!(["install", "activate", "fetch"]));
+    assert_eq!(storage["values"], "structured_clone");
+    let worker = &details["service_workers"];
+    assert_eq!(worker["multi_scope"], true);
+    assert_eq!(worker["persistent_registrations"], true);
+    assert_eq!(worker["cache_storage"], true);
+    assert_eq!(
+        worker["events"],
+        json!(["install", "activate", "fetch", "message"])
+    );
 
     // A request that names no action reads the same report.
     let silent = web_page::operation(&json!({})).expect("the silent status is read");

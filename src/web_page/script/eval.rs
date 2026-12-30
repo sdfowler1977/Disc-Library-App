@@ -26,6 +26,97 @@ pub(crate) fn js_value_byte_footprint() -> usize {
     std::mem::size_of::<JsValue>().max(1)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+}
+
+impl TypedArrayKind {
+    pub fn byte_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 => 8,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Int8 => "Int8Array",
+            Self::Uint8 => "Uint8Array",
+            Self::Uint8Clamped => "Uint8ClampedArray",
+            Self::Int16 => "Int16Array",
+            Self::Uint16 => "Uint16Array",
+            Self::Int32 => "Int32Array",
+            Self::Uint32 => "Uint32Array",
+            Self::Float32 => "Float32Array",
+            Self::Float64 => "Float64Array",
+        }
+    }
+
+    pub fn read(self, bytes: &[u8], byte_offset: usize, index: usize) -> Option<f64> {
+        let start = byte_offset.checked_add(index.checked_mul(self.byte_size())?)?;
+        let slice = bytes.get(start..start.checked_add(self.byte_size())?)?;
+        Some(match self {
+            Self::Int8 => (slice[0] as i8) as f64,
+            Self::Uint8 | Self::Uint8Clamped => slice[0] as f64,
+            Self::Int16 => i16::from_le_bytes(slice.try_into().ok()?) as f64,
+            Self::Uint16 => u16::from_le_bytes(slice.try_into().ok()?) as f64,
+            Self::Int32 => i32::from_le_bytes(slice.try_into().ok()?) as f64,
+            Self::Uint32 => u32::from_le_bytes(slice.try_into().ok()?) as f64,
+            Self::Float32 => f32::from_le_bytes(slice.try_into().ok()?) as f64,
+            Self::Float64 => f64::from_le_bytes(slice.try_into().ok()?) as f64,
+        })
+    }
+
+    pub fn write(self, bytes: &mut [u8], byte_offset: usize, index: usize, value: f64) {
+        let Some(start) = byte_offset.checked_add(index.saturating_mul(self.byte_size())) else {
+            return;
+        };
+        let Some(end) = start.checked_add(self.byte_size()) else {
+            return;
+        };
+        let Some(slice) = bytes.get_mut(start..end) else {
+            return;
+        };
+        let trunc_i64 = |v: f64| -> i64 {
+            if !v.is_finite() {
+                0
+            } else {
+                v.trunc() as i64
+            }
+        };
+        match self {
+            Self::Int8 => slice[0] = (trunc_i64(value) as i8) as u8,
+            Self::Uint8 => slice[0] = trunc_i64(value) as u8,
+            Self::Uint8Clamped => {
+                slice[0] = if value.is_nan() || value <= 0.0 {
+                    0
+                } else if value >= 255.0 {
+                    255
+                } else {
+                    value.round() as u8
+                };
+            }
+            Self::Int16 => slice.copy_from_slice(&(trunc_i64(value) as i16).to_le_bytes()),
+            Self::Uint16 => slice.copy_from_slice(&(trunc_i64(value) as u16).to_le_bytes()),
+            Self::Int32 => slice.copy_from_slice(&(trunc_i64(value) as i32).to_le_bytes()),
+            Self::Uint32 => slice.copy_from_slice(&(trunc_i64(value) as u32).to_le_bytes()),
+            Self::Float32 => slice.copy_from_slice(&(value as f32).to_le_bytes()),
+            Self::Float64 => slice.copy_from_slice(&value.to_le_bytes()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum JsValue {
     Undefined,
@@ -34,6 +125,13 @@ pub(crate) enum JsValue {
     Number(f64),
     String(String),
     Array(Rc<RefCell<Vec<JsValue>>>),
+    ArrayBuffer(Rc<RefCell<Vec<u8>>>),
+    TypedArray {
+        kind: TypedArrayKind,
+        buffer: Rc<RefCell<Vec<u8>>>,
+        byte_offset: usize,
+        length: usize,
+    },
     Object(Rc<RefCell<JsObject>>),
     Function(Rc<JsFunction>),
     DomNode(NodeId),
@@ -111,6 +209,10 @@ pub(crate) enum JsFunction {
 #[derive(Clone)]
 pub(crate) enum NativeFn {
     Host(Rc<dyn Fn(&mut Runtime, &JsValue, &[JsValue]) -> EvalResult>),
+    HostCtor {
+        func: Rc<dyn Fn(&mut Runtime, &JsValue, &[JsValue]) -> EvalResult>,
+        statics: Rc<RefCell<JsObject>>,
+    },
     // Global functions
     ParseInt,
     ParseFloat,
@@ -1023,6 +1125,7 @@ impl Runtime {
                 let keys: Vec<String> = match &val {
                     JsValue::Object(obj) => obj.borrow().props.keys().cloned().collect(),
                     JsValue::Array(arr) => (0..arr.borrow().len()).map(|i| i.to_string()).collect(),
+                    JsValue::TypedArray { length, .. } => (0..*length).map(|i| i.to_string()).collect(),
                     _ => Vec::new(),
                 };
                 for key in keys {
@@ -1373,6 +1476,10 @@ impl Runtime {
                     }
                     UnaryOp::Await => {
                         let value = self.eval_expr(expr, env, this_val)?;
+                        if !self.microtasks.is_empty() {
+                            self.drain_microtasks()
+                                .map_err(|e| EvalSignal::Throw(JsValue::String(e)))?;
+                        }
                         browser::settled(value)
                     }
                     UnaryOp::Not => {
@@ -1679,6 +1786,9 @@ impl Runtime {
                     JsValue::Array(a) => key
                         .parse::<usize>()
                         .is_ok_and(|i| i < a.borrow().len()),
+                    JsValue::TypedArray { length, .. } => {
+                        key.parse::<usize>().is_ok_and(|i| i < *length)
+                    }
                     _ => false,
                 };
                 JsValue::Bool(exists)
@@ -1687,6 +1797,12 @@ impl Runtime {
                 let matched = match (&lv, &rv) {
                     (JsValue::Array(_), JsValue::Function(f)) => {
                         matches!(f.as_ref(), JsFunction::Native { kind: NativeFn::ArrayCtor, .. })
+                    }
+                    (JsValue::ArrayBuffer(_), JsValue::Function(f)) => {
+                        matches!(f.as_ref(), JsFunction::Native { _name, .. } if _name == "ArrayBuffer")
+                    }
+                    (JsValue::TypedArray { kind, .. }, JsValue::Function(f)) => {
+                        matches!(f.as_ref(), JsFunction::Native { _name, .. } if _name == kind.name())
                     }
                     (JsValue::Map(_), JsValue::Function(f)) => {
                         matches!(f.as_ref(), JsFunction::Native { kind: NativeFn::MapCtor, .. })
@@ -1710,13 +1826,23 @@ impl Runtime {
                             }
                             found
                         }
-                        JsFunction::Native { kind: NativeFn::ErrorCtor(_), .. } => {
-                            o.borrow().tag.as_deref() == Some("Error")
+                        JsFunction::Native { kind: NativeFn::ErrorCtor(expected), .. } => {
+                            if o.borrow().tag.as_deref() != Some("Error") {
+                                false
+                            } else if expected == "Error" {
+                                true
+                            } else {
+                                o.borrow()
+                                    .get("name")
+                                    .is_some_and(|v| matches!(v, JsValue::String(s) if &s == expected))
+                            }
                         }
                         JsFunction::Native { kind: NativeFn::DateCtor, .. } => {
                             o.borrow().tag.as_deref() == Some("Date")
                         }
-                        _ => false,
+                        JsFunction::Native { _name, .. } => {
+                            o.borrow().tag.as_deref() == Some(_name.as_str())
+                        }
                     },
                     _ => false,
                 };
@@ -1860,6 +1986,35 @@ impl Runtime {
                 }
                 Ok(JsValue::Undefined)
             }
+            JsValue::ArrayBuffer(buf) => match key {
+                "byteLength" => Ok(JsValue::Number(buf.borrow().len() as f64)),
+                _ => Ok(JsValue::Undefined),
+            },
+            JsValue::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                match key {
+                    "length" => return Ok(JsValue::Number(*length as f64)),
+                    "byteOffset" => return Ok(JsValue::Number(*byte_offset as f64)),
+                    "byteLength" => {
+                        return Ok(JsValue::Number((*length * kind.byte_size()) as f64))
+                    }
+                    "BYTES_PER_ELEMENT" => return Ok(JsValue::Number(kind.byte_size() as f64)),
+                    "buffer" => return Ok(JsValue::ArrayBuffer(Rc::clone(buffer))),
+                    _ => {}
+                }
+                if let Ok(idx) = key.parse::<usize>() {
+                    if idx < *length {
+                        if let Some(val) = kind.read(&buffer.borrow(), *byte_offset, idx) {
+                            return Ok(JsValue::Number(val));
+                        }
+                    }
+                }
+                Ok(JsValue::Undefined)
+            }
             JsValue::Map(m) => {
                 if key == "size" {
                     return Ok(JsValue::Number(m.borrow().len() as f64));
@@ -1906,6 +2061,10 @@ impl Runtime {
                             "all" => Ok(native("all", NativeFn::PromiseAll)),
                             _ => Ok(JsValue::Undefined),
                         },
+                        NativeFn::HostCtor { statics, .. } => Ok(statics
+                            .borrow()
+                            .get(key)
+                            .unwrap_or(JsValue::Undefined)),
                         _ => Ok(JsValue::Undefined),
                     }
                 }
@@ -2069,6 +2228,19 @@ impl Runtime {
                         borrow.resize(idx + 1, JsValue::Undefined);
                     }
                     borrow[idx] = val;
+                }
+                Ok(())
+            }
+            JsValue::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                if let Ok(idx) = key.parse::<usize>() {
+                    if idx < *length {
+                        kind.write(&mut buffer.borrow_mut(), *byte_offset, idx, to_number(&val));
+                    }
                 }
                 Ok(())
             }
@@ -2350,6 +2522,195 @@ impl Runtime {
         match receiver {
             JsValue::String(s) => self.call_string_method(s, method, args),
             JsValue::Array(arr) => self.call_array_method(arr, method, args),
+            JsValue::ArrayBuffer(buf) => match method {
+                "slice" => {
+                    let bytes = buf.borrow();
+                    let len = bytes.len() as i64;
+                    let norm = |v: f64| -> usize {
+                        let i = v.trunc() as i64;
+                        let adj = if i < 0 { len + i } else { i };
+                        adj.clamp(0, len) as usize
+                    };
+                    let start = args.first().map(|v| norm(to_number(v))).unwrap_or(0);
+                    let end = args
+                        .get(1)
+                        .filter(|v| !matches!(v, JsValue::Undefined))
+                        .map(|v| norm(to_number(v)))
+                        .unwrap_or(bytes.len());
+                    let sliced = if start < end {
+                        bytes[start..end].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok(JsValue::ArrayBuffer(Rc::new(RefCell::new(sliced))))
+                }
+                _ => Ok(JsValue::Undefined),
+            },
+            JsValue::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                let kind = *kind;
+                let buffer = Rc::clone(buffer);
+                let byte_offset = *byte_offset;
+                let length = *length;
+                match method {
+                    "set" => {
+                        let src = args.first().cloned().unwrap_or(JsValue::Undefined);
+                        let offset = args.get(1).map(to_number).unwrap_or(0.0);
+                        if !offset.is_finite() || offset < 0.0 {
+                            return Err(self.range_error("TypedArray offset out of range".into()));
+                        }
+                        let off = offset.trunc() as usize;
+                        let items = self.value_to_iterable(&src)?;
+                        if off.saturating_add(items.len()) > length {
+                            return Err(self.range_error("Source is too large for TypedArray".into()));
+                        }
+                        let mut bytes = buffer.borrow_mut();
+                        for (i, item) in items.iter().enumerate() {
+                            kind.write(&mut bytes, byte_offset, off + i, to_number(item));
+                        }
+                        Ok(JsValue::Undefined)
+                    }
+                    "subarray" => {
+                        let len = length as i64;
+                        let norm = |v: f64| -> usize {
+                            let i = v.trunc() as i64;
+                            let adj = if i < 0 { len + i } else { i };
+                            adj.clamp(0, len) as usize
+                        };
+                        let start = args.first().map(|v| norm(to_number(v))).unwrap_or(0);
+                        let end = args
+                            .get(1)
+                            .filter(|v| !matches!(v, JsValue::Undefined))
+                            .map(|v| norm(to_number(v)))
+                            .unwrap_or(length);
+                        let new_len = end.saturating_sub(start);
+                        Ok(JsValue::TypedArray {
+                            kind,
+                            buffer,
+                            byte_offset: byte_offset + start * kind.byte_size(),
+                            length: new_len,
+                        })
+                    }
+                    "slice" => {
+                        let len = length as i64;
+                        let norm = |v: f64| -> usize {
+                            let i = v.trunc() as i64;
+                            let adj = if i < 0 { len + i } else { i };
+                            adj.clamp(0, len) as usize
+                        };
+                        let start = args.first().map(|v| norm(to_number(v))).unwrap_or(0);
+                        let end = args
+                            .get(1)
+                            .filter(|v| !matches!(v, JsValue::Undefined))
+                            .map(|v| norm(to_number(v)))
+                            .unwrap_or(length);
+                        let new_len = end.saturating_sub(start);
+                        let byte_start = byte_offset + start * kind.byte_size();
+                        let byte_end = byte_start + new_len * kind.byte_size();
+                        let copy = buffer
+                            .borrow()
+                            .get(byte_start..byte_end)
+                            .map(|s| s.to_vec())
+                            .unwrap_or_else(|| vec![0u8; new_len * kind.byte_size()]);
+                        Ok(JsValue::TypedArray {
+                            kind,
+                            buffer: Rc::new(RefCell::new(copy)),
+                            byte_offset: 0,
+                            length: new_len,
+                        })
+                    }
+                    "fill" => {
+                        let val = args.first().map(to_number).unwrap_or(0.0);
+                        let len = length as i64;
+                        let norm = |v: f64| -> usize {
+                            let i = v.trunc() as i64;
+                            let adj = if i < 0 { len + i } else { i };
+                            adj.clamp(0, len) as usize
+                        };
+                        let start = args
+                            .get(1)
+                            .filter(|v| !matches!(v, JsValue::Undefined))
+                            .map(|v| norm(to_number(v)))
+                            .unwrap_or(0);
+                        let end = args
+                            .get(2)
+                            .filter(|v| !matches!(v, JsValue::Undefined))
+                            .map(|v| norm(to_number(v)))
+                            .unwrap_or(length);
+                        {
+                            let mut bytes = buffer.borrow_mut();
+                            for i in start..end {
+                                kind.write(&mut bytes, byte_offset, i, val);
+                            }
+                        }
+                        Ok(JsValue::TypedArray {
+                            kind,
+                            buffer,
+                            byte_offset,
+                            length,
+                        })
+                    }
+                    "forEach" => {
+                        if let Some(cb) = args.first() {
+                            for i in 0..length {
+                                let v = kind
+                                    .read(&buffer.borrow(), byte_offset, i)
+                                    .unwrap_or(0.0);
+                                self.call_value(
+                                    cb,
+                                    &JsValue::Undefined,
+                                    &[JsValue::Number(v), JsValue::Number(i as f64), receiver.clone()],
+                                )?;
+                            }
+                        }
+                        Ok(JsValue::Undefined)
+                    }
+                    "map" => {
+                        let mut out_bytes = vec![0u8; length * kind.byte_size()];
+                        if let Some(cb) = args.first() {
+                            for i in 0..length {
+                                let v = kind
+                                    .read(&buffer.borrow(), byte_offset, i)
+                                    .unwrap_or(0.0);
+                                let mapped = self.call_value(
+                                    cb,
+                                    &JsValue::Undefined,
+                                    &[JsValue::Number(v), JsValue::Number(i as f64), receiver.clone()],
+                                )?;
+                                kind.write(&mut out_bytes, 0, i, to_number(&mapped));
+                            }
+                        }
+                        Ok(JsValue::TypedArray {
+                            kind,
+                            buffer: Rc::new(RefCell::new(out_bytes)),
+                            byte_offset: 0,
+                            length,
+                        })
+                    }
+                    "join" | "toString" => {
+                        let sep = if method == "join" {
+                            args.first()
+                                .filter(|v| !matches!(v, JsValue::Undefined))
+                                .map(|v| self.to_string_val(v))
+                                .unwrap_or_else(|| ",".into())
+                        } else {
+                            ",".into()
+                        };
+                        let bytes = buffer.borrow();
+                        let parts: Vec<String> = (0..length)
+                            .map(|i| {
+                                format_js_number(kind.read(&bytes, byte_offset, i).unwrap_or(0.0))
+                            })
+                            .collect();
+                        Ok(JsValue::String(parts.join(&sep)))
+                    }
+                    _ => Ok(JsValue::Undefined),
+                }
+            }
             JsValue::Number(n) => self.call_number_method(*n, method, args),
             JsValue::Map(m) => self.call_map_method(m, method, args),
             JsValue::Set(s) => self.call_set_method(s, method, args),
@@ -4190,6 +4551,7 @@ impl Runtime {
         };
         match kind {
             NativeFn::Host(callback) => callback(self, _this_val, args),
+            NativeFn::HostCtor { func, .. } => func(self, _this_val, args),
             NativeFn::ParseInt => {
                 let s = arg_str(0);
                 let trimmed = s.trim();
@@ -4360,36 +4722,14 @@ impl Runtime {
                     _ => arg_str(0),
                 };
                 let resolved = resolve_reference(&self.base_url, &req_url);
-                if let Some(response) = browser::intercept(self, &resolved)? {
+                if let Some(response) = browser::intercept(self, &resolved, args)? {
                     return Ok(response);
                 }
                 let res = child_resource_with_limits(&self.base_url, &resolved, &self.limits);
                 let promise = match res {
                     Ok(bytes) => {
-                        let body = String::from_utf8_lossy(&bytes).to_string();
-                        let resp = Rc::new(RefCell::new(JsObject::new()));
-                        {
-                            let mut r = resp.borrow_mut();
-                            r.set("ok".into(), JsValue::Bool(true));
-                            r.set("status".into(), JsValue::Number(200.0));
-                            r.set("statusText".into(), JsValue::String("OK".into()));
-                            r.set("url".into(), JsValue::String(resolved));
-                            r.set(
-                                "text".into(),
-                                JsValue::Function(Rc::new(JsFunction::Native {
-                                    _name: "text".into(),
-                                    kind: NativeFn::ResponseText(body.clone()),
-                                })),
-                            );
-                            r.set(
-                                "json".into(),
-                                JsValue::Function(Rc::new(JsFunction::Native {
-                                    _name: "json".into(),
-                                    kind: NativeFn::ResponseJson(body),
-                                })),
-                            );
-                        }
-                        Rc::new(RefCell::new(PromiseState::Fulfilled(JsValue::Object(resp))))
+                        let resp = browser::make_response(bytes, 200, "OK", &resolved, None);
+                        Rc::new(RefCell::new(PromiseState::Fulfilled(resp)))
                     }
                     Err(err) => {
                         self.warnings
@@ -5044,6 +5384,18 @@ impl Runtime {
     fn value_to_iterable(&self, val: &JsValue) -> EvalResult<Vec<JsValue>> {
         match val {
             JsValue::Array(a) => Ok(a.borrow().clone()),
+            JsValue::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                self.check_iterable_allocation(*length, kind.name())?;
+                let bytes = buffer.borrow();
+                Ok((0..*length)
+                    .map(|i| JsValue::Number(kind.read(&bytes, *byte_offset, i).unwrap_or(0.0)))
+                    .collect())
+            }
             JsValue::DomCollection(list) => {
                 Ok(list.iter().copied().map(JsValue::DomNode).collect())
             }
@@ -5111,6 +5463,19 @@ impl Runtime {
                 })
                 .collect::<Vec<_>>()
                 .join(","),
+            JsValue::ArrayBuffer(_) => "[object ArrayBuffer]".into(),
+            JsValue::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                let bytes = buffer.borrow();
+                (0..*length)
+                    .map(|i| format_js_number(kind.read(&bytes, *byte_offset, i).unwrap_or(0.0)))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
             JsValue::Object(o) => {
                 if o.borrow().tag.as_deref() == Some("Error") {
                     let name = o
@@ -5168,6 +5533,20 @@ impl Runtime {
             JsValue::String(s) => JsonValue::String(s.clone()),
             JsValue::Array(a) => {
                 JsonValue::Array(a.borrow().iter().map(|v| self.js_to_json(v)).collect())
+            }
+            JsValue::TypedArray {
+                kind,
+                buffer,
+                byte_offset,
+                length,
+            } => {
+                let bytes = buffer.borrow();
+                let mut map = serde_json::Map::new();
+                for i in 0..*length {
+                    let n = kind.read(&bytes, *byte_offset, i).unwrap_or(0.0);
+                    map.insert(i.to_string(), self.js_to_json(&JsValue::Number(n)));
+                }
+                JsonValue::Object(map)
             }
             JsValue::Object(o) => {
                 let mut map = serde_json::Map::new();
@@ -5293,6 +5672,21 @@ fn strict_eq(a: &JsValue, b: &JsValue) -> bool {
         (JsValue::Number(x), JsValue::Number(y)) => x == y,
         (JsValue::String(x), JsValue::String(y)) => x == y,
         (JsValue::Array(x), JsValue::Array(y)) => Rc::ptr_eq(x, y),
+        (JsValue::ArrayBuffer(x), JsValue::ArrayBuffer(y)) => Rc::ptr_eq(x, y),
+        (
+            JsValue::TypedArray {
+                kind: kx,
+                buffer: bx,
+                byte_offset: ox,
+                length: lx,
+            },
+            JsValue::TypedArray {
+                kind: ky,
+                buffer: by,
+                byte_offset: oy,
+                length: ly,
+            },
+        ) => kx == ky && Rc::ptr_eq(bx, by) && ox == oy && lx == ly,
         (JsValue::Object(x), JsValue::Object(y)) => Rc::ptr_eq(x, y),
         (JsValue::Function(x), JsValue::Function(y)) => Rc::ptr_eq(x, y),
         (JsValue::DomNode(x), JsValue::DomNode(y)) => x == y,

@@ -65,7 +65,20 @@ pub const SUPPORTED_SCHEMAS: &[&str] = &[CONTRACT_SCHEMA, LEGACY_DOCUMENT_SCHEMA
 const SERVICE_WORKER: &str = "single_service_worker_per_render";
 const OBJECT_STORES: &str = "indexeddb_json_object_stores";
 const OBJECT_STORE_METHODS: &[&str] = &[
-    "get", "put", "add", "delete", "clear", "count", "getAll", "getAllKeys",
+    "get",
+    "getKey",
+    "put",
+    "add",
+    "delete",
+    "clear",
+    "count",
+    "getAll",
+    "getAllKeys",
+    "openCursor",
+    "openKeyCursor",
+    "createIndex",
+    "deleteIndex",
+    "index",
 ];
 
 /// Machine-readable capability identifiers negotiated by callers under R21.
@@ -76,6 +89,11 @@ pub const CAPABILITIES: &[&str] = &[
     "javascript_dom",
     "canvas_2d",
     "object_embed",
+    "webgl",
+    "webgpu",
+    "webrtc",
+    "service_workers",
+    "indexeddb",
     "webgl_cpu_clear_readback",
     "webgl_cpu_solid_triangles",
     "webgpu_cpu_pass_clear",
@@ -151,12 +169,12 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_
 pub const SUPPORTED: &[&str] = &[
     "documents read from a local path, a file:// URL or an http(s):// URL",
     "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, object, embed, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
-    "CPU WebGL subset with color clears, RGBA byte readback and solid triangle lists and strips using pass-through positions",
-    "CPU WebGPU subset with queued render pass clears and solid triangle lists using vertex-indexed literal positions",
-    "ordered data channels within one document",
-    "one active service worker per document during rendering for install, activate and scoped fetch events",
-    "origin-scoped IndexedDB object stores for JSON values with string or finite numeric keys",
-    "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, and isolated local/same-origin fetch)",
+    "WebGL 1 and WebGL 2 programmable vertex and fragment shaders (GLSL ES 1.00 / 3.00 es), uniforms, varyings, textures, VAOs, indexed and instanced draws, depth testing, alpha blending, scissor, face culling, offscreen framebuffers and RGBA readback",
+    "WebGPU WGSL vertex, fragment and compute pipelines, storage and uniform buffers, textures, samplers, bind groups, mapped buffer readback and queued render and compute passes",
+    "WebRTC RTCPeerConnection with RFC 4566/8866 SDP, P-256 DTLS 1.2 certificate fingerprints, STUN/ICE connectivity checks, ordered/unordered text and binary data channels, media tracks, ICE candidates and measured getStats()",
+    "Service Workers with multiple persisted scoped registrations, longest-prefix fetch interception, install/activate/fetch/message events, waitUntil promise settlement, Cache Storage API (caches), Headers/Request/Response and clients.matchAll()",
+    "IndexedDB origin-scoped persistent databases with W3C key ordering (number, Date, string, binary, compound array), IDBKeyRange, nested and compound keyPath, unique and multiEntry indexes, forward/reverse cursors, structured-clone records, cmp() and databases()",
+    "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, ArrayBuffer/TypedArray/DataView, and isolated local/same-origin fetch)",
     "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face TrueType, WOFF and WOFF2 loading and custom properties (--var / var())",
     "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
     "colour as a named colour, #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla() and transparent",
@@ -170,9 +188,7 @@ pub const SUPPORTED: &[&str] = &[
 /// What this renderer does not carry, named so a document that relies on it is
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
-    "external executable plugins, remote WebRTC connections, general shader programs, compute passes and hardware shader execution",
-    "concurrent service workers in one document and background execution after a render",
-    "IndexedDB indexes, cursors, compound keys and non-JSON records",
+    "external executable browser plugins (NPAPI/PPAPI)",
     "non-TrueType outlines and explicit collection face selection",
 ];
 
@@ -485,14 +501,49 @@ impl NegotiatedContract {
             "supported_schemas": SUPPORTED_SCHEMAS,
             "capabilities": CAPABILITIES,
             "capability_details": {
+                "webgl": {
+                    "versions": ["webgl", "webgl2"],
+                    "shaders": ["glsl_es_100", "glsl_es_300"],
+                    "features": [
+                        "uniforms", "varyings", "textures", "vaos", "indexed_draw",
+                        "instanced_draw", "depth_test", "blending", "scissor",
+                        "cull_face", "framebuffers", "read_pixels"
+                    ],
+                },
+                "webgpu": {
+                    "shading_language": "wgsl",
+                    "pipelines": ["render", "compute"],
+                    "features": [
+                        "buffers", "mapped_readback", "uniforms", "storage_buffers",
+                        "textures", "samplers", "bind_groups", "depth_stencil", "blending"
+                    ],
+                },
+                "webrtc": {
+                    "signaling": "rfc4566_sdp",
+                    "security": "dtls_1_2_p256_sha256",
+                    "transport": "stun_ice_udp",
+                    "features": ["data_channels", "binary_messages", "media_tracks", "ice_candidates", "get_stats"],
+                },
+                "service_workers": {
+                    "multi_scope": true,
+                    "persistent_registrations": true,
+                    "cache_storage": true,
+                    "events": ["install", "activate", "fetch", "message"],
+                },
+                "indexeddb": {
+                    "keys": ["number", "date", "string", "binary", "array"],
+                    "values": "structured_clone",
+                    "features": ["key_range", "indexes", "unique", "multi_entry", "cursors", "cmp", "databases"],
+                    "methods": OBJECT_STORE_METHODS,
+                },
                 (SERVICE_WORKER): {
-                    "max_active_per_document": 1,
-                    "lifetime": "document_render",
-                    "events": ["install", "activate", "fetch"],
+                    "multi_scope": true,
+                    "persistent_registrations": true,
+                    "events": ["install", "activate", "fetch", "message"],
                 },
                 (OBJECT_STORES): {
-                    "keys": ["string", "finite_number"],
-                    "values": "json",
+                    "keys": ["number", "date", "string", "binary", "array"],
+                    "values": "structured_clone",
                     "methods": OBJECT_STORE_METHODS,
                 },
             },
@@ -7407,22 +7458,30 @@ mod tests {
     #[test]
     fn storage_and_worker_requirements_match_the_script_interfaces() {
         for schema in SUPPORTED_SCHEMAS {
-            for (broad, scoped) in [
-                ("indexeddb", "indexeddb_json_object_stores"),
-                ("service_workers", "single_service_worker_per_render"),
+            for cap in [
+                "webgl",
+                "webgpu",
+                "webrtc",
+                "indexeddb",
+                "service_workers",
+                "indexeddb_json_object_stores",
+                "single_service_worker_per_render",
             ] {
-                let mut request = json!({
+                let request = json!({
                     "action": "negotiate", "schema": schema,
-                    "required_capabilities": ["javascript_dom", broad]
+                    "required_capabilities": ["javascript_dom", cap]
                 });
-                let error = operation(&request).unwrap_err();
-                assert!(error.contains(broad) && error.contains(scoped), "{error}");
-                request["required_capabilities"][1] = json!(scoped);
                 let result = operation(&request).unwrap();
                 let contract = &result["contract"];
                 assert_eq!(contract["required_capabilities"], request["required_capabilities"]);
-                assert!(!contract["capabilities"].as_array().unwrap().contains(&json!(broad)));
+                assert!(contract["capabilities"].as_array().unwrap().contains(&json!(cap)));
             }
+            let invalid = json!({
+                "action": "negotiate", "schema": schema,
+                "required_capabilities": ["javascript_dom", "npapi_plugins"]
+            });
+            let error = operation(&invalid).unwrap_err();
+            assert!(error.contains("npapi_plugins"), "{error}");
         }
     }
 

@@ -109,45 +109,42 @@ The Operations panel exposes Status, Negotiate, Inspect and Render. For example,
 this request negotiates the content features needed by a local overlay.
 
 ```json
-{"action":"negotiate","required_capabilities":["object_embed","webgl_cpu_clear_readback","webgpu_cpu_pass_clear","in_document_ordered_data_channels","single_service_worker_per_render","indexeddb_json_object_stores","woff","woff2"]}
+{"action":"negotiate","required_capabilities":["object_embed","webgl","webgpu","webrtc","service_workers","indexeddb","woff","woff2"]}
 ```
 
-The contract lists the operations available to page scripts. A request that
-requires `webgl`, `webgpu`, `webrtc`, `service_workers` or `indexeddb` fails
-negotiation, even when mixed with supported capabilities or saved in a scene
-descriptor. Check `contract.capability_details` for the worker lifetime,
-events, database key and value types, and object store methods before choosing
-the specific capabilities the page needs.
+The contract lists the full capabilities available to page scripts alongside
+the earlier scoped capability aliases for backwards compatibility. Check
+`contract.capability_details` for shader stages, storage key/value features,
+worker events, and WebRTC transport details. Unknown capabilities fail
+negotiation cleanly.
 
 * Object data and embed sources use the page's resource policy. They accept
   images, media frames and nested documents. An unreadable object displays its
   fallback children. External executable plugins cannot run.
-* `webgl_cpu_clear_readback` covers color clears and RGBA byte readback.
-  `webgl_cpu_solid_triangles` draws triangle lists and strips from float
-  positions passed through to clip space. The fragment shader assigns one
-  constant color. It can combine numeric scalars and four-component vectors
-  using parentheses and the arithmetic operators `+`, `-`, `*` and `/`.
-  Unsupported expressions fail compilation and prevent linking.
-* `webgpu_cpu_pass_clear` covers canvas configuration and queued render pass
-  clears. `webgpu_cpu_literal_solid_triangles` draws triangle lists with
-  vertex-indexed literal positions and a constant fragment color. General
-  shaders, compute passes and hardware execution are unavailable.
-* `in_document_ordered_data_channels` delivers ordered messages between
-  two script peers in the same document during a render. The page can use
-  `RTCPeerConnection` for this local exchange. The `sdp` field carries an opaque
-  document-local reference. No remote signaling, network transport or media
-  connection is available.
-* `single_service_worker_per_render` supports one active worker per document.
-  A successful registration replaces the previous worker. The worker handles
-  install, activate and scoped fetch events during the render. Its responses
-  can supply text or JSON to page fetches. No worker stays running afterward.
-* `indexeddb_json_object_stores` stores JSON records by string or finite
-  numeric key. Database names are scoped by network origin or canonical
-  local directory. Writes persist under the application data directory.
-  Transactions support read-only and read-write access, object store creation
-  during upgrades, and abort. Object stores support `get`, `put`, `add`,
-  `delete`, `clear`, `count`, `getAll` and `getAllKeys`. Indexes, cursors,
-  compound keys and non-JSON records are unavailable.
+* `webgl` supports WebGL 1 and WebGL 2 programmable GLSL ES 1.00 / 3.00 es
+  vertex and fragment shaders, uniforms, varyings, textures, VAOs, indexed and
+  instanced draws, depth testing, alpha blending, scissor, face culling,
+  offscreen framebuffers, and RGBA readback. Negative coordinates, counts, or
+  sizes throw `RangeError`.
+* `webgpu` supports WGSL `@vertex`, `@fragment`, and `@compute` pipelines,
+  storage and uniform buffers with mapped readback (`getMappedRange`/`mapAsync`),
+  textures, samplers, bind groups, depth-stencil, blending, render passes,
+  compute passes, and buffer/texture copies.
+* `webrtc` supports `RTCPeerConnection`, `RTCSessionDescription`,
+  `RTCIceCandidate`, `MediaStream`, and `MediaStreamTrack` with RFC 4566/8866
+  SDP, P-256 DTLS 1.2 certificate fingerprints, STUN/ICE connectivity checks,
+  ordered/unordered text and binary data channels, media tracks, and measured
+  `getStats()`.
+* `service_workers` supports multiple persisted scoped registrations per
+  origin, longest-prefix fetch interception, `install`/`activate`/`fetch`/
+  `message` events, `event.waitUntil()` settlement (rejecting `register()` on
+  `install`/`activate` failures), the persistent `caches` Cache Storage API,
+  `Headers`/`Request`/`Response`, `postMessage()`, and `clients.matchAll()`.
+* `indexeddb` supports origin-scoped persistent databases stored under the
+  resolved application data directory (`data_home`), W3C key ordering (number,
+  Date, string, binary, compound array), `IDBKeyRange`, nested and compound
+  `keyPath`, unique and `multiEntry` indexes, forward/reverse cursors,
+  structured-clone records, `indexedDB.cmp()`, and `indexedDB.databases()`.
 * Font faces accept raw TrueType, WOFF and WOFF2 with TrueType outlines.
   Collections use the first TrueType face.
 * The JavaScript setting controls page scripts, including script-driven

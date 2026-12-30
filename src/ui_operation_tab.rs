@@ -22124,8 +22124,17 @@ mod operation_tests {
         let response = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(response["action"], "negotiate");
         let labels = format_web_page_lines(response).join(" ");
-        assert!(labels.contains("indexeddb json object stores"), "{labels}");
-        assert!(labels.contains("single service worker per render"), "{labels}");
+        for expected in [
+            "webgl",
+            "webgpu",
+            "webrtc",
+            "service workers",
+            "indexeddb",
+            "indexeddb json object stores",
+            "single service worker per render",
+        ] {
+            assert!(labels.contains(expected), "{expected} missing from {labels}");
+        }
         app.draw(&mut canvas);
         if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
             let image = crate::snapshot_png::encode(1440, 900, canvas.data(), &[]);
