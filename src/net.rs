@@ -461,6 +461,23 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             props["output"] = json!({"type":"string"});
         }
         if name == "audio_gain" { props["gain_db"] = json!({"type":["number","string"]}); }
+        if name == "audio_balance" {
+            props["balance"] = json!({"type":["number","string"]});
+            props["pan"] = json!({"type":["number","string"]});
+            props["smoothing_ms"] = json!({"type":["number","string"]});
+        }
+        if name == "audio_mono_downmix" {
+            props["smoothing_ms"] = json!({"type":["number","string"]});
+        }
+        if name == "audio_sync_offset" {
+            props["sync_offset_ms"] = json!({"type":["number","string"]});
+            props["smoothing_ms"] = json!({"type":["number","string"]});
+        }
+        if name == "audio_source_mix" {
+            for k in ["gain_db", "balance", "pan", "sync_offset_ms", "smoothing_ms"] {
+                props[k] = json!({"type":["number","string"]});
+            }
+        }
         if matches!(
             name.as_str(),
             "network_delivery"
@@ -488,7 +505,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "beat_analysis"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "intro_credits_markers"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
@@ -510,6 +529,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"
+                | "media_metadata"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
@@ -3461,6 +3481,7 @@ pub fn listen_with_endpoints(
     }
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
+    disc_os_ffi::fs::ensure_system_env();
     let mut bound_port = port;
     for host in addresses {
         let sock = TcpListener::bind((host, bound_port)).s()?;

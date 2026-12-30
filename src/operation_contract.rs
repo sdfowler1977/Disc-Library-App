@@ -240,6 +240,34 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "tilt_shift" => {
+            props["position"] = json!({"type":"number"});
+            props["angle"] = json!({"type":"number"});
+            props["focus_width"] = json!({"type":"number","minimum":0});
+            props["transition_width"] = json!({"type":"number","minimum":0});
+            props["max_blur"] = json!({"type":"number","minimum":0});
+            props["saturation"] = json!({"type":"number","minimum":0});
+            props["contrast"] = json!({"type":"number","minimum":0});
+            props["preview_focus"] = json!({"type":"boolean"});
+            props["preview_frame"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["keyframes"] = json!({
+                "type": "array",
+                "items": record(json!({
+                    "time_seconds": {"type": "number", "minimum": 0},
+                    "frame": {"type": "integer", "minimum": 0},
+                    "position": {"type": "number"},
+                    "angle": {"type": "number"},
+                    "focus_width": {"type": "number", "minimum": 0},
+                    "transition_width": {"type": "number", "minimum": 0},
+                    "max_blur": {"type": "number", "minimum": 0},
+                    "saturation": {"type": "number", "minimum": 0},
+                    "contrast": {"type": "number", "minimum": 0},
+                    "easing": {"type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"]}
+                }))
+            });
+        }
         "watercolor_effect" => {
             props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
             props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
@@ -342,6 +370,16 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "subtitle_image_recognition" => {
+            // The confidence of a reading is a fraction of one, and the time a
+            // cue moves by may be a negative number of milliseconds.
+            props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["offset_ms"] = json!({"type":"integer"});
+            props["space_gap"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({"type":"boolean"});
+        }
         "watch_folder_auto_convert" => {
             props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
             props["queue"] = text.clone();
@@ -871,6 +909,86 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn intro_credits_markers_contract_has_no_artificial_256_cap_on_workers() {
+        let entry = direct("intro_credits_markers", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "intro_credits_markers.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "intro_credits_markers",
+            &json!({"action": "analyze", "source": "ep01.mp4", "workers": 512}),
+            false,
+        )
+        .expect("contract accepts workers > 256");
+        assert!(
+            check(
+                "intro_credits_markers",
+                &json!({"action": "analyze", "source": "ep01.mp4", "workers": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse negative workers"
+        );
+    }
+
+    #[test]
+    fn tilt_shift_contract_has_no_artificial_caps_and_validates_keyframes() {
+        let entry = direct("tilt_shift", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in ["workers", "max_blur", "saturation", "contrast", "focus_width", "transition_width"] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "tilt_shift.{key} must not carry an artificial maximum: {}",
+                props[key]
+            );
+        }
+        check(
+            "tilt_shift",
+            &json!({
+                "source": "in.png",
+                "output": "out.png",
+                "position": 0.45,
+                "angle": -15.0,
+                "focus_width": 0.25,
+                "transition_width": 0.2,
+                "max_blur": 120.0,
+                "saturation": 2.5,
+                "contrast": 2.0,
+                "preview_focus": true,
+                "preview_frame": 2,
+                "workers": 96,
+                "keyframes": [
+                    {"time_seconds": 0.0, "position": 0.2, "easing": "linear"},
+                    {"time_seconds": 1.5, "position": 0.8, "max_blur": 24.0, "easing": "ease_in_out"}
+                ]
+            }),
+            false,
+        )
+        .expect("contract accepts full tilt_shift request with keyframes and high values");
+        assert!(
+            check(
+                "tilt_shift",
+                &json!({"source": "in.png", "output": "out.png", "max_blur": -1.0}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse negative max_blur"
+        );
+        assert!(
+            check(
+                "tilt_shift",
+                &json!({"source": "in.png", "output": "out.png", "unknown_knob": 1}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse unknown fields"
         );
     }
 }

@@ -1620,6 +1620,7 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::PositiveFraction
                     | crate::settings_registry::Rule::Percentage
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
@@ -1635,6 +1636,7 @@ impl App {
                     | crate::settings_registry::Rule::LimiterLookaheadMs
                     | crate::settings_registry::Rule::HoldTimeMs
                     | crate::settings_registry::Rule::GainDb
+                    | crate::settings_registry::Rule::SignedUnit
                     | crate::settings_registry::Rule::TiffResolution => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
@@ -1689,6 +1691,7 @@ impl App {
                     | crate::settings_registry::Rule::WhipAudioTracks
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::SourceBalanceSyncJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
@@ -1696,7 +1699,8 @@ impl App {
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate
                     | crate::settings_registry::Rule::TiffChannelBits
-                    | crate::settings_registry::Rule::TiffChannelSampleFormats => {
+                    | crate::settings_registry::Rule::TiffChannelSampleFormats
+                    | crate::settings_registry::Rule::PositiveIntList => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -2287,7 +2291,9 @@ impl App {
                         0.25
                     } else {
                         match rule {
-                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::Fraction
+                            | crate::settings_registry::Rule::PositiveFraction => 0.05,
+                            crate::settings_registry::Rule::SignedUnit => 0.1,
                             crate::settings_registry::Rule::DisplayDpi => 24.0,
                             _ => 1.0,
                         }
@@ -2299,6 +2305,10 @@ impl App {
                         next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::SignedUnit {
+                        next = ((next * 100.0).round() / 100.0).clamp(-1.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::PositiveFraction {
+                        next = next.clamp(0.05, 1.0);
                     } else if rule == crate::settings_registry::Rule::Percentage {
                         next = next.clamp(0.0, 100.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
