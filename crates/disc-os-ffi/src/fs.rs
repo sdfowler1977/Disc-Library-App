@@ -1086,6 +1086,128 @@ pub fn install_shutdown_handler() {
 #[cfg(not(any(unix, windows)))]
 pub fn install_shutdown_handler() {}
 
+/// Extract a NUL-terminated UTF-16 drive prefix (`[drive, ':', 0]`) from a
+/// Windows directory path such as `C:\Windows`.
+#[cfg(any(windows, test))]
+fn windows_drive_prefix_utf16(win_dir: &[u16]) -> Option<[u16; 3]> {
+    if win_dir.len() < 2 || win_dir[1] != u16::from(b':') {
+        return None;
+    }
+    let drive = win_dir[0];
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&drive)
+        || (u16::from(b'a')..=u16::from(b'z')).contains(&drive)
+    {
+        Some([drive, u16::from(b':'), 0])
+    } else {
+        None
+    }
+}
+
+/// Ensure baseline Windows system environment variables (`SystemRoot`,
+/// `WINDIR`, and `SystemDrive`) are populated from the Windows kernel
+/// directory when this process was launched with a stripped environment
+/// (for example `Command::env_clear()`).
+///
+/// Win32 networking (`ws2_32.dll` / Winsock2) expands `%SystemRoot%\system32\...`
+/// from registry protocol-provider paths via `ExpandEnvironmentStringsW`; when
+/// `SystemRoot` is absent, socket creation fails with `WSAEPROVIDERFAILEDINIT`
+/// (10106) and headless `--serve` exits before printing its endpoint banner.
+#[cfg(windows)]
+pub fn ensure_system_env() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+        fn GetEnvironmentVariableW(
+            lp_name: *const u16,
+            lp_buffer: *mut u16,
+            n_size: u32,
+        ) -> u32;
+        fn SetEnvironmentVariableW(lp_name: *const u16, lp_value: *const u16) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn env_is_set(name_w: &[u16]) -> bool {
+        let mut probe = [0u16; 32];
+        // SAFETY: `name_w` is NUL-terminated UTF-16 and `probe` holds 32 elements.
+        let len = unsafe {
+            GetEnvironmentVariableW(name_w.as_ptr(), probe.as_mut_ptr(), probe.len() as u32)
+        } as usize;
+        if len == 0 {
+            return false;
+        }
+        if len >= probe.len() {
+            return true;
+        }
+        probe[..len]
+            .iter()
+            .any(|&ch| ch != u16::from(b' ') && ch != u16::from(b'\t'))
+    }
+
+    fn query_windows_dir() -> Option<Vec<u16>> {
+        fn query_with(f: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<Vec<u16>> {
+            let mut buf = vec![0u16; 260];
+            // SAFETY: `buf` is a writable UTF-16 buffer of `buf.len()` elements.
+            let mut len = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if len == 0 {
+                return None;
+            }
+            if len >= buf.len() {
+                buf.resize(len + 1, 0);
+                // SAFETY: `buf` was resized to at least `len + 1` elements.
+                len = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+                if len == 0 || len >= buf.len() {
+                    return None;
+                }
+            }
+            buf.truncate(len);
+            buf.push(0);
+            Some(buf)
+        }
+        query_with(GetSystemWindowsDirectoryW).or_else(|| query_with(GetWindowsDirectoryW))
+    }
+
+    let system_root_key = to_wide("SystemRoot");
+    let windir_key = to_wide("WINDIR");
+    let system_drive_key = to_wide("SystemDrive");
+    let need_system_root = !env_is_set(&system_root_key);
+    let need_windir = !env_is_set(&windir_key);
+    let need_system_drive = !env_is_set(&system_drive_key);
+    if !need_system_root && !need_windir && !need_system_drive {
+        return;
+    }
+    let Some(win_dir_w) = query_windows_dir() else {
+        return;
+    };
+    if need_system_root {
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings.
+        unsafe {
+            let _ = SetEnvironmentVariableW(system_root_key.as_ptr(), win_dir_w.as_ptr());
+        }
+    }
+    if need_windir {
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings.
+        unsafe {
+            let _ = SetEnvironmentVariableW(windir_key.as_ptr(), win_dir_w.as_ptr());
+        }
+    }
+    if need_system_drive {
+        if let Some(drive_w) = windows_drive_prefix_utf16(&win_dir_w) {
+            // SAFETY: Both pointers are valid NUL-terminated UTF-16 strings.
+            unsafe {
+                let _ = SetEnvironmentVariableW(system_drive_key.as_ptr(), drive_w.as_ptr());
+            }
+        }
+    }
+}
+
+/// No-op outside Windows; POSIX socket APIs do not expand `%SystemRoot%`.
+#[cfg(not(windows))]
+pub fn ensure_system_env() {}
+
 /// Return `(total_physical_bytes, available_physical_bytes)` on Windows via GlobalMemoryStatusEx.
 #[cfg(windows)]
 pub fn system_memory_bytes() -> Option<(u64, u64)> {
@@ -1907,5 +2029,46 @@ mod atomic_move_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod system_env_tests {
+    use super::{ensure_system_env, windows_drive_prefix_utf16};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    #[test]
+    fn windows_drive_prefix_extracts_ascii_drive_and_rejects_other_paths() {
+        assert_eq!(
+            windows_drive_prefix_utf16(&wide(r"C:\Windows")),
+            Some([u16::from(b'C'), u16::from(b':'), 0])
+        );
+        assert_eq!(
+            windows_drive_prefix_utf16(&wide(r"d:\WinNT")),
+            Some([u16::from(b'd'), u16::from(b':'), 0])
+        );
+        assert_eq!(windows_drive_prefix_utf16(&wide(r"\\server\share")), None);
+        assert_eq!(windows_drive_prefix_utf16(&wide("/usr/bin")), None);
+        assert_eq!(windows_drive_prefix_utf16(&wide("")), None);
+        assert_eq!(windows_drive_prefix_utf16(&wide("1:\\Windows")), None);
+    }
+
+    #[test]
+    fn ensure_system_env_is_safe_and_idempotent() {
+        ensure_system_env();
+        ensure_system_env();
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
+                let val = std::env::var_os(key).unwrap_or_default();
+                assert!(!val.is_empty(), "{key} must be populated after ensure_system_env");
+            }
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("loopback socket binds once system environment is populated");
+            assert_ne!(listener.local_addr().unwrap().port(), 0);
+        }
     }
 }
