@@ -80,6 +80,7 @@ mod library_catalog;
 mod library_search;
 mod media_metadata;
 pub use disc_library::library_export;
+pub use disc_library::library_playlists;
 pub use disc_library::intro_credits_markers;
 mod per_app_audio;
 mod game_capture;
@@ -92,6 +93,7 @@ mod ad_breaks;
 #[path = "../tests/support/recorded_break.rs"]
 mod recorded_break;
 mod scene_cut;
+mod silence_splitting;
 mod scene_qc;
 mod combing_video;
 mod smart_crop;

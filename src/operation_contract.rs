@@ -13,6 +13,24 @@ fn record(properties: Value) -> Value {
 }
 
 #[inline(never)]
+fn properties_library_playlists(_name: &str, props: &mut Value) {
+    props["items"] = json!({"type":"array","items":{"oneOf":[
+        {"type":"string","minLength":1},
+        {"type":"object","required":["path"],"additionalProperties":false,
+         "properties":{"path":{"type":"string","minLength":1}}}
+    ]}});
+}
+
+#[inline(never)]
+fn properties_silence_splitting(_name: &str, props: &mut Value) {
+    props["source"]["minLength"] = json!(1);
+    props["output"]["minLength"] = json!(1);
+    props["threshold_db"]["maximum"] = json!(0);
+    props["min_silence_ms"]["minimum"] = json!(1);
+    props["audio_track"]["minimum"] = json!(1);
+}
+
+#[inline(never)]
 fn properties_combing_detection(_name: &str, props: &mut Value) {
             for key in ["source", "report", "output"] {
                 props[key] = json!({"type":"string","minLength":1});
@@ -767,6 +785,8 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("library_playlists", properties_library_playlists),
+    ("silence_splitting", properties_silence_splitting),
     ("combing_detection", properties_combing_detection),
     ("watch_state", properties_watch_state),
     ("target_quality_encoding", properties_target_quality_encoding),
@@ -847,6 +867,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
         schema["required"] = json!(["source", "output"]);
     }
     if name == "combing_detection" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
+    if name == "silence_splitting" {
         schema["required"] = json!(["source"]);
         schema["additionalProperties"] = json!(false);
     }
@@ -974,7 +998,9 @@ mod tests {
                 let high = schema["exclusiveMaximum"].as_f64().or_else(|| schema["maximum"].as_f64()).unwrap();
                 json!((low + high) / 2.0)
             }
-            Some("integer") | Some("number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+            Some("integer") | Some("number") => schema.get("minimum")
+                .or_else(|| schema.get("maximum").filter(|v| v.as_f64().is_some_and(|n| n < 1.0)))
+                .cloned().unwrap_or(json!(1)),
             Some("string") => json!("test"),
             Some("null") => Value::Null,
             _ => panic!("Missing example for {schema}"),
