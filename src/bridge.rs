@@ -12686,6 +12686,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::teletext_operation(&merged, cancel);
         }
+        if k == "generation_loss_detection" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::generation_loss_operation::operation(&merged, cancel, &Default::default());
+        }
         if k == "combing_detection" {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
