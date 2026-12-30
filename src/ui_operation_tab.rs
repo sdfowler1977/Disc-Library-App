@@ -4686,10 +4686,17 @@ fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+// Source and sidecar often share a long directory. Fit the filenames first,
+// keeping the complete editable path and the operation payload independent.
+fn generation_path_caption(path: &str, width: i32) -> String {
+    let reversed: String = path.chars().rev().collect();
+    crate::ui_font::fit_text(&reversed, width, 13, true).chars().rev().collect()
+}
+
 fn format_generation_loss_lines(response: &OperationValue) -> Vec<String> {
     let affected = response["affected_shots"].as_array().map_or(0, Vec::len);
     let mut lines = vec![
-        format!("{}  ·  {} frames  ·  {} of {} shots affected  ·  {} suspected double encodes  ·  {} workers",
+        format!("{}  ·  Frames {}  ·  Affected shots {}/{}  ·  Suspected double encodes {}  ·  Workers {}",
             response["codec"].as_str().unwrap_or_default(), response["frames"], affected,
             response["shot_count"], response["double_compression_shots"], response["workers"]),
         response["recommendation"].as_str().unwrap_or_default().to_owned(),
@@ -4705,8 +4712,14 @@ fn format_generation_loss_lines(response: &OperationValue) -> Vec<String> {
         let treatment = if advice["mode"] == "restoration_preview" {
             format!("Preview deblock {}% and dering {}%", advice["deblock_percent"], advice["dering_percent"])
         } else { "Stream copy".into() };
-        lines.push(format!("Mean quantizer {q}  ·  {} keyframes  ·  {treatment}",
-            shot["gop"]["keyframes"].as_array().map_or(0, Vec::len)));
+        lines.push(format!("Mean quantizer {q}  ·  Keyframes {}  ·  Double compression score {:.1}/100",
+            shot["gop"]["keyframes"].as_array().map_or(0, Vec::len),
+            shot["double_compression_score"].as_f64().unwrap_or_default()));
+        let artifacts = &shot["artifacts"];
+        let peak = ["block_excess_4","block_excess_8","block_excess_16"].iter()
+            .filter_map(|&key| artifacts[key].as_f64()).fold(0.0, f64::max);
+        lines.push(format!("Block excess {peak:.2}  ·  Ringing {:.2}  ·  {treatment}",
+            artifacts["ringing"].as_f64().unwrap_or_default()));
     }
     lines
 }
@@ -17254,6 +17267,11 @@ impl App {
             w - 76
         } else {
             w
+        };
+        let value = if self.operation.kind == "generation_loss_detection" && path_field && !active {
+            generation_path_caption(&value, entry_width - 18)
+        } else {
+            value
         };
         self.btn(
             c,
@@ -36672,7 +36690,7 @@ mod operation_tests {
         let report = data.path.join("shots.json");
         let movie = generate_mpeg2_clip(&Mpeg2ClipSpec {
             width: 160, height: 96, aspect: VideoAspect::Ratio4x3,
-            frame_count: 22, telecined: false, letterboxed: false, luma_level: 90,
+            frame_count: 52, telecined: false, letterboxed: false, luma_level: 90,
         });
         fs::write(&source, &movie).unwrap();
         let mut app = App::new(start(true));
@@ -36727,11 +36745,29 @@ mod operation_tests {
         assert_eq!(response["yolo"],true);
         assert_eq!(response, &serde_json::from_slice::<OperationValue>(&fs::read(&report).unwrap()).unwrap());
         assert!(app.operation.result.contains("Severity") && app.operation.result.contains("Mean quantizer"));
+        for label in ["Double compression score", "Block excess", "Ringing", "Keyframes 1"] {
+            assert!(app.operation.result.contains(label), "{}", app.operation.result);
+        }
+        for path in [&source, &report] {
+            let caption = generation_path_caption(path.to_str().unwrap(), 165);
+            assert!(caption.ends_with(path.file_name().unwrap().to_str().unwrap()), "{caption}");
+        }
         assert_eq!(fs::read(source).unwrap(),movie);
         app.draw(&mut canvas);
         if let Ok(path) = std::env::var("DISC_LIBRARY_GENERATION_PANEL_PNG") {
             fs::write(path, crate::snapshot_png::encode(canvas.w as usize,canvas.h as usize,canvas.data(),&[])).unwrap();
         }
+        // Open a longer range and exercise the on-screen shot navigator.
+        *app.operation.field_mut("cut_threshold").unwrap() = "0".into();
+        *app.operation.field_mut("frame_count").unwrap() = "0".into();
+        app.operation.output.clear();
+        execute(&mut app,&mut canvas);
+        app.draw(&mut canvas);
+        assert!(app.operation.result.contains("Shot 5"), "{}", app.operation.result);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
     }
 
     #[test]
