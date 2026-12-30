@@ -4,8 +4,30 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2680964a8001f2d5621e6fba6e5c7b64d2f27d1735219fe877b1e19ded9b4ef1",
+  "content_digest": "sha256:86cc0fdeb75cef10263ad6a3446471bee8f098aeb9664b4612fc9e63cbaabe77",
   "controls": {
+    "combing_detection": {
+      "label": "Combing detection",
+      "actions": ["analyze", "preview"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "sensitivity:float",
+        "min_duration_ms:uint",
+        "artifacts:choice:both|combing|blended_fields",
+        "region_x:uint",
+        "region_y:uint",
+        "region_width:uint",
+        "region_height:uint",
+        "motion_threshold:float",
+        "min_pixels:uint",
+        "tracking_radius:uint",
+        "outline_width:uint",
+        "workers:uint",
+        "overwrite:bool"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [
