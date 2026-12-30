@@ -140,6 +140,44 @@ Video outputs are MOV, MP4 and MKV. MOV and MP4 inputs exported to MOV or
 MP4 keep the original audio packets, presentation timing and timed captions.
 Use MOV for 16-bit RGBA playback or to retain audio edit lists.
 
+## Silence splitting
+
+In **Operations → Silence splitting**, select a recording and choose **Analyze**
+to review the proposed source intervals without creating files. **Split** saves
+numbered tracks in a folder. **Trim** removes just the quiet head and tail,
+keeping internal pauses. **Chapters** writes an ordered Matroska chapter XML
+or a JSON chapter list for the original recording.
+
+```text
+disc-library --silence-splitting analyze '{"source":"talk.wav","threshold_db":-48,"min_silence_ms":500}'
+disc-library --silence-splitting split '{"source":"show.mp4","output":"parts","audio_track":1,"keep_silence_ms":100,"min_segment_ms":1000,"workers":0}'
+disc-library --silence-splitting trim '{"source":"side.wav","output":"edit.wav"}'
+disc-library --silence-splitting chapters '{"source":"show.mp4","output":"show.xml"}'
+```
+
+The served `silence_splitting` operation takes the same fields plus `action`.
+Set defaults with `--settings-set silence_splitting.min_silence_ms=750` or
+in Settings. The examples show the initial values. Zero workers selects all
+available CPU cores. Positive counts request that exact number of workers.
+
+A gap qualifies when every channel of the selected audio track stays at or
+below the threshold in dBFS for the minimum silence duration. The first audio
+track is 1. Padding is kept on each side, dividing a short gap at its midpoint.
+If a cut would create a segment shorter than the selected minimum, the two
+sides remain together with their original pause. Frame positions in the result
+are exact audio sample frames, with the end excluded. Milliseconds are rounded
+down for display. An entirely quiet recording produces no tracks. When the
+selected audio starts late or finishes early, unrecorded picture time stays
+with the adjacent segment.
+
+PCM WAVE retains the original format and sample bytes. Finalized MP4, MOV,
+M4V, M4A and M4B recordings use sample copying and edit lists, so a decoder can start at
+the preceding keyframe while playback starts at the cut. A player must honor
+edit lists for accurate seeking and playback. For MP3, FLAC, Ogg, AIFF and
+single-track Matroska audio, use a .wav destination for decoded float audio.
+The source stays in place. Replacing files requires `"overwrite":true` or
+**Replace files** on that export. Cancel discards the staged set.
+
 ## Photo slideshow movies
 
 In **Operations → Photo slideshow**, choose a folder or add photos to a list in

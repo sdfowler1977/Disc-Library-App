@@ -12623,6 +12623,10 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::audio_phaser::operation(&merged, cancel);
         }
+        if k == "silence_splitting" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::silence_splitting::operation(&merged, Some(cancel));
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
