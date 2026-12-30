@@ -861,12 +861,115 @@ fn write_samples16_as_ppm_streaming(
     Ok(())
 }
 
+/// Return `true` when `path` is a still image rather than a video container.
+///
+/// Inspects file magic bytes first when the file exists so still pictures are
+/// recognized regardless of filename extension, while video containers (`mp4`,
+/// `mov`, `mkv`, `avi`, `y4m`, `ivf`, `flv`, `disctape`, etc.) stay on the
+/// video route. Falls back to extension recognition when the file does not
+/// exist yet (so missing-source errors still route deterministically) or for
+/// headerless formats such as TGA.
 fn is_still_source(path: &Path) -> bool {
+    if let Ok(mut file) = fs::File::open(path) {
+        use std::io::Read;
+        let mut head = [0u8; 64];
+        if let Ok(n) = file.read(&mut head) {
+            let p = &head[..n];
+            // Still image magic signatures checked before generic video containers.
+            if p.len() >= 12
+                && &p[4..8] == b"ftyp"
+                && matches!(&p[8..12], b"avif" | b"avis" | b"mif1" | b"msf1")
+            {
+                return true;
+            }
+            // Video containers: route to video even if extensionless.
+            if (p.len() >= 8 && &p[4..8] == b"ftyp")
+                || p.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+                || (p.len() >= 12 && &p[0..4] == b"RIFF" && &p[8..12] == b"AVI ")
+                || p.starts_with(b"YUV4MPEG2")
+                || p.starts_with(b"DKIF")
+                || p.starts_with(b"FLV")
+                || p.starts_with(b"DISCTAPE1")
+            {
+                return false;
+            }
+            if p.starts_with(b"\x89PNG\r\n\x1a\n")
+                || (p.len() >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF)
+                || (p.len() >= 18
+                    && &p[0..2] == b"BM"
+                    && matches!(
+                        u32::from_le_bytes([p[14], p[15], p[16], p[17]]),
+                        12 | 40 | 52 | 56 | 108 | 124
+                    ))
+                || (p.len() >= 2
+                    && matches!(
+                        &p[..2],
+                        b"P1" | b"P2" | b"P3" | b"P4" | b"P5" | b"P6" | b"P7" | b"PF" | b"Pf"
+                    ))
+                || (p.len() >= 4
+                    && ((&p[0..2] == b"II"
+                        && matches!(u16::from_le_bytes([p[2], p[3]]), 42 | 43))
+                        || (&p[0..2] == b"MM"
+                            && matches!(u16::from_be_bytes([p[2], p[3]]), 42 | 43))))
+                || (p.len() >= 12 && &p[0..4] == b"RIFF" && &p[8..12] == b"WEBP")
+                || p.starts_with(b"qoif")
+                || p.starts_with(b"GIF87a")
+                || p.starts_with(b"GIF89a")
+                || p.starts_with(b"SDPX")
+                || p.starts_with(b"XPDS")
+                || p.starts_with(b"farbfeld")
+                || p.starts_with(b"#?RADIANCE")
+                || p.starts_with(b"#?RGBE")
+                || p.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' '])
+                || p.starts_with(&[0xFF, 0x4F, 0xFF, 0x51])
+                || p.starts_with(b"DDS ")
+                || p.starts_with(&[0x80, 0x2A, 0x5F, 0xD7])
+                || p.starts_with(&[0xD7, 0x5F, 0x2A, 0x80])
+                || (p.len() >= 4
+                    && p[0] == crate::pcx::MANUFACTURER
+                    && matches!(p[1], 0 | 2 | 3 | 4 | 5)
+                    && p[2] <= 1
+                    && matches!(p[3], 1 | 2 | 4 | 8))
+                || crate::web_page::images::looks_like_svg(p)
+            {
+                return true;
+            }
+        }
+    }
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
         Some(ext) => matches!(
             ext.to_ascii_lowercase().as_str(),
-            "ppm" | "png" | "bmp" | "jpg" | "jpeg"
+            "ppm"
+                | "pgm"
+                | "pbm"
+                | "pnm"
+                | "pam"
+                | "pfm"
+                | "png"
+                | "bmp"
+                | "jpg"
+                | "jpeg"
+                | "jpe"
+                | "jfif"
+                | "tif"
+                | "tiff"
+                | "webp"
+                | "qoi"
+                | "tga"
+                | "gif"
+                | "pcx"
+                | "dpx"
+                | "ff"
+                | "hdr"
+                | "pic"
+                | "jp2"
+                | "j2k"
+                | "j2c"
+                | "dds"
+                | "cin"
+                | "avif"
+                | "svg"
         ),
     }
 }
@@ -1225,28 +1328,106 @@ enum StillPicture {
     },
 }
 
-/// Read a still picture into memory for an operation.
+/// Convert an encoded sRGB channel in `[0, 1]` to scene-linear light.
+fn still_srgb_to_linear(v: f64) -> f64 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Convert scene-linear light in `[0, inf)` to display-referred sRGB in `[0, 1]`
+/// (preserving `[0, 1]` exact inverse for SDR values and softly compressing
+/// above-1.0 HDR highlights only when needed).
+fn still_linear_to_srgb(v: f64) -> f64 {
+    let v = if v <= 0.0 {
+        0.0
+    } else if v <= 1.0 {
+        v
+    } else {
+        v / (1.0 + v)
+    };
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        (1.055 * v.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
+/// Convert a `FrameData` decoded by `preview_stills` / `preview_media_io` into
+/// a budgeted `StillPicture::Samples`.
+fn frame_data_to_still_picture(
+    frame: crate::preview_media_io::FrameData,
+    policy: &crate::memory_budget::BudgetPolicy,
+    label: &str,
+) -> R<StillPicture> {
+    let w = frame.width;
+    let h = frame.height;
+    let count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or("Picture dimensions overflow")?;
+    if frame.rgba16.len() < count * 4 {
+        return Err(format!("{label}: decoded still frame buffer is truncated"));
+    }
+    let samples_bytes = u64::try_from(
+        count
+            .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
+            .ok_or("16-bit picture byte count overflows")?,
+    )
+    .map_err(|_| "16-bit picture byte count overflows")?;
+    let lease = reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(count)
+        .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+    for px in frame.rgba16.chunks_exact(4).take(count) {
+        pixels.push(crate::video_filters::Sample16 {
+            r: px[0],
+            g: px[1],
+            b: px[2],
+            a: px[3],
+        });
+    }
+    Ok(StillPicture::Samples {
+        width: w,
+        height: h,
+        depth: frame.bit_depth.max(8),
+        has_alpha: frame.has_alpha,
+        primaries: None,
+        transfer: None,
+        pixels,
+        _lease: lease,
+    })
+}
+
+/// Read any supported still picture into memory for an operation.
 ///
-/// A picture that holds eight bits per channel is read as eight bit pixels,
-/// and a picture that holds more is read as sixteen bit samples, so every bit
-/// the picture carries reaches the painting.
+/// Standard 8-bit binary P6 PPM files use the streaming 8-bit RGBA path. All
+/// other supported still formats (16-bit/ASCII PNM, PAM, PFM, PNG, BMP, JPEG,
+/// TIFF/BigTIFF, WebP, QOI, TGA, GIF, PCX, DPX, Farbfeld, Radiance HDR, JPEG
+/// 2000 JP2/J2K, DDS, Cineon, AVIF, SVG) decode into full 16-bit `Sample16`
+/// precision under the active R16 memory budget.
 fn read_still_picture(
     source: &Path,
     policy: &crate::memory_budget::BudgetPolicy,
     label: &str,
 ) -> R<StillPicture> {
-    let is_ppm_source = source
-        .extension()
-        .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
-    if is_ppm_source {
+    let io_err = |e: std::io::Error| format!("{}: {e}", source.display());
+    let file_len = fs::metadata(source).map_err(io_err)?.len();
+
+    // Fast path for standard 8-bit binary P6 PPM stills.
+    if let Ok((w, h, mut reader)) = open_ppm_stream(source) {
         use std::io::Read;
-        let (w, h, mut reader) = open_ppm_stream(source)?;
         let width = w as usize;
         let height = h as usize;
         let count = width
             .checked_mul(height)
             .ok_or("Picture dimensions overflow")?;
-        let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
+        let rgba_bytes = count
+            .checked_mul(4)
+            .ok_or("RGBA picture byte count overflows")?;
         let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
         let total_bytes = u64::try_from(
             rgba_bytes
@@ -1267,7 +1448,9 @@ fn read_still_picture(
             .map_err(|e| format!("{label} could not allocate PPM row buffer: {e}"))?;
         row_rgb.resize(row_bytes, 0);
         for y in 0..height {
-            reader.read_exact(&mut row_rgb).map_err(|e| e.to_string())?;
+            reader
+                .read_exact(&mut row_rgb)
+                .map_err(|e| format!("{}: {e}", source.display()))?;
             let dst_row = &mut pixels[y * width * 4..(y + 1) * width * 4];
             for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
                 dst[0] = src[0];
@@ -1284,21 +1467,63 @@ fn read_still_picture(
         });
     }
 
-    // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before the
-    // read, convert to 16-bit samples under a reserved lease, and drop the
-    // source bytes and the decoded planes as soon as they are read.
-    let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
-    let (w, h, depth, has_alpha, primaries, transfer, samples, lease) = {
-        let _file_lease =
-            reserve_picture_memory(label, policy, file_len, "source picture file")?;
-        let bytes = fs::read(source).map_err(|e| e.to_string())?;
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    // Read raw file bytes once under a reserved memory lease, then dispatch by
+    // content magic (with extension fallback for headerless formats like TGA).
+    let file_lease = reserve_picture_memory(label, policy, file_len, "source picture file")?;
+    let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let resident_hint = usize::try_from(file_len).unwrap_or(usize::MAX);
+
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_jpeg = bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    let is_bmp = bytes.len() >= 18
+        && &bytes[0..2] == b"BM"
+        && matches!(
+            u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]),
+            12 | 40 | 52 | 56 | 108 | 124
+        );
+    let is_tiff = bytes.len() >= 4
+        && ((&bytes[0..2] == b"II" && matches!(u16::from_le_bytes([bytes[2], bytes[3]]), 42 | 43))
+            || (&bytes[0..2] == b"MM"
+                && matches!(u16::from_be_bytes([bytes[2], bytes[3]]), 42 | 43)));
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_qoi = bytes.starts_with(b"qoif");
+    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+    let is_dpx = bytes.starts_with(b"SDPX") || bytes.starts_with(b"XPDS");
+    let is_farbfeld = bytes.starts_with(b"farbfeld");
+    let is_hdr = bytes.starts_with(b"#?RADIANCE") || bytes.starts_with(b"#?RGBE");
+    let is_jp2 = bytes.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' '])
+        || bytes.starts_with(&[0xFF, 0x4F, 0xFF, 0x51]);
+    let is_dds = bytes.starts_with(b"DDS ");
+    let is_cineon =
+        bytes.starts_with(&[0x80, 0x2A, 0x5F, 0xD7]) || bytes.starts_with(&[0xD7, 0x5F, 0x2A, 0x80]);
+    let is_pam = bytes.starts_with(b"P7");
+    let is_pnm_or_pfm = bytes.len() >= 2
+        && matches!(
+            &bytes[..2],
+            b"P1" | b"P2" | b"P3" | b"P4" | b"P5" | b"P6" | b"PF" | b"Pf"
+        );
+    let is_pcx = bytes.len() >= 4
+        && bytes[0] == crate::pcx::MANUFACTURER
+        && matches!(bytes[1], 0 | 2 | 3 | 4 | 5)
+        && bytes[2] <= 1
+        && matches!(bytes[3], 1 | 2 | 4 | 8);
+    let is_avif = crate::web_page::images::looks_like_avif(&bytes);
+    let is_svg = crate::web_page::images::looks_like_svg(&bytes);
+    let is_tga = ext.as_deref() == Some("tga");
+
+    // 1. PNG / BMP / JPEG via full-precision color_scopes still decoder (preserves
+    //    16-bit PNG depth and cICP primaries/transfer metadata).
+    if is_png || is_jpeg || is_bmp {
         let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
         drop(bytes);
-        drop(_file_lease);
-        let w = u32::try_from(frame.width)
-            .map_err(|_| "Picture width exceeds renderer range")?;
-        let h = u32::try_from(frame.height)
-            .map_err(|_| "Picture height exceeds renderer range")?;
+        drop(file_lease);
+        let w = u32::try_from(frame.width).map_err(|_| "Picture width exceeds renderer range")?;
+        let h = u32::try_from(frame.height).map_err(|_| "Picture height exceeds renderer range")?;
         let depth = frame.depth;
         let has_alpha = frame.alpha.is_some();
         let primaries = frame.primaries;
@@ -1313,12 +1538,8 @@ fn read_still_picture(
                 .ok_or("16-bit picture byte count overflows")?,
         )
         .map_err(|_| "16-bit picture byte count overflows")?;
-        let lease = reserve_picture_memory(
-            label,
-            policy,
-            samples_bytes,
-            "16-bit still picture buffer",
-        )?;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
         let mut samples = Vec::new();
         samples
             .try_reserve_exact(count)
@@ -1331,18 +1552,441 @@ fn read_still_picture(
                 a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
             });
         }
-        (w, h, depth, has_alpha, primaries, transfer, samples, lease)
-    };
-    Ok(StillPicture::Samples {
-        width: w,
-        height: h,
-        depth,
-        has_alpha,
-        primaries,
-        transfer,
-        pixels: samples,
-        _lease: lease,
-    })
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth,
+            has_alpha,
+            primaries,
+            transfer,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 2. TIFF / BigTIFF (8-bit, 16-bit, float, RGBA/RGB/grayscale/CMYK).
+    if is_tiff || matches!(ext.as_deref(), Some("tif" | "tiff")) {
+        let pic = crate::tiff::decode(&bytes)?;
+        let rgba16 = pic.to_rgba16()?;
+        let w = pic.width;
+        let h = pic.height;
+        let depth = if pic.bits_per_sample > 8 { 16 } else { 8 };
+        let has_alpha = pic.samples_per_pixel == 2 || pic.samples_per_pixel >= 4;
+        drop(pic);
+        drop(bytes);
+        drop(file_lease);
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        for px in rgba16.chunks_exact(4).take(count) {
+            samples.push(crate::video_filters::Sample16 {
+                r: px[0],
+                g: px[1],
+                b: px[2],
+                a: px[3],
+            });
+        }
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth,
+            has_alpha,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 3. Farbfeld (16-bit RGBA).
+    if is_farbfeld || ext.as_deref() == Some("ff") {
+        drop(bytes);
+        drop(file_lease);
+        let ff = crate::farbfeld_sequence::read(source)?;
+        let w = ff.width;
+        let h = ff.height;
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        for px in ff.samples.chunks_exact(4).take(count) {
+            samples.push(crate::video_filters::Sample16 {
+                r: px[0],
+                g: px[1],
+                b: px[2],
+                a: px[3],
+            });
+        }
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth: 16,
+            has_alpha: true,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 4. JPEG 2000 (JP2 / J2K / J2C, 8-bit through 16-bit).
+    if is_jp2 || matches!(ext.as_deref(), Some("jp2" | "j2k" | "j2c")) {
+        let img = crate::jpeg2000::jp2::decode_jp2_or_j2k(&bytes, 0)?;
+        drop(bytes);
+        drop(file_lease);
+        let w = u32::try_from(img.width).map_err(|_| "Picture width exceeds renderer range")?;
+        let h = u32::try_from(img.height).map_err(|_| "Picture height exceeds renderer range")?;
+        let depth = if img.max_bit_depth() > 8 { 16 } else { 8 };
+        let has_alpha = img.has_alpha() || img.components.len() == 4 || img.components.len() == 2;
+        let count = img
+            .width
+            .checked_mul(img.height)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        let scale_comp = |c: &crate::jpeg2000::codestream::Component, x: usize, y: usize| -> u16 {
+            let cx = (x / c.xrsiz.max(1)).min(c.width.saturating_sub(1));
+            let cy = (y / c.yrsiz.max(1)).min(c.height.saturating_sub(1));
+            let raw = c.samples[cy * c.width + cx];
+            let max_val = ((1i64 << c.bit_depth.min(30)) - 1).max(1);
+            let shifted = if c.signed {
+                raw + (1i64 << c.bit_depth.saturating_sub(1).min(30))
+            } else {
+                raw
+            };
+            let clamped = shifted.clamp(0, max_val) as f64;
+            ((clamped / max_val as f64) * 65535.0)
+                .round()
+                .clamp(0.0, 65535.0) as u16
+        };
+        let n_comp = img.components.len();
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let (r, g, b, a) = match n_comp {
+                    1 => {
+                        let v = scale_comp(&img.components[0], x, y);
+                        (v, v, v, 65535)
+                    }
+                    2 => {
+                        let v = scale_comp(&img.components[0], x, y);
+                        let a = scale_comp(&img.components[1], x, y);
+                        (v, v, v, a)
+                    }
+                    3 => (
+                        scale_comp(&img.components[0], x, y),
+                        scale_comp(&img.components[1], x, y),
+                        scale_comp(&img.components[2], x, y),
+                        65535,
+                    ),
+                    _ => (
+                        scale_comp(&img.components[0], x, y),
+                        scale_comp(&img.components[1], x, y),
+                        scale_comp(&img.components[2], x, y),
+                        scale_comp(&img.components[3], x, y),
+                    ),
+                };
+                samples.push(crate::video_filters::Sample16 { r, g, b, a });
+            }
+        }
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth,
+            has_alpha,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 5. DDS (uncompressed & BC1-BC7).
+    if is_dds || ext.as_deref() == Some("dds") {
+        let dds = crate::dds_sequence::decode_dds(&bytes)?;
+        drop(bytes);
+        drop(file_lease);
+        let w = dds.width;
+        let h = dds.height;
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        if dds.rgba16.len() >= count * 4 {
+            for px in dds.rgba16.chunks_exact(4).take(count) {
+                samples.push(crate::video_filters::Sample16 {
+                    r: px[0],
+                    g: px[1],
+                    b: px[2],
+                    a: px[3],
+                });
+            }
+        } else {
+            for px in dds.rgba.chunks_exact(4).take(count) {
+                samples.push(crate::video_filters::Sample16 {
+                    r: u16::from(px[0]) * 257,
+                    g: u16::from(px[1]) * 257,
+                    b: u16::from(px[2]) * 257,
+                    a: u16::from(px[3]) * 257,
+                });
+            }
+        }
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth: if dds.bit_depth > 8 { 16 } else { 8 },
+            has_alpha: dds.has_alpha,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 6. Radiance HDR (RGBE).
+    if is_hdr || matches!(ext.as_deref(), Some("hdr" | "pic")) {
+        let hdr = crate::radiance_hdr::decode_with_resident(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        let w = hdr.width;
+        let h = hdr.height;
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        let w_usize = w as usize;
+        let h_usize = h as usize;
+        for y in 0..h_usize {
+            let src_y = if hdr.top_down { y } else { h_usize - 1 - y };
+            for x in 0..w_usize {
+                let rgb = hdr.pixels[src_y * w_usize + x];
+                samples.push(crate::video_filters::Sample16 {
+                    r: (still_linear_to_srgb(rgb[0]) * 65535.0).round() as u16,
+                    g: (still_linear_to_srgb(rgb[1]) * 65535.0).round() as u16,
+                    b: (still_linear_to_srgb(rgb[2]) * 65535.0).round() as u16,
+                    a: 65535,
+                });
+            }
+        }
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth: 16,
+            has_alpha: false,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 7. Cineon (10-bit log RGB).
+    if is_cineon || ext.as_deref() == Some("cin") {
+        drop(bytes);
+        drop(file_lease);
+        let cin = crate::cineon_sequence::read(source)?;
+        let w = cin.width;
+        let h = cin.height;
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let max_val = ((1u64 << cin.bit_depth.clamp(1, 31)) - 1).max(1) as f64;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        let channels = cin.elements.len().max(1);
+        for i in 0..count {
+            let base = i * channels;
+            let scale_v = |idx: usize| -> u16 {
+                let raw = cin.samples.get(idx).copied().unwrap_or(0) as f64;
+                ((raw / max_val) * 65535.0).round().clamp(0.0, 65535.0) as u16
+            };
+            let (r, g, b) = if channels >= 3 {
+                (scale_v(base), scale_v(base + 1), scale_v(base + 2))
+            } else {
+                let v = scale_v(base);
+                (v, v, v)
+            };
+            samples.push(crate::video_filters::Sample16 { r, g, b, a: 65535 });
+        }
+        return Ok(StillPicture::Samples {
+            width: w,
+            height: h,
+            depth: if cin.bit_depth > 8 { 16 } else { 8 },
+            has_alpha: false,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    // 8. WebP, QOI, TGA, GIF, PCX, DPX, PAM, PNM/PGM/PBM/PFM/16-bit PPM via
+    //    the shared pure-Rust still decoders in `preview_stills` / `preview_media_io`.
+    if is_webp || ext.as_deref() == Some("webp") {
+        let frame = crate::preview_stills::decode_webp_bytes(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_qoi || ext.as_deref() == Some("qoi") {
+        let frame = crate::preview_stills::decode_qoi_bytes(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_gif || ext.as_deref() == Some("gif") {
+        let frame = crate::preview_stills::decode_gif_bytes(
+            &bytes,
+            &crate::preview_media_io::FrameSelector { frame: Some(0), time_ms: None, timecode: None },
+            resident_hint,
+        )?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_dpx || ext.as_deref() == Some("dpx") {
+        let frame = crate::preview_stills::decode_dpx_bytes(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_pcx || ext.as_deref() == Some("pcx") {
+        let frame = crate::preview_stills::decode_pcx_bytes(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_pnm_or_pfm || matches!(ext.as_deref(), Some("ppm" | "pgm" | "pbm" | "pnm" | "pfm")) {
+        let frame = crate::preview_stills::decode_pnm_or_pfm_bytes(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_pam || ext.as_deref() == Some("pam") {
+        drop(bytes);
+        drop(file_lease);
+        let frame = crate::preview_media_io::read_source_frame(
+            source,
+            &crate::preview_media_io::FrameSelector { frame: Some(0), time_ms: None, timecode: None },
+            0,
+        )?;
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+    if is_tga {
+        let frame = crate::preview_stills::decode_tga_bytes(&bytes, resident_hint)?;
+        drop(bytes);
+        drop(file_lease);
+        return frame_data_to_still_picture(frame, policy, label);
+    }
+
+    // 9. AVIF and SVG via the built-in pure-Rust decoders.
+    if is_avif || ext.as_deref() == Some("avif") {
+        let budget_avail = usize::try_from(policy.system_ceiling()).unwrap_or(usize::MAX);
+        let pic = crate::web_page::images::decode_avif_with_budget(&bytes, budget_avail)?;
+        drop(bytes);
+        drop(file_lease);
+        let count = (pic.width as usize)
+            .checked_mul(pic.height as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        for px in pic.pixels.iter().take(count) {
+            samples.push(crate::video_filters::Sample16 {
+                r: u16::from(px.r) * 257,
+                g: u16::from(px.g) * 257,
+                b: u16::from(px.b) * 257,
+                a: u16::from(px.a) * 257,
+            });
+        }
+        return Ok(StillPicture::Samples {
+            width: pic.width,
+            height: pic.height,
+            depth: 8,
+            has_alpha: true,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+    if is_svg || ext.as_deref() == Some("svg") {
+        let budget_avail = usize::try_from(policy.system_ceiling()).unwrap_or(usize::MAX);
+        let pic = crate::web_page::images::decode_svg_with_budget(&bytes, budget_avail)?;
+        drop(bytes);
+        drop(file_lease);
+        let count = (pic.width as usize)
+            .checked_mul(pic.height as usize)
+            .ok_or("Picture dimensions overflow")?;
+        let samples_bytes = (count * std::mem::size_of::<crate::video_filters::Sample16>()) as u64;
+        let lease =
+            reserve_picture_memory(label, policy, samples_bytes, "16-bit still picture buffer")?;
+        let mut samples = Vec::new();
+        samples
+            .try_reserve_exact(count)
+            .map_err(|e| format!("{label} could not allocate 16-bit picture: {e}"))?;
+        for px in pic.pixels.iter().take(count) {
+            samples.push(crate::video_filters::Sample16 {
+                r: u16::from(px.r) * 257,
+                g: u16::from(px.g) * 257,
+                b: u16::from(px.b) * 257,
+                a: u16::from(px.a) * 257,
+            });
+        }
+        return Ok(StillPicture::Samples {
+            width: pic.width,
+            height: pic.height,
+            depth: 8,
+            has_alpha: true,
+            primaries: None,
+            transfer: None,
+            pixels: samples,
+            _lease: lease,
+        });
+    }
+
+    Err(format!(
+        "{}: unrecognized still image header",
+        source.display()
+    ))
 }
 
 /// Screen a picture through a halftone screen and write the result.
@@ -1605,6 +2249,612 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
     Ok(result)
 }
 
+/// Still picture output formats supported by `oil_paint_effect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StillOutputFormat {
+    Png,
+    Ppm,
+    Pam,
+    Bmp,
+    Jpeg,
+    Tiff,
+    Webp,
+    Qoi,
+    Tga,
+    Farbfeld,
+    Jp2,
+    J2k,
+    Dds,
+    Hdr,
+}
+
+impl StillOutputFormat {
+    fn from_extension(ext: Option<&str>) -> R<Self> {
+        match ext {
+            Some("png") => Ok(Self::Png),
+            Some("ppm") => Ok(Self::Ppm),
+            Some("pam") => Ok(Self::Pam),
+            Some("bmp") => Ok(Self::Bmp),
+            Some("jpg" | "jpeg") => Ok(Self::Jpeg),
+            Some("tif" | "tiff") => Ok(Self::Tiff),
+            Some("webp") => Ok(Self::Webp),
+            Some("qoi") => Ok(Self::Qoi),
+            Some("tga") => Ok(Self::Tga),
+            Some("ff") => Ok(Self::Farbfeld),
+            Some("jp2") => Ok(Self::Jp2),
+            Some("j2k" | "j2c") => Ok(Self::J2k),
+            Some("dds") => Ok(Self::Dds),
+            Some("hdr") => Ok(Self::Hdr),
+            other => Err(format!(
+                "Oil paint picture output must be a PNG, PPM, PAM, BMP, JPEG, TIFF, WebP, QOI, TGA, Farbfeld (.ff), JPEG 2000 (.jp2/.j2k/.j2c), DDS, or Radiance HDR (.hdr) file, not {}",
+                other.unwrap_or("a file without an extension")
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Ppm => "ppm",
+            Self::Pam => "pam",
+            Self::Bmp => "bmp",
+            Self::Jpeg => "jpeg",
+            Self::Tiff => "tiff",
+            Self::Webp => "webp",
+            Self::Qoi => "qoi",
+            Self::Tga => "tga",
+            Self::Farbfeld => "farbfeld",
+            Self::Jp2 => "jp2",
+            Self::J2k => "j2k",
+            Self::Dds => "dds",
+            Self::Hdr => "hdr",
+        }
+    }
+}
+
+/// Encode an uncompressed top-down 24-bit BGR or 32-bit BGRA Targa file with
+/// standard TGA 2.0 footer and zero provenance metadata.
+fn encode_tga_still(width: u32, height: u32, rgba: &[u8], with_alpha: bool) -> R<Vec<u8>> {
+    let w = u16::try_from(width).map_err(|_| "TGA picture width exceeds 65535 pixels")?;
+    let h = u16::try_from(height).map_err(|_| "TGA picture height exceeds 65535 pixels")?;
+    let bpp: u8 = if with_alpha { 32 } else { 24 };
+    let descriptor: u8 = if with_alpha { 0x28 } else { 0x20 }; // top-down origin + 8 alpha bits
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(if with_alpha { 4 } else { 3 }))
+        .ok_or("TGA output byte count overflows")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(18 + pixel_bytes + 26)
+        .map_err(|e| format!("Oil paint could not allocate TGA buffer: {e}"))?;
+    let mut header = [0u8; 18];
+    header[2] = 2; // uncompressed true-color
+    header[12..14].copy_from_slice(&w.to_le_bytes());
+    header[14..16].copy_from_slice(&h.to_le_bytes());
+    header[16] = bpp;
+    header[17] = descriptor;
+    out.extend_from_slice(&header);
+    for px in rgba.chunks_exact(4) {
+        out.push(px[2]);
+        out.push(px[1]);
+        out.push(px[0]);
+        if with_alpha {
+            out.push(px[3]);
+        }
+    }
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(b"TRUEVISION-XFILE.\0");
+    Ok(out)
+}
+
+/// Write a painted still picture (either 8-bit RGBA or 16-bit `Sample16`) in
+/// any supported [`StillOutputFormat`], preserving bit depth and alpha
+/// wherever the target format supports them.
+#[allow(clippy::too_many_arguments)]
+fn write_oil_paint_still(
+    output: &Path,
+    format: StillOutputFormat,
+    w: u32,
+    h: u32,
+    source_depth: u8,
+    has_alpha: bool,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    rgba8: Option<&[u8]>,
+    samples16: Option<&[crate::video_filters::Sample16]>,
+    policy: &crate::memory_budget::BudgetPolicy,
+    report_json: Value,
+) -> R<Value> {
+    let count = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or("Picture dimensions overflow")?;
+    let high_depth = source_depth > 8 && samples16.is_some();
+
+    let to_rgba8 = || -> R<Vec<u8>> {
+        if let Some(buf) = rgba8 {
+            return Ok(buf.to_vec());
+        }
+        let samples = samples16.ok_or("Oil paint missing pixel buffer for 8-bit output")?;
+        let rgba_bytes = count.checked_mul(4).ok_or("RGBA8 output byte count overflows")?;
+        let _lease = reserve_picture_memory(
+            "Oil paint",
+            policy,
+            rgba_bytes as u64,
+            "RGBA8 output conversion buffer",
+        )?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(rgba_bytes)
+            .map_err(|e| format!("Oil paint could not allocate RGBA8 buffer: {e}"))?;
+        for s in samples {
+            out.extend_from_slice(&s.to_rgba8());
+        }
+        Ok(out)
+    };
+
+    let to_rgba16 = || -> R<Vec<u16>> {
+        let len = count.checked_mul(4).ok_or("RGBA16 output count overflows")?;
+        let bytes = len
+            .checked_mul(2)
+            .ok_or("RGBA16 output byte count overflows")?;
+        let _lease = reserve_picture_memory(
+            "Oil paint",
+            policy,
+            bytes as u64,
+            "RGBA16 output conversion buffer",
+        )?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|e| format!("Oil paint could not allocate RGBA16 buffer: {e}"))?;
+        if let Some(samples) = samples16 {
+            for s in samples {
+                out.extend_from_slice(&[s.r, s.g, s.b, s.a]);
+            }
+        } else if let Some(buf) = rgba8 {
+            for px in buf.chunks_exact(4).take(count) {
+                out.extend_from_slice(&[
+                    u16::from(px[0]) * 257,
+                    u16::from(px[1]) * 257,
+                    u16::from(px[2]) * 257,
+                    u16::from(px[3]) * 257,
+                ]);
+            }
+        }
+        Ok(out)
+    };
+
+    match format {
+        StillOutputFormat::Png => {
+            if high_depth {
+                let samples = samples16.unwrap();
+                let png_bytes = crate::color_scopes::encode_samples16_png(
+                    w,
+                    h,
+                    |i| {
+                        let s = samples[i];
+                        [s.r, s.g, s.b, s.a]
+                    },
+                    has_alpha,
+                    primaries,
+                    transfer,
+                )?;
+                write_new(output, &png_bytes)?;
+                return Ok(json!({
+                    "output": output,
+                    "width": w,
+                    "height": h,
+                    "format": "png",
+                    "bit_depth": 16,
+                    "frames": 1,
+                    "alpha": has_alpha,
+                    "oil_paint": report_json,
+                }));
+            }
+            let rgba = to_rgba8()?;
+            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
+            write_new(output, &png_bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": "png",
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": true,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Ppm => {
+            if let Some(samples) = samples16 {
+                if high_depth {
+                    write_samples16_as_ppm_streaming(output, w, h, samples, policy)?;
+                } else {
+                    write_samples_as_ppm_streaming("Oil paint", output, w, h, samples, policy)?;
+                }
+            } else {
+                let rgba = rgba8.unwrap();
+                let row_bytes = (w as usize)
+                    .checked_mul(3)
+                    .ok_or("PPM row width overflows")?;
+                let _row_lease = reserve_picture_memory(
+                    "Oil paint",
+                    policy,
+                    row_bytes as u64,
+                    "PPM output row buffer",
+                )?;
+                let mut row_rgb = Vec::new();
+                row_rgb
+                    .try_reserve_exact(row_bytes)
+                    .map_err(|e| format!("Oil paint could not allocate PPM row buffer: {e}"))?;
+                row_rgb.resize(row_bytes, 0);
+                write_rgba_as_ppm_streaming(output, w, h, rgba, &mut row_rgb)?;
+            }
+            let mut result = ppm_result(output, w, h);
+            result["bit_depth"] = json!(if high_depth { 16 } else { 8 });
+            result["alpha"] = json!(false);
+            result["oil_paint"] = report_json;
+            Ok(result)
+        }
+        StillOutputFormat::Pam => {
+            let maxval = if high_depth { 65_535 } else { 255 };
+            let mut out = format!(
+                "P7\nWIDTH {w}\nHEIGHT {h}\nDEPTH 4\nMAXVAL {maxval}\nTUPLTYPE RGB_ALPHA\nENDHDR\n"
+            )
+            .into_bytes();
+            if high_depth {
+                let rgba16 = to_rgba16()?;
+                out.try_reserve_exact(rgba16.len() * 2)
+                    .map_err(|e| format!("Oil paint could not allocate PAM buffer: {e}"))?;
+                for &s in &rgba16 {
+                    out.extend_from_slice(&s.to_be_bytes());
+                }
+            } else {
+                let rgba = to_rgba8()?;
+                out.extend_from_slice(&rgba);
+            }
+            write_new(output, &out)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": if high_depth { 16 } else { 8 },
+                "frames": 1,
+                "alpha": true,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Bmp => {
+            let rgba = to_rgba8()?;
+            let mut rgb = Vec::with_capacity(count * 3);
+            let mut alpha_plane = if has_alpha {
+                Some(Vec::with_capacity(count))
+            } else {
+                None
+            };
+            for px in rgba.chunks_exact(4).take(count) {
+                rgb.extend_from_slice(&px[0..3]);
+                if let Some(plane) = alpha_plane.as_mut() {
+                    plane.push(px[3]);
+                }
+            }
+            let bmp_depth = if has_alpha {
+                crate::bmp_sequence::BitDepth::Bgra32
+            } else {
+                crate::bmp_sequence::BitDepth::Bgr24
+            };
+            let bytes = crate::bmp_sequence::encode_bmp(
+                w,
+                h,
+                &rgb,
+                alpha_plane.as_deref(),
+                bmp_depth,
+                crate::bmp_sequence::RowOrder::BottomUp,
+            )?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Jpeg => {
+            let rgba = to_rgba8()?;
+            let mut rgb = Vec::with_capacity(count * 3);
+            for px in rgba.chunks_exact(4).take(count) {
+                let a = f64::from(px[3]) / 255.0;
+                rgb.push((f64::from(px[0]) * a).round().clamp(0.0, 255.0) as u8);
+                rgb.push((f64::from(px[1]) * a).round().clamp(0.0, 255.0) as u8);
+                rgb.push((f64::from(px[2]) * a).round().clamp(0.0, 255.0) as u8);
+            }
+            let cfg = crate::jpeg::encoder::JpegEncoderConfig {
+                quality: 92,
+                subsampling: crate::jpeg::encoder::JpegSubsampling::FourFourFour,
+                ..Default::default()
+            };
+            let bytes = crate::jpeg::encoder::encode(&rgb, w as usize, h as usize, &cfg)?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": false,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Tiff => {
+            let rgba16 = to_rgba16()?;
+            let bits = if high_depth { 16u16 } else { 8u16 };
+            let bytes = crate::tiff::encode(
+                w,
+                h,
+                &rgba16,
+                has_alpha,
+                crate::tiff::PixelFormat::Rgba,
+                bits,
+                crate::tiff::SampleFormat::Unsigned,
+                &crate::tiff::EncodeOptions::default(),
+            )?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": bits,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Webp => {
+            let rgba = to_rgba8()?;
+            // `webp::encode_lossless` expects ARGB byte order.
+            let mut argb = Vec::with_capacity(count * 4);
+            for px in rgba.chunks_exact(4).take(count) {
+                argb.push(if has_alpha { px[3] } else { 255 });
+                argb.push(px[0]);
+                argb.push(px[1]);
+                argb.push(px[2]);
+            }
+            let bytes = crate::webp::encode_lossless(&argb, w as usize, h as usize, has_alpha)?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Qoi => {
+            let rgba = to_rgba8()?;
+            let channels = if has_alpha {
+                crate::qoi_sequence::ChannelMode::Rgba
+            } else {
+                crate::qoi_sequence::ChannelMode::Rgb
+            };
+            let mut enc = crate::qoi_sequence::QoiEncoder::new(
+                w as usize,
+                h as usize,
+                channels,
+                crate::qoi_sequence::ColorSpace::Srgb,
+            );
+            let row_stride = (w as usize) * 4;
+            for y in 0..(h as usize) {
+                enc.write_row(&rgba[y * row_stride..(y + 1) * row_stride])?;
+            }
+            let bytes = enc.finish();
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Tga => {
+            let rgba = to_rgba8()?;
+            let bytes = encode_tga_still(w, h, &rgba, has_alpha)?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 8,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Farbfeld => {
+            let rgba16 = to_rgba16()?;
+            let bytes = crate::farbfeld_sequence::encode_farbfeld(w, h, &rgba16)?;
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 16,
+                "frames": 1,
+                "alpha": true,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Jp2 | StillOutputFormat::J2k => {
+            let depth = if high_depth { 16u8 } else { 8u8 };
+            let comp_count = if has_alpha { 4usize } else { 3usize };
+            let mut planes: Vec<Vec<i64>> = (0..comp_count)
+                .map(|_| Vec::with_capacity(count))
+                .collect();
+            if high_depth {
+                let samples = samples16.unwrap();
+                for s in samples.iter().take(count) {
+                    planes[0].push(i64::from(s.r));
+                    planes[1].push(i64::from(s.g));
+                    planes[2].push(i64::from(s.b));
+                    if has_alpha {
+                        planes[3].push(i64::from(s.a));
+                    }
+                }
+            } else {
+                let rgba = to_rgba8()?;
+                for px in rgba.chunks_exact(4).take(count) {
+                    planes[0].push(i64::from(px[0]));
+                    planes[1].push(i64::from(px[1]));
+                    planes[2].push(i64::from(px[2]));
+                    if has_alpha {
+                        planes[3].push(i64::from(px[3]));
+                    }
+                }
+            }
+            let roles = [
+                crate::jpeg2000::codestream::ChannelRole::Color(1),
+                crate::jpeg2000::codestream::ChannelRole::Color(2),
+                crate::jpeg2000::codestream::ChannelRole::Color(3),
+                crate::jpeg2000::codestream::ChannelRole::Alpha,
+            ];
+            let components = planes
+                .into_iter()
+                .enumerate()
+                .map(|(idx, data)| crate::jpeg2000::codestream::Component {
+                    width: w as usize,
+                    height: h as usize,
+                    bit_depth: depth,
+                    signed: false,
+                    xrsiz: 1,
+                    yrsiz: 1,
+                    role: roles[idx],
+                    samples: data,
+                })
+                .collect();
+            let img = crate::jpeg2000::codestream::J2kImage {
+                width: w as usize,
+                height: h as usize,
+                components,
+                color_space: crate::jpeg2000::codestream::ColorSpace::Srgb,
+            };
+            let mut params = crate::jpeg2000::codestream::CodestreamEncodeParams::default();
+            params.lossless = true;
+            params.decomposition_levels = params
+                .decomposition_levels
+                .min((w.min(h) as f64).log2().floor().max(0.0) as u8);
+            let bytes = if format == StillOutputFormat::Jp2 {
+                crate::jpeg2000::jp2::encode_jp2(&img, &params)?
+            } else {
+                crate::jpeg2000::codestream::encode_codestream(&img, &params)?
+            };
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": depth,
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Dds => {
+            let bytes = if high_depth {
+                let rgba16 = to_rgba16()?;
+                let (encoded, _) = crate::dds_sequence::encode_dds_16(
+                    &rgba16,
+                    w,
+                    h,
+                    None,
+                    crate::dds_sequence::Compression::UncompressedRgba16,
+                    crate::dds_sequence::HeaderStyle::Dx10,
+                    false,
+                    if has_alpha {
+                        crate::dds_sequence::AlphaMode::Source
+                    } else {
+                        crate::dds_sequence::AlphaMode::Opaque
+                    },
+                    0,
+                )?;
+                encoded
+            } else {
+                let rgba = to_rgba8()?;
+                crate::dds_sequence::encode_dds(
+                    &rgba,
+                    w,
+                    h,
+                    None,
+                    crate::dds_sequence::Compression::UncompressedRgba,
+                    crate::dds_sequence::HeaderStyle::Classic,
+                    false,
+                    if has_alpha {
+                        crate::dds_sequence::AlphaMode::Source
+                    } else {
+                        crate::dds_sequence::AlphaMode::Opaque
+                    },
+                )?
+            };
+            write_new(output, &bytes)?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": if high_depth { 16 } else { 8 },
+                "frames": 1,
+                "alpha": has_alpha,
+                "oil_paint": report_json,
+            }))
+        }
+        StillOutputFormat::Hdr => {
+            let mut linear = Vec::with_capacity(count);
+            if let Some(samples) = samples16 {
+                for s in samples.iter().take(count) {
+                    linear.push([
+                        still_srgb_to_linear(f64::from(s.r) / 65535.0),
+                        still_srgb_to_linear(f64::from(s.g) / 65535.0),
+                        still_srgb_to_linear(f64::from(s.b) / 65535.0),
+                    ]);
+                }
+            } else if let Some(rgba) = rgba8 {
+                for px in rgba.chunks_exact(4).take(count) {
+                    linear.push([
+                        still_srgb_to_linear(f64::from(px[0]) / 255.0),
+                        still_srgb_to_linear(f64::from(px[1]) / 255.0),
+                        still_srgb_to_linear(f64::from(px[2]) / 255.0),
+                    ]);
+                }
+            }
+            let encoded =
+                crate::radiance_hdr::try_encode_frame(&linear, w, h, true, 1.0, true, None)?;
+            write_new(output, encoded.as_bytes())?;
+            Ok(json!({
+                "output": output,
+                "width": w,
+                "height": h,
+                "format": format.label(),
+                "bit_depth": 16,
+                "frames": 1,
+                "alpha": false,
+                "oil_paint": report_json,
+            }))
+        }
+    }
+}
+
 /// Paint a picture with brush strokes and write the result.
 fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let fields = x
@@ -1620,222 +2870,74 @@ fn oil_paint_effect_operation(source: &Path, output: &Path, x: &Value) -> R<Valu
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     if is_still_source(source) {
-        let format = match out_ext.as_deref() {
-            Some("png") => "png",
-            Some("ppm") => "ppm",
-            other => {
-                return Err(format!(
-                    "Oil paint picture output must be a PNG or PPM file, not {}",
-                    other.unwrap_or("a file without an extension")
-                ))
+        let format = StillOutputFormat::from_extension(out_ext.as_deref())?;
+        match read_still_picture(source, &policy, "Oil paint")? {
+            StillPicture::Bytes {
+                width: w,
+                height: h,
+                mut pixels,
+                _lease,
+            } => {
+                let report = crate::oil_paint::paint_bytes(
+                    &mut pixels,
+                    w as usize,
+                    h as usize,
+                    &settings,
+                    None,
+                    &policy,
+                )?;
+                return write_oil_paint_still(
+                    output,
+                    format,
+                    w,
+                    h,
+                    8,
+                    false,
+                    None,
+                    None,
+                    Some(&pixels),
+                    None,
+                    &policy,
+                    report.to_json(&settings),
+                );
             }
-        };
-        let is_ppm_source = source
-            .extension()
-            .is_none_or(|e| e.eq_ignore_ascii_case("ppm"));
-        if is_ppm_source {
-            use std::io::Read;
-            let (w, h, mut reader) = open_ppm_stream(source)?;
-            let width = w as usize;
-            let height = h as usize;
-            let count = width
-                .checked_mul(height)
-                .ok_or("Picture dimensions overflow")?;
-            let rgba_bytes = count.checked_mul(4).ok_or("RGBA picture byte count overflows")?;
-            let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
-            let total_bytes = u64::try_from(
-                rgba_bytes
-                    .checked_add(row_bytes)
-                    .ok_or("Picture buffer byte count overflows")?,
-            )
-            .map_err(|_| "Picture buffer byte count overflows")?;
-            let _frame_lease = reserve_picture_memory(
-                "Oil paint",
-                &policy,
-                total_bytes,
-                "decoded RGBA picture buffer",
-            )?;
-            let mut rgba = Vec::new();
-            rgba.try_reserve_exact(rgba_bytes)
-                .map_err(|e| format!("Oil paint could not allocate RGBA picture: {e}"))?;
-            rgba.resize(rgba_bytes, 0);
-            let mut row_rgb = Vec::new();
-            row_rgb
-                .try_reserve_exact(row_bytes)
-                .map_err(|e| format!("Oil paint could not allocate PPM row buffer: {e}"))?;
-            row_rgb.resize(row_bytes, 0);
-            for y in 0..height {
-                reader
-                    .read_exact(&mut row_rgb)
-                    .map_err(|e| format!("{}: {e}", source.display()))?;
-                let dst_row = &mut rgba[y * width * 4..(y + 1) * width * 4];
-                for (src, dst) in row_rgb.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
-                    dst[0] = src[0];
-                    dst[1] = src[1];
-                    dst[2] = src[2];
-                    dst[3] = 255;
-                }
-            }
-            let report =
-                crate::oil_paint::paint_bytes(&mut rgba, width, height, &settings, None, &policy)?;
-            if format == "png" {
-                let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
-                write_new(output, &png_bytes)?;
-                return Ok(json!({
-                    "output": output,
-                    "width": w,
-                    "height": h,
-                    "format": "png",
-                    "frames": 1,
-                    "alpha": true,
-                    "oil_paint": report.to_json(&settings),
-                }));
-            }
-            write_rgba_as_ppm_streaming(output, w, h, &rgba, &mut row_rgb)?;
-            let mut result = ppm_result(output, w, h);
-            result["alpha"] = json!(false);
-            result["oil_paint"] = report.to_json(&settings);
-            return Ok(result);
-        }
-
-        // Non-PPM still (PNG, BMP, JPEG): reserve the raw file bytes before
-        // the read, convert to 16-bit samples under a reserved lease, and drop
-        // the source bytes and the decoded planes as soon as they are read.
-        let file_len = fs::metadata(source)
-            .map_err(|e| format!("{}: {e}", source.display()))?
-            .len();
-        let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
-            let _file_lease =
-                reserve_picture_memory("Oil paint", &policy, file_len, "source picture file")?;
-            let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
-            let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
-            drop(bytes);
-            drop(_file_lease);
-            let w = u32::try_from(frame.width)
-                .map_err(|_| "Picture width exceeds renderer range")?;
-            let h = u32::try_from(frame.height)
-                .map_err(|_| "Picture height exceeds renderer range")?;
-            let source_depth = frame.depth;
-            let has_alpha = frame.alpha.is_some();
-            let primaries = frame.primaries;
-            let transfer = frame.transfer;
-            let count = frame
-                .width
-                .checked_mul(frame.height)
-                .ok_or("Picture dimensions overflow")?;
-            let samples_bytes = u64::try_from(
-                count
-                    .checked_mul(std::mem::size_of::<crate::video_filters::Sample16>())
-                    .ok_or("16-bit picture byte count overflows")?,
-            )
-            .map_err(|_| "16-bit picture byte count overflows")?;
-            let samples_lease = reserve_picture_memory(
-                "Oil paint",
-                &policy,
-                samples_bytes,
-                "16-bit still picture buffer",
-            )?;
-            let mut samples = Vec::new();
-            samples
-                .try_reserve_exact(count)
-                .map_err(|e| format!("Oil paint could not allocate 16-bit picture: {e}"))?;
-            for i in 0..count {
-                samples.push(crate::video_filters::Sample16 {
-                    r: frame.red[i],
-                    g: frame.green[i],
-                    b: frame.blue[i],
-                    a: frame.alpha.as_ref().map_or(65535, |plane| plane[i]),
-                });
-            }
-            (
-                w,
-                h,
-                source_depth,
+            StillPicture::Samples {
+                width: w,
+                height: h,
+                depth: source_depth,
                 has_alpha,
                 primaries,
                 transfer,
-                samples,
-                samples_lease,
-            )
-        };
-        let report = crate::oil_paint::paint_samples(
-            &mut samples,
-            w as usize,
-            h as usize,
-            &settings,
-            None,
-            &policy,
-        )?;
-        if format == "png" {
-            if source_depth > 8 {
-                let png_bytes = crate::color_scopes::encode_samples16_png(
+                pixels: mut samples,
+                _lease: samples_lease,
+            } => {
+                let report = crate::oil_paint::paint_samples(
+                    &mut samples,
+                    w as usize,
+                    h as usize,
+                    &settings,
+                    None,
+                    &policy,
+                )?;
+                let result = write_oil_paint_still(
+                    output,
+                    format,
                     w,
                     h,
-                    |i| {
-                        let s = samples[i];
-                        [s.r, s.g, s.b, s.a]
-                    },
+                    source_depth,
                     has_alpha,
                     primaries,
                     transfer,
-                )?;
+                    None,
+                    Some(&samples),
+                    &policy,
+                    report.to_json(&settings),
+                );
                 drop(samples);
                 drop(samples_lease);
-                write_new(output, &png_bytes)?;
-                return Ok(json!({
-                    "output": output,
-                    "width": w,
-                    "height": h,
-                    "format": "png",
-                    "bit_depth": 16,
-                    "frames": 1,
-                    "alpha": has_alpha,
-                    "oil_paint": report.to_json(&settings),
-                }));
+                return result;
             }
-            let count = (w as usize) * (h as usize);
-            let rgba_bytes = count
-                .checked_mul(4)
-                .ok_or("RGBA8 output byte count overflows")?;
-            let _rgba_lease = reserve_picture_memory(
-                "Oil paint",
-                &policy,
-                rgba_bytes as u64,
-                "RGBA8 PNG conversion buffer",
-            )?;
-            let mut rgba = Vec::new();
-            rgba.try_reserve_exact(rgba_bytes)
-                .map_err(|e| format!("Oil paint could not allocate RGBA8 buffer: {e}"))?;
-            for sample in &samples {
-                rgba.extend_from_slice(&sample.to_rgba8());
-            }
-            drop(samples);
-            drop(samples_lease);
-            let png_bytes = crate::color_scopes::encode_rgba8_png(w, h, &rgba)?;
-            write_new(output, &png_bytes)?;
-            return Ok(json!({
-                "output": output,
-                "width": w,
-                "height": h,
-                "format": "png",
-                "bit_depth": 8,
-                "frames": 1,
-                "alpha": true,
-                "oil_paint": report.to_json(&settings),
-            }));
         }
-        if source_depth > 8 {
-            write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
-        } else {
-            write_samples_as_ppm_streaming("Oil paint", output, w, h, &samples, &policy)?;
-        }
-        drop(samples);
-        drop(samples_lease);
-        let mut result = ppm_result(output, w, h);
-        result["bit_depth"] = json!(if source_depth > 8 { 16 } else { 8 });
-        result["alpha"] = json!(false);
-        result["oil_paint"] = report.to_json(&settings);
-        return Ok(result);
     }
 
     let container = match out_ext.as_deref() {

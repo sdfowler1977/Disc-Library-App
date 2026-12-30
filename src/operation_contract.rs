@@ -243,6 +243,11 @@ fn properties(name: &str, props: &mut Value) {
         "oil_paint_effect" => {
             props["brush_size"] = json!({"type":"integer","minimum":1});
             props["stroke_length"] = json!({"type":"integer","minimum":1});
+            props["brush_layers"] = json!({"type":"integer","minimum":1});
+            props["palette_colors"] = json!({"type":"integer","minimum":2});
+            props["palette_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paint_relief"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["light_angle"] = json!({"type":"number"});
             props["detail"] = json!({"type":"number","minimum":0,"maximum":1});
             props["canvas_texture"] = json!({"type":"number","minimum":0,"maximum":1});
             props["canvas_grain"] = json!({"type":"integer","minimum":1});
@@ -861,20 +866,35 @@ mod tests {
             "oil_paint_effect.accelerator_min_edge must not carry an artificial maximum: {}",
             props["accelerator_min_edge"]
         );
+        assert!(
+            props["brush_layers"].get("maximum").is_none(),
+            "oil_paint_effect.brush_layers must not carry an artificial maximum: {}",
+            props["brush_layers"]
+        );
+        assert!(
+            props["palette_colors"].get("maximum").is_none(),
+            "oil_paint_effect.palette_colors must not carry an artificial maximum: {}",
+            props["palette_colors"]
+        );
         check(
             "oil_paint_effect",
             &json!({
-                "source": "in.ppm",
-                "output": "out.ppm",
+                "source": "in.tiff",
+                "output": "out.webp",
                 "brush_size": 96,
                 "stroke_length": 128,
+                "brush_layers": 8,
+                "palette_colors": 256,
+                "palette_strength": 0.65,
+                "paint_relief": 0.7,
+                "light_angle": 135.0,
                 "workers": 96,
                 "accelerator_min_edge": 256,
             }),
             false,
         )
         .expect(
-            "contract accepts brush_size > 64, stroke_length > 64, workers > 64 and accelerator_min_edge > 64",
+            "contract accepts brush_size > 64, stroke_length > 64, multi-scale/palette/relief controls, workers > 64 and accelerator_min_edge > 64",
         );
         check(
             "oil_paint_effect",

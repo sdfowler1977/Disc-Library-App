@@ -7007,17 +7007,34 @@ fn format_oil_paint_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let brush_size = report["brush_size"].as_u64().unwrap_or(0);
     let stroke_length = report["stroke_length"].as_u64().unwrap_or(0);
+    let layers = report["layers_executed"]
+        .as_u64()
+        .or_else(|| report["brush_layers"].as_u64())
+        .unwrap_or(1);
     let detail = report["detail"].as_f64().unwrap_or(0.0);
     let blend = report["blend"].as_f64().unwrap_or(0.0);
     let directions = report["directions"].as_u64().unwrap_or(0);
     push_wrapped(
         &mut lines,
-        format!("Oil paint  ·  {brush_size} px brush  ·  {stroke_length} px strokes"),
+        format!("Oil paint  ·  {brush_size} px brush  ·  {stroke_length} px strokes  ·  {layers} layers"),
     );
     push_wrapped(
         &mut lines,
         format!("Detail  ·  {detail:.2}  ·  blend {blend:.2}  ·  {directions} directions"),
     );
+    if report.get("palette_colors_extracted").is_some() || report.get("paint_relief").is_some() {
+        let swatches = report["palette_colors_extracted"].as_u64().unwrap_or(0);
+        let pal_strength = report["palette_strength"].as_f64().unwrap_or(0.0);
+        let relief = report["paint_relief"].as_f64().unwrap_or(0.0);
+        let light = report["light_angle"].as_f64().unwrap_or(45.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Palette  ·  {swatches} swatches ({:.0}%)  ·  relief {relief:.2} @ {light:.0} deg",
+                pal_strength * 100.0
+            ),
+        );
+    }
     let strokes = report["strokes"].as_u64().unwrap_or(0);
     let painted = report["painted_pixels"].as_u64().unwrap_or(0);
     let pixels = report["pixels"].as_u64().unwrap_or(0);
@@ -23975,16 +23992,36 @@ mod operation_tests {
         app.action("op:choice:accelerator:simd").unwrap();
         app.action("op:field:accelerator_min_edge").unwrap();
         app.input("32");
+        app.action("op:field:brush_layers").unwrap();
+        app.input("4");
+        app.action("op:field:palette_colors").unwrap();
+        app.input("20");
+        app.action("op:field:palette_strength").unwrap();
+        app.input("0.5");
+        app.action("op:field:paint_relief").unwrap();
+        app.input("0.6");
+        app.action("op:field:light_angle").unwrap();
+        app.input("120");
         let payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["accelerator"], "simd");
         assert_eq!(payload["accelerator_min_edge"], 32);
+        assert_eq!(payload["brush_layers"], 4);
+        assert_eq!(payload["palette_colors"], 20);
+        assert_eq!(payload["palette_strength"], 0.5);
+        assert_eq!(payload["paint_relief"], 0.6);
+        assert_eq!(payload["light_angle"], 120.0);
 
         let lines = format_oil_paint_lines(&serde_json::json!({
             "output": "/tmp/painted.ppm",
             "oil_paint": {
                 "brush_size": 8,
                 "stroke_length": 24,
+                "layers_executed": 3,
+                "palette_colors_extracted": 12,
+                "palette_strength": 0.4,
+                "paint_relief": 0.5,
+                "light_angle": 45.0,
                 "detail": 0.35,
                 "blend": 0.85,
                 "directions": 24,
@@ -24003,6 +24040,14 @@ mod operation_tests {
                 }
             }
         }));
+        assert!(
+            lines.iter().any(|l| l.contains("3 layers")),
+            "oil paint GUI summary must display multi-scale layer count: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("12 swatches") && l.contains("relief 0.50")),
+            "oil paint GUI summary must display palette and relief readout: {lines:?}"
+        );
         assert!(
             lines.iter().any(|l| l.contains("cpu_avx2") && l.contains("cpu_vector")),
             "oil paint GUI summary must display vector execution backend: {lines:?}"

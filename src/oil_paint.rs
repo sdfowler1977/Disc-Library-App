@@ -1,17 +1,23 @@
 //!
-//! The engine paints a picture with brush strokes.
+//! The engine paints a picture with multi-scale directional brush strokes,
+//! palette-guided recolorization, and physical impasto brush relief.
 //!
-//! A picture is read for the direction its contours run in. The strokes are
-//! laid along those contours with a brush of the requested size, the paint is
-//! laid over a canvas weave, and the result is mixed back with the picture it
-//! came from. The stroke field, the brush marks and the canvas are all fixed
-//! by the request, so one picture and one request always paint the same way,
-//! and a clip keeps the same strokes from one frame to the next.
+//! A picture is analysed in perceptual OKLab colour space to derive a coherent
+//! oil palette (Semmo et al., CAE 2015), and its structure tensor is read for
+//! the direction and strength of local contours. Coarse-to-fine brush layers
+//! (Hertzmann 1998; JCAD 2020) lay broad tangent-aligned underpainting strokes
+//! followed by progressively finer error- and contour-guided refinement
+//! strokes. Each stroke deposits both pigment and a bristle-grooved impasto
+//! heightfield over an organic linen canvas weave, illuminated by directional
+//! raking gallery light, and the result is mixed back with the picture it came
+//! from. The palette, stroke field, brush marks, relief and canvas are all
+//! fixed by the request, so one picture and one request always paint the same
+//! way, and a clip holds its palette and stroke field from one frame to the
+//! next.
 //!
-//! The paint is counted in whole numbers, so the picture a run paints does
-//! not depend on how many workers laid the strokes down. The strokes sit on a
-//! fixed lattice and the brush marks are read out of the request's own seed,
-//! so nothing about a frame moves when the frame after it arrives.
+//! Each brush layer's pigment and impasto height are counted in whole numbers,
+//! so the picture a run paints does not depend on how many workers laid the
+//! strokes down.
 
 use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
 use serde_json::{json, Value};
@@ -37,6 +43,11 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "output",
     "brush_size",
     "stroke_length",
+    "brush_layers",
+    "palette_colors",
+    "palette_strength",
+    "paint_relief",
+    "light_angle",
     "detail",
     "canvas_texture",
     "canvas_grain",
@@ -57,6 +68,9 @@ pub const REQUEST_FIELDS: &[&str] = &[
 /// however many workers laid the strokes down.
 const WEIGHT_SCALE: u64 = 4096;
 
+/// Fixed-point resolution for accumulated impasto brush relief height.
+const HEIGHT_SCALE: u64 = 4096;
+
 /// The paint one pixel carries, counted in whole numbers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Paint {
@@ -68,6 +82,8 @@ struct Paint {
     green: u64,
     /// The blue the marks carried.
     blue: u64,
+    /// The weighted impasto brush relief height (scaled by `HEIGHT_SCALE`).
+    height: u64,
 }
 
 /// The compute accelerator a painting prefers.
@@ -113,10 +129,20 @@ impl AcceleratorMode {
 /// The control set one oil painting request carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    /// The width of the brush, in pixels.
+    /// The width of the coarsest brush layer, in pixels.
     pub brush_size: u32,
-    /// The length of one stroke along a contour, in pixels.
+    /// The length of one coarsest stroke along a contour, in pixels.
     pub stroke_length: u32,
+    /// The number of coarse-to-fine brush layers (`>= 1`).
+    pub brush_layers: u32,
+    /// The number of perceptual OKLab palette colours extracted (`>= 2`).
+    pub palette_colors: u32,
+    /// The share of palette-guided recolorization applied in OKLab (`0..=1`).
+    pub palette_strength: f64,
+    /// The strength of physical impasto brush height/relief shading (`0..=1`).
+    pub paint_relief: f64,
+    /// Azimuth direction of the raking light over impasto relief, in degrees.
+    pub light_angle: f64,
     /// The share of the picture's own detail the paint keeps. At one the
     /// paint carries the picture unchanged, and at zero the strokes smear
     /// the picture along the contour they sit on.
@@ -153,6 +179,11 @@ impl Default for Settings {
         Settings {
             brush_size: 8,
             stroke_length: 24,
+            brush_layers: 3,
+            palette_colors: 16,
+            palette_strength: 0.35,
+            paint_relief: 0.45,
+            light_angle: 45.0,
             detail: 0.35,
             canvas_texture: 0.25,
             canvas_grain: 8,
@@ -180,6 +211,8 @@ impl Settings {
         for key in [
             "brush_size",
             "stroke_length",
+            "brush_layers",
+            "palette_colors",
             "canvas_grain",
             "directions",
             "seed",
@@ -196,12 +229,18 @@ impl Settings {
             match key {
                 "brush_size" => settings.brush_size = number,
                 "stroke_length" => settings.stroke_length = number,
+                "brush_layers" => settings.brush_layers = number,
+                "palette_colors" => settings.palette_colors = number,
                 "canvas_grain" => settings.canvas_grain = number,
                 "directions" => settings.directions = number,
                 "accelerator_min_edge" => settings.accelerator_min_edge = number,
                 _ => settings.seed = number,
             }
         }
+        settings.palette_strength =
+            number_field(request, "palette_strength", settings.palette_strength)?;
+        settings.paint_relief = number_field(request, "paint_relief", settings.paint_relief)?;
+        settings.light_angle = number_field(request, "light_angle", settings.light_angle)?;
         settings.detail = number_field(request, "detail", settings.detail)?;
         settings.canvas_texture = number_field(request, "canvas_texture", settings.canvas_texture)?;
         settings.blend = number_field(request, "blend", settings.blend)?;
@@ -234,6 +273,12 @@ impl Settings {
         if self.stroke_length == 0 {
             return Err("stroke_length must be at least 1 pixel".into());
         }
+        if self.brush_layers == 0 {
+            return Err("brush_layers must be at least 1".into());
+        }
+        if self.palette_colors < 2 {
+            return Err("palette_colors must be at least 2".into());
+        }
         if self.canvas_grain == 0 {
             return Err("canvas_grain must be at least 1 pixel".into());
         }
@@ -241,6 +286,8 @@ impl Settings {
             return Err("directions must be at least 1".into());
         }
         for (name, value) in [
+            ("palette_strength", self.palette_strength),
+            ("paint_relief", self.paint_relief),
             ("detail", self.detail),
             ("canvas_texture", self.canvas_texture),
             ("blend", self.blend),
@@ -253,6 +300,12 @@ impl Settings {
                 ));
             }
         }
+        if !self.light_angle.is_finite() {
+            return Err(format!(
+                "light_angle carries {}, which must be a finite angle in degrees",
+                self.light_angle
+            ));
+        }
         if !(0.25..=4.0).contains(&self.spacing) {
             return Err(format!(
                 "spacing carries {}, which is outside the share of 0.25 to 4 of the brush width",
@@ -263,15 +316,60 @@ impl Settings {
         Ok(())
     }
 
-    /// The distance between two strokes, in pixels.
-    fn stroke_spacing(&self) -> f64 {
-        (self.spacing * f64::from(self.brush_size)).max(1.0)
+    /// Build the coarse-to-fine brush layer schedule.
+    ///
+    /// Layer 0 lays broad underpainting strokes at `(brush_size, stroke_length)`.
+    /// Each subsequent layer halves brush width and stroke length down to a
+    /// 1-pixel geometric floor (stopping early once the 1-pixel floor is
+    /// reached so large `brush_layers` requests never repeat identical 1 px
+    /// layers).
+    fn layer_schedule(&self) -> Vec<LayerSpec> {
+        let mut layers = Vec::new();
+        let base_brush = f64::from(self.brush_size);
+        let base_stroke = f64::from(self.stroke_length);
+        for index in 0..self.brush_layers {
+            let factor = 0.5_f64.powi(index.min(30) as i32);
+            let brush_size = (base_brush * factor).max(1.0);
+            let stroke_length = (base_stroke * factor).max(1.0);
+            let spacing = (self.spacing * brush_size).max(1.0);
+            if let Some(prev) = layers.last() {
+                let prev: &LayerSpec = prev;
+                if (prev.brush_size - 1.0).abs() < 1e-9
+                    && (prev.stroke_length - 1.0).abs() < 1e-9
+                {
+                    break;
+                }
+            }
+            layers.push(LayerSpec {
+                index,
+                brush_size,
+                stroke_length,
+                spacing,
+                scale_factor: factor,
+            });
+        }
+        layers
     }
 
     /// The width of the angle one direction of a contour covers, in radians.
     fn direction_width(&self) -> f64 {
         std::f64::consts::TAU / f64::from(self.directions)
     }
+}
+
+/// Geometry of one coarse-to-fine brush layer.
+#[derive(Clone, Copy, Debug)]
+struct LayerSpec {
+    /// Zero-based layer index (`0` = coarsest underpainting foundation).
+    index: u32,
+    /// Brush width for this layer, in pixels.
+    brush_size: f64,
+    /// Stroke length for this layer, in pixels.
+    stroke_length: f64,
+    /// Lattice spacing for this layer, in pixels.
+    spacing: f64,
+    /// Geometric scale relative to layer 0 (`0.5^index`).
+    scale_factor: f64,
 }
 
 /// Read a number a request carries, keeping the current value when the
@@ -436,8 +534,8 @@ impl Picture for Samples16<'_> {
     }
 }
 
-/// The contour direction of a frame, kept between the frames of a clip so
-/// the strokes hold their direction.
+/// The contour direction and clip palette kept between frames of a clip so
+/// strokes and pigment harmony hold steady from frame to frame.
 pub struct FrameMemory {
     /// The width of the picture, in pixels.
     width: usize,
@@ -450,9 +548,17 @@ pub struct FrameMemory {
     /// How firmly the picture shows a contour, per pixel, in parts of 256.
     strength: Vec<u8>,
     /// Resident bytes reserved for this persistent contour history.
-    resident_bytes: u64,
-    /// Keeps the resident memory budget reservation alive until dropped.
+    contour_bytes: u64,
+    /// Keeps the resident memory budget reservation for contour history alive.
     _lease: DispatchLease,
+    /// Derived clip palette held across frames when palette guidance is active.
+    palette: Option<OilPalette>,
+    /// The `palette_colors` count that produced `palette`.
+    palette_requested: u32,
+    /// Resident bytes reserved for the clip palette.
+    palette_bytes: u64,
+    /// Keeps the resident memory budget reservation for the clip palette alive.
+    _palette_lease: Option<DispatchLease>,
 }
 
 impl FrameMemory {
@@ -493,19 +599,398 @@ impl FrameMemory {
             angles,
             bins,
             strength,
-            resident_bytes: bytes,
+            contour_bytes: bytes,
             _lease: lease,
+            palette: None,
+            palette_requested: 0,
+            palette_bytes: 0,
+            _palette_lease: None,
         })
     }
 
-    /// Resident bytes held by this persistent contour history.
+    /// Resident bytes held by this persistent contour and clip-palette history.
     pub fn resident_bytes(&self) -> u64 {
-        self.resident_bytes
+        self.contour_bytes.saturating_add(self.palette_bytes)
+    }
+
+    /// Store a clip palette under the active memory budget so subsequent frames
+    /// share the same pigment swatches.
+    fn store_palette(
+        &mut self,
+        palette: OilPalette,
+        requested_colors: u32,
+        policy: &BudgetPolicy,
+    ) -> R<()> {
+        let bytes = (palette.colours.len() * std::mem::size_of::<[f64; 3]>()) as u64;
+        let lease = if bytes > 0 {
+            Some(
+                reserve_dispatch(policy, bytes, None)
+                    .map_err(|err| format!("Oil paint clip palette ({bytes} bytes): {err}"))?,
+            )
+        } else {
+            None
+        };
+        self.palette = Some(palette);
+        self.palette_requested = requested_colors;
+        self.palette_bytes = bytes;
+        self._palette_lease = lease;
+        Ok(())
     }
 
     /// Whether the memory holds the direction of a frame already.
     fn holds(&self, width: usize, height: usize) -> bool {
         self.width == width && self.height == height && !self.angles.is_empty()
+    }
+}
+
+/// Extracted perceptual OKLab colour palette used for palette-guided
+/// recolorization (Semmo et al., CAE 2015).
+#[derive(Clone, Debug)]
+struct OilPalette {
+    /// Dominant palette colours in perceptual OKLab coordinates `(L, a, b)`.
+    colours: Vec<[f64; 3]>,
+}
+
+/// Histogram resolution for deterministic perceptual palette extraction.
+const PALETTE_HIST_L: usize = 24;
+const PALETTE_HIST_A: usize = 16;
+const PALETTE_HIST_B: usize = 16;
+const PALETTE_HIST_LEN: usize = PALETTE_HIST_L * PALETTE_HIST_A * PALETTE_HIST_B;
+const PALETTE_CHROMA_BOUND: f64 = 0.45;
+const OKLAB_L_WEIGHT: f64 = 1.0;
+const OKLAB_C_WEIGHT: f64 = 1.4;
+
+fn srgb_to_linear_f64(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_f64(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn srgb_to_oklab(rgb: [f64; 3]) -> [f64; 3] {
+    let r = srgb_to_linear_f64(rgb[0].clamp(0.0, 1.0));
+    let g = srgb_to_linear_f64(rgb[1].clamp(0.0, 1.0));
+    let b = srgb_to_linear_f64(rgb[2].clamp(0.0, 1.0));
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    ]
+}
+
+fn oklab_to_srgb(lab: [f64; 3]) -> [f64; 3] {
+    let l_ = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2];
+    let m_ = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2];
+    let s_ = lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2];
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    [
+        linear_to_srgb_f64(r).clamp(0.0, 1.0),
+        linear_to_srgb_f64(g).clamp(0.0, 1.0),
+        linear_to_srgb_f64(b).clamp(0.0, 1.0),
+    ]
+}
+
+fn oklab_sq_dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dl = a[0] - b[0];
+    let da = a[1] - b[1];
+    let db = a[2] - b[2];
+    OKLAB_L_WEIGHT * dl * dl + OKLAB_C_WEIGHT * (da * da + db * db)
+}
+
+impl OilPalette {
+    /// Extract a deterministic perceptual OKLab palette from `picture` using
+    /// band-parallel histogramming and weighted farthest-point k-means.
+    fn extract<P: Picture + ?Sized>(
+        picture: &P,
+        width: usize,
+        height: usize,
+        requested_colors: u32,
+        exec: &BandExecution,
+        plan: &[(usize, usize)],
+        policy: &BudgetPolicy,
+    ) -> R<(Self, usize)> {
+        let scale = f64::from(picture.scale());
+        let band_count = plan.len();
+        let hist_bytes = (band_count
+            .saturating_mul(PALETTE_HIST_LEN)
+            .saturating_mul(std::mem::size_of::<u64>() + 3 * std::mem::size_of::<f64>()))
+            as u64;
+        let _hist_lease = reserve_dispatch(policy, hist_bytes, None)
+            .map_err(|err| format!("Oil paint palette histogram ({hist_bytes} bytes): {err}"))?;
+        let mut partials: Vec<std::sync::Mutex<(Vec<u64>, Vec<[f64; 3]>)>> = Vec::new();
+        partials
+            .try_reserve_exact(band_count)
+            .map_err(|err| format!("Oil paint could not allocate palette band slots: {err}"))?;
+        for _ in 0..band_count {
+            partials.push(std::sync::Mutex::new((
+                vec![0u64; PALETTE_HIST_LEN],
+                vec![[0.0f64; 3]; PALETTE_HIST_LEN],
+            )));
+        }
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(band_count)
+            .map_err(|err| format!("Oil paint could not allocate palette queue: {err}"))?;
+        for (idx, &(top, bottom)) in plan.iter().enumerate() {
+            items.push((top, bottom, idx));
+        }
+        let partials_ref = &partials;
+        let used_workers = run_bands(exec, items, |top, bottom, idx| {
+            let mut row = Vec::new();
+            let mut counts = vec![0u64; PALETTE_HIST_LEN];
+            let mut sums = vec![[0.0f64; 3]; PALETTE_HIST_LEN];
+            for y in top..bottom {
+                picture.read_row(y, &mut row);
+                for colour in &row {
+                    let lab = srgb_to_oklab([
+                        f64::from(colour[0]) / scale,
+                        f64::from(colour[1]) / scale,
+                        f64::from(colour[2]) / scale,
+                    ]);
+                    let li = ((lab[0].clamp(0.0, 1.0) * (PALETTE_HIST_L - 1) as f64).round()
+                        as usize)
+                        .min(PALETTE_HIST_L - 1);
+                    let ai = (((lab[1].clamp(-PALETTE_CHROMA_BOUND, PALETTE_CHROMA_BOUND)
+                        + PALETTE_CHROMA_BOUND)
+                        / (2.0 * PALETTE_CHROMA_BOUND)
+                        * (PALETTE_HIST_A - 1) as f64)
+                        .round() as usize)
+                        .min(PALETTE_HIST_A - 1);
+                    let bi = (((lab[2].clamp(-PALETTE_CHROMA_BOUND, PALETTE_CHROMA_BOUND)
+                        + PALETTE_CHROMA_BOUND)
+                        / (2.0 * PALETTE_CHROMA_BOUND)
+                        * (PALETTE_HIST_B - 1) as f64)
+                        .round() as usize)
+                        .min(PALETTE_HIST_B - 1);
+                    let slot = (li * PALETTE_HIST_A + ai) * PALETTE_HIST_B + bi;
+                    counts[slot] += 1;
+                    sums[slot][0] += lab[0];
+                    sums[slot][1] += lab[1];
+                    sums[slot][2] += lab[2];
+                }
+            }
+            let mut guard = partials_ref[idx]
+                .lock()
+                .map_err(|_| "Oil paint palette histogram slot was poisoned".to_owned())?;
+            guard.0 = counts;
+            guard.1 = sums;
+            Ok(())
+        })?;
+
+        let mut total_counts = vec![0u64; PALETTE_HIST_LEN];
+        let mut total_sums = vec![[0.0f64; 3]; PALETTE_HIST_LEN];
+        for slot_mutex in &partials {
+            let guard = slot_mutex
+                .lock()
+                .map_err(|_| "Oil paint palette histogram slot was poisoned".to_owned())?;
+            for bin in 0..PALETTE_HIST_LEN {
+                total_counts[bin] += guard.0[bin];
+                total_sums[bin][0] += guard.1[bin][0];
+                total_sums[bin][1] += guard.1[bin][1];
+                total_sums[bin][2] += guard.1[bin][2];
+            }
+        }
+
+        let mut bins: Vec<([f64; 3], u64)> = Vec::new();
+        for bin in 0..PALETTE_HIST_LEN {
+            let count = total_counts[bin];
+            if count == 0 {
+                continue;
+            }
+            let inv = 1.0 / count as f64;
+            bins.push((
+                [
+                    total_sums[bin][0] * inv,
+                    total_sums[bin][1] * inv,
+                    total_sums[bin][2] * inv,
+                ],
+                count,
+            ));
+        }
+        if bins.is_empty() {
+            return Ok((
+                OilPalette {
+                    colours: vec![[0.0, 0.0, 0.0]],
+                },
+                used_workers,
+            ));
+        }
+        // Sort deterministically by descending count then OKLab coordinates so
+        // ties break identically across runs and worker counts.
+        bins.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0[0].total_cmp(&b.0[0]))
+                .then_with(|| a.0[1].total_cmp(&b.0[1]))
+                .then_with(|| a.0[2].total_cmp(&b.0[2]))
+        });
+
+        let target_k = (requested_colors as usize).min(bins.len()).max(1);
+        let mut centroids: Vec<[f64; 3]> = Vec::new();
+        centroids
+            .try_reserve_exact(target_k)
+            .map_err(|err| format!("Oil paint could not reserve {target_k} palette swatches: {err}"))?;
+        centroids.push(bins[0].0);
+
+        // Deterministic weighted farthest-point seeding ensures vivid accent
+        // hues are represented alongside dominant background tones.
+        let mut min_dist = vec![f64::MAX; bins.len()];
+        for (i, (lab, _)) in bins.iter().enumerate() {
+            min_dist[i] = oklab_sq_dist(*lab, centroids[0]);
+        }
+        while centroids.len() < target_k {
+            let mut best_idx = 0usize;
+            let mut best_score = -1.0f64;
+            for (i, &(_, count)) in bins.iter().enumerate() {
+                let score = min_dist[i] * (count as f64).sqrt();
+                if score > best_score {
+                    best_score = score;
+                    best_idx = i;
+                }
+            }
+            if best_score <= 0.0 {
+                break;
+            }
+            let chosen = bins[best_idx].0;
+            centroids.push(chosen);
+            for (i, (lab, _)) in bins.iter().enumerate() {
+                let d = oklab_sq_dist(*lab, chosen);
+                if d < min_dist[i] {
+                    min_dist[i] = d;
+                }
+            }
+        }
+
+        // Weighted Lloyd refinement in perceptual OKLab space.
+        let k = centroids.len();
+        let mut sums = vec![[0.0f64; 3]; k];
+        let mut weights = vec![0.0f64; k];
+        for _ in 0..24 {
+            for s in &mut sums {
+                *s = [0.0, 0.0, 0.0];
+            }
+            for w in &mut weights {
+                *w = 0.0;
+            }
+            for &(lab, count) in &bins {
+                let mut nearest = 0usize;
+                let mut nearest_d = f64::MAX;
+                for (ci, &c) in centroids.iter().enumerate() {
+                    let d = oklab_sq_dist(lab, c);
+                    if d < nearest_d {
+                        nearest_d = d;
+                        nearest = ci;
+                    }
+                }
+                let w = count as f64;
+                sums[nearest][0] += lab[0] * w;
+                sums[nearest][1] += lab[1] * w;
+                sums[nearest][2] += lab[2] * w;
+                weights[nearest] += w;
+            }
+            let mut movement = 0.0f64;
+            for ci in 0..k {
+                if weights[ci] <= 0.0 {
+                    continue;
+                }
+                let next = [
+                    sums[ci][0] / weights[ci],
+                    sums[ci][1] / weights[ci],
+                    sums[ci][2] / weights[ci],
+                ];
+                movement += oklab_sq_dist(centroids[ci], next);
+                centroids[ci] = next;
+            }
+            if movement < 1e-7 {
+                break;
+            }
+        }
+
+        let _ = (width, height);
+        Ok((OilPalette { colours: centroids }, used_workers))
+    }
+
+    /// Number of swatches extracted into this palette.
+    fn len(&self) -> usize {
+        self.colours.len()
+    }
+
+    /// Perceptual OKLab distance from `lab` to the nearest swatch in this palette.
+    #[cfg(test)]
+    fn nearest_distance(&self, lab: [f64; 3]) -> f64 {
+        self.colours
+            .iter()
+            .map(|&c| oklab_sq_dist(lab, c))
+            .fold(f64::MAX, f64::min)
+            .sqrt()
+    }
+
+    /// Smoothly recolorize a stroke colour toward this palette in perceptual
+    /// OKLab space (Semmo et al., CAE 2015).
+    fn recolorize(&self, colour: [u32; 3], scale: f64, strength: f64) -> [u32; 3] {
+        if strength <= 0.0 || self.colours.is_empty() {
+            return colour;
+        }
+        let lab = srgb_to_oklab([
+            f64::from(colour[0]) / scale,
+            f64::from(colour[1]) / scale,
+            f64::from(colour[2]) / scale,
+        ]);
+        let mut d_min = f64::MAX;
+        for &swatch in &self.colours {
+            let d = oklab_sq_dist(lab, swatch);
+            if d < d_min {
+                d_min = d;
+            }
+        }
+        let sigma2 = (d_min * 1.25).max(0.0006);
+        let inv_two_sigma2 = 0.5 / sigma2;
+        let mut w_sum = 0.0f64;
+        let mut target = [0.0f64; 3];
+        for &swatch in &self.colours {
+            let d = oklab_sq_dist(lab, swatch);
+            let w = (-(d - d_min) * inv_two_sigma2).exp();
+            w_sum += w;
+            target[0] += swatch[0] * w;
+            target[1] += swatch[1] * w;
+            target[2] += swatch[2] * w;
+        }
+        if w_sum > 0.0 {
+            target[0] /= w_sum;
+            target[1] /= w_sum;
+            target[2] /= w_sum;
+        }
+        let s = strength.clamp(0.0, 1.0);
+        // Lightness follows 75% of the palette pull to keep smooth form shading
+        // while chroma locks fully onto the oil pigment palette.
+        let l_mix = 0.75 * s;
+        let blended = [
+            lab[0] * (1.0 - l_mix) + target[0] * l_mix,
+            lab[1] * (1.0 - s) + target[1] * s,
+            lab[2] * (1.0 - s) + target[2] * s,
+        ];
+        let rgb = oklab_to_srgb(blended);
+        [
+            (rgb[0] * scale).round().clamp(0.0, scale) as u32,
+            (rgb[1] * scale).round().clamp(0.0, scale) as u32,
+            (rgb[2] * scale).round().clamp(0.0, scale) as u32,
+        ]
     }
 }
 
@@ -517,9 +1002,11 @@ struct Contours {
     strength: Vec<u8>,
 }
 
-/// One brush mark, laid along a contour.
+/// One brush mark, laid along a contour with procedural bristle parameters.
 #[derive(Clone, Copy, Debug, Default)]
 struct Dab {
+    /// Whether this lattice cell emitted a stroke in this layer.
+    active: bool,
     /// The centre of the mark, in pixels.
     x: f64,
     /// The centre of the mark, in pixels.
@@ -528,12 +1015,18 @@ struct Dab {
     angle: f64,
     /// The colour the mark carries.
     colour: [u32; 3],
+    /// Procedural bristle phase offset in `[0, 1)`.
+    bristle_phase: f64,
+    /// Procedural bristle groove count across the brush width.
+    bristle_freq: f64,
 }
 
-/// The strokes one frame lays down.
+/// The strokes one brush layer lays down.
 struct Strokes {
     /// The brush marks, in the order of the lattice.
     dabs: Vec<Dab>,
+    /// The number of active marks placed in this layer.
+    active_count: u64,
     /// The number of lattice cells across the picture.
     cells_x: usize,
     /// The number of lattice cells down the picture.
@@ -618,8 +1111,16 @@ impl ExecutionReceipt {
 /// What one painting run measured.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
-    /// The brush marks the frame laid down.
+    /// The brush marks laid down across all brush layers.
     pub strokes: u64,
+    /// The brush marks laid down per coarse-to-fine layer.
+    pub layer_strokes: Vec<u64>,
+    /// The number of coarse-to-fine brush layers executed.
+    pub layers_executed: u32,
+    /// The number of perceptual OKLab palette swatches extracted.
+    pub palette_colors_extracted: usize,
+    /// Mean accumulated impasto brush relief height across painted pixels.
+    pub mean_relief: f64,
     /// The pixels the frame carried.
     pub pixels: u64,
     /// The pixels the paint covered.
@@ -636,7 +1137,23 @@ pub struct Report {
 impl Report {
     /// Fold the measurement of one band or frame of the picture into the whole.
     pub fn merge(&mut self, other: &Report) {
+        let total_painted = self.painted_pixels + other.painted_pixels;
+        if total_painted > 0 {
+            self.mean_relief = (self.mean_relief * self.painted_pixels as f64
+                + other.mean_relief * other.painted_pixels as f64)
+                / total_painted as f64;
+        }
         self.strokes += other.strokes;
+        if self.layer_strokes.len() < other.layer_strokes.len() {
+            self.layer_strokes.resize(other.layer_strokes.len(), 0);
+        }
+        for (dst, &src) in self.layer_strokes.iter_mut().zip(&other.layer_strokes) {
+            *dst += src;
+        }
+        self.layers_executed = self.layers_executed.max(other.layers_executed);
+        self.palette_colors_extracted = self
+            .palette_colors_extracted
+            .max(other.palette_colors_extracted);
         self.pixels += other.pixels;
         self.painted_pixels += other.painted_pixels;
         self.workers = self.workers.max(other.workers);
@@ -650,6 +1167,15 @@ impl Report {
         json!({
             "brush_size": settings.brush_size,
             "stroke_length": settings.stroke_length,
+            "brush_layers": settings.brush_layers,
+            "layers_executed": self.layers_executed,
+            "layer_strokes": self.layer_strokes,
+            "palette_colors": settings.palette_colors,
+            "palette_colors_extracted": self.palette_colors_extracted,
+            "palette_strength": settings.palette_strength,
+            "paint_relief": settings.paint_relief,
+            "light_angle": settings.light_angle,
+            "mean_relief": self.mean_relief,
             "detail": settings.detail,
             "canvas_texture": settings.canvas_texture,
             "canvas_grain": settings.canvas_grain,
@@ -1715,22 +2241,22 @@ fn edge_span(position: f64, delta: f64, last: f64) -> usize {
     ((next - position) / delta.abs()).ceil() as usize
 }
 
-/// The colour one brush mark carries.
-///
-/// The mark reads the picture along the contour it sits on, so the paint it
-/// carries follows the contour. The detail control says how far the mark
-/// reads: at one it reads the pixel it sits on, and at zero it reads the
-/// whole length of the stroke.
-fn dab_colour<P: Picture + ?Sized>(
+/// The colour one brush mark carries, sampled along a stroke of `stroke_length`
+/// pixels and optionally guided toward the extracted perceptual oil palette.
+#[allow(clippy::too_many_arguments)]
+fn dab_colour_scaled<P: Picture + ?Sized>(
     picture: &P,
     width: usize,
     height: usize,
     x: f64,
     y: f64,
     angle: f64,
-    settings: &Settings,
+    stroke_length: f64,
+    detail: f64,
+    palette: Option<&OilPalette>,
+    palette_strength: f64,
 ) -> [u32; 3] {
-    let half_length = f64::from(settings.stroke_length) * 0.25 * (1.0 - settings.detail);
+    let half_length = stroke_length * 0.25 * (1.0 - detail);
     let count = if half_length < 0.5 {
         1usize
     } else {
@@ -1776,22 +2302,91 @@ fn dab_colour<P: Picture + ?Sized>(
         let value = (sum[channel] / count as f64).round().clamp(0.0, scale);
         carried[channel] = value as u32;
     }
-    carried
+    if let Some(pal) = palette {
+        pal.recolorize(carried, scale, palette_strength)
+    } else {
+        carried
+    }
 }
 
-/// The brush marks one frame lays down.
+/// The colour one brush mark carries along the base stroke length.
+#[cfg(test)]
+fn dab_colour<P: Picture + ?Sized>(
+    picture: &P,
+    width: usize,
+    height: usize,
+    x: f64,
+    y: f64,
+    angle: f64,
+    settings: &Settings,
+) -> [u32; 3] {
+    dab_colour_scaled(
+        picture,
+        width,
+        height,
+        x,
+        y,
+        angle,
+        f64::from(settings.stroke_length),
+        settings.detail,
+        None,
+        0.0,
+    )
+}
+
+/// Running multi-scale painterly canvas shared across coarse-to-fine brush
+/// layers (Hertzmann 1998; JCAD 2020).
+struct Canvas {
+    /// Accumulated paint colour per pixel in picture scale units.
+    rgb: PaintBuffer<[f64; 3]>,
+    /// Accumulated physical impasto height per pixel (`0.0` = bare canvas).
+    height: PaintBuffer<f64>,
+    /// Whether any brush layer has deposited paint at this pixel (`0` or `1`).
+    covered: PaintBuffer<u8>,
+}
+
+impl Canvas {
+    fn allocate(count: usize, policy: &BudgetPolicy) -> R<Self> {
+        let rgb = PaintBuffer::<[f64; 3]>::allocate(count, policy, "canvas colour plane")?;
+        let height = PaintBuffer::<f64>::allocate(count, policy, "canvas relief height plane")?;
+        let covered = PaintBuffer::<u8>::allocate(count, policy, "canvas coverage plane")?;
+        Ok(Self {
+            rgb,
+            height,
+            covered,
+        })
+    }
+
+    fn resident_bytes(count: usize) -> u64 {
+        (count as u64).saturating_mul(
+            (std::mem::size_of::<[f64; 3]>()
+                + std::mem::size_of::<f64>()
+                + std::mem::size_of::<u8>()) as u64,
+        )
+    }
+}
+
+/// The brush marks one coarse-to-fine layer lays down.
+///
+/// Layer 0 lays full-coverage foundation underpainting strokes. Finer layers
+/// (`layer.index >= 1`) selectively place tangent-aligned refinement strokes
+/// where the running canvas diverges from the palette-guided target picture or
+/// along high-confidence contours.
 #[allow(clippy::too_many_arguments)]
-fn strokes<P: Picture + ?Sized>(
+fn layer_strokes<P: Picture + ?Sized>(
     picture: &P,
     width: usize,
     height: usize,
     settings: &Settings,
+    layer: LayerSpec,
     contours: &Contours,
+    palette: Option<&OilPalette>,
+    canvas: Option<&Canvas>,
     policy: &BudgetPolicy,
     exec: &BandExecution,
     workers: usize,
 ) -> R<(Strokes, usize)> {
-    let spacing = settings.stroke_spacing();
+    let spacing = layer.spacing;
     let cells_x = ((width as f64) / spacing).ceil().max(1.0) as usize;
     let cells_y = ((height as f64) / spacing).ceil().max(1.0) as usize;
     let count = cells_x
@@ -1799,6 +2394,12 @@ fn strokes<P: Picture + ?Sized>(
         .ok_or("The stroke lattice size overflows")?;
     let mut dabs = PaintBuffer::<Dab>::allocate(count, policy, "brush marks")?;
     let width_of_direction = settings.direction_width();
+    let scale = f64::from(picture.scale());
+    let layer_salt = u64::from(layer.index).wrapping_mul(17);
+    let refine_error_threshold =
+        (0.035 + 0.145 * (1.0 - settings.detail)) * 0.85_f64.powi(layer.index.saturating_sub(1) as i32);
+    let refine_contour_threshold = (0.48 - 0.28 * settings.detail).clamp(0.15, 0.55);
+
     // The lattice is shared out over the bounded compute scheduler in whole
     // rows of cells, so every band marks its own rows and no two bands mark
     // the same one.
@@ -1814,20 +2415,46 @@ fn strokes<P: Picture + ?Sized>(
     let used_workers = run_bands(exec, items, |top, bottom, part| {
         for gy in top..bottom {
             for gx in 0..cells_x {
-                let offset_x = cell_hash(settings.seed, gx as u64, gy as u64, 1);
-                let offset_y = cell_hash(settings.seed, gx as u64, gy as u64, 2);
-                let bearing = cell_hash(settings.seed, gx as u64, gy as u64, 3);
+                let offset_x = cell_hash(settings.seed, gx as u64, gy as u64, 1 + layer_salt);
+                let offset_y = cell_hash(settings.seed, gx as u64, gy as u64, 2 + layer_salt);
+                let bearing = cell_hash(settings.seed, gx as u64, gy as u64, 3 + layer_salt);
+                let bristle_p = cell_hash(settings.seed, gx as u64, gy as u64, 4 + layer_salt);
+                let bristle_f = cell_hash(settings.seed, gx as u64, gy as u64, 5 + layer_salt);
                 let x = (gx as f64 + 0.5) * spacing
                     + (hash_unit(offset_x) - 0.5) * 0.9 * spacing;
                 let y = (gy as f64 + 0.5) * spacing
                     + (hash_unit(offset_y) - 0.5) * 0.9 * spacing;
-                let base = std::f64::consts::TAU * hash_unit(bearing);
-                // The contour the mark sits on decides how much of the mark
-                // runs along it and how much of it keeps its own bearing.
                 let column = (x.round().max(0.0) as usize).min(width - 1);
                 let row = (y.round().max(0.0) as usize).min(height - 1);
                 let index = row * width + column;
-                let firm = f64::from(contours.strength[index]) / 255.0 * settings.anisotropy;
+                let raw_strength = f64::from(contours.strength[index]) / 255.0;
+
+                // Finer layers focus detail strokes where colour error against
+                // the target or contour strength justifies refinement, keeping
+                // broad expressive foundation strokes visible in smooth areas.
+                if let Some(prev_canvas) = canvas {
+                    if prev_canvas.covered.data[index] != 0 {
+                        let target_raw = picture.colour(index);
+                        let target = if let Some(pal) = palette {
+                            pal.recolorize(target_raw, scale, settings.palette_strength)
+                        } else {
+                            target_raw
+                        };
+                        let current = prev_canvas.rgb.data[index];
+                        let dr = (f64::from(target[0]) - current[0]) / scale;
+                        let dg = (f64::from(target[1]) - current[1]) / scale;
+                        let db = (f64::from(target[2]) - current[2]) / scale;
+                        let color_error = ((dr * dr + dg * dg + db * db) / 3.0).sqrt();
+                        if color_error < refine_error_threshold
+                            && raw_strength < refine_contour_threshold
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                let base = std::f64::consts::TAU * hash_unit(bearing);
+                let firm = raw_strength * settings.anisotropy;
                 let held = (contours.bins[index] as f64 + 0.5) * width_of_direction;
                 let (base_sine, base_cosine) = base.sin_cos();
                 let (held_sine, held_cosine) = held.sin_cos();
@@ -1841,19 +2468,36 @@ fn strokes<P: Picture + ?Sized>(
                 } else {
                     base
                 };
-                let colour = dab_colour(picture, width, height, x, y, angle, settings);
+                let colour = dab_colour_scaled(
+                    picture,
+                    width,
+                    height,
+                    x,
+                    y,
+                    angle,
+                    layer.stroke_length,
+                    settings.detail,
+                    palette,
+                    settings.palette_strength,
+                );
                 let slot = &mut part[(gy - top) * cells_x + gx];
+                slot.active = true;
                 slot.x = x;
                 slot.y = y;
                 slot.angle = angle;
                 slot.colour = colour;
+                slot.bristle_phase = hash_unit(bristle_p);
+                // 2.5 to 5.5 procedural bristle ridges across the brush width.
+                slot.bristle_freq = 2.5 + 3.0 * hash_unit(bristle_f);
             }
         }
         Ok(())
     })?;
+    let active_count = dabs.data.iter().filter(|d| d.active).count() as u64;
     Ok((
         Strokes {
             dabs: dabs.data,
+            active_count,
             cells_x,
             cells_y,
             spacing,
@@ -1862,10 +2506,11 @@ fn strokes<P: Picture + ?Sized>(
     ))
 }
 
-/// The paint the brush marks of one band leave on the picture.
-fn accumulate(
+/// The pigment and impasto brush-relief height that one brush layer leaves on
+/// one horizontal band of pixels.
+fn accumulate_layer(
     strokes: &Strokes,
-    settings: &Settings,
+    layer: LayerSpec,
     width: usize,
     top: usize,
     bottom: usize,
@@ -1875,8 +2520,8 @@ fn accumulate(
     if rows == 0 {
         return;
     }
-    let half_length = f64::from(settings.stroke_length) * 0.5;
-    let half_width = f64::from(settings.brush_size) * 0.5;
+    let half_length = (layer.stroke_length * 0.5).max(0.5);
+    let half_width = (layer.brush_size * 0.5).max(0.5);
     let reach = half_length + half_width;
     let spacing = strokes.spacing;
     let first_row = ((top as f64 - reach) / spacing).floor().max(0.0) as usize;
@@ -1886,6 +2531,9 @@ fn accumulate(
     for gy in first_row..last_row {
         for gx in 0..strokes.cells_x {
             let dab = &strokes.dabs[gy * strokes.cells_x + gx];
+            if !dab.active {
+                continue;
+            }
             if dab.y + reach < top as f64 || dab.y - reach > bottom as f64 {
                 continue;
             }
@@ -1908,70 +2556,222 @@ fn accumulate(
                     let dx = x as f64 - dab.x;
                     let along = dx * cosine + dy * sine;
                     let across = -dx * sine + dy * cosine;
-                    let radius = (along / half_length).powi(2) + (across / half_width).powi(2);
+                    let u = along / half_length;
+                    let v = across / half_width;
+                    let base_r2 = u * u + v * v;
+                    if base_r2 >= 1.0 {
+                        continue;
+                    }
+                    // Multi-frequency hog-bristle height grooves running along
+                    // the stroke tangent, with feathered dry-brush tail reach.
+                    let groove1 = (std::f64::consts::TAU * (dab.bristle_freq * v + dab.bristle_phase)).cos();
+                    let groove2 = (std::f64::consts::TAU
+                        * (dab.bristle_freq * 2.13 * v - dab.bristle_phase * 0.7))
+                        .sin();
+                    let bristles = (0.72 + 0.18 * groove1 + 0.10 * groove2).clamp(0.35, 1.0);
+                    let tip_feather = if u > 0.25 {
+                        (u - 0.25) * 0.18 * (1.0 - bristles)
+                    } else {
+                        0.0
+                    };
+                    let radius = base_r2 + tip_feather;
                     if radius >= 1.0 {
                         continue;
                     }
-                    // The brush mark is round, and the bristles of the brush
-                    // run along the stroke.
                     let falloff = (1.0 - radius) * (1.0 - radius);
-                    let bristle = 0.85
-                        + 0.15 * (std::f64::consts::TAU * across / half_width.max(0.5)).cos();
-                    let weight = (falloff * bristle * WEIGHT_SCALE as f64).round();
+                    let weight = (falloff * (0.78 + 0.22 * bristles) * WEIGHT_SCALE as f64).round();
                     if weight < 1.0 {
                         continue;
                     }
+                    // Physical impasto profile: paint beads up slightly along
+                    // the lateral brush edges and tapers toward the dry tail.
+                    let envelope = (1.0 - radius).sqrt();
+                    let rim_bead = 1.0 + 0.45 * (v * v) * (1.0 - 0.4 * u.max(0.0));
+                    let load_taper = (1.0 - 0.25 * (u + 1.0) * 0.5).clamp(0.55, 1.0);
+                    let ridge = ((0.55 + 0.45 * bristles) * rim_bead * load_taper * envelope)
+                        .clamp(0.0, 1.5);
+                    let height_fixed = (ridge * HEIGHT_SCALE as f64).round() as u64;
                     let weight = weight as u64;
                     let slot = &mut paint[row + x];
                     slot.weight += weight;
                     slot.red += u64::from(dab.colour[0]) * weight;
                     slot.green += u64::from(dab.colour[1]) * weight;
                     slot.blue += u64::from(dab.colour[2]) * weight;
+                    slot.height += height_fixed * weight;
                 }
             }
         }
     }
 }
 
-/// The weave of the canvas, in the range zero to one.
+/// Composite one accumulated brush layer onto the running multi-scale canvas
+/// in deterministic row bands.
+fn composite_layer(
+    paint: &[Paint],
+    canvas: &mut Canvas,
+    layer: LayerSpec,
+    width: usize,
+    exec: &BandExecution,
+    plan: &[(usize, usize)],
+) -> R<usize> {
+    let paint_parts = plane_chunks(paint, width, plan)?;
+    let rgb_parts = split_plane(&mut canvas.rgb.data, width, plan)?;
+    let height_parts = split_plane(&mut canvas.height.data, width, plan)?;
+    let cov_parts = split_plane(&mut canvas.covered.data, width, plan)?;
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(plan.len())
+        .map_err(|err| format!("Oil paint could not allocate canvas composite queue: {err}"))?;
+    for ((top, bottom), (((p, rgb), h), cov)) in plan
+        .iter()
+        .copied()
+        .zip(paint_parts.into_iter().zip(rgb_parts).zip(height_parts).zip(cov_parts))
+    {
+        items.push((top, bottom, (p, rgb, h, cov)));
+    }
+    let is_foundation = layer.index == 0;
+    let relief_weight = 0.65 + 0.35 * layer.scale_factor;
+    run_bands(exec, items, |_top, _bottom, (p, rgb, h, cov)| {
+        for i in 0..p.len() {
+            let slot = &p[i];
+            if slot.weight == 0 {
+                continue;
+            }
+            let w = slot.weight as f64;
+            let lr = slot.red as f64 / w;
+            let lg = slot.green as f64 / w;
+            let lb = slot.blue as f64 / w;
+            let lh = (slot.height as f64 / w) / HEIGHT_SCALE as f64;
+            if is_foundation || cov[i] == 0 {
+                rgb[i] = [lr, lg, lb];
+                h[i] = lh;
+                cov[i] = 1;
+            } else {
+                // Fine strokes sit physically over the coarse underpainting,
+                // building layered impasto height while smoothly blending edges.
+                let opacity = (w / (WEIGHT_SCALE as f64 * 0.60)).clamp(0.0, 1.0);
+                rgb[i][0] = rgb[i][0] * (1.0 - opacity) + lr * opacity;
+                rgb[i][1] = rgb[i][1] * (1.0 - opacity) + lg * opacity;
+                rgb[i][2] = rgb[i][2] * (1.0 - opacity) + lb * opacity;
+                let stacked = h[i] * 0.35 + lh * relief_weight;
+                h[i] = h[i] * (1.0 - 0.65 * opacity) + stacked * (0.65 * opacity);
+                cov[i] = 1;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Two-scale organic linen canvas weave height in `[0.0, 1.0]`.
 fn weave(x: usize, y: usize, settings: &Settings) -> f64 {
     let period = f64::from(settings.canvas_grain);
     let phase = (settings.seed % 360) as f64 / 360.0 * period;
-    let across = std::f64::consts::TAU * (x as f64 + phase) / period;
-    let down = std::f64::consts::TAU * (y as f64 + phase) / period;
+    let xf = x as f64 + phase;
+    let yf = y as f64 + phase;
+    let across = std::f64::consts::TAU * xf / period;
+    let down = std::f64::consts::TAU * yf / period;
+    // Plain-weave over-under interlacing with subtle secondary yarn texture.
     let warp = 0.5 + 0.5 * across.sin();
     let weft = 0.5 + 0.5 * down.sin();
-    warp * weft
+    let sub_thread = 0.5 + 0.5 * (across * 2.0 + down).sin() * (down * 2.0 - across).cos();
+    let cell_x = (x as u64) / u64::from(settings.canvas_grain).max(1);
+    let cell_y = (y as u64) / u64::from(settings.canvas_grain).max(1);
+    let slub = hash_unit(cell_hash(settings.seed, cell_x, cell_y, 991));
+    (0.76 * (warp * weft) + 0.14 * sub_thread + 0.10 * slub).clamp(0.0, 1.0)
 }
 
-/// Lay the paint over the picture and write it back.
+/// Compute the combined physical surface height (impasto brush relief + canvas
+/// weave tooth) and apply directional Blinn-Phong raking light before mixing
+/// the finished oil painting back onto `picture`.
 fn compose<P: Picture + ?Sized>(
     picture: &mut P,
-    paint: &[Paint],
+    canvas: &Canvas,
     settings: &Settings,
     width: usize,
     height: usize,
-) -> (u64, u64) {
+    policy: &BudgetPolicy,
+    exec: &BandExecution,
+    plan: &[(usize, usize)],
+) -> R<(u64, u64, f64, usize)> {
+    let count = width * height;
     let scale = f64::from(picture.scale());
     let blend = settings.blend;
+    let relief = settings.paint_relief;
+    let canvas_tex = settings.canvas_texture;
+
+    // Build combined physical surface heightfield so surface normals reflect
+    // both impasto brush ridges and uncovered canvas weave.
+    let mut surface = if relief > 0.0 {
+        let mut buf = PaintBuffer::<f64>::allocate(count, policy, "impasto surface heightfield")?;
+        let h_parts = plane_chunks(&canvas.height.data, width, plan)?;
+        let out_parts = split_plane(&mut buf.data, width, plan)?;
+        let mut items = Vec::new();
+        items
+            .try_reserve_exact(plan.len())
+            .map_err(|err| format!("Oil paint could not allocate relief height queue: {err}"))?;
+        for ((top, bottom), (hp, out)) in plan.iter().copied().zip(h_parts.into_iter().zip(out_parts))
+        {
+            items.push((top, bottom, (hp, out)));
+        }
+        run_bands(exec, items, |top, bottom, (hp, out)| {
+            for y in top..bottom {
+                let row_off = (y - top) * width;
+                for x in 0..width {
+                    let paint_h = hp[row_off + x];
+                    let canvas_h = if canvas_tex > 0.0 {
+                        weave(x, y, settings)
+                    } else {
+                        0.0
+                    };
+                    // Thick impasto paint partially fills canvas valleys.
+                    let canvas_show = (1.0 - 0.45 * paint_h.clamp(0.0, 1.0)) * canvas_tex;
+                    out[row_off + x] = paint_h * relief + canvas_h * canvas_show;
+                }
+            }
+            Ok(())
+        })?;
+        Some(buf)
+    } else {
+        None
+    };
+
+    // Precompute directional raking gallery light vector (elevation 35 deg,
+    // azimuth `settings.light_angle` degrees) and Blinn-Phong half-vector.
+    let azimuth = settings.light_angle.to_radians();
+    let elevation = 35.0_f64.to_radians();
+    let (sin_e, cos_e) = elevation.sin_cos();
+    let (sin_a, cos_a) = azimuth.sin_cos();
+    let lx = cos_e * cos_a;
+    let ly = cos_e * sin_a;
+    let lz = sin_e;
+    let hx = lx;
+    let hy = ly;
+    let hz = lz + 1.0;
+    let h_len = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-9);
+    let (hx, hy, hz) = (hx / h_len, hy / h_len, hz / h_len);
+    let slope_gain = 1.65 * relief;
+
     let mut pixels = 0u64;
     let mut painted = 0u64;
+    let mut relief_sum = 0.0f64;
     let mut source = Vec::new();
     let mut result = Vec::new();
+    let surface_slice = surface.as_ref().map(|b| b.data.as_slice());
+
     for y in 0..height {
         picture.read_row(y, &mut source);
         result.clear();
         result.reserve(source.len());
+        let y_up = y.saturating_sub(1);
+        let y_dn = (y + 1).min(height - 1);
         for x in 0..width {
-            let slot = &paint[y * width + x];
-            let carried = if slot.weight > 0 {
-                let weight = slot.weight as f64;
+            let idx = y * width + x;
+            let is_painted = canvas.covered.data[idx] != 0;
+            let paint_h = canvas.height.data[idx];
+            let carried = if is_painted {
                 painted += 1;
-                [
-                    slot.red as f64 / weight,
-                    slot.green as f64 / weight,
-                    slot.blue as f64 / weight,
-                ]
+                relief_sum += paint_h;
+                canvas.rgb.data[idx]
             } else {
                 [
                     f64::from(source[x][0]),
@@ -1979,12 +2779,38 @@ fn compose<P: Picture + ?Sized>(
                     f64::from(source[x][2]),
                 ]
             };
-            // The paint sinks into the weave of the canvas.
-            let grain = 1.0 - settings.canvas_texture * (1.0 - weave(x, y, settings));
+
+            let grain = if canvas_tex > 0.0 {
+                let fill = 1.0 - 0.35 * paint_h.clamp(0.0, 1.0);
+                1.0 - canvas_tex * (1.0 - weave(x, y, settings)) * fill
+            } else {
+                1.0
+            };
+
+            let (diffuse_mod, specular) = if let Some(surf) = surface_slice {
+                let x_lt = x.saturating_sub(1);
+                let x_rt = (x + 1).min(width - 1);
+                let dh_dx = (surf[y * width + x_rt] - surf[y * width + x_lt]) * 0.5;
+                let dh_dy = (surf[y_dn * width + x] - surf[y_up * width + x]) * 0.5;
+                let nx = -dh_dx * slope_gain;
+                let ny = -dh_dy * slope_gain;
+                let nz = 1.0;
+                let inv_n = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+                let (nx, ny, nz) = (nx * inv_n, ny * inv_n, nz * inv_n);
+                let ndotl = (nx * lx + ny * ly + nz * lz).max(0.0);
+                let diff = (1.0 + relief * 0.45 * (ndotl / lz - 1.0)).clamp(0.62, 1.38);
+                let ndoth = (nx * hx + ny * hy + nz * hz).max(0.0);
+                let spec = ndoth.powf(28.0) * relief * 0.16 * paint_h.clamp(0.0, 1.2) * scale;
+                (diff, spec)
+            } else {
+                (1.0, 0.0)
+            };
+
             let mut colour = [0u32; 3];
             for channel in 0..3 {
                 let from = f64::from(source[x][channel]);
-                let value = from * (1.0 - blend) + carried[channel] * grain * blend;
+                let lit = (carried[channel] * grain * diffuse_mod + specular).clamp(0.0, scale);
+                let value = from * (1.0 - blend) + lit * blend;
                 colour[channel] = value.round().clamp(0.0, scale) as u32;
             }
             result.push(colour);
@@ -1992,27 +2818,38 @@ fn compose<P: Picture + ?Sized>(
         }
         picture.write_row(y, &result);
     }
-    (pixels, painted)
+    let _ = surface.take();
+    let mean_relief = if painted > 0 {
+        relief_sum / painted as f64
+    } else {
+        0.0
+    };
+    let compose_workers = if relief > 0.0 {
+        plan.len().min(exec.workers).max(1)
+    } else {
+        1
+    };
+    Ok((pixels, painted, mean_relief, compose_workers))
 }
 
 /// Paint one picture and report what the painting measured.
 ///
-/// The memory carries the direction of the frame before, so a clip keeps the
-/// same strokes from one frame to the next. A picture that is painted on its
-/// own starts from a fresh direction.
+/// The memory carries the contour direction and clip palette of previous
+/// frames, so a clip keeps stable strokes and pigment harmony from one frame
+/// to the next. A picture that is painted on its own starts fresh.
 pub fn paint<P: Picture + ?Sized>(
     picture: &mut P,
     settings: &Settings,
-    memory: Option<&mut FrameMemory>,
+    mut memory: Option<&mut FrameMemory>,
     policy: &BudgetPolicy,
 ) -> R<Report> {
     let started = Instant::now();
     settings.validate()?;
     let width = picture.width();
     let height = picture.height();
-    let frame_memory_bytes = memory.as_deref().map_or(0, FrameMemory::resident_bytes);
     let mut report = Report::default();
     if width == 0 || height == 0 {
+        let frame_memory_bytes = memory.as_deref().map_or(0, FrameMemory::resident_bytes);
         let workers = effective_workers(settings.workers, policy);
         validate_worker_budget(workers, policy)?;
         let fallback = if settings.accelerator == AcceleratorMode::Simd {
@@ -2041,45 +2878,151 @@ pub fn paint<P: Picture + ?Sized>(
     let workers = effective_workers(settings.workers, policy);
     let plan = band_plan(height, workers, policy)?;
     let exec = BandExecution::new(settings, workers, policy);
-    let (contours, device, cpu_backend, fallback, contours_peak_bytes, contour_workers) =
-        contours(picture, width, height, settings, memory, policy, &exec, &plan)?;
-    let contours_out_bytes = (width * height) as u64
-        * (std::mem::size_of::<u32>() + std::mem::size_of::<u8>()) as u64;
-    let (strokes, stroke_workers) =
-        strokes(picture, width, height, settings, &contours, policy, &exec, workers)?;
-    let strokes_bytes = (strokes.dabs.len() * std::mem::size_of::<Dab>()) as u64;
-    drop(contours);
-    report.strokes = strokes.dabs.len() as u64;
-    report.pixels = (width * height) as u64;
 
-    // Every band paints the rows it owns, and no band paints the rows of
-    // another, so the paint a pixel carries does not depend on how the rows
-    // were shared out.
-    let mut paint = PaintBuffer::<Paint>::allocate(width * height, policy, "paint accumulator")?;
-    let paint_bytes = ((width * height) * std::mem::size_of::<Paint>()) as u64;
-    let accumulate_workers = {
-        let chunks = split_plane(&mut paint.data, width, &plan)?;
-        let mut items = Vec::new();
-        items
-            .try_reserve_exact(plan.len())
-            .map_err(|err| format!("Oil paint could not allocate paint band queue: {err}"))?;
-        for ((top, bottom), chunk) in plan.iter().copied().zip(chunks) {
-            items.push((top, bottom, chunk));
+    // Stage 1: Perceptual OKLab palette extraction (reused across frames of a
+    // clip via FrameMemory when present).
+    let mut palette_workers = 1usize;
+    let owned_palette: Option<OilPalette> = if settings.palette_strength > 0.0 {
+        let cached = memory.as_deref().and_then(|mem| {
+            if mem.palette_requested == settings.palette_colors {
+                mem.palette.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(existing) = cached {
+            Some(existing)
+        } else {
+            let (derived, used) = OilPalette::extract(
+                picture,
+                width,
+                height,
+                settings.palette_colors,
+                &exec,
+                &plan,
+                policy,
+            )?;
+            palette_workers = used;
+            if let Some(mem) = memory.as_deref_mut() {
+                mem.store_palette(derived.clone(), settings.palette_colors, policy)?;
+            }
+            Some(derived)
         }
-        run_bands(&exec, items, |top, bottom, chunk| {
-            accumulate(&strokes, settings, width, top, bottom, chunk);
-            Ok(())
-        })?
+    } else {
+        None
     };
-    let measured_workers = contour_workers
+    let palette_ref = owned_palette.as_ref();
+    report.palette_colors_extracted = palette_ref.map_or(0, OilPalette::len);
+
+    // Stage 2: Structure-tensor contour direction & coherence analysis.
+    let (contours, device, cpu_backend, fallback, contours_peak_bytes, contour_workers) =
+        contours(
+            picture,
+            width,
+            height,
+            settings,
+            memory.as_deref_mut(),
+            policy,
+            &exec,
+            &plan,
+        )?;
+    let frame_memory_bytes = memory.as_deref().map_or(0, FrameMemory::resident_bytes);
+    let count = width * height;
+    let contours_out_bytes =
+        (count as u64) * (std::mem::size_of::<u32>() + std::mem::size_of::<u8>()) as u64;
+
+    // Stage 3: Coarse-to-fine multi-scale brush layers with procedural bristle
+    // height accumulation and deterministic whole-number compositing.
+    let layers = settings.layer_schedule();
+    let mut canvas = Canvas::allocate(count, policy)?;
+    let canvas_bytes = Canvas::resident_bytes(count);
+    let mut paint_buf = PaintBuffer::<Paint>::allocate(count, policy, "paint accumulator")?;
+    let paint_bytes = (count * std::mem::size_of::<Paint>()) as u64;
+
+    let mut total_strokes = 0u64;
+    let mut layer_strokes_counts = Vec::with_capacity(layers.len());
+    let mut peak_strokes_bytes = 0u64;
+    let mut stroke_workers = 1usize;
+    let mut accumulate_workers = 1usize;
+
+    for &layer in &layers {
+        let prev_canvas = if layer.index == 0 {
+            None
+        } else {
+            Some(&canvas)
+        };
+        let (layer_dabs, s_workers) = layer_strokes(
+            picture,
+            width,
+            height,
+            settings,
+            layer,
+            &contours,
+            palette_ref,
+            prev_canvas,
+            policy,
+            &exec,
+            workers,
+        )?;
+        stroke_workers = stroke_workers.max(s_workers);
+        peak_strokes_bytes =
+            peak_strokes_bytes.max((layer_dabs.dabs.len() * std::mem::size_of::<Dab>()) as u64);
+        total_strokes = total_strokes.saturating_add(layer_dabs.active_count);
+        layer_strokes_counts.push(layer_dabs.active_count);
+
+        if layer_dabs.active_count == 0 {
+            continue;
+        }
+        paint_buf.data.fill(Paint::default());
+        let acc_used = {
+            let chunks = split_plane(&mut paint_buf.data, width, &plan)?;
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(plan.len())
+                .map_err(|err| format!("Oil paint could not allocate paint band queue: {err}"))?;
+            for ((top, bottom), chunk) in plan.iter().copied().zip(chunks) {
+                items.push((top, bottom, chunk));
+            }
+            run_bands(&exec, items, |top, bottom, chunk| {
+                accumulate_layer(&layer_dabs, layer, width, top, bottom, chunk);
+                Ok(())
+            })?
+        };
+        accumulate_workers = accumulate_workers.max(acc_used);
+        let comp_used = composite_layer(&paint_buf.data, &mut canvas, layer, width, &exec, &plan)?;
+        accumulate_workers = accumulate_workers.max(comp_used);
+    }
+
+    drop(contours);
+    drop(paint_buf);
+
+    // Stage 4: Canvas weave interaction + impasto relief normal-map lighting.
+    let (pixels, covered, mean_relief, compose_workers) =
+        compose(picture, &canvas, settings, width, height, policy, &exec, &plan)?;
+    let surface_bytes = if settings.paint_relief > 0.0 {
+        (count * std::mem::size_of::<f64>()) as u64
+    } else {
+        0
+    };
+    let measured_workers = palette_workers
+        .max(contour_workers)
         .max(stroke_workers)
         .max(accumulate_workers)
+        .max(compose_workers)
         .max(1);
-    let (pixels, covered) = compose(picture, &paint.data, settings, width, height);
     let peak_working_bytes = contours_peak_bytes
-        .max(contours_out_bytes.saturating_add(strokes_bytes))
-        .max(strokes_bytes.saturating_add(paint_bytes));
+        .max(
+            contours_out_bytes
+                .saturating_add(canvas_bytes)
+                .saturating_add(paint_bytes)
+                .saturating_add(peak_strokes_bytes),
+        )
+        .max(canvas_bytes.saturating_add(surface_bytes));
     let resident_bytes = peak_working_bytes.saturating_add(frame_memory_bytes);
+    report.strokes = total_strokes;
+    report.layer_strokes = layer_strokes_counts;
+    report.layers_executed = layers.len() as u32;
+    report.mean_relief = mean_relief;
     report.pixels = pixels;
     report.painted_pixels = covered;
     report.workers = workers.max(1);
@@ -2718,9 +3661,16 @@ mod tests {
             &yolo_policy,
         )
         .unwrap();
+        let expected_total_mem = expected_frame_mem
+            + (with.palette_colors_extracted * std::mem::size_of::<[f64; 3]>()) as u64;
+        assert_eq!(
+            memory.resident_bytes(),
+            expected_total_mem,
+            "FrameMemory resident_bytes must account for both contour history and clip palette"
+        );
         assert_eq!(
             with.execution.resident_bytes,
-            without.execution.resident_bytes + expected_frame_mem,
+            without.execution.resident_bytes + memory.resident_bytes(),
             "execution receipt resident_bytes must include persistent FrameMemory"
         );
     }
@@ -2978,5 +3928,294 @@ mod tests {
             serialized["execution"]["workers"],
             json!(report.execution.workers)
         );
+    }
+
+    /// Rich multi-hue scene with smooth background, curved shape, and fine
+    /// detail stripes for visual-quality benchmarks.
+    fn rich_scene(width: usize, height: usize) -> Vec<u8> {
+        let mut rgba = vec![0u8; width * height * 4];
+        let cx = width as f64 * 0.55;
+        let cy = height as f64 * 0.52;
+        let r_outer = (width.min(height) as f64) * 0.28;
+        let r_inner = r_outer * 0.48;
+        for y in 0..height {
+            for x in 0..width {
+                let offset = (y * width + x) * 4;
+                let fx = x as f64 / width.max(1) as f64;
+                let fy = y as f64 / height.max(1) as f64;
+                let dx = x as f64 - cx;
+                let dy = y as f64 - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let jitter = ((x * 37 + y * 91) % 19) as i32 - 9;
+                let (mut r, mut g, mut b) = if dist < r_inner {
+                    // Warm ochre / gold core with thin radial detail spokes.
+                    let angle = dy.atan2(dx);
+                    let spoke = if (angle * 6.0).sin() > 0.65 { 36 } else { 0 };
+                    (224 + spoke, 172 + spoke / 2, 48)
+                } else if dist < r_outer {
+                    // Deep crimson ring.
+                    (184, 42, 52)
+                } else if y > height * 3 / 4 && (x / 2) % 2 == 0 {
+                    // Fine vertical detail bars along the bottom horizon.
+                    (36, 98, 62)
+                } else if y > height * 3 / 4 {
+                    (218, 206, 176)
+                } else {
+                    // Smooth sky-blue gradient with subtle noise.
+                    (
+                        (44.0 + 36.0 * fx) as i32,
+                        (96.0 + 52.0 * fy) as i32,
+                        (168.0 + 48.0 * (1.0 - fy)) as i32,
+                    )
+                };
+                r = (r + jitter).clamp(0, 255);
+                g = (g + jitter / 2).clamp(0, 255);
+                b = (b - jitter / 2).clamp(0, 255);
+                rgba[offset] = r as u8;
+                rgba[offset + 1] = g as u8;
+                rgba[offset + 2] = b as u8;
+                rgba[offset + 3] = 255;
+            }
+        }
+        rgba
+    }
+
+    #[test]
+    fn palette_extraction_and_recolorization_harmonize_colours_in_oklab() {
+        let width = 96;
+        let height = 72;
+        let source = rich_scene(width, height);
+        let budget = policy();
+
+        let mut source_copy = source.clone();
+        let picture = Bytes8 {
+            data: &mut source_copy,
+            width,
+            height,
+        };
+        let settings = Settings {
+            brush_size: 8,
+            stroke_length: 20,
+            palette_colors: 6,
+            palette_strength: 0.9,
+            paint_relief: 0.0,
+            canvas_texture: 0.0,
+            blend: 1.0,
+            workers: 2,
+            ..Settings::default()
+        };
+        let plan = band_plan(height, 2, &budget).unwrap();
+        let exec = BandExecution::new(&settings, 2, &budget);
+        let (palette, _) =
+            OilPalette::extract(&picture, width, height, settings.palette_colors, &exec, &plan, &budget)
+                .unwrap();
+        assert_eq!(palette.len(), 6);
+
+        let mut unguided = source.clone();
+        let mut unguided_settings = settings;
+        unguided_settings.palette_strength = 0.0;
+        let unguided_report =
+            paint_bytes(&mut unguided, width, height, &unguided_settings, None, &budget).unwrap();
+        assert_eq!(unguided_report.palette_colors_extracted, 0);
+
+        let mut guided = source.clone();
+        let guided_report =
+            paint_bytes(&mut guided, width, height, &settings, None, &budget).unwrap();
+        assert_eq!(guided_report.palette_colors_extracted, 6);
+
+        let mean_palette_dist = |buf: &[u8]| -> f64 {
+            let mut total = 0.0;
+            let n = width * height;
+            for px in buf.chunks_exact(4).take(n) {
+                let lab = srgb_to_oklab([
+                    f64::from(px[0]) / 255.0,
+                    f64::from(px[1]) / 255.0,
+                    f64::from(px[2]) / 255.0,
+                ]);
+                total += palette.nearest_distance(lab);
+            }
+            total / n as f64
+        };
+        let dist_unguided = mean_palette_dist(&unguided);
+        let dist_guided = mean_palette_dist(&guided);
+        assert!(
+            dist_guided < dist_unguided * 0.70,
+            "palette-guided recolorization must pull painted pixels measurably closer to extracted OKLab palette (guided={dist_guided:.4} vs unguided={dist_unguided:.4})"
+        );
+
+        // Worker-count invariance holds with palette guidance enabled.
+        let mut one_worker = source.clone();
+        let mut one_settings = settings;
+        one_settings.workers = 1;
+        paint_bytes(&mut one_worker, width, height, &one_settings, None, &budget).unwrap();
+        assert_eq!(
+            guided, one_worker,
+            "palette-guided oil painting must be bit-identical across worker counts"
+        );
+    }
+
+    #[test]
+    fn multiscale_coarse_to_fine_layers_improve_structural_fidelity_over_single_scale() {
+        let width = 96;
+        let height = 72;
+        let source = rich_scene(width, height);
+        let budget = policy();
+
+        let base = Settings {
+            brush_size: 12,
+            stroke_length: 28,
+            detail: 0.45,
+            palette_strength: 0.25,
+            paint_relief: 0.0,
+            canvas_texture: 0.0,
+            blend: 1.0,
+            workers: 2,
+            ..Settings::default()
+        };
+        let mut single_settings = base;
+        single_settings.brush_layers = 1;
+        let mut multi_settings = base;
+        multi_settings.brush_layers = 3;
+
+        let mut single_buf = source.clone();
+        let mut multi_buf = source.clone();
+        let single_rep =
+            paint_bytes(&mut single_buf, width, height, &single_settings, None, &budget).unwrap();
+        let multi_rep =
+            paint_bytes(&mut multi_buf, width, height, &multi_settings, None, &budget).unwrap();
+
+        assert_eq!(single_rep.layers_executed, 1);
+        assert_eq!(single_rep.layer_strokes.len(), 1);
+        assert_eq!(multi_rep.layers_executed, 3);
+        assert_eq!(multi_rep.layer_strokes.len(), 3);
+        assert!(
+            multi_rep.layer_strokes[1] > 0 && multi_rep.layer_strokes[2] > 0,
+            "finer layers must lay targeted refinement strokes: {:?}",
+            multi_rep.layer_strokes
+        );
+        assert!(multi_rep.strokes > single_rep.strokes);
+
+        let rmse = |buf: &[u8]| -> f64 {
+            let mut sum = 0.0;
+            let n = width * height * 3;
+            for (a, b) in buf.chunks_exact(4).zip(source.chunks_exact(4)) {
+                for c in 0..3 {
+                    let d = f64::from(a[c]) - f64::from(b[c]);
+                    sum += d * d;
+                }
+            }
+            (sum / n as f64).sqrt()
+        };
+        let single_rmse = rmse(&single_buf);
+        let multi_rmse = rmse(&multi_buf);
+        assert!(
+            multi_rmse < single_rmse * 0.90,
+            "coarse-to-fine multi-scale layers must preserve finer scene structure better than single-scale coarse strokes (multi_rmse={multi_rmse:.2} vs single_rmse={single_rmse:.2})"
+        );
+    }
+
+    #[test]
+    fn impasto_brush_relief_produces_directional_lighting_and_reverses_under_opposite_light() {
+        let width = 80;
+        let height = 64;
+        let source = rich_scene(width, height);
+        let budget = policy();
+
+        let base = Settings {
+            brush_size: 10,
+            stroke_length: 24,
+            brush_layers: 3,
+            palette_strength: 0.3,
+            canvas_texture: 0.0,
+            blend: 1.0,
+            workers: 2,
+            ..Settings::default()
+        };
+        let mut flat_settings = base;
+        flat_settings.paint_relief = 0.0;
+        let mut lit_east_settings = base;
+        lit_east_settings.paint_relief = 0.8;
+        lit_east_settings.light_angle = 0.0;
+        let mut lit_west_settings = base;
+        lit_west_settings.paint_relief = 0.8;
+        lit_west_settings.light_angle = 180.0;
+
+        let mut flat = source.clone();
+        let mut east = source.clone();
+        let mut west = source.clone();
+        let flat_rep =
+            paint_bytes(&mut flat, width, height, &flat_settings, None, &budget).unwrap();
+        let east_rep =
+            paint_bytes(&mut east, width, height, &lit_east_settings, None, &budget).unwrap();
+        let west_rep =
+            paint_bytes(&mut west, width, height, &lit_west_settings, None, &budget).unwrap();
+
+        assert!(
+            east_rep.mean_relief > 0.15,
+            "impasto heightfield must accumulate real non-zero relief: {}",
+            east_rep.mean_relief
+        );
+        assert_ne!(east, flat, "paint_relief > 0 must shade impasto bristle ridges");
+        assert_ne!(
+            east, west,
+            "rotating light_angle by 180 degrees must change impasto directional shading"
+        );
+        assert_eq!(flat_rep.strokes, east_rep.strokes);
+        assert_eq!(east_rep.strokes, west_rep.strokes);
+
+        // Signed luminance delta from flat paint under 0 deg vs 180 deg raking
+        // light must be strongly negatively correlated (bright side flips to shadow).
+        let mut dot = 0.0f64;
+        let mut norm_e = 0.0f64;
+        let mut norm_w = 0.0f64;
+        let luma = |px: &[u8]| {
+            0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2])
+        };
+        for ((f, e), w) in flat
+            .chunks_exact(4)
+            .zip(east.chunks_exact(4))
+            .zip(west.chunks_exact(4))
+        {
+            let lf = luma(f);
+            let de = luma(e) - lf;
+            let dw = luma(w) - lf;
+            dot += de * dw;
+            norm_e += de * de;
+            norm_w += dw * dw;
+        }
+        let corr = dot / (norm_e.sqrt() * norm_w.sqrt()).max(1e-9);
+        assert!(
+            corr < -0.35,
+            "opposite raking light angles must invert diffuse impasto shading polarity (corr={corr:.3})"
+        );
+    }
+
+    #[test]
+    fn new_controls_validate_floors_with_no_artificial_ceilings() {
+        let parsed = Settings::from_json(&json!({
+            "brush_layers": 12,
+            "palette_colors": 512,
+            "palette_strength": 0.6,
+            "paint_relief": 0.75,
+            "light_angle": -135.0,
+        }))
+        .expect("large brush_layers, palette_colors, and negative finite light_angle must be accepted");
+        assert_eq!(parsed.brush_layers, 12);
+        assert_eq!(parsed.palette_colors, 512);
+        assert_eq!(parsed.palette_strength, 0.6);
+        assert_eq!(parsed.paint_relief, 0.75);
+        assert_eq!(parsed.light_angle, -135.0);
+
+        for bad in [
+            json!({"brush_layers": 0}),
+            json!({"palette_colors": 1}),
+            json!({"palette_strength": 1.2}),
+            json!({"paint_relief": -0.1}),
+        ] {
+            assert!(
+                Settings::from_json(&bad).is_err(),
+                "expected invalid control {bad} to be refused"
+            );
+        }
     }
 }

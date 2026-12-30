@@ -807,10 +807,13 @@ fn a_long_stroke_preserves_both_edge_weights_on_cli_and_served_rpc() {
         "source": source,
         "output": cli_output,
         "brush_size": 16,
+        "brush_layers": 1,
         "spacing": 0.25,
         "stroke_length": 1_000_000,
         "detail": 0.0,
         "anisotropy": 0.0,
+        "palette_strength": 0.0,
+        "paint_relief": 0.0,
         "canvas_texture": 0.0,
         "blend": 1.0,
         "workers": 2,
@@ -1347,6 +1350,11 @@ fn the_served_surface_paints_the_same_picture() {
         "output",
         "brush_size",
         "stroke_length",
+        "brush_layers",
+        "palette_colors",
+        "palette_strength",
+        "paint_relief",
+        "light_angle",
         "detail",
         "canvas_texture",
         "canvas_grain",
@@ -1366,6 +1374,16 @@ fn the_served_surface_paints_the_same_picture() {
             "the served schema does not carry the {field} control: {properties}"
         );
     }
+    assert!(
+        properties["brush_layers"].get("maximum").is_none(),
+        "the served schema must not cap brush_layers: {}",
+        properties["brush_layers"]
+    );
+    assert!(
+        properties["palette_colors"].get("maximum").is_none(),
+        "the served schema must not cap palette_colors: {}",
+        properties["palette_colors"]
+    );
     assert!(
         properties["workers"].get("maximum").is_none(),
         "the served schema must not cap the worker count: {}",
@@ -1583,6 +1601,11 @@ fn the_operations_widget_declares_the_oil_painting_controls() {
         "output:path",
         "brush_size:uint",
         "stroke_length:uint",
+        "brush_layers:uint",
+        "palette_colors:uint",
+        "palette_strength:float",
+        "paint_relief:float",
+        "light_angle:float",
         "detail:float",
         "canvas_texture:float",
         "canvas_grain:uint",
@@ -1795,7 +1818,10 @@ fn video_execution_receipt_includes_frame_memory_in_resident_bytes() {
     let clip_resident = clip_res["oil_paint"]["execution"]["resident_bytes"]
         .as_u64()
         .expect("clip resident_bytes");
-    let expected_frame_memory = (width * height * 9) as u64;
+    let clip_palette_swatches = clip_res["oil_paint"]["palette_colors_extracted"]
+        .as_u64()
+        .expect("clip palette_colors_extracted");
+    let expected_frame_memory = (width * height * 9) as u64 + clip_palette_swatches * 24;
     assert_eq!(
         clip_resident,
         still_resident + expected_frame_memory,
@@ -2056,4 +2082,420 @@ fn small_picture_receipt_separates_requested_and_measured_workers_and_reports_ex
             "{surface}: device_name ({device_name:?}) must reflect measured threads ({measured})"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Visual-quality benchmarks: multi-scale brush layers, palette recolorization,
+// and physical impasto brush relief lighting
+// ---------------------------------------------------------------------------
+
+/// Rich multi-hue scene with smooth sky gradient, curved concentric shapes,
+/// fine horizon details, and pixel-level colour noise.
+fn painterly_benchmark_scene(width: usize, height: usize) -> Vec<[u8; 3]> {
+    let mut pixels = Vec::with_capacity(width * height);
+    let cx = width as f64 * 0.52;
+    let cy = height as f64 * 0.48;
+    let r_outer = (width.min(height) as f64) * 0.28;
+    let r_inner = r_outer * 0.46;
+    for y in 0..height {
+        for x in 0..width {
+            let fx = x as f64 / width.max(1) as f64;
+            let fy = y as f64 / height.max(1) as f64;
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let jitter = ((x * 41 + y * 83) % 21) as i32 - 10;
+            let (mut r, mut g, mut b) = if dist < r_inner {
+                let spoke = if (dy.atan2(dx) * 6.0).sin() > 0.6 { 38 } else { 0 };
+                (228 + spoke, 178 + spoke / 2, 46)
+            } else if dist < r_outer {
+                (186, 44, 54)
+            } else if y > height * 3 / 4 && (x / 2) % 2 == 0 {
+                (34, 96, 62)
+            } else if y > height * 3 / 4 {
+                (220, 208, 178)
+            } else {
+                (
+                    (42.0 + 36.0 * fx) as i32,
+                    (94.0 + 50.0 * fy) as i32,
+                    (170.0 + 46.0 * (1.0 - fy)) as i32,
+                )
+            };
+            r = (r + jitter).clamp(0, 255);
+            g = (g + jitter / 2).clamp(0, 255);
+            b = (b - jitter / 2).clamp(0, 255);
+            pixels.push([r as u8, g as u8, b as u8]);
+        }
+    }
+    pixels
+}
+
+#[test]
+fn visual_quality_benchmark_verifies_multiscale_palette_and_impasto_relief_cli_and_rpc() {
+    let home = ScratchDir::new("visual-benchmark");
+    let (width, height) = (96usize, 72usize);
+    let source_pixels = painterly_benchmark_scene(width, height);
+    let source = home.join("scene.ppm");
+    write_ppm(&source, width, height, &source_pixels);
+
+    // 1. Coarse-to-fine multi-scale brush layers preserve fine structural detail
+    //    significantly better than single-scale coarse strokes.
+    let single_out = home.join("single.ppm");
+    let multi_out = home.join("multi.ppm");
+    let single_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": single_out,
+            "brush_size": 12,
+            "stroke_length": 28,
+            "brush_layers": 1,
+            "detail": 0.45,
+            "palette_strength": 0.3,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    let multi_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": multi_out,
+            "brush_size": 12,
+            "stroke_length": 28,
+            "brush_layers": 3,
+            "detail": 0.45,
+            "palette_strength": 0.3,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(single_res["oil_paint"]["layers_executed"], json!(1));
+    assert_eq!(multi_res["oil_paint"]["layers_executed"], json!(3));
+    let layer_strokes = multi_res["oil_paint"]["layer_strokes"]
+        .as_array()
+        .expect("layer_strokes array");
+    assert_eq!(layer_strokes.len(), 3);
+    assert!(
+        layer_strokes[1].as_u64().unwrap_or(0) > 0 && layer_strokes[2].as_u64().unwrap_or(0) > 0,
+        "finer layers must emit refinement strokes: {layer_strokes:?}"
+    );
+    let (_, _, single_px) = read_ppm(&single_out);
+    let (_, _, multi_px) = read_ppm(&multi_out);
+    let rmse = |buf: &[[u8; 3]]| -> f64 {
+        let sum: f64 = buf
+            .iter()
+            .zip(&source_pixels)
+            .map(|(a, b)| {
+                let dr = f64::from(a[0]) - f64::from(b[0]);
+                let dg = f64::from(a[1]) - f64::from(b[1]);
+                let db = f64::from(a[2]) - f64::from(b[2]);
+                dr * dr + dg * dg + db * db
+            })
+            .sum();
+        (sum / (buf.len() * 3) as f64).sqrt()
+    };
+    let single_rmse = rmse(&single_px);
+    let multi_rmse = rmse(&multi_px);
+    assert!(
+        multi_rmse < single_rmse * 0.90,
+        "multi-scale coarse-to-fine painting must preserve fine structure better than single-scale (multi={multi_rmse:.2} vs single={single_rmse:.2})"
+    );
+
+    // 2. Palette extraction & recolorization measurably harmonize colours onto
+    //    the extracted palette (fewer distinct noisy hues in smooth regions).
+    let no_pal_out = home.join("no-palette.ppm");
+    let strong_pal_out = home.join("strong-palette.ppm");
+    let no_pal_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": no_pal_out,
+            "brush_size": 8,
+            "stroke_length": 20,
+            "palette_colors": 6,
+            "palette_strength": 0.0,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    let strong_pal_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": strong_pal_out,
+            "brush_size": 8,
+            "stroke_length": 20,
+            "palette_colors": 6,
+            "palette_strength": 0.95,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(no_pal_res["oil_paint"]["palette_colors_extracted"], json!(0));
+    assert_eq!(
+        strong_pal_res["oil_paint"]["palette_colors_extracted"],
+        json!(6)
+    );
+    let (_, _, no_pal_px) = read_ppm(&no_pal_out);
+    let (_, _, strong_pal_px) = read_ppm(&strong_pal_out);
+    assert_ne!(no_pal_px, strong_pal_px);
+    // Count distinct quantized 4-bit-per-channel colour buckets: strong palette
+    // abstraction must substantially reduce colour sprawl.
+    let bucket_count = |buf: &[[u8; 3]]| -> usize {
+        let mut set = std::collections::BTreeSet::new();
+        for p in buf {
+            set.insert((p[0] >> 4, p[1] >> 4, p[2] >> 4));
+        }
+        set.len()
+    };
+    let buckets_no_pal = bucket_count(&no_pal_px);
+    let buckets_strong_pal = bucket_count(&strong_pal_px);
+    assert!(
+        buckets_strong_pal < buckets_no_pal,
+        "palette recolorization must reduce colour sprawl (strong={buckets_strong_pal} vs unguided={buckets_no_pal})"
+    );
+
+    // 3. Impasto brush height/relief lighting reverses diffuse shadow/highlight
+    //    polarity when light_angle rotates by 180 degrees, and matches over MCP.
+    let flat_out = home.join("flat.ppm");
+    let east_out = home.join("east.ppm");
+    let west_out = home.join("west.ppm");
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": flat_out,
+            "brush_size": 10,
+            "stroke_length": 24,
+            "paint_relief": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    let east_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": east_out,
+            "brush_size": 10,
+            "stroke_length": 24,
+            "paint_relief": 0.8,
+            "light_angle": 0.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": west_out,
+            "brush_size": 10,
+            "stroke_length": 24,
+            "paint_relief": 0.8,
+            "light_angle": 180.0,
+            "canvas_texture": 0.0,
+            "blend": 1.0,
+            "workers": 2,
+        }),
+    );
+    assert!(
+        east_res["oil_paint"]["mean_relief"]
+            .as_f64()
+            .is_some_and(|v| v > 0.15),
+        "impasto relief must report non-zero mean_relief: {east_res}"
+    );
+    let (_, _, flat_px) = read_ppm(&flat_out);
+    let (_, _, east_px) = read_ppm(&east_out);
+    let (_, _, west_px) = read_ppm(&west_out);
+    let luma = |p: [u8; 3]| {
+        0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+    };
+    let (mut dot, mut ne, mut nw) = (0.0f64, 0.0f64, 0.0f64);
+    for ((f, e), w) in flat_px.iter().zip(&east_px).zip(&west_px) {
+        let lf = luma(*f);
+        let de = luma(*e) - lf;
+        let dw = luma(*w) - lf;
+        dot += de * dw;
+        ne += de * de;
+        nw += dw * dw;
+    }
+    let corr = dot / (ne.sqrt() * nw.sqrt()).max(1e-9);
+    assert!(
+        corr < -0.35,
+        "opposite light_angle must invert impasto diffuse relief polarity (corr={corr:.3})"
+    );
+
+    // Served MCP produces bit-identical multi-scale + palette + relief output.
+    let harness = ServeHarness::start(&home);
+    let rpc_east = home.join("rpc-east.ppm");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_east,
+        "brush_size": 10,
+        "stroke_length": 24,
+        "paint_relief": 0.8,
+        "light_angle": 0.0,
+        "canvas_texture": 0.0,
+        "blend": 1.0,
+        "workers": 2,
+    }));
+    assert_eq!(rpc_res["oil_paint"]["layers_executed"], json!(3));
+    assert_eq!(fs::read(&rpc_east).unwrap(), fs::read(&east_out).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive still input/output format coverage (R3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc() {
+    let home = ScratchDir::new("still-formats");
+    let (width, height) = (48usize, 36usize);
+    let base_ppm = home.join("seed.ppm");
+    write_ppm(&base_ppm, width, height, &painterly_benchmark_scene(width, height));
+
+    // Verify writing every supported still output format from a real still,
+    // verifying its genuine container magic signature, AND feeding that written
+    // format back in as a still input to oil_paint_effect!
+    let formats: &[(&str, &str, &[u8])] = &[
+        ("png", "png", b"\x89PNG\r\n\x1a\n"),
+        ("pam", "pam", b"P7\n"),
+        ("bmp", "bmp", b"BM"),
+        ("jpg", "jpeg", &[0xFF, 0xD8, 0xFF]),
+        ("tiff", "tiff", b"II\x2A\x00"),
+        ("webp", "webp", b"RIFF"),
+        ("qoi", "qoi", b"qoif"),
+        ("tga", "tga", &[]),
+        ("ff", "farbfeld", b"farbfeld"),
+        ("jp2", "jp2", &[0x00, 0x00, 0x00, 0x0C, b'j', b'P', b' ', b' ']),
+        ("dds", "dds", b"DDS "),
+        ("hdr", "hdr", b"#?RADIANCE"),
+    ];
+
+    for &(ext, expected_label, magic) in formats {
+        let out_path = home.join(format!("painted.{ext}"));
+        let res = cli_ok(
+            &home,
+            &json!({
+                "source": base_ppm,
+                "output": out_path,
+                "brush_size": 6,
+                "stroke_length": 16,
+                "workers": 2,
+            }),
+        );
+        assert_eq!(res["format"], json!(expected_label), "output format label for .{ext}");
+        assert_eq!(res["width"], json!(width), "width for .{ext}");
+        assert_eq!(res["height"], json!(height), "height for .{ext}");
+        let bytes = fs::read(&out_path).unwrap_or_else(|e| panic!("read .{ext}: {e}"));
+        assert!(!bytes.is_empty(), "empty .{ext} output");
+        if !magic.is_empty() {
+            assert!(
+                bytes.starts_with(magic),
+                "output .{ext} did not carry expected magic header: {:?}",
+                &bytes[..bytes.len().min(16)]
+            );
+        }
+        if ext == "webp" {
+            assert_eq!(&bytes[8..12], b"WEBP", "WebP output must carry WEBP FourCC");
+        }
+        if ext == "tga" {
+            assert!(
+                bytes.ends_with(b"TRUEVISION-XFILE.\0"),
+                "TGA output must carry TGA 2.0 footer"
+            );
+        }
+
+        // Feed the written format directly back in as a still input and verify
+        // real non-trivial painted output!
+        let roundtrip_ppm = home.join(format!("roundtrip-from-{ext}.ppm"));
+        let back = cli_ok(
+            &home,
+            &json!({
+                "source": out_path,
+                "output": roundtrip_ppm,
+                "brush_size": 4,
+                "stroke_length": 12,
+                "workers": 2,
+            }),
+        );
+        assert_eq!(back["width"], json!(width), "roundtrip width from .{ext}");
+        assert_eq!(back["height"], json!(height), "roundtrip height from .{ext}");
+        let (rw, rh, rpx) = if back["bit_depth"] == json!(16) {
+            let (w16, h16, px16) = read_ppm16(&roundtrip_ppm);
+            let px8: Vec<[u8; 3]> = px16
+                .into_iter()
+                .map(|p| [(p[0] >> 8) as u8, (p[1] >> 8) as u8, (p[2] >> 8) as u8])
+                .collect();
+            (w16, h16, px8)
+        } else {
+            read_ppm(&roundtrip_ppm)
+        };
+        assert_eq!((rw, rh), (width, height), "roundtrip dims from .{ext}");
+        let min_r = rpx.iter().map(|p| p[0]).min().unwrap();
+        let max_r = rpx.iter().map(|p| p[0]).max().unwrap();
+        assert!(
+            max_r > min_r + 30,
+            "roundtrip from .{ext} collapsed image contrast ({min_r}..{max_r})"
+        );
+    }
+
+    // 16-bit PNG -> 16-bit TIFF and 16-bit Farbfeld preserve full 16-bit depth,
+    // and served MCP handles extended still formats identically to CLI.
+    let deep_png = home.join("deep16.png");
+    let deep_pixels: Vec<[u16; 3]> = (0..width * height)
+        .map(|i| {
+            if i % width < width / 2 {
+                [2400, 1800, 3200]
+            } else {
+                [61000, 58000, 54000]
+            }
+        })
+        .collect();
+    write_rgb16_png(&deep_png, width, height, &deep_pixels);
+
+    let deep_tiff = home.join("deep16.tiff");
+    let tiff_res = cli_ok(
+        &home,
+        &json!({
+            "source": deep_png,
+            "output": deep_tiff,
+            "brush_size": 6,
+            "stroke_length": 16,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(tiff_res["format"], json!("tiff"));
+    assert_eq!(tiff_res["bit_depth"], json!(16));
+
+    // Content-first routing: copy the TIFF to an extensionless path and verify
+    // it is still routed and painted as a still picture over served MCP.
+    let no_ext_tiff = home.join("mystery_still");
+    fs::copy(&deep_tiff, &no_ext_tiff).unwrap();
+    let harness = ServeHarness::start(&home);
+    let rpc_webp = home.join("rpc-from-tiff.webp");
+    let rpc_res = harness.call_ok(json!({
+        "source": no_ext_tiff,
+        "output": rpc_webp,
+        "brush_size": 6,
+        "stroke_length": 16,
+        "workers": 2,
+    }));
+    assert_eq!(rpc_res["format"], json!("webp"));
+    assert_eq!(rpc_res["width"], json!(width));
+    assert_eq!(rpc_res["height"], json!(height));
+    let webp_bytes = fs::read(&rpc_webp).unwrap();
+    assert!(webp_bytes.starts_with(b"RIFF") && &webp_bytes[8..12] == b"WEBP");
 }

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:1d3626ff3269a074dc1fc46d9da3607b63f784cdb222c1dbb628561339f67393",
+  "content_digest": "sha256:f22d02b3643cf162b0c1cce409a95593a184a7c71500aa7a4a1c3e76208be3c7",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -272,6 +272,11 @@
         "output:path",
         "brush_size:uint",
         "stroke_length:uint",
+        "brush_layers:uint",
+        "palette_colors:uint",
+        "palette_strength:float",
+        "paint_relief:float",
+        "light_angle:float",
         "detail:float",
         "canvas_texture:float",
         "canvas_grain:uint",

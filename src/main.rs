@@ -181,7 +181,7 @@ pub mod dvd_remote_window;
 mod dvd_nav;
 mod planner;
 mod picture_clock;
-use disc_library::{design_widgets, preview_viewport};
+use disc_library::{design_widgets, pcx, preview_media_io, preview_stills, preview_viewport, tiff};
 mod studio_viewport;
 mod queue;
 mod queue_device;
