@@ -186,6 +186,10 @@ struct Librarian {
     search_genre: String,
     search_collection: String,
     search_person: String,
+    search_artist: String,
+    search_album: String,
+    search_min_bitrate: String,
+    search_max_bitrate: String,
     search_min_duration: String,
     search_max_duration: String,
     search_has_duplicate: Option<bool>,
@@ -545,6 +549,10 @@ impl App {
             "library-search-genre" => Some(&mut self.lib.search_genre),
             "library-search-collection" => Some(&mut self.lib.search_collection),
             "library-search-person" => Some(&mut self.lib.search_person),
+            "library-search-artist" => Some(&mut self.lib.search_artist),
+            "library-search-album" => Some(&mut self.lib.search_album),
+            "library-search-min-bitrate" => Some(&mut self.lib.search_min_bitrate),
+            "library-search-max-bitrate" => Some(&mut self.lib.search_max_bitrate),
             "library-search-audio-lang" => Some(&mut self.lib.search_audio_language),
             "library-search-sub-lang" => Some(&mut self.lib.search_subtitle_language),
             "library-search-codec" => Some(&mut self.lib.search_codec),
@@ -662,6 +670,10 @@ impl App {
             &self.lib.search_genre,
             &self.lib.search_collection,
             &self.lib.search_person,
+            &self.lib.search_artist,
+            &self.lib.search_album,
+            &self.lib.search_min_bitrate,
+            &self.lib.search_max_bitrate,
             &self.lib.search_min_duration,
             &self.lib.search_max_duration,
             &self.lib.search_limit,
@@ -688,6 +700,10 @@ impl App {
         self.lib.search_genre.clear();
         self.lib.search_collection.clear();
         self.lib.search_person.clear();
+        self.lib.search_artist.clear();
+        self.lib.search_album.clear();
+        self.lib.search_min_bitrate.clear();
+        self.lib.search_max_bitrate.clear();
         self.lib.search_min_duration.clear();
         self.lib.search_max_duration.clear();
         self.lib.search_has_duplicate = None;
@@ -738,10 +754,24 @@ impl App {
             ("genre", self.lib.search_genre.trim()),
             ("collection", self.lib.search_collection.trim()),
             ("person", self.lib.search_person.trim()),
+            ("artist", self.lib.search_artist.trim()),
+            ("album", self.lib.search_album.trim()),
         ] {
             if !value.is_empty() {
                 input[key] = value.into();
             }
+        }
+        if let Some(v) = self.parse_library_search_uint(
+            &self.lib.search_min_bitrate,
+            "min_bitrate_bps",
+        )? {
+            input["min_bitrate_bps"] = v.into();
+        }
+        if let Some(v) = self.parse_library_search_uint(
+            &self.lib.search_max_bitrate,
+            "max_bitrate_bps",
+        )? {
+            input["max_bitrate_bps"] = v.into();
         }
         if let Some(v) = self.parse_library_search_int(&self.lib.search_year_min, "year_min")? {
             input["year_min"] = v.into();
@@ -3523,8 +3553,8 @@ impl App {
                 let active_sort = self.library_search_sort_field();
                 let mut sx = x + 100;
                 for (idx, field) in crate::library_search::SORT_FIELDS.iter().enumerate() {
-                    let row_y = if idx < 5 { t + 130 } else { t + 164 };
-                    if idx == 5 {
+                    let row_y = t + 130 + 34 * i32::try_from(idx / 5).unwrap_or(0);
+                    if idx % 5 == 0 {
                         sx = x + 100;
                     }
                     let btn_w = 104;
@@ -3561,6 +3591,10 @@ impl App {
                 let genre = self.lib.search_genre.clone();
                 let collection = self.lib.search_collection.clone();
                 let person = self.lib.search_person.clone();
+                let artist = self.lib.search_artist.clone();
+                let album = self.lib.search_album.clone();
+                let min_bitrate = self.lib.search_min_bitrate.clone();
+                let max_bitrate = self.lib.search_max_bitrate.clone();
                 let audio_lang = self.lib.search_audio_language.clone();
                 let sub_lang = self.lib.search_subtitle_language.clone();
                 let codec = self.lib.search_codec.clone();
@@ -3572,26 +3606,30 @@ impl App {
                 let limit = self.lib.search_limit.clone();
                 let offset = self.lib.search_offset.clone();
                 let workers = self.lib.search_workers.clone();
-                self.disc_field(c, x, t + 206, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
-                self.disc_field(c, x, t + 248, col_w, "library-search-collection", &collection, "Collection / series / album");
-                self.disc_field(c, x, t + 290, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
-                self.disc_field(c, x, t + 332, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
-                self.disc_field(c, x, t + 374, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
-                self.disc_field(c, x, t + 416, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
-                self.disc_field(c, col2, t + 206, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
-                self.disc_field(c, col2, t + 248, half_w, "library-search-year-min", &year_min, "Year min");
-                self.disc_field(c, col2 + half_w + 10, t + 248, half_w, "library-search-year-max", &year_max, "Year max");
-                self.disc_field(c, col2, t + 290, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
-                self.disc_field(c, col2 + half_w + 10, t + 290, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
-                self.disc_field(c, col2, t + 332, half_w, "library-search-limit", &limit, "Limit");
-                self.disc_field(c, col2 + half_w + 10, t + 332, half_w, "library-search-offset", &offset, "Offset");
-                self.disc_field(c, col2, t + 374, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
+                self.disc_field(c, x, t + 248, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
+                self.disc_field(c, x, t + 290, col_w, "library-search-collection", &collection, "Collection / series / album");
+                self.disc_field(c, x, t + 332, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
+                self.disc_field(c, x, t + 374, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
+                self.disc_field(c, x, t + 416, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
+                self.disc_field(c, x, t + 458, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
+                self.disc_field(c, x, t + 500, col_w, "library-search-artist", &artist, "Artist (e.g. Miles Davis)");
+                self.disc_field(c, x, t + 542, col_w, "library-search-album", &album, "Album (e.g. Kind of Blue)");
+                self.disc_field(c, col2, t + 248, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
+                self.disc_field(c, col2, t + 290, half_w, "library-search-year-min", &year_min, "Year min");
+                self.disc_field(c, col2 + half_w + 10, t + 290, half_w, "library-search-year-max", &year_max, "Year max");
+                self.disc_field(c, col2, t + 332, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
+                self.disc_field(c, col2 + half_w + 10, t + 332, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
+                self.disc_field(c, col2, t + 374, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate (bps)");
+                self.disc_field(c, col2 + half_w + 10, t + 374, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate (bps)");
+                self.disc_field(c, col2, t + 416, half_w, "library-search-limit", &limit, "Limit");
+                self.disc_field(c, col2 + half_w + 10, t + 416, half_w, "library-search-offset", &offset, "Offset");
+                self.disc_field(c, col2, t + 458, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
                 let effective_w = crate::library_search::resolve_workers(
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
                 c.txt(
                     col2,
-                    t + 422,
+                    t + 504,
                     col_w,
                     &format!(
                         "{} active filter(s)   ·   effective probe workers: {effective_w}",
@@ -3829,7 +3867,7 @@ impl App {
                 span - 364,
                 "library-search",
                 &search_query,
-                "Search title, people, year, genre, collection, languages, resolution, codec, duration or path",
+                "Search title, people, artist, album, year, genre, collection, languages, resolution, codec, bitrate, duration or path",
             );
             self.btn(
                 c,
@@ -4077,6 +4115,15 @@ impl App {
                         }
                         if let Some(year) = row["year"].as_i64().filter(|year| *year > 0) {
                             meta.push(year.to_string());
+                        }
+                        if let Some(artist) =
+                            row["artist"].as_str().filter(|text| !text.is_empty())
+                        {
+                            meta.push(artist.to_owned());
+                        }
+                        if let Some(album) = row["album"].as_str().filter(|text| !text.is_empty())
+                        {
+                            meta.push(album.to_owned());
                         }
                         if let Some(genre) = row["genre"].as_str().filter(|text| !text.is_empty()) {
                             meta.push(genre.to_owned());
