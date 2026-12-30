@@ -25,6 +25,11 @@ fn voice_delivery(steps: &Value) -> bool {
         .is_some_and(|step| step["operation"] == "live_voice_chain")
 }
 
+fn restoration_delivery(steps: &Value) -> bool {
+    steps.as_array().and_then(|list| list.last())
+        .is_some_and(|step| step["operation"] == "space_time_restoration")
+}
+
 fn read_audio(source: &Path) -> Result<crate::audio_mastering::Soundtrack, String> {
     if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(source) {
         let sound = tracks.iter().filter(|track| &track.handler == b"soun");
@@ -221,6 +226,7 @@ impl JobHandler for MediaRender {
         if let Some(steps) = job.preset.settings.get("steps") {
             let mut steps: Value = serde_json::from_str(steps).map_err(|e| e.to_string())?;
             let voice = voice_delivery(&steps);
+            let restoration = restoration_delivery(&steps);
             let video_output = if voice {
                 disc_library::audio_codecs::AudioFormat::resolve_output(&output_path, None)?.supports_video()
             } else {
@@ -255,13 +261,22 @@ impl JobHandler for MediaRender {
                     .rev()
                     .find(|step| step["operation"] != "media_organizer")
                 {
-                    target
-                        .as_object_mut()
-                        .ok_or("studio step must be an object")?
-                        .insert("bitrate_kbps".into(), json!(bitrate));
+                    let target = target.as_object_mut().ok_or("studio step must be an object")?;
+                    if target.get("operation").is_some_and(|v| v == "space_time_restoration") {
+                        // Reconstruct directly at delivery size. A second
+                        // resize would discard alpha, precision and timing.
+                        if restoration && height > 0 {
+                            target.entry("output_height").or_insert(json!(height));
+                        }
+                        if target.get("video_codec").is_some_and(|v| v == "h264") {
+                            target.entry("bitrate_kbps").or_insert(json!(bitrate));
+                        }
+                    } else {
+                        target.insert("bitrate_kbps".into(), json!(bitrate));
+                    }
                 }
             }
-            let stage_holder = if height > 0 {
+            let stage_holder = if height > 0 || restoration {
                 Some(crate::unified_pipeline::Intermediate::new(&output_path)?)
             } else {
                 None
@@ -279,14 +294,22 @@ impl JobHandler for MediaRender {
                 return Err("studio staging output already exists".into());
             }
             context.report_progress(0.05);
-            let result = crate::unified_pipeline::studio(&job.source, &stage, &steps)?;
-            if voice && stage_holder.is_none() {
-                // The voice encoder publishes the media and reports PCM
-                // frames. A video-only probe cannot verify every audio codec.
+            let result = crate::unified_pipeline::studio_with_stop(
+                &job.source, &stage, &steps, &|| context.is_cancelled(),
+            )?;
+            if restoration || (voice && stage_holder.is_none()) {
+                // These encoders check their own sample tables and report
+                // actual frame counts without loading the entire delivery.
                 let frames = result["frames"].as_u64()
                     .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0)
-                    .ok_or("Voice output contains no audio frames")?;
-                let bytes = fs::metadata(&output_path).map_err(|e| e.to_string())?.len();
+                    .ok_or(if voice { "Voice output contains no audio frames" } else { "Restored output contains no frames" })?;
+                let bytes = fs::metadata(&stage).map_err(|e| e.to_string())?.len();
+                if restoration {
+                    crate::container_recording::validate_safe_new_output_path(&output_path)?;
+                    context.check_cancelled()?;
+                    disc_os_ffi::fs::atomic_move_no_replace(&stage, &output_path)
+                        .map_err(|e| format!("Cannot publish restored movie: {e}"))?;
+                }
                 context.record_publication();
                 context.report_frames(frames);
                 let manifest_path = crate::render_queue::manifest_path(&output_path);
@@ -1286,6 +1309,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 return Err("grade does not accept render steps, height or bitrate_kbps".into());
             }
             let voice = voice_delivery(&input["steps"]);
+            let restoration = restoration_delivery(&input["steps"]);
             let extension = output.extension().and_then(|x| x.to_str()).unwrap_or_default();
             let audio = if voice {
                 !disc_library::audio_codecs::AudioFormat::resolve_output(&output, None)?.supports_video()
@@ -1309,6 +1333,12 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                 if !source.is_file() {
                     return Err("grade source must be a file".into());
                 }
+            } else if restoration {
+                if !["mp4", "mov"].iter().any(|ext| extension.eq_ignore_ascii_case(ext)) {
+                    return Err("Space-time restoration requires MP4 or MOV output".into());
+                }
+                crate::container_recording::validate_safe_new_output_path(&output)?;
+                crate::footage::probe_precision_header(&source)?;
             } else if input["steps"].as_array().and_then(|list| list.first())
                 .is_some_and(|step| step["operation"] == "live_voice_chain")
             {
@@ -1320,7 +1350,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             } else if crate::footage::read(&source)?.frames.is_empty() {
                 return Err("source has no decodable pictures".into());
             }
-            let expected = if voice { extension } else if audio { "wav" } else { "mp4" };
+            let expected = if voice || restoration { extension } else if audio { "wav" } else { "mp4" };
             if grade.is_none()
                 && output
                     .extension()

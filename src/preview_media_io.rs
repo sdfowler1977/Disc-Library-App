@@ -2273,7 +2273,35 @@ fn read_mp4_frame(
     let time_ms = timestamps_ms[display_idx];
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
 
+    let bit_depth = match video.codec.as_str() {
+        "P016" | "Y216" | "Y416" => 16,
+        _ => bit_depth,
+    };
     let (width, height, rgba16, codec_label) = match video.codec.as_str() {
+        "P016" | "Y216" | "Y416" => {
+            use crate::time_remap::{unpack_yuv16, ChromaSubsampling, ColorMetadata as Signal};
+            let chroma = match video.codec.as_str() {
+                "P016" => ChromaSubsampling::Yuv420,
+                "Y216" => ChromaSubsampling::Yuv422,
+                _ => ChromaSubsampling::Yuv444,
+            };
+            let signal = video.color_nclx.map(|(primaries, transfer_characteristics,
+                matrix_coefficients, full_range)| Signal {
+                    primaries, transfer_characteristics, matrix_coefficients, full_range,
+                }).unwrap_or_default();
+            let (w, h) = (video.width as usize, video.height as usize);
+            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(20))
+                .ok_or("Planar preview size overflow")?;
+            let _lease = reserve_preview_memory(bytes, resident_bytes.saturating_add(sample.len()))?;
+            let yuv = unpack_yuv16(&sample, w, h, chroma, signal)?;
+            drop(sample);
+            let picture = yuv.to_picture16();
+            drop(yuv);
+            let rgba16 = picture.pixels().iter()
+                .flat_map(|p| [p.r, p.g, p.b, u16::MAX]).collect();
+            (video.width, video.height, rgba16, video.codec.clone())
+        }
         "avc1" | "avc3" => {
             let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
             // Start from the closest sync sample at or before target_decode_idx.

@@ -2614,6 +2614,15 @@ impl Drop for Intermediate {
 }
 
 pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) -> R<serde_json::Value> {
+    studio_with_stop(source, output, steps, &|| false)
+}
+
+pub(crate) fn studio_with_stop(
+    source: &Path,
+    output: &Path,
+    steps: &serde_json::Value,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> R<serde_json::Value> {
     let plan = crate::planner::media_steps(steps)?;
     if plan.is_empty() { return Err("Select at least one media operation".into()); }
     if !source.is_file() { return Err("A media source file is required".into()); }
@@ -2622,6 +2631,10 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
         disc_library::audio_codecs::AudioFormat::resolve_output(
             output, options.get("format").and_then(serde_json::Value::as_str),
         )?;
+    } else if let Some(("space_time_restoration", _)) = plan.last() {
+        if !["mp4", "mov"].iter().any(|ext| output_extension.eq_ignore_ascii_case(ext)) {
+            return Err("Space-time restoration requires MP4 or MOV output".into());
+        }
     } else if !output_extension.eq_ignore_ascii_case("mp4") && !output_extension.eq_ignore_ascii_case("wav") {
         return Err("Media delivery requires an MP4 or WAV output".into());
     }
@@ -2654,8 +2667,14 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
         }
         options.insert("source".into(), serde_json::json!(current));
         options.insert("output".into(), serde_json::json!(target));
-        let result = crate::engine_cli::operation(name, &serde_json::Value::Object(options).to_string())
-            .map_err(|e| format!("Step {} ({name}): {e}", i+1))?;
+        let fields = serde_json::Value::Object(options);
+        let result = if name == "space_time_restoration" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            crate::engine_cli::operation_fields(name, &fields, false)
+                .and_then(|input| crate::space_time_media::operation_with_stop(&input, stop, None))
+        } else {
+            crate::engine_cli::operation(name, &fields.to_string())
+        }.map_err(|e| format!("Step {} ({name}): {e}", i+1))?;
         let bytes = target.metadata().map_err(|e| format!("{name} output: {e}"))?.len();
         if bytes == 0 { return Err(format!("{name} produced no media")); }
         // A requested extraction or downmix intentionally changes track

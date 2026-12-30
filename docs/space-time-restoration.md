@@ -18,6 +18,12 @@ The tool accepts the same fields as the CLI object. Use `source` (or
 `--settings-set space_time_restoration.detail_strength=0.75` or through
 Settings. Request fields override saved values.
 
+To include restoration in a delivery, choose **Add step**. The render queue
+supplies the source and output paths. A final restoration step can deliver
+MP4 or MOV. Set the raster and codec in that step to preserve its precision
+through publication. The queue's H.264 bitrate only supplies a default for
+an explicitly selected H.264 encoder.
+
 | Field | Default | Effect |
 |---|---|---|
 | `output_width`, `output_height` | 0, 0 | Double both dimensions. Set one to derive the other at the source pixel ratio or set both for an exact raster. |
@@ -57,7 +63,9 @@ cancellation discard the staged file.
 ## Reconstruction and research references
 
 1. A pyramid of overlapping patches estimates motion in both directions.
-   Quadratic refinement locates a fractional displacement. Each pixel chooses
+   Quadratic refinement locates a fractional displacement. Direct half-sample
+   comparisons near zero motion help reject false matches against repeated
+   patterns. Each pixel chooses
    a nearby match using local color agreement and patch cost. One pair of
    fields serves every requested instant in the interval, following the
    motion reuse principle in [Many-to-Many Splatting for Efficient Video Frame Interpolation](https://openaccess.thecvf.com/content/CVPR2022/papers/Hu_Many-to-Many_Splatting_for_Efficient_Video_Frame_Interpolation_CVPR_2022_paper.pdf).

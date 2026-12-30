@@ -555,8 +555,51 @@ fn full_chroma_odd_raster_keeps_captions_title_and_a_cut_in_the_last_interval() 
     assert_eq!(v.sample_durations[0], v.sample_durations[1]);
     assert!(v.sample_durations[2] < v.sample_durations[1]);
     assert!((v.duration_ticks as f64 / v.timescale as f64 - 0.08).abs() < 1e-8);
+    use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+    let preview = |frame| {
+        let select = FrameSelector {
+            frame: Some(frame),
+            ..Default::default()
+        };
+        let decoded = read_source_frame(&output, &select, 0).unwrap();
+        assert_eq!(
+            (decoded.width, decoded.height, decoded.bit_depth),
+            (49, 37, 16)
+        );
+        decoded.rgba16[1]
+    };
+    assert!(preview(1) < 4000);
+    assert!(preview(2) > 57000);
     let sub = tracks.iter().find(|t| t.is_subtitle()).unwrap();
     assert_eq!(sub.language, *b"eng");
     assert_eq!(sub.sample_durations, [40, 40]);
     assert_eq!(packets(&output, sub), [vec![0, 1, b'A'], vec![0, 1, b'B']]);
+}
+
+#[test]
+fn render_queue_respects_the_restoration_raster_codec_and_soundtrack() {
+    let work = Work::new();
+    let source = movie(&work);
+    let output = work.file("queue.mov");
+    let steps = json!([{"operation":OP, "output_width":121, "output_height":71,
+        "target_fps":"50/1", "video_codec":"yuv16", "workers":3}]);
+    work.call(&["--settings-set", &format!("pipeline.steps={steps}")])
+        .unwrap();
+    let saved = work.call(&["--settings-get", "pipeline.steps"]).unwrap();
+    let stored: Value = serde_json::from_str(saved["value"].as_str().unwrap()).unwrap();
+    assert_eq!(stored, steps);
+    let job = json!({"action":"render","source":source,"output":output,"workers":1,
+        "steps":stored,"height":0,"bitrate_kbps":600});
+    let receipt = work.call(&["--render-queue", &job.to_string()]).unwrap();
+    assert_eq!(receipt["state"], "completed", "{receipt}");
+    assert_eq!(receipt["frames"], 16);
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let v = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!((v.width, v.height, v.codec.as_str()), (121, 71, "Y416"));
+    assert_eq!(v.sizes.len(), 16);
+    assert!(packets(&output, v).iter().all(|p| p.len() == 121 * 71 * 6));
+    check_sound(&source, &output);
+    let before = fs::read(&output).unwrap();
+    assert!(work.call(&["--render-queue", &job.to_string()]).is_err());
+    assert_eq!(before, fs::read(output).unwrap());
 }

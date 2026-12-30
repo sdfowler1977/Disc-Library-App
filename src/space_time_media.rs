@@ -341,11 +341,23 @@ pub(crate) fn operation(
     cancel: Option<&AtomicBool>,
     progress: Option<&Progress>,
 ) -> Result<Value, String> {
+    operation_with_stop(
+        input,
+        &|| cancel.is_some_and(|flag| flag.load(Ordering::Acquire)),
+        progress,
+    )
+}
+
+pub(crate) fn operation_with_stop(
+    input: &Value,
+    stop: &(dyn Fn() -> bool + Sync),
+    progress: Option<&Progress>,
+) -> Result<Value, String> {
     // Structured agent requests can carry a thread-local token. Capture it
     // before dispatch so the workers also observe the caller's cancellation.
     let token = crate::net::operation_token();
     let cancelled = || {
-        cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        stop()
             || token
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))

@@ -346,68 +346,7 @@ pub fn pack_yuv16(
     Ok((yuv16_fourcc(src.chroma()), out))
 }
 
-/// Unpack an uncompressed 16-bit little-endian planar YCbCr frame (`P016`, `Y216`,
-/// or `Y416`) back into a 16-bit `YuvPicture`.
-pub fn unpack_yuv16(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    chroma: disc_library::time_remap::ChromaSubsampling,
-    color: disc_library::time_remap::ColorMetadata,
-) -> Result<disc_library::time_remap::YuvPicture, String> {
-    if width == 0 || height == 0 {
-        return Err("yuv16 requires nonzero width and height".into());
-    }
-    let (sub_w, sub_h) = match chroma {
-        disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
-        disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
-        disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
-    };
-    if width % sub_w != 0 || height % sub_h != 0 {
-        return Err("yuv16 dimensions do not align with chroma subsampling".into());
-    }
-    let y_len = width.checked_mul(height).ok_or("yuv16 luma overflow")?;
-    let c_len = (width / sub_w)
-        .checked_mul(height / sub_h)
-        .ok_or("yuv16 chroma overflow")?;
-    let expected = y_len
-        .checked_add(c_len.checked_mul(2).ok_or("yuv16 size overflow")?)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or("yuv16 byte length overflow")?;
-    if data.len() < expected {
-        return Err(format!(
-            "Truncated yuv16 frame ({} bytes, expected {expected})",
-            data.len()
-        ));
-    }
-    let y_end = y_len * 2;
-    let cb_end = y_end + c_len * 2;
-    let cr_end = cb_end + c_len * 2;
-    let y: Vec<u16> = data[..y_end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let cb: Vec<u16> = data[y_end..cb_end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    let cr: Vec<u16> = data[cb_end..cr_end]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
-    disc_library::time_remap::YuvPicture::new(
-        width as u32,
-        height as u32,
-        16,
-        chroma,
-        color,
-        y,
-        cb,
-        cr,
-        None,
-    )
-    .map_err(|e| e.to_string())
-}
+pub use disc_library::time_remap::unpack_yuv16;
 
 pub(crate) fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
     let pcm = ac3::decode_pcm(bytes)?.into_wave();

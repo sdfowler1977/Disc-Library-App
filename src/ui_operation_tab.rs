@@ -16327,7 +16327,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "space_time_restoration") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -17158,7 +17158,7 @@ impl App {
                 "output" => "New MP4 or MOV path".into(),
                 "target_fps" if saved == "double" => "Double · e.g. 60000/1001".into(),
                 "output_width" | "output_height" if saved == 0 => "Auto · 2× or match aspect".into(),
-                _ if saved == 0 => "Automatic (0)".into(),
+                "search_radius" | "workers" | "bitrate_kbps" | "keyframe_interval" if saved == 0 => "Automatic (0)".into(),
                 _ if saved.is_string() => saved.as_str().unwrap_or_default().to_owned(),
                 _ => format!("Default   {saved}"),
             }
@@ -17630,7 +17630,9 @@ impl App {
                                 })
                                 .map(PathBuf::from)
                                 .filter(|p| {
-                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")
+                                        || (self.operation.kind == "space_time_restoration"
+                                            && e.eq_ignore_ascii_case("mov")))
                                 });
                         }
                         if let Some(id) = job["id"].as_u64() {
@@ -19031,6 +19033,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || (self.operation.kind == "space_time_restoration" && key == "video_codec")
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19106,7 +19109,7 @@ impl App {
                 for (n, choice) in choices.iter().enumerate() {
                     let choice_label = if self.operation.kind == "space_time_restoration" {
                         match *choice {
-                            "auto" => "Auto", "h264" => "H.264", "yuv16" => "YUV 16", "rgba16" => "RGBA 16", other => other,
+                            "auto" => "Auto", "h264" => "H.264", "yuv16" => "YUV16", "rgba16" => "RGBA16", other => other,
                         }
                     } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
@@ -24563,7 +24566,7 @@ mod operation_tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("restoration-panel");
         let source = data.path.join("walk.mp4");
-        let output = data.path.join("result.mp4");
+        let output = data.path.join("result.mov");
         let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
         for shift in 0..5 {
             let mut pixels = Vec::new();
@@ -24606,7 +24609,7 @@ mod operation_tests {
             let key = spec.split(':').next().unwrap();
             if key == "video_codec" {
                 for choice in ["auto", "h264", "yuv16", "rgba16"] {
-                    assert!(controls.contains(&format!("op:choice:video_codec:{choice}")));
+                    assert!(controls.contains(&format!("op:choice:video_codec:{choice}")), "{choice}");
                 }
             } else {
                 assert!(controls.contains(&format!("op:field:{key}")), "{key}");
@@ -24624,6 +24627,12 @@ mod operation_tests {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(value);
         }
+        app.action("op:step").unwrap();
+        let step = app.operation.steps.last().unwrap();
+        assert_eq!(step["operation"], "space_time_restoration");
+        assert_eq!(step["target_fps"], "50/1");
+        assert!(step.get("source").is_none() && step.get("output").is_none());
+        app.action("op:undo").unwrap();
         app.action("op:execute").unwrap();
         assert!(app.operation.restoration.is_some(), "{}", app.operation.result);
         app.action("op:cancel-restoration").unwrap();
@@ -24640,6 +24649,16 @@ mod operation_tests {
         assert_eq!((decoded.width, decoded.height, decoded.frames.len()), (96,72,10));
         app.draw(&mut canvas);
         snapshot(&mut canvas, "result");
+        assert!(app.hits.iter().any(|h| h.action == "op:preview"));
+        app.action("op:preview").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.viewport.stats().published == 0 {
+            app.poll();
+            assert!(app.prev_error.is_empty() && Instant::now() < deadline, "{}", app.prev_error);
+            thread::sleep(Duration::from_millis(5));
+        }
+        app.action("close").unwrap();
+        assert!(app.page == Page::Operations);
         let before = fs::read(&output).unwrap();
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());

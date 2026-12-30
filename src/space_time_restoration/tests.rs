@@ -71,6 +71,34 @@ fn translation_uses_one_pair_for_multiple_instants_and_detects_exposed_samples()
 }
 
 #[test]
+fn an_uncovered_region_uses_one_observation_without_a_ghost() {
+    let behind = fixture(|_, _| [3500; 3]);
+    let front = fixture(|x, y| {
+        if (18..30).contains(&x) && (7..17).contains(&y) {
+            [61000; 3]
+        } else {
+            [3500; 3]
+        }
+    });
+    let mut options = Options::parse(&Map::new()).unwrap();
+    options.search_radius = 2;
+    let cpu = topology();
+    let mut engine = Engine::new(&options, &cpu, &|| false);
+    let pair = engine.interval(&front, &behind).unwrap();
+    assert!(!pair.is_cut());
+    let index = 12 * front.width + 24;
+    let tracks = pair.tracks.as_ref().unwrap();
+    for side in [0, front.pixels.len()] {
+        assert_eq!(tracks[side + index].confidence, 0.);
+        assert!(tracks[side].confidence > 0.);
+    }
+    for (phase, level) in [(0.25, 61000), (0.5, 61000), (0.75, 3500)] {
+        let image = engine.render(&pair, phase).unwrap();
+        assert_eq!(image.pixels[24 * image.width + 48][0], level);
+    }
+}
+
+#[test]
 fn detail_recovers_shifted_observations_at_source_times_and_workers_agree() {
     let texture = |dx: f32| {
         fixture(|x, y| {
