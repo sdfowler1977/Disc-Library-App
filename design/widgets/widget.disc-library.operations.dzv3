@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2833742110053696f852cb7793966c4dda20c6af187a3eb893dabef042c8021f",
+  "content_digest": "sha256:ced038ad75087712dc724b8d86d41fa9d93377f1bcbd986c4aa260677338d92b",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3883,6 +3883,24 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "subtitle_image_recognition": {
+      "label": "Subtitle image recognition",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:srt|vtt|tx3g",
+        "mode:choice:convert|keep|both",
+        "language:text",
+        "track_language:text",
+        "offset_ms:int",
+        "minimum_confidence:float",
+        "review_threshold:float",
+        "space_gap:uint",
+        "workers:uint",
+        "overwrite:bool",
+        "report:path"
       ]
     }
   }
