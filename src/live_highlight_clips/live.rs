@@ -370,6 +370,8 @@ fn run(
                 let format = Format {
                     width,
                     height,
+                    bit_depth: 8,
+                    chroma: YuvChromaFormat::Yuv420,
                     scale: 1000,
                     delta,
                     audio: vec![SoundFormat {
@@ -402,7 +404,8 @@ fn run(
                 .checked_mul(clock.channels as u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or("Audio size overflow")?;
-            let lease = Picture::reserve(width * height, count, settings.yolo)?;
+            let plane_bytes = Planes::byte_len(width, height, 8, YuvChromaFormat::Yuv420);
+            let lease = Picture::reserve(plane_bytes, count, settings.yolo)?;
             let _rgb = BudgetLease::reserve(
                 "live_highlight_clips:rgb",
                 (width * height * 3) as u64,
@@ -418,9 +421,7 @@ fn run(
                 Picture {
                     start,
                     end,
-                    y,
-                    u,
-                    v,
+                    planes: Planes::U8 { y, u, v },
                     audio,
                     _lease: lease,
                 },

@@ -3614,12 +3614,20 @@ fn live_highlight_clips_settings_round_trip_without_paths_or_worker_caps() {
     assert!(defaults.contains(r#""workers":0"#));
     assert!(defaults.contains(r#""orientation":"source""#));
     assert!(defaults.contains(r#""sensitivity":0.75"#));
-    assert!(!defaults.contains("output"));
+    assert!(defaults.contains(r#""container":"mov""#));
+    assert!(defaults.contains(r#""video_codec":"h264""#));
+    assert!(defaults.contains(r#""rate_control":"lossless""#));
+    assert!(defaults.contains(r#""audio_codec":"pcm""#));
+    assert!(defaults.contains(r#""output_depth":"source""#));
+    assert!(!defaults.contains("output\""));
     let custom = r#"{
         "sensitivity":0.875,"audio_weight":0.8,"visual_weight":0.4,
         "pre_roll_ms":500,"post_roll_ms":950,"merge_gap_ms":700,"baseline_ms":3200,
         "orientation":"portrait","focus_x":0.25,"focus_y":0.75,"prefix":"Final",
-        "workers":513,"yolo":true
+        "workers":513,"yolo":true,
+        "container":"mp4","video_codec":"hevc","rate_control":"crf","quality":22.5,
+        "video_bitrate_kbps":24000,"max_bitrate_kbps":40000,"keyframe_interval":30,
+        "output_depth":"10","audio_codec":"aac","audio_bitrate_kbps":256
     }"#;
     registry.set_user(key, SettingValue::Text(custom.to_string())).unwrap();
     let restored = SettingsRegistry::from_json_value(&registry.to_json()).unwrap();

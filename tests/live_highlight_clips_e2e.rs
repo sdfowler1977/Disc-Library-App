@@ -472,3 +472,191 @@ fn live_highlight_clips_served_stream_delivers_while_on_air_and_drains_at_stop()
     let status = server.wait(|s| s.contains(r#""state":"stopped""#));
     assert!(status.contains(r#""clip_count":1"#), "{status}");
 }
+
+#[test]
+fn live_highlight_clips_cli_and_rpc_configurable_encoding_and_high_bit_depth_inputs() {
+    use disc_library::media_pipeline::{
+        hevc::HevcPrecisionIntraEncoder,
+        mezzanine::{ProResEncoder, ProResProfile},
+        mkv, video_track,
+    };
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+
+    let dir = Scratch::new("encoding-and-inputs");
+    dir.movie();
+
+    // 1. Lossless MOV baseline vs configurable compact MP4 (H.264 CRF + AAC + GOP)
+    let lossless_out = dir.cli(
+        &[
+            "--live-highlight-clips",
+            "process",
+            r#"{"source":"input.mov","output":"clips","prefix":"Base","pre_roll_ms":200,"post_roll_ms":200,"merge_gap_ms":300,"workers":2}"#,
+        ],
+        true,
+    );
+    assert!(lossless_out.contains(r#""video_codec":"h264""#), "{lossless_out}");
+    assert!(lossless_out.contains(r#""rate_control":"lossless""#), "{lossless_out}");
+    let base_bytes = fs::metadata(dir.file("clips/Base-200.mov")).unwrap().len();
+
+    let compact_out = dir.cli(
+        &[
+            "--live-highlight-clips",
+            "process",
+            r#"{"source":"input.mov","output":"clips","prefix":"Compact","pre_roll_ms":200,"post_roll_ms":200,"merge_gap_ms":300,"container":"mp4","video_codec":"h264","rate_control":"crf","quality":28,"keyframe_interval":4,"audio_codec":"aac","audio_bitrate_kbps":128,"workers":2}"#,
+        ],
+        true,
+    );
+    for expected in [
+        r#""container":"mp4""#,
+        r#""video_codec":"h264""#,
+        r#""rate_control":"crf""#,
+        r#""audio_codec":"aac""#,
+        r#""bit_depth":8"#,
+    ] {
+        assert!(compact_out.contains(expected), "{compact_out}");
+    }
+    let compact_path = dir.file("clips/Compact-200.mp4");
+    let compact_bytes = fs::metadata(&compact_path).unwrap().len();
+    assert!(
+        compact_bytes < base_bytes,
+        "CRF+AAC MP4 ({compact_bytes}) should be smaller than lossless+PCM MOV ({base_bytes})"
+    );
+    let compact_tracks = mp4::read_tracks(&compact_path).unwrap();
+    assert_eq!(compact_tracks[0].codec, "avc1");
+    assert_eq!(compact_tracks[1].codec, "mp4a");
+    assert_eq!(decode(&compact_path).len(), 8);
+
+    // 2. AV1 + ALAC in MKV via CLI
+    let mkv_out = dir.cli(
+        &[
+            "--live-highlight-clips",
+            "process",
+            r#"{"source":"input.mov","output":"clips","prefix":"Av1","pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":300,"container":"mkv","video_codec":"av1","rate_control":"crf","quality":24,"audio_codec":"alac","workers":2}"#,
+        ],
+        true,
+    );
+    assert!(mkv_out.contains(r#""container":"mkv""#), "{mkv_out}");
+    assert!(mkv_out.contains(r#""video_codec":"av1""#), "{mkv_out}");
+    let mkv_path = dir.file("clips/Av1-300.mkv");
+    let demux = mkv::read_mkv_media(&mkv_path).unwrap();
+    assert_eq!(demux.tracks[0].codec_id, "V_AV1");
+    assert_eq!(demux.tracks[1].codec_id, "A_ALAC");
+
+    // 3. 10-bit HEVC MP4 input -> 10-bit HEVC lossless output preserving exact 10-bit samples
+    let (w, h, fps) = (64usize, 64usize, 10u32);
+    let hevc10_src = dir.file("input_hevc10.mp4");
+    let mut hevc_enc = HevcPrecisionIntraEncoder::with_rate_control(
+        w,
+        h,
+        (fps, 1),
+        10,
+        ChromaSubsampling::Yuv420,
+        ColorMetadata::default(),
+        4_000,
+        None,
+        RateControlMode::Lossless,
+    )
+    .unwrap();
+    let mut w10 =
+        Mp4Writer::create_exclusive(&hevc10_src, w as u32, h as u32, fps, &MediaTags::default(), &[])
+            .unwrap();
+    w10.set_video_codec(*b"hvc1", *b"hvcC", hevc_enc.hvcc());
+    w10.set_color_info(1, 1, 1, false);
+    w10.set_picture_rate(1000, 100).unwrap();
+    let cb10 = vec![512u16; (w / 2) * (h / 2)];
+    let cr10 = vec![512u16; (w / 2) * (h / 2)];
+    for n in 0..8 {
+        let mut y10 = vec![if n < 4 { 128u16 } else { 880u16 }; w * h];
+        if n >= 4 {
+            for col in 0..w {
+                y10[col] = 512 + (col as u16 % 4);
+            }
+        }
+        let pic = YuvPicture::new(
+            w as u32,
+            h as u32,
+            10,
+            ChromaSubsampling::Yuv420,
+            ColorMetadata::default(),
+            y10,
+            cb10.clone(),
+            cr10.clone(),
+            None,
+        )
+        .unwrap();
+        let (sample, _) = hevc_enc.encode_idr_hvcc_rc(&pic).unwrap();
+        w10.write_video_sample(&sample, true).unwrap();
+    }
+    w10.finish().unwrap();
+
+    let hevc_res = dir.cli(
+        &[
+            "--live-highlight-clips",
+            "process",
+            r#"{"source":"input_hevc10.mp4","output":"clips","prefix":"Hevc10","pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":0,"video_codec":"hevc","rate_control":"lossless","output_depth":"source","workers":2}"#,
+        ],
+        true,
+    );
+    assert!(hevc_res.contains(r#""bit_depth":10"#), "{hevc_res}");
+    let hevc_clip = dir.file("clips/Hevc10-300.mov");
+    let hevc_tracks = mp4::read_tracks(&hevc_clip).unwrap();
+    assert_eq!(hevc_tracks[0].codec, "hvc1");
+    let mut hevc_frames = Vec::new();
+    video_track::stream_ordered_hevc_frames_from(
+        &mut File::open(&hevc_clip).unwrap(),
+        &hevc_tracks[0],
+        0,
+        |_, f| {
+            hevc_frames.push(f);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert!(hevc_frames.iter().all(|f| f.bit_depth() == 10));
+    assert_eq!(&hevc_frames[1].y16[..4], &[512, 513, 514, 515]);
+
+    // 4. 10-bit 4:2:2 ProRes MOV input + MKV input through served RPC,
+    // including a scoped invalid-encoding failure that leaves the server healthy.
+    let prores_src = dir.file("input_prores.mov");
+    let mut pr_enc = ProResEncoder::new(w, h, ProResProfile::Hq422).unwrap();
+    let mut pr_w = Mp4Writer::create_exclusive(
+        &prores_src,
+        w as u32,
+        h as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    pr_w.set_video_codec(ProResProfile::Hq422.fourcc(), [0; 4], Vec::new());
+    pr_w.set_picture_rate(1000, 100).unwrap();
+    let cb422 = vec![512u16; (w / 2) * h];
+    let cr422 = vec![512u16; (w / 2) * h];
+    for n in 0..8 {
+        let y10 = vec![if n < 4 { 128u16 } else { 880u16 }; w * h];
+        let sample = pr_enc.encode_yuv422p_10bit(&y10, &cb422, &cr422).unwrap();
+        pr_w.write_video_sample(&sample, true).unwrap();
+    }
+    pr_w.finish().unwrap();
+
+    let server = Server::start(&dir);
+    // Scoped failure: invalid encoding combination (ProRes in MP4)
+    let bad = server.call(
+        "live_highlight_clips",
+        r#"{"action":"process","source":"input_prores.mov","output":"clips","container":"mp4","video_codec":"prores"}"#,
+        false,
+    );
+    assert!(bad.contains("mov"), "{bad}");
+    // Unrelated status & valid ProRes->H.264 MP4 + MKV input still succeed
+    server.call("studio_status", "{}", true);
+    let pr_rpc = server.highlights(
+        r#"{"action":"process","source":"input_prores.mov","output":"clips","prefix":"FromProRes","pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":0,"container":"mp4","video_codec":"h264","rate_control":"crf","quality":20,"workers":2}"#,
+    );
+    assert!(pr_rpc.contains(r#""clip_count":1"#), "{pr_rpc}");
+    assert!(dir.file("clips/FromProRes-300.mp4").is_file());
+
+    let mkv_rpc = server.highlights(
+        r#"{"action":"process","source":"clips/Av1-300.mkv","output":"clips","prefix":"FromMkv","sensitivity":0.99,"pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":0,"workers":2}"#,
+    );
+    assert!(mkv_rpc.contains(r#""state":"complete""#), "{mkv_rpc}");
+}

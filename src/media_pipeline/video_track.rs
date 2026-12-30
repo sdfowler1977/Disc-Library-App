@@ -472,29 +472,71 @@ pub fn stream_ordered_hevc_frames_from(
     sw_res
 }
 
+fn infer_chroma_format(width: usize, height: usize, chroma_len: usize) -> super::h264::YuvChromaFormat {
+    use super::h264::YuvChromaFormat;
+    if chroma_len == 0 {
+        YuvChromaFormat::Monochrome400
+    } else if chroma_len == width.saturating_mul(height) {
+        YuvChromaFormat::Yuv444
+    } else if chroma_len == width.div_ceil(2).saturating_mul(height) {
+        YuvChromaFormat::Yuv422
+    } else {
+        YuvChromaFormat::Yuv420
+    }
+}
+
 fn hevc_frame_to_decoded_yuv(
     frame: crate::hevc_root::hevc::dec::DecodedHevcFrame,
 ) -> DecodedYuvFrame {
     if frame.bit_depth_luma >= 10 {
         if let (Some(y16), Some(u16), Some(v16)) = (frame.y16, frame.u16, frame.v16) {
-            return DecodedYuvFrame::from_ten_bit(
-                frame.width,
-                frame.height,
-                y16,
-                u16,
-                v16,
-                H264FieldOrder::Progressive,
-            );
+            let chroma_format = infer_chroma_format(frame.width, frame.height, u16.len());
+            if frame.bit_depth_luma == 10 && chroma_format == super::h264::YuvChromaFormat::Yuv420 {
+                return DecodedYuvFrame::from_ten_bit(
+                    frame.width,
+                    frame.height,
+                    y16,
+                    u16,
+                    v16,
+                    H264FieldOrder::Progressive,
+                );
+            }
+            return DecodedYuvFrame {
+                width: frame.width,
+                height: frame.height,
+                bit_depth: frame.bit_depth_luma,
+                chroma_format,
+                y: frame.y,
+                u: frame.u,
+                v: frame.v,
+                y16: y16.clone(),
+                u16_plane: u16.clone(),
+                v16_plane: v16.clone(),
+                field_order: H264FieldOrder::Progressive,
+                high_bit_depth: Some(super::h264::HighBitDepthPlanes {
+                    bit_depth: frame.bit_depth_luma,
+                    y: y16,
+                    u: u16,
+                    v: v16,
+                }),
+            };
         }
     }
-    DecodedYuvFrame::from_8bit_420(
-        frame.width,
-        frame.height,
-        frame.y,
-        frame.u,
-        frame.v,
-        H264FieldOrder::Progressive,
-    )
+    let chroma_format = infer_chroma_format(frame.width, frame.height, frame.u.len());
+    DecodedYuvFrame {
+        width: frame.width,
+        height: frame.height,
+        bit_depth: 8,
+        chroma_format,
+        y: frame.y,
+        u: frame.u,
+        v: frame.v,
+        y16: Vec::new(),
+        u16_plane: Vec::new(),
+        v16_plane: Vec::new(),
+        field_order: H264FieldOrder::Progressive,
+        high_bit_depth: None,
+    }
 }
 
 pub(crate) fn stream_ordered_hevc_frames_from_software(

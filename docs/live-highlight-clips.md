@@ -2,35 +2,44 @@
 
 Start a capture or stream, then open **Operations → Live highlight clips**.
 Select the running feed and browse to an existing clip folder. Use **Next**
-to adjust the audio and motion weights, baseline, crop centre and resource
-mode. Choose **Start clipping** when ready.
+to adjust the audio and motion weights, baseline, crop centre, resource
+mode, and output encoding (container, video codec, rate control, quality,
+bitrates, keyframe interval, output depth, and audio format). Choose
+**Start clipping** when ready.
 Clipping begins with the next picture, so start it early to build up pre-roll.
 **Status** shows the frame and event counts, pending work and saved movies.
 **Stop** saves the last event with the available post-roll. **Cancel** discards
 the pending event. Both leave the parent recording or stream running. An
 ordinary recorder stop drains its attached clipper automatically.
 
-Each saved MOV contains independently decodable, lossless H.264 pictures and
-uncompressed sound. This prioritizes picture fidelity and exact cuts and can
-use substantial disk space. A file name combines the prefix with the first
-selected presentation tick. Use a new prefix or folder for another pass.
-Publication requires a folder that supports hard links. Existing files are
-never replaced. Failure or cancellation of a file pass discards its staged
-movies. Movies already delivered by a live session remain available.
+Output encoding is fully configurable at runtime. By default each saved MOV
+contains independently decodable lossless H.264 pictures and uncompressed PCM
+sound for bit-exact cuts, and callers can select MP4 or Matroska containers,
+H.264, HEVC, AV1, ProRes, DNxHR, or FFV1 video, lossless, CRF, CQP, VBR, or
+CBR rate control, GOP keyframe intervals, 8/10/12-bit output precision, and
+PCM, ALAC, AAC-LC, or AC-3 audio. A file name combines the prefix with the
+first selected presentation tick and container extension. Use a new prefix or
+folder for another pass. Publication requires a folder that supports hard
+links. Existing files are never replaced. Failure or cancellation of a file
+pass discards its staged movies. Movies already delivered by a live session
+remain available.
 
 ## Headless use
 
-A saved program can run through the same detector. The source can be an
-MP4 or MOV with 8-bit 4:2:0 AVC, HEVC or AV1 pictures and PCM, AAC-LC,
-AC-3 or lossless ALAC audio. The reader follows presentation order and the
-source clock, including variable picture durations. The file path retains
-all sound tracks, their sample rates, channel counts, default selections
-and language codes. Clip chapters use the new time origin.
-The live feed uses the selected program mix.
+A saved program can run through the same detector. Supported inputs include
+MP4, MOV, and Matroska/WebM containers across 8-bit, 10-bit, 12-bit, and
+16-bit precision and 4:0:0, 4:2:0, 4:2:2, and 4:4:4 chroma subsampling.
+Supported input video codecs include AVC (H.264), HEVC (H.265), AV1, VP9,
+VP8, ProRes (SMPTE RDD 36), DNxHR (VC-3), FFV1, MPEG-2, and DV. Supported
+input audio codecs include PCM, AAC-LC, AC-3, ALAC, FLAC, Opus, MP2, and
+MP3. The reader follows presentation order and the source clock, including
+variable picture durations. The file path retains all sound tracks, their
+channel counts, default selections and language codes. Clip chapters use the
+new time origin. The live feed uses the selected program mix.
 
 ```sh
-disc-library --live-highlight-clips process '{"source":"match.mov","output":"clips","sensitivity":0.8,"orientation":"portrait","workers":4}'
-disc-library --settings-set 'live_highlight_clips={"pre_roll_ms":3500,"post_roll_ms":1500,"merge_gap_ms":2000}'
+disc-library --live-highlight-clips process '{"source":"match.mov","output":"clips","sensitivity":0.8,"orientation":"portrait","container":"mp4","video_codec":"h264","rate_control":"crf","quality":20,"audio_codec":"aac","audio_bitrate_kbps":160,"workers":4}'
+disc-library --settings-set 'live_highlight_clips={"pre_roll_ms":3500,"post_roll_ms":1500,"merge_gap_ms":2000,"video_codec":"hevc","rate_control":"crf","quality":18,"audio_codec":"alac"}'
 ```
 
 Use the same running server as the capture for live controls. The served
@@ -57,6 +66,16 @@ disc-library --studio studio.peer live_highlight_clips '{"action":"stop"}'
 | `orientation` | `source` keeps the original geometry. `landscape` or `portrait` keeps a matching orientation or crops to 16:9 or 9:16 on the even chroma grid. |
 | `focus_x`, `focus_y` | Crop centre from zero to one, initially 0.5 on each axis. The rectangle stops at picture edges. |
 | `workers`, `yolo` | Zero workers selects all available CPU cores. A positive number specifies the pool size. YOLO uses the uncapped resource policy. |
+| `container` | Output container: `mov` (default), `mp4`, or `mkv`. |
+| `video_codec` | Output video codec: `h264` (default), `hevc`, `av1`, `prores`, `dnxhr`, or `ffv1`. |
+| `rate_control` | Video rate control: `lossless` (default), `crf`, `cqp`, `vbr`, or `cbr`. |
+| `quality` | Quality target (`0`–`51`, default `18.0`) used by `crf` and `cqp` (and mezzanine quantization scale). |
+| `video_bitrate_kbps` | Target video bitrate in kbps (default `8000`) for `vbr` and `cbr`. |
+| `max_bitrate_kbps` | Optional peak video bitrate ceiling in kbps (`0` disables the cap). |
+| `keyframe_interval` | Maximum frames between independent keyframes (default `1` for all-intra cuts). |
+| `output_depth` | Output bit depth: `source` (default, preserves input bit depth when the chosen codec supports it), `8`, `10`, or `12`. |
+| `audio_codec` | Output audio codec: `pcm` (default, preserves source PCM depth), `pcm_16`, `pcm_24`, `pcm_f32`, `alac`, `aac`, or `ac3`. |
+| `audio_bitrate_kbps` | Target audio bitrate in kbps (default `192`) for `aac` and `ac3`. |
 
 Actions, paths and feed selection belong to the individual request. Other
 fields can be saved in the operation setting. Explicit selections override
@@ -65,11 +84,12 @@ saved defaults. A quiet program can produce no clips.
 ## Detection and references
 
 The detector measures the geometric mean of PCM RMS and peak amplitude per
-track and the RMS change of corresponding luma and chroma samples. It compares
-each with its own time-weighted exponential background. The Euclidean norm of
-the weighted positive rises must exceed one minus sensitivity. This gives
-either cue a way to trigger independently. It also lets two smaller concurrent
-changes trigger together. The first picture establishes the sound baseline.
+track and the RMS change of corresponding luma and chroma samples at the
+source's native bit depth and chroma layout. It compares each with its own
+time-weighted exponential background. The Euclidean norm of the weighted
+positive rises must exceed one minus sensitivity. This gives either cue a
+way to trigger independently. It also lets two smaller concurrent changes
+trigger together. The first picture establishes the sound baseline.
 
 A burst ends on the last hot picture. A movie becomes public when the feed
 has advanced beyond both the merge gap and the sum of the two rolls since
@@ -77,11 +97,6 @@ that burst. This extra lookahead avoids duplicate footage and does not
 lengthen the saved movie. An open movie streams to disk. Memory holds the
 recent pre-roll and any gap still eligible to be bridged.
 
-- [Clip settings and live generation](https://support.restream.io/en/articles/11794605-customize-the-settings-for-your-clips)
-  informed the live delivery, framing choices and reusable settings.
-- [Live clip review during a broadcast](https://help.wayin.ai/en/articles/18551825-how-to-use-ai-live-clipping)
-  describes opening finished clips while the original broadcast continues.
-  The live capture and loopback stream tests exercise that workflow locally.
 - [Audio for Sports Highlight Detection](https://arxiv.org/abs/2609.17923)
   reports the relevance of RMS and peak loudness and the benefits of
   complementary visual cues.

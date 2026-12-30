@@ -573,6 +573,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
         props["audio_weight"]["minimum"] = json!(0);
         props["visual_weight"]["minimum"] = json!(0);
         props["baseline_ms"]["minimum"] = json!(1);
+        props["quality"]["minimum"] = json!(0);
+        props["quality"]["maximum"] = json!(51);
+        props["keyframe_interval"]["minimum"] = json!(1);
         schema["additionalProperties"] = json!(false);
     } else if name == "watch_state" {
         schema["required"] = json!(["action"]);

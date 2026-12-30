@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:478757475e24d516e9825a1ecd803f5f1688d98889b466b5d57736e5621ec3be",
+  "content_digest": "sha256:2680964a8001f2d5621e6fba6e5c7b64d2f27d1735219fe877b1e19ded9b4ef1",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -2687,7 +2687,17 @@
         "baseline_ms:uint",
         "focus_x:float",
         "focus_y:float",
-        "yolo:bool"
+        "yolo:bool",
+        "container:choice:mov|mp4|mkv",
+        "video_codec:choice:h264|hevc|av1|prores|dnxhr|ffv1",
+        "rate_control:choice:lossless|crf|cqp|vbr|cbr",
+        "quality:float",
+        "video_bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "keyframe_interval:uint",
+        "output_depth:choice:source|8|10|12",
+        "audio_codec:choice:pcm|pcm_16|pcm_24|pcm_f32|alac|aac|ac3",
+        "audio_bitrate_kbps:uint"
       ]
     },
     "live_chapter_markers": {

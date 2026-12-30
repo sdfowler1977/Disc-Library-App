@@ -587,6 +587,30 @@ impl ProResEncoder {
         }
     }
 
+    /// Encode native 10-bit 4:2:2 YCbCr planes (`0..=1023`) into an SMPTE RDD 36
+    /// ProRes 422 frame atom (`icpf`) without vertical chroma subsampling.
+    pub fn encode_yuv422p_10bit(&mut self, y10: &[u16], u10: &[u16], v10: &[u16]) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        if y10.len() < w * h || u10.len() < cw * h || v10.len() < cw * h {
+            return Err("ProRes 422 input planes are smaller than configured dimensions".into());
+        }
+        if self.profile == ProResProfile::ProRes4444 {
+            let mut u444 = vec![0u16; w * h];
+            let mut v444 = vec![0u16; w * h];
+            for row in 0..h {
+                for x in 0..w {
+                    u444[row * w + x] = u10[row * cw + (x / 2)];
+                    v444[row * w + x] = v10[row * cw + (x / 2)];
+                }
+            }
+            self.encode_yuv444p_10bit(y10, &u444, &v444, None)
+        } else {
+            self.encode_planes_10bit(y10, u10, v10, cw, false, None)
+        }
+    }
+
     /// Encode full-resolution 10-bit 4:4:4 YCbCr planes (and optional 10-bit
     /// alpha channel) into an SMPTE RDD 36 ProRes 4444 frame atom (`icpf`).
     pub fn encode_yuv444p_10bit(
@@ -1729,6 +1753,30 @@ impl DnxhrEncoder {
             let u422 = yuv420_chroma_to_422_u16(u, cw, ch, h);
             let v422 = yuv420_chroma_to_422_u16(v, cw, ch, h);
             self.encode_planes(y, &u422, &v422, cw)
+        }
+    }
+
+    /// Encode native 8-bit (`LB`/`SQ`/`HQ`) or 10-bit (`HQX`) 4:2:2 planes into
+    /// a SMPTE ST 2019-1 VC-3 DNxHR frame without vertical chroma subsampling.
+    pub fn encode_yuv422p_u16(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        if y.len() < w * h || u.len() < cw * h || v.len() < cw * h {
+            return Err("DNxHR 422 input planes are smaller than configured dimensions".into());
+        }
+        if self.profile.is_444() {
+            let mut u444 = vec![0u16; w * h];
+            let mut v444 = vec![0u16; w * h];
+            for row in 0..h {
+                for x in 0..w {
+                    u444[row * w + x] = u[row * cw + (x / 2)];
+                    v444[row * w + x] = v[row * cw + (x / 2)];
+                }
+            }
+            self.encode_yuv444p_10bit(y, &u444, &v444)
+        } else {
+            self.encode_planes(y, u, v, cw)
         }
     }
 

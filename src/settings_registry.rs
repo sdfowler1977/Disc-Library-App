@@ -7202,8 +7202,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "live_highlight_clips",
-        "Live highlight clips. Start on a running capture or stream (feed, output folder), check status, stop or cancel. Process a saved recording with source and output folder. Tune sensitivity, cue weights, baseline, pre-roll, post-roll, merge gap, orientation, crop focus, prefix, workers and yolo.",
-        r#"{"prefix":"Highlight","sensitivity":0.75,"audio_weight":1.0,"visual_weight":1.0,"baseline_ms":3000,"pre_roll_ms":5000,"post_roll_ms":3000,"merge_gap_ms":2000,"orientation":"source","focus_x":0.5,"focus_y":0.5,"workers":0,"yolo":false}"#,
+        "Live highlight clips. Start on a running capture or stream (feed, output folder), check status, stop or cancel. Process a saved recording with source and output folder. Tune sensitivity, cue weights, baseline, pre-roll, post-roll, merge gap, orientation, crop focus, prefix, workers, yolo, container, video_codec, rate_control, quality, video_bitrate_kbps, max_bitrate_kbps, keyframe_interval, output_depth, audio_codec and audio_bitrate_kbps.",
+        r#"{"prefix":"Highlight","sensitivity":0.75,"audio_weight":1.0,"visual_weight":1.0,"baseline_ms":3000,"pre_roll_ms":5000,"post_roll_ms":3000,"merge_gap_ms":2000,"orientation":"source","focus_x":0.5,"focus_y":0.5,"workers":0,"yolo":false,"container":"mov","video_codec":"h264","rate_control":"lossless","quality":18.0,"video_bitrate_kbps":8000,"max_bitrate_kbps":0,"keyframe_interval":1,"output_depth":"source","audio_codec":"pcm","audio_bitrate_kbps":192}"#,
     ),
     (
         "live_chapter_markers",

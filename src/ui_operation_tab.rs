@@ -19877,6 +19877,11 @@ impl App {
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
                         ("live_highlight_clips", "feed") => "Live source".into(),
                         ("live_highlight_clips", "orientation") => "Clip framing".into(),
+                        ("live_highlight_clips", "container") => "Container".into(),
+                        ("live_highlight_clips", "video_codec") => "Video codec".into(),
+                        ("live_highlight_clips", "rate_control") => "Rate control".into(),
+                        ("live_highlight_clips", "output_depth") => "Output depth (bits)".into(),
+                        ("live_highlight_clips", "audio_codec") => "Audio codec".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -20096,7 +20101,16 @@ impl App {
                     } else if self.operation.kind == "live_highlight_clips" {
                         match *choice {
                             "capture" => "Capture", "stream" => "Stream", "source" => "Source",
-                            "landscape" => "Landscape", "portrait" => "Portrait", other => other,
+                            "landscape" => "Landscape", "portrait" => "Portrait",
+                            "mov" => "MOV", "mp4" => "MP4", "mkv" => "MKV",
+                            "h264" => "H.264", "hevc" => "HEVC", "av1" => "AV1",
+                            "prores" => "ProRes", "dnxhr" => "DNxHR", "ffv1" => "FFV1",
+                            "lossless" => "Lossless", "crf" => "CRF", "cqp" => "CQP",
+                            "vbr" => "VBR", "cbr" => "CBR",
+                            "pcm" => "PCM", "pcm_16" => "PCM 16", "pcm_24" => "PCM 24",
+                            "pcm_f32" => "PCM F32", "alac" => "ALAC", "aac" => "AAC",
+                            "ac3" => "AC-3",
+                            other => other,
                         }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -20446,6 +20460,11 @@ impl App {
                         "focus_x" => "Crop centre X (0–1)",
                         "focus_y" => "Crop centre Y (0–1)",
                         "workers" => "Workers (0 for automatic)",
+                        "quality" => "Quality (CRF/QP 0–51)",
+                        "video_bitrate_kbps" => "Video bitrate (kbps)",
+                        "max_bitrate_kbps" => "Max bitrate (kbps, 0 off)",
+                        "keyframe_interval" => "Keyframe interval (frames)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "clip_color_match" {
@@ -22825,9 +22844,36 @@ mod operation_tests {
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
         for hit in ["op:fields:0", "op:field:audio_weight", "op:field:visual_weight", "op:field:baseline_ms",
-            "op:field:focus_x", "op:field:focus_y", "op:toggle:yolo"] {
+            "op:field:focus_x", "op:field:focus_y", "op:toggle:yolo", "op:choice:container:mp4",
+            "op:choice:video_codec:hevc", "op:choice:rate_control:crf"] {
             assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
         }
+        app.action("op:choice:container:mp4").unwrap();
+        app.action("op:choice:video_codec:hevc").unwrap();
+        app.action("op:choice:rate_control:crf").unwrap();
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for hit in ["op:fields:1", "op:field:quality", "op:field:video_bitrate_kbps",
+            "op:field:max_bitrate_kbps", "op:field:keyframe_interval",
+            "op:choice:output_depth:8", "op:choice:audio_codec:pcm_16",
+            "op:field:audio_bitrate_kbps"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+        }
+        app.action("op:choice:output_depth:8").unwrap();
+        app.action("op:choice:audio_codec:aac").unwrap();
+        let configured = crate::engine_cli::operation_input("live_highlight_clips",
+            &app.operation.payload().unwrap(), true).unwrap();
+        assert_eq!(configured["container"], "mp4");
+        assert_eq!(configured["video_codec"], "hevc");
+        assert_eq!(configured["rate_control"], "crf");
+        assert_eq!(configured["output_depth"], "8");
+        assert_eq!(configured["audio_codec"], "aac");
+        app.action("op:choice:container:mov").unwrap();
+        app.action("op:choice:video_codec:h264").unwrap();
+        app.action("op:choice:rate_control:lossless").unwrap();
+        app.action("op:choice:output_depth:source").unwrap();
+        app.action("op:choice:audio_codec:pcm").unwrap();
+        app.action("op:fields:0").unwrap();
         app.action("op:action:status").unwrap();
         assert_eq!(app.operation.payload().unwrap(), r#"{"action":"status"}"#);
         execute(&mut app, &mut canvas);
