@@ -156,35 +156,832 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
     Ok(seconds)
 }
 
+#[inline(never)]
+fn cli_widget_diagnostics() -> R<String> {
+    let operations = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let document: serde_json::Value = serde_json::from_str(operations)
+        .map_err(|e| format!("Operations declaration: {e}"))?;
+    if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
+        return Err("Operations declaration digest mismatch".into());
+    }
+    crate::capture_studio_widgets::diagnose_shipped_declarations()
+        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
+    disc_library::studio_shell::validate_shipped_studio_shell()
+        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
+    disc_library::hdr_replay_widgets::validate_shipped_declarations()
+        .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
+    crate::codec_widgets::validate_shipped_codec_declarations()
+        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+    crate::jpeg2000_widgets::validate_shipped_declaration()
+        .map_err(|e| format!("the shipped jpeg2000 codec widget declaration drifted: {e}"))?;
+    crate::monitor_picker::diagnose_shipped_declaration()
+        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+    crate::restore_widgets::validate_shipped_restore_declarations()
+        .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
+    crate::scaling_widgets::validate_shipped_scaling_declarations()
+        .map_err(|e| format!("display scale declaration: {e}"))?;
+    disc_library::sdi_widgets::diagnose_shipped_declaration()
+        .map_err(|e| format!("the shipped SDI input widget declaration drifted: {e}"))?;
+    Ok("Widget declarations verified".to_owned())
+}
+
+#[inline(never)]
+fn cli_operation(name: &str, args: &[String]) -> R<String> {
+    let input = crate::engine_cli::operation_arguments(name, args)?;
+    let watch_start = name == "render_queue"
+        && serde_json::from_str::<serde_json::Value>(&input)
+            .is_ok_and(|value| value["action"] == "watch_start");
+    let dlna_start = name == "dlna"
+        && serde_json::from_str::<serde_json::Value>(&input)
+            .is_ok_and(|value| value["action"] == "start");
+    let watch_folder_stream = name == "watch_folder_auto_convert"
+        && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
+            value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
+        });
+    if watch_folder_stream {
+        let resolved = crate::engine_cli::operation_input(name, &input, false)?;
+        let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
+        return Ok(summary.to_string());
+    }
+    if matches!(
+        name,
+        "tiff_sequence_export" | "tga_sequence_export" | "video_outpainting" | "combing_detection"
+    ) {
+        disc_os_ffi::fs::install_shutdown_handler();
+    }
+    let run = || crate::engine_cli::operation(name, &input);
+    // The GNU startup thread on x86 Windows uses extended x87 precision.
+    // Run loudness analysis with the same binary64 math environment as
+    // the server and parallel track workers, including single-track files.
+    let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
+        && name == "audio_loudness"
+    {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, run)
+                .map_err(|e| format!("Start loudness worker: {e}"))?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })?
+    } else {
+        run()?
+    };
+    if name == "per_app_audio" && result["recording"] == true {
+        // A one-shot process must retain the endpoint and writer until interruption.
+        return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+    }
+    if name == "desktop_audio_loopback" && result["running"] == true {
+        // A one-shot CLI process cannot leave a process-local worker alive after exit:
+        // complete the requested duration or stay alive until SIGINT/SIGTERM/Ctrl-C,
+        // finalize the WAV on disk, and return the truthful final capture report.
+        let label = result["label"]
+            .as_str()
+            .ok_or("Missing desktop audio session label")?;
+        return disc_library::desktop_audio_loopback::wait_for_console(label)
+            .map(|r| r.to_string());
+    }
+    if watch_start {
+        println!("{result}");
+        std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+        return crate::render::watch_console();
+    }
+    if dlna_start && matches!(result["status"].as_str(), Some("running" | "degraded")) {
+        // A one-shot CLI process holds the media server alive until a stop
+        // reaches it, without blocking GUI or MCP in-process operations.
+        // Emit the start report immediately so callers observe readiness
+        // and any scoped SSDP failure while the server is running.
+        println!("{result}");
+        std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
+        if let Some(error) = result["ssdp_error"].as_str() {
+            eprintln!("{error}");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+        crate::dlna::wait_for_stop();
+        return Ok(String::new());
+    }
+    Ok(result.to_string())
+}
+
+#[inline(never)]
+fn cli_studio(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let method = arg(3)?;
+    if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
+        | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
+        | "source_switch" | "audio_gain" | "audio_mute" | "audio_solo"
+        | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset" | "audio_source_mix"
+        | "capture_start" | "capture_stop"
+        | "capture_pause" | "capture_resume"
+        | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
+        | "scene_collections" | "settings_get" | "settings_set"
+        | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
+        | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
+        | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
+        | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
+        | "preview_viewport" | "autopilot" | "watch_state"
+        | "vhs_calibration" | "vhs_restore" | "guided_start"
+        | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
+        | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
+        return Err("Unknown studio action".into());
+    }
+    let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
+    if !arguments.is_object() { return Err("Studio arguments must be an object".into()); }
+    let client = crate::net::Client::load(Path::new(arg(2)?))?;
+    client.rpc("initialize", serde_json::json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}))?;
+    client.rpc("notifications/initialized", serde_json::json!({}))?;
+    client.call(method, arguments).map(|v|v.to_string())
+}
+
+#[inline(never)]
+fn cli_vsr_status() -> R<String> {
+    let report = disc_os_ffi::compute::probe();
+    let profile = disc_os_ffi::compute::hardware_profile_from(&report);
+    let pro = crate::temporal_vsr::ProTuning::load_active();
+    let weights = pro
+        .weights_path
+        .clone()
+        .or_else(|| crate::planner::dvd_model_weights().ok());
+    let detected = weights
+        .as_deref()
+        .and_then(|p| crate::vsr_engine::detect_safetensors_architecture(p).ok());
+    let disc_arch = crate::vsr_engine::resolve_architecture(
+        pro.vsr_architecture,
+        pro.quality_intent,
+        &profile,
+        detected,
+        false,
+    );
+    let live_arch = crate::vsr_engine::resolve_architecture(
+        pro.vsr_architecture,
+        pro.quality_intent,
+        &profile,
+        detected,
+        true,
+    );
+    serde_json::to_string_pretty(&serde_json::json!({
+        "hardware": profile.summary(),
+        "has_npu": profile.has_npu,
+        "gpu_count": profile.gpu_count,
+        "has_discrete_gpu": profile.has_discrete_gpu(),
+        "has_high_vram_gpu": profile.has_high_vram_gpu(),
+        "effective_gpu_memory_gib": profile.effective_gpu_memory_bytes() / (1u64 << 30),
+        "quality_intent": pro.quality_intent.key(),
+        "requested_architecture": pro.vsr_architecture.key(),
+        "resolved_disc_file_architecture": disc_arch.key(),
+        "resolved_disc_file_label": disc_arch.label(),
+        "resolved_live_capture_architecture": live_arch.key(),
+        "resolved_live_capture_label": live_arch.label(),
+        "live_capture_vsr_enabled": pro.capture_live_vsr,
+        "live_capture_latency_budget_ms": pro.capture_latency_budget_ms,
+        "diffusion_kv_window": pro.diffusion_kv_window,
+        "frequency_lock": pro.frequency_lock,
+        "detected_weights_path": weights.as_ref().map(|p| p.display().to_string()),
+        "detected_weights_architecture": detected.map(|a| a.key()),
+        "supported_architectures": ["srvgg", "recurrent_npu", "deformable_mamba", "streaming_diffusion"]
+    }))
+    .map_err(|e| e.to_string())
+}
+
+#[inline(never)]
+fn cli_moved_media(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let key = match arg(1)? {
+        "--moved-media-status" => "moved_media_status",
+        "--moved-media-scan" => "moved_media_scan",
+        "--moved-media-relink" => "moved_media_relink",
+        "--moved-media-retry" => "moved_media_retry",
+        "--moved-media-skip" => "moved_media_skip",
+        _ => "moved_media_remove",
+    };
+    let mut args = serde_json::Map::new();
+    match key {
+        "moved_media_status" | "moved_media_scan" => {}
+        "moved_media_relink" => {
+            args.insert("id".into(), serde_json::json!(arg(2)?));
+            args.insert("path".into(), serde_json::json!(arg(3)?));
+            if a.iter().any(|v| v == "--force") {
+                args.insert("force".into(), serde_json::json!(true));
+            }
+        }
+        "moved_media_remove" => {
+            args.insert("id".into(), serde_json::json!(arg(2)?));
+            if a.iter().any(|v| v == "--delete-file") {
+                args.insert("delete_file".into(), serde_json::json!(true));
+            }
+        }
+        _ => {
+            args.insert("id".into(), serde_json::json!(arg(2)?));
+        }
+    }
+    crate::moved_media::dispatch(&Config::load(), key, &serde_json::Value::Object(args))
+        .map(|value| value.to_string())
+}
+
+#[inline(never)]
+fn cli_retry_disc(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
+    let cfg=Config::load();cfg.validate()?;
+    if !cfg.queen || !j.drive.as_ref().is_some_and(|d|d.kind=="DVD" && !d.key.is_empty() && drives().contains(d)){return Err("Insert the original DVD in the AI DVD mode".into())}
+    j.trigger="retry";
+    let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,true);
+    let mut last=None;
+    for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
+    let end=last.ok_or("Missing job")?;
+    if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
+}
+
+#[inline(never)]
+fn cli_library_scan(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let use_guided = a.iter().any(|v|v=="--guided");
+    let use_q = use_guided || a.iter().any(|v|v=="--queen");
+    if use_q { crate::overrides::set_cli_override("library_scan_queen", if use_guided { "--library-scan --guided" } else { "--library-scan --queen" }, "true"); }
+    let s=crate::library::Settings::load(&std::path::absolute(arg(2)?).msg()?);
+    let plan=crate::library::scan(&s,None,use_q || crate::overrides::resolve_library_scan_queen(&Config::load().extra).value)?;
+    Ok(serde_json::json!({"root":s.movies,"network":s.network,"tv":s.tv,"files":plan.count,"catalog_entries":plan.catalog_entries,"duplicate_groups":plan.duplicates.iter().map(|d|serde_json::json!({"key":d.key,"title":d.title,"keeper":d.keeper,"copies":d.copies})).collect::<Vec<_>>(),"issues":plan.issues,"moves":plan.changes.iter().map(|m|serde_json::json!({"from":m.from,"to":m.to,"queen":m.ai})).collect::<Vec<_>>()}).to_string())
+}
+
+#[inline(never)]
+fn cli_resync_commands(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    match arg(1)? {
+        "--set-title" => {
+            let p = Path::new(arg(2)?);
+            let new_title = arg(3)?;
+            let prev = crate::media_pipeline::mp4::read_mp4_title(p).ok().flatten();
+            crate::media_pipeline::mp4::set_mp4_title(p, new_title)?;
+            let verified = crate::media_pipeline::mp4::read_mp4_title(p)?;
+            Ok(serde_json::json!({
+                "path": p.display().to_string(),
+                "previous_title": prev,
+                "title": verified,
+            })
+            .to_string())
+        }
+        "--check-sync" => {
+            let p = std::path::absolute(arg(2)?).msg()?;
+            let diag = crate::media_pipeline::audio_sync::analyze_mp4_sync(&p)?;
+            if let Some(ri) = a.iter().position(|s| s == "--reference") {
+                let rpath = std::path::absolute(arg(ri + 1)?).msg()?;
+                let est = crate::media_pipeline::audio_sync::estimate_sync_against_reference(&p, &rpath)?;
+                Ok(serde_json::json!({
+                    "diagnostic": diag.to_json(),
+                    "reference_estimate": est.to_json(),
+                })
+                .to_string())
+            } else {
+                Ok(diag.to_json().to_string())
+            }
+        }
+        "--resync-audio" => {
+            let src = std::path::absolute(arg(2)?).msg()?;
+            let offset_ms = arg(3)?
+                .parse::<i64>()
+                .map_err(|_| "Invalid offset_ms (use signed milliseconds, e.g. +250 or -180)")?;
+            let mut opts = crate::media_pipeline::audio_sync::ResyncOptions {
+                offset_ms,
+                ..Default::default()
+            };
+            if let Some(si) = a.iter().position(|s| s == "--speed") {
+                opts.video_speed_ratio = arg(si + 1)?
+                    .parse::<f64>()
+                    .map_err(|_| "Invalid --speed ratio (e.g. 1.001)")?;
+            }
+            if let Some(ti) = a.iter().position(|s| s == "--track") {
+                let track_1 = arg(ti + 1)?
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid --track index (starts at 1)")?;
+                opts.audio_track = Some(track_1.checked_sub(1).ok_or("--track starts at 1")?);
+            }
+            let out = if let Some(oi) = a.iter().position(|s| s == "--out") {
+                std::path::absolute(arg(oi + 1)?).msg()?
+            } else {
+                src.clone()
+            };
+            let rep = crate::media_pipeline::audio_sync::resync_mp4_audio(&src, &out, &opts, |_| Ok(()))?;
+            Ok(rep.to_json().to_string())
+        }
+        _ => {
+            let src = std::path::absolute(arg(2)?).msg()?;
+            let ri = a
+                .iter()
+                .position(|s| s == "--reference")
+                .ok_or("Missing --reference <ref.mp4|ref.mpg|ref.ac3|ref.wav>")?;
+            let rpath = std::path::absolute(arg(ri + 1)?).msg()?;
+            let dry_run = a.iter().any(|s| s == "--dry-run");
+            let out = if let Some(oi) = a.iter().position(|s| s == "--out") {
+                std::path::absolute(arg(oi + 1)?).msg()?
+            } else {
+                src.clone()
+            };
+            let (est, rep) = crate::media_pipeline::audio_sync::auto_resync_mp4_from_reference(
+                &src,
+                &rpath,
+                &out,
+                !dry_run,
+                |_| Ok(()),
+            )?;
+            Ok(serde_json::json!({
+                "estimate": est.to_json(),
+                "applied": rep.as_ref().map(|r| r.to_json()),
+            })
+            .to_string())
+        }
+    }
+}
+
+#[inline(never)]
+fn cli_queen_dvd(a: &[String], guided_dvd: bool) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let src=std::path::absolute(arg(2)?).msg()?;
+    let mut cfg=Config::load();cfg.dest=std::path::absolute(arg(3)?).msg()?.display().to_string();
+    crate::overrides::set_cli_override("queen_dvd_source", if guided_dvd { "--guided-dvd" } else { "--queen-dvd" }, &src.display().to_string());
+    cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
+    cfg.quality.cli(a)?;
+    let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
+    let mut j=Job::new(src,Some(drive));
+    if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}
+    if a.iter().any(|s|s=="--overwrite"){j.duplicate_resolution=crate::queue::DuplicateResolution::ReplaceExisting;}
+    else if a.iter().any(|s|s=="--side-by-side"){j.duplicate_resolution=crate::queue::DuplicateResolution::SaveSideBySide;}
+    if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
+    let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,false);
+    let mut last=None;for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
+    let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
+}
+
+#[inline(never)]
+fn cli_convert(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    crate::engine_cli::sync_memory_budget_settings()?;
+    let src=std::path::absolute(arg(2)?).msg()?;
+    let dst=std::path::absolute(arg(3)?).msg()?;
+    const PROFILE_FLAGS: [&str; 27] = [
+        "--profile", "--overrides", "--markers", "--reference", "--start-frame", "--workers",
+        "--codec", "--container", "--rate-control", "--target-kbps", "--max-kbps",
+        "--buffer-size-kbps", "--multipass", "--quantizer", "--keyframe-interval",
+        "--cfr", "--drop-frame", "--sidecars", "--detect-scenes", "--scene-threshold",
+        "--audio-codec", "--audio-bit-depth", "--audio-bitrate-kbps", "--audio-sample-rate",
+        "--audio-offset-ms", "--drift-ppm", "--stems",
+    ];
+    if a[4..].iter().any(|v| PROFILE_FLAGS.contains(&v.as_str())) {
+        let mut request=serde_json::json!({"action":"apply","source":src,"output":dst});
+        let mut cli_overrides = serde_json::Map::new();
+        for pair in a[4..].chunks(2) {
+            let key=pair[0].strip_prefix("--").ok_or("Expected a profile option")?;
+            let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
+            let norm = key.replace('-', "_");
+            match norm.as_str() {
+                "profile"|"reference"=>{
+                    if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
+                    request[norm]=serde_json::json!(value);
+                }
+                "start_frame"|"workers"=>{
+                    if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
+                    let n = value.parse::<u64>().map_err(|_|format!("--{key}: expected whole number"))?;
+                    request[norm]=serde_json::json!(n);
+                }
+                "markers"=>{
+                    if request.get("markers").is_some() {return Err("Duplicate --markers".into());}
+                    crate::engine_cli::reject_duplicate_json_keys(value)?;
+                    request["markers"]=serde_json::from_str(value).map_err(|e|format!("--markers: {e}"))?;
+                }
+                "overrides"=>{
+                    if request.get("overrides").is_some() {return Err("Duplicate --overrides".into());}
+                    crate::engine_cli::reject_duplicate_json_keys(value)?;
+                    request["overrides"]=serde_json::from_str(value).map_err(|e|format!("--overrides: {e}"))?;
+                }
+                "codec"|"container"|"rate_control"|"multipass"|"audio_codec"=>{
+                    if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                    let v = if norm == "multipass" && value.eq_ignore_ascii_case("auto") {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!(value)
+                    };
+                    cli_overrides.insert(norm, v);
+                }
+                "target_kbps"|"max_kbps"|"buffer_size_kbps"|"quantizer"|"keyframe_interval"
+                |"scene_threshold"|"audio_bit_depth"|"audio_bitrate_kbps"|"audio_sample_rate"=>{
+                    if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                    let n = value.parse::<u64>().map_err(|_|format!("--{key}: expected whole number"))?;
+                    cli_overrides.insert(norm, serde_json::json!(n));
+                }
+                "audio_offset_ms"|"drift_ppm"=>{
+                    if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                    let n = value.parse::<i64>().map_err(|_|format!("--{key}: expected integer"))?;
+                    cli_overrides.insert(norm, serde_json::json!(n));
+                }
+                "drop_frame"=>{
+                    if cli_overrides.contains_key(&norm) {return Err("Duplicate --drop-frame".into());}
+                    let v = match value.to_ascii_lowercase().as_str() {
+                        "auto"|"null" => serde_json::Value::Null,
+                        "true"|"1"|"yes" => serde_json::json!(true),
+                        "false"|"0"|"no" => serde_json::json!(false),
+                        _ => return Err("--drop-frame: expected auto, true, or false".into()),
+                    };
+                    cli_overrides.insert(norm, v);
+                }
+                "sidecars"|"detect_scenes"=>{
+                    if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                    let b = match value.to_ascii_lowercase().as_str() {
+                        "true"|"1"|"yes" => true,
+                        "false"|"0"|"no" => false,
+                        _ => return Err(format!("--{key}: expected true or false")),
+                    };
+                    cli_overrides.insert(norm, serde_json::json!(b));
+                }
+                "cfr"=>{
+                    if cli_overrides.contains_key("cfr") {return Err("Duplicate --cfr".into());}
+                    let v = if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("null") {
+                        serde_json::Value::Null
+                    } else {
+                        let (n, d) = value.split_once('/').unwrap_or((value, "1"));
+                        let num = n.trim().parse::<u32>().map_err(|_|"--cfr: invalid numerator")?;
+                        let den = d.trim().parse::<u32>().map_err(|_|"--cfr: invalid denominator")?;
+                        serde_json::json!([num, den])
+                    };
+                    cli_overrides.insert("cfr".into(), v);
+                }
+                "stems"=>{
+                    if cli_overrides.contains_key("stems") {return Err("Duplicate --stems".into());}
+                    crate::engine_cli::reject_duplicate_json_keys(value)?;
+                    let parsed: serde_json::Value = serde_json::from_str(value).map_err(|e|format!("--stems: {e}"))?;
+                    cli_overrides.insert("stems".into(), parsed);
+                }
+                _=>return Err(format!("Unknown profile option --{key}")),
+            }
+        }
+        if !cli_overrides.is_empty() {
+            let map = request
+                .as_object_mut()
+                .unwrap()
+                .entry("overrides")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                .as_object_mut()
+                .ok_or("--overrides must be a JSON object")?;
+            for (k, v) in cli_overrides {
+                if map.contains_key(&k) {
+                    return Err(format!("Duplicate profile override {k}"));
+                }
+                map.insert(k, v);
+            }
+        }
+        return crate::engine_cli::operation("conversion_profiles",&request.to_string()).map(|v|v.to_string());
+    }
+    let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
+    req.lossless=a.iter().any(|s|s=="--lossless");
+    req.detail=a.iter().any(|s|s=="--detail");
+    req.allow_downscale=a.iter().any(|s|s=="--allow-downscale");
+    if let Some(i)=a.iter().position(|s|s=="--height") {
+        req.height=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --height value")?;
+    }
+    if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
+        req.upscale_mode=Some(arg(i+1)?.to_owned());
+    }
+    if let Some(i)=a.iter().position(|s|s=="--bit-depth") {
+        let bits=arg(i+1)?.parse::<u16>().map_err(|_|"Invalid --bit-depth value (use 16 or 24)")?;
+        if bits != 16 && bits != 24 { return Err("--bit-depth must be 16 or 24".into()); }
+        req.bit_depth=bits;
+    }
+    if let Some(i)=a.iter().position(|s|s=="--audio-bitrate") {
+        req.audio_bitrate_kbps=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --audio-bitrate value")?;
+    }
+    if let Some(i)=a.iter().position(|s|s=="--audio-track") {
+        let track_1=arg(i+1)?.parse::<usize>().map_err(|_|"Invalid --audio-track value (start at 1)")?;
+        req.audio_track=Some(track_1.checked_sub(1).ok_or("--audio-track starts at 1")?);
+    }
+    if let Some(i)=a.iter().position(|s|s=="--loudness") {
+        let val=arg(i+1)?;
+        if !val.eq_ignore_ascii_case("off") {
+            req.loudness_lufs=Some(val.parse::<f64>().map_err(|_|"Invalid --loudness LUFS value (e.g. -16, -23, or off)")?);
+        }
+    }
+    if let Some(i)=a.iter().position(|s|s=="--audio-restore") {
+        req.audio_restore=crate::file_convert::AudioRestorePreset::parse(arg(i+1)?)?;
+    }
+    req.split_chapters=a.iter().any(|s|s=="--split-chapters");
+    if let Some(i)=a.iter().position(|s|s=="--title") { req.tags.title=arg(i+1)?.to_owned(); }
+    if let Some(i)=a.iter().position(|s|s=="--artist") { req.tags.artist=arg(i+1)?.to_owned(); }
+    if let Some(i)=a.iter().position(|s|s=="--album") { req.tags.album=arg(i+1)?.to_owned(); }
+    if let Some(i)=a.iter().position(|s|s=="--year") { req.tags.year=arg(i+1)?.to_owned(); }
+    req.quality.cli(a)?;
+    if src.is_dir() {
+        let fmt_str = a.iter().position(|s|s=="--format").map(|i| arg(i+1)).transpose()?.unwrap_or("mkv");
+        let fmt = crate::file_convert::TargetFormat::from_ext(fmt_str)?;
+        let report = crate::file_convert::convert_batch(&src, &dst, fmt, &req, |f, msg| {
+            eprintln!("Converting {:.0}%  {msg}", f * 100.0);
+            Ok(())
+        })?;
+        Ok(serde_json::json!({
+            "converted": report.converted,
+            "parallel_files": report.parallel_files,
+            "resource_mode": req.resources.mode.key(),
+            "failed": report.failed,
+            "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "errors": report.errors,
+        }).to_string())
+    } else {
+        let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
+            eprintln!("Converting {:.0}%",f*100.0);
+            Ok(())
+        })?;
+        eprintln!("Conversion resources {resources}");
+        Ok(summary)
+    }
+}
+
+#[inline(never)]
+fn cli_import(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let src=std::path::absolute(arg(2)?).msg()?;let dest=std::path::absolute(arg(3)?).msg()?;
+    let mut cfg=Config::load();cfg.dest=dest.display().to_string();cfg.height=match a.get(4).map(String::as_str){Some("2160")=>2160,Some("source")=>0,_=>1080};cfg.eject=false;
+    cfg.queen=false;cfg.hw=!a.iter().any(|s|s=="--cpu");cfg.detail=a.iter().any(|s|s=="--detail");cfg.quality.cli(a)?;
+    cfg.remote=false;if let Some(i)=a.iter().position(|s|s=="--exchange"){cfg.remote=true;cfg.ai=arg(i+1)?.to_owned()}
+    let mut j=Job::new(src,None);if let Some(i)=a.iter().position(|s|s=="--name"){j.name=arg(i+1)?.to_owned()}
+    let approve=if let Some(i)=a.iter().position(|s|s=="--title"){j.pick=arg(i+1)?.parse::<usize>().map_err(|_|"Invalid title number")?.checked_sub(1).ok_or("Start from title 1")?;true}else{false};
+    let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,approve);
+    let mut last=None;for x in rx{last=Some(x)}let r=last.ok_or("The worker was interrupted")?;
+    if r.phase=="Saved"{Ok(format!("{}   {}",r.saved.display(),r.note))}else{Err(format!("{}   {}",r.phase,r.note))}
+}
+
+#[inline(never)]
+fn cli_capture_basic(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let out_dir = std::path::absolute(arg(2)?).msg()?;
+    let secs = capture_test_duration(a.get(3).map(String::as_str))?;
+    let mut settings = crate::screen_capture::config::EngineSettings::load();
+    let cfg = Config::load();
+    let runtime_reg = crate::engine_cli::runtime_settings()?;
+    crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
+    crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
+    crate::screen_capture::settings::apply_overrides(&mut settings);
+    settings.validate()?;
+    let handle = crate::screen_capture::engine::start_capture(
+        crate::screen_capture::engine::EngineMode::Standard,
+        &settings,
+        &out_dir,
+        "basic",
+    )?;
+    std::thread::sleep(std::time::Duration::from_secs(secs));
+    let summary = handle.stop()?;
+    Ok(format!(
+        "Captured {} (mode=basic, container={}, {} frames, {}ms, backend={})",
+        summary.output.display(),
+        settings.basic.container,
+        summary.frames,
+        summary.duration_ms,
+        summary.backend
+    ))
+}
+
+#[inline(never)]
+fn cli_capture_test(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let raw_out = std::path::absolute(arg(2)?).msg()?;
+    let secs = capture_test_duration(a.get(3).map(String::as_str))?;
+    // The proof records with the runtime settings the product really
+    // resolves with: the persisted GUI choices, unified studio.json
+    // selection/region/DPI framing, then the command line and the
+    // environment over them - all uncapped.
+    let mut settings = crate::screen_capture::config::EngineSettings::load();
+    let cfg = Config::load();
+    let runtime_reg = crate::engine_cli::runtime_settings()?;
+    let cap_select = crate::capture_select::load_capture_settings(&runtime_reg)?;
+    crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
+    crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
+    crate::screen_capture::settings::apply_overrides(&mut settings);
+    // Validate output extension against the resolved container before device
+    // discovery so unsupported extensions (e.g. `.wmv`) or container/extension
+    // mismatches are refused cleanly without spoofing.
+    let ext_str = raw_out
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let explicit_cli_container = crate::overrides::get_cli_override("capture_container").is_some()
+        || std::env::var("DISC_CAPTURE_CONTAINER")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+    let resolved_container = if explicit_cli_container || settings.basic.container != "mp4" {
+        crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+            .ok_or_else(|| format!("Unsupported container {:?}", settings.basic.container))?
+    } else if !ext_str.is_empty() && ext_str != "mp4" {
+        if let Some(parsed) = crate::container_recording::RecordingContainer::parse(&ext_str) {
+            settings.basic.container = parsed.key().to_owned();
+            parsed
+        } else {
+            crate::container_recording::RecordingContainer::Mp4
+        }
+    } else {
+        crate::container_recording::RecordingContainer::Mp4
+    };
+    if ext_str != resolved_container.extension() {
+        return Err(format!(
+            "Capture output must use the .{} extension",
+            resolved_container.extension()
+        ));
+    }
+    settings.validate()?;
+    let sources = crate::capture::list_sources();
+    let displays = crate::capture_select::list_displays();
+    let src = crate::capture::resolve_source_for_selection(&sources, &cap_select.source, &displays)
+        .ok_or("No capture source")?;
+    let out = raw_out;
+    let video = crate::screen_capture::settings::video_settings(
+        &settings,
+        crate::screen_capture::engine::EngineMode::Standard,
+        0,
+        0,
+        disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
+    );
+    let audio = crate::screen_capture::settings::audio_tracks(
+        &settings,
+        crate::screen_capture::engine::EngineMode::Standard,
+    );
+    let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
+    let handle = crate::capture::start_capture_with_container(
+        &src,
+        out,
+        video,
+        audio,
+        cfr,
+        resolved_container,
+        Some(&runtime_reg),
+    )?;
+    std::thread::sleep(std::time::Duration::from_secs(secs));
+    let summary = handle.stop()?;
+    let copy = if runtime_reg.get_bool("capture.clean_copy").unwrap_or(false) {
+        match crate::ad_breaks::capture_copy(&summary.output) {
+            Ok(value) => format!("\nClean copy: {value}"),
+            Err(error) => format!("\nClean copy failed: {error}"),
+        }
+    } else { String::new() };
+    if matches!(
+        resolved_container,
+        crate::container_recording::RecordingContainer::Mp4
+            | crate::container_recording::RecordingContainer::HybridMp4
+            | crate::container_recording::RecordingContainer::QuickTime
+    ) {
+        let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
+        Ok(format!(
+            "Captured {} (container={}, {} frames, {}ms, backend={}, moov={}, mdat={}, tracks={}){copy}",
+            summary.output.display(),
+            resolved_container.key(),
+            summary.frames,
+            summary.duration_ms,
+            summary.backend,
+            probe.has_moov,
+            probe.has_mdat,
+            probe.tracks.len()
+        ))
+    } else {
+        let bytes = fs::metadata(&summary.output).map(|m| m.len()).unwrap_or(0);
+        Ok(format!(
+            "Captured {} (container={}, {} frames, {}ms, bytes={}, backend={}){copy}",
+            summary.output.display(),
+            resolved_container.key(),
+            summary.frames,
+            summary.duration_ms,
+            bytes,
+            summary.backend
+        ))
+    }
+}
+
+#[inline(never)]
+fn cli_upscale(a: &[String]) -> R<String> {
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let cfg=Config::load();let ex=&cfg.extra;
+    let input=std::path::absolute(arg(2)?).msg()?;
+    let output=std::path::absolute(arg(3)?).msg()?;
+    let(sw,sh)=crate::upscale_rust::parse_size(arg(4)?)?;
+    let(ow,oh)=crate::upscale_rust::parse_size(arg(5)?)?;
+    let plan=crate::upscale_rust::Plan::validate(sw,sh,ow,oh)?;
+    let mut backend=crate::overrides::resolve_upscale_ai_backend(ex).value;
+    let mut denoise=crate::overrides::resolve_upscale_denoise(ex).value;
+    let mut sharpen=crate::overrides::resolve_upscale_sharpen(ex).value;
+    if let Some(i)=a.iter().position(|s|s=="--grain-mode") {
+        let mode=crate::denoise_grain::Mode::parse(arg(i+1)?)?;
+        crate::overrides::set_cli_override("denoise_grain_mode", "--grain-mode", mode.label());
+    }
+    if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
+        let mode=arg(i+1)?;
+        crate::overrides::set_cli_override("upscale_mode", "--upscale-mode", mode);
+    }
+    if let Some(i)=a.iter().position(|s|s=="--backend"){backend=arg(i+1)?.to_owned()}
+    for s in a.iter(){match s.as_str(){"--denoise"=>denoise=true,"--no-denoise"=>denoise=false,"--sharpen"=>sharpen=true,"--no-sharpen"=>sharpen=false,_=>{}}}
+    let weights=if let Some(i)=a.iter().position(|s|s=="--weights") {
+        explicit_weights(arg(i+1)?)?
+    } else {
+        std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value)
+    };
+    crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
+}
+
+#[inline(never)]
+fn cli_pipeline(a: &[String]) -> R<String> {
+    use crate::unified_pipeline as pipeline;
+    let arg = |n: usize| a.get(n).map(String::as_str).ok_or("Missing argument".to_string());
+    let source=std::path::absolute(arg(2)?).msg()?;
+    let output=std::path::absolute(arg(3)?).msg()?;
+    let wanted=a.get(4).map(String::as_str).filter(|v|!v.starts_with("--")).unwrap_or("living-room-1080p");
+    let profile=crate::delivery_profiles::PlaybackProfile::from_id(wanted).ok_or("Unknown delivery profile")?;
+    let mut request=pipeline::Request::new(&source,&output,profile);
+    let steps=crate::planner::pipeline_steps(a.iter().position(|s|s=="--steps").map(|i|arg(i+1)).transpose()?)?;
+    let _edited = if steps.as_array().is_some_and(|s| !s.is_empty()) {
+        let intermediate = pipeline::Intermediate::new(&output)?;
+        request.source = intermediate.path("mp4");
+        pipeline::studio(&source, &request.source, &steps)?;
+        if crate::media_pipeline::mp4::read_tracks(&request.source)?.iter().any(|t| t.handler == *b"soun") {
+            request.soundtrack = pipeline::SoundtrackSource::FromSource;
+        }
+        Some(intermediate)
+    } else { None };
+    request.hardware=!a.iter().any(|s|s=="--cpu");
+    let studio = crate::engine_cli::runtime_settings()?;
+    crate::engine_cli::sync_memory_budget_settings()?;
+    crate::engine_cli::sync_hardware_decode_settings()?;
+    request.denoise = crate::engine_cli::picture_option(&studio, a, "denoise")?;
+    request.sharpen = crate::engine_cli::picture_option(&studio, a, "sharpen")?;
+    let has_perf = a.iter().any(|s| s == "--performance");
+    let has_std = a.iter().any(|s| s == "--standard");
+    if has_perf && has_std {
+        return Err("Conflicting memory budget flags: --performance and --standard".into());
+    }
+    request.resources = if has_perf {
+        if let Some((flag, mode)) = crate::overrides::get_cli_override("memory_budget_mode") {
+            if mode != "performance" {
+                return Err(format!("Conflicting memory budget flags: --performance and {flag}"));
+            }
+        }
+        crate::memory_budget::ResourceMode::Performance
+    } else if has_std {
+        if let Some((flag, mode)) = crate::overrides::get_cli_override("memory_budget_mode") {
+            if mode != "standard" {
+                return Err(format!("Conflicting memory budget flags: --standard and {flag}"));
+            }
+        }
+        crate::memory_budget::ResourceMode::Standard
+    } else {
+        crate::memory_budget::shared_config().mode
+    };
+    request.quality=if a.iter().any(|s|s=="--maximum"){crate::hw_encoder_tuning::RateStep::Maximum}else if a.iter().any(|s|s=="--high"){crate::hw_encoder_tuning::RateStep::High}else{crate::hw_encoder_tuning::RateStep::Standard};
+    if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;request.audio_adjustment_explicit=true;}
+    if let Some(i)=a.iter().position(|s|s=="--soundtrack"){
+        let value=arg(i+1)?;
+        request.soundtrack=if value.eq_ignore_ascii_case("source"){pipeline::SoundtrackSource::FromSource}else{pipeline::SoundtrackSource::Wave(std::path::absolute(value).msg()?)};
+    }
+    if let Some(i)=a.iter().position(|s|s=="--backend"){request.picture=pipeline::PictureRoute::Backend(arg(i+1)?.to_owned());}
+    if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(explicit_weights(arg(i+1)?)?);}
+    let outcome=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note));
+    disc_library::job_notifications::conversion(&source,&outcome);
+    let report=outcome?;
+    Ok(serde_json::json!({
+        "output":output.display().to_string(),
+        "profile":report.plan.profile.id(),
+        "width":report.plan.width,
+        "height":report.plan.height,
+        "pictures":report.pictures,
+        "video_bytes":report.video_bytes,
+        "audio_bytes":report.audio_bytes,
+        "encoded_audio_preserved":report.encoded_audio_preserved,
+        "route":format!("{:?}",report.route),
+        "picture_route":request.picture.label(),
+        "container_tracks":report.container.tracks.len(),
+        "engine":report.engine,
+        "encoder":report.encoder,
+        "loudness":report.mastering.as_ref().and_then(|m|m.after.integrated),
+        "gain_db":report.mastering.as_ref().map(|m|m.gain),
+        "resident_system":report.resident_system,
+        "headroom_system":report.headroom_system,
+        "ceiling_system":report.ceiling_system,
+        "metadata_clean":report.metadata_clean,
+        "quality":report.quality.as_ref().map(|guard|serde_json::json!({
+            "target":{"psnr_db":guard.target.psnr_db,"ssim":guard.target.ssim,
+                      "banding":guard.target.banding,"distortion":guard.target.distortion},
+            "psnr_db":guard.measurement.psnr_db,
+            "ssim":guard.measurement.ssim,
+            "banding":guard.measurement.banding,
+            "distortion":guard.measurement.distortion,
+            "meets":guard.meets,
+            "shortfalls":guard.shortfalls,
+        })),
+        "recipe_history":report.history.as_ref().map(|history|serde_json::json!({
+            "warm_start_height":history.warm_start.height,
+            "warm_start_bitrate_kbps":history.warm_start.bitrate_kbps,
+            "warm_start_denoise":history.warm_start.denoise,
+            "warm_start_sharpen":history.warm_start.sharpen,
+            "basis":format!("{:?}",history.basis),
+            "recorded":history.recorded,
+        })),
+    }).to_string())
+}
+
 pub fn cli(a: &[String]) -> R<String> {
     // Development declarations and their digests are diagnostics. Ordinary
     // calls use embedded controls and validate their actual operation inputs.
     if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
-        let operations = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
-        let document: serde_json::Value = serde_json::from_str(operations)
-            .map_err(|e| format!("Operations declaration: {e}"))?;
-        if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
-            return Err("Operations declaration digest mismatch".into());
-        }
-        crate::capture_studio_widgets::diagnose_shipped_declarations()
-            .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        disc_library::studio_shell::validate_shipped_studio_shell()
-            .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        disc_library::hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::codec_widgets::validate_shipped_codec_declarations()
-            .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::jpeg2000_widgets::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped jpeg2000 codec widget declaration drifted: {e}"))?;
-        crate::monitor_picker::diagnose_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::restore_widgets::validate_shipped_restore_declarations()
-            .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
-        crate::scaling_widgets::validate_shipped_scaling_declarations()
-            .map_err(|e| format!("display scale declaration: {e}"))?;
-        disc_library::sdi_widgets::diagnose_shipped_declaration()
-            .map_err(|e| format!("the shipped SDI input widget declaration drifted: {e}"))?;
-        return Ok("Widget declarations verified".to_owned());
+        return cli_widget_diagnostics();
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
@@ -205,76 +1002,7 @@ pub fn cli(a: &[String]) -> R<String> {
             .ok_or("Missing argument".to_string())
     };
     if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
-        let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
-        let watch_start = name == "render_queue"
-            && serde_json::from_str::<serde_json::Value>(&input)
-                .is_ok_and(|value| value["action"] == "watch_start");
-        let dlna_start = name == "dlna"
-            && serde_json::from_str::<serde_json::Value>(&input)
-                .is_ok_and(|value| value["action"] == "start");
-        let watch_folder_stream = name == "watch_folder_auto_convert"
-            && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
-                value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
-            });
-        if watch_folder_stream {
-            let resolved = crate::engine_cli::operation_input(name, &input, false)?;
-            let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
-            return Ok(summary.to_string());
-        }
-        if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "video_outpainting" | "combing_detection") {
-            disc_os_ffi::fs::install_shutdown_handler();
-        }
-        let run = || crate::engine_cli::operation(name, &input);
-        // The GNU startup thread on x86 Windows uses extended x87 precision.
-        // Run loudness analysis with the same binary64 math environment as
-        // the server and parallel track workers, including single-track files.
-        let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
-            && name == "audio_loudness"
-        {
-            std::thread::scope(|scope| {
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, run)
-                    .map_err(|e| format!("Start loudness worker: {e}"))?
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })?
-        } else {
-            run()?
-        };
-        if name == "per_app_audio" && result["recording"] == true {
-            // A one-shot process must retain the endpoint and writer until interruption.
-            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
-        }
-        if name == "desktop_audio_loopback" && result["running"] == true {
-            // A one-shot CLI process cannot leave a process-local worker alive after exit:
-            // complete the requested duration or stay alive until SIGINT/SIGTERM/Ctrl-C,
-            // finalize the WAV on disk, and return the truthful final capture report.
-            let label = result["label"]
-                .as_str()
-                .ok_or("Missing desktop audio session label")?;
-            return disc_library::desktop_audio_loopback::wait_for_console(label)
-                .map(|r| r.to_string());
-        }
-        if watch_start {
-            println!("{result}");
-            std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
-            return crate::render::watch_console();
-        }
-        if dlna_start && matches!(result["status"].as_str(), Some("running" | "degraded")) {
-            // A one-shot CLI process holds the media server alive until a stop
-            // reaches it, without blocking GUI or MCP in-process operations.
-            // Emit the start report immediately so callers observe readiness
-            // and any scoped SSDP failure while the server is running.
-            println!("{result}");
-            std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
-            if let Some(error) = result["ssdp_error"].as_str() {
-                eprintln!("{error}");
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-            }
-            crate::dlna::wait_for_stop();
-            return Ok(String::new());
-        }
-        return Ok(result.to_string());
+        return cli_operation(name, &a[2..]);
     }
     match arg(1)?{
     "--scene-transition" | "--studio-transition" | "--studio-transition-frame" | "--studio-transition-override" => {
@@ -286,136 +1014,15 @@ pub fn cli(a: &[String]) -> R<String> {
         let request = serde_json::from_str(arg(2)?).map_err(|e| format!("Transition JSON: {e}"))?;
         crate::bridge::State::default().transition_command(method, &request).map(|v| v.to_string())
     },
-    "--studio" => {
-        let method = arg(3)?;
-        if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
-            | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
-            | "source_switch" | "audio_gain" | "audio_mute" | "audio_solo"
-            | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset" | "audio_source_mix"
-            | "capture_start" | "capture_stop"
-            | "capture_pause" | "capture_resume"
-            | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
-            | "scene_collections" | "settings_get" | "settings_set"
-            | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
-            | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
-            | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
-            | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-            | "preview_viewport" | "autopilot" | "watch_state"
-            | "vhs_calibration" | "vhs_restore" | "guided_start"
-            | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
-            return Err("Unknown studio action".into());
-        }
-        let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
-        if !arguments.is_object() { return Err("Studio arguments must be an object".into()); }
-        let client = crate::net::Client::load(Path::new(arg(2)?))?;
-        client.rpc("initialize", serde_json::json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}))?;
-        client.rpc("notifications/initialized", serde_json::json!({}))?;
-        client.call(method, arguments).map(|v|v.to_string())
-    },
+    "--studio" => cli_studio(a),
     "--help" | "-h" => Ok(crate::engine_cli::help()),
     "--guided" => crate::guided::cli(&a[2..]),
-    "--vsr-status" => {
-        let report = disc_os_ffi::compute::probe();
-        let profile = disc_os_ffi::compute::hardware_profile_from(&report);
-        let pro = crate::temporal_vsr::ProTuning::load_active();
-        let weights = pro
-            .weights_path
-            .clone()
-            .or_else(|| crate::planner::dvd_model_weights().ok());
-        let detected = weights
-            .as_deref()
-            .and_then(|p| crate::vsr_engine::detect_safetensors_architecture(p).ok());
-        let disc_arch = crate::vsr_engine::resolve_architecture(
-            pro.vsr_architecture,
-            pro.quality_intent,
-            &profile,
-            detected,
-            false,
-        );
-        let live_arch = crate::vsr_engine::resolve_architecture(
-            pro.vsr_architecture,
-            pro.quality_intent,
-            &profile,
-            detected,
-            true,
-        );
-        serde_json::to_string_pretty(&serde_json::json!({
-            "hardware": profile.summary(),
-            "has_npu": profile.has_npu,
-            "gpu_count": profile.gpu_count,
-            "has_discrete_gpu": profile.has_discrete_gpu(),
-            "has_high_vram_gpu": profile.has_high_vram_gpu(),
-            "effective_gpu_memory_gib": profile.effective_gpu_memory_bytes() / (1u64 << 30),
-            "quality_intent": pro.quality_intent.key(),
-            "requested_architecture": pro.vsr_architecture.key(),
-            "resolved_disc_file_architecture": disc_arch.key(),
-            "resolved_disc_file_label": disc_arch.label(),
-            "resolved_live_capture_architecture": live_arch.key(),
-            "resolved_live_capture_label": live_arch.label(),
-            "live_capture_vsr_enabled": pro.capture_live_vsr,
-            "live_capture_latency_budget_ms": pro.capture_latency_budget_ms,
-            "diffusion_kv_window": pro.diffusion_kv_window,
-            "frequency_lock": pro.frequency_lock,
-            "detected_weights_path": weights.as_ref().map(|p| p.display().to_string()),
-            "detected_weights_architecture": detected.map(|a| a.key()),
-            "supported_architectures": ["srvgg", "recurrent_npu", "deformable_mamba", "streaming_diffusion"]
-        }))
-        .map_err(|e| e.to_string())
-    }
+    "--vsr-status" => cli_vsr_status(),
     "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
     "--moved-media-status" | "--moved-media-scan" | "--moved-media-relink"
-    | "--moved-media-retry" | "--moved-media-skip" | "--moved-media-remove" => {
-        let key = match arg(1)? {
-            "--moved-media-status" => "moved_media_status",
-            "--moved-media-scan" => "moved_media_scan",
-            "--moved-media-relink" => "moved_media_relink",
-            "--moved-media-retry" => "moved_media_retry",
-            "--moved-media-skip" => "moved_media_skip",
-            _ => "moved_media_remove",
-        };
-        let mut args = serde_json::Map::new();
-        match key {
-            "moved_media_status" | "moved_media_scan" => {}
-            "moved_media_relink" => {
-                args.insert("id".into(), serde_json::json!(arg(2)?));
-                args.insert("path".into(), serde_json::json!(arg(3)?));
-                if a.iter().any(|v| v == "--force") {
-                    args.insert("force".into(), serde_json::json!(true));
-                }
-            }
-            "moved_media_remove" => {
-                args.insert("id".into(), serde_json::json!(arg(2)?));
-                if a.iter().any(|v| v == "--delete-file") {
-                    args.insert("delete_file".into(), serde_json::json!(true));
-                }
-            }
-            _ => {
-                args.insert("id".into(), serde_json::json!(arg(2)?));
-            }
-        }
-        crate::moved_media::dispatch(&Config::load(), key, &serde_json::Value::Object(args))
-            .map(|value| value.to_string())
-    },
-    "--retry-disc"=>{
-        let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
-        let cfg=Config::load();cfg.validate()?;
-        if !cfg.queen || !j.drive.as_ref().is_some_and(|d|d.kind=="DVD" && !d.key.is_empty() && drives().contains(d)){return Err("Insert the original DVD in the AI DVD mode".into())}
-        j.trigger="retry";
-        let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,true);
-        let mut last=None;
-        for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
-        let end=last.ok_or("Missing job")?;
-        if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
-    },
-    "--library-scan"=>{
-        let use_guided = a.iter().any(|v|v=="--guided");
-        let use_q = use_guided || a.iter().any(|v|v=="--queen");
-        if use_q { crate::overrides::set_cli_override("library_scan_queen", if use_guided { "--library-scan --guided" } else { "--library-scan --queen" }, "true"); }
-        let s=crate::library::Settings::load(&std::path::absolute(arg(2)?).msg()?);
-        let plan=crate::library::scan(&s,None,use_q || crate::overrides::resolve_library_scan_queen(&Config::load().extra).value)?;
-        Ok(serde_json::json!({"root":s.movies,"network":s.network,"tv":s.tv,"files":plan.count,"catalog_entries":plan.catalog_entries,"duplicate_groups":plan.duplicates.iter().map(|d|serde_json::json!({"key":d.key,"title":d.title,"keeper":d.keeper,"copies":d.copies})).collect::<Vec<_>>(),"issues":plan.issues,"moves":plan.changes.iter().map(|m|serde_json::json!({"from":m.from,"to":m.to,"queen":m.ai})).collect::<Vec<_>>()}).to_string())
-    },
+    | "--moved-media-retry" | "--moved-media-skip" | "--moved-media-remove" => cli_moved_media(a),
+    "--retry-disc"=>cli_retry_disc(a),
+    "--library-scan"=>cli_library_scan(a),
     "--playbook-list"=>crate::engine_cli::playbook_list(&a[2..]),
     "--playbook-run"=>crate::engine_cli::playbook_run(&a[2..]),
     "--hotkey-profile"=>crate::engine_cli::hotkey_profile(&a[2..]),
@@ -424,613 +1031,74 @@ pub fn cli(a: &[String]) -> R<String> {
     "--catalog-scan"=>crate::engine_cli::catalog_scan(&a[2..]),
     "--disc-plan"=>crate::series::inspect(Path::new(arg(2)?),arg(3)?),
     "--disc-log"=>crate::reliability::export().map(|p|p.display().to_string()),
- "--resume-chapters"=>crate::queue::resume_chapters(arg(2)?),
- "--set-title" => {
-     let p = Path::new(arg(2)?);
-     let new_title = arg(3)?;
-     let prev = crate::media_pipeline::mp4::read_mp4_title(p).ok().flatten();
-     crate::media_pipeline::mp4::set_mp4_title(p, new_title)?;
-     let verified = crate::media_pipeline::mp4::read_mp4_title(p)?;
-     Ok(serde_json::json!({
-         "path": p.display().to_string(),
-         "previous_title": prev,
-         "title": verified,
-     })
-     .to_string())
- }
- "--check-sync" => {
-     let p = std::path::absolute(arg(2)?).msg()?;
-     let diag = crate::media_pipeline::audio_sync::analyze_mp4_sync(&p)?;
-     if let Some(ri) = a.iter().position(|s| s == "--reference") {
-         let rpath = std::path::absolute(arg(ri + 1)?).msg()?;
-         let est = crate::media_pipeline::audio_sync::estimate_sync_against_reference(&p, &rpath)?;
-         Ok(serde_json::json!({
-             "diagnostic": diag.to_json(),
-             "reference_estimate": est.to_json(),
-         })
-         .to_string())
-     } else {
-         Ok(diag.to_json().to_string())
-     }
- }
- "--resync-audio" => {
-     let src = std::path::absolute(arg(2)?).msg()?;
-     let offset_ms = arg(3)?
-         .parse::<i64>()
-         .map_err(|_| "Invalid offset_ms (use signed milliseconds, e.g. +250 or -180)")?;
-     let mut opts = crate::media_pipeline::audio_sync::ResyncOptions {
-         offset_ms,
-         ..Default::default()
-     };
-     if let Some(si) = a.iter().position(|s| s == "--speed") {
-         opts.video_speed_ratio = arg(si + 1)?
-             .parse::<f64>()
-             .map_err(|_| "Invalid --speed ratio (e.g. 1.001)")?;
-     }
-     if let Some(ti) = a.iter().position(|s| s == "--track") {
-         let track_1 = arg(ti + 1)?
-             .parse::<usize>()
-             .map_err(|_| "Invalid --track index (starts at 1)")?;
-         opts.audio_track = Some(track_1.checked_sub(1).ok_or("--track starts at 1")?);
-     }
-     let out = if let Some(oi) = a.iter().position(|s| s == "--out") {
-         std::path::absolute(arg(oi + 1)?).msg()?
-     } else {
-         src.clone()
-     };
-     let rep = crate::media_pipeline::audio_sync::resync_mp4_audio(&src, &out, &opts, |_| Ok(()))?;
-     Ok(rep.to_json().to_string())
- }
- "--auto-resync-audio" => {
-     let src = std::path::absolute(arg(2)?).msg()?;
-     let ri = a
-         .iter()
-         .position(|s| s == "--reference")
-         .ok_or("Missing --reference <ref.mp4|ref.mpg|ref.ac3|ref.wav>")?;
-     let rpath = std::path::absolute(arg(ri + 1)?).msg()?;
-     let dry_run = a.iter().any(|s| s == "--dry-run");
-     let out = if let Some(oi) = a.iter().position(|s| s == "--out") {
-         std::path::absolute(arg(oi + 1)?).msg()?
-     } else {
-         src.clone()
-     };
-     let (est, rep) = crate::media_pipeline::audio_sync::auto_resync_mp4_from_reference(
-         &src,
-         &rpath,
-         &out,
-         !dry_run,
-         |_| Ok(()),
-     )?;
-     Ok(serde_json::json!({
-         "estimate": est.to_json(),
-         "applied": rep.as_ref().map(|r| r.to_json()),
-     })
-     .to_string())
- }
- "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
- "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
- "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
- "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
- "--dvd-nav" if arg(2)? == "--subpicture" => crate::dvd_nav::operation(&serde_json::json!({
-     "action":"subpicture_png", "packet":arg(3)?, "palette":arg(4)?, "output":arg(5)?
- })).map(|result| result["path"].as_str().unwrap_or_default().to_owned()),
- "--dvd-nav" if arg(2)? == "--menu" => {
-     let mut input = serde_json::json!({"action":"menu_picture","source":arg(3)?,"output":arg(4)?});
-     if let Some(state) = a.get(5) { input["state"] = state.as_str().into(); }
-     for (index, key) in ["button", "millis", "menu_title", "menu_number"].iter().enumerate() {
-         if let Some(value) = a.get(index + 6) {
-             input[*key] = value.parse::<u64>().map_err(|_|format!("Invalid {key}"))?.into();
-         }
-     }
-     crate::engine_cli::operation("dvd_nav", &input.to_string()).map(|value| value.to_string())
- },
- "--dvd-nav"=>crate::dvd_nav::Navigator::open(Path::new(arg(2)?)).map(|nav|nav.summary().to_string()),
- "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?)),
- "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?)),
- "--queen-recheck-audio"=>crate::planner::recheck_audio(Path::new(arg(2)?)),
- "--queen-render"=>crate::planner::render(Path::new(arg(2)?)),
- "--queen-verify"=>crate::planner::verify(Path::new(arg(2)?),arg(3)?),
- "--queen-collect"=>crate::queue::collect_queen(Path::new(arg(2)?),Path::new(arg(3)?),arg(4)?),
- "--queen-dvd"=>{
- let src=std::path::absolute(arg(2)?).msg()?;
- let mut cfg=Config::load();cfg.dest=std::path::absolute(arg(3)?).msg()?.display().to_string();
- crate::overrides::set_cli_override("queen_dvd_source", if guided_dvd { "--guided-dvd" } else { "--queen-dvd" }, &src.display().to_string());
- cfg.queen=true;if a.iter().any(|s|s=="--cpu"){cfg.hw=false;crate::overrides::set_cli_override("force_software", "--cpu", "true");}cfg.remote=false;cfg.detail=false;cfg.height=if a.iter().any(|x|x=="--4k"){2160}else{1080};if a.iter().any(|s|s=="--no-eject"){cfg.eject=false;}
- cfg.quality.cli(a)?;
- let drive=drives().into_iter().find(|d|d.root==src&&d.kind=="DVD").ok_or("Choose a mounted DVD drive")?;
- let mut j=Job::new(src,Some(drive));
- if a.iter().any(|s|s=="--menu"){j.manual.store(true,std::sync::atomic::Ordering::Relaxed);}
- if a.iter().any(|s|s=="--overwrite"){j.duplicate_resolution=crate::queue::DuplicateResolution::ReplaceExisting;}
- else if a.iter().any(|s|s=="--side-by-side"){j.duplicate_resolution=crate::queue::DuplicateResolution::SaveSideBySide;}
- if let Some(title)=a.get(4).filter(|v|!v.starts_with("--")){j.name=clean(title)}
- let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,false);
- let mut last=None;for x in rx{eprintln!("{} {:.0}% {}",x.phase,x.pct*100.,x.note);last=Some(x)}
- let end=last.ok_or("Missing DVD job")?;if end.phase=="Saved"{Ok(end.saved.display().to_string())}else{Err(end.note)}
- },
- "--drives"=>Ok(drives().iter().map(|d|{let title=if d.key.is_empty(){lookup(&d.label)}else{crate::queue::drive_title(&d.root,&d.label,d)};format!("{} {} {}",d.root.display(),d.kind,title)}).collect::<Vec<_>>().join("\n")),
- "--watch-drives"=>watch_drives(a),
- "--probe"=>{
-     let path=Path::new(arg(2)?);
-     match media::probe(path){
-         Ok(info)=>Ok(format!("{info:?}")),
-         Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|_|e)
-     }
- },
- "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
- "--convert"=>{
-     crate::engine_cli::sync_memory_budget_settings()?;
-     let src=std::path::absolute(arg(2)?).msg()?;
-     let dst=std::path::absolute(arg(3)?).msg()?;
-     const PROFILE_FLAGS: [&str; 27] = [
-         "--profile", "--overrides", "--markers", "--reference", "--start-frame", "--workers",
-         "--codec", "--container", "--rate-control", "--target-kbps", "--max-kbps",
-         "--buffer-size-kbps", "--multipass", "--quantizer", "--keyframe-interval",
-         "--cfr", "--drop-frame", "--sidecars", "--detect-scenes", "--scene-threshold",
-         "--audio-codec", "--audio-bit-depth", "--audio-bitrate-kbps", "--audio-sample-rate",
-         "--audio-offset-ms", "--drift-ppm", "--stems",
-     ];
-     if a[4..].iter().any(|v| PROFILE_FLAGS.contains(&v.as_str())) {
-         let mut request=serde_json::json!({"action":"apply","source":src,"output":dst});
-         let mut cli_overrides = serde_json::Map::new();
-         for pair in a[4..].chunks(2) {
-             let key=pair[0].strip_prefix("--").ok_or("Expected a profile option")?;
-             let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
-             let norm = key.replace('-', "_");
-             match norm.as_str() {
-                 "profile"|"reference"=>{
-                     if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
-                     request[norm]=serde_json::json!(value);
-                 }
-                 "start_frame"|"workers"=>{
-                     if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
-                     let n = value.parse::<u64>().map_err(|_|format!("--{key}: expected whole number"))?;
-                     request[norm]=serde_json::json!(n);
-                 }
-                 "markers"=>{
-                     if request.get("markers").is_some() {return Err("Duplicate --markers".into());}
-                     crate::engine_cli::reject_duplicate_json_keys(value)?;
-                     request["markers"]=serde_json::from_str(value).map_err(|e|format!("--markers: {e}"))?;
-                 }
-                 "overrides"=>{
-                     if request.get("overrides").is_some() {return Err("Duplicate --overrides".into());}
-                     crate::engine_cli::reject_duplicate_json_keys(value)?;
-                     request["overrides"]=serde_json::from_str(value).map_err(|e|format!("--overrides: {e}"))?;
-                 }
-                 "codec"|"container"|"rate_control"|"multipass"|"audio_codec"=>{
-                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
-                     let v = if norm == "multipass" && value.eq_ignore_ascii_case("auto") {
-                         serde_json::Value::Null
-                     } else {
-                         serde_json::json!(value)
-                     };
-                     cli_overrides.insert(norm, v);
-                 }
-                 "target_kbps"|"max_kbps"|"buffer_size_kbps"|"quantizer"|"keyframe_interval"
-                 |"scene_threshold"|"audio_bit_depth"|"audio_bitrate_kbps"|"audio_sample_rate"=>{
-                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
-                     let n = value.parse::<u64>().map_err(|_|format!("--{key}: expected whole number"))?;
-                     cli_overrides.insert(norm, serde_json::json!(n));
-                 }
-                 "audio_offset_ms"|"drift_ppm"=>{
-                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
-                     let n = value.parse::<i64>().map_err(|_|format!("--{key}: expected integer"))?;
-                     cli_overrides.insert(norm, serde_json::json!(n));
-                 }
-                 "drop_frame"=>{
-                     if cli_overrides.contains_key(&norm) {return Err("Duplicate --drop-frame".into());}
-                     let v = match value.to_ascii_lowercase().as_str() {
-                         "auto"|"null" => serde_json::Value::Null,
-                         "true"|"1"|"yes" => serde_json::json!(true),
-                         "false"|"0"|"no" => serde_json::json!(false),
-                         _ => return Err("--drop-frame: expected auto, true, or false".into()),
-                     };
-                     cli_overrides.insert(norm, v);
-                 }
-                 "sidecars"|"detect_scenes"=>{
-                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
-                     let b = match value.to_ascii_lowercase().as_str() {
-                         "true"|"1"|"yes" => true,
-                         "false"|"0"|"no" => false,
-                         _ => return Err(format!("--{key}: expected true or false")),
-                     };
-                     cli_overrides.insert(norm, serde_json::json!(b));
-                 }
-                 "cfr"=>{
-                     if cli_overrides.contains_key("cfr") {return Err("Duplicate --cfr".into());}
-                     let v = if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("null") {
-                         serde_json::Value::Null
-                     } else {
-                         let (n, d) = value.split_once('/').unwrap_or((value, "1"));
-                         let num = n.trim().parse::<u32>().map_err(|_|"--cfr: invalid numerator")?;
-                         let den = d.trim().parse::<u32>().map_err(|_|"--cfr: invalid denominator")?;
-                         serde_json::json!([num, den])
-                     };
-                     cli_overrides.insert("cfr".into(), v);
-                 }
-                 "stems"=>{
-                     if cli_overrides.contains_key("stems") {return Err("Duplicate --stems".into());}
-                     crate::engine_cli::reject_duplicate_json_keys(value)?;
-                     let parsed: serde_json::Value = serde_json::from_str(value).map_err(|e|format!("--stems: {e}"))?;
-                     cli_overrides.insert("stems".into(), parsed);
-                 }
-                 _=>return Err(format!("Unknown profile option --{key}")),
-             }
-         }
-         if !cli_overrides.is_empty() {
-             let map = request
-                 .as_object_mut()
-                 .unwrap()
-                 .entry("overrides")
-                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
-                 .as_object_mut()
-                 .ok_or("--overrides must be a JSON object")?;
-             for (k, v) in cli_overrides {
-                 if map.contains_key(&k) {
-                     return Err(format!("Duplicate profile override {k}"));
-                 }
-                 map.insert(k, v);
-             }
-         }
-         return crate::engine_cli::operation("conversion_profiles",&request.to_string()).map(|v|v.to_string());
-     }
-     let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
-     req.lossless=a.iter().any(|s|s=="--lossless");
-     req.detail=a.iter().any(|s|s=="--detail");
-     req.allow_downscale=a.iter().any(|s|s=="--allow-downscale");
-     if let Some(i)=a.iter().position(|s|s=="--height") {
-         req.height=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --height value")?;
-     }
-     if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
-         req.upscale_mode=Some(arg(i+1)?.to_owned());
-     }
-     if let Some(i)=a.iter().position(|s|s=="--bit-depth") {
-         let bits=arg(i+1)?.parse::<u16>().map_err(|_|"Invalid --bit-depth value (use 16 or 24)")?;
-         if bits != 16 && bits != 24 { return Err("--bit-depth must be 16 or 24".into()); }
-         req.bit_depth=bits;
-     }
-     if let Some(i)=a.iter().position(|s|s=="--audio-bitrate") {
-         req.audio_bitrate_kbps=arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --audio-bitrate value")?;
-     }
-     if let Some(i)=a.iter().position(|s|s=="--audio-track") {
-         let track_1=arg(i+1)?.parse::<usize>().map_err(|_|"Invalid --audio-track value (start at 1)")?;
-         req.audio_track=Some(track_1.checked_sub(1).ok_or("--audio-track starts at 1")?);
-     }
-     if let Some(i)=a.iter().position(|s|s=="--loudness") {
-         let val=arg(i+1)?;
-         if !val.eq_ignore_ascii_case("off") {
-             req.loudness_lufs=Some(val.parse::<f64>().map_err(|_|"Invalid --loudness LUFS value (e.g. -16, -23, or off)")?);
-         }
-     }
-     if let Some(i)=a.iter().position(|s|s=="--audio-restore") {
-         req.audio_restore=crate::file_convert::AudioRestorePreset::parse(arg(i+1)?)?;
-     }
-     req.split_chapters=a.iter().any(|s|s=="--split-chapters");
-     if let Some(i)=a.iter().position(|s|s=="--title") { req.tags.title=arg(i+1)?.to_owned(); }
-     if let Some(i)=a.iter().position(|s|s=="--artist") { req.tags.artist=arg(i+1)?.to_owned(); }
-     if let Some(i)=a.iter().position(|s|s=="--album") { req.tags.album=arg(i+1)?.to_owned(); }
-     if let Some(i)=a.iter().position(|s|s=="--year") { req.tags.year=arg(i+1)?.to_owned(); }
-     req.quality.cli(a)?;
-     if src.is_dir() {
-         let fmt_str = a.iter().position(|s|s=="--format").map(|i| arg(i+1)).transpose()?.unwrap_or("mkv");
-         let fmt = crate::file_convert::TargetFormat::from_ext(fmt_str)?;
-         let report = crate::file_convert::convert_batch(&src, &dst, fmt, &req, |f, msg| {
-             eprintln!("Converting {:.0}%  {msg}", f * 100.0);
-             Ok(())
-         })?;
-         Ok(serde_json::json!({
-             "converted": report.converted,
-             "parallel_files": report.parallel_files,
-             "resource_mode": req.resources.mode.key(),
-             "failed": report.failed,
-             "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-             "errors": report.errors,
-         }).to_string())
-     } else {
-         let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
-             eprintln!("Converting {:.0}%",f*100.0);
-             Ok(())
-         })?;
-         eprintln!("Conversion resources {resources}");
-         Ok(summary)
-     }
- },
- "--import"=>{
- let src=std::path::absolute(arg(2)?).msg()?;let dest=std::path::absolute(arg(3)?).msg()?;
- let mut cfg=Config::load();cfg.dest=dest.display().to_string();cfg.height=match a.get(4).map(String::as_str){Some("2160")=>2160,Some("source")=>0,_=>1080};cfg.eject=false;
- cfg.queen=false;cfg.hw=!a.iter().any(|s|s=="--cpu");cfg.detail=a.iter().any(|s|s=="--detail");cfg.quality.cli(a)?;
- cfg.remote=false;if let Some(i)=a.iter().position(|s|s=="--exchange"){cfg.remote=true;cfg.ai=arg(i+1)?.to_owned()}
- let mut j=Job::new(src,None);if let Some(i)=a.iter().position(|s|s=="--name"){j.name=arg(i+1)?.to_owned()}
- let approve=if let Some(i)=a.iter().position(|s|s=="--title"){j.pick=arg(i+1)?.parse::<usize>().map_err(|_|"Invalid title number")?.checked_sub(1).ok_or("Start from title 1")?;true}else{false};
- let(tx,rx)=mpsc::channel();j.spawn(tx,cfg,approve);
- let mut last=None;for x in rx{last=Some(x)}let r=last.ok_or("The worker was interrupted")?;
- if r.phase=="Saved"{Ok(format!("{}   {}",r.saved.display(),r.note))}else{Err(format!("{}   {}",r.phase,r.note))}
- },
- "--capture-basic"=>{
-     let out_dir = std::path::absolute(arg(2)?).msg()?;
-     let secs = capture_test_duration(a.get(3).map(String::as_str))?;
-     let mut settings = crate::screen_capture::config::EngineSettings::load();
-     let cfg = Config::load();
-     let runtime_reg = crate::engine_cli::runtime_settings()?;
-     crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
-     crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
-     crate::screen_capture::settings::apply_overrides(&mut settings);
-     settings.validate()?;
-     let handle = crate::screen_capture::engine::start_capture(
-         crate::screen_capture::engine::EngineMode::Standard,
-         &settings,
-         &out_dir,
-         "basic",
-     )?;
-     std::thread::sleep(std::time::Duration::from_secs(secs));
-     let summary = handle.stop()?;
-     Ok(format!(
-         "Captured {} (mode=basic, container={}, {} frames, {}ms, backend={})",
-         summary.output.display(),
-         settings.basic.container,
-         summary.frames,
-         summary.duration_ms,
-         summary.backend
-     ))
- },
- "--capture-test"=>{
-     let raw_out = std::path::absolute(arg(2)?).msg()?;
-     let secs = capture_test_duration(a.get(3).map(String::as_str))?;
-     // The proof records with the runtime settings the product really
-     // resolves with: the persisted GUI choices, unified studio.json
-     // selection/region/DPI framing, then the command line and the
-     // environment over them - all uncapped.
-     let mut settings = crate::screen_capture::config::EngineSettings::load();
-     let cfg = Config::load();
-     let runtime_reg = crate::engine_cli::runtime_settings()?;
-     let cap_select = crate::capture_select::load_capture_settings(&runtime_reg)?;
-     crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
-     crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
-     crate::screen_capture::settings::apply_overrides(&mut settings);
-     // Validate output extension against the resolved container before device
-     // discovery so unsupported extensions (e.g. `.wmv`) or container/extension
-     // mismatches are refused cleanly without spoofing.
-     let ext_str = raw_out
-         .extension()
-         .and_then(|e| e.to_str())
-         .unwrap_or("")
-         .to_ascii_lowercase();
-     let explicit_cli_container = crate::overrides::get_cli_override("capture_container").is_some()
-         || std::env::var("DISC_CAPTURE_CONTAINER")
-             .ok()
-             .is_some_and(|v| !v.trim().is_empty());
-     let resolved_container = if explicit_cli_container || settings.basic.container != "mp4" {
-         crate::container_recording::RecordingContainer::parse(&settings.basic.container)
-             .ok_or_else(|| format!("Unsupported container {:?}", settings.basic.container))?
-     } else if !ext_str.is_empty() && ext_str != "mp4" {
-         if let Some(parsed) = crate::container_recording::RecordingContainer::parse(&ext_str) {
-             settings.basic.container = parsed.key().to_owned();
-             parsed
-         } else {
-             crate::container_recording::RecordingContainer::Mp4
-         }
-     } else {
-         crate::container_recording::RecordingContainer::Mp4
-     };
-     if ext_str != resolved_container.extension() {
-         return Err(format!(
-             "Capture output must use the .{} extension",
-             resolved_container.extension()
-         ));
-     }
-     settings.validate()?;
-     let sources = crate::capture::list_sources();
-     let displays = crate::capture_select::list_displays();
-     let src = crate::capture::resolve_source_for_selection(&sources, &cap_select.source, &displays)
-         .ok_or("No capture source")?;
-     let out = raw_out;
-     let video = crate::screen_capture::settings::video_settings(
-         &settings,
-         crate::screen_capture::engine::EngineMode::Standard,
-         0,
-         0,
-         disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
-     );
-     let audio = crate::screen_capture::settings::audio_tracks(
-         &settings,
-         crate::screen_capture::engine::EngineMode::Standard,
-     );
-     let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-     let handle = crate::capture::start_capture_with_container(
-         &src,
-         out,
-         video,
-         audio,
-         cfr,
-         resolved_container,
-         Some(&runtime_reg),
-     )?;
-     std::thread::sleep(std::time::Duration::from_secs(secs));
-     let summary = handle.stop()?;
-     let copy = if runtime_reg.get_bool("capture.clean_copy").unwrap_or(false) {
-         match crate::ad_breaks::capture_copy(&summary.output) {
-             Ok(value) => format!("\nClean copy: {value}"),
-             Err(error) => format!("\nClean copy failed: {error}"),
-         }
-     } else { String::new() };
-     if matches!(
-         resolved_container,
-         crate::container_recording::RecordingContainer::Mp4
-             | crate::container_recording::RecordingContainer::HybridMp4
-             | crate::container_recording::RecordingContainer::QuickTime
-     ) {
-         let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
-         Ok(format!(
-             "Captured {} (container={}, {} frames, {}ms, backend={}, moov={}, mdat={}, tracks={}){copy}",
-             summary.output.display(),
-             resolved_container.key(),
-             summary.frames,
-             summary.duration_ms,
-             summary.backend,
-             probe.has_moov,
-             probe.has_mdat,
-             probe.tracks.len()
-         ))
-     } else {
-         let bytes = fs::metadata(&summary.output).map(|m| m.len()).unwrap_or(0);
-         Ok(format!(
-             "Captured {} (container={}, {} frames, {}ms, bytes={}, backend={}){copy}",
-             summary.output.display(),
-             resolved_container.key(),
-             summary.frames,
-             summary.duration_ms,
-             bytes,
-             summary.backend
-         ))
-     }
- },
- "--capture-e2e-proof"=>{
-     let input=std::path::absolute(arg(2)?).msg()?;
-     let out=std::path::absolute(arg(3)?).msg()?;
-     let mut options=crate::screen_capture::e2e::ProofOptions::default();
-     if let Some(i)=a.iter().position(|s|s=="--capture-e2e-max-frames"){
-         options.max_frames=arg(i+1)?.parse().map_err(|_|"Invalid picture count")?;
-     }
-     if let Some(i)=a.iter().position(|s|s=="--capture-e2e-upscale"){
-         options.upscale_target=Some(arg(i+1)?.parse().map_err(|_|"Invalid upscale target")?);
-     }
-     let receipt=crate::screen_capture::e2e::run_proof(&input,&out,&options)?;
-     Ok(receipt.to_text())
- },
- "--list-displays"=>crate::capture_select::cli_list_displays(a),
- "--list-windows"=>crate::capture_select::cli_list_windows(a),
- "--capture-display"=>crate::capture_select::cli_capture(a),
- "--detect-region"=>crate::capture_select::cli_detect_region(a),
- "--capture-settings"=>crate::capture_select::cli_show_settings(a),
- "--capture-source"=>crate::capture_select::cli_set_setting_args(crate::capture_select::SOURCE_KEY, a),
- "--capture-region"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_KEY, a),
- "--capture-region-mode"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_MODE_KEY, a),
- "--capture-dpi-framing"=>crate::capture_select::cli_set_setting_args(crate::capture_select::DPI_FRAMING_KEY, a),
- "--capture-window-method"=>crate::capture_select::cli_set_setting_args(crate::capture_select::WINDOW_METHOD_KEY, a),
- "--capture-cursor"=>crate::capture_select::cli_set_setting_args(crate::capture_select::CAPTURE_CURSOR_KEY, a),
- "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
- "--upscale"=>{
-     let cfg=Config::load();let ex=&cfg.extra;
-     let input=std::path::absolute(arg(2)?).msg()?;
-     let output=std::path::absolute(arg(3)?).msg()?;
-     let(sw,sh)=crate::upscale_rust::parse_size(arg(4)?)?;
-     let(ow,oh)=crate::upscale_rust::parse_size(arg(5)?)?;
-     let plan=crate::upscale_rust::Plan::validate(sw,sh,ow,oh)?;
-     let mut backend=crate::overrides::resolve_upscale_ai_backend(ex).value;
-     let mut denoise=crate::overrides::resolve_upscale_denoise(ex).value;
-     let mut sharpen=crate::overrides::resolve_upscale_sharpen(ex).value;
-     if let Some(i)=a.iter().position(|s|s=="--grain-mode") {
-         let mode=crate::denoise_grain::Mode::parse(arg(i+1)?)?;
-         crate::overrides::set_cli_override("denoise_grain_mode", "--grain-mode", mode.label());
-     }
-     if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
-         let mode=arg(i+1)?;
-         crate::overrides::set_cli_override("upscale_mode", "--upscale-mode", mode);
-     }
-     if let Some(i)=a.iter().position(|s|s=="--backend"){backend=arg(i+1)?.to_owned()}
-     for s in a.iter(){match s.as_str(){"--denoise"=>denoise=true,"--no-denoise"=>denoise=false,"--sharpen"=>sharpen=true,"--no-sharpen"=>sharpen=false,_=>{}}}
-     let weights=if let Some(i)=a.iter().position(|s|s=="--weights") {
-         explicit_weights(arg(i+1)?)?
-     } else {
-         std::path::PathBuf::from(crate::overrides::resolve_node_weights(ex).value)
-     };
-     crate::upscale_rust::run_file(&input,&output,plan,&backend,Some(&weights),denoise,sharpen)
- },
- "--pipeline"=>{
-     use crate::unified_pipeline as pipeline;
-     let source=std::path::absolute(arg(2)?).msg()?;
-     let output=std::path::absolute(arg(3)?).msg()?;
-     let wanted=a.get(4).map(String::as_str).filter(|v|!v.starts_with("--")).unwrap_or("living-room-1080p");
-     let profile=crate::delivery_profiles::PlaybackProfile::from_id(wanted).ok_or("Unknown delivery profile")?;
-     let mut request=pipeline::Request::new(&source,&output,profile);
-     let steps=crate::planner::pipeline_steps(a.iter().position(|s|s=="--steps").map(|i|arg(i+1)).transpose()?)?;
-     let _edited = if steps.as_array().is_some_and(|s| !s.is_empty()) {
-         let intermediate = pipeline::Intermediate::new(&output)?;
-         request.source = intermediate.path("mp4");
-         pipeline::studio(&source, &request.source, &steps)?;
-         if crate::media_pipeline::mp4::read_tracks(&request.source)?.iter().any(|t| t.handler == *b"soun") {
-             request.soundtrack = pipeline::SoundtrackSource::FromSource;
-         }
-         Some(intermediate)
-     } else { None };
-     request.hardware=!a.iter().any(|s|s=="--cpu");
-     let studio = crate::engine_cli::runtime_settings()?;
-     crate::engine_cli::sync_memory_budget_settings()?;
-     crate::engine_cli::sync_hardware_decode_settings()?;
-     request.denoise = crate::engine_cli::picture_option(&studio, a, "denoise")?;
-     request.sharpen = crate::engine_cli::picture_option(&studio, a, "sharpen")?;
-     let has_perf = a.iter().any(|s| s == "--performance");
-     let has_std = a.iter().any(|s| s == "--standard");
-     if has_perf && has_std {
-         return Err("Conflicting memory budget flags: --performance and --standard".into());
-     }
-     request.resources = if has_perf {
-         if let Some((flag, mode)) = crate::overrides::get_cli_override("memory_budget_mode") {
-             if mode != "performance" {
-                 return Err(format!("Conflicting memory budget flags: --performance and {flag}"));
-             }
-         }
-         crate::memory_budget::ResourceMode::Performance
-     } else if has_std {
-         if let Some((flag, mode)) = crate::overrides::get_cli_override("memory_budget_mode") {
-             if mode != "standard" {
-                 return Err(format!("Conflicting memory budget flags: --standard and {flag}"));
-             }
-         }
-         crate::memory_budget::ResourceMode::Standard
-     } else {
-         crate::memory_budget::shared_config().mode
-     };
-     request.quality=if a.iter().any(|s|s=="--maximum"){crate::hw_encoder_tuning::RateStep::Maximum}else if a.iter().any(|s|s=="--high"){crate::hw_encoder_tuning::RateStep::High}else{crate::hw_encoder_tuning::RateStep::Standard};
-     if let Some(i)=a.iter().position(|s|s=="--loudness"){request.loudness=arg(i+1)?.parse().map_err(|_|"Invalid loudness")?;request.audio_adjustment_explicit=true;}
-     if let Some(i)=a.iter().position(|s|s=="--soundtrack"){
-         let value=arg(i+1)?;
-         request.soundtrack=if value.eq_ignore_ascii_case("source"){pipeline::SoundtrackSource::FromSource}else{pipeline::SoundtrackSource::Wave(std::path::absolute(value).msg()?)};
-     }
-     if let Some(i)=a.iter().position(|s|s=="--backend"){request.picture=pipeline::PictureRoute::Backend(arg(i+1)?.to_owned());}
-     if let Some(i)=a.iter().position(|s|s=="--weights"){request.picture=pipeline::PictureRoute::Weights(explicit_weights(arg(i+1)?)?);}
-     let outcome=pipeline::run(&request,&mut |p:&pipeline::Progress|eprintln!("{} {}/{} {}",p.stage.label(),p.done,p.total,p.note));
-     disc_library::job_notifications::conversion(&source,&outcome);
-     let report=outcome?;
-     Ok(serde_json::json!({
-         "output":output.display().to_string(),
-         "profile":report.plan.profile.id(),
-         "width":report.plan.width,
-         "height":report.plan.height,
-         "pictures":report.pictures,
-         "video_bytes":report.video_bytes,
-         "audio_bytes":report.audio_bytes,
-         "encoded_audio_preserved":report.encoded_audio_preserved,
-         "route":format!("{:?}",report.route),
-         "picture_route":request.picture.label(),
-         "container_tracks":report.container.tracks.len(),
-         "engine":report.engine,
-         "encoder":report.encoder,
-         "loudness":report.mastering.as_ref().and_then(|m|m.after.integrated),
-         "gain_db":report.mastering.as_ref().map(|m|m.gain),
-         "resident_system":report.resident_system,
-         "headroom_system":report.headroom_system,
-         "ceiling_system":report.ceiling_system,
-         "metadata_clean":report.metadata_clean,
-         "quality":report.quality.as_ref().map(|guard|serde_json::json!({
-             "target":{"psnr_db":guard.target.psnr_db,"ssim":guard.target.ssim,
-                       "banding":guard.target.banding,"distortion":guard.target.distortion},
-             "psnr_db":guard.measurement.psnr_db,
-             "ssim":guard.measurement.ssim,
-             "banding":guard.measurement.banding,
-             "distortion":guard.measurement.distortion,
-             "meets":guard.meets,
-             "shortfalls":guard.shortfalls,
-         })),
-         "recipe_history":report.history.as_ref().map(|history|serde_json::json!({
-             "warm_start_height":history.warm_start.height,
-             "warm_start_bitrate_kbps":history.warm_start.bitrate_kbps,
-             "warm_start_denoise":history.warm_start.denoise,
-             "warm_start_sharpen":history.warm_start.sharpen,
-             "basis":format!("{:?}",history.basis),
-             "recorded":history.recorded,
-         })),
-     }).to_string())
- },
+    "--resume-chapters"=>crate::queue::resume_chapters(arg(2)?),
+    "--set-title" | "--check-sync" | "--resync-audio" | "--auto-resync-audio" => cli_resync_commands(a),
+    "--resume-queen"=>crate::queue::resume_queen(arg(2)?,arg(3)?),
+    "--dvd-selection"=>crate::playback::preferred(Path::new(arg(2)?),arg(3)?.parse().map_err(|_|"Invalid title")?,arg(4)?.parse().map_err(|_|"Invalid track")?).map(|v|v.to_string()),
+    "--check-dvd-read"=>crate::playback::check_reader(Path::new(arg(2)?)).map(|_|"DVD reader confirmed end of title".into()),
+    "--dvd-play"=>crate::playback::capture(Path::new(arg(2)?),Path::new(arg(3)?),Path::new(a.get(4).map(String::as_str).unwrap_or(""))),
+    "--dvd-nav" if arg(2)? == "--subpicture" => crate::dvd_nav::operation(&serde_json::json!({
+        "action":"subpicture_png", "packet":arg(3)?, "palette":arg(4)?, "output":arg(5)?
+    })).map(|result| result["path"].as_str().unwrap_or_default().to_owned()),
+    "--dvd-nav" if arg(2)? == "--menu" => {
+        let mut input = serde_json::json!({"action":"menu_picture","source":arg(3)?,"output":arg(4)?});
+        if let Some(state) = a.get(5) { input["state"] = state.as_str().into(); }
+        for (index, key) in ["button", "millis", "menu_title", "menu_number"].iter().enumerate() {
+            if let Some(value) = a.get(index + 6) {
+                input[*key] = value.parse::<u64>().map_err(|_|format!("Invalid {key}"))?.into();
+            }
+        }
+        crate::engine_cli::operation("dvd_nav", &input.to_string()).map(|value| value.to_string())
+    },
+    "--dvd-nav"=>crate::dvd_nav::Navigator::open(Path::new(arg(2)?)).map(|nav|nav.summary().to_string()),
+    "--queen-plan"=>crate::planner::plan(Path::new(arg(2)?)),
+    "--queen-recover-timing"=>crate::planner::recover_timing(Path::new(arg(2)?)),
+    "--queen-recheck-audio"=>crate::planner::recheck_audio(Path::new(arg(2)?)),
+    "--queen-render"=>crate::planner::render(Path::new(arg(2)?)),
+    "--queen-verify"=>crate::planner::verify(Path::new(arg(2)?),arg(3)?),
+    "--queen-collect"=>crate::queue::collect_queen(Path::new(arg(2)?),Path::new(arg(3)?),arg(4)?),
+    "--queen-dvd"=>cli_queen_dvd(a, guided_dvd),
+    "--drives"=>Ok(drives().iter().map(|d|{let title=if d.key.is_empty(){lookup(&d.label)}else{crate::queue::drive_title(&d.root,&d.label,d)};format!("{} {} {}",d.root.display(),d.kind,title)}).collect::<Vec<_>>().join("\n")),
+    "--watch-drives"=>watch_drives(a),
+    "--probe"=>{
+        let path=Path::new(arg(2)?);
+        match media::probe(path){
+            Ok(info)=>Ok(format!("{info:?}")),
+            Err(e)=>crate::queue::source_metadata(path).map(|v|v.to_string()).map_err(|_|e)
+        }
+    },
+    "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
+    "--convert"=>cli_convert(a),
+    "--import"=>cli_import(a),
+    "--capture-basic"=>cli_capture_basic(a),
+    "--capture-test"=>cli_capture_test(a),
+    "--capture-e2e-proof"=>{
+        let input=std::path::absolute(arg(2)?).msg()?;
+        let out=std::path::absolute(arg(3)?).msg()?;
+        let mut options=crate::screen_capture::e2e::ProofOptions::default();
+        if let Some(i)=a.iter().position(|s|s=="--capture-e2e-max-frames"){
+            options.max_frames=arg(i+1)?.parse().map_err(|_|"Invalid picture count")?;
+        }
+        if let Some(i)=a.iter().position(|s|s=="--capture-e2e-upscale"){
+            options.upscale_target=Some(arg(i+1)?.parse().map_err(|_|"Invalid upscale target")?);
+        }
+        let receipt=crate::screen_capture::e2e::run_proof(&input,&out,&options)?;
+        Ok(receipt.to_text())
+    },
+    "--list-displays"=>crate::capture_select::cli_list_displays(a),
+    "--list-windows"=>crate::capture_select::cli_list_windows(a),
+    "--capture-display"=>crate::capture_select::cli_capture(a),
+    "--detect-region"=>crate::capture_select::cli_detect_region(a),
+    "--capture-settings"=>crate::capture_select::cli_show_settings(a),
+    "--capture-source"=>crate::capture_select::cli_set_setting_args(crate::capture_select::SOURCE_KEY, a),
+    "--capture-region"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_KEY, a),
+    "--capture-region-mode"=>crate::capture_select::cli_set_setting_args(crate::capture_select::REGION_MODE_KEY, a),
+    "--capture-dpi-framing"=>crate::capture_select::cli_set_setting_args(crate::capture_select::DPI_FRAMING_KEY, a),
+    "--capture-window-method"=>crate::capture_select::cli_set_setting_args(crate::capture_select::WINDOW_METHOD_KEY, a),
+    "--capture-cursor"=>crate::capture_select::cli_set_setting_args(crate::capture_select::CAPTURE_CURSOR_KEY, a),
+    "--export"=>{let p=Path::new(arg(2)?);let mut f=fs::File::create_new(p).msg()?;std::io::Write::write_all(&mut f,Config::load().data().as_bytes()).msg()?;Ok("Exported".into())},
+    "--upscale"=>cli_upscale(a),
+    "--pipeline"=>cli_pipeline(a),
  "--verify-delivery"=>crate::engine_cli::verify_delivery(&a[2..]),
  "--deliver-network"=>crate::engine_cli::deliver_network(&a[2..]),
  "--verify-network-target"=>crate::engine_cli::verify_network_target(&a[2..]),
