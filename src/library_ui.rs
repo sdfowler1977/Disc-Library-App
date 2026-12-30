@@ -3802,13 +3802,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 444,
+                span - 476,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
-            self.btn(c, right - 428, t + 17, 132, 34, "lib:versions", "Media versions", 0);
+            self.btn(c, right - 460, t + 17, 164, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
@@ -4258,13 +4258,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 120,
+                span - 286,
                 cat_decl.root_title("Media catalog & duplicates"),
                 24,
                 true,
                 WHITE,
             );
-            self.btn(c, right - 238, t + 17, 132, 34, "lib:versions", "Media versions", 0);
+            self.btn(c, right - 270, t + 17, 164, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:catalog-back", "Back", 0);
             let undo_ready = self
                 .lib
@@ -5293,6 +5293,7 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     let mut c = Canvas::new(1200, 750);
     a.draw(&mut c);
     for expected in [
+        "lib:versions",
         "lib:watch",
         "lib:library-back",
         "lib:library-refresh",

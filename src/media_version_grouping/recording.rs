@@ -99,14 +99,20 @@ fn audio_file(
 ) -> R<Value> {
     use stream::InputFormat::*;
     let bytes = preview::reserve_file_within_budget(path, 0)?;
-    let tags = tags::read_input_tags(format, &bytes);
-    if let Some(title) = tags.title.filter(|s| !s.trim().is_empty()) {
+    let (title, artist, year) = if format == Wav {
+        let tags = crate::media_metadata::wave_tags(&bytes)?;
+        (tags.title, tags.artist, tags.year)
+    } else {
+        let tags = tags::read_input_tags(format, &bytes);
+        (tags.title, tags.artist, tags.year)
+    };
+    if let Some(title) = title.filter(|s| !s.trim().is_empty()) {
         sig.title = title;
     }
-    if let Some(artist) = tags.artist {
+    if let Some(artist) = artist {
         sig.artist = artist;
     }
-    sig.year = tags.year.map(u32::from).or(sig.year);
+    sig.year = year.map(u32::from).or(sig.year);
     let track = stream::decode_input(format, &bytes, path)?;
     let codec = match format {
         Wav | Aiff if track.float => "float PCM",

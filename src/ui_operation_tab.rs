@@ -17241,6 +17241,13 @@ impl App {
         } else {
             w
         };
+        // Keep the selected directory visible at the end of a long library path.
+        let value = if self.operation.kind == "media_version_grouping" && key == "root" && !active {
+            let reversed: String = value.chars().rev().collect();
+            crate::ui_font::fit_text(&reversed, entry_width - 8, 13, true).chars().rev().collect()
+        } else {
+            value
+        };
         self.btn(
             c,
             x,
@@ -17635,7 +17642,9 @@ impl App {
                             self.operation.job_page = 0;
                             self.operation.action = "scan";
                             self.operation.fields.insert("root".into(), v["root"].as_str().unwrap_or_default().into());
-                            format!("{} files    ·    {} groups", v["total"], v["group_count"])
+                            let files = if v["total"] == 1 { "file" } else { "files" };
+                            let groups = if v["group_count"] == 1 { "group" } else { "groups" };
+                            format!("{} {files}    ·    {} {groups}", v["total"], v["group_count"])
                         } else if self.operation.kind == "watch_state" {
                             watch_summary(&v)
                         } else if self.operation.kind == "dvd_remote" {

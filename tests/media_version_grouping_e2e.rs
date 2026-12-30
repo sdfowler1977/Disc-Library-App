@@ -84,6 +84,8 @@ fn audio_scan_manual_groups_preferences_and_non_destructive_rescan() {
     assert_eq!(report["total"], 3, "{report}");
     assert_eq!(report["group_count"], 1, "{report}");
     assert_eq!(report["singles"][0]["path"], json!(paths[2]));
+    assert_eq!(report["singles"][0]["title"], "Sweep");
+    assert_eq!(report["singles"][0]["artist"], "Ensemble");
     let group = &report["groups"][0];
     assert_eq!(group["origin"], "automatic");
     assert_eq!(group["best"], json!(paths[1]));
@@ -302,6 +304,38 @@ fn tagless_compressed_audio_recursion_and_worker_settings() {
     let nested = lib.action("scan", json!({"recursive":true}));
     assert_eq!(nested["workers_used"], 1);
     assert_eq!(nested["groups"], all["groups"]);
+}
+
+#[test]
+fn explicit_workers_can_exceed_the_cpu_count_and_yolo_uses_all_cores() {
+    use disc_library::audio_track_splitter::{audio_codecs::PcmTrack, stream};
+    let lib = Library::new("workers");
+    let cores = std::thread::available_parallelism().unwrap().get();
+    let requested = cores + 1;
+    let track = PcmTrack::new(8000, 1, [0.25, 0.5, -0.25, -0.5].repeat(256));
+    let wav = stream::write_wav(&track).unwrap();
+    for i in 0..requested {
+        fs::write(lib.root.join(format!("Recording {i}.wav")), &wav).unwrap();
+    }
+    let ordinary = lib.action("scan", json!({"workers":requested,"samples":1}));
+    assert_eq!(ordinary["total"], requested);
+    assert_eq!(ordinary["workers_used"], requested);
+    let out = lib
+        .command()
+        .args(["--settings-set", "memory_budget.mode=yolo"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let automatic = lib.action("scan", json!({"samples":1}));
+    assert_eq!(automatic["workers_used"], cores);
+    assert_eq!(ordinary["groups"], automatic["groups"]);
+    let explicit = lib.action("scan", json!({"workers":requested,"samples":1}));
+    assert_eq!(explicit["workers_used"], requested);
+    assert_eq!(explicit["groups"], automatic["groups"]);
 }
 
 #[test]

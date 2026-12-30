@@ -44,7 +44,8 @@ fn version_rows(
 }
 
 fn version_quality(row: &OperationValue) -> String {
-    let mut parts = vec![row["container"].as_str().unwrap_or_default().to_uppercase()];
+    let container = row["container"].as_str().unwrap_or_default();
+    let mut parts = vec![container.to_uppercase()];
     let video = &row["video"];
     if video.is_object() {
         parts.push(format!(
@@ -56,12 +57,25 @@ fn version_quality(row: &OperationValue) -> String {
         ));
     }
     if let Some(track) = row["audio_tracks"].get(0) {
-        parts.push(format!(
-            "{}  {} Hz  {} ch",
-            track["codec"].as_str().unwrap_or_default(),
-            track["sample_rate"],
-            track["channels"]
-        ));
+        let mut sound = vec![];
+        if let Some(codec) = track["codec"]
+            .as_str()
+            .filter(|s| !s.eq_ignore_ascii_case(container))
+        {
+            sound.push(codec.to_uppercase());
+        }
+        for (key, suffix) in [
+            ("sample_rate", " Hz"),
+            ("bit_depth", "-bit"),
+            ("channels", " ch"),
+        ] {
+            if let Some(value) = track[key].as_u64().filter(|&v| v > 0) {
+                sound.push(format!("{value}{suffix}"));
+            }
+        }
+        if !sound.is_empty() {
+            parts.push(sound.join("  "));
+        }
     }
     parts.push(format!(
         "{} kb/s",
@@ -75,6 +89,21 @@ fn version_quality(row: &OperationValue) -> String {
 
 fn version_details(row: &OperationValue, group: Option<&OperationValue>) -> Vec<String> {
     let mut lines = vec![];
+    let mut identity = ["title", "artist"]
+        .into_iter()
+        .filter_map(|field| {
+            row[field]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    if let Some(year) = row["year"].as_u64() {
+        identity.push(year.to_string());
+    }
+    if !identity.is_empty() {
+        push_wrapped(&mut lines, identity.join("   ·   "));
+    }
     push_wrapped(
         &mut lines,
         row["path"].as_str().unwrap_or_default().to_string(),
@@ -90,7 +119,12 @@ fn version_details(row: &OperationValue, group: Option<&OperationValue>) -> Vec<
             .into_iter()
             .flatten()
             .filter_map(OperationValue::as_str)
-            .map(|s| s.replace('_', " "))
+            .map(|s| match s {
+                "duration_ms" => "duration".to_owned(),
+                "bitrate_bps" => "bitrate".to_owned(),
+                "bytes" => "file size".to_owned(),
+                _ => s.replace('_', " "),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         if !fields.is_empty() {
@@ -279,12 +313,12 @@ impl App {
                 if key == action { 2 } else { 0 },
             );
         }
-        self.operation_field(c, x, 261, w - 304, "root", "Library folder");
+        self.operation_field(c, x, 261, w - 360, "root", "Library folder");
         self.btn(
             c,
-            x + w - 292,
+            x + w - 348,
             283,
-            128,
+            154,
             35,
             if running { "" } else { "op:versions:options" },
             if options {
@@ -305,9 +339,9 @@ impl App {
         };
         self.btn(
             c,
-            x + w - 155,
+            x + w - 184,
             283,
-            155,
+            184,
             35,
             if running {
                 "op:versions:cancel"
@@ -403,11 +437,11 @@ impl App {
                 lines = version_details(row, group);
                 video = row["video"].is_object();
             }
-            self.btn(c, x, 335, 104, 32, "op:versions:back", "Back to files", 0);
+            self.btn(c, x, 335, 152, 32, "op:versions:back", "Back to files", 0);
             if video {
                 self.btn(
                     c,
-                    x + 116,
+                    x + 164,
                     335,
                     124,
                     32,
@@ -482,13 +516,21 @@ impl App {
             })
             .collect();
         let summary = format!("{}   ·   {selected} selected", self.operation.result);
-        c.txt(x, 339, w - 495, &summary, 14, true, CYAN);
+        c.txt(
+            x,
+            339,
+            w - if count > 0 { 550 } else { 408 },
+            &summary,
+            14,
+            true,
+            CYAN,
+        );
         if count > 0 {
             self.btn(
                 c,
-                x + w - 488,
+                x + w - 540,
                 330,
-                106,
+                132,
                 32,
                 "op:versions:warnings",
                 &format!("{count} skipped"),
@@ -497,12 +539,12 @@ impl App {
         }
         self.btn(
             c,
-            x + w - 376,
+            x + w - 400,
             330,
-            110,
+            132,
             32,
             "op:versions:only",
-            if only { "Groups only" } else { "All files" },
+            "Groups only",
             if only { 2 } else { 0 },
         );
         self.btn(c, x + w - 260, 330, 80, 32, "op:versions:clear", "Clear", 0);
@@ -533,25 +575,25 @@ impl App {
                 c,
                 x + 10 + inset,
                 y + 12,
-                75,
+                100,
                 36,
                 &format!("op:versions:select:{index}"),
                 if on { "Selected" } else { "Select" },
                 if on { 2 } else { 0 },
             );
             c.txt(
-                x + 98 + inset,
+                x + 123 + inset,
                 y + 8,
-                w - 338 - inset,
+                w - 385 - inset,
                 &title,
                 15,
                 true,
                 WHITE,
             );
             c.txt(
-                x + 98 + inset,
+                x + 123 + inset,
                 y + 32,
-                w - 338 - inset,
+                w - 385 - inset,
                 &quality,
                 13,
                 false,
@@ -568,9 +610,9 @@ impl App {
                 };
                 self.btn(
                     c,
-                    x + w - 222,
+                    x + w - 244,
                     y + 12,
-                    118,
+                    140,
                     36,
                     &format!("op:versions:expand:{index}"),
                     &label,
@@ -652,6 +694,14 @@ mod media_version_grouping_gui {
         }
     }
 
+    fn caption_fits(app: &App, action: &str, label: &str) {
+        let hit = app.hits.iter().find(|hit| hit.action == action).unwrap();
+        assert!(
+            crate::ui_font::measure_width(label, 13, true) <= hit.w - 8,
+            "{label}"
+        );
+    }
+
     #[test]
     fn library_versions_selection_quality_and_rescan() {
         let _lock = crate::overrides::test_env_lock();
@@ -711,6 +761,10 @@ mod media_version_grouping_gui {
         assert_eq!(report["workers_used"], 2);
         assert_eq!(report["settings"]["samples"], 7);
         assert_eq!(report["settings"]["recursive"], true);
+        assert!(app.operation.result.ends_with("1 group"));
+        assert!(version_quality(&report["groups"][0]["members"][0]).contains("24-bit"));
+        caption_fits(&app, "op:versions:options", "Scan settings");
+        caption_fits(&app, "op:versions:only", "Groups only");
         assert_eq!(
             report["groups"][0]["preferred"],
             serde_json::json!(paths[1])
@@ -728,6 +782,7 @@ mod media_version_grouping_gui {
         app.action("op:action:prefer").unwrap();
         app.draw(&mut canvas);
         capture(&mut canvas, "version-browser.png");
+        caption_fits(&app, "op:versions:select:1", "Selected");
         assert!(app
             .hits
             .iter()
@@ -741,6 +796,7 @@ mod media_version_grouping_gui {
         app.action("op:versions:detail:1").unwrap();
         app.draw(&mut canvas);
         capture(&mut canvas, "version-details.png");
+        caption_fits(&app, "op:versions:back", "Back to files");
         app.action("op:versions:back").unwrap();
         app.action("op:versions:select:0").unwrap();
         app.action("op:action:ungroup").unwrap();
@@ -787,5 +843,41 @@ mod media_version_grouping_gui {
             app.operation.last_response.as_ref().unwrap()["groups"][0]["origin"],
             "manual"
         );
+        app.action("op:versions:select:0").unwrap();
+        app.action("op:action:restore").unwrap();
+        app.action("op:execute").unwrap();
+        wait(&mut app, &mut canvas);
+        for i in 0..6 {
+            fs::copy(&paths[0], root.join(format!("Recording {i}.wav"))).unwrap();
+        }
+        app.action("op:execute").unwrap();
+        wait(&mut app, &mut canvas);
+        app.action("op:versions:only").unwrap();
+        app.action("op:versions:expand:0").unwrap();
+        app.action("op:versions:select:0").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        let next = app
+            .hits
+            .iter()
+            .find(|hit| hit.action.starts_with("op:versions:select:"))
+            .unwrap()
+            .action
+            .clone();
+        assert_ne!(next, "op:versions:select:0");
+        app.action(&next).unwrap();
+        assert_eq!(app.operation.versions.selected.len(), 2);
+        app.action("op:action:group").unwrap();
+        app.action("op:execute").unwrap();
+        wait(&mut app, &mut canvas);
+        let groups = app.operation.last_response.as_ref().unwrap()["groups"]
+            .as_array()
+            .unwrap();
+        assert!(groups
+            .iter()
+            .any(|group| group["origin"] == "manual"
+                && group["members"].as_array().unwrap().len() == 2));
     }
 }

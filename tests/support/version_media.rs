@@ -39,7 +39,16 @@ pub fn audio(root: &Path) -> [PathBuf; 3] {
             )
             .unwrap()
         } else {
-            stream::write_wav(&track).unwrap()
+            // Both WAV files carry the same tags as the FLAC. One is a
+            // different recording and must remain separate despite the tags.
+            let mut wav = stream::write_wav(&track).unwrap();
+            let info = b"INFOINAM\x06\0\0\0Sweep\0IART\x09\0\0\0Ensemble\0\0";
+            wav.extend_from_slice(b"LIST");
+            wav.extend_from_slice(&(info.len() as u32).to_le_bytes());
+            wav.extend_from_slice(info);
+            let length = (wav.len() - 8) as u32;
+            wav[4..8].copy_from_slice(&length.to_le_bytes());
+            wav
         };
         let decoded =
             stream::decode_input(stream::detect_format(&bytes).unwrap(), &bytes, path).unwrap();
