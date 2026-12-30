@@ -620,3 +620,59 @@ fn cursor_follow_capture_preserves_straight_alpha_and_discards_a_late_frame_erro
         .flatten()
         .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-")));
 }
+
+#[test]
+fn cursor_follow_capture_docs_and_operations_widget_are_neutral_and_consistent() {
+    use sha2::{Digest, Sha256};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let docs = fs::read_to_string(root.join("docs/pointer-capture.md"))
+        .expect("read docs/pointer-capture.md");
+    let lower = docs.to_ascii_lowercase();
+    for forbidden in ["http://", "https://", "www.", "://"] {
+        assert!(
+            !lower.contains(forbidden),
+            "docs/pointer-capture.md must not include external vendor or web links ({forbidden:?})"
+        );
+    }
+    for required in [
+        "# Cursor follow capture",
+        "## Recording a desktop",
+        "## Pointer appearance",
+        "## Replay",
+        "## Output and settings",
+        "## Framing and overlay model",
+        "smoothing_ms",
+        "workers",
+    ] {
+        assert!(
+            docs.contains(required),
+            "docs/pointer-capture.md is missing expected section or field {required:?}"
+        );
+    }
+
+    let raw_widget = fs::read_to_string(root.join("design/widgets/widget.disc-library.operations.dzv3"))
+        .expect("read operations widget declaration");
+    let mut doc: Value = serde_json::from_str(&raw_widget).expect("parse operations widget JSON");
+    let controls = doc["controls"].as_object().expect("controls object");
+    assert!(controls.contains_key(OP), "operations widget lost {OP}");
+    assert!(controls.contains_key("kaleidoscope"), "operations widget lost kaleidoscope");
+    let actions = controls[OP]["actions"].as_array().expect("actions array");
+    for action in ["record", "replay", "displays"] {
+        assert!(
+            actions.iter().any(|entry| entry.as_str() == Some(action)),
+            "operations widget missing action {action}"
+        );
+    }
+    let declared = doc
+        .as_object_mut()
+        .unwrap()
+        .remove("content_digest")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .expect("content_digest string");
+    let computed = format!(
+        "sha256:{:x}",
+        Sha256::digest(serde_json::to_string(&doc).unwrap().as_bytes())
+    );
+    assert_eq!(declared, computed, "operations widget content_digest mismatch");
+}
