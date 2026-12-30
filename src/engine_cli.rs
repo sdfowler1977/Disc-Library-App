@@ -1830,9 +1830,283 @@ fn render_delay_result(
     );
     Ok(Value::Object(out))
 }
+
+/// Scroll a studio source's picture over time, in any direction.
+///
+/// The scroll is kept in the settings registry, so it is there again after a
+/// restart, and it is applied to the capture running in this process, so a
+/// change reaches the compositor while that capture runs.
+fn source_scroll_operation(x: &Value) -> R<Value> {
+    use crate::settings_registry::SettingValue;
+    use disc_library::source_scroll_filter::{self, ScrollAction, ScrollRequest, ScrollSpec};
+
+    let action = match x.get("action") {
+        None | Some(Value::Null) => ScrollAction::Status,
+        Some(Value::String(text)) => ScrollAction::parse(text)?,
+        Some(_) => return Err("The source scroll action must be text".into()),
+    };
+    let request = ScrollRequest::from_value(x)?;
+    let mut settings = runtime_settings()?;
+    let default = crate::settings_registry::source_scroll_spec(&settings)?;
+    let mut sources = crate::settings_registry::source_scroll_sources(&settings)?;
+    let live = source_scroll_filter::active_control();
+
+    // The whole scroll state goes into the settings registry in one breath,
+    // so a restart reads back exactly what the operation last wrote.
+    let persist = |settings: &mut crate::settings_registry::SettingsRegistry,
+                   default: &ScrollSpec,
+                   sources: &std::collections::BTreeMap<String, ScrollSpec>|
+     -> R<()> {
+        let bounds_text = if default.bounds.x.is_none() && default.bounds.y.is_none() {
+            String::new()
+        } else {
+            default.bounds.to_json().to_string()
+        };
+        settings
+            .set_user(
+                "source_scroll.sources",
+                SettingValue::Text(source_scroll_filter::sources_to_json(sources).to_string()),
+            )
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.enabled", SettingValue::Bool(default.enabled))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.speed_x", SettingValue::Float(default.speed_x))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.speed_y", SettingValue::Float(default.speed_y))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user(
+                "source_scroll.edge_mode",
+                SettingValue::Text(default.edge_mode.as_str().into()),
+            )
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.paused", SettingValue::Bool(default.paused))
+            .map_err(|e| e.to_string())?;
+        settings
+            .set_user("source_scroll.bounds", SettingValue::Text(bounds_text))
+            .map_err(|e| e.to_string())?;
+        save_studio_settings(settings)
+    };
+
+    match action {
+        ScrollAction::Set => {
+            let base = request
+                .source
+                .as_deref()
+                .and_then(|id| sources.get(id).copied())
+                .unwrap_or(default);
+            let mut spec = request.spec(base)?;
+            // Setting a scroll turns it on unless the request says otherwise.
+            spec.enabled = request.enabled.unwrap_or(true);
+            match request.source.clone() {
+                Some(source) => {
+                    sources.insert(source.clone(), spec);
+                    persist(&mut settings, &default, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(Some(&source), spec);
+                    source_scroll_result(
+                        action,
+                        Some(&source),
+                        Some(&spec),
+                        &default,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+                None => {
+                    persist(&mut settings, &spec, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(None, spec);
+                    source_scroll_result(
+                        action,
+                        None,
+                        Some(&spec),
+                        &spec,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+            }
+        }
+        ScrollAction::Clear => match request.source.clone() {
+            Some(source) => {
+                let removed = sources.remove(&source).is_some();
+                persist(&mut settings, &default, &sources)?;
+                source_scroll_filter::clear_in_active(Some(&source));
+                source_scroll_result(
+                    action,
+                    Some(&source),
+                    None,
+                    &default,
+                    &sources,
+                    live.is_some(),
+                )
+                .map(|mut result| {
+                    if let Some(map) = result.as_object_mut() {
+                        map.insert("removed".into(), json!(removed));
+                    }
+                    result
+                })
+            }
+            None => {
+                // Clearing without a source clears the default scroll and
+                // every source's own scroll with it.
+                let cleared = ScrollSpec::default();
+                let sources = std::collections::BTreeMap::new();
+                persist(&mut settings, &cleared, &sources)?;
+                source_scroll_filter::clear_in_active(None);
+                source_scroll_result(
+                    action,
+                    None,
+                    Some(&cleared),
+                    &cleared,
+                    &sources,
+                    live.is_some(),
+                )
+            }
+        },
+        ScrollAction::Pause | ScrollAction::Resume => {
+            let paused = action == ScrollAction::Pause;
+            let base = request
+                .source
+                .as_deref()
+                .and_then(|id| sources.get(id).copied())
+                .unwrap_or(default);
+            let mut spec = base;
+            spec.paused = paused;
+            spec.validate()?;
+            match request.source.clone() {
+                Some(source) => {
+                    sources.insert(source.clone(), spec);
+                    persist(&mut settings, &default, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(Some(&source), spec);
+                    source_scroll_result(
+                        action,
+                        Some(&source),
+                        Some(&spec),
+                        &default,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+                None => {
+                    persist(&mut settings, &spec, &sources)?;
+                    let applied = source_scroll_filter::apply_to_active(None, spec);
+                    source_scroll_result(
+                        action,
+                        None,
+                        Some(&spec),
+                        &spec,
+                        &sources,
+                        live.is_some(),
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("applied".into(), json!(applied));
+                        }
+                        result
+                    })
+                }
+            }
+        }
+        ScrollAction::Reset => {
+            // A reset takes the picture back to its start; the scroll it
+            // carries is kept, so nothing is written to the registry.
+            let applied = match request.source.as_deref() {
+                Some(source) => source_scroll_filter::reset_in_active_source(source),
+                None => source_scroll_filter::reset_in_active(),
+            };
+            source_scroll_result(
+                action,
+                request.source.as_deref(),
+                None,
+                &default,
+                &sources,
+                live.is_some(),
+            )
+            .map(|mut result| {
+                if let Some(map) = result.as_object_mut() {
+                    map.insert("applied".into(), json!(applied));
+                }
+                result
+            })
+        }
+        ScrollAction::Status | ScrollAction::List => source_scroll_result(
+            action,
+            request.source.as_deref(),
+            None,
+            &default,
+            &sources,
+            live.is_some(),
+        ),
+    }
+}
+
+/// The result the source scroll operation answers with.
+fn source_scroll_result(
+    action: disc_library::source_scroll_filter::ScrollAction,
+    source: Option<&str>,
+    scroll: Option<&disc_library::source_scroll_filter::ScrollSpec>,
+    default: &disc_library::source_scroll_filter::ScrollSpec,
+    sources: &std::collections::BTreeMap<String, disc_library::source_scroll_filter::ScrollSpec>,
+    capture_running: bool,
+) -> R<Value> {
+    let mut out = serde_json::Map::new();
+    out.insert("action".into(), json!(action.as_str()));
+    out.insert("ok".into(), json!(true));
+    out.insert("capture_running".into(), json!(capture_running));
+    out.insert("default".into(), default.to_json());
+    if let Some(source) = source {
+        out.insert("source".into(), json!(source));
+    }
+    if let Some(scroll) = scroll {
+        out.insert("scroll".into(), scroll.to_json());
+    }
+    let listed: Vec<Value> = sources
+        .iter()
+        .map(|(id, spec)| {
+            let mut entry = spec.to_json();
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("source".into(), json!(id));
+            }
+            entry
+        })
+        .collect();
+    out.insert("sources".into(), Value::Array(listed));
+    // The running capture's own view of the scrolls, when a capture runs.
+    let live_reports: Vec<Value> = disc_library::source_scroll_filter::active_control()
+        .and_then(|control| control.lock().ok().map(|held| held.reports().to_vec()))
+        .unwrap_or_default()
+        .iter()
+        .map(|report| report.to_json())
+        .collect();
+    out.insert("capture_sources".into(), Value::Array(live_reports));
+    Ok(Value::Object(out))
+}
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
 /// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, `audio_route`,
-/// or `render_delay` request belongs to the chosen operation and action.
+/// `render_delay`, or `source_scroll` request belongs to the chosen operation
+/// and action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
@@ -1912,11 +2186,38 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "source_scroll" => {
+            use disc_library::source_scroll_filter::ScrollAction;
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => ScrollAction::Status,
+                Some(v) => ScrollAction::parse(
+                    v.as_str().ok_or("The source scroll action must be text")?,
+                )?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = disc_library::source_scroll_filter::allowed_fields_for_action(
+                action.as_str(),
+            );
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!(
+                        "Field {key:?} is not valid for source_scroll action {}",
+                        action.as_str()
+                    ));
+                }
+            }
+        }
         "chroma_key" => {
             crate::chroma_key::validate_request_object(fields)?;
         }
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
+        }
+        "kaleidoscope" => {
+            crate::kaleidoscope::validate_request_object(fields)?;
         }
         "tilt_shift" => {
             crate::tilt_shift::validate_request_object(fields)?;
@@ -7268,6 +7569,7 @@ pub fn help() -> String {
          --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize    raw RGBA\n\
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
+         --audio-phaser SOURCE OUTPUT [--stages N] [--rate-hz HZ] [--depth 0..1] [--center-hz HZ] [--feedback GAIN] [--stereo-phase-deg DEG] [--mix 0..1] [--track INDEX] [--bitrate-kbps N] [--workers N] [--resource-mode MODE] [--overwrite]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
@@ -7322,6 +7624,8 @@ pub fn help() -> String {
     }
     lines.push_str(r#"
 --ad-breaks auto     '{"source":"recording.mp4"}'
+--combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
+--combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7419,6 +7723,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_phaser" {
+        return crate::audio_phaser::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -7591,6 +7898,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "captions"
             | "timecode_slate"
             | "render_delay"
+            | "source_scroll"
             | "streaming_outputs"
             | "ad_breaks"
             | "stream_health"
@@ -7599,6 +7907,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "combing_detection"
             | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
@@ -8134,8 +8443,25 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_phaser" {
+        if values.is_empty() {
+            return Err("Provide at least one audio_phaser setting".into());
+        }
+        for key in ["track", "overwrite"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the operation, not as a saved default"));
+            }
+        }
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
+    }
+    if name == "audio_tremolo" {
+        for field in ["track", "overwrite"] {
+            if values.contains_key(field) {
+                return Err(format!("Provide {field} with the operation, not as a saved default"));
+            }
+        }
     }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
@@ -8341,6 +8667,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "combing_detection" {
+        crate::combing_video::validate_defaults(&values)?;
+    }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
@@ -8355,6 +8684,9 @@ fn operation_defaults_inner(
     }
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "kaleidoscope" {
+        crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "tilt_shift" {
         crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
@@ -8636,6 +8968,20 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "combing_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::combing_video::operation(&x, cancel, None)
+        }
+        "audio_tremolo" => {
+            let x = operation_input(name, input, false)?;
+            crate::tremolo_media::operation(&x, cancel)
+        }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::audio_phaser::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8804,6 +9150,24 @@ pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
 }
 
+pub(crate) fn combing_panel_defaults() -> R<Value> {
+    merged_operation_fields("combing_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("combing_detection", input, true)?;
+    crate::combing_video::operation(&fields, &progress.cancel, Some(progress))
+}
+
+pub(crate) fn tremolo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_tremolo", &json!({}), true, true)
+}
+
+pub(crate) fn phaser_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_phaser", &json!({}), true, true)
+}
+
 pub(crate) fn gui_target_quality(
     input: &str,
     progress: &crate::scene_cut::target_quality::Progress,
@@ -8911,6 +9275,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "captions"
             | "timecode_slate"
             | "render_delay"
+            | "source_scroll"
             | "streaming_outputs"
             | "stream_health"
             | "jpeg2000"
@@ -8942,6 +9307,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "kaleidoscope"
             | "tilt_shift"
             | "watercolor_effect"
             | "psd_sequence"
@@ -9207,12 +9573,14 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_phaser"
+                | "audio_tremolo"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "combing_detection"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9232,6 +9600,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
+                | "kaleidoscope"
         )
     {
         if name == "capture_studio_widgets" {
@@ -9534,6 +9903,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -10503,7 +10873,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10561,6 +10931,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10598,9 +10969,18 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
         }
+        "audio_phaser" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::audio_phaser::operation(&x, &stop)
+        }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_tremolo" => {
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::tremolo_media::operation(&x, &stop)
         }
         "surround_upmix" => {
             sync_memory_budget_settings()?;
@@ -10781,6 +11161,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             render_delay_operation(&x)
         }
+        "source_scroll" => {
+            sync_memory_budget_settings()?;
+            source_scroll_operation(&x)
+        }
         "video_stabilizer" => {
             sync_memory_budget_settings()?;
             register_stabilizer_host();
@@ -10848,7 +11232,7 @@ fn run_operation_inner(
 }
 
 #[path = "scope_movie.rs"]
-mod scope_movie;
+pub(crate) mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
@@ -10880,6 +11264,15 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the kaleidoscope
+/// operation panel.
+pub(crate) fn kaleidoscope_preview(input: &Value) -> R<crate::kaleidoscope::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    let request = merged_operation_fields("kaleidoscope", input, true, true)?;
+    crate::kaleidoscope::preview(&request)
 }
 
 /// Render a photo or video frame for the live preview of the tilt-shift
