@@ -1418,6 +1418,30 @@ fn music_video_rip_settings_match_effective_defaults() {
 }
 
 #[test]
+fn generation_loss_detection_defaults_match_live_controls() {
+    let defaults: Value = serde_json::from_str(settings_registry::OPERATIONS.iter()
+        .find(|op| op.0 == "generation_loss_detection").unwrap().2).unwrap();
+    let mut registry = SettingsRegistry::new();
+    for (name, value) in defaults.as_object().unwrap() {
+        let key = format!("generation_loss_detection.{name}");
+        assert_eq!(registry.get(&key).unwrap().to_json(), *value, "{key}");
+    }
+    for name in ["source", "output", "action", "overwrite"] {
+        assert!(defaults.get(name).is_none());
+    }
+    for (name, value) in [("frame_count", 0), ("frame_start", 12), ("workers", 1_000_000), ("min_repetitions", 5)] {
+        let key = format!("generation_loss_detection.{name}");
+        registry.set_user(&key, SettingValue::Int(value)).unwrap();
+        assert_eq!(registry.get(&key).unwrap().to_json(), json!(value));
+    }
+    for name in ["cut_threshold", "sensitivity"] {
+        let key = format!("generation_loss_detection.{name}");
+        registry.set_user(&key, SettingValue::Float(35.25)).unwrap();
+        assert!(registry.set_user(&key, SettingValue::Float(101.0)).is_err());
+    }
+}
+
+#[test]
 fn desktop_audio_loopback_ships_a_valid_saved_default() {
     let (_, _, default) = settings_registry::OPERATIONS
         .iter()

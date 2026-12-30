@@ -7562,6 +7562,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
     ),
     (
+        "generation_loss_detection",
+        "Generation loss detection (analyze). Inspect video GOPs, quantization and decoded artifacts per shot. Optional output is a JSON report. Frame positions start at zero and frame_count=0 runs to the end.",
+        r#"{"frame_start":0,"frame_count":0,"sensitivity":50.0,"cut_threshold":30.0,"min_repetitions":3,"workers":0,"yolo":false}"#,
+    ),
+    (
         "target_quality_encoding",
         "Per-scene target quality encoding (encode, source, output MP4). Lowest measured size meeting target_quality (0–100 multiscale XYB) on every frame. shortfall=fail preserves the destination, report publishes with a warning.",
         TARGET_QUALITY_DEFAULTS_JSON,
@@ -11148,6 +11153,76 @@ static STUDIO_SPECS_13: &[DescriptorSpec] = &[
         Unit::None,
         DefaultSpec::Int(6),
         Rule::Positive,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.sensitivity",
+        "Detection sensitivity (0–100)",
+        ValueType::Float,
+        Unit::None,
+        DefaultSpec::Float(50.0),
+        Rule::Percentage,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.cut_threshold",
+        "Shot change threshold (%)",
+        ValueType::Float,
+        Unit::None,
+        DefaultSpec::Float(30.0),
+        Rule::Percentage,
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.frame_start",
+        "First displayed frame (zero-based)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::BoundedInt { min: 0, max: i64::MAX },
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.frame_count",
+        "Frames to analyze (zero for rest)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::BoundedInt { min: 0, max: i64::MAX },
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.min_repetitions",
+        "Minimum recurring prediction peaks",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(3),
+        Rule::BoundedInt { min: 3, max: i64::MAX },
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.workers",
+        "Analysis workers (zero for automatic)",
+        ValueType::Int,
+        Unit::Count,
+        DefaultSpec::Int(0),
+        Rule::BoundedInt { min: 0, max: i64::MAX },
+        BOTH_MODES,
+        1,
+    ),
+    DescriptorSpec::new(
+        "generation_loss_detection.yolo",
+        "Unrestricted analysis resources",
+        ValueType::Bool,
+        Unit::None,
+        DefaultSpec::Bool(false),
+        Rule::Boolean,
         BOTH_MODES,
         1,
     ),
@@ -15332,6 +15407,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "frame_interpolation"
         || key.starts_with("frame_interpolation.")
+        || key == "generation_loss_detection"
+        || key.starts_with("generation_loss_detection.")
         || key == "combing_detection"
         || key.starts_with("combing_detection.")
         || key == "ab_compare"

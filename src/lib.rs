@@ -34,6 +34,7 @@ pub mod timeline_edl;
 pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
+pub mod generation_loss;
 pub mod video_filters;
 pub mod combing_detection;
 pub mod planar_video;

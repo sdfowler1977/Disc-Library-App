@@ -19,6 +19,7 @@ mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod beat_analysis;
+mod generation_loss_operation;
 mod bridge;
 mod capture;
 mod capture_performance;
