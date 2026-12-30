@@ -16,6 +16,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::source_scroll_filter;
 pub use disc_library::spoken_language;
 
 #[path = "../src/settings_registry.rs"]
@@ -3623,6 +3624,56 @@ fn audio_tremolo_preferences_survive_reload_without_request_fields() {
         assert_eq!(loaded.get(key).unwrap(), value);
     }
     assert!(loaded.audit().iter().all(|f| f.key != key));
+}
+
+#[test]
+fn source_scroll_settings_accept_any_finite_speed_and_refuse_invalid_values() {
+    let mut registry = SettingsRegistry::new();
+
+    for (key, speed) in [
+        ("source_scroll.speed_x", 5000.0),
+        ("source_scroll.speed_x", -100_000.0),
+        ("source_scroll.speed_x", 1.0e9),
+        ("source_scroll.speed_y", -5000.0),
+        ("source_scroll.speed_y", 250_000.0),
+    ] {
+        registry
+            .set_user(key, SettingValue::Float(speed))
+            .unwrap_or_else(|e| panic!("{key} must accept finite speed {speed}: {e}"));
+        assert_eq!(registry.get_float(key).unwrap(), speed);
+    }
+
+    registry
+        .set_user(
+            "source_scroll.sources",
+            SettingValue::Text(r#"{"camera:0":{"speed_x":10000,"speed_y":-25000}}"#.into()),
+        )
+        .expect("per-source scroll speeds above 4096 px/s must be accepted");
+
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(
+            registry
+                .set_user("source_scroll.speed_x", SettingValue::Float(non_finite))
+                .is_err(),
+            "source_scroll.speed_x must reject non-finite speed {non_finite}"
+        );
+        assert!(
+            registry
+                .set_user("source_scroll.speed_y", SettingValue::Float(non_finite))
+                .is_err(),
+            "source_scroll.speed_y must reject non-finite speed {non_finite}"
+        );
+    }
+
+    assert!(
+        registry
+            .set_user(
+                "source_scroll.bounds",
+                SettingValue::Text(r#"{"x":{"min":50,"max":10}}"#.into()),
+            )
+            .is_err(),
+        "source_scroll.bounds must reject backwards bounds"
+    );
 }
 
 #[test]
