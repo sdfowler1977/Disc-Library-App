@@ -317,7 +317,16 @@ fn smoothing_coefficient(rate: u32, smoothing_ms: f64) -> f64 {
 /// while keeping the delayed contribution in the numerically stable feedback
 /// range. The original value remains in the request and its report.
 fn feedback_coefficient(feedback: f64) -> f64 {
-    feedback.tanh()
+    let coefficient = feedback.tanh();
+    if coefficient < 1.0 {
+        coefficient
+    } else {
+        // `tanh` is strictly below one for finite inputs mathematically, but
+        // rounds to one once the input is large enough. Move only that rounded
+        // endpoint down by one representable value so the feedback loop stays
+        // contractive without restricting the requested value.
+        f64::from_bits(1.0_f64.to_bits() - 1)
+    }
 }
 
 /// Advance one oscillator by a rate that may be any finite non-negative value.
@@ -1231,7 +1240,9 @@ fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
                 } else if value < 0.0 {
                     Err(format!("{key} carries {value}, which is negative"))
                 } else if value.fract() != 0.0 {
-                    Err(format!("{key} carries {value}, which is not a whole number"))
+                    Err(format!(
+                        "{key} carries {value}, which is not a whole number"
+                    ))
                 } else {
                     Ok(Some(value as u64))
                 }
@@ -1481,9 +1492,9 @@ fn request_of(input: &Value) -> R<Request> {
     }
     if let Some(Value::Array(entries)) = input.get("sources") {
         for entry in entries {
-            let text = entry
-                .as_str()
-                .ok_or_else(|| "the sources list carries an entry that is not a path".to_string())?;
+            let text = entry.as_str().ok_or_else(|| {
+                "the sources list carries an entry that is not a path".to_string()
+            })?;
             sources.push(PathBuf::from(text));
         }
     }
@@ -1793,10 +1804,12 @@ fn resize_for_policy(
 // ---------------------------------------------------------------------------
 
 fn delivery_bytes(output: &Path) -> R<u64> {
-    output
-        .metadata()
-        .map(|meta| meta.len())
-        .map_err(|error| format!("Cannot measure flanger output {}: {error}", output.display()))
+    output.metadata().map(|meta| meta.len()).map_err(|error| {
+        format!(
+            "Cannot measure flanger output {}: {error}",
+            output.display()
+        )
+    })
 }
 
 /// Flanger one source and write the delivery.
@@ -2222,7 +2235,8 @@ mod tests {
     fn feedback_stays_finite_for_unbounded_finite_requests() {
         let coefficient = feedback_coefficient(f64::MAX);
         assert!(coefficient.is_finite());
-        assert!((0.0..=1.0).contains(&coefficient));
+        assert!((0.0..1.0).contains(&coefficient));
+        assert!((1.0 / (1.0 - coefficient)).is_finite());
 
         let mut comb = Comb::new(1).unwrap();
         for _ in 0..10_000 {
@@ -2494,7 +2508,10 @@ mod tests {
         let (flanged, report) = apply_with_policy(&track, &config, &policy, 2).unwrap();
         let ceiling = 10f64.powf(-12.0 / 20.0);
         let loudest = peak(&flanged.samples);
-        assert!(loudest <= ceiling + 1e-4, "the delivery ran over the ceiling");
+        assert!(
+            loudest <= ceiling + 1e-4,
+            "the delivery ran over the ceiling"
+        );
         assert!(report.ceiling_trim_db < 0.0);
         assert_eq!(report.output_peak_dbfs, 20.0 * loudest.log10());
     }
@@ -2690,7 +2707,10 @@ mod tests {
         let mut switched = FlangerEngine::new(48_000, 1, &initial).unwrap();
         let mut control = FlangerEngine::new(48_000, 1, &initial).unwrap();
         let initial_len = switched.delay_line_len();
-        assert_eq!(initial_len, Comb::length(max_delay_frames(48_000, &initial).unwrap()).unwrap());
+        assert_eq!(
+            initial_len,
+            Comb::length(max_delay_frames(48_000, &initial).unwrap()).unwrap()
+        );
 
         // Advance past frame 0 so both engines have live state.
         let mut warmup = vec![0.25f64; 1_000];
@@ -2745,10 +2765,16 @@ mod tests {
             .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
             .map(|(idx, _)| idx)
             .unwrap();
-        assert_eq!(peak_index, 5_760, "impulse must emerge at 120 ms (5760 frames)");
+        assert_eq!(
+            peak_index, 5_760,
+            "impulse must emerge at 120 ms (5760 frames)"
+        );
         assert!((impulse[5_760] - 1.0).abs() < 1e-12);
         let (_, max_ms) = switched.delay_span_ms();
-        assert!((max_ms - 120.0).abs() < 1e-9, "reported max_delay_ms={max_ms}");
+        assert!(
+            (max_ms - 120.0).abs() < 1e-9,
+            "reported max_delay_ms={max_ms}"
+        );
     }
 
     #[test]
@@ -2792,7 +2818,10 @@ mod tests {
         let before_bytes = monitor.lease.as_ref().unwrap().host_bytes();
         monitor.apply(&medium).unwrap();
         let after_bytes = monitor.lease.as_ref().unwrap().host_bytes();
-        assert!(after_bytes > before_bytes, "{before_bytes} -> {after_bytes}");
+        assert!(
+            after_bytes > before_bytes,
+            "{before_bytes} -> {after_bytes}"
+        );
         assert_eq!(monitor.config(), &medium);
 
         // YOLO lifts the software budget ceiling so large delay growth succeeds even with a tight ceiling.
