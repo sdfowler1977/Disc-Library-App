@@ -761,6 +761,7 @@ pub(crate) fn matroska_compressed_audio(
             media_start: u64::try_from(delay / 1_000_000_000)
                 .map_err(|_| "Matroska AAC codec delay exceeds track precision")?,
             video_delay_ms: 0,
+            audio_delay_ms: 0,
         });
     }
     let mut first_time = vec![None; audio.len()];

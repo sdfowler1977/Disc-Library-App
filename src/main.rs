@@ -43,6 +43,7 @@ mod kaleidoscope;
 mod tilt_shift;
 mod motion_blur;
 mod watercolor_effect;
+use disc_library::bloom_effect;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod replay_gain_tagging;
