@@ -1,53 +1,16 @@
 //! Integration tests for Linux X11 FFI bindings (`XGetWindowProperty`, `XCreateBitmapFromData`).
 
-#[cfg(target_os = "linux")]
+#[cfg(target_os="linux")]
+#[path="../../../tests/support/display_server.rs"]
+mod display_server;
+#[cfg(target_os="linux")]
 #[test]
-fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
+fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_display() {
     use disc_os_ffi::platform_linux as x11;
     use std::ffi::c_ulong;
 
-    let base = 7450u32 + (std::process::id() % 200);
-    let mut xvfb = None;
-    let mut disp_num = 0u32;
-    let mut disp_str = String::new();
-    for off in 0..20u32 {
-        let num = base + off;
-        let sock = format!("/tmp/.X11-unix/X{num}");
-        let lock = format!("/tmp/.X{num}-lock");
-        if std::path::Path::new(&sock).exists() || std::path::Path::new(&lock).exists() {
-            continue;
-        }
-        let d = format!(":{num}");
-        if let Ok(mut child) = std::process::Command::new("Xvfb")
-            .args([&d, "-screen", "0", "320x240x24", "-nolisten", "tcp"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            let mut ok = false;
-            for _ in 0..40 {
-                if std::path::Path::new(&sock).exists() {
-                    ok = true;
-                    break;
-                }
-                if child.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-            if ok {
-                disp_num = num;
-                disp_str = d;
-                xvfb = Some(child);
-                break;
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-    let Some(mut child) = xvfb else {
-        return;
-    };
+    let server=display_server::Display::new(320,240,false);
+    let disp_str=server.display.clone();
     x11::init_threads();
     let cs_disp = x11::make_cstring(&disp_str);
     let display = x11::safe_XOpenDisplay(cs_disp.as_ptr() as x11::P);
@@ -125,8 +88,5 @@ fn safe_xgetwindowproperty_and_blank_cursor_work_against_live_xvfb() {
 
     x11::safe_XDestroyWindow(display, win);
     x11::safe_XCloseDisplay(display);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_file(format!("/tmp/.X{disp_num}-lock"));
-    let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{disp_num}"));
+
 }

@@ -66,6 +66,16 @@ fn ms_of(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+/// Make `path` absolute against the current directory when it is relative,
+/// so a relinked origin survives a change of working directory.
+fn absolute_path(path: &Path) -> R<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("Cannot read current directory: {e}"))?;
+    Ok(cwd.join(path))
+}
+
 /// A counter that keeps every temporary name unique inside the process.
 ///
 /// The clock only has millisecond resolution, so two writes in the same
@@ -1104,6 +1114,75 @@ impl BatchQueue {
         self.checkpoint()
     }
 
+    /// Point a file-backed item at a replacement file. The item keeps its
+    /// queue position, its priority, and every other setting: only the
+    /// origin path changes. A disc-backed item has no file to relink.
+    pub fn relink(&mut self, id: &str, replacement: &Path) -> R<()> {
+        let absolute = absolute_path(replacement)?;
+        if !absolute.is_file() {
+            return Err(format!("Replacement {} is not a file", absolute.display()));
+        }
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match &mut item.origin {
+            Origin::File { path } => *path = absolute,
+            Origin::Disc { .. } => {
+                return Err(format!("Item {id:?} does not read from a file"));
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Return an item to the dispatch pool: a held or waiting item is
+    /// released, and a failed item receives a fresh attempt budget. A queued
+    /// item is already in the pool; a running or completed item cannot be
+    /// rearmed.
+    pub fn rearm(&mut self, id: &str) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match item.phase {
+            Phase::Queued => {}
+            Phase::Held | Phase::Waiting => {
+                item.phase = Phase::Queued;
+                item.retry_after_ms = None;
+            }
+            Phase::Failed => {
+                item.phase = Phase::Queued;
+                item.attempts = 0;
+                item.retry_after_ms = None;
+                item.last_error = String::new();
+            }
+            Phase::Running | Phase::Done => {
+                return Err(format!("Item {id:?} cannot be rearmed while {:?}", item.phase));
+            }
+        }
+        self.checkpoint()
+    }
+
+    /// Park an item out of the dispatch pool until it is released or
+    /// rearmed. A running or completed item cannot be skipped.
+    pub fn skip(&mut self, id: &str) -> R<()> {
+        let item = self
+            .items
+            .get_mut(id)
+            .ok_or_else(|| format!("No batch item {id:?}"))?;
+        match item.phase {
+            Phase::Queued | Phase::Waiting | Phase::Failed => {
+                item.phase = Phase::Held;
+                item.retry_after_ms = None;
+            }
+            Phase::Held => {}
+            Phase::Running | Phase::Done => {
+                return Err(format!("Item {id:?} cannot be skipped while {:?}", item.phase));
+            }
+        }
+        self.checkpoint()
+    }
+
     /// Pause the queue; dispatch offers nothing until it is resumed.
     pub fn pause(&mut self) -> R<()> {
         if self.paused {
@@ -1382,7 +1461,15 @@ impl BatchQueue {
             }
         }
         self.sync_ledger_mode();
-        self.checkpoint()
+        self.checkpoint()?;
+        let item = &self.items[id];
+        if item.phase.terminal() {
+            use disc_library::job_notifications::{finished, Event, Kind};
+            let kind = if is_disc { Kind::Disc } else { Kind::Conversion };
+            let event = if item.phase == Phase::Done { Event::Success } else { Event::Failure };
+            finished(kind, event, &item.title, Some(id), item.phase.name());
+        }
+        Ok(())
     }
 
     /// The disc items that completed while auto-eject was on and have not
@@ -1984,6 +2071,29 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(queue.counts().done, 4);
+    }
+
+    #[test]
+    fn job_notifications_follow_terminal_checkpoints_without_draining_ejects() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("batch-notifications");
+        let path = data.path.join("batch.json");
+        let policy = Policy { auto_eject: true, ..Policy::default() };
+        let mut queue = BatchQueue::open_with(&path, policy).unwrap();
+        let item = queue.enqueue_disc("Feature", "reader", "MOVIE").unwrap();
+        queue.start(&item.id, at(1_000)).unwrap();
+        queue.finish(&item.id, Outcome::retry("busy"), at(2_000)).unwrap();
+        let history = || disc_library::job_notifications::history(&data.path, 0, 0).unwrap();
+        assert_eq!(history()["total"], 0);
+        let deadline = queue.next_wakeup().unwrap();
+        queue.start(&item.id, deadline).unwrap();
+        queue.finish(&item.id, Outcome::done(), deadline).unwrap();
+        let current = history();
+        assert_eq!(current["total"], 1);
+        assert_eq!(current["entries"][0]["job_id"], item.id);
+        assert_eq!(current["entries"][0]["event"], "success");
+        assert_eq!(queue.take_eject_requests().unwrap(), vec![item.id]);
+        assert_eq!(history(), current);
     }
 
     #[test]

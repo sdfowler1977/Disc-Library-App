@@ -171,6 +171,13 @@ fn resize_clip(
 }
 
 impl JobHandler for MediaRender {
+    fn terminal(&self, job: &RenderJob, state: JobState) {
+        use disc_library::job_notifications::{finished, Event, Kind};
+        let event = if state == JobState::Completed { Event::Success } else { Event::Failure };
+        finished(Kind::Conversion, event, &job.source.to_string_lossy(),
+            Some(&job.id.to_string()), state.label());
+    }
+
     fn run(&self, job: &RenderJob, context: &JobContext) -> Result<JobOutcome, String> {
         context.check_cancelled()?;
         if !job.source.is_file() {
@@ -660,13 +667,10 @@ fn watch_start(input: &Value) -> Result<Value, String> {
     }
     crate::engine_cli::sync_memory_budget_settings()?;
     let host_cores = crate::memory_budget::host_cpu_cores();
-    let mut workers = usize::try_from(number(input, "workers", host_cores as u64)?)
+    let workers = usize::try_from(number(input, "workers", host_cores as u64)?)
         .map_err(|_| "workers exceeds platform range")?;
     if workers == 0 {
         return Err("workers must be positive".into());
-    }
-    if crate::memory_budget::shared_config().mode.is_yolo() {
-        workers = workers.max(host_cores);
     }
     for key in ["max_attempts", "factor"] {
         u32::try_from(number(input, key, if key == "factor" { 2 } else { 3 })?)
@@ -983,12 +987,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     crate::engine_cli::sync_memory_budget_settings()?;
     let host_cores = crate::memory_budget::host_cpu_cores();
     let workers = number(input, "workers", host_cores as u64)?;
-    let mut workers = usize::try_from(workers).map_err(|_| "workers exceeds platform range")?;
+    let workers = usize::try_from(workers).map_err(|_| "workers exceeds platform range")?;
     if workers == 0 {
         return Err("workers must be positive".into());
-    }
-    if crate::memory_budget::shared_config().mode.is_yolo() {
-        workers = workers.max(host_cores);
     }
     let policy = RenderPolicy {
         concurrency: workers,

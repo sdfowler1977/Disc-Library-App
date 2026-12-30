@@ -878,6 +878,18 @@ pub struct CabacDecoder<'a> {
 }
 
 impl<'a> CabacDecoder<'a> {
+    /// After a terminating PCM bin, sample bytes begin at the next byte
+    /// boundary. Restart the arithmetic engine, retaining context models.
+    pub(super) fn pcm_bytes(&mut self, count: usize) -> Result<&'a [u8], String> {
+        let start = self.bit_pos.div_ceil(8);
+        let end = start.checked_add(count).ok_or("PCM size overflow")?;
+        let samples = self.data.get(start..end).ok_or("Truncated H.264 PCM macroblock")?;
+        let rest = self.data.get(end..).filter(|r| r.len() >= 2)
+            .ok_or("Missing CABAC restart after PCM macroblock")?;
+        *self = Self::new(rest);
+        Ok(samples)
+    }
+
     pub fn new(data: &'a [u8]) -> Self {
         let mut d = Self {
             data,
@@ -1440,6 +1452,7 @@ impl CabacEncoder {
 }
 
 impl<'a> CabacDecoder<'a> {
+
 
     /// ITU-T H.264 §9.3.3.1.1.6: decode `ref_idx_l0` or `ref_idx_l1` (Unary binarization, `ctxIdxOffset = 54`).
     pub fn decode_ref_idx_l0(&mut self, ctx: &mut [CabacCtx; 460], left_nz: bool, top_nz: bool) -> u8 {

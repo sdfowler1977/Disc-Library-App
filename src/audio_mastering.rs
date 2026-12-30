@@ -1904,7 +1904,11 @@ fn channel_mask(channels: usize) -> u32 {
 /// Read a wave file (standard 32-bit RIFF WAVE or EBU Tech 3306 RF64 WAVE).
 pub fn read_wave(path: &Path) -> R<Soundtrack> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mut reader = std::io::Cursor::new(bytes.as_slice());
+    decode_wave(&bytes)
+}
+
+pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
+    let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
     let is_rf64 = &header[0..4] == b"RF64";
@@ -1912,7 +1916,7 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
         return Err("The file is not a wave file".into());
     }
     let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
-    let mut sound: Option<Vec<u8>> = None;
+    let mut sound: Option<&[u8]> = None;
     let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -1927,18 +1931,17 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
         };
         let size = usize::try_from(size_u64)
             .map_err(|_| "The wave chunk size exceeds host addressable memory")?;
-        let mut body = Vec::new();
-        body.try_reserve_exact(size)
-            .map_err(|e| format!("Could not allocate wave chunk: {e}"))?;
-        body.resize(size, 0);
-        take(&mut reader, &mut body)?;
+        let start = reader.position() as usize;
+        let end = start.checked_add(size).ok_or("Invalid wave chunk size")?;
+        let body = bytes.get(start..end).ok_or("Truncated wave chunk")?;
+        reader.set_position(end as u64);
         match &chunk[0..4] {
             b"ds64" if body.len() >= 28 => {
                 ds64_data_size = Some(u64::from_le_bytes([
                     body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
                 ]));
             }
-            b"fmt " => format = Some(parse_format(&body)?),
+            b"fmt " => format = Some(parse_format(body)?),
             b"data" => sound = Some(body),
             _ => {}
         }
@@ -1949,7 +1952,7 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
     }
     let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let body = sound.ok_or("The wave file carries no sound")?;
-    let mut track = decode_samples(&body, channels, rate, bits, code)?;
+    let mut track = decode_samples(body, channels, rate, bits, code)?;
     track.channel_mask = mask;
     Ok(track)
 }
@@ -2065,7 +2068,7 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
     Ok((track, bytes_read))
 }
 
-fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
+pub(crate) fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
     match (code, bits) {
         (1, 8) => Ok(1),
         (1, 16) => Ok(2),
@@ -2144,7 +2147,7 @@ fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
 }
 
 /// Read the format chunk of a wave file.
-fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
+pub(crate) fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
     if body.len() < 16 {
         return Err("The format chunk is too short".into());
     }
@@ -2260,7 +2263,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     let code = format_code(format, extended);
     let inner_code = format_code(format, false);
     let format_len = if extended { 40 } else { 18 };
-    let mut out = Vec::with_capacity(12 + 8 + format_len + 8 + body_len);
+    let mut out = Vec::with_capacity(12 + 8 + format_len + 8);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&((4 + 8 + format_len + 8 + body_len) as u32).to_le_bytes());
     out.extend_from_slice(b"WAVE");
@@ -2294,25 +2297,43 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     }
     out.extend_from_slice(b"data");
     out.extend_from_slice(&(body_len as u32).to_le_bytes());
-    for frame in 0..frames {
-        for channel in 0..track.channels {
-            let value = track.samples[frame * track.channels + channel].clamp(-1.0, 1.0);
-            match format {
-                WaveFormat::Pcm16 => out
-                    .extend_from_slice(&((value * 32767.0).round() as i16).to_le_bytes()),
-                WaveFormat::Pcm24 => {
-                    let value = (value * 8388607.0).round() as i32;
-                    out.push((value & 0xff) as u8);
-                    out.push(((value >> 8) & 0xff) as u8);
-                    out.push(((value >> 16) & 0xff) as u8);
+    use crate::media_pipeline::compute::ConversionSchedule;
+    use std::io::Write;
+    let mut file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(&out).map_err(|e| e.to_string())?;
+    let schedule =
+        ConversionSchedule::current().unwrap_or_else(|| ConversionSchedule::new(1, 64 << 10));
+    let block = (schedule.io_bytes / stride).clamp(1, 16384);
+    for input in track.samples[..frames * track.channels].chunks(block * schedule.workers) {
+        let output = schedule.ordered(input.len().div_ceil(block), |index| {
+            let samples = &input[index * block..input.len().min((index + 1) * block)];
+            let mut out = Vec::with_capacity(samples.len() * stride);
+            for &sample in samples {
+                let value = sample.clamp(-1.0, 1.0);
+                match format {
+                    WaveFormat::Pcm16 => {
+                        out.extend_from_slice(&((value * 32767.0).round() as i16).to_le_bytes())
+                    }
+                    WaveFormat::Pcm24 => {
+                        let value = (value * 8388607.0).round() as i32;
+                        out.push((value & 0xff) as u8);
+                        out.push(((value >> 8) & 0xff) as u8);
+                        out.push(((value >> 16) & 0xff) as u8);
+                    }
+                    WaveFormat::Pcm32 => out
+                        .extend_from_slice(&((value * 2147483647.0).round() as i32).to_le_bytes()),
+                    WaveFormat::Float32 => out.extend_from_slice(&value.to_le_bytes()),
                 }
-                WaveFormat::Pcm32 => out
-                    .extend_from_slice(&((value * 2147483647.0).round() as i32).to_le_bytes()),
-                WaveFormat::Float32 => out.extend_from_slice(&value.to_le_bytes()),
             }
+            out
+        });
+        for bytes in output {
+            file.write_all(&bytes)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            schedule.record_transfer(bytes.len());
         }
     }
-    std::fs::write(path, out).map_err(|error| format!("{}: {error}", path.display()))
+    Ok(())
 }
 
 #[cfg(test)]

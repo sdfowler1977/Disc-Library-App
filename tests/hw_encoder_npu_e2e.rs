@@ -480,49 +480,193 @@ fn codec_widgets_draw_both_widgets_and_run_commands_over_the_cli() {
     assert!(outcomes[1]["rows"].as_array().is_some());
 }
 
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
+use disc_library::media_pipeline::{
+    av1_cpu::Av1SoftwareEncoder, hevc::HevcPrecisionIntraEncoder, mp4::Mp4Writer,
+};
+use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+fn mastering(av1: bool) -> Vec<u8> {
+    let mut data = vec![];
+    for c in [13250u32, 34500, 7500, 3000, 34000, 16000, 15635, 16450] {
+        data.extend(((if av1 { (c * 65536 + 25000) / 50000 } else { c }) as u16).to_be_bytes());
+    }
+    data.extend((if av1 { 256000u32 } else { 10000000 }).to_be_bytes());
+    data.extend((if av1 { 82u32 } else { 50 }).to_be_bytes());
+    data
+}
+fn ten(plane: &[u8]) -> Vec<u16> {
+    plane.iter().map(|x| u16::from(*x) << 2).collect()
+}
+fn hevc_hdr_stream(path: &std::path::Path) {
+    let color = ColorMetadata {
+        primaries: 9,
+        transfer_characteristics: 16,
+        matrix_coefficients: 9,
+        full_range: false,
+    };
+    let enc =
+        HevcPrecisionIntraEncoder::new(128, 96, (25, 1), 10, ChromaSubsampling::Yuv420, color)
+            .unwrap();
+    let mut bytes = vec![];
+    for nal in [enc.vps_nal(), enc.sps_nal(), enc.pps_nal()] {
+        bytes.extend([0, 0, 0, 1]);
+        bytes.extend(nal);
+    }
+    let mut sei = vec![137, 24];
+    sei.extend(mastering(false));
+    sei.extend([144, 4, 3, 232, 1, 144, 128]);
+    bytes.extend([0, 0, 0, 1, 78, 1]);
+    let mut zero = 0;
+    for b in sei {
+        if zero == 2 && b < 4 {
+            bytes.push(3);
+            zero = 0;
+        }
+        bytes.push(b);
+        zero = if b == 0 { zero + 1 } else { 0 };
+    }
+    for f in media_oracle::pattern_frames(&media_oracle::PatternSpec::new(128, 96, 2)) {
+        let pic = YuvPicture::new(
+            128,
+            96,
+            10,
+            ChromaSubsampling::Yuv420,
+            color,
+            ten(&f.y),
+            ten(&f.u),
+            ten(&f.v),
+            None,
+        )
+        .unwrap();
+        bytes.extend([0, 0, 0, 1]);
+        bytes.extend(enc.encode_idr_nal(&pic).unwrap());
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+fn av1_stream(path: &std::path::Path, n: usize, all_keys: bool, hdr: bool) {
+    let mut enc = Av1SoftwareEncoder::new(128, 96, if hdr { 10 } else { 8 }, 60, 1, 1).unwrap();
+    let mut samples = vec![];
+    for (i, f) in media_oracle::pattern_frames(&media_oracle::PatternSpec::new(128, 96, n))
+        .into_iter()
+        .enumerate()
+    {
+        let (mut data, key) = if hdr {
+            enc.encode_yuv420p_u16(&ten(&f.y), &ten(&f.u), &ten(&f.v), i == 0)
+        } else {
+            enc.encode_yuv420p_8bit(&f.y, &f.u, &f.v, i == 0 || all_keys)
+        }
+        .unwrap();
+        if hdr && key {
+            let mut metadata = vec![0x2a, 6, 1, 3, 232, 1, 144, 128, 0x2a, 26, 2];
+            metadata.extend(mastering(true));
+            metadata.push(128);
+            let pos = enc.sequence_header_obu().len();
+            // The encoder writes an explicit colour description. Change the three
+            // sequence-header fields together to signal BT.2020/PQ.
+            let bit = (0..pos * 8 - 24)
+                .rev()
+                .find(|&i| {
+                    (0..24).fold(0u32, |v, k| {
+                        (v << 1) | u32::from((data[(i + k) / 8] >> (7 - (i + k) % 8)) & 1)
+                    }) == 0x010101
+                })
+                .unwrap();
+            for k in 0..24 {
+                let mask = 1 << (7 - (bit + k) % 8);
+                let byte = &mut data[(bit + k) / 8];
+                *byte = (*byte & !mask)
+                    | if (0x091009 >> (23 - k)) & 1 == 1 {
+                        mask
+                    } else {
+                        0
+                    };
+            }
+            data.splice(pos..pos, metadata);
+        }
+        samples.push((data, key));
+    }
+    match path.extension().unwrap().to_str().unwrap() {
+        "ivf" => {
+            let mut bytes = b"DKIF\0\0\x20\0AV01".to_vec();
+            bytes.extend(128u16.to_le_bytes());
+            bytes.extend(96u16.to_le_bytes());
+            for x in [25, 1, n as u32, 0] {
+                bytes.extend(x.to_le_bytes());
+            }
+            for (i, (s, _)) in samples.iter().enumerate() {
+                bytes.extend((s.len() as u32).to_le_bytes());
+                bytes.extend((i as u64).to_le_bytes());
+                bytes.extend(s);
+            }
+            std::fs::write(path, bytes).unwrap();
+        }
+        "obu" => std::fs::write(
+            path,
+            samples.into_iter().flat_map(|x| x.0).collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        "mp4" => {
+            let mut w = Mp4Writer::create(path, 128, 96, 25, &Default::default(), &[]).unwrap();
+            w.set_video_codec(*b"av01", *b"av1C", enc.av1c_record().to_vec());
+            for (s, key) in samples {
+                w.write_video_sample(&s, key).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        "mkv" => {
+            let track = media_oracle::mkv_video_track(
+                1,
+                "V_AV1",
+                enc.av1c_record().to_vec(),
+                128,
+                96,
+                *b"und",
+                "Video",
+                true,
+                40_000_000,
+            );
+            let blocks: Vec<_> = samples
+                .into_iter()
+                .enumerate()
+                .map(|(i, (data, keyframe))| media_oracle::MkvBlockInput {
+                    track_number: 1,
+                    pts_ms: i as u64 * 40,
+                    keyframe,
+                    data,
+                })
+                .collect();
+            media_oracle::write_mkv_seeks(
+                path,
+                "Video",
+                &[track],
+                &blocks,
+                Some(n as u64 * 40),
+                None,
+            );
+        }
+        _ => panic!(),
+    }
+}
 #[test]
 fn the_colour_widget_reports_a_real_av1_bitstream() {
     let data = scratch_dir("colour-report");
-    // ffmpeg must be installed to produce the real AV1 bitstreams, as the
-    // capture studio E2E requires it to verify media output.
-    let cases = [
-        ("rav1e-main.obu", "librav1e", "obu", "yuv420p", 0u64, "main"),
-        ("rav1e-main.ivf", "librav1e", "ivf", "yuv420p", 0u64, "main"),
-        ("libaom-main.obu", "libaom-av1", "obu", "yuv420p", 0u64, "main"),
-        ("libaom-main.ivf", "libaom-av1", "ivf", "yuv420p", 0u64, "main"),
-    ];
     let mut first_stream = None;
-    for (filename, encoder, format, pix_fmt, expected_profile, expected_profile_name) in cases {
+    for (filename, keys) in [
+        ("intra.obu", true),
+        ("intra.ivf", true),
+        ("inter.obu", false),
+        ("inter.ivf", false),
+    ] {
+        let (expected_profile, expected_profile_name) = (0u64, "main");
         let stream = data.join(filename);
-        let mut args = vec![
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25",
-            "-frames:v",
-            "4",
-            "-pix_fmt",
-            pix_fmt,
-            "-c:v",
-            encoder,
-        ];
-        if encoder == "libaom-av1" {
-            args.extend(["-cpu-used", "8"]);
-        }
-        args.extend(["-f", format]);
-        let produced = Command::new("ffmpeg")
-            .args(&args)
-            .arg(&stream)
-            .output()
-            .expect("ffmpeg must be installed to produce the AV1 bitstream");
+        av1_stream(&stream, 4, keys, false);
         assert!(
-            produced.status.success(),
-            "ffmpeg ({encoder} {format}) failed: {}",
-            String::from_utf8_lossy(&produced.stderr)
+            std::fs::metadata(&stream)
+                .expect("the stream metadata")
+                .len()
+                > 0
         );
-        assert!(std::fs::metadata(&stream).expect("the stream metadata").len() > 0);
 
         let stream_str = stream.to_str().expect("the path");
         // The colour widget parses the real stream and reports what it carries.
@@ -668,7 +812,7 @@ fn a_refused_action_fails_on_both_the_cli_and_the_rpc() {
     assert_eq!(result["isError"], json!(true));
     let text = result["content"][0]["text"].as_str().expect("the refusal text");
     // The wire schema rejects unknown enum values before engine dispatch.
-    assert_eq!(text, r#"Invalid action: "bogus""#);
+    assert_eq!(text, r#"Unknown action "bogus" (hw_encoder_tuning.action)"#);
 
     // An invalid codec fails the same way on the CLI.
     let failure = run_cli_failure(&data, "--hw-encoder-tuning", json!({"codec": "prores"}));
@@ -762,33 +906,9 @@ fn accel_kernels_uses_square_saved_tile_not_halo_and_allows_unbounded_dimensions
 fn av1_iso_bmff_mp4_parses_while_header_only_ivf_garbage_and_mkv_fail_cleanly() {
     let data = scratch_dir("mp4-and-rejections");
 
-    // 1. Real ffmpeg-muxed AV1 ISO-BMFF .mp4 parses cleanly across --hevc-av1-inspect and --codec-widgets.
+    // 1. Generated AV1 ISO-BMFF .mp4 parses cleanly across --hevc-av1-inspect and --codec-widgets.
     let av1_mp4 = data.join("real-av1.mp4");
-    let produced = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25",
-            "-frames:v",
-            "4",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libaom-av1",
-            "-cpu-used",
-            "8",
-        ])
-        .arg(&av1_mp4)
-        .output()
-        .expect("ffmpeg produces AV1 MP4");
-    assert!(
-        produced.status.success(),
-        "ffmpeg AV1 MP4 failed: {}",
-        String::from_utf8_lossy(&produced.stderr)
-    );
+    av1_stream(&av1_mp4, 4, false, false);
     let av1_mp4_str = av1_mp4.to_str().unwrap();
     let inspect_out = run_cli_args(&data, &["--hevc-av1-inspect", av1_mp4_str]);
     assert!(
@@ -809,25 +929,14 @@ fn av1_iso_bmff_mp4_parses_while_header_only_ivf_garbage_and_mkv_fail_cleanly() 
 
     // 2. Non-AV1/HEVC MP4 (H.264) fails cleanly with rc=1.
     let h264_mp4 = data.join("h264.mp4");
-    let produced_h264 = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25",
-            "-frames:v",
-            "2",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libx264",
-        ])
-        .arg(&h264_mp4)
-        .output()
-        .expect("ffmpeg produces H.264 MP4");
-    if produced_h264.status.success() {
+    {
+        media_oracle::fixture::movie(
+            &h264_mp4,
+            Some(&media_oracle::fixture::avc(128, 96, 2, 25, 100, true, 0)),
+            25,
+            &[],
+            None,
+        );
         let h264_str = h264_mp4.to_str().unwrap();
         assert!(!run_cli_args(&data, &["--hevc-av1-inspect", h264_str]).status.success());
         run_cli_failure(&data, "--codec-widgets", json!({"stream": h264_str}));
@@ -869,27 +978,7 @@ fn av1_iso_bmff_mp4_parses_while_header_only_ivf_garbage_and_mkv_fail_cleanly() 
 
     // 5. MKV/WebM returns a clear container error rather than "forbidden bit".
     let mkv_path = data.join("clip.mkv");
-    let produced_mkv = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25",
-            "-frames:v",
-            "2",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libaom-av1",
-            "-cpu-used",
-            "8",
-        ])
-        .arg(&mkv_path)
-        .output()
-        .expect("ffmpeg produces MKV");
-    assert!(produced_mkv.status.success());
+    av1_stream(&mkv_path, 2, false, false);
     let mkv_str = mkv_path.to_str().unwrap();
     let mkv_inspect = run_cli_args(&data, &["--hevc-av1-inspect", mkv_str]);
     assert!(!mkv_inspect.status.success());
@@ -930,27 +1019,7 @@ fn relocated_binary_runs_without_on_disk_design_tree() {
 
     // Produce a real AV1 bitstream in the relocated directory for --hevc-av1-inspect.
     let av1_ivf = reloc.0.join("sample.ivf");
-    let produced = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25",
-            "-frames:v",
-            "2",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libaom-av1",
-            "-cpu-used",
-            "8",
-        ])
-        .arg(&av1_ivf)
-        .output()
-        .expect("ffmpeg produces sample.ivf");
-    assert!(produced.status.success());
+    av1_stream(&av1_ivf, 2, false, false);
 
     // 1. CLI commands and all 4 operations run cleanly (exit 0) from cwd with no design/.
     for args in [
@@ -1010,40 +1079,10 @@ fn relocated_binary_runs_without_on_disk_design_tree() {
 fn real_av1_and_hevc_hdr10_light_levels_parse_to_exact_nits() {
     let data = scratch_dir("hdr10-light-levels");
 
-    // 1. Real libx265 HDR10 Annex-B stream with Mastering Display (1000 nits max, 0.005 nits min)
+    // 1. HDR10 Annex-B stream with Mastering Display (1000 nits max, 0.005 nits min)
     // and Content Light Level (MaxCLL 1000 nits, MaxFALL 400 nits).
     let hevc_hdr = data.join("hdr10.hevc");
-    let x265_out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=128x96:rate=25",
-            "-frames:v",
-            "2",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "smpte2084",
-            "-colorspace",
-            "bt2020nc",
-            "-c:v",
-            "libx265",
-            "-x265-params",
-            "log-level=error:hdr10=1:repeat-headers=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400",
-        ])
-        .arg(&hevc_hdr)
-        .output()
-        .expect("ffmpeg libx265 runs");
-    assert!(
-        x265_out.status.success(),
-        "libx265 HDR10 failed: {}",
-        String::from_utf8_lossy(&x265_out.stderr)
-    );
+    hevc_hdr_stream(&hevc_hdr);
     let hevc_str = hevc_hdr.to_str().unwrap();
     let hevc_widgets = run_cli(&data, "--codec-widgets", json!({"stream": hevc_str}));
     let hevc_colour = &hevc_widgets["state"]["widget.disc-library.hdr-color"];
@@ -1063,45 +1102,9 @@ fn real_av1_and_hevc_hdr10_light_levels_parse_to_exact_nits() {
         "0 nits"
     );
 
-    // 2. Real libsvtav1 HDR10 IVF stream (when libsvtav1 is compiled into ffmpeg).
-    let encoders = Command::new("ffmpeg")
-        .arg("-encoders")
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    if encoders.contains("libsvtav1") {
-        let av1_hdr = data.join("svt-hdr10.ivf");
-        let svt_out = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=128x96:rate=25",
-                "-frames:v",
-                "2",
-                "-pix_fmt",
-                "yuv420p10le",
-                "-color_primaries",
-                "bt2020",
-                "-color_trc",
-                "smpte2084",
-                "-colorspace",
-                "bt2020nc",
-                "-c:v",
-                "libsvtav1",
-                "-svtav1-params",
-                "enable-hdr=1:mastering-display=G(0.265,0.690)B(0.150,0.060)R(0.680,0.320)WP(0.3127,0.3290)L(1000.0,0.005):content-light=1000,400",
-            ])
-            .arg(&av1_hdr)
-            .output()
-            .expect("ffmpeg libsvtav1 runs");
-        assert!(
-            svt_out.status.success(),
-            "libsvtav1 HDR10 failed: {}",
-            String::from_utf8_lossy(&svt_out.stderr)
-        );
+    {
+        let av1_hdr = data.join("hdr10.ivf");
+        av1_stream(&av1_hdr, 2, false, true);
         let av1_str = av1_hdr.to_str().unwrap();
         let av1_widgets = run_cli(&data, "--codec-widgets", json!({"stream": av1_str}));
         let av1_colour = &av1_widgets["state"]["widget.disc-library.hdr-color"];
@@ -1122,5 +1125,3 @@ fn real_av1_and_hevc_hdr10_light_levels_parse_to_exact_nits() {
         );
     }
 }
-
-

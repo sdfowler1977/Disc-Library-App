@@ -11,6 +11,7 @@ pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
 pub(crate) mod matroska_stream;
+pub(crate) mod matroska_audio;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -1712,6 +1713,10 @@ pub(crate) fn matroska_compressed_audio(
         track.video_delay_ms = u64::try_from(delay_ns.checked_add(500_000).ok_or("Matroska audio delay overflow")? / 1_000_000)
             .map_err(|_| "Matroska picture delay exceeds output precision")?;
     }
+    // Match the preferred-first order used for decoded soundtracks and
+    // MP4 passthrough. Sort complete tracks only after all per-track timing
+    // and payloads have been associated with their original track numbers.
+    output.sort_by_key(|track| !track.spec.language_iso639_2.eq_ignore_ascii_case(b"eng"));
     Ok(Some(output))
 }
 
@@ -1808,6 +1813,7 @@ pub(crate) fn read_matroska_audio_tracks_in_order(
             idx,
             Some(budget.remaining() as u64),
             false,
+            None,
         )?;
         budget.claim_items::<f32>(track.samples.capacity())?;
         out.push((track, is_default));
@@ -2211,15 +2217,25 @@ pub(crate) fn read_matroska_audio_track(
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
     let (sound, _, bytes_read, decode_peak_bytes) =
-        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true, None)?;
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
-fn read_matroska_audio_track_inner(
+pub(crate) fn read_matroska_audio_track_with_peak(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,
     sort_english_first: bool,
+) -> Result<(Soundtrack, bool, u64, u64), String> {
+    read_matroska_audio_track_inner(path, track_index, budget_bytes, sort_english_first, None)
+}
+
+pub(crate) fn read_matroska_audio_track_inner(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+    sort_english_first: bool,
+    mut timeline: Option<&mut matroska_audio::Timeline<'_>>,
 ) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
@@ -2292,6 +2308,14 @@ fn read_matroska_audio_track_inner(
         }
         let span = packet.span;
         let len = span.len()?;
+        if let Some(clock) = timeline.as_deref_mut() {
+            let decoded = match &sink {
+                MkvStreamDecode::Aac { pcm, .. } | MkvStreamDecode::Alac { pcm, .. }
+                | MkvStreamDecode::Pcm { pcm } => Some(pcm.len() / track.channels),
+                _ => None,
+            };
+            clock.packet(file, track, packet, decoded)?;
+        }
         bytes_read = bytes_read.checked_add(len as u64).ok_or("Matroska audio size overflow")?;
         let live = match &mut sink {
             MkvStreamDecode::Aac { dec, pcm } => {
@@ -3209,6 +3233,7 @@ pub(crate) struct MkvPrecisionIndex {
     pub(crate) chroma: disc_library::time_remap::ChromaSubsampling,
     pub(crate) has_alpha: bool,
     pub(crate) color: disc_library::time_remap::ColorMetadata,
+    pub(crate) color_explicit: bool,
     pub(crate) codec: String,
     pub(crate) private: Vec<u8>,
     pub(crate) fourcc: [u8; 4],
@@ -3264,7 +3289,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         .color
         .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
     let fourcc = video.fourcc();
-    let (bit_depth, chroma, has_alpha, color) = match video.codec.as_str() {
+    let (bit_depth, chroma, has_alpha, color, color_explicit) = match video.codec.as_str() {
         "V_MPEGH/ISO/HEVC" => {
             let cfg = crate::hevc_av1::parse_hvcc(&video.private)?;
             let ch = match cfg.chroma_format {
@@ -3283,6 +3308,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                 ch,
                 false,
                 video.color.or(sps_col).unwrap_or(fallback_color),
+                video.color.is_some() || sps_col.is_some(),
             )
         }
         "V_MPEG4/ISO/AVC" => (
@@ -3290,6 +3316,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             disc_library::time_remap::ChromaSubsampling::Yuv420,
             false,
             fallback_color,
+            video.color.is_some(),
         ),
         "V_QUICKTIME" => {
             // The QuickTime ImageDescription carries the ProRes fourcc behind
@@ -3309,6 +3336,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                     },
                     profile.is_444(),
                     fallback_color,
+                    video.color.is_some(),
                 ),
                 None => {
                     return Err(format!(
@@ -3324,18 +3352,21 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                 disc_library::time_remap::ChromaSubsampling::Yuv444,
                 true,
                 fallback_color,
+                video.color.is_some(),
             ),
             b"v210" => (
                 10u8,
                 disc_library::time_remap::ChromaSubsampling::Yuv422,
                 false,
                 fallback_color,
+                video.color.is_some(),
             ),
             other if crate::footage::yuv16_chroma_for_fourcc(other).is_some() => (
                 16u8,
                 crate::footage::yuv16_chroma_for_fourcc(other).unwrap(),
                 false,
                 fallback_color,
+                video.color.is_some(),
             ),
             _ => {
                 return Err(format!(
@@ -3386,6 +3417,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         chroma,
         has_alpha,
         color,
+        color_explicit,
         codec: video.codec.clone(),
         private: video.private.clone(),
         fourcc,
@@ -4403,5 +4435,81 @@ mod tests {
         assert_eq!(parsed.number, 2);
         assert_eq!(parsed.language, *b"fra");
         assert_eq!(parsed.name, "French");
+    }
+
+    #[test]
+    fn matroska_precision_index_preserves_explicit_bt709_colour_flag() {
+        let build_mkv = |colour_children: Option<&[u8]>| -> Vec<u8> {
+            let mut geometry = [
+                element(&[0xB0], &[1]),
+                element(&[0xBA], &[1]),
+                element(&[0x2E, 0xB5, 0x24], b"b64a"),
+            ]
+            .concat();
+            if let Some(children) = colour_children {
+                geometry.extend(element(&[0x55, 0xB0], children));
+            }
+            let track = [
+                element(&[0xD7], &[1]),
+                element(&[0x83], &[1]),
+                element(&[0x86], b"V_UNCOMPRESSED"),
+                element(&[0x23, 0xE3, 0x83], &41_666_666u32.to_be_bytes()),
+                element(&[0xE0], &geometry),
+            ]
+            .concat();
+            let block = [
+                0x81, 0x00, 0x00, 0x80,
+                0xFF, 0xFF, 0x40, 0x00, 0x80, 0x00, 0xC0, 0x00,
+            ];
+            let cluster_body = [element(&[0xE7], &[0]), element(&[0xA3], &block)].concat();
+            let mut data = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"matroska"));
+            let segment_body = [
+                element(&[0x15, 0x49, 0xA9, 0x66], &element(&[0x2A, 0xD7, 0xB1], &[1])),
+                element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)),
+                element(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body),
+            ]
+            .concat();
+            data.extend(element(&[0x18, 0x53, 0x80, 0x67], &segment_body));
+            data
+        };
+
+        // 1. Explicit BT.709 Matroska Colour tags must set color_explicit = true.
+        let bt709_colour = [
+            element(&[0x55, 0xB1], &[1]), // MatrixCoefficients = BT.709
+            element(&[0x55, 0xB2], &[16]),
+            element(&[0x55, 0xB9], &[1]), // Range = broadcast/limited
+            element(&[0x55, 0xBA], &[1]), // TransferCharacteristics = BT.709
+            element(&[0x55, 0xBB], &[1]), // Primaries = BT.709
+        ]
+        .concat();
+        let explicit_path = media_path("explicit-bt709.mkv");
+        std::fs::write(&explicit_path, build_mkv(Some(&bt709_colour))).unwrap();
+        let explicit_idx = probe_matroska_precision_index(&explicit_path).unwrap();
+        assert_eq!(explicit_idx.color, disc_library::time_remap::ColorMetadata::bt709());
+        assert!(explicit_idx.color_explicit, "explicit BT.709 Matroska tags must be preserved");
+        let explicit_header = crate::footage::probe_precision_header(&explicit_path).unwrap();
+        assert_eq!(explicit_header.color, disc_library::time_remap::ColorMetadata::bt709());
+        assert!(explicit_header.color_explicit, "probe_precision_header must preserve explicit BT.709");
+        let explicit_reader = crate::footage::PrecisionVideoReader::open(&explicit_path, 2).unwrap();
+        assert!(explicit_reader.header().color_explicit, "PrecisionVideoReader must preserve explicit BT.709");
+
+        // 2. Absent Colour element must keep color_explicit = false.
+        let untagged_path = media_path("untagged.mkv");
+        std::fs::write(&untagged_path, build_mkv(None)).unwrap();
+        let untagged_idx = probe_matroska_precision_index(&untagged_path).unwrap();
+        assert_eq!(untagged_idx.color, disc_library::time_remap::ColorMetadata::bt709());
+        assert!(!untagged_idx.color_explicit, "untagged Matroska must keep color_explicit = false");
+        let untagged_header = crate::footage::probe_precision_header(&untagged_path).unwrap();
+        assert!(!untagged_header.color_explicit);
+        let untagged_reader = crate::footage::PrecisionVideoReader::open(&untagged_path, 2).unwrap();
+        assert!(!untagged_reader.header().color_explicit);
+
+        // 3. Colour element carrying only BitsPerChannel (no primaries/transfer/matrix/range)
+        //    must still treat colourimetry as absent (color_explicit = false).
+        let bits_only_colour = element(&[0x55, 0xB2], &[16]);
+        let bits_only_path = media_path("bits-only.mkv");
+        std::fs::write(&bits_only_path, build_mkv(Some(&bits_only_colour))).unwrap();
+        let bits_only_idx = probe_matroska_precision_index(&bits_only_path).unwrap();
+        assert!(!bits_only_idx.color_explicit, "BitsPerChannel alone is not an explicit colour tag");
     }
 }

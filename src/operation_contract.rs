@@ -16,6 +16,22 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "combing_detection" => {
+            for key in ["source", "report", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for key in ["sensitivity", "motion_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            for key in ["min_pixels", "outline_width"] {
+                props[key] = json!({"type":"integer","minimum":1});
+            }
+        }
+        "watch_state" => {
+            props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
+            props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
+            props["source"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -145,6 +161,83 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "jpeg_xl_sequence_export" => {
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            // Zero follows the source depth.
+            props["name"]["description"] =
+                json!("Filename pattern inside the output directory without path separators or traversal");
+            props["bit_depth"] = json!({
+                "type": ["integer", "string"],
+                "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
+            });
+            props["color_profile"] = json!({
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "srgb",
+                    "bt709",
+                    "display_p3",
+                    "p3_pq",
+                    "bt2020_sdr",
+                    "bt2020_pq",
+                    "bt2020_hlg",
+                    "linear_srgb",
+                    "linear_bt2020"
+                ]
+            });
+            props["icc_profile"] = json!({
+                "type": "string",
+                "description": "Optional path to an ICC profile file (.icc/.icm) to embed into each exported JPEG XL frame"
+            });
+            props["intensity_target"] = json!({
+                "type": "number",
+                "minimum": 0,
+                "maximum": 65504,
+                "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
+            });
+            props["encoding_mode"] = json!({
+                "type": "string",
+                "enum": ["auto", "modular", "vardct"],
+                "description": "JPEG XL coding mode (auto selects modular for lossless and vardct for lossy quality)"
+            });
+            props["progressive"] = json!({
+                "type": "boolean",
+                "description": "Enable progressive coding (multi-pass spectral in VarDCT, Haar Squeeze pyramid in Modular)"
+            });
+            props["passes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 11,
+                "description": "Progressive pass count (0 = automatic, 1..=11 per ISO/IEC 18181-1)"
+            });
+            props["max_icc_profile_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Maximum ICC profile size in bytes (default 67108864; 0 = uncapped; automatically uncapped in YOLO mode)"
+            });
+            props["memory_budget_bytes"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Optional resident memory budget override in bytes (0 = follow active Standard/Performance/YOLO budget policy)"
+            });
+            props["accelerator"] = json!({
+                "type": "string",
+                "enum": ["auto", "gpu", "simd", "cpu"],
+                "description": "Hardware acceleration policy (auto probes GPU -> CPU SIMD -> multicore scalar CPU fallback)"
+            });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["read_cache_frames"] = json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Decoded frame cache capacity per video reader (0 = automatic for active Standard/Performance/YOLO resource mode; positive values floor at 2 slots)"
+            });
+            props["overwrite"] = json!({
+                "type": "boolean",
+                "description": "Allow replacing existing output files (defaults to false; refuses collisions before writing)"
+            });
+            props["yolo"] = json!({"type":"boolean"});
+        }
         "halftone_print" => {
             props["cell_size"] = json!({"type":"integer","minimum":1});
             props["angle"] = json!({"type":"number","minimum":0,"maximum":180});
@@ -157,6 +250,75 @@ fn properties(name: &str, props: &mut Value) {
             for key in ["ink", "paper"] {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
+        }
+        "kaleidoscope" => {
+            props["segments"] = json!({"type":"integer","minimum":1});
+            props["center_x"] = json!({"type":"number"});
+            props["center_y"] = json!({"type":"number"});
+            props["rotation"] = json!({"type":"number"});
+            props["source_rotation"] = json!({"type":"number"});
+            props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_mode"] = json!({"type":"string","enum":["mirror","clamp","wrap","transparent","color"]});
+            props["edge_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["sampling"] = json!({"type":"string","enum":["bicubic","bilinear","lanczos"]});
+            props["keyframes"] = json!({
+                "type": "array",
+                "items": record(json!({
+                    "time_ms": uint,
+                    "frame": uint,
+                    "center_x": {"type":"number"},
+                    "center_y": {"type":"number"},
+                    "rotation": {"type":"number"},
+                    "zoom": {"type":"number","exclusiveMinimum":0},
+                    "easing": {"type":"string","enum":["linear","hold","ease_in","ease_out","ease_in_out"]}
+                }))
+            });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+        }
+        "tilt_shift" => {
+            props["position"] = json!({"type":"number"});
+            props["angle"] = json!({"type":"number"});
+            props["focus_width"] = json!({"type":"number","minimum":0});
+            props["transition_width"] = json!({"type":"number","minimum":0});
+            props["max_blur"] = json!({"type":"number","minimum":0});
+            props["saturation"] = json!({"type":"number","minimum":0});
+            props["contrast"] = json!({"type":"number","minimum":0});
+            props["preview_focus"] = json!({"type":"boolean"});
+            props["preview_frame"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            props["keyframes"] = json!({
+                "type": "array",
+                "items": record(json!({
+                    "time_seconds": {"type": "number", "minimum": 0},
+                    "frame": {"type": "integer", "minimum": 0},
+                    "position": {"type": "number"},
+                    "angle": {"type": "number"},
+                    "focus_width": {"type": "number", "minimum": 0},
+                    "transition_width": {"type": "number", "minimum": 0},
+                    "max_blur": {"type": "number", "minimum": 0},
+                    "saturation": {"type": "number", "minimum": 0},
+                    "contrast": {"type": "number", "minimum": 0},
+                    "easing": {"type": "string", "enum": ["linear", "hold", "ease_in", "ease_out", "ease_in_out"]}
+                }))
+            });
+        }
+        "watercolor_effect" => {
+            props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
+            props["palette_detail"] = json!({
+                "type":"integer",
+                "minimum":crate::watercolor_effect::MIN_PALETTE_DETAIL,
+                "maximum":crate::watercolor_effect::MAX_PALETTE_DETAIL
+            });
+            props["paper_texture"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["temporal_smooth"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["paper_color"] = json!({"type":"string","minLength":0,"maxLength":7});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
         }
         "psd_sequence" => {
             props["bit_depth"] = json!({"type":"integer","enum":[1,8,16,32]});
@@ -245,6 +407,16 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "subtitle_image_recognition" => {
+            // The confidence of a reading is a fraction of one, and the time a
+            // cue moves by may be a negative number of milliseconds.
+            props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["offset_ms"] = json!({"type":"integer"});
+            props["space_gap"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({"type":"boolean"});
+        }
         "watch_folder_auto_convert" => {
             props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
             props["queue"] = text.clone();
@@ -450,13 +622,35 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
+    if name == "audio_tremolo" {
+        schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
+        let props = &mut schema["properties"];
+        for key in ["source", "output"] {
+            props[key]["minLength"] = json!(1);
+        }
+        for key in ["depth", "mix"] {
+            props[key] = json!({"type":"number","minimum":0,"maximum":1});
+        }
+        props["rate_hz"] = json!({"type":"number","exclusiveMinimum":0});
+        props["square_smoothing"] = json!({"type":"number","exclusiveMinimum":0,"maximum":0.5,
+            "default":0.05,"description":"Duration of each smoothed edge as a fraction of the period"});
+        props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+    }
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
+    }
+    if name == "combing_detection" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "motion_graphics" {
+    if name == "watch_state" {
+        schema["required"] = json!(["action"]);
+        schema["additionalProperties"] = json!(false);
+    } else if name == "motion_graphics" {
         let defs = props["template"]
             .as_object_mut()
             .unwrap()
@@ -568,10 +762,10 @@ mod tests {
             Some("boolean") => json!(true),
             Some("number")
                 if schema["exclusiveMinimum"].is_number()
-                    && schema["exclusiveMaximum"].is_number() =>
+                    && (schema["exclusiveMaximum"].is_number() || schema["maximum"].is_number()) =>
             {
                 let low = schema["exclusiveMinimum"].as_f64().unwrap();
-                let high = schema["exclusiveMaximum"].as_f64().unwrap();
+                let high = schema["exclusiveMaximum"].as_f64().or_else(|| schema["maximum"].as_f64()).unwrap();
                 json!((low + high) / 2.0)
             }
             Some("integer") | Some("number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
@@ -772,6 +966,134 @@ mod tests {
             )
             .is_err(),
             "contract must still refuse cell_size == 0"
+        );
+    }
+
+    #[test]
+    fn kaleidoscope_contract_has_no_artificial_caps_and_validates_keyframes() {
+        let entry = direct("kaleidoscope", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(props["segments"].get("maximum").is_none(), "{}", props["segments"]);
+        assert!(props["zoom"].get("maximum").is_none(), "{}", props["zoom"]);
+        assert!(props["workers"].get("maximum").is_none(), "{}", props["workers"]);
+        check(
+            "kaleidoscope",
+            &json!({
+                "source": "in.mp4",
+                "output": "out.mov",
+                "segments": 128,
+                "zoom": 12.5,
+                "workers": 96,
+                "keyframes": [
+                    {"time_ms": 0, "center_x": 0.25, "center_y": 0.25, "rotation": 0.0, "zoom": 1.0, "easing": "ease_in_out"},
+                    {"time_ms": 1000, "center_x": 0.75, "center_y": 0.75, "rotation": 360.0, "zoom": 2.5}
+                ]
+            }),
+            false,
+        )
+        .expect("contract accepts uncapped segments, zoom, workers and valid keyframes");
+        let wide = "340282366920938463463374607431768211457";
+        let request = json!({
+            "source": "in.ppm", "output": "out.ppm",
+            "segments": wide.parse::<serde_json::Number>().unwrap(),
+        });
+        for args in [
+            request.clone(),
+            json!({"input": request}),
+            json!({"input": request.to_string()}),
+        ] {
+            let normalized = normalize_operation("kaleidoscope", &args).unwrap();
+            assert_eq!(normalized["segments"].to_string(), wide);
+            check("kaleidoscope", &normalized, false).unwrap();
+        }
+        for bad in [json!(0), json!(-1), json!(1.5), json!(wide)] {
+            let mut invalid = request.clone();
+            invalid["segments"] = bad;
+            let error = check("kaleidoscope", &invalid, false).unwrap_err();
+            assert!(error.contains("segments"), "{error}");
+        }
+        assert!(check("kaleidoscope", &json!({"segments": 0}), false).is_err());
+        assert!(check("kaleidoscope", &json!({"zoom": 0.0}), false).is_err());
+        assert!(check("kaleidoscope", &json!({"blend": 1.5}), false).is_err());
+    }
+
+    #[test]
+    fn intro_credits_markers_contract_has_no_artificial_256_cap_on_workers() {
+        let entry = direct("intro_credits_markers", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        assert!(
+            props["workers"].get("maximum").is_none(),
+            "intro_credits_markers.workers must not carry an artificial maximum: {}",
+            props["workers"]
+        );
+        check(
+            "intro_credits_markers",
+            &json!({"action": "analyze", "source": "ep01.mp4", "workers": 512}),
+            false,
+        )
+        .expect("contract accepts workers > 256");
+        assert!(
+            check(
+                "intro_credits_markers",
+                &json!({"action": "analyze", "source": "ep01.mp4", "workers": -1}),
+                false,
+            )
+            .is_err(),
+            "contract must still refuse negative workers"
+        );
+    }
+
+    #[test]
+    fn tilt_shift_contract_has_no_artificial_caps_and_validates_keyframes() {
+        let entry = direct("tilt_shift", "", "{}");
+        let props = &entry["inputSchema"]["properties"];
+        for key in ["workers", "max_blur", "saturation", "contrast", "focus_width", "transition_width"] {
+            assert!(
+                props[key].get("maximum").is_none(),
+                "tilt_shift.{key} must not carry an artificial maximum: {}",
+                props[key]
+            );
+        }
+        check(
+            "tilt_shift",
+            &json!({
+                "source": "in.png",
+                "output": "out.png",
+                "position": 0.45,
+                "angle": -15.0,
+                "focus_width": 0.25,
+                "transition_width": 0.2,
+                "max_blur": 120.0,
+                "saturation": 2.5,
+                "contrast": 2.0,
+                "preview_focus": true,
+                "preview_frame": 2,
+                "workers": 96,
+                "keyframes": [
+                    {"time_seconds": 0.0, "position": 0.2, "easing": "linear"},
+                    {"time_seconds": 1.5, "position": 0.8, "max_blur": 24.0, "easing": "ease_in_out"}
+                ]
+            }),
+            false,
+        )
+        .expect("contract accepts full tilt_shift request with keyframes and high values");
+        assert!(
+            check(
+                "tilt_shift",
+                &json!({"source": "in.png", "output": "out.png", "max_blur": -1.0}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse negative max_blur"
+        );
+        assert!(
+            check(
+                "tilt_shift",
+                &json!({"source": "in.png", "output": "out.png", "unknown_knob": 1}),
+                false,
+            )
+            .is_err(),
+            "contract must refuse unknown fields"
         );
     }
 }

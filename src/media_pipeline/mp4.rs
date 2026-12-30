@@ -497,6 +497,10 @@ pub struct Mp4Writer {
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
     color_nclx: Option<(u16, u16, u16, bool)>,
+    color_icc: Option<Vec<u8>>,
+    /// The boxes of the visual sample entry that carry the high dynamic
+    /// range signalling of the picture.
+    hdr_boxes: Vec<([u8; 4], Vec<u8>)>,
     avcc_record: Vec<u8>,
     /// False when the visual sample entry carries no configuration box.
     ///
@@ -633,6 +637,8 @@ impl Mp4Writer {
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
             color_nclx: None,
+            color_icc: None,
+            hdr_boxes: Vec::new(),
             avcc_record: Vec::new(),
             video_has_config: true,
             video: VideoState {
@@ -744,6 +750,22 @@ impl Mp4Writer {
         full_range: bool,
     ) {
         self.color_nclx = Some((primaries, transfer, matrix, full_range));
+    }
+
+    /// Supply an ISO BMFF `colr` (`rICC`) ICC colour profile for the video track.
+    pub fn set_color_icc(&mut self, icc: Vec<u8>) {
+        self.color_icc = if icc.is_empty() { None } else { Some(icc) };
+    }
+
+    /// Carry the high dynamic range signalling of a picture into the file.
+    ///
+    /// The boxes are the ones the standard defines for the signalling of a
+    /// picture: the colour description, the mastering display colour volume,
+    /// the content light level and the HDR configuration records (`dvcC`/`dvvC`).
+    /// They are written into the visual sample entry, so a player reads the
+    /// light of the picture from the file itself.
+    pub fn set_hdr_boxes(&mut self, boxes: Vec<([u8; 4], Vec<u8>)>) {
+        self.hdr_boxes = boxes;
     }
 
     /// Preserve a rational source picture rate in the MP4 media clock.
@@ -1061,21 +1083,26 @@ impl Mp4Writer {
 
         if pts_ms > state.cursor_ms {
             let gap = (pts_ms - state.cursor_ms).min(u64::from(u32::MAX)) as u32;
-            const EMPTY_SPU: [u8; 2] = [0x00, 0x00];
-            state.sizes.push(EMPTY_SPU.len() as u32)?;
+            // A picture track is cleared with an empty VobSub packet; a timed
+            // text track is cleared with an empty text sample.
+            let empty: &[u8] = match state.format {
+                SubtitleFormat::Tx3g => &[],
+                SubtitleFormat::VobSub => &[0x00, 0x00],
+            };
+            state.sizes.push(empty.len() as u32)?;
             if let Err(err) = state.durations.push(gap.max(1)) {
                 let _ = state.sizes.pop();
                 return Err(err);
             }
             if let Err(err) = file
-                .write_all(&EMPTY_SPU)
+                .write_all(empty)
                 .map_err(|e| format!("Cannot write subtitle gap sample: {e}"))
             {
                 let _ = state.durations.pop();
                 let _ = state.sizes.pop();
                 return Err(err);
             }
-            state.len_rel += EMPTY_SPU.len() as u64;
+            state.len_rel += empty.len() as u64;
             state.cursor_ms = pts_ms;
         }
         let dur = duration_ms.clamp(1, u64::from(u32::MAX)) as u32;
@@ -1330,24 +1357,31 @@ impl Mp4Writer {
         // The picture track first, then the sound tracks in the order they
         // were declared. Each track comes from its own scratch file, so the
         // order the samples arrived in does not matter.
+        let schedule = super::compute::ConversionSchedule::current();
+        let preferred_chunk = schedule.as_ref().map_or(1 << 20, |s| {
+            s.io_bytes
+                .min(usize::try_from(payload_len).unwrap_or(usize::MAX).max(1))
+                .max(1)
+        });
+        let fallback_chunk = preferred_chunk.min(64 << 10).max(1);
         let mut buffer = match AccountedVec::try_with_exact_capacity(
-            1 << 20,
+            preferred_chunk,
             "mp4_writer:copy_buffer",
             "mdat copy buffer",
             self.yolo,
         ) {
             Ok(mut buf) => {
-                buf.resize_filled(1 << 20, 0u8, "mdat copy buffer")?;
+                buf.resize_filled(preferred_chunk, 0u8, "mdat copy buffer")?;
                 buf
             }
             Err(_) => {
                 let mut buf = AccountedVec::try_with_exact_capacity(
-                    64 << 10,
+                    fallback_chunk,
                     "mp4_writer:copy_buffer",
                     "mdat copy buffer",
                     self.yolo,
                 )?;
-                buf.resize_filled(64 << 10, 0u8, "mdat copy buffer")?;
+                buf.resize_filled(fallback_chunk, 0u8, "mdat copy buffer")?;
                 buf
             }
         };
@@ -1368,6 +1402,9 @@ impl Mp4Writer {
                 }
                 out.write_all(&buffer.as_slice()[..read])
                     .map_err(|e| format!("Cannot write the media payload: {e}"))?;
+                if let Some(s) = &schedule {
+                    s.record_transfer(read);
+                }
             }
             Ok(())
         };
@@ -1664,6 +1701,22 @@ impl Mp4Writer {
             colr_body.push(if full_range { 0x80 } else { 0x00 });
             vis_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
         }
+        if let Some(ref icc) = self.color_icc {
+            let mut colr_body = Vec::with_capacity(4 + icc.len());
+            colr_body.extend_from_slice(b"rICC");
+            colr_body.extend_from_slice(icc);
+            vis_body.extend_from_slice(&box_wrap(b"colr", &colr_body));
+        }
+        // The signalling of a high dynamic range picture travels in the
+        // sample entry itself. The colour description is written above from
+        // the writer's own reading of the picture, so the copy the signalling
+        // carries is left out here.
+        for (code, body) in &self.hdr_boxes {
+            if *code == *b"colr" && self.color_nclx.is_some() {
+                continue;
+            }
+            vis_body.extend_from_slice(&box_wrap(code, body));
+        }
         let avc1 = box_wrap(&self.video_fourcc, &vis_body);
 
         let mut stsd_body = Vec::with_capacity(4 + avc1.len());
@@ -1782,46 +1835,7 @@ impl Mp4Writer {
         let dur_secs = (f64::from(media_dur) / f64::from(sr)).max(0.1);
         let avg_bps = ((total_audio_bytes as f64 * 8.0) / dur_secs).clamp(64_000.0, 1_536_000.0) as u32;
 
-        let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
-            AudioCodec::Aac {
-                audio_specific_config,
-            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
-            AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(&state.header)),
-            AudioCodec::Alac { magic_cookie } => {
-                let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
-                (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
-            }
-            AudioCodec::Pcm { depth } => {
-                let fmt = PcmFormat::output(*depth);
-                let cfg = if matches!(
-                    fmt.depth,
-                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
-                ) {
-                    let flag = u16::from(fmt.order == PcmOrder::Little);
-                    box_wrap(b"enda", &flag.to_be_bytes())
-                } else {
-                    Vec::new()
-                };
-                (fmt.entry, fmt.depth.bits(), cfg)
-            }
-        };
-
-        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
-        entry_body.extend_from_slice(&[0u8; 6]);
-        entry_body.extend_from_slice(&1u16.to_be_bytes());
-        entry_body.extend_from_slice(&[0u8; 8]);
-        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
-        entry_body.extend_from_slice(&sample_bits.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&0u16.to_be_bytes());
-        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
-        entry_body.extend_from_slice(&codec_cfg);
-        let sample_entry = box_wrap(fourcc, &entry_body);
-
-        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
-        stsd_body.extend_from_slice(&1u32.to_be_bytes());
-        stsd_body.extend_from_slice(&sample_entry);
-        let stsd = full_box(b"stsd", 0, 0, &stsd_body);
+        let stsd = Self::audio_sample_description(spec, &state.header, avg_bps);
 
         let stsc = write_stsc_single_chunk(sample_count);
         let stco = write_stco_or_co64(chunk_offset, use_co64);
@@ -1864,6 +1878,50 @@ impl Mp4Writer {
         end_box_into(out, minf_pos)?;
         end_box_into(out, mdia_pos)?;
         end_box_into(out, trak_pos)
+    }
+
+    fn audio_sample_description(spec: &AudioTrackSpec, header: &[u8], avg_bps: u32) -> Vec<u8> {
+        let sr = spec.sample_rate.max(1);
+        let (fourcc, sample_bits, codec_cfg) = match &spec.codec {
+            AudioCodec::Aac {
+                audio_specific_config,
+            } => (b"mp4a", 16u16, write_esds_aac(audio_specific_config, avg_bps)),
+            AudioCodec::Ac3 => (b"ac-3", 16u16, write_dac3(header)),
+            AudioCodec::Alac { magic_cookie } => {
+                let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
+                (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
+            }
+            AudioCodec::Pcm { depth } => {
+                let fmt = PcmFormat::output(*depth);
+                let cfg = if matches!(
+                    fmt.depth,
+                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+                ) {
+                    let flag = u16::from(fmt.order == PcmOrder::Little);
+                    box_wrap(b"enda", &flag.to_be_bytes())
+                } else {
+                    Vec::new()
+                };
+                (fmt.entry, fmt.depth.bits(), cfg)
+            }
+        };
+
+        let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
+        entry_body.extend_from_slice(&[0u8; 6]);
+        entry_body.extend_from_slice(&1u16.to_be_bytes());
+        entry_body.extend_from_slice(&[0u8; 8]);
+        entry_body.extend_from_slice(&spec.channels.to_be_bytes());
+        entry_body.extend_from_slice(&sample_bits.to_be_bytes());
+        entry_body.extend_from_slice(&0u16.to_be_bytes());
+        entry_body.extend_from_slice(&0u16.to_be_bytes());
+        entry_body.extend_from_slice(&(sr.min(0xFFFF) << 16).to_be_bytes());
+        entry_body.extend_from_slice(&codec_cfg);
+        let sample_entry = box_wrap(fourcc, &entry_body);
+
+        let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&sample_entry);
+        full_box(b"stsd", 0, 0, &stsd_body)
     }
 
     fn write_subtitle_trak_into(
@@ -2444,6 +2502,23 @@ fn write_hdlr(handler_type: &[u8; 4], name: &str) -> Vec<u8> {
     full_box(b"hdlr", 0, 0, &body)
 }
 
+fn audio_description(
+    fourcc: &[u8; 4], channels: u16, bits: u16, rate: u32, config: &[u8],
+) -> Vec<u8> {
+    let mut entry = Vec::with_capacity(28 + config.len());
+    entry.extend_from_slice(&[0u8; 6]);
+    entry.extend_from_slice(&1u16.to_be_bytes());
+    entry.extend_from_slice(&[0u8; 8]);
+    entry.extend_from_slice(&channels.to_be_bytes());
+    entry.extend_from_slice(&bits.to_be_bytes());
+    entry.extend_from_slice(&[0u8; 4]);
+    entry.extend_from_slice(&(rate.min(0xFFFF) << 16).to_be_bytes());
+    entry.extend_from_slice(config);
+    let mut body = 1u32.to_be_bytes().to_vec();
+    body.extend(box_wrap(fourcc, &entry));
+    full_box(b"stsd", 0, 0, &body)
+}
+
 fn write_stco_or_co64(offset: u64, force_co64: bool) -> Vec<u8> {
     if force_co64 || offset > u64::from(u32::MAX) {
         let mut body = Vec::with_capacity(12);
@@ -2559,6 +2634,13 @@ pub struct Mp4Track {
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
     pub color_description: Option<(u16, u16, u16, Option<bool>)>,
+    /// Container ICC colour profile from a `colr` (`rICC`/`prof`) box.
+    pub color_icc: Option<Vec<u8>>,
+    /// The boxes of the visual sample entry that carry the high dynamic
+    /// range signalling of the picture: the colour description, the
+    /// mastering display colour volume, the content light level and the
+    /// HDR configuration records (`dvcC`/`dvvC`).
+    pub hdr_boxes: Vec<([u8; 4], Vec<u8>)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
@@ -2813,6 +2895,36 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
     iter_boxes(rest)
         .find(|(code, _)| code == fourcc)
         .map(|(_, (start, end))| &rest[start..end])
+}
+
+/// Copy the high dynamic range signalling boxes of a visual sample entry's
+/// child payload (`body[78..]`), reserving R16 memory budget before each
+/// allocation.
+///
+/// The bodies are kept byte for byte, so a record the product does not
+/// interpret is still carried into the file it belongs in.
+fn copy_hdr_boxes_budgeted(
+    children: &[u8],
+    yolo: bool,
+) -> R<(Vec<([u8; 4], Vec<u8>)>, Vec<BudgetLease>)> {
+    let mut hdr_boxes = Vec::new();
+    let mut leases = Vec::new();
+    for (code, (start, end)) in iter_boxes(children) {
+        if !matches!(&code, b"colr" | b"mdcv" | b"clli" | b"dvcC" | b"dvvC") {
+            continue;
+        }
+        if let Some(slice) = children.get(start..end) {
+            let (body, lease) = copy_slice_budgeted(
+                slice,
+                "mp4_reader:track_config",
+                "MP4 HDR signalling box",
+                yolo,
+            )?;
+            hdr_boxes.push((code, body));
+            leases.push(lease);
+        }
+    }
+    Ok((hdr_boxes, leases))
 }
 
 /// Read one top-level box without loading the rest of the file.
@@ -3439,7 +3551,7 @@ pub struct Mp4Metadata {
     pub tags: Vec<(String, String)>,
 }
 
-const ID3V1_GENRES: &[&str] = &[
+pub const ID3V1_GENRES: &[&str] = &[
     "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz",
     "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno",
     "Industrial", "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack", "Euro-Techno",
@@ -4702,6 +4814,19 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         "MP4 ALAC cookie",
         yolo,
     )?;
+    let (color_icc, icc_lease) = match parsed.color_icc {
+        Some(slice) => {
+            let (bytes, lease) = copy_slice_budgeted(
+                slice,
+                "mp4_reader:track_config",
+                "MP4 color ICC profile",
+                yolo,
+            )?;
+            (Some(bytes), lease)
+        }
+        None => (None, BudgetLease::empty()),
+    };
+    let (hdr_boxes, hdr_leases) = copy_hdr_boxes_budgeted(parsed.hdr_children, yolo)?;
 
     let mut sample_delta = 0u32;
     let mut duration_ticks = 0u64;
@@ -4928,6 +5053,8 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         full_range: color_description.and_then(|(_, _, _, fr)| fr),
         color_nclx,
         color_description,
+        color_icc,
+        hdr_boxes,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -4948,21 +5075,21 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         sync_samples,
         composition_offsets,
     };
-    Ok(Some((
-        track,
-        vec![
-            name_lease,
-            codec_lease,
-            avcc_lease,
-            asc_lease,
-            alac_lease,
-            durations_lease,
-            sizes_lease,
-            offsets_lease,
-            sync_lease,
-            ctts_lease,
-        ],
-    )))
+    let mut leases = vec![
+        name_lease,
+        codec_lease,
+        avcc_lease,
+        asc_lease,
+        alac_lease,
+        icc_lease,
+        durations_lease,
+        sizes_lease,
+        offsets_lease,
+        sync_lease,
+        ctts_lease,
+    ];
+    leases.extend(hdr_leases);
+    Ok(Some((track, leases)))
 }
 
 /// Work out where each sample starts, following the sample-to-chunk table,
@@ -5026,6 +5153,8 @@ struct ParsedStsd<'a> {
     field_order: Option<(u8, u8)>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_description: Option<(u16, u16, u16, Option<bool>)>,
+    color_icc: Option<&'a [u8]>,
+    hdr_children: &'a [u8],
     audio_specific_config: [u8; 2],
     audio_specific_config_raw: &'a [u8],
     alac_cookie: &'a [u8],
@@ -5048,6 +5177,8 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
     let mut field_order = None;
     let mut color_nclx = None;
     let mut color_description = None;
+    let mut color_icc: Option<&'a [u8]> = None;
+    let mut hdr_children: &'a [u8] = &[];
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw: &'a [u8] = &[];
     let mut alac_cookie: &'a [u8] = &[];
@@ -5117,20 +5248,29 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
                 field_order = Some((fiel[0], fiel[1]));
             }
         }
-        if let Some(colr) = find_child_box(body, 78, b"colr") {
-            if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
-                let primaries = u16::from_be_bytes([colr[4], colr[5]]);
-                let transfer = u16::from_be_bytes([colr[6], colr[7]]);
-                let matrix = u16::from_be_bytes([colr[8], colr[9]]);
-                let full_range = if &colr[0..4] == b"nclx" && colr.len() >= 11 {
-                    Some((colr[10] & 0x80) != 0)
-                } else {
-                    None
-                };
-                color_description = Some((primaries, transfer, matrix, full_range));
-                color_nclx = Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
+        if let Some(children) = body.get(78..) {
+            for (tag, (cstart, cend)) in iter_boxes(children) {
+                if &tag == b"colr" {
+                    let colr = &children[cstart..cend];
+                    if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
+                        let primaries = u16::from_be_bytes([colr[4], colr[5]]);
+                        let transfer = u16::from_be_bytes([colr[6], colr[7]]);
+                        let matrix = u16::from_be_bytes([colr[8], colr[9]]);
+                        let full_range = if &colr[0..4] == b"nclx" && colr.len() >= 11 {
+                            Some((colr[10] & 0x80) != 0)
+                        } else {
+                            None
+                        };
+                        color_description = Some((primaries, transfer, matrix, full_range));
+                        color_nclx =
+                            Some((primaries, transfer, matrix, full_range.unwrap_or(false)));
+                    } else if colr.len() > 4 && matches!(&colr[0..4], b"rICC" | b"prof") {
+                        color_icc = Some(&colr[4..]);
+                    }
+                }
             }
         }
+        hdr_children = body.get(78..).unwrap_or(&[]);
     } else if matches!(
         &code,
         b"mp4a"
@@ -5274,6 +5414,8 @@ fn parse_stsd<'a>(stsd: &'a [u8], video: bool) -> Option<ParsedStsd<'a>> {
         field_order,
         color_nclx,
         color_description,
+        color_icc,
+        hdr_children,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -5494,11 +5636,26 @@ pub fn read_sample_into(
         .get(index)
         .ok_or_else(|| "Sample offset out of range".to_string())?;
     use std::io::{Read, Seek, SeekFrom};
+    let schedule = super::compute::ConversionSchedule::current();
+    if let Some(s) = &schedule {
+        if u64::from(size) > s.memory_bytes {
+            return Err("Media sample exceeds conversion memory budget".into());
+        }
+        buffer.try_reserve_exact((size as usize).saturating_sub(buffer.len()))
+            .map_err(|e| format!("Sample buffer: {e}"))?;
+    }
     buffer.resize(size as usize, 0);
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Cannot seek to the sample: {e}"))?;
-    file.read_exact(buffer)
-        .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    if let Some(s) = schedule {
+        for block in buffer.chunks_mut(s.io_bytes) {
+            file.read_exact(block).map_err(|e| format!("Cannot read the sample: {e}"))?;
+            s.record_transfer(block.len());
+        }
+    } else {
+        file.read_exact(buffer)
+            .map_err(|e| format!("Cannot read the sample: {e}"))?;
+    }
     Ok(())
 }
 
@@ -5510,6 +5667,57 @@ pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>
     let mut buffer = Vec::new();
     read_sample_into(file, track, index, &mut buffer)?;
     Ok(buffer)
+}
+
+/// Visit a sequenced sample stream without changing its mux order. Independent
+/// file descriptions avoid races between seeks. A window shares its byte
+/// allowance across all readers, including the cost of tiny/empty samples.
+pub fn visit_samples<'a, T: Sync>(
+    source: &Path,
+    samples: impl IntoIterator<Item = (&'a Mp4Track, usize, T)>,
+    mut consume: impl FnMut(T, Vec<u8>) -> R<()>,
+) -> R<()> {
+    let mut file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
+    let Some(schedule) = super::compute::ConversionSchedule::current() else {
+        for (track, i, key) in samples {
+            consume(key, read_sample(&mut file, track, i)?)?;
+        }
+        return Ok(());
+    };
+    let mut readers = vec![std::sync::Mutex::new(file)];
+    let mut samples = samples.into_iter().peekable();
+    let mut window = Vec::new();
+    while samples.peek().is_some() {
+        let mut bytes = 0usize;
+        while let Some((track, i, _)) = samples.peek() {
+            let size = *track.sizes.get(*i).ok_or("Sample index out of range")? as usize;
+            let cost = size.saturating_add(
+                2 * (std::mem::size_of::<R<Vec<u8>>>() + std::mem::size_of::<T>() + 16),
+            );
+            if !window.is_empty() && bytes.saturating_add(cost) > schedule.io_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(cost);
+            window.push(samples.next().unwrap());
+        }
+        while readers.len() < schedule.workers.min(window.len()) {
+            let Ok(reader) = File::open(source) else {
+                break;
+            };
+            readers.push(std::sync::Mutex::new(reader));
+        }
+        let buffers = schedule.ordered(window.len(), |i| {
+            let (track, s, _) = &window[i];
+            let mut reader = readers[i % readers.len()]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            read_sample(&mut reader, track, *s)
+        });
+        for ((_, _, key), sample) in window.drain(..).zip(buffers) {
+            consume(key, sample?)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

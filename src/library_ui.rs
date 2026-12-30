@@ -186,6 +186,10 @@ struct Librarian {
     search_genre: String,
     search_collection: String,
     search_person: String,
+    search_artist: String,
+    search_album: String,
+    search_min_bitrate: String,
+    search_max_bitrate: String,
     search_min_duration: String,
     search_max_duration: String,
     search_has_duplicate: Option<bool>,
@@ -239,6 +243,9 @@ impl App {
             self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
         }
         self.lib.convert_view = true;
+        if let Err(error) = crate::engine_cli::sync_memory_budget_settings() {
+            self.lib.note = error;
+        }
         self.lib.stream_view = false;
         self.lib.resync_view = false;
         self.lib.library_view = false;
@@ -542,6 +549,10 @@ impl App {
             "library-search-genre" => Some(&mut self.lib.search_genre),
             "library-search-collection" => Some(&mut self.lib.search_collection),
             "library-search-person" => Some(&mut self.lib.search_person),
+            "library-search-artist" => Some(&mut self.lib.search_artist),
+            "library-search-album" => Some(&mut self.lib.search_album),
+            "library-search-min-bitrate" => Some(&mut self.lib.search_min_bitrate),
+            "library-search-max-bitrate" => Some(&mut self.lib.search_max_bitrate),
             "library-search-audio-lang" => Some(&mut self.lib.search_audio_language),
             "library-search-sub-lang" => Some(&mut self.lib.search_subtitle_language),
             "library-search-codec" => Some(&mut self.lib.search_codec),
@@ -659,6 +670,10 @@ impl App {
             &self.lib.search_genre,
             &self.lib.search_collection,
             &self.lib.search_person,
+            &self.lib.search_artist,
+            &self.lib.search_album,
+            &self.lib.search_min_bitrate,
+            &self.lib.search_max_bitrate,
             &self.lib.search_min_duration,
             &self.lib.search_max_duration,
             &self.lib.search_limit,
@@ -685,6 +700,10 @@ impl App {
         self.lib.search_genre.clear();
         self.lib.search_collection.clear();
         self.lib.search_person.clear();
+        self.lib.search_artist.clear();
+        self.lib.search_album.clear();
+        self.lib.search_min_bitrate.clear();
+        self.lib.search_max_bitrate.clear();
         self.lib.search_min_duration.clear();
         self.lib.search_max_duration.clear();
         self.lib.search_has_duplicate = None;
@@ -735,10 +754,24 @@ impl App {
             ("genre", self.lib.search_genre.trim()),
             ("collection", self.lib.search_collection.trim()),
             ("person", self.lib.search_person.trim()),
+            ("artist", self.lib.search_artist.trim()),
+            ("album", self.lib.search_album.trim()),
         ] {
             if !value.is_empty() {
                 input[key] = value.into();
             }
+        }
+        if let Some(v) = self.parse_library_search_uint(
+            &self.lib.search_min_bitrate,
+            "min_bitrate_bps",
+        )? {
+            input["min_bitrate_bps"] = v.into();
+        }
+        if let Some(v) = self.parse_library_search_uint(
+            &self.lib.search_max_bitrate,
+            "max_bitrate_bps",
+        )? {
+            input["max_bitrate_bps"] = v.into();
         }
         if let Some(v) = self.parse_library_search_int(&self.lib.search_year_min, "year_min")? {
             input["year_min"] = v.into();
@@ -897,6 +930,10 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "watch" {
+            self.page = Page::Operations;
+            return self.operation_action("op:kind:watch_state");
+        }
         if let Some(action) = k.strip_prefix("radio-") {
             return self.radio_action(action);
         }
@@ -977,6 +1014,40 @@ impl App {
                 "convert-track-next" => {
                     self.lib.convert_audio_track = (self.lib.convert_audio_track + 1).min(15);
                 }
+                "convert-workers-dec" => {
+                    let configured = self
+                        .studio_settings
+                        .get_int("compute.parallel_encodes")
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let effective = crate::conversion_resources::Profile::current(
+                        crate::memory_budget::shared_config(),
+                    )
+                    .workers;
+                    let next = if configured == 0 {
+                        effective.saturating_sub(1).max(1)
+                    } else {
+                        configured.saturating_sub(1).max(1)
+                    };
+                    self.apply_studio_json_setting("compute.parallel_encodes", &next.to_string())?;
+                }
+                "convert-workers-inc" => {
+                    let configured = self
+                        .studio_settings
+                        .get_int("compute.parallel_encodes")
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    let effective = crate::conversion_resources::Profile::current(
+                        crate::memory_budget::shared_config(),
+                    )
+                    .workers;
+                    let next = if configured == 0 {
+                        effective.saturating_add(1)
+                    } else {
+                        configured.saturating_add(1)
+                    };
+                    self.apply_studio_json_setting("compute.parallel_encodes", &next.to_string())?;
+                }
                 "convert-run" => {
                     if self.lib.profiles.open {
                         return self.start_profile_job(false);
@@ -995,6 +1066,7 @@ impl App {
                         .lib
                         .convert_format
                         .min(crate::file_convert::TargetFormat::ALL.len() - 1)];
+                    crate::engine_cli::sync_memory_budget_settings()?;
                     let mut req = crate::file_convert::ConvertRequest::new(src.clone(), out.clone());
                     req.lossless = self.lib.convert_lossless && !fmt.is_audio_only();
                     req.height = if req.lossless { 0 } else { self.lib.convert_height };
@@ -1029,7 +1101,7 @@ impl App {
                     let (tx, rx) = mpsc::channel();
                     self.lib.convert_job = Some(rx);
                     self.lib.convert_pct = 0.0;
-                    self.lib.note = "Starting conversion…".into();
+                    self.lib.note = format!("Starting conversion · {} resources", req.resources.mode.label());
                     thread::spawn(move || {
                         let res = if src.is_dir() {
                             let tx_p = tx.clone();
@@ -2557,16 +2629,162 @@ impl App {
                 }
             }
 
-            c.panel(x, t + 552, span, 10, 4, FIELD, LINE);
+            c.panel(x, t + 544, span, 8, 4, FIELD, LINE);
             if self.lib.convert_pct > 0.0 {
                 let fill_w = ((span - 2) as f32 * self.lib.convert_pct.clamp(0.0, 1.0)) as i32;
                 if fill_w > 0 {
-                    c.fill_rect(x + 1, t + 553, fill_w, 8, CYAN);
+                    c.fill_rect(x + 1, t + 545, fill_w, 6, CYAN);
                 }
             }
-            c.txt(x, t + 572, span, &self.lib.note, 14, false, AMBER);
+            c.txt(x, t + 560, span, &self.lib.note, 14, false, AMBER);
 
             let busy = self.lib.convert_job.is_some();
+            use crate::memory_budget::ResourceMode;
+            let active_cfg = crate::memory_budget::shared_config();
+            let active = active_cfg.mode;
+            let effective_profile = crate::conversion_resources::Profile::current(active_cfg);
+            let cfg_workers = self
+                .studio_settings
+                .get_int("compute.parallel_encodes")
+                .unwrap_or(0)
+                .max(0) as usize;
+            let cfg_io = self
+                .studio_settings
+                .get_int("compute.io_chunk_bytes")
+                .unwrap_or(0)
+                .max(0) as usize;
+
+            c.panel(x, t + 588, span, 106, 10, FIELD, LINE);
+            let split_x = x + (span / 2).max(408);
+            c.txt(
+                x + 14,
+                t + 598,
+                split_x - x - 20,
+                "Workers (Auto follows mode; YOLO uses all cores)",
+                12,
+                true,
+                CYAN,
+            );
+            let wy = t + 622;
+            let mut wx = x + 14;
+            self.btn(
+                c,
+                wx,
+                wy,
+                32,
+                32,
+                if busy { "" } else { "lib:convert-workers-dec" },
+                "-",
+                0,
+            );
+            wx += 38;
+            let worker_badge = if cfg_workers == 0 {
+                format!("Auto ({})", effective_profile.workers)
+            } else if active.is_yolo() {
+                format!("{cfg_workers} (YOLO {})", effective_profile.workers)
+            } else {
+                format!("{cfg_workers} worker{}", if cfg_workers == 1 { "" } else { "s" })
+            };
+            c.txt(wx, wy + 7, 94, &worker_badge, 13, true, WHITE);
+            wx += 98;
+            self.btn(
+                c,
+                wx,
+                wy,
+                32,
+                32,
+                if busy { "" } else { "lib:convert-workers-inc" },
+                "+",
+                0,
+            );
+            wx += 40;
+            for (val, bw, lbl) in [
+                (0usize, 54i32, "Auto"),
+                (1, 34, "1"),
+                (2, 34, "2"),
+                (4, 34, "4"),
+            ] {
+                let action = format!("cfg:set:compute.parallel_encodes:{val}");
+                self.btn(
+                    c,
+                    wx,
+                    wy,
+                    bw,
+                    32,
+                    if busy { "" } else { &action },
+                    lbl,
+                    if cfg_workers == val { 2 } else { 0 },
+                );
+                wx += bw + 6;
+            }
+
+            c.txt(
+                split_x,
+                t + 598,
+                right - split_x - 14,
+                "I/O chunk size (Auto follows mode; YOLO uncapped)",
+                12,
+                true,
+                CYAN,
+            );
+            let mut ix = split_x;
+            for (bytes, bw, lbl) in [
+                (0usize, 54i32, "Auto"),
+                (64 << 10, 56, "64K"),
+                (256 << 10, 62, "256K"),
+                (1 << 20, 52, "1M"),
+                (4 << 20, 52, "4M"),
+                (16 << 20, 58, "16M"),
+            ] {
+                let action = format!("cfg:set:compute.io_chunk_bytes:{bytes}");
+                self.btn(
+                    c,
+                    ix,
+                    wy,
+                    bw,
+                    32,
+                    if busy { "" } else { &action },
+                    lbl,
+                    if cfg_io == bytes { 2 } else { 0 },
+                );
+                ix += bw + 6;
+            }
+            let io_label = if effective_profile.io_bytes >= (1 << 20)
+                && effective_profile.io_bytes % (1 << 20) == 0
+            {
+                format!("{} MiB", effective_profile.io_bytes >> 20)
+            } else if effective_profile.io_bytes >= 1024
+                && effective_profile.io_bytes % 1024 == 0
+            {
+                format!("{} KiB", effective_profile.io_bytes >> 10)
+            } else {
+                format!("{} B", effective_profile.io_bytes)
+            };
+            c.txt(
+                x + 14,
+                t + 664,
+                span - 28,
+                &format!(
+                    "Effective schedule: {} · {} worker slot{} · {} I/O chunk{}",
+                    active.label(),
+                    effective_profile.workers,
+                    if effective_profile.workers == 1 { "" } else { "s" },
+                    io_label,
+                    if active.is_yolo() { " · software caps lifted" } else { "" },
+                ),
+                12,
+                false,
+                SOFT,
+            );
+
+            let width = ((span - 212) / 3).min(150);
+            for (i, mode) in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo]
+                .into_iter().enumerate()
+            {
+                let action = format!("cfg:set:memory_budget.mode:{}", mode.key());
+                self.btn(c, x + (width + 8) * i as i32, bottom - 58, width, 38,
+                    if busy { "" } else { &action }, mode.label(), if mode == active { 2 } else { 0 });
+            }
             self.btn(
                 c,
                 right - 180,
@@ -3335,8 +3553,8 @@ impl App {
                 let active_sort = self.library_search_sort_field();
                 let mut sx = x + 100;
                 for (idx, field) in crate::library_search::SORT_FIELDS.iter().enumerate() {
-                    let row_y = if idx < 5 { t + 130 } else { t + 164 };
-                    if idx == 5 {
+                    let row_y = t + 130 + 34 * i32::try_from(idx / 5).unwrap_or(0);
+                    if idx % 5 == 0 {
                         sx = x + 100;
                     }
                     let btn_w = 104;
@@ -3373,6 +3591,10 @@ impl App {
                 let genre = self.lib.search_genre.clone();
                 let collection = self.lib.search_collection.clone();
                 let person = self.lib.search_person.clone();
+                let artist = self.lib.search_artist.clone();
+                let album = self.lib.search_album.clone();
+                let min_bitrate = self.lib.search_min_bitrate.clone();
+                let max_bitrate = self.lib.search_max_bitrate.clone();
                 let audio_lang = self.lib.search_audio_language.clone();
                 let sub_lang = self.lib.search_subtitle_language.clone();
                 let codec = self.lib.search_codec.clone();
@@ -3384,26 +3606,30 @@ impl App {
                 let limit = self.lib.search_limit.clone();
                 let offset = self.lib.search_offset.clone();
                 let workers = self.lib.search_workers.clone();
-                self.disc_field(c, x, t + 206, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
-                self.disc_field(c, x, t + 248, col_w, "library-search-collection", &collection, "Collection / series / album");
-                self.disc_field(c, x, t + 290, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
-                self.disc_field(c, x, t + 332, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
-                self.disc_field(c, x, t + 374, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
-                self.disc_field(c, x, t + 416, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
-                self.disc_field(c, col2, t + 206, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
-                self.disc_field(c, col2, t + 248, half_w, "library-search-year-min", &year_min, "Year min");
-                self.disc_field(c, col2 + half_w + 10, t + 248, half_w, "library-search-year-max", &year_max, "Year max");
-                self.disc_field(c, col2, t + 290, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
-                self.disc_field(c, col2 + half_w + 10, t + 290, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
-                self.disc_field(c, col2, t + 332, half_w, "library-search-limit", &limit, "Limit");
-                self.disc_field(c, col2 + half_w + 10, t + 332, half_w, "library-search-offset", &offset, "Offset");
-                self.disc_field(c, col2, t + 374, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
+                self.disc_field(c, x, t + 248, col_w, "library-search-genre", &genre, "Genre (e.g. Drama, Science Fiction)");
+                self.disc_field(c, x, t + 290, col_w, "library-search-collection", &collection, "Collection / series / album");
+                self.disc_field(c, x, t + 332, col_w, "library-search-person", &person, "Person (director, actor, artist, writer)");
+                self.disc_field(c, x, t + 374, col_w, "library-search-audio-lang", &audio_lang, "Audio language (e.g. English, eng, spa)");
+                self.disc_field(c, x, t + 416, col_w, "library-search-sub-lang", &sub_lang, "Subtitle language (e.g. Spanish, spa)");
+                self.disc_field(c, x, t + 458, col_w, "library-search-codec", &codec, "Codec (e.g. hevc, avc1, mp4a, opus)");
+                self.disc_field(c, x, t + 500, col_w, "library-search-artist", &artist, "Artist (e.g. Miles Davis)");
+                self.disc_field(c, x, t + 542, col_w, "library-search-album", &album, "Album (e.g. Kind of Blue)");
+                self.disc_field(c, col2, t + 248, col_w, "library-search-resolution", &resolution, "Resolution (e.g. 2160p, 1080p, 320x240)");
+                self.disc_field(c, col2, t + 290, half_w, "library-search-year-min", &year_min, "Year min");
+                self.disc_field(c, col2 + half_w + 10, t + 290, half_w, "library-search-year-max", &year_max, "Year max");
+                self.disc_field(c, col2, t + 332, half_w, "library-search-min-dur", &min_dur, "Min duration (s)");
+                self.disc_field(c, col2 + half_w + 10, t + 332, half_w, "library-search-max-dur", &max_dur, "Max duration (s)");
+                self.disc_field(c, col2, t + 374, half_w, "library-search-min-bitrate", &min_bitrate, "Min bitrate (bps)");
+                self.disc_field(c, col2 + half_w + 10, t + 374, half_w, "library-search-max-bitrate", &max_bitrate, "Max bitrate (bps)");
+                self.disc_field(c, col2, t + 416, half_w, "library-search-limit", &limit, "Limit");
+                self.disc_field(c, col2 + half_w + 10, t + 416, half_w, "library-search-offset", &offset, "Offset");
+                self.disc_field(c, col2, t + 458, col_w, "library-search-workers", &workers, "Probe workers (0 = auto, positive = explicit)");
                 let effective_w = crate::library_search::resolve_workers(
                     self.lib.search_workers.trim().parse::<usize>().ok().filter(|n| *n > 0),
                 );
                 c.txt(
                     col2,
-                    t + 422,
+                    t + 504,
                     col_w,
                     &format!(
                         "{} active filter(s)   ·   effective probe workers: {effective_w}",
@@ -3567,12 +3793,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 120,
+                span - 302,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
             self.btn(
@@ -3640,7 +3867,7 @@ impl App {
                 span - 364,
                 "library-search",
                 &search_query,
-                "Search title, people, year, genre, collection, languages, resolution, codec, duration or path",
+                "Search title, people, artist, album, year, genre, collection, languages, resolution, codec, bitrate, duration or path",
             );
             self.btn(
                 c,
@@ -3815,12 +4042,22 @@ impl App {
                         } else {
                             String::new()
                         };
+                        let marked = if row.marked > 0 {
+                            format!(", {} marked", row.marked)
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "{} file(s) over {} season(s){repeated}",
+                            "{} file(s) over {} season(s){repeated}{marked}",
                             row.files, row.seasons
                         )
                     } else {
-                        format!("{} file(s)", row.files)
+                        let marked = if row.marked > 0 {
+                            format!(", {} marked", row.marked)
+                        } else {
+                            String::new()
+                        };
+                        format!("{} file(s){marked}", row.files)
                     };
                     rows_text.push((row.title.clone(), detail, row.repeated > 0));
                 }
@@ -3878,6 +4115,15 @@ impl App {
                         }
                         if let Some(year) = row["year"].as_i64().filter(|year| *year > 0) {
                             meta.push(year.to_string());
+                        }
+                        if let Some(artist) =
+                            row["artist"].as_str().filter(|text| !text.is_empty())
+                        {
+                            meta.push(artist.to_owned());
+                        }
+                        if let Some(album) = row["album"].as_str().filter(|text| !text.is_empty())
+                        {
+                            meta.push(album.to_owned());
                         }
                         if let Some(genre) = row["genre"].as_str().filter(|text| !text.is_empty()) {
                             meta.push(genre.to_owned());
@@ -5036,6 +5282,7 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     let mut c = Canvas::new(1200, 750);
     a.draw(&mut c);
     for expected in [
+        "lib:watch",
         "lib:library-back",
         "lib:library-refresh",
         "lib:library-save",
@@ -5047,6 +5294,13 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
             "missing Library catalog view control {expected}"
         );
     }
+    a.action("lib:watch").unwrap();
+    assert!(a.page == Page::Operations);
+    assert_eq!(a.operation.kind, "watch_state");
+    assert_eq!(a.operation.action, "continue");
+    a.action("op:action:library").unwrap();
+    let items = &a.operation.last_response.as_ref().unwrap()["items"];
+    assert_eq!(items[0]["source"], serde_json::json!(movies.join("Arrival.2016.mp4")));
 
     // Even when NO movie folder is configured anywhere, clicking "Library catalog"
     // must still open the live Library Catalog view without blocking on TV-shows gate
@@ -5529,6 +5783,50 @@ fn universal_file_converter_gui_layout_and_e2e() {
     }
 
     // Run real GUI conversion: 24-bit WAV -> 24-bit compressed FLAC @ -16 LUFS EBU R128!
+    for mode in ["performance", "yolo", "standard"] {
+        let action = format!("cfg:set:memory_budget.mode:{mode}");
+        assert!(app.hits.iter().any(|h| h.action == action));
+        app.action(&action).unwrap();
+        assert_eq!(crate::memory_budget::shared_config().mode.key(), mode);
+        assert_eq!(app.studio_settings.get_text("memory_budget.mode").unwrap(), mode);
+    }
+    // Verify converter UI exposes and applies worker and I/O chunk settings while keeping YOLO uncapped.
+    for required in [
+        "lib:convert-workers-dec",
+        "lib:convert-workers-inc",
+        "cfg:set:compute.parallel_encodes:0",
+        "cfg:set:compute.parallel_encodes:1",
+        "cfg:set:compute.io_chunk_bytes:0",
+        "cfg:set:compute.io_chunk_bytes:262144",
+    ] {
+        assert!(
+            app.hits.iter().any(|h| h.action == required),
+            "Converter UI must expose {required}"
+        );
+    }
+    app.action("cfg:set:memory_budget.mode:performance").unwrap();
+    app.action("cfg:set:compute.parallel_encodes:1").unwrap();
+    app.action("cfg:set:compute.io_chunk_bytes:262144").unwrap();
+    assert_eq!(app.studio_settings.get_int("compute.parallel_encodes").unwrap(), 1);
+    assert_eq!(app.studio_settings.get_int("compute.io_chunk_bytes").unwrap(), 262_144);
+    let perf_profile = crate::conversion_resources::Profile::current(crate::memory_budget::shared_config());
+    assert_eq!(perf_profile.workers, 1);
+    assert_eq!(perf_profile.io_bytes, 262_144);
+    app.action("lib:convert-workers-inc").unwrap();
+    assert_eq!(app.studio_settings.get_int("compute.parallel_encodes").unwrap(), 2);
+    assert_eq!(
+        crate::conversion_resources::Profile::current(crate::memory_budget::shared_config()).workers,
+        2
+    );
+    app.action("lib:convert-workers-dec").unwrap();
+    assert_eq!(app.studio_settings.get_int("compute.parallel_encodes").unwrap(), 1);
+    app.action("cfg:set:memory_budget.mode:yolo").unwrap();
+    let yolo_profile = crate::conversion_resources::Profile::current(crate::memory_budget::shared_config());
+    assert_eq!(yolo_profile.workers, crate::memory_budget::host_cpu_cores());
+    assert_eq!(yolo_profile.io_bytes, crate::memory_budget::YOLO_DELIVERY_CHUNK_BYTES);
+    app.action("cfg:set:compute.parallel_encodes:0").unwrap();
+    app.action("cfg:set:compute.io_chunk_bytes:0").unwrap();
+    app.action("cfg:set:memory_budget.mode:standard").unwrap();
     app.lib.convert_src = src_wav.display().to_string();
     app.action("lib:convert-fmt:3").unwrap(); // FLAC
     app.action("lib:convert-bits:24").unwrap();

@@ -241,6 +241,9 @@ pub struct Report {
     /// What the product's learned history says about this source and this
     /// job.
     pub history: Option<RecipeHistoryOutcome>,
+    /// What the audio says about the spoken language of the soundtracks,
+    /// when the operator asked for the reading.
+    pub spoken_language: Option<SpokenLanguageOutcome>,
 }
 
 /// What the quality guard measured of one delivery.
@@ -331,6 +334,13 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
             Err(error) => return Err(error),
         }
     } else { None };
+    let can_copy_aac = |track: &mp4::Mp4Track| {
+        track.codec == "mp4a" && track.sample_rate != 0 && track.sample_rate == track.timescale
+            && crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_ok()
+            && !track.sample_durations.contains(&0)
+            && track.sample_durations.len() == track.sizes.len()
+            && track.media_start < track.sample_durations.iter().map(|&n| u64::from(n)).sum()
+    };
     let mut preserved = Vec::new();
     let mut soundtracks = match (&request.soundtrack, &clip) {
         (SoundtrackSource::None, _) => Vec::new(),
@@ -349,12 +359,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
                 && error.contains("Unsupported AAC ") => {
                 preserved = mp4::read_tracks(&request.source)?.into_iter()
                     .filter(|track| track.handler == *b"soun").collect();
-                if preserved.is_empty() || preserved.iter().any(|track| track.codec != "mp4a"
-                    || track.sample_rate == 0 || track.sample_rate != track.timescale
-                    || crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config()).is_err()
-                    || track.sample_durations.contains(&0)
-                    || track.sample_durations.len() != track.sizes.len()
-                    || track.media_start >= track.sample_durations.iter().map(|&n| u64::from(n)).sum()) {
+                if preserved.is_empty() || !preserved.iter().all(can_copy_aac) {
                     return Err(error);
                 }
                 preserved.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
@@ -366,8 +371,72 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
             Err(error) => return Err(error),
         },
     };
+    // The spoken language of each soundtrack is read from the audio itself
+    // when the operator asked for it, so that a soundtrack which speaks
+    // another language than its tag is named instead of being delivered on
+    // the strength of the tag alone.
+    let spoken = read_spoken_languages(&soundtracks, runtime_reg.as_ref(), &preferred_langs);
+    if let Some(choice) = &spoken {
+        report(follower, Stage::Soundtrack, 0, 0, "Reading the spoken language");
+        let mut slots: Vec<Option<audio_mastering::Soundtrack>> =
+            soundtracks.drain(..).map(Some).collect();
+        for index in &choice.order {
+            if let Some(track) = slots.get_mut(*index).and_then(|slot| slot.take()) {
+                soundtracks.push(track);
+            }
+        }
+    }
     if !multi_lang_audio && soundtracks.len() > 1 {
-        soundtracks.truncate(1);
+        // A soundtrack is only dropped when the audio does not say it
+        // speaks another language than its tag. A disagreement is named and
+        // every soundtrack is kept until the operator chooses.
+        if spoken
+            .as_ref()
+            .map(|choice| choice.may_truncate)
+            .unwrap_or(true)
+        {
+            soundtracks.truncate(1);
+        }
+    }
+    // Preserve the original coding on automatic archival deliveries. Read
+    // and validate the source normally first. A language disagreement,
+    // reordering by speech, explicit mastering or an unrepresentable edit
+    // keeps the PCM path. An analysis that retained the original ordering
+    // can still be reported when we copy the source samples.
+    let unchanged_order = spoken.as_ref().is_none_or(|choice| {
+        choice.mismatched.is_empty() && choice.order.iter().copied().eq(0..choice.order.len())
+    });
+    if allow_encoded && request.profile == PlaybackProfile::ArchivalMaster
+        && unchanged_order && !soundtracks.is_empty()
+    {
+        let count = soundtracks.len();
+        match kind {
+            SourceKind::Mp4 => {
+                let mut tracks: Vec<_> = mp4::read_tracks(&request.source)?.into_iter()
+                    .filter(|track| track.handler == *b"soun").collect();
+                tracks.sort_by_key(|track| language_rank(&track.language, &preferred_langs));
+                tracks.truncate(count);
+                if tracks.len() == count && tracks.iter().all(can_copy_aac)
+                    && tracks.iter().zip(&soundtracks).all(|(a,b)| a.language == b.language)
+                {
+                    preserved = tracks;
+                    soundtracks.clear();
+                }
+            }
+            SourceKind::Matroska => {
+                if let Ok(Some(mut tracks)) = crate::legacy_footage::matroska_compressed_audio(&request.source) {
+                    tracks.sort_by_key(|track| language_rank(&track.spec.language_iso639_2, &preferred_langs));
+                    tracks.truncate(count);
+                    if tracks.len() == count && tracks.iter().zip(&soundtracks)
+                        .all(|(a,b)| a.spec.language_iso639_2 == b.language)
+                    {
+                        preserved_matroska = tracks;
+                        soundtracks.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     let channels = soundtracks.first().map(|t| t.channels as u32)
         .or_else(|| preserved.first().map(|t| u32::from(t.channels)))
@@ -497,6 +566,10 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
         metadata_clean: true,
         quality,
         history,
+        spoken_language: spoken.map(|choice| SpokenLanguageOutcome {
+            tracks: choice.tracks,
+            mismatched: choice.mismatched,
+        }),
     })
 }
 
@@ -1556,6 +1629,199 @@ fn language_rank(code: &[u8; 3], preferred: &[[u8; 3]]) -> usize {
         .unwrap_or(preferred.len())
 }
 
+// The spoken language of the soundtracks
+// ---------------------------------------------------------------------------
+
+/// What one soundtrack sounds like.
+#[derive(Clone, Debug)]
+pub struct SpokenLanguageTrack {
+    /// The language the container claims for the track.
+    pub declared: String,
+    /// The language the audio itself supports.
+    pub spoken: String,
+    /// The share of the belief the reading holds.
+    pub confidence: f64,
+    /// Whether the reading was too weak to be trusted.
+    pub uncertain: bool,
+}
+
+/// What the audio says about the language of the delivered soundtracks.
+#[derive(Clone, Debug)]
+pub struct SpokenLanguageOutcome {
+    /// What each soundtrack sounds like, in the order the soundtracks were
+    /// read.
+    pub tracks: Vec<SpokenLanguageTrack>,
+    /// The soundtracks whose spoken language disagrees with their container
+    /// tag.
+    pub mismatched: Vec<usize>,
+}
+
+/// What the spoken-language reading decided about the soundtracks.
+struct SpokenChoice {
+    /// The soundtrack indexes in the order they are delivered.
+    order: Vec<usize>,
+    /// The soundtracks whose spoken language disagrees with their tag.
+    mismatched: Vec<usize>,
+    /// Whether the delivery may drop the other soundtracks.
+    may_truncate: bool,
+    /// What each soundtrack sounds like.
+    tracks: Vec<SpokenLanguageTrack>,
+}
+
+/// Read the spoken language of every soundtrack and decide the order the
+/// soundtracks are delivered in.
+///
+/// The reading is taken from the audio itself, never from the container
+/// tag, so a track that speaks another language than its tag is named
+/// rather than delivered on the strength of the tag alone. A soundtrack
+/// whose language could not be read keeps the place the container gave it,
+/// and the delivery only drops a soundtrack when the audio does not say it
+/// speaks another language than its tag.
+///
+/// Nothing is read when the operator turned the reading off, and the
+/// soundtracks keep the order the container gave them.
+fn read_spoken_languages(
+    soundtracks: &[audio_mastering::Soundtrack],
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+    preferred: &[[u8; 3]],
+) -> Option<SpokenChoice> {
+    let registry = registry?;
+    if !registry
+        .get_bool("disc.spoken_language_check")
+        .unwrap_or(true)
+    {
+        return None;
+    }
+    if soundtracks.is_empty() {
+        return None;
+    }
+    let minimum_confidence = registry
+        .get_float("disc.spoken_language_minimum_confidence")
+        .unwrap_or_else(|_| disc_library::spoken_language::default_minimum_confidence());
+    let analysis_seconds = registry
+        .get_float("disc.spoken_language_analysis_seconds")
+        .unwrap_or(60.0);
+    let window_seconds = registry
+        .get_float("disc.spoken_language_window_seconds")
+        .unwrap_or(disc_library::spoken_language::WINDOW_SECONDS);
+    let window_hop_seconds = registry
+        .get_float("disc.spoken_language_window_hop_seconds")
+        .unwrap_or(disc_library::spoken_language::WINDOW_HOP_SECONDS);
+    let min_speech_seconds = registry
+        .get_float("disc.spoken_language_min_speech_seconds")
+        .unwrap_or(disc_library::spoken_language::MIN_SPEECH_SECONDS);
+    let min_speech_share = registry
+        .get_float("disc.spoken_language_min_speech_share")
+        .unwrap_or(disc_library::spoken_language::MIN_SPEECH_SHARE);
+    let requested_workers = registry
+        .get_int("disc.spoken_language_workers")
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let policy_name = registry
+        .get_text("disc.spoken_language_mismatch_policy")
+        .unwrap_or_else(|_| disc_library::spoken_language::selection::DEFAULT_MISMATCH_POLICY.to_owned());
+    let policy = disc_library::spoken_language::selection::policy_from_name(&policy_name)
+        .unwrap_or(disc_library::spoken_language::selection::MismatchPolicy::PreserveAll);
+    let wanted: Vec<String> = preferred
+        .iter()
+        .map(|code| String::from_utf8_lossy(code).trim().to_owned())
+        .collect();
+
+    let effective_workers = disc_library::spoken_language::resolve_workers(requested_workers, None);
+    let track_threads = effective_workers.max(1).min(soundtracks.len());
+    let inner_workers = (effective_workers / track_threads).max(1);
+
+    let analyze_one = |index: usize| -> (SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage) {
+        let soundtrack = &soundtracks[index];
+        let channels = soundtrack.channels.max(1);
+        let window = if analysis_seconds > 0.0 {
+            let frames = (analysis_seconds * soundtrack.sample_rate as f64) as usize;
+            let samples = frames.saturating_mul(channels);
+            &soundtrack.samples[..samples.min(soundtrack.samples.len())]
+        } else {
+            &soundtrack.samples[..]
+        };
+        let config = disc_library::spoken_language::AnalysisConfig {
+            minimum_confidence,
+            window_seconds,
+            window_hop_seconds,
+            min_speech_seconds,
+            min_speech_share,
+            workers: inner_workers,
+            resource_mode: None,
+        };
+        let report = disc_library::spoken_language::analyze_samples_with_config(
+            window,
+            channels,
+            soundtrack.sample_rate,
+            config,
+        );
+        let declared = String::from_utf8_lossy(&soundtrack.language).trim().to_owned();
+        (
+            SpokenLanguageTrack {
+                declared: declared.clone(),
+                spoken: report.language.to_owned(),
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            },
+            disc_library::spoken_language::TrackLanguage {
+                track: index,
+                declared,
+                detected: report.language,
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            },
+        )
+    };
+
+    let indices: Vec<usize> = (0..soundtracks.len()).collect();
+    let pairs: Vec<(SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage)> =
+        if track_threads <= 1 {
+            indices.into_iter().map(analyze_one).collect()
+        } else {
+            let chunk_size = indices.len().div_ceil(track_threads);
+            let batches: Vec<Vec<(SpokenLanguageTrack, disc_library::spoken_language::TrackLanguage)>> =
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(track_threads);
+                    for chunk in indices.chunks(chunk_size) {
+                        let analyze = &analyze_one;
+                        handles.push(scope.spawn(move || {
+                            chunk.iter().map(|&idx| analyze(idx)).collect::<Vec<_>>()
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle
+                                .join()
+                                .expect("unified pipeline spoken-language worker panicked")
+                        })
+                        .collect()
+                });
+            batches.into_iter().flatten().collect()
+        };
+
+    let mut readings = Vec::with_capacity(pairs.len());
+    let mut tracks = Vec::with_capacity(pairs.len());
+    for (track, reading) in pairs {
+        tracks.push(track);
+        readings.push(reading);
+    }
+    let choice = disc_library::spoken_language::selection::choose_track(
+        &readings,
+        &wanted,
+        policy,
+        minimum_confidence,
+    );
+    Some(SpokenChoice {
+        order: choice.order,
+        mismatched: choice.mismatched,
+        may_truncate: choice.may_truncate,
+        tracks,
+    })
+}
+
 fn deliver_subtitle_sidecar(source: &Path, kind: SourceKind, output: &Path) {
     let sidecar_in = source.with_extension("srt");
     let mut cues = Vec::new();
@@ -2235,6 +2501,52 @@ mod tests {
                 as usize;
         assert_eq!(size, descriptor.len(), "the box says how long it is");
         assert_eq!(descriptor[8], 0, "the box carries no version");
+    }
+
+    #[test]
+    fn the_spoken_language_of_the_soundtracks_is_read_from_the_audio() {
+        let soundtracks = vec![
+            spoken_soundtrack("english_speech.mp3", *b"spa"),
+            spoken_soundtrack("spanish_speech.mp3", *b"eng"),
+        ];
+        let registry = crate::settings_registry::SettingsRegistry::new();
+        let choice = read_spoken_languages(&soundtracks, Some(&registry), &[*b"spa"])
+            .expect("the language is read from the audio");
+        assert_eq!(choice.tracks.len(), 2, "every soundtrack is read");
+        assert_eq!(choice.tracks[0].declared, "spa", "the tag is carried through");
+        assert_eq!(choice.tracks[1].declared, "eng", "the tag is carried through");
+        assert_ne!(
+            choice.tracks[0].spoken, "und",
+            "speech is not left without a language"
+        );
+        assert_ne!(
+            choice.tracks[1].spoken, "und",
+            "speech is not left without a language"
+        );
+        assert_eq!(
+            choice.order,
+            vec![0, 1],
+            "the container order is kept while every track is delivered"
+        );
+        for index in &choice.mismatched {
+            let track = &choice.tracks[*index];
+            assert_ne!(
+                track.spoken, track.declared,
+                "only a track that speaks another language than its tag is named"
+            );
+        }
+    }
+
+    /// A soundtrack built from a real recording of speech, carrying the
+    /// language tag the container would give it.
+    fn spoken_soundtrack(name: &str, language: [u8; 3]) -> Soundtrack {
+        let path = Path::new("tests/fixtures/spoken_language").join(name);
+        let bytes = std::fs::read(&path).expect("the fixture is there");
+        let pcm = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&bytes)
+            .expect("the fixture decodes");
+        let mut track = Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples);
+        track.language = language;
+        track
     }
 
     #[test]

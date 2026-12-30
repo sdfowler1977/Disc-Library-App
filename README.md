@@ -15,6 +15,78 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
 
 
+## Job notifications
+
+Choose **Notifications** on the import queue to see recent disc and conversion
+results. **Settings** lets you choose successful jobs, failed jobs, or both.
+Turning off an event excludes it from new history entries and desktop alerts.
+Both events are recorded locally by default. Desktop banners and sound are off.
+The app sends no notification data to a remote service.
+
+Quiet hours use the computer's local clock, including overnight ranges.
+The start minute is quiet and the end minute resumes alerts. Matching times
+mute the full day. Quiet jobs stay in history. Desktop sound requires banners
+and is subject to the operating system's sound and focus settings.
+
+```sh
+disc-library --job-notifications configure '{"desktop":true,"sound":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+disc-library --settings-set job_notifications.success=false
+disc-library --job-notifications history '{"offset":0,"limit":20}'
+disc-library --job-notifications clear '{"confirm_clear":true}'
+```
+
+The `job_notifications` RPC/MCP operation accepts the same fields with
+`"action"` set to `"configure"`, `"history"` or `"clear"`. Configuration
+changes only the supplied fields. On Linux, `bus_timeout_ms` sets the local
+desktop bus timeout in milliseconds. Its default is 5000.
+
+On Windows, open **Notifications → Settings → Shortcut** to adjust Start menu
+shortcut repair. The shell supplies the full target where available. For a
+path-only shortcut, `shortcut_path_units` sets the initial UTF-16 buffer size.
+Zero selects automatic sizing, and the buffer grows as needed. The initial
+write can be followed by `shortcut_retries` more attempts (default 2) spaced
+`shortcut_retry_delay_ms` milliseconds apart (default 25). Zero retries means
+one write. A delay of zero retries immediately.
+
+```sh
+disc-library --job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
+```
+
+History is newest first. A limit of zero returns all remaining entries.
+Each entry records the job name, local time, outcome and delivery status.
+`submitted` means the desktop service accepted the request. `unavailable`
+means desktop submission failed. Neither changes the saved job result.
+**Clear** requires confirmation and leaves queue status, eject settings and
+media files intact.
+
+## Continue Watching
+
+Open **Library catalog → Continue Watching** or choose **Continue Watching**
+in Operations. **Library** shows catalog files, including unwatched titles. You
+can also open a video directly with **Play / resume**. For a disc, enter the
+path and title number.
+
+Playback remembers the last displayed position anonymously on this device
+without storing viewer names or user profiles. **Replay** starts over.
+Completed items stay in **History**. Marking an item unwatched clears its
+resume point, and **Clear saved** removes one item or clears all saved resume
+entries. Resume state lives in the local application data folder and leaves
+media files unchanged.
+
+```sh
+disc-library --watch-state update '{"source":"movies/Trip.mp4","position_ms":12500}'
+disc-library --watch-state continue
+disc-library --watch-state resume '{"source":"movies/Trip.mp4"}'
+disc-library --watch-state clear '{"source":"movies/Trip.mp4"}'
+disc-library --watch-state clear '{}'
+disc-library --settings-set watch_state.threshold_percent=92.5
+```
+
+Settings also offers `watch_state.auto_resume` for ordinary file playback and
+`watch_state.checkpoint_ms` for the save interval. The defaults are automatic
+resume on, 90 percent watched and a five-second interval. Zero milliseconds
+saves each displayed frame. Explicit Resume works with automatic resume off.
+
 ## Remove commercial breaks or mark chapters
 
 Choose **Operations → Ad breaks & chapters**. In Standard, choose a finished recording and run **Auto cut**. The app saves a separate `name.clean.ext` and an adjacent `.chapters.json` file. Existing files are never overwritten. Enable `capture.clean_copy` to request the same edit when a Studio capture stops. This is independent of live recording pause.
