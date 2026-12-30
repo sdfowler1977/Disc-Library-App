@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:fc640656741ec54b1830f31cd0fb21c21c9810f2d5b45d1c155ba9ebd4f2fc6c",
+  "content_digest": "sha256:c26445f208b2e0f822710285c5f414e2e6cc8753c3e61250d09712f2ace7d956",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -262,6 +262,26 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "kaleidoscope": {
+      "label": "Kaleidoscope",
+      "fields": [
+        "source:path",
+        "output:path",
+        "segments:uint",
+        "center_x:float",
+        "center_y:float",
+        "rotation:float",
+        "source_rotation:float",
+        "zoom:float",
+        "blend:float",
+        "edge_mode:choice:mirror|clamp|wrap|transparent|color",
+        "edge_color:text",
+        "sampling:choice:bicubic|bilinear|lanczos",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|rotation.float|zoom.float|easing.text",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
@@ -1665,10 +1685,12 @@
         "search_ms:float",
         "transient_ms:float",
         "transient_threshold:float",
+        "harmonic_filter_ms:float",
+        "percussive_filter_hz:float",
         "sinc_lobes:uint",
         "bitrate_kbps:uint",
-        "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
+        "workers:uint",
         "overwrite:bool"
       ]
     },

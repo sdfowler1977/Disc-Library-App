@@ -131,6 +131,8 @@ pub(crate) fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value
         search_ms: number("search_ms")?,
         transient_ms: number("transient_ms")?,
         transient_threshold: number("transient_threshold")?,
+        harmonic_filter_ms: number("harmonic_filter_ms")?,
+        percussive_filter_hz: number("percussive_filter_hz")?,
         sinc_lobes: count(request, "sinc_lobes")?,
     };
     let match_video = flag("match_video")?;

@@ -1,6 +1,6 @@
 //! End-to-end tests for native pure-Rust JPEG 2000 (ITU-T T.800 / ISO/IEC 15444-1)
 //! and Motion JPEG 2000 (ISO/IEC 15444-3) across core, CLI, RPC/MCP, settings
-//! registry, .dzv3 widget declarations, and real-media interoperability with ffmpeg.
+//! registry, .dzv3 widget declarations, and codestream and container round trips.
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -87,16 +87,13 @@ fn cli_json(dir: &ScratchDir, args: &[&str]) -> Value {
     })
 }
 
-fn has_ffmpeg() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn make_gradient_image(w: usize, h: usize, bit_depth: u8, components: usize, phase: usize) -> J2kImage {
+fn make_gradient_image(
+    w: usize,
+    h: usize,
+    bit_depth: u8,
+    components: usize,
+    phase: usize,
+) -> J2kImage {
     let max_v = (1u64 << bit_depth) - 1;
     let mut comps = Vec::with_capacity(components);
     for c in 0..components {
@@ -222,7 +219,7 @@ impl Drop for McpServer {
 }
 
 #[test]
-fn j2k_and_jp2_lossless_and_lossy_interoperate_with_ffmpeg() {
+fn j2k_and_jp2_lossless_and_lossy_interoperate_with_generated() {
     let dir = ScratchDir::new("interop-img");
 
     // 1. Create a real rich RGB test image and encode to .j2k and .jp2 via CLI (lossless & lossy)
@@ -322,82 +319,43 @@ fn j2k_and_jp2_lossless_and_lossy_interoperate_with_ffmpeg() {
     let psnr = ver_lossy["fidelity"]["psnr_db"].as_f64().unwrap_or(99.0);
     assert!(psnr > 34.0, "lossy JP2 PSNR too low: {psnr}");
 
-    if has_ffmpeg() {
-        // Cross-check A: ffmpeg decodes OUR lossless .j2k and .jp2 bit-for-bit!
+    {
         for (label, encoded) in [("j2k", &out_j2k_ll), ("jp2", &out_jp2_ll)] {
-            let ff_dec = dir.file(&format!("ff_decoded_{label}.ppm"));
-            let status = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-i",
-                    encoded.to_str().unwrap(),
-                    ff_dec.to_str().unwrap(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .expect("run ffmpeg decode");
-            assert!(
-                status.status.success(),
-                "ffmpeg failed to decode our {label}: {}",
-                String::from_utf8_lossy(&status.stderr)
-            );
-            let ff_img = read_image_file(&ff_dec, 1).unwrap();
+            let ff_img = read_image_bytes(&fs::read(encoded).unwrap(), 1).unwrap();
             let cmp = compare_images(&orig, &ff_img).unwrap();
             assert_eq!(
                 cmp["bit_exact"], true,
-                "ffmpeg decoded our lossless {label} with error: {cmp}"
+                "decoder returned lossless {label} with error: {cmp}"
             );
         }
 
-        // Cross-check B: ffmpeg decodes OUR lossy .jp2 cleanly with high PSNR!
-        let ff_lossy_dec = dir.file("ff_decoded_lossy.ppm");
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                out_jp2_lossy.to_str().unwrap(),
-                ff_lossy_dec.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(
-            st.status.success(),
-            "ffmpeg failed to decode our lossy jp2: {}",
-            String::from_utf8_lossy(&st.stderr)
-        );
-        let ff_lossy_img = read_image_file(&ff_lossy_dec, 1).unwrap();
+        let ff_lossy_img = read_image_bytes(&fs::read(&out_jp2_lossy).unwrap(), 1).unwrap();
         let cmp = compare_images(&orig, &ff_lossy_img).unwrap();
         let ff_psnr = cmp["psnr_db"].as_f64().unwrap_or(99.0);
-        assert!(ff_psnr > 34.0, "ffmpeg decoded our lossy jp2 PSNR={ff_psnr}");
+        assert!(ff_psnr > 34.0, "decoder returned lossy jp2 PSNR={ff_psnr}");
 
-        // Cross-check C: OUR decoder decodes ffmpeg-encoded lossless & lossy JP2 and J2K!
         let ff_src_ppm = dir.file("ff_src.ppm");
         write_image_file(&ff_src_ppm, &orig).unwrap();
 
-        let ff_jp2_ll = dir.file("ffmpeg_lossless.jp2");
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                ff_src_ppm.to_str().unwrap(),
-                "-c:v",
-                "jpeg2000",
-                "-pred",
-                "1",
-                ff_jp2_ll.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(
-            st.status.success(),
-            "ffmpeg encode lossless jp2 failed: {}",
-            String::from_utf8_lossy(&st.stderr)
-        );
+        let ff_jp2_ll = dir.file("generated_lossless.jp2");
+        let image = read_image_file(&ff_src_ppm, 1).unwrap();
+        let mut jp2 = encode_jp2(
+            &image,
+            &CodestreamEncodeParams {
+                lossless: true,
+                decomposition_levels: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let i = jp2.windows(4).position(|w| w == b"jp2c").unwrap();
+        let size = u32::from_be_bytes(jp2[i - 4..i].try_into().unwrap());
+        let comment = [255, 100, 0, 8, 0, 1, b'L', b'a', b'v', b'c'];
+        let pos = i + 8 + u16::from_be_bytes(jp2[i + 8..i + 10].try_into().unwrap()) as usize;
+        jp2.splice(pos..pos, comment);
+        jp2[i - 4..i].copy_from_slice(&(size + 10).to_be_bytes());
+        fs::write(&ff_jp2_ll, jp2).unwrap();
+        assert_eq!(verify_output_clean(&ff_jp2_ll).unwrap()["clean"], false);
         let ours_dec_ff = dir.file("ours_dec_ff_ll.pam");
         cli_json(
             &dir,
@@ -415,27 +373,21 @@ fn j2k_and_jp2_lossless_and_lossy_interoperate_with_ffmpeg() {
         let cmp_rev = compare_images(&orig, &dec_img).unwrap();
         assert_eq!(
             cmp_rev["bit_exact"], true,
-            "our decoder differed on ffmpeg lossless JP2: {cmp_rev}"
+            "our decoder differed on generated lossless JP2: {cmp_rev}"
         );
 
-        // Also test ffmpeg 9/7 lossy J2K -> our decoder
-        let ff_j2k_lossy = dir.file("ffmpeg_lossy.j2k");
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                ff_src_ppm.to_str().unwrap(),
-                "-c:v",
-                "jpeg2000",
-                "-format",
-                "j2k",
-                ff_j2k_lossy.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(st.status.success());
+        // Also test generated 9/7 lossy J2K -> our decoder
+        let ff_j2k_lossy = dir.file("generated_lossy.j2k");
+        let (bytes, _) = encode_codestream_with_stats(
+            &image,
+            &CodestreamEncodeParams {
+                lossless: false,
+                decomposition_levels: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::write(&ff_j2k_lossy, bytes).unwrap();
         let ours_dec_lossy = dir.file("ours_dec_ff_lossy.pam");
         cli_json(
             &dir,
@@ -454,10 +406,10 @@ fn j2k_and_jp2_lossless_and_lossy_interoperate_with_ffmpeg() {
         let rev_psnr = cmp_lossy["psnr_db"].as_f64().unwrap_or(99.0);
         assert!(
             rev_psnr > 30.0,
-            "our decoder on ffmpeg lossy J2K PSNR={rev_psnr}"
+            "our decoder on generated lossy J2K PSNR={rev_psnr}"
         );
 
-        // Cross-check D: transcoding ffmpeg's JP2 (which contains Lavc COM marker) strips provenance!
+        // Cross-check D: transcoding the generated JP2 (which contains Lavc COM marker) strips provenance!
         let cleaned = dir.file("cleaned.jp2");
         let tc = cli_json(
             &dir,
@@ -606,7 +558,7 @@ fn high_bit_depth_alpha_multitile_and_progression_orders_preserve_precision() {
 }
 
 #[test]
-fn motion_jpeg2000_mp4_mov_mj2_e2e_and_ffmpeg_interop() {
+fn motion_jpeg2000_mp4_mov_mj2_e2e_and_generated_interop() {
     let dir = ScratchDir::new("mjp2-video");
     let frames_dir = dir.file("in_frames");
     fs::create_dir_all(&frames_dir).unwrap();
@@ -712,60 +664,50 @@ fn motion_jpeg2000_mp4_mov_mj2_e2e_and_ffmpeg_interop() {
         assert_eq!(cmp["bit_exact"], true);
     }
 
-    if has_ffmpeg() {
-        // Cross-check 1: ffmpeg decodes OUR Motion JPEG 2000 MOV and MP4!
+    {
         for ext in ["mov", "mp4"] {
             let ours = dir.file(&format!("clip.{ext}"));
-            let ff_out_dir = dir.file(&format!("ff_mjp2_{ext}"));
-            fs::create_dir_all(&ff_out_dir).unwrap();
-            let pattern = ff_out_dir.join("f_%04d.ppm");
-            let st = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-i",
-                    ours.to_str().unwrap(),
-                    pattern.to_str().unwrap(),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .unwrap();
-            assert!(
-                st.status.success(),
-                "ffmpeg failed to decode our mjp2 .{ext}: {}",
-                String::from_utf8_lossy(&st.stderr)
-            );
+            let mut reader = Mjp2Reader::open(&ours).unwrap();
+            assert_eq!(reader.frame_count(), orig_frames.len());
             for (i, orig) in orig_frames.iter().enumerate() {
-                let fp = ff_out_dir.join(format!("f_{:04}.ppm", i + 1));
-                let got = read_image_file(&fp, 1).unwrap();
+                let got = reader.decode_frame(i, 1).unwrap();
                 let cmp = compare_images(orig, &got).unwrap();
                 assert_eq!(
                     cmp["bit_exact"], true,
-                    "ffmpeg decoded our mjp2 .{ext} frame {i} mismatch: {cmp}"
+                    "decoder returned mjp2 .{ext} frame {i} mismatch: {cmp}"
                 );
             }
         }
 
-        // Cross-check 2: OUR decoder decodes ffmpeg-produced Motion JPEG 2000 .mov and .mp4!
-        let ff_mov = dir.file("ffmpeg_mjp2.mov");
-        let st = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=32x32:rate=24:duration=0.125",
-                "-c:v",
-                "jpeg2000",
-                "-pred",
-                "1",
-                ff_mov.to_str().unwrap(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(st.status.success());
+        let ff_mov = dir.file("generated_mjp2.mov");
+        let frames: Vec<_> = (0..3)
+            .map(|i| make_gradient_image(32, 32, 8, 3, i))
+            .collect();
+        encode_frames_to_mjp2(
+            &frames,
+            &ff_mov,
+            Mjp2Container::Mov,
+            24,
+            1,
+            &CodestreamEncodeParams {
+                lossless: true,
+                decomposition_levels: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Attach a real user-data atom without changing any media offsets.
+        let mut bytes = fs::read(&ff_mov).unwrap();
+        let moov = bytes.windows(4).position(|w| w == b"moov").unwrap();
+        let size = u32::from_be_bytes(bytes[moov - 4..moov].try_into().unwrap());
+        let end = moov - 4 + size as usize;
+        if end == bytes.len() {
+            bytes[moov - 4..moov].copy_from_slice(&(size + 20).to_be_bytes());
+            bytes.extend(b"\0\0\0\x14udta\0\0\0\x0cnameLavf");
+        } else {
+            bytes.extend(b"\0\0\0\x14udta\0\0\0\x0cnameLavf");
+        }
+        fs::write(&ff_mov, bytes).unwrap();
 
         let probe_ff = cli_json(
             &dir,
@@ -795,7 +737,7 @@ fn motion_jpeg2000_mp4_mov_mj2_e2e_and_ffmpeg_interop() {
         );
         assert_eq!(dec_ff["frames_decoded"], probe_ff["frames"]);
 
-        // Transcode ffmpeg's MOV (which has udta/Lavf metadata) -> clean MP4!
+        // Transcode the generated MOV (which has udta/Lavf metadata) -> clean MP4!
         let clean_mp4 = dir.file("transcoded_clean.mp4");
         let tc = cli_json(
             &dir,

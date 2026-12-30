@@ -374,6 +374,8 @@ fn served_rpc_schema_success_missing_source_and_same_server_recovery() {
         "search_ms",
         "transient_ms",
         "transient_threshold",
+        "harmonic_filter_ms",
+        "percussive_filter_hz",
         "sinc_lobes",
         "bitrate_kbps",
         "overwrite",
@@ -611,4 +613,122 @@ fn timed_text_signed_picture_offsets_and_track_delays_scale_together() {
     assert_eq!(text.language, *b"spa");
     assert_eq!(text.sample_durations, [50, 150]);
     assert_eq!(mp4::read_sample(&mut file, text, 1).unwrap(), b"\0\x04Time");
+}
+
+#[test]
+fn complex_polyphonic_and_percussive_music_preserves_chords_and_attacks() {
+    let w = Work::new();
+    let rate = 44100u32;
+    let frames = (rate as usize) * 3 / 2; // 1.5 s
+    let freqs = [261.63, 329.63, 392.00, 493.88];
+    let hit_positions = [11025usize, 22050, 33075, 44100, 55125];
+    let mut pcm = vec![0.0f64; frames];
+    for (i, sample) in pcm.iter_mut().enumerate() {
+        let t = i as f64 / f64::from(rate);
+        *sample = freqs.iter().map(|&f| (TAU * f * t).sin() * 0.12).sum();
+    }
+    for &hit in &hit_positions {
+        for k in 0..220 {
+            if hit + k < frames {
+                let decay = (-(k as f64) / 30.0).exp();
+                let burst = ((k as f64 * 1.61803398875 * std::f64::consts::PI).sin()
+                    + (k as f64 * 2.71828182846 * std::f64::consts::PI).cos())
+                    * 0.35
+                    * decay;
+                pcm[hit + k] += burst;
+            }
+        }
+    }
+
+    let source = w.file("complex_mix.wav");
+    let data_bytes = (frames * 4) as u32;
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x03\0\x01\0");
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 4).to_le_bytes());
+    bytes.extend_from_slice(b"\x04\0\x20\0data");
+    bytes.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in &pcm {
+        bytes.extend_from_slice(&(s as f32).to_le_bytes());
+    }
+    fs::write(&source, bytes).unwrap();
+
+    let read_f32_wave = |path: &Path| -> Vec<f32> {
+        let raw = fs::read(path).unwrap();
+        assert_eq!(&raw[..4], b"RIFF");
+        assert_eq!(&raw[8..16], b"WAVEfmt ");
+        assert_eq!(&raw[24..28], &rate.to_le_bytes());
+        raw[44..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    let tone_amp = |samples: &[f32], freq: f64| -> f64 {
+        let (mut a, mut b) = (0.0, 0.0);
+        for (i, &s) in samples.iter().enumerate() {
+            let phase = TAU * freq * i as f64 / f64::from(rate);
+            a += f64::from(s) * phase.cos();
+            b += f64::from(s) * phase.sin();
+        }
+        2.0 * a.hypot(b) / samples.len() as f64
+    };
+
+    for (name, tempo) in [("slower.wav", 0.75), ("faster.wav", 1.35)] {
+        let output = w.file(name);
+        let report = w.apply(json!({
+            "source": source,
+            "output": output,
+            "tempo": tempo,
+            "workers": 2,
+            "harmonic_filter_ms": 200.0,
+            "percussive_filter_hz": 1000.0
+        }));
+        let expected_frames = (frames as f64 / tempo).round() as usize;
+        assert_eq!(report["tracks"][0]["output_frames"], expected_frames);
+        assert!(
+            report["tracks"][0]["protected_attacks"].as_u64().unwrap() >= hit_positions.len() as u64
+        );
+        let rendered = read_f32_wave(&output);
+        assert_eq!(rendered.len(), expected_frames);
+        let margin = rendered.len() / 10;
+        let mid = &rendered[margin..rendered.len() - margin];
+        for &f in &freqs {
+            let amp = tone_amp(mid, f);
+            assert!(amp > 0.095, "{name}: voice {f} Hz amp {amp:.4}");
+        }
+        for &hit in &hit_positions {
+            let target = ((hit as f64 / tempo).round() as usize).min(rendered.len() - 1);
+            let hp_rms = |lo: usize, hi: usize| -> f64 {
+                let s: f64 = rendered[lo..hi]
+                    .windows(2)
+                    .map(|p| {
+                        let d = f64::from(p[1]) - f64::from(p[0]);
+                        d * d
+                    })
+                    .sum();
+                (s / (hi - lo - 1).max(1) as f64).sqrt()
+            };
+            let on_hit = hp_rms(target.saturating_sub(44), (target + 180).min(rendered.len()));
+            let pre_hit = hp_rms(target.saturating_sub(900), target.saturating_sub(250));
+            assert!(
+                on_hit > pre_hit * 3.0,
+                "{name}: attack at {hit}->{target} smeared (on={on_hit:.4}, pre={pre_hit:.4})"
+            );
+        }
+    }
+
+    // Verify setting harmonic_filter_ms=0 selects pure WSOLA cleanly at runtime.
+    let wsola_out = w.file("wsola_mode.wav");
+    let report = w.apply(json!({
+        "source": source,
+        "output": wsola_out,
+        "tempo": 1.25,
+        "workers": 2,
+        "harmonic_filter_ms": 0.0
+    }));
+    assert_eq!(
+        report["tracks"][0]["output_frames"],
+        (frames as f64 / 1.25).round() as usize
+    );
 }

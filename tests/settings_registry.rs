@@ -3631,6 +3631,8 @@ fn audio_tempo_stretch_defaults_bounds_and_worker_precision() {
         ("search_ms", SettingValue::Float(-1.0)),
         ("transient_ms", SettingValue::Float(0.0)),
         ("transient_threshold", SettingValue::Float(0.95)),
+        ("harmonic_filter_ms", SettingValue::Float(-1.0)),
+        ("percussive_filter_hz", SettingValue::Float(-1.0)),
         ("workers", SettingValue::Int(-1)),
         ("sinc_lobes", SettingValue::Int(0)),
         ("resource_mode", SettingValue::Text("random".into())),

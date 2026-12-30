@@ -6687,6 +6687,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "tilt_shift",
         "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
         "{}",
@@ -6942,8 +6947,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "audio_tempo_stretch",
-        "Audio tempo for a recording or every soundtrack in a movie. Tempo is a playback multiplier. Choose a destination extension, pitch and transient preservation and whether the picture follows the audio.",
-        r#"{"tempo":1.0,"preserve_pitch":true,"preserve_transients":true,"match_video":true,"window_ms":40.0,"search_ms":15.0,"transient_ms":6.0,"transient_threshold":4.0,"sinc_lobes":16,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+        "Audio tempo for a recording or every soundtrack in a movie. Tempo is a playback multiplier. Choose a destination extension, pitch and transient preservation, harmonic/percussive separation filters and whether the picture follows the audio.",
+        r#"{"tempo":1.0,"preserve_pitch":true,"preserve_transients":true,"match_video":true,"window_ms":40.0,"search_ms":15.0,"transient_ms":6.0,"transient_threshold":4.0,"harmonic_filter_ms":200.0,"percussive_filter_hz":1000.0,"sinc_lobes":16,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_reverb",
@@ -7574,6 +7579,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio_tempo_stretch.search_ms", "Waveform search radius", Unit::Milliseconds, 15.0, Rule::NonNegative),
         ("audio_tempo_stretch.transient_ms", "Protected attack length", Unit::Milliseconds, 6.0, Rule::Positive),
         ("audio_tempo_stretch.transient_threshold", "Attack energy ratio", Unit::Ratio, 4.0, Rule::AtLeastOne),
+        ("audio_tempo_stretch.harmonic_filter_ms", "Harmonic separation median length (zero disables HPSS)", Unit::Milliseconds, 200.0, Rule::NonNegative),
+        ("audio_tempo_stretch.percussive_filter_hz", "Percussive separation median width (zero disables HPSS)", Unit::Hertz, 1000.0, Rule::NonNegative),
     ] {
         entries.push(descriptor(key, label, ValueType::Float, unit,
             SettingValue::Float(value), rule, BOTH_MODES, 2));

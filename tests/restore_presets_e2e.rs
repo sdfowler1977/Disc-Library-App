@@ -8,59 +8,59 @@
 use disc_library::capture_studio_widgets::canonical_digest;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-#[path = "../src/media_pipeline/types.rs"]
-pub mod types;
-#[path = "../src/overrides.rs"]
-pub mod overrides;
-#[path = "../src/media_pipeline/metadata.rs"]
-pub mod metadata;
-#[path = "../src/media_pipeline/compute.rs"]
-pub mod compute;
-#[path = "../src/media_pipeline/h264_cabac.rs"]
-pub mod h264_cabac;
-#[path = "../src/media_pipeline/h264_deblock.rs"]
-pub mod h264_deblock;
-#[path = "../src/media_pipeline/h264.rs"]
-pub mod h264;
+#[path = "../src/media_pipeline/aac.rs"]
+pub mod aac;
+#[path = "../src/media_pipeline/aac_lc.rs"]
+pub mod aac_lc;
+#[path = "../src/media_pipeline/ac3.rs"]
+pub mod ac3;
+#[path = "../src/media_pipeline/analysis.rs"]
+pub mod analysis;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"]
+pub mod av1;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/av1_cdf.rs"]
 pub mod av1_cdf;
 #[allow(dead_code)]
 #[path = "../src/media_pipeline/av1_dsp.rs"]
 pub mod av1_dsp;
-#[allow(dead_code)]
-#[path = "../src/media_pipeline/av1.rs"]
-pub mod av1;
+#[path = "../src/media_pipeline/compute.rs"]
+pub mod compute;
+#[path = "../src/media_pipeline/containers.rs"]
+pub mod containers;
+#[path = "../src/media_pipeline/h264.rs"]
+pub mod h264;
+#[path = "../src/media_pipeline/h264_cabac.rs"]
+pub mod h264_cabac;
+#[path = "../src/media_pipeline/h264_deblock.rs"]
+pub mod h264_deblock;
 #[path = "../src/media_pipeline/hardware_decode.rs"]
 pub mod hardware_decode;
-#[path = "../src/media_pipeline/aac_lc.rs"]
-pub mod aac_lc;
-#[path = "../src/media_pipeline/aac.rs"]
-pub mod aac;
+#[path = "../src/media_pipeline/legacy.rs"]
+pub mod legacy;
+#[path = "../src/media_pipeline/metadata.rs"]
+pub mod metadata;
 #[path = "../src/media_pipeline/mp2.rs"]
 pub mod mp2;
 #[path = "../src/media_pipeline/mp4.rs"]
 pub mod mp4;
 #[path = "../src/media_pipeline/mpeg2.rs"]
 pub mod mpeg2;
+#[path = "../src/overrides.rs"]
+pub mod overrides;
 #[path = "../src/media_pipeline/picture_clock.rs"]
 pub mod picture_clock;
+#[path = "../src/media_pipeline/profile.rs"]
+pub mod profile;
 #[path = "../src/media_pipeline/ps.rs"]
 pub mod ps;
 #[path = "../src/media_pipeline/source.rs"]
 pub mod source;
-#[path = "../src/media_pipeline/containers.rs"]
-pub mod containers;
-#[path = "../src/media_pipeline/profile.rs"]
-pub mod profile;
-#[path = "../src/media_pipeline/legacy.rs"]
-pub mod legacy;
-#[path = "../src/media_pipeline/analysis.rs"]
-pub mod analysis;
-#[path = "../src/media_pipeline/ac3.rs"]
-pub mod ac3;
 #[path = "../src/media_pipeline/transport.rs"]
 pub mod transport;
+#[path = "../src/media_pipeline/types.rs"]
+pub mod types;
 mod media_pipeline {
     pub(crate) use crate::{aac, ac3, analysis, compute, h264, mp4, mpeg2, types};
 
@@ -94,7 +94,8 @@ impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+            .join("bloat")
+            .join("tmp")
             .join("restore-presets-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -350,180 +351,8 @@ impl Drop for Server {
     }
 }
 
-fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn split_outside_parens(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in s.char_indices() {
-        match ch {
-            '(' | '[' => depth += 1,
-            ')' | ']' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(s[start..idx].trim());
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(s[start..].trim());
-    parts
-}
-
-fn parse_channel_layout(token: &str) -> Option<u64> {
-    let base = token.split('(').next().unwrap_or(token).trim();
-    match base {
-        "mono" | "1 channels" => Some(1),
-        "stereo" | "downmix" | "2 channels" => Some(2),
-        "2.1" | "3.0" => Some(3),
-        "quad" | "4.0" | "3.1" => Some(4),
-        "5.0" | "4.1" => Some(5),
-        "5.1" | "6.0" => Some(6),
-        "6.1" | "7.0" => Some(7),
-        "7.1" | "octagonal" => Some(8),
-        other => other
-            .strip_suffix(" channels")
-            .and_then(|n| n.trim().parse::<u64>().ok()),
-    }
-}
-
-fn probe_via_ffmpeg(path: &Path) -> Value {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-i", path.to_str().unwrap()])
-        .output()
-        .expect("ffprobe or ffmpeg must be available in test environment");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let mut streams = Vec::new();
-    let mut format_tags = serde_json::Map::new();
-    let mut in_input_meta = false;
-
-    for raw_line in stderr.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.starts_with("  Metadata:") {
-            in_input_meta = true;
-            continue;
-        }
-        if in_input_meta {
-            if line.starts_with("    ") && !line.starts_with("      ") {
-                if let Some((k, v)) = line.split_once(':') {
-                    let key = k.trim();
-                    let val = v.strip_prefix(' ').unwrap_or(v);
-                    if !key.is_empty() {
-                        format_tags.insert(key.to_owned(), json!(val));
-                    }
-                }
-                continue;
-            }
-            in_input_meta = false;
-        }
-        if let Some((_, rest)) = line.split_once(": Video: ") {
-            let parts = split_outside_parens(rest);
-            let codec_name = parts
-                .first()
-                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
-                .unwrap_or("")
-                .to_owned();
-            let mut width = None;
-            let mut height = None;
-            for part in &parts[1..] {
-                let first_tok = part.split_whitespace().next().unwrap_or("");
-                if let Some((w_s, h_s)) = first_tok.split_once('x') {
-                    if let (Ok(w), Ok(h)) = (w_s.parse::<u64>(), h_s.parse::<u64>()) {
-                        if w > 0 && h > 0 {
-                            width = Some(w);
-                            height = Some(h);
-                            break;
-                        }
-                    }
-                }
-            }
-            let mut obj = serde_json::Map::new();
-            obj.insert("codec_type".into(), json!("video"));
-            obj.insert("codec_name".into(), json!(codec_name));
-            if let Some(w) = width {
-                obj.insert("width".into(), json!(w));
-            }
-            if let Some(h) = height {
-                obj.insert("height".into(), json!(h));
-            }
-            streams.push(Value::Object(obj));
-        } else if let Some((_, rest)) = line.split_once(": Audio: ") {
-            let parts = split_outside_parens(rest);
-            let codec_name = parts
-                .first()
-                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
-                .unwrap_or("")
-                .to_owned();
-            let mut sample_rate = None;
-            let mut channels = None;
-            for part in &parts[1..] {
-                if let Some(rate) = part.strip_suffix(" Hz") {
-                    if rate.trim().parse::<u64>().is_ok() {
-                        sample_rate = Some(rate.trim().to_owned());
-                    }
-                } else if channels.is_none() {
-                    channels = parse_channel_layout(part);
-                }
-            }
-            let mut obj = serde_json::Map::new();
-            obj.insert("codec_type".into(), json!("audio"));
-            obj.insert("codec_name".into(), json!(codec_name));
-            if let Some(rate) = sample_rate {
-                obj.insert("sample_rate".into(), json!(rate));
-            }
-            if let Some(ch) = channels {
-                obj.insert("channels".into(), json!(ch));
-            }
-            streams.push(Value::Object(obj));
-        }
-    }
-
-    assert!(
-        !streams.is_empty(),
-        "ffmpeg probe of {} found no streams:\n{stderr}",
-        path.display()
-    );
-    json!({
-        "streams": streams,
-        "format": {
-            "tags": Value::Object(format_tags)
-        }
-    })
-}
-
-fn ffprobe_streams(path: &Path) -> Value {
-    match Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_streams",
-            "-print_format",
-            "json",
-            path.to_str().unwrap(),
-        ])
-        .output()
-    {
-        Ok(out) => {
-            assert!(
-                out.status.success(),
-                "ffprobe {} failed: {}",
-                path.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            serde_json::from_slice(&out.stdout).expect("ffprobe answers with JSON")
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => probe_via_ffmpeg(path),
-        Err(err) => panic!("ffprobe must be available in test environment: {err}"),
-    }
-}
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
 
 /// A real 128x96, 25 fps, one-second H.264 source with a 44.1 kHz mono AAC
 /// sound track, written 100% in pure Rust with zero external program dependencies.
@@ -1050,9 +879,9 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
         assert_eq!(receipt["output"]["width"], json!(128), "{container}");
         assert_eq!(receipt["output"]["height"], json!(96), "{container}");
         assert_eq!(receipt["output"]["pictures"], json!(25), "{container}");
-        let fps = receipt["output"]["fps"].as_array().unwrap_or_else(|| {
-            panic!("the {container} receipt carries the source timing")
-        });
+        let fps = receipt["output"]["fps"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the {container} receipt carries the source timing"));
         assert_eq!(
             fps[0].as_u64().unwrap() as f64 / fps[1].as_u64().unwrap() as f64,
             25.0,
@@ -1074,9 +903,8 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
         assert_eq!(receipt["ai"]["provider"], json!(null), "{container}");
 
         // R5: the file on disk is real bytes of the container named.
-        let bytes = fs::read(&output).unwrap_or_else(|e| {
-            panic!("the {container} output exists: {e}")
-        });
+        let bytes =
+            fs::read(&output).unwrap_or_else(|e| panic!("the {container} output exists: {e}"));
         assert!(!bytes.is_empty(), "{container}");
         match container {
             "mp4" | "hybrid_mp4" | "fmp4" | "mov" => {
@@ -1134,12 +962,11 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
         // on machines with zero external media binaries installed).
         verify_container_in_process(&output, container, 128, 96, 1);
 
-        // When ffmpeg/ffprobe is installed on PATH, cross-check with it too.
-        if ffmpeg_available() {
-            let probed = ffprobe_streams(&output);
-            let streams = probed["streams"].as_array().unwrap_or_else(|| {
-                panic!("ffprobe reads the {container} output")
-            });
+        {
+            let probed = media_oracle::describe(&output);
+            let streams = probed["streams"]
+                .as_array()
+                .unwrap_or_else(|| panic!("parser reads the {container} output"));
             let video_streams: Vec<&Value> = streams
                 .iter()
                 .filter(|s| s["codec_type"] == "video")
@@ -1165,15 +992,7 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
                 assert_eq!(video_streams[0]["height"].as_u64(), Some(96));
             }
             if matches!(container, "webm" | "mkv") {
-                let check = Command::new("ffmpeg")
-                    .args(["-v", "error", "-xerror", "-i", output.to_str().unwrap(), "-f", "null", "-"])
-                    .output()
-                    .expect("ffmpeg must run");
-                assert!(
-                    check.status.success() && check.stderr.is_empty(),
-                    "{container} failed strict ffmpeg -xerror decode: {}",
-                    String::from_utf8_lossy(&check.stderr)
-                );
+                media_oracle::verify(&output);
             }
             assert_eq!(
                 audio_streams[0]["channels"].as_u64(),
@@ -1240,34 +1059,10 @@ fn apply_writes_genuine_bytes_in_every_container_and_carries_the_sound() {
         "the carried sound is the source tone, not silence (peak={peak})"
     );
 
-    // Verify the decoded WebM Vorbis soundtrack also carries the real source tone when ffmpeg is installed.
-    if ffmpeg_available() {
-        let webm_pcm_out = Command::new("ffmpeg")
-            .args([
-                "-v",
-                "error",
-                "-xerror",
-                "-i",
-                data.join("out-webm.webm").to_str().unwrap(),
-                "-f",
-                "f32le",
-                "-ac",
-                "1",
-                "-ar",
-                "44100",
-                "-",
-            ])
-            .output()
-            .expect("ffmpeg decodes webm audio");
-        assert!(
-            webm_pcm_out.status.success(),
-            "ffmpeg webm audio decode failed: {}",
-            String::from_utf8_lossy(&webm_pcm_out.stderr)
-        );
-        let webm_peak = webm_pcm_out
-            .stdout
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]).abs())
+    {
+        let webm_peak = media_oracle::samples(&data.join("out-webm.webm"), 0, 1, 44100)
+            .into_iter()
+            .map(f32::abs)
             .fold(0.0f32, f32::max);
         assert!(
             webm_peak > 0.1,
