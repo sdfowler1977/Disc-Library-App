@@ -706,8 +706,13 @@ fn high_rate_movie_keeps_precise_pcm_and_complete_compressed_access_units() {
             .write_audio_sample_with_duration(pcm, &bytes, block.len() as u32)
             .unwrap();
     }
-    let packet = ac3::encode_pcm(&tone(2, 1536).samples, 2, 48000, 192).unwrap();
-    for _ in 0..7 {
+    let mut encoder = ac3::Ac3StreamEncoder::new(48000, 2, 192).unwrap();
+    let mut coded = encoder.push_f32(&tone(2, 7 * 1536 - 256).samples).unwrap();
+    // The overlap tail is a separate access unit with its own timestamp.
+    coded.extend(encoder.flush().unwrap());
+    assert_eq!(coded.len(), 7);
+    for (packet, frames) in coded {
+        assert_eq!(frames, 1536);
         writer.write_audio_sample(alternate, &packet).unwrap();
     }
     writer.finish().unwrap();
