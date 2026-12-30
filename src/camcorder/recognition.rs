@@ -964,7 +964,7 @@ fn scan_plane(
 ) -> R<()> {
     let w = area.w();
     let h = area.h();
-    let mut run_candidates = |cands: Vec<(Vec<u8>, bool)>,
+    let run_candidates = |cands: Vec<(Vec<u8>, bool)>,
                               seen_masks: &mut HashSet<(bool, usize, u64)>,
                               found: &mut Vec<Line>|
      -> R<()> {
