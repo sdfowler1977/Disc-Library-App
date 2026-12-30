@@ -930,6 +930,10 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "playlists" {
+            self.page = Page::Operations;
+            return self.operation_action("op:kind:library_playlists");
+        }
         if k == "watch" {
             self.page = Page::Operations;
             return self.operation_action("op:kind:watch_state");
@@ -3793,12 +3797,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 302,
+                span - 422,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 406, t + 17, 110, 34, "lib:playlists", "Playlists", 1);
             self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
@@ -5213,7 +5218,8 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     let data = crate::overrides::TestDataDir::new("library-catalog-ui-studio-json");
     let movies = data.path.join("Movies");
     fs::create_dir_all(&movies).unwrap();
-    fs::write(movies.join("Arrival.2016.mp4"), b"arrival movie content").unwrap();
+    let movie = crate::guided::tests::playback(&data.path, true);
+    fs::rename(movie, movies.join("Arrival.2016.mp4")).unwrap();
 
     // Configure disc.movie_folder ONLY in studio.json (no legacy settings file).
     fs::write(
@@ -5281,7 +5287,12 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
     );
     let mut c = Canvas::new(1200, 750);
     a.draw(&mut c);
+    if let Some(dir) = std::env::var_os("DISC_TEST_RENDER") {
+        let png = crate::snapshot_png::encode(1200, 750, c.data(), &[]);
+        fs::write(PathBuf::from(dir).join("playlist-catalog.png"), png).unwrap();
+    }
     for expected in [
+        "lib:playlists",
         "lib:watch",
         "lib:library-back",
         "lib:library-refresh",
@@ -5294,6 +5305,10 @@ fn library_catalog_button_clears_title_and_opens_with_studio_json_movie_folder()
             "missing Library catalog view control {expected}"
         );
     }
+    a.action("lib:playlists").unwrap();
+    assert!(a.page == Page::Operations);
+    assert_eq!(a.operation.kind, "library_playlists");
+    assert_eq!(a.operation.action, "status");
     a.action("lib:watch").unwrap();
     assert!(a.page == Page::Operations);
     assert_eq!(a.operation.kind, "watch_state");
