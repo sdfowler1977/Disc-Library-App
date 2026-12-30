@@ -3053,6 +3053,71 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     let integrity = &response["journal_integrity"];
     let integrity_state = integrity["state"].as_str().unwrap_or("clean");
 
+    if matches!(
+        action,
+        "collections"
+            | "create_collection"
+            | "rename_collection"
+            | "order_collections"
+            | "order_items"
+            | "delete_collection"
+            | "assign_items"
+            | "remove_items"
+            | "auto_group_franchises"
+    ) {
+        let collections = response["collections"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Library collections: {} collection(s)  ·  {} sidecar(s) updated",
+                collections.len(),
+                response["metadata_written"].as_u64().unwrap_or(0)
+            ),
+        );
+        if let Some(name) = response["collection"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+        {
+            push_wrapped(&mut lines, format!("Collection: {name}"));
+        }
+        if let Some(assigned) = response["assigned"].as_u64() {
+            push_wrapped(&mut lines, format!("Assigned: {assigned} item(s)"));
+        }
+        if let Some(removed) = response["removed"].as_u64() {
+            push_wrapped(&mut lines, format!("Removed: {removed} item(s)"));
+        }
+        if let Some(groups) = response["groups_found"].as_u64() {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Franchises found: {groups}  ·  created: {}  ·  assigned: {}  ·  skipped: {}",
+                    response["created"].as_u64().unwrap_or(0),
+                    response["assigned"].as_u64().unwrap_or(0),
+                    response["skipped"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        for collection in collections {
+            let name = collection["name"].as_str().unwrap_or("Collection");
+            let count = collection["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{name}  ·  {count} item(s){}",
+                    if collection["automatic"] == true {
+                        "  ·  automatic"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        return lines;
+    }
+
     let push_integrity_warnings = |out: &mut Vec<String>| {
         if let Some(qfile) = integrity["quarantined_file"]
             .as_str()
@@ -12104,8 +12169,17 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
-                    "scan" => matches!(key, "root" | "directory"),
+                    "scan" => matches!(key, "root" | "directory" | "digest"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
+                    "collections" | "auto_group_franchises" => key == "root",
+                    "create_collection" => matches!(key, "root" | "name"),
+                    "rename_collection" => matches!(key, "root" | "collection" | "new_name"),
+                    "order_collections" => matches!(key, "root" | "names"),
+                    "order_items" => matches!(key, "root" | "collection" | "items"),
+                    "delete_collection" => matches!(key, "root" | "collection"),
+                    "assign_items" | "remove_items" => {
+                        matches!(key, "root" | "collection" | "items")
+                    }
                     _ => key == "directory",
                 }
             });
@@ -13632,8 +13706,17 @@ impl OperationPanel {
             }
             if self.kind == "library_catalog" {
                 let keep = match self.action {
-                    "scan" => matches!(key, "root" | "directory"),
+                    "scan" => matches!(key, "root" | "directory" | "digest"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
+                    "collections" | "auto_group_franchises" => key == "root",
+                    "create_collection" => matches!(key, "root" | "name"),
+                    "rename_collection" => matches!(key, "root" | "collection" | "new_name"),
+                    "order_collections" => matches!(key, "root" | "names"),
+                    "order_items" => matches!(key, "root" | "collection" | "items"),
+                    "delete_collection" => matches!(key, "root" | "collection"),
+                    "assign_items" | "remove_items" => {
+                        matches!(key, "root" | "collection" | "items")
+                    }
                     "report" | "recover" | "status" => key == "directory",
                     _ => false,
                 };
@@ -25579,6 +25662,344 @@ mod operation_tests {
         .expect("library_catalog error formats wrapped lines");
         assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
         assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn library_catalog_operations_tab_drives_collection_actions_on_encoded_media() {
+        use crate::media_pipeline::{
+            color::rgb24_to_yuv420p,
+            compute::ComputeTopology,
+            containers::count_matroska_video_frames,
+            h264::RealH264Encoder,
+            mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter},
+            mp4::{read_tracks, Mp4Writer},
+            probe,
+            profile::Colour,
+            source::detect,
+            types::{MediaTags, MemoryPolicy},
+            SourceKind,
+        };
+        use sha2::{Digest, Sha256};
+        use std::path::Path;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("library-catalog-collections-gui");
+        let library = data.path.join("library");
+        let movies = library.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
+
+        let encode_frames = |seed: u8| -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
+            let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+            let mut encoder = RealH264Encoder::new(64, 64, 24, 400);
+            let avcc = encoder.avcc_record();
+            let mut encoded = Vec::with_capacity(4);
+            for frame_idx in 0..4usize {
+                let mut rgb = Vec::with_capacity(64 * 64 * 3);
+                let shift = (frame_idx as u16) * 19 + u16::from(seed) * 37;
+                for row in 0..64usize {
+                    for col in 0..64usize {
+                        rgb.push(((col as u16 * 3 + shift) % 256) as u8);
+                        rgb.push(((row as u16 * 3 + shift / 2) % 256) as u8);
+                        rgb.push((((col + row) as u16 * 2 + u16::from(seed) * 53) % 256) as u8);
+                    }
+                }
+                let (y, u, v) = rgb24_to_yuv420p(&rgb, 64, 64).unwrap();
+                let pts_us = (frame_idx as u64 * 1_000_000) / 24;
+                let (sample, _) =
+                    encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, frame_idx == 0);
+                encoded.push((sample.avcc_sample, sample.keyframe));
+            }
+            (avcc, encoded)
+        };
+
+        let write_mp4 = |path: &Path, title: &str, seed: u8| -> String {
+            let (avcc, frames) = encode_frames(seed);
+            let tags = MediaTags {
+                title: title.to_owned(),
+                ..MediaTags::default()
+            };
+            let mut writer = Mp4Writer::create(path, 64, 64, 24, &tags, &[]).unwrap();
+            writer.set_video_config(avcc);
+            for (sample, keyframe) in &frames {
+                writer.write_video_sample(sample, *keyframe).unwrap();
+            }
+            writer.finish().unwrap();
+            assert_eq!(detect(path).unwrap(), SourceKind::Mp4);
+            assert_eq!(probe(path).unwrap().size, (64, 64));
+            let tracks = read_tracks(path).unwrap();
+            let video = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(video.codec, "avc1");
+            assert_eq!(video.sample_durations.len(), 4);
+            format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+        };
+
+        let write_mkv = |path: &Path, title: &str, seed: u8| -> String {
+            let (avcc, frames) = encode_frames(seed);
+            let track = MkvTrackSpec {
+                track_number: 1,
+                codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+                codec_private: avcc,
+                language: *b"und",
+                name: "Video".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Video {
+                    width: 64,
+                    height: 64,
+                    default_duration_ns: 1_000_000_000 / 24,
+                    colour: Colour::default(),
+                    bits_per_channel: 8,
+                },
+            };
+            let mut writer = MkvWriter::create(path, title, &[track]).unwrap();
+            for (idx, (sample, keyframe)) in frames.iter().enumerate() {
+                writer
+                    .write_block(1, (idx as u64 * 1000) / 24, *keyframe, sample)
+                    .unwrap();
+            }
+            writer.finish(Some((frames.len() as u64 * 1000) / 24)).unwrap();
+            assert_eq!(detect(path).unwrap(), SourceKind::Matroska);
+            assert_eq!(probe(path).unwrap().size, (64, 64));
+            assert_eq!(count_matroska_video_frames(path).unwrap(), 4);
+            format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+        };
+
+        let journey_two = movies.join("Journey 2.mp4");
+        let journey_three = movies.join("Journey 3.mp4");
+        let solo = movies.join("Solo.2024.mkv");
+        let digests_before = [
+            (&journey_two, write_mp4(&journey_two, "Journey 2", 1)),
+            (&journey_three, write_mp4(&journey_three, "Journey 3", 2)),
+            (&solo, write_mkv(&solo, "Solo 2024", 3)),
+        ];
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+
+        let lib_index = operation_names()
+            .iter()
+            .position(|name| *name == "library_catalog")
+            .expect("library_catalog listed in Operations");
+        for step in 1..=(lib_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:library_catalog").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "library_catalog");
+
+        for expected in [
+            "op:action:collections",
+            "op:action:create_collection",
+            "op:action:rename_collection",
+            "op:action:order_collections",
+            "op:action:order_items",
+            "op:action:delete_collection",
+            "op:action:assign_items",
+            "op:action:remove_items",
+            "op:action:auto_group_franchises",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing collection action control {expected}"
+            );
+        }
+
+        // 1. List collections on a fresh library via the native Operations panel.
+        app.action("op:action:collections").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:root"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:name"));
+        app.action("op:field:root").unwrap();
+        app.input(library.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let listed = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("collections action returns structured response");
+        assert_eq!(listed["action"], "collections");
+        assert_eq!(listed["collections"].as_array().map_or(99, Vec::len), 0);
+        let (list_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("collections formats human-readable lines");
+        assert!(
+            list_lines[0].starts_with("Library collections: 0 collection(s)"),
+            "{list_lines:?}"
+        );
+        assert!(list_lines.iter().all(|l| !l.trim_start().starts_with('{')));
+
+        // 2. Create a manual collection through the native panel controls.
+        app.action("op:action:create_collection").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:root"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:name"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:collection"));
+        app.action("op:field:name").unwrap();
+        app.input("Spotlight Shelf");
+        execute(&mut app, &mut canvas);
+        let created = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("create_collection returns structured response");
+        assert_eq!(created["action"], "create_collection");
+        assert_eq!(created["collection"], "Spotlight Shelf");
+        assert_eq!(created["collections"][0]["name"], "Spotlight Shelf");
+        assert_eq!(created["collections"][0]["count"], 0);
+        assert_eq!(created["collections"][0]["automatic"], false);
+        assert!(library.join(".media-collections.json").is_file());
+        let (created_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("create_collection formats human-readable lines");
+        assert!(
+            created_lines
+                .iter()
+                .any(|l| l.contains("Spotlight Shelf") && l.contains("0 item(s)")),
+            "{created_lines:?}"
+        );
+        assert!(created_lines.iter().all(|l| !l.trim_start().starts_with('{')));
+
+        // 3. Rename the collection through the native panel controls.
+        app.action("op:action:rename_collection").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:collection"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:new_name"));
+        app.action("op:field:collection").unwrap();
+        app.input("Spotlight Shelf");
+        app.action("op:field:new_name").unwrap();
+        app.input("Curated Shelf");
+        execute(&mut app, &mut canvas);
+        let renamed = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("rename_collection returns structured response");
+        assert_eq!(renamed["action"], "rename_collection");
+        assert_eq!(renamed["collection"], "Curated Shelf");
+        assert_eq!(renamed["previous_name"], "Spotlight Shelf");
+        assert_eq!(renamed["collections"][0]["name"], "Curated Shelf");
+
+        // 4. Auto-group franchises on the real encoded H.264 sequels via the native panel.
+        app.action("op:action:auto_group_franchises").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:root"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:name"));
+        execute(&mut app, &mut canvas);
+        let grouped = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("auto_group_franchises returns structured response");
+        assert_eq!(grouped["action"], "auto_group_franchises");
+        assert_eq!(grouped["groups_found"], 1);
+        assert_eq!(grouped["created"], 1);
+        assert_eq!(grouped["assigned"], 2);
+        let collections = grouped["collections"]
+            .as_array()
+            .expect("collections array");
+        assert_eq!(collections.len(), 2);
+        let journey = collections
+            .iter()
+            .find(|c| c["name"] == "Journey")
+            .expect("Journey franchise collection returned");
+        assert_eq!(journey["automatic"], true);
+        assert_eq!(journey["count"], 2);
+        let (grouped_lines, _) = operation_result_lines(
+            "library_catalog",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("auto_group_franchises formats human-readable lines");
+        assert!(
+            grouped_lines
+                .iter()
+                .any(|l| l.starts_with("Franchises found: 1")),
+            "{grouped_lines:?}"
+        );
+        assert!(
+            grouped_lines
+                .iter()
+                .any(|l| l.contains("Journey") && l.contains("2 item(s)") && l.contains("automatic")),
+            "{grouped_lines:?}"
+        );
+        assert!(grouped_lines.iter().all(|l| !l.trim_start().starts_with('{')));
+
+        // Sidecars were written for the grouped sequels and not for the standalone MKV.
+        for sequel in [&journey_two, &journey_three] {
+            let nfo = sequel.with_extension("nfo");
+            let xml = crate::library_export::parse_xml(&fs::read(&nfo).unwrap()).unwrap();
+            let set = xml
+                .children
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("set"))
+                .expect("sidecar carries <set>");
+            let set_name = set
+                .children
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case("name"))
+                .map(|c| c.text.trim())
+                .unwrap_or_default();
+            assert_eq!(set_name, "Journey");
+        }
+        assert!(
+            !solo.with_extension("nfo").exists(),
+            "standalone encoded MKV must not receive a collection sidecar"
+        );
+
+        // 5. Scoped failure through the native panel leaves collection state and media intact.
+        let state_before_refusal = fs::read(library.join(".media-collections.json")).unwrap();
+        app.action("op:action:create_collection").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:name").unwrap();
+        app.input(&"\u{8}".repeat("Spotlight Shelf".len()));
+        app.input("Curated Shelf");
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("already exists"),
+            "duplicate collection refusal surfaces cleanly: {}",
+            app.operation.result
+        );
+        assert_eq!(
+            fs::read(library.join(".media-collections.json")).unwrap(),
+            state_before_refusal,
+            "scoped refusal must leave collection state unchanged"
+        );
+
+        // 6. Panel remains healthy after refusal: delete the manual collection and verify Journey stays.
+        app.action("op:action:delete_collection").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:collection").unwrap();
+        app.input(&"\u{8}".repeat("Spotlight Shelf".len()));
+        app.input("Curated Shelf");
+        execute(&mut app, &mut canvas);
+        let deleted = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("delete_collection returns structured response");
+        assert_eq!(deleted["action"], "delete_collection");
+        assert_eq!(deleted["collection"], "Curated Shelf");
+        let remaining = deleted["collections"].as_array().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["name"], "Journey");
+        assert_eq!(remaining[0]["count"], 2);
+
+        // All encoded media files stayed byte-for-byte intact throughout every GUI action.
+        for (path, expected_digest) in digests_before {
+            let actual = format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
+            assert_eq!(
+                actual, expected_digest,
+                "encoded media {} must remain untouched",
+                path.display()
+            );
+        }
     }
 
     #[test]
