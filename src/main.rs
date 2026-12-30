@@ -70,6 +70,7 @@ pub use disc_library::ui_font;
 mod library;
 mod library_catalog;
 mod library_search;
+mod media_metadata;
 pub use disc_library::library_export;
 pub use disc_library::library_playlists;
 pub use disc_library::intro_credits_markers;

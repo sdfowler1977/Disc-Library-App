@@ -3125,6 +3125,23 @@ fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
 }
 
 #[test]
+fn media_metadata_refresh_fields_and_sort_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("library.search.refresh").unwrap(), "incremental");
+    assert_eq!(reg.get_text("library.search.fields").unwrap(), "");
+    for field in ["artist", "album", "bitrate", "track"] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into())).unwrap();
+    }
+    reg.set_user("library.search.refresh", SettingValue::Text("always".into())).unwrap();
+    reg.set_user("library.search.fields", SettingValue::Text("streams,cover_art".into())).unwrap();
+    assert!(reg.set_user("library.search.refresh", SettingValue::Text("never".into())).is_err());
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(loaded.get_text("library.search.refresh").unwrap(), "always");
+    assert_eq!(loaded.get_text("library.search.fields").unwrap(), "streams,cover_art");
+    assert_eq!(loaded.get_text("library.search.default_sort").unwrap(), "track");
+}
+
+#[test]
 fn library_search_settings_validate_the_default_sort_and_saved_path() {
     let mut reg = SettingsRegistry::new();
 
