@@ -60,6 +60,8 @@ pub mod source;
 pub mod dts;
 #[path = "../src/media_pipeline/dts_tables.rs"]
 pub(crate) mod dts_tables;
+#[path = "../src/media_pipeline/dts_adpcm_tables.rs"]
+pub(crate) mod dts_adpcm_tables;
 #[path = "../src/media_pipeline/containers.rs"]
 pub mod containers;
 #[path = "../src/media_pipeline/profile.rs"]

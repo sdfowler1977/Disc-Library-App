@@ -8,6 +8,7 @@
 //! the standard.
 
 use super::dts;
+use super::dts_adpcm_tables;
 use super::dts_tables;
 
 /// The number of quantization index bits the encoder writes.
@@ -21,6 +22,8 @@ const ENCODER_ABITS: u32 = 7;
 /// One subsubframe of eight samples keeps the side information of a frame
 /// small and writes the transient mode of no subband.
 const ENCODER_SSC: usize = 1;
+/// The number of subband samples held by one subsubframe.
+const ENCODER_SUBSUBFRAME_SAMPLES: usize = 8;
 
 /// The number of quantization levels of the block code (table D.6).
 const ENCODER_LEVELS: usize = 6;
@@ -138,6 +141,20 @@ pub struct DtsCorePlan {
     pub ext_audio: bool,
 }
 
+/// Optional frame syntax the in-house writer uses for decoder regression
+/// fixtures and for callers that need a termination frame or ADPCM bands.
+#[derive(Debug, Clone, Default)]
+pub struct DtsEncodeOptions {
+    /// Write a termination frame with a partial or full final subsubframe.
+    pub termination: bool,
+    /// The number of output samples to pad at the end of a termination frame.
+    /// Values 0 through 30 are valid; normal frames always use 31.
+    pub short: u8,
+    /// Per-channel, per-subband 12-bit ADPCM coefficient-vector indexes.
+    /// `None` leaves the subband unpredicted.
+    pub adpcm_pvq: Vec<Vec<Option<u16>>>,
+}
+
 /// The quantizers of one subband and the scale factor that carries them.
 #[derive(Debug, Clone)]
 struct BandPlan {
@@ -147,6 +164,8 @@ struct BandPlan {
     scale: u32,
     /// The quantizer of every sample of the band.
     values: Vec<i32>,
+    /// The ADPCM coefficient vector, when the band is predicted.
+    adpcm_pvq: Option<u16>,
 }
 
 /// The smallest size a frame of the core substream may have.
@@ -250,7 +269,15 @@ pub fn encode_extension_header(header_bytes: usize, frame_bytes: usize) -> Resul
 /// The frame is written twice, because the header names the size of the
 /// frame and the size is only known once the frame is complete.
 pub fn encode_core_frame(plan: &DtsCorePlan) -> Result<Vec<u8>, String> {
-    let payload = build_frame(plan, 0)?;
+    encode_core_frame_with_options(plan, &DtsEncodeOptions::default())
+}
+
+/// Write one DTS core frame with the requested termination and ADPCM syntax.
+pub fn encode_core_frame_with_options(
+    plan: &DtsCorePlan,
+    options: &DtsEncodeOptions,
+) -> Result<Vec<u8>, String> {
+    let payload = build_frame(plan, 0, options)?;
     // A frame of the core substream holds at least 96 bytes, and its size is
     // a multiple of four, so a reader that walks the frames finds every one
     // of them.
@@ -261,7 +288,7 @@ pub fn encode_core_frame(plan: &DtsCorePlan) -> Result<Vec<u8>, String> {
             "DTS: a frame of {size} bytes does not fit into the frame size field"
         ));
     }
-    let mut frame = build_frame(plan, size - 1)?;
+    let mut frame = build_frame(plan, size - 1, options)?;
     frame.resize(size, 0);
     Ok(frame)
 }
@@ -354,16 +381,39 @@ pub fn tone_plan(
 }
 
 /// Write the frame of a plan.
-fn build_frame(plan: &DtsCorePlan, frame_bytes: usize) -> Result<Vec<u8>, String> {
+fn build_frame(
+    plan: &DtsCorePlan,
+    frame_bytes: usize,
+    options: &DtsEncodeOptions,
+) -> Result<Vec<u8>, String> {
     let channels = plan.channels;
     if channels == 0 || channels > dts::MAX_CHANNELS {
         return Err(format!("DTS: {channels} channels cannot be encoded"));
     }
     let blocks = plan.blocks;
-    if blocks == 0 || blocks % 8 != 0 || blocks > 128 {
+    if (options.termination && !(6..=128).contains(&blocks))
+        || (!options.termination && !matches!(blocks, 8 | 16 | 32 | 64 | 128))
+    {
         return Err(format!("DTS: {blocks} sample blocks cannot be encoded"));
     }
-    let subframes = (blocks / 8) as usize;
+    if options.termination && options.short > 30 {
+        return Err(format!(
+            "DTS: termination SHORT {} is outside 0 to 30",
+            options.short
+        ));
+    }
+    for (channel, bands) in options.adpcm_pvq.iter().enumerate() {
+        for (band, index) in bands.iter().enumerate() {
+            if let Some(index) = index {
+                if *index as usize >= dts_adpcm_tables::ADPCM_VQ_Q13.len() {
+                    return Err(format!(
+                        "DTS: ADPCM PVQ index {index} at channel {channel}, band {band} is outside the 12-bit range"
+                    ));
+                }
+            }
+        }
+    }
+    let subframes = blocks.div_ceil(8) as usize;
     if subframes > 16 {
         return Err(format!("DTS: {subframes} subframes cannot be encoded"));
     }
@@ -390,7 +440,13 @@ fn build_frame(plan: &DtsCorePlan, frame_bytes: usize) -> Result<Vec<u8>, String
         let mut plans = Vec::with_capacity(active);
         for index in 0..active {
             let samples = source.get(index).map_or(&[][..], |band| band.as_slice());
-            plans.push(quantize_band(samples, blocks as usize));
+            let pvq = options
+                .adpcm_pvq
+                .get(channel)
+                .and_then(|bands| bands.get(index))
+                .copied()
+                .flatten();
+            plans.push(quantize_band(samples, blocks as usize, pvq));
         }
         bands[channel] = plans;
     }
@@ -400,8 +456,12 @@ fn build_frame(plan: &DtsCorePlan, frame_bytes: usize) -> Result<Vec<u8>, String
 
     // The frame header of clause 5.3.1.
     writer.put(dts::SYNC_WORD, 32);
-    writer.put(1, 1); // the frame type of a normal frame
-    writer.put(31, 5); // the deficit samples of the frame
+    writer.put(u32::from(!options.termination), 1);
+    writer.put(if options.termination {
+        u32::from(options.short)
+    } else {
+        31
+    }, 5);
     writer.put(u32::from(cpf), 1); // the frame carries the optional checksums
     writer.put(blocks - 1, 7);
     writer.put(frame_bytes as u32, 14);
@@ -478,10 +538,22 @@ fn build_frame(plan: &DtsCorePlan, frame_bytes: usize) -> Result<Vec<u8>, String
         // The side information of clause 5.4.1.
         let side_start = writer.bit_length();
         writer.put(ENCODER_SSC as u32 - 1, 2);
-        writer.put(0, 3); // the prediction history
+        let partial_samples = if options.termination && subframe + 1 == subframes {
+            blocks as usize % (ENCODER_SUBSUBFRAME_SAMPLES * ENCODER_SSC)
+        } else {
+            0
+        };
+        writer.put(partial_samples as u32, 3);
         for channel in 0..channels {
-            for _ in 0..subs[channel] {
-                writer.put(0, 1); // no ADPCM prediction
+            for band in 0..subs[channel] {
+                writer.put(u32::from(bands[channel][band].adpcm_pvq.is_some()), 1);
+            }
+        }
+        for channel in 0..channels {
+            for band in 0..subs[channel] {
+                if let Some(pvq) = bands[channel][band].adpcm_pvq {
+                    writer.put(u32::from(pvq), 12);
+                }
             }
         }
         for channel in 0..channels {
@@ -522,7 +594,17 @@ fn build_frame(plan: &DtsCorePlan, frame_bytes: usize) -> Result<Vec<u8>, String
         for _ in 0..ENCODER_SSC {
             for channel in 0..channels {
                 for band in 0..subs[channel] {
-                    write_quantizers(&mut writer, &bands[channel][band], subframe);
+                    let sample_count = if partial_samples > 0 {
+                        partial_samples
+                    } else {
+                        ENCODER_SUBSUBFRAME_SAMPLES
+                    };
+                    write_quantizers(
+                        &mut writer,
+                        &bands[channel][band],
+                        subframe,
+                        sample_count,
+                    );
                 }
             }
             // The sync word of the subframe.
@@ -537,17 +619,40 @@ fn build_frame(plan: &DtsCorePlan, frame_bytes: usize) -> Result<Vec<u8>, String
 ///
 /// A band that carries no sound gets no quantizer, so the decoder leaves it
 /// silent without reading any bits for it.
-fn quantize_band(samples: &[f64], blocks: usize) -> BandPlan {
+fn quantize_band(samples: &[f64], blocks: usize, adpcm_pvq: Option<u16>) -> BandPlan {
     let mut values = vec![0i32; blocks];
-    let peak = samples
+    let coefficients = adpcm_pvq.map(|index| {
+        dts_adpcm_tables::ADPCM_VQ_Q13[index as usize].map(|value| f64::from(value) / 8192.0)
+    });
+    let mut history = [0.0f64; 4];
+    let residuals = samples
         .iter()
         .take(blocks)
+        .map(|sample| {
+            let residual = if let Some(coefficients) = coefficients {
+                *sample
+                    - coefficients
+                        .iter()
+                        .zip(history.iter())
+                        .map(|(coefficient, previous)| coefficient * previous)
+                        .sum::<f64>()
+            } else {
+                *sample
+            };
+            history.copy_within(0..3, 1);
+            history[0] = *sample;
+            residual
+        })
+        .collect::<Vec<_>>();
+    let peak = residuals
+        .iter()
         .fold(0.0f64, |peak, value| peak.max(value.abs()));
     if peak <= 0.0 {
         return BandPlan {
             abits: 0,
             scale: 0,
             values,
+            adpcm_pvq,
         };
     }
     let (_, count) = dts_tables::BLOCK_LEVELS[ENCODER_LEVELS];
@@ -566,13 +671,14 @@ fn quantize_band(samples: &[f64], blocks: usize) -> BandPlan {
         }
     }
     let unit = step * f64::from(dts_tables::RMS6[chosen]) / FULL_SCALE;
-    for (index, sample) in samples.iter().take(blocks).enumerate() {
+    for (index, sample) in residuals.iter().enumerate() {
         values[index] = (sample / unit).round().clamp(-limit, limit) as i32;
     }
     BandPlan {
         abits: ENCODER_ABITS,
         scale: chosen as u32,
         values,
+        adpcm_pvq,
     }
 }
 
@@ -581,7 +687,12 @@ fn quantize_band(samples: &[f64], blocks: usize) -> BandPlan {
 /// The block code of clause C.2.1 holds four samples in one mixed radix
 /// number, so the number of the samples runs from the least significant
 /// digit upwards.
-fn write_quantizers(writer: &mut BitWriter, band: &BandPlan, subframe: usize) {
+fn write_quantizers(
+    writer: &mut BitWriter,
+    band: &BandPlan,
+    subframe: usize,
+    sample_count: usize,
+) {
     if band.abits == 0 {
         return;
     }
@@ -589,7 +700,7 @@ fn write_quantizers(writer: &mut BitWriter, band: &BandPlan, subframe: usize) {
     let width = dts_tables::BLOCK_WIDTH_BY_LEVEL[ENCODER_LEVELS].1;
     let count = count as u64;
     let base = 8 * ENCODER_SSC * subframe;
-    for block in 0..2 {
+    for block in 0..sample_count.div_ceil(4) {
         let mut code = 0u64;
         for index in (0..4).rev() {
             let value = band
@@ -671,6 +782,50 @@ mod tests {
         let plain = encode_core_frame(&tone_plan(48_000, 2, false, 16, 100.0, 1.0, 0.0)).unwrap();
         let plain_sound = dts::decode_pcm(&plain).unwrap();
         assert_eq!(sound.planes, plain_sound.planes);
+    }
+
+    #[test]
+    fn a_termination_frame_decodes_its_partial_subsubframe_and_pads_output() {
+        let plan = tone_plan(48_000, 1, false, 9, 100.0, 1.0, 0.0);
+        let options = DtsEncodeOptions {
+            termination: true,
+            short: 3,
+            ..DtsEncodeOptions::default()
+        };
+        let frame = encode_core_frame_with_options(&plan, &options).unwrap();
+        let header = dts::parse_frame_header(&frame).unwrap();
+        assert_eq!(header.frame_type, 0);
+        assert_eq!(header.blocks, 9);
+
+        let sound = dts::decode_pcm(&frame).unwrap();
+        let samples = &sound.planes[0];
+        assert_eq!(samples.len(), 9 * 32);
+        assert!(samples.iter().any(|sample| *sample != 0));
+        assert!(samples[samples.len() - 4..]
+            .iter()
+            .all(|sample| *sample == samples[samples.len() - 5]));
+    }
+
+    #[test]
+    fn a_frame_with_an_adpcm_band_decodes() {
+        let plan = tone_plan(48_000, 1, false, 16, 100.0, 1.0, 0.0);
+        let options = DtsEncodeOptions {
+            adpcm_pvq: vec![vec![Some(0)]],
+            ..DtsEncodeOptions::default()
+        };
+        let frame = encode_core_frame_with_options(&plan, &options).unwrap();
+        let sound = dts::decode_pcm(&frame).unwrap();
+        assert!(sound.planes[0].iter().any(|sample| *sample != 0));
+    }
+
+    #[test]
+    fn an_adpcm_vector_index_must_fit_in_twelve_bits() {
+        let plan = tone_plan(48_000, 1, false, 16, 100.0, 1.0, 0.0);
+        let options = DtsEncodeOptions {
+            adpcm_pvq: vec![vec![Some(4096)]],
+            ..DtsEncodeOptions::default()
+        };
+        assert!(encode_core_frame_with_options(&plan, &options).is_err());
     }
 
     #[test]

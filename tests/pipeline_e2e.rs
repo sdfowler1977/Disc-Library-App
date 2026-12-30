@@ -94,6 +94,8 @@ mod media_pipeline {
     pub mod dts;
     #[path = "../../src/media_pipeline/dts_tables.rs"]
     pub(crate) mod dts_tables;
+    #[path = "../../src/media_pipeline/dts_adpcm_tables.rs"]
+    pub(crate) mod dts_adpcm_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]

@@ -283,9 +283,10 @@ fn decode(
         }));
     }
     let pcm = dts::decode_pcm_with_workers(&data, workers)?;
-    let speakers = pcm.wave_speakers();
+    let source_speakers = pcm.wave_speakers();
     let pcm = pcm.into_wave();
-    let planes = dts::downmix(&pcm.planes, &speakers, channels)?;
+    let planes = dts::downmix(&pcm.planes, &source_speakers, channels)?;
+    let speakers = output_speakers(&source_speakers, channels, planes.len());
     let frames = planes.first().map_or(0, Vec::len);
     let mut samples = Vec::with_capacity(frames * planes.len());
     for index in 0..frames {
@@ -328,29 +329,50 @@ fn decode(
     }))
 }
 
-/// The channel mask of a downmixed sound.
-fn mask_for(speakers: &[&str], channels: usize) -> u16 {
-    match channels {
-        1 => 0x0004,
-        2 => 0x0003,
-        6 => 0x003f,
-        _ => {
-            let mut mask = 0u16;
-            for speaker in speakers {
-                let bit = match *speaker {
-                    "L" => 0x0001,
-                    "R" => 0x0002,
-                    "C" => 0x0004,
-                    "Lfe" => 0x0008,
-                    "Ls" | "Ls1" | "Ls2" | "S" => 0x0010,
-                    "Rs" | "Rs1" | "Rs2" => 0x0020,
-                    _ => continue,
-                };
-                mask |= bit;
-            }
-            mask
-        }
+/// The speaker names of the output planes.
+fn output_speakers(
+    source: &[&'static str],
+    requested: usize,
+    output_channels: usize,
+) -> Vec<&'static str> {
+    if requested == 0 || requested == source.len() {
+        return source.to_vec();
     }
+    match output_channels {
+        1 => vec!["C"],
+        2 => vec!["L", "R"],
+        6 => vec!["L", "R", "C", "Lfe", "Ls", "Rs"],
+        _ => source.to_vec(),
+    }
+}
+
+/// The WAVE channel mask of an output speaker layout.
+///
+/// A custom DTS arrangement does not become the standard 5.1 layout just
+/// because it also has six channels. Return zero when a speaker has no
+/// standard WAVE mask bit or when two speaker names would collide on a bit.
+fn mask_for(speakers: &[&str], channels: usize) -> u16 {
+    if speakers.len() != channels {
+        return 0;
+    }
+    let mut mask = 0u16;
+    for speaker in speakers {
+        let bit = match *speaker {
+            "L" => 0x0001,
+            "R" => 0x0002,
+            "C" => 0x0004,
+            "Lfe" => 0x0008,
+            "Ls" => 0x0010,
+            "Rs" => 0x0020,
+            "S" => 0x0100,
+            _ => return 0,
+        };
+        if mask & bit != 0 {
+            return 0;
+        }
+        mask |= bit;
+    }
+    mask
 }
 
 #[cfg(test)]
@@ -396,6 +418,36 @@ mod tests {
         let mixed = dts::downmix(&planes, &["L", "R"], 1).expect("the mix");
         assert_eq!(mixed.len(), 1);
         assert_eq!(mixed[0], vec![0, 0]);
+    }
+
+    #[test]
+    fn a_three_channel_stream_keeps_center_in_both_stereo_outputs() {
+        let planes = vec![vec![1000, 1000], vec![0, 0], vec![0, 0]];
+        let mixed = dts::downmix(&planes, &["C", "L", "R"], 2).expect("the mix");
+        assert_eq!(mixed[0], vec![707, 707]);
+        assert_eq!(mixed[1], vec![707, 707]);
+    }
+
+    #[test]
+    fn a_custom_six_channel_layout_has_no_standard_wave_mask() {
+        let speakers = ["L", "R", "Ls", "Rs", "Cl", "Cr"];
+        assert_eq!(mask_for(&speakers, 6), 0);
+        assert_eq!(
+            mask_for(&["L", "R", "C", "Lfe", "Ls", "Rs"], 6),
+            0x003f
+        );
+    }
+
+    #[test]
+    fn output_speaker_names_follow_the_downmix() {
+        assert_eq!(
+            output_speakers(&["L", "R", "C", "Lfe", "Ls", "Rs"], 2, 2),
+            vec!["L", "R"]
+        );
+        assert_eq!(
+            output_speakers(&["L", "R", "Ls", "Rs", "Cl", "Cr"], 0, 6),
+            vec!["L", "R", "Ls", "Rs", "Cl", "Cr"]
+        );
     }
 
     #[test]

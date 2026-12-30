@@ -140,6 +140,8 @@ pub mod media_pipeline {
     pub mod dts_encoder;
     #[path = "dts_tables.rs"]
     pub(crate) mod dts_tables;
+    #[path = "dts_adpcm_tables.rs"]
+    pub(crate) mod dts_adpcm_tables;
     #[path = "dv.rs"]
     pub mod dv;
     #[path = "ffv1.rs"]
