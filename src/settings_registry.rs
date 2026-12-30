@@ -6611,6 +6611,46 @@ pub fn validate_persisted_descriptor_value(
     validate_descriptor_value(descriptor, value)
 }
 
+/// Resolve the same pitch controls for a partial saved preset or a render.
+/// Paths and permission to replace an existing file apply only to one run.
+pub fn vibrato_config(
+    fields: &Map<String, Value>,
+    saved: bool,
+) -> Result<disc_library::audio_vibrato::Config, String> {
+    use disc_library::audio_vibrato::{Config, Waveform};
+    let mut config = Config::default();
+    for (key, value) in fields {
+        let number = || value.as_f64().ok_or_else(|| format!("Invalid {key}"));
+        match key.as_str() {
+            "waveform" => config.waveform = match value.as_str() {
+                Some("sine") => Waveform::Sine,
+                Some("triangle") => Waveform::Triangle,
+                Some("smoothed_square") => Waveform::SmoothedSquare,
+                _ => return Err("Invalid vibrato waveform".into()),
+            },
+            "rate_hz" => config.rate_hz = number()?,
+            "depth_cents" => config.depth_cents = number()?,
+            "phase_deg" => config.phase_deg = number()?,
+            "fade_in_ms" => config.fade_in_ms = number()?,
+            "stereo_offset_deg" => config.stereo_offset_deg = number()?,
+            "mix" => config.mix = number()?,
+            "square_smoothing" => config.square_smoothing = number()?,
+            "track" | "buffer_frames" | "workers" if value.as_u64().is_some() => {}
+            "bitrate_kbps" if value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()) => {}
+            "resource_mode" if matches!(value.as_str(), Some("auto" | "standard" | "performance" | "yolo")) => {}
+            "format" if value.as_str().is_some_and(|s| disc_library::audio_codecs::FORMAT_CHOICES.contains(&s)) => {}
+            "overwrite" if value == false || (!saved && value == true) => {}
+            "source" | "output" if !saved && value.is_string() => {}
+            "source" | "output" | "overwrite" if saved => {
+                return Err(format!("Specify {key} for the individual vibrato render"));
+            }
+            _ => return Err(format!("Invalid vibrato field {key}")),
+        }
+    }
+    config.validate()?;
+    Ok(config)
+}
+
 /// Validate a parsed setting value against its descriptor rule and any
 /// key-specific bounds (such as `restore_presets.target_height` and
 /// user-authored custom presets for `restore_presets.default_preset`).
@@ -6630,6 +6670,11 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "audio_vibrato" {
+        let fields = serde_json::from_str(value.as_text().ok_or("Expected vibrato settings")?)
+            .map_err(|e| format!("Invalid vibrato settings: {e}"))?;
+        vibrato_config(&fields, true)?;
+    }
     match descriptor.key {
         "job_notifications.quiet_start" | "job_notifications.quiet_end" => {
             disc_library::job_notifications::minute_of_day(value.as_text().unwrap_or_default())?;
@@ -7351,6 +7396,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_phaser",
         "Audio phaser for recordings and video soundtracks. Cascaded all-pass stages with a sinusoidal sweep. Select a zero-based track or leave it blank for all tracks. Output extension selects the container. (source, output, stages, rate_hz, depth, center_hz, feedback, stereo_phase_deg, mix, track, bitrate_kbps, workers, resource_mode, overwrite)",
         r#"{"stages":4,"rate_hz":0.5,"depth":0.8,"center_hz":1000,"feedback":0.25,"stereo_phase_deg":90,"mix":0.5,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
+        "audio_vibrato",
+        "Vibrato for audio files and video soundtracks. Set waveform (sine, triangle or smoothed_square), rate_hz, depth_cents, phase_deg, fade_in_ms, stereo_offset_deg, mix (0 dry to 1 wet) and square_smoothing. Supply source and output. Track 0 processes all tracks in file order. The result reports compensated latency per track.",
+        r#"{"waveform":"sine","rate_hz":5,"depth_cents":35,"phase_deg":0,"fade_in_ms":0,"stereo_offset_deg":0,"mix":1,"square_smoothing":0.1,"track":0,"format":"auto","bitrate_kbps":0,"buffer_frames":0,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
         "audio_reverb",
