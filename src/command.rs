@@ -290,7 +290,9 @@ pub fn cli(a: &[String]) -> R<String> {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
-            | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
+            | "source_switch" | "audio_gain" | "audio_mute" | "audio_solo"
+            | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset" | "audio_source_mix"
+            | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
             | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
             | "scene_collections" | "settings_get" | "settings_set"
@@ -362,6 +364,39 @@ pub fn cli(a: &[String]) -> R<String> {
         .map_err(|e| e.to_string())
     }
     "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
+    "--moved-media-status" | "--moved-media-scan" | "--moved-media-relink"
+    | "--moved-media-retry" | "--moved-media-skip" | "--moved-media-remove" => {
+        let key = match arg(1)? {
+            "--moved-media-status" => "moved_media_status",
+            "--moved-media-scan" => "moved_media_scan",
+            "--moved-media-relink" => "moved_media_relink",
+            "--moved-media-retry" => "moved_media_retry",
+            "--moved-media-skip" => "moved_media_skip",
+            _ => "moved_media_remove",
+        };
+        let mut args = serde_json::Map::new();
+        match key {
+            "moved_media_status" | "moved_media_scan" => {}
+            "moved_media_relink" => {
+                args.insert("id".into(), serde_json::json!(arg(2)?));
+                args.insert("path".into(), serde_json::json!(arg(3)?));
+                if a.iter().any(|v| v == "--force") {
+                    args.insert("force".into(), serde_json::json!(true));
+                }
+            }
+            "moved_media_remove" => {
+                args.insert("id".into(), serde_json::json!(arg(2)?));
+                if a.iter().any(|v| v == "--delete-file") {
+                    args.insert("delete_file".into(), serde_json::json!(true));
+                }
+            }
+            _ => {
+                args.insert("id".into(), serde_json::json!(arg(2)?));
+            }
+        }
+        crate::moved_media::dispatch(&Config::load(), key, &serde_json::Value::Object(args))
+            .map(|value| value.to_string())
+    },
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
         let cfg=Config::load();cfg.validate()?;
