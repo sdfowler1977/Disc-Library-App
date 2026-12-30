@@ -283,6 +283,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         "tiff_sequence_export"
             | "tga_sequence_export"
             | "live_highlight_clips"
+            | "generation_loss_detection"
             | "combing_detection"
             | "bloom_effect"
             | "audio_vibrato"
