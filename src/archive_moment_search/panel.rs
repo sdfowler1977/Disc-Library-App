@@ -61,15 +61,40 @@ fn moment_summary(v: &OperationValue) -> String {
             v["description"].as_str().unwrap_or_default()
         );
     }
+    let count = |n: &OperationValue, one: &str, many: &str| {
+        format!("{n} {}", if n == 1 { one } else { many })
+    };
     let counts = &v["counts"];
-    let mut summary = format!(
-        "{} files   ·   {} scenes   ·   {} text lines   ·   {} speech intervals   ·   {} reused",
-        v["sources"], counts["visual"], counts["ocr"], counts["speech"], v["reused"]
+    let summary = format!(
+        "{}  ·  {}  ·  {}  ·  {}",
+        count(&v["sources"], "file", "files"),
+        count(&counts["visual"], "scene", "scenes"),
+        count(&counts["ocr"], "text line", "text lines"),
+        count(&counts["speech"], "speech span", "speech spans")
     );
     if v["action"] == "search" {
-        summary = format!("{} matches   ·   {summary}", v["total"]);
+        format!("{}  ·  {summary}", count(&v["total"], "match", "matches"))
+    } else {
+        format!("{summary}  ·  {} reused", v["reused"])
     }
-    summary
+}
+
+fn moment_tail(value: &str, width: i32) -> String {
+    use disc_library::ui_font::measure_width;
+    let mut space = width - 14;
+    if measure_width(value, 14, true) <= space {
+        return value.into();
+    }
+    space -= measure_width("…", 14, true);
+    let mut start = value.len();
+    for (i, ch) in value.char_indices().rev() {
+        space -= measure_width(ch.encode_utf8(&mut [0; 4]), 14, true);
+        if space < 0 {
+            break;
+        }
+        start = i;
+    }
+    format!("…{}", &value[start..])
 }
 
 impl App {
@@ -167,7 +192,11 @@ impl App {
                 let source = hit["source"].as_str().unwrap_or_default();
                 let path = std::path::Path::new(source);
                 let title = path.file_name().and_then(|s| s.to_str()).unwrap_or(source);
-                let dir = path.parent().and_then(|s| s.to_str()).unwrap_or_default();
+                let dir = path
+                    .parent()
+                    .and_then(|s| s.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
                 let step = if hit["events"]
                     .as_array()
                     .is_some_and(|steps| steps.len() > 1)
@@ -200,7 +229,7 @@ impl App {
         c.txt(
             x + 158,
             224,
-            width - 375,
+            width - if pages > 1 { 375 } else { 168 },
             &self.operation.result,
             15,
             true,
@@ -361,6 +390,7 @@ mod archive_moment_search_gui {
         app.action("op:execute").unwrap();
         wait(&mut app, &mut canvas);
         assert!(app.page == Page::Preview, "{}", app.operation.result);
+        assert!(app.operation.moment_audio);
         assert!(app.preview_view.transport.duration_ms > 1375);
         let deadline = Instant::now() + Duration::from_secs(60);
         while app.ms == 0 {
@@ -442,6 +472,10 @@ mod archive_moment_search_gui {
             .as_ref()
             .expect(&app.operation.result);
         assert_eq!(response["total"], 1, "{response}");
+        assert!(app.operation.result.starts_with("1 match  ·  1 file  ·"));
+        assert!(disc_library::ui_font::measure_width(&app.operation.result, 15, true) < 900);
+        assert!(moment_tail(&app.operation.source, 240).ends_with("Station.mov"));
+        assert!(moment_tail(app.operation.field("query"), 240).ends_with("speech:aboard"));
         let index = PathBuf::from(response["index"].as_str().unwrap());
         let bytes = fs::read(&index).unwrap();
         assert!(app.hits.iter().any(|h| h.action == "op:moment:0:2"));
@@ -476,6 +510,7 @@ mod archive_moment_search_gui {
         );
         app.action("op:moment:0:1").unwrap();
         assert!(app.page == Page::Preview);
+        assert!(!app.operation.moment_audio);
         assert_eq!(app.operation.preview.as_ref(), Some(&source));
         let deadline = Instant::now() + Duration::from_secs(60);
         while app.ms == 0 {

@@ -48,6 +48,7 @@ impl App {
             if self.page == Page::Preview && self.viewing.is_some() { 222 } else { s - 66 },
             match self.page {
                 Page::Details => "Movie details",
+                Page::Preview if self.operation.moment_audio => "Audio waveform",
                 Page::Preview => "Video preview",
                 Page::Quality => "Video quality",
                 _ => "Connections",
@@ -321,16 +322,21 @@ impl App {
                 x,
                 t + 516,
                 260,
-                &format!(
-                    "{:.1} s  ·  Frame {}  ·  Audio {:.1} dBFS",
-                    self.ms as f32 / 1000.,
-                    self.preview_view.transport.position.frame,
-                    media::PreviewAudio::db(
-                        self.preview_audio
-                            .peak
-                            .load(std::sync::atomic::Ordering::Relaxed)
+                &if self.operation.moment_audio {
+                    let level = self.preview_audio.recent_peak.load(std::sync::atomic::Ordering::Relaxed);
+                    format!("{}  ·  {:.1} dBFS", watch_time(self.ms.max(0) as u64), media::PreviewAudio::db(level))
+                } else {
+                    format!(
+                        "{:.1} s  ·  Frame {}  ·  Audio {:.1} dBFS",
+                        self.ms as f32 / 1000.,
+                        self.preview_view.transport.position.frame,
+                        media::PreviewAudio::db(
+                            self.preview_audio
+                                .peak
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                        )
                     )
-                ),
+                },
                 13,
                 false,
                 SOFT,

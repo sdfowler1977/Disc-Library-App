@@ -11884,6 +11884,7 @@ struct OperationPanel {
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     moment_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     moment_results: bool,
+    moment_audio: bool,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
@@ -11993,6 +11994,7 @@ impl Default for OperationPanel {
             quality: None,
             moment_stop: None,
             moment_results: false,
+            moment_audio: false,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -17233,6 +17235,11 @@ impl App {
         } else {
             w
         };
+        let value = if self.operation.kind == "archive_moment_search" && (browse || key == "query" && active) {
+            moment_tail(&value, entry_width)
+        } else {
+            value
+        };
         self.btn(
             c,
             x,
@@ -18435,6 +18442,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("archive_moment_search", "search") => "Search",
+                ("archive_moment_search", "index") => "Index",
+                ("archive_moment_search", "reindex") => "Reindex",
+                ("archive_moment_search", "jump") => "Jump",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -19516,8 +19527,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "archive_moment_search");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19536,7 +19547,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19550,7 +19561,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -19791,7 +19802,11 @@ impl App {
         };
         if result_y < result_bottom {
             if self.operation.kind == "archive_moment_search" {
-                let result = &self.operation.result;
+                let result = if self.operation.result.is_empty() && self.operation.action == "search" {
+                    self.operation.field("query")
+                } else {
+                    &self.operation.result
+                };
                 for (i,line) in wrap_display_line(result, ((width-48)/9).max(1) as usize).iter().enumerate() {
                     let row = result_y + i as i32 * 22;
                     if row + 20 > result_bottom {break;}

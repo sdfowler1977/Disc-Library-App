@@ -1887,7 +1887,9 @@ impl App {
             }
             None => crate::preview_viewport::Picture::empty(),
         };
-        if let Some(waveform) = self.moment_waveform(&path) {
+        let waveform = self.moment_waveform(&path);
+        self.operation.moment_audio = waveform.is_some();
+        if let Some(waveform) = waveform {
             picture = waveform;
         }
         let dir = crate::queue::home();
