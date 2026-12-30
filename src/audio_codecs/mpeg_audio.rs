@@ -2214,8 +2214,8 @@ pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(PcmTrack::new(sample_rate, channels, samples))
 }
 
-/// Verify that bytes form a real MPEG Layer III (`.mp3`) or Layer II (`.mp2`) stream.
-pub fn verify_mpeg_audio(bytes: &[u8], expected_layer: u8) -> Result<(), String> {
+/// Check every encoded frame boundary without decoding another copy of the PCM.
+pub(crate) fn verify_frame_boundaries(bytes: &[u8], expected_layer: u8) -> Result<(), String> {
     let mut pos = skip_id3v2(bytes);
     let mut count = 0usize;
     while pos + 4 <= bytes.len() {
@@ -2246,6 +2246,12 @@ pub fn verify_mpeg_audio(bytes: &[u8], expected_layer: u8) -> Result<(), String>
             "MPEG Layer {expected_layer} verification failed: zero valid frames"
         ));
     }
+    Ok(())
+}
+
+/// Verify that bytes form a real MPEG Layer III (`.mp3`) or Layer II (`.mp2`) stream.
+pub fn verify_mpeg_audio(bytes: &[u8], expected_layer: u8) -> Result<(), String> {
+    verify_frame_boundaries(bytes, expected_layer)?;
     let decoded = decode_mpeg_audio(bytes)?;
     if decoded.frames() == 0 {
         return Err(format!(

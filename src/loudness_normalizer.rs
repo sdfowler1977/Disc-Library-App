@@ -152,13 +152,13 @@ impl TwoPole {
 }
 
 /// The K-weighting filter: the high shelf followed by the high-pass removal.
-struct KWeighting {
+pub(crate) struct KWeighting {
     shelf: TwoPole,
     rumble: TwoPole,
 }
 
 impl KWeighting {
-    fn new(sample_rate: u32) -> Self {
+    pub(crate) fn new(sample_rate: u32) -> Self {
         let (shelf, rumble) = k_weighting_coefficients(sample_rate);
         Self {
             shelf: TwoPole::new(shelf),
@@ -166,7 +166,7 @@ impl KWeighting {
         }
     }
 
-    fn process(&mut self, x: f64) -> f64 {
+    pub(crate) fn process(&mut self, x: f64) -> f64 {
         self.rumble.process(self.shelf.process(x))
     }
 }
@@ -202,6 +202,11 @@ fn rumble_coefficients(sample_rate: f64) -> [f64; 5] {
         2.0 * (tangent * tangent - 1.0) / scale,
         (1.0 - share + tangent * tangent) / scale,
     ]
+}
+
+/// The shelf corner must lie below the signal's Nyquist frequency.
+pub(crate) fn supports_weighting(sample_rate: u32) -> bool {
+    f64::from(sample_rate) > 2.0 * SHELF_CUTOFF
 }
 
 /// The weighting coefficients at one rate. The published pair is held at
@@ -1211,7 +1216,7 @@ fn percentile(sorted: &[f64], fraction: f64) -> Option<f64> {
 /// mean-square power of the Stage 1 survivors, minus `relative_gate_lu` (10 LU).
 /// Stage 2 drops every block below the relative threshold, and integrated
 /// loudness is computed from the linear mean power of the Stage 2 survivors.
-fn gate_integrated_powers(block_powers: &[f64], settings: &MeasureSettings) -> (Option<f64>, usize) {
+pub(crate) fn gate_integrated_powers(block_powers: &[f64], settings: &MeasureSettings) -> (Option<f64>, usize) {
     let abs_passing: Vec<f64> = block_powers
         .iter()
         .copied()

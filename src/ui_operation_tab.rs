@@ -5143,6 +5143,43 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
+    let action = response["action"].as_str().unwrap_or_default();
+    let mut lines = vec![match action {
+        "analyze" => "ReplayGain analysis",
+        "read" => "Saved ReplayGain tags",
+        "remove" => "ReplayGain tags removed",
+        "playback" => "ReplayGain playback",
+        _ => "ReplayGain tags written",
+    }.to_owned()];
+    for row in response["tracks"].as_array().into_iter().flatten() {
+        let path = row["output"].as_str().or_else(|| row["source"].as_str()).unwrap_or_default();
+        push_wrapped(&mut lines, path.to_owned());
+        let tags = if action == "analyze" { &row["analysis"] } else { &row["tags"] };
+        for (label, gain, peak) in [
+            ("Track", "track_gain_db", "track_peak"),
+            ("Album", "album_gain_db", "album_peak"),
+        ] {
+            if tags[gain].is_number() || tags[peak].is_number() {
+                let gain = tags[gain].as_f64().map(|v| format!("{v:+.2} dB")).unwrap_or_else(|| "—".into());
+                let peak = tags[peak].as_f64().map(|v| format!("{v:.6}")).unwrap_or_else(|| "—".into());
+                lines.push(format!("{label}   {gain}   ·   Peak {peak}"));
+            }
+        }
+        if action == "read" && tags.as_object().is_some_and(|o| o.values().all(OperationValue::is_null)) {
+            lines.push("No ReplayGain tags".into());
+        }
+        let play = &row["playback"];
+        if let Some(gain) = play["applied_gain_db"].as_f64() {
+            let mode = play["used"].as_str().unwrap_or_default();
+            let sink = if play["hardware_active"] == true { "Audio device" } else { "Monitor only" };
+            lines.push(format!("{sink}   ·   {mode}   {gain:+.2} dB"));
+            if play["clip_prevented"] == true { lines.push("Gain reduced to prevent clipping".into()); }
+        }
+    }
+    lines
+}
+
 /// The lines the room acoustics panel shows after a run.
 fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10815,6 +10852,9 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "replay_gain_tagging" {
+            return Some((replay_gain_lines(resp), "ReplayGain"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11221,6 +11261,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "replay_gain_tagging"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "live_voice_chain"
@@ -11800,11 +11841,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    gain_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.gain_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11949,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            gain_cancel: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11958,17 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "replay_gain_tagging" {
+            let editing = matches!(self.action, "write" | "remove");
+            fields.retain(|field| match field.split(':').next().unwrap_or_default() {
+                "in_place" => editing,
+                "output" | "output_directory" | "overwrite" => editing && !self.effective_bool("in_place"),
+                "workers" | "target_lufs" | "peak_mode" => matches!(self.action, "analyze" | "write"),
+                "playback_mode" | "preamp_db" | "prevent_clipping" | "hardware" => self.action == "playback",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13080,7 +13137,9 @@ impl OperationPanel {
 
     fn display_choice(&self, key: &str) -> &str {
         let raw = self.field(key);
-        if raw.is_empty() && self.kind == "live_voice_chain" {
+        if raw.is_empty() && self.kind == "replay_gain_tagging" {
+            self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else {
             raw
@@ -13120,7 +13179,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "replay_gain_tagging") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13144,6 +13203,7 @@ impl OperationPanel {
         if matches!(
             self.kind,
             "transport_srt"
+                | "replay_gain_tagging"
                 | "transport_rist"
                 | "render_queue"
                 | "dvd_nav"
@@ -13346,7 +13406,7 @@ impl OperationPanel {
                 ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
                 // In-place editing and dry runs must follow the visible switches,
                 // even if settings changed after the panel was opened.
-                ("library_export", _, "") if kind == "bool" => {
+                ("library_export" | "replay_gain_tagging", _, "") if kind == "bool" => {
                     values.insert(key.to_owned(), self.effective_bool(key).into());
                     continue;
                 }
@@ -13877,7 +13937,7 @@ impl OperationPanel {
                         })
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(markers));
-                } else if self.kind == "loudness_normalizer" && key == "sources" {
+                } else if matches!(self.kind, "replay_gain_tagging" | "loudness_normalizer") && key == "sources" {
                     let paths: Vec<OperationValue> = rows
                         .iter()
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
@@ -14643,6 +14703,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-gain" {
+            if let Some(cancel) = &self.operation.gain_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling ReplayGain…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15085,6 +15152,10 @@ impl App {
                 "dump"
             } else if value == "spherical_video" {
                 "preview"
+            } else if value == "replay_gain_tagging" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                "analyze"
             } else if value == "clip_color_match" {
                 "analyze"
             } else if value == "timecode_slate" {
@@ -15151,7 +15222,7 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video") {
+            } else if matches!(value, "time_remap" | "spherical_video" | "replay_gain_tagging") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -15166,6 +15237,12 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "replay_gain_tagging" {
+                for field in ["prevent_clipping", "hardware"] {
+                    let on = self.operation.remap_defaults[field].as_bool().unwrap_or(true);
+                    self.operation.bool_defaults.insert(field.into(), on);
+                }
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16304,6 +16381,10 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "replay_gain_tagging" && self.operation.action != value {
+                self.operation.fields.remove("overwrite");
+                self.operation.fields.remove("in_place");
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16737,7 +16818,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "replay_gain_tagging" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.gain_cancel = Some(stop.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::replay_gain_operation(&payload, true, &stop));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17072,13 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "replay_gain_tagging" {
+            match (key, &self.operation.remap_defaults[key]) {
+                ("workers", n) if *n == 0 => "All available cores".into(),
+                (_, n) if n.is_number() => format!("Default   {n}"),
+                _ => "Click to enter".into(),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,6 +17533,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.gain_cancel = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18485,6 +18579,11 @@ impl App {
                 ("disc_mastering", "list_burners") => "Burners",
                 ("disc_mastering", "burn_disc") => "Burn disc",
                 ("disc_mastering", "burn_audio_cd") => "Burn Audio CD",
+                ("replay_gain_tagging", "analyze") => "Analyze",
+                ("replay_gain_tagging", "write") => "Write tags",
+                ("replay_gain_tagging", "read") => "Read tags",
+                ("replay_gain_tagging", "remove") => "Remove tags",
+                ("replay_gain_tagging", "playback") => "Playback",
                 ("iso_archive", "dump") => "Dump image",
                 ("iso_archive", "manifest") => "Write manifest",
                 ("iso_archive", "verify") => "Verify",
@@ -18631,6 +18730,8 @@ impl App {
                     .to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
                     "Photos in order".into()
+                } else if self.operation.kind == "replay_gain_tagging" {
+                    "Or album in track order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
@@ -18668,7 +18769,16 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "replay_gain_tagging" {
+                    let text = match key {
+                        "in_place" => "Edit source files",
+                        "overwrite" => "Replace existing copies",
+                        "hardware" => "Audio device",
+                        "prevent_clipping" => "Prevent clipping",
+                        _ => key,
+                    };
+                    format!("{text}  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18758,6 +18868,9 @@ impl App {
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("replay_gain_tagging", "resource_mode") => "Resource mode".into(),
+                        ("replay_gain_tagging", "peak_mode") => "Peak measurement".into(),
+                        ("replay_gain_tagging", "playback_mode") => "Saved gain".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -18945,7 +19058,16 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "replay_gain_tagging" {
+                        match *choice {
+                            "true_peak" => "True peak",
+                            "sample" => "Sample",
+                            "track" => "Track",
+                            "album" => "Album",
+                            "off" => "Off",
+                            _ => *choice,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19091,7 +19213,14 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "replay_gain_tagging" {
+                    match key {
+                        "source" => "Single audio file", "output" => "Single output file",
+                        "output_directory" => "Or destination folder",
+                        "workers" => "Workers (0 for auto)", "target_lufs" => "Target (LUFS)",
+                        "preamp_db" => "Preamp (dB)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19464,7 +19593,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.gain_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-gain", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -30938,6 +31069,105 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn replay_gain_panel_writes_reads_and_monitors_audio_with_the_declared_controls() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gain-panel");
+        let source = data.path.join("recording.flac");
+        let copy = data.path.join("copy.flac");
+        let track = disc_library::audio_codecs::PcmTrack::new(48000, 1, (0..24000)
+            .map(|i| 0.25 * (std::f32::consts::TAU * i as f32 / 48.0).sin()).collect());
+        let bytes = disc_library::audio_codecs::flac::encode_flac(&track).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:replay_gain_tagging").unwrap();
+        assert_eq!(app.operation.action, "analyze");
+        let mut reached = BTreeSet::new();
+        for action in ["analyze", "read", "remove", "playback", "write"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+                app.action(&format!("op:fields:{page}")).unwrap();
+                app.draw(&mut canvas);
+                reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+            }
+        }
+        for control in [
+            "action:analyze", "action:write", "action:read", "action:remove", "action:playback",
+            "field:source", "list:sources", "field:output", "field:output_directory",
+            "toggle:in_place", "toggle:overwrite", "field:target_lufs", "field:preamp_db",
+            "choice:peak_mode:true_peak", "choice:playback_mode:album", "choice:playback_mode:off",
+            "toggle:prevent_clipping", "toggle:hardware", "field:workers", "choice:resource_mode:standard",
+        ] {
+            assert!(reached.contains(&format!("op:{control}")), "Missing {control} in {reached:?}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [("source",source.to_str().unwrap()), ("output",copy.to_str().unwrap()),
+                            ("target_lufs","-17.5"), ("workers","3")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "gain-controls");
+        execute(&mut app, &mut canvas);
+        assert!(copy.is_file(), "{}", app.operation.result);
+        let result = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(result["album"]["target_lufs"], -17.5);
+        assert_eq!(result["analysis_threads"], 3);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        app.action("op:action:read").unwrap();
+        app.operation.source = copy.to_str().unwrap().into();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert!(replay_gain_lines(result).iter().any(|line|line.contains("Peak 0.250000")));
+        app.action("op:action:playback").unwrap();
+        app.action("op:toggle:hardware").unwrap();
+        app.action("op:choice:playback_mode:album").unwrap();
+        execute(&mut app, &mut canvas);
+        let played = &app.operation.last_response.as_ref().expect(&app.operation.result)["tracks"][0]["playback"];
+        assert_eq!(played["used"], "album");
+        assert_eq!(played["hardware_active"], false);
+        audio_panel_snapshot(&mut canvas, "gain-playback");
+        app.action("op:action:remove").unwrap();
+        app.action("op:toggle:in_place").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        app.action("op:action:analyze").unwrap();
+        app.operation.source.clear();
+        app.operation.rows.insert("sources".into(),vec![json!({"source":source}),json!({"source":copy})]);
+        execute(&mut app,&mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["tracks"].as_array().unwrap().len(),2);
+        app.operation.rows.clear();
+        app.operation.source = data.path.join("missing.wav").to_string_lossy().into_owned();
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("missing.wav"),"{}",app.operation.result);
+    }
+
+    #[test]
+    fn replay_gain_panel_cancellation_prevents_publication() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gain-panel-stop");
+        let source = data.path.join("track.flac");
+        let track = disc_library::audio_codecs::PcmTrack::new(48000, 2, vec![0.12; 192000]);
+        let bytes = disc_library::audio_codecs::flac::encode_flac(&track).unwrap();
+        fs::write(&source,&bytes).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:replay_gain_tagging").unwrap();
+        app.action("op:action:write").unwrap();
+        app.operation.source = source.to_string_lossy().into_owned();
+        app.action("op:toggle:in_place").unwrap();
+        app.action("op:choice:peak_mode:true_peak").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.gain_cancel.is_some());
+        app.action("op:cancel-gain").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(fs::read(source).unwrap(),bytes);
     }
 
     #[test]

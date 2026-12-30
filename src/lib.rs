@@ -56,6 +56,7 @@ pub mod cover_art;
 pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
+pub mod replay_gain;
 pub mod audio_restoration;
 pub mod live_voice_chain;
 pub mod audio_waveform_editor;

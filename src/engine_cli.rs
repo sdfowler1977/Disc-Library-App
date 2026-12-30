@@ -8008,6 +8008,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "replay_gain_tagging" {
+        crate::replay_gain_tagging::validate_defaults(&values)?;
+    }
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
@@ -8501,6 +8504,7 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "replay_gain_tagging" => replay_gain_operation(input, false, cancel),
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8526,6 +8530,16 @@ pub fn operation_cancellable(
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub(crate) fn replay_gain_operation(
+    input: &str,
+    gui: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let request = operation_input("replay_gain_tagging", input, gui)?;
+    crate::replay_gain_tagging::operation(&request, cancel)
 }
 
 pub fn gui_watch_folder_auto_convert(
@@ -10386,6 +10400,10 @@ fn run_operation_inner(
         "music_video_rip" => {
             sync_memory_budget_settings()?;
             crate::music_video_rip::operation(&x)
+        }
+        "replay_gain_tagging" => {
+            sync_memory_budget_settings()?;
+            crate::replay_gain_tagging::operation(&x, &std::sync::atomic::AtomicBool::new(false))
         }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;

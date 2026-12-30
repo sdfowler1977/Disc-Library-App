@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:78c065568c2b73f63705c95836e1212fc74eabd8fea65b87874c32d066525ed9",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1550,6 +1550,26 @@
         "resource_mode:choice:auto|standard|performance|yolo",
         "preferred_languages:text",
         "mismatch_policy:choice:preserve_all|prefer_detected|keep_tagged"
+      ]
+    },
+    "replay_gain_tagging": {
+      "label": "ReplayGain",
+      "actions": ["analyze", "write", "read", "remove", "playback"],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "in_place:bool",
+        "output:path",
+        "output_directory:path",
+        "overwrite:bool",
+        "target_lufs:float",
+        "peak_mode:choice:sample|true_peak",
+        "playback_mode:choice:track|album|off",
+        "preamp_db:float",
+        "prevent_clipping:bool",
+        "hardware:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
     "loudness_normalizer": {
