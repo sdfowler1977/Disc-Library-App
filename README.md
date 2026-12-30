@@ -89,6 +89,34 @@ Settings also offers `watch_state.auto_resume` for ordinary file playback and
 resume on, 90 percent watched and a five-second interval. Zero milliseconds
 saves each displayed frame. Explicit Resume works with automatic resume off.
 
+## Capture performance
+
+During recording, the Capture page shows CPU and memory load, render and
+encode times, output write lag, dropped frames and audio underruns. Write lag
+is the time spent writing beyond one frame interval. A dash means a reading
+is unavailable. Warnings leave the recording running.
+
+Use **Operations → Capture performance → Thresholds** to change warning and
+critical levels. The monitor evaluates peak measurements and counts dropped
+frames and underruns over each window. The `capture_performance` RPC tool
+accepts the same JSON objects as the command line.
+
+```sh
+disc-library --capture-performance '{"action":"thresholds","cpu_warn_percent":80,"cpu_critical_percent":95,"window_frames":30}'
+disc-library --capture-performance '{"action":"status"}'
+disc-library --capture-performance '{"action":"summary"}'
+disc-library --settings-set capture_performance.record_summary=true
+```
+
+Settings also controls monitoring, the system load sampling interval
+(`sample_every_frames`), the interval between local snapshots
+(`persist_every_frames`) and the retained history (`ring_capacity`, zero
+keeps all samples). Each key uses the `capture_performance.` prefix. Status
+and Summary read the live monitor or its latest local snapshot. Enable
+`record_summary` to save measurements and warnings beside the recording as
+`name.capture-performance.json`. This extra file is off by default. A
+failure to write it leaves the recording intact.
+
 ## Remove commercial breaks or mark chapters
 
 Choose **Operations → Ad breaks & chapters**. In Standard, choose a finished recording and run **Auto cut**. The app saves a separate `name.clean.ext` and an adjacent `.chapters.json` file. Existing files are never overwritten. Enable `capture.clean_copy` to request the same edit when a Studio capture stops. This is independent of live recording pause.
