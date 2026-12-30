@@ -4361,7 +4361,7 @@ impl HuffTable {
     }
 }
 
-pub(crate) fn inflate_zlib_into_public(
+pub fn inflate_zlib_into_public(
     data: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,

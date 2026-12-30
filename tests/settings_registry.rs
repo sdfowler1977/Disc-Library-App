@@ -4,6 +4,7 @@
 pub use disc_library::audio_ducking;
 pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
+pub use disc_library::intro_credits_markers;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::frame_interpolation;
@@ -2779,6 +2780,34 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
 }
 
 #[test]
+fn intro_credits_markers_workers_has_no_256_cap() {
+    let mut registry = SettingsRegistry::new();
+    let descriptor = registry
+        .descriptor("intro_credits_markers.workers")
+        .expect("intro_credits_markers.workers is registered");
+    assert_eq!(descriptor.rule, Rule::NonNegative);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Explicit worker counts above 256 are accepted without clamping so YOLO
+    // and high-core runs are never artificially capped.
+    registry
+        .set_user("intro_credits_markers.workers", SettingValue::Int(512))
+        .expect("workers above 256 must be accepted");
+    assert_eq!(
+        registry.get_int("intro_credits_markers.workers").unwrap(),
+        512
+    );
+
+    // Negative worker counts remain refused.
+    assert!(
+        registry
+            .set_user("intro_credits_markers.workers", SettingValue::Int(-1))
+            .is_err(),
+        "negative worker counts must be refused"
+    );
+}
+
+#[test]
 fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.get_int("radio.transport_timeout_ms").unwrap(), 15_000);
@@ -3073,6 +3102,23 @@ fn sgi_rgb_sequence_frame_digits_has_no_artificial_cap_of_twelve() {
             quantity: "a 32-bit unsigned count",
         }
     );
+}
+
+#[test]
+fn media_metadata_refresh_fields_and_sort_round_trip() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("library.search.refresh").unwrap(), "incremental");
+    assert_eq!(reg.get_text("library.search.fields").unwrap(), "");
+    for field in ["artist", "album", "bitrate", "track"] {
+        reg.set_user("library.search.default_sort", SettingValue::Text(field.into())).unwrap();
+    }
+    reg.set_user("library.search.refresh", SettingValue::Text("always".into())).unwrap();
+    reg.set_user("library.search.fields", SettingValue::Text("streams,cover_art".into())).unwrap();
+    assert!(reg.set_user("library.search.refresh", SettingValue::Text("never".into())).is_err());
+    let loaded = SettingsRegistry::from_json(&reg.to_json_string()).unwrap();
+    assert_eq!(loaded.get_text("library.search.refresh").unwrap(), "always");
+    assert_eq!(loaded.get_text("library.search.fields").unwrap(), "streams,cover_art");
+    assert_eq!(loaded.get_text("library.search.default_sort").unwrap(), "track");
 }
 
 #[test]
