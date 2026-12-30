@@ -10423,7 +10423,7 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "live_highlight_clips" {
             let mut lines = vec![format!(
-                "{}  ·  {} pictures  ·  {} events  ·  {} clips saved  ·  {} workers",
+                "{}  ·  Pictures {}  ·  Events {}  ·  Clips saved {}  ·  Workers {}",
                 resp["state"].as_str().unwrap_or_default(), resp["frames"], resp["events"],
                 resp["clip_count"], resp["workers"],
             )];
@@ -10435,7 +10435,7 @@ fn operation_result_lines(
                 lines.push("Listening for audio and picture changes. Use Status to refresh.".into());
             }
             for clip in resp["clips"].as_array().into_iter().flatten().rev() {
-                lines.push(format!("{:.3} – {:.3} s  ·  {} × {}  ·  {} events  ·  {} audio tracks",
+                lines.push(format!("{:.3} – {:.3} s  ·  {} × {}  ·  Events {}  ·  Audio tracks {}",
                     clip["start_ms"].as_f64().unwrap_or_default()/1000.0,
                     clip["end_ms"].as_f64().unwrap_or_default()/1000.0,
                     clip["width"], clip["height"], clip["events"],
@@ -16792,7 +16792,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if self.operation.kind == "live_highlight_clips" && folder {
+                "Choose the clip folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -17242,7 +17244,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "live_highlight_clips")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -18484,6 +18486,10 @@ impl App {
                 ("output_projector", "close") => "Close",
                 ("output_projector", "close_all") => "Close all",
                 ("output_projector", "status") => "Status",
+                ("live_highlight_clips", "start") => "Start",
+                ("live_highlight_clips", "status") => "Status",
+                ("live_highlight_clips", "stop") => "Stop",
+                ("live_highlight_clips", "cancel") => "Cancel",
                 ("live_highlight_clips", "process") => "From file",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
@@ -18829,7 +18835,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "live_highlight_clips" && key == "yolo" {
+                    format!("YOLO mode   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19110,6 +19118,11 @@ impl App {
                 for (n, choice) in choices.iter().enumerate() {
                     let choice_label = if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
+                    } else if self.operation.kind == "live_highlight_clips" {
+                        match *choice {
+                            "capture" => "Capture", "stream" => "Stream", "source" => "Source",
+                            "landscape" => "Landscape", "portrait" => "Portrait", other => other,
+                        }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
                             "source" => "Source", "mp4" => "MP4", "mkv" => "MKV",
@@ -19527,8 +19540,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered_pages = matches!(self.operation.kind, "target_quality_encoding" | "live_highlight_clips");
+            if numbered_pages {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19547,7 +19560,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered_pages { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19561,7 +19574,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered_pages { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -21609,7 +21622,7 @@ mod operation_tests {
         app.draw(&mut canvas);
         for hit in ["op:action:start", "op:action:status", "op:action:process",
             "op:action:stop", "op:action:cancel", "op:choice:feed:stream",
-            "op:field:output", "op:field:prefix", "op:field:sensitivity", "op:field:workers",
+            "op:field:output", "op:pick:output", "op:field:prefix", "op:field:sensitivity", "op:field:workers",
             "op:field:pre_roll_ms", "op:field:post_roll_ms", "op:field:merge_gap_ms",
             "op:choice:orientation:portrait", "op:fields:1"] {
             assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
@@ -21627,7 +21640,7 @@ mod operation_tests {
         assert!(live.get("source").is_none());
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
-        for hit in ["op:field:audio_weight", "op:field:visual_weight", "op:field:baseline_ms",
+        for hit in ["op:fields:0", "op:field:audio_weight", "op:field:visual_weight", "op:field:baseline_ms",
             "op:field:focus_x", "op:field:focus_y", "op:toggle:yolo"] {
             assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
         }
@@ -21636,6 +21649,10 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
         app.action("op:action:process").unwrap();
+        app.draw(&mut canvas);
+        for hit in ["op:pick:source", "op:pick:output", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+        }
         app.operation.source = data.path.join("absent.mp4").to_string_lossy().into_owned();
         execute(&mut app, &mut canvas);
         assert!(app.operation.result.contains("absent.mp4"), "{}", app.operation.result);
@@ -21652,7 +21669,10 @@ mod operation_tests {
         let clip = &response["clips"][0];
         assert_eq!((clip["width"].as_u64(), clip["height"].as_u64()), (Some(54), Some(96)));
         assert!(std::path::Path::new(clip["path"].as_str().unwrap()).is_file());
-        assert!(app.operation.result.contains("clips saved"), "{}", app.operation.result);
+        let (summary, heading) = operation_result_lines("live_highlight_clips",
+            Some(response), &app.operation.result).unwrap();
+        assert_eq!(heading, "Highlights");
+        assert!(summary[0].contains("Clips saved 1"), "{summary:?}");
         app.draw(&mut canvas);
         if let Ok(path) = std::env::var("DISC_LIBRARY_HIGHLIGHTS_PANEL_PNG") {
             fs::write(path, crate::snapshot_png::encode(canvas.w as usize, canvas.h as usize,

@@ -1,7 +1,9 @@
 # Live highlight clips
 
 Start a capture or stream, then open **Operations → Live highlight clips**.
-Select the running feed and an existing clip folder. Use **Start clipping**.
+Select the running feed and browse to an existing clip folder. Use **Next**
+to adjust the audio and motion weights, baseline, crop centre and resource
+mode. Choose **Start clipping** when ready.
 Clipping begins with the next picture, so start it early to build up pre-roll.
 **Status** shows the frame and event counts, pending work and saved movies.
 **Stop** saves the last event with the available post-roll. **Cancel** discards
@@ -22,7 +24,8 @@ A saved program can run through the same detector. The source can be an
 MP4 or MOV with 8-bit 4:2:0 AVC, HEVC or AV1 pictures and PCM, AAC-LC,
 AC-3 or lossless ALAC audio. The reader follows presentation order and the
 source clock, including variable picture durations. The file path retains
-all sound tracks, their sample rates, channel counts and language codes.
+all sound tracks, their sample rates, channel counts, default selections
+and language codes. Clip chapters use the new time origin.
 The live feed uses the selected program mix.
 
 ```sh
@@ -76,6 +79,9 @@ recent pre-roll and any gap still eligible to be bridged.
 
 - [Clip settings and live generation](https://support.restream.io/en/articles/11794605-customize-the-settings-for-your-clips)
   informed the live delivery, framing choices and reusable settings.
+- [Live clip review during a broadcast](https://help.wayin.ai/en/articles/18551825-how-to-use-ai-live-clipping)
+  describes opening finished clips while the original broadcast continues.
+  The live capture and loopback stream tests exercise that workflow locally.
 - [Audio for Sports Highlight Detection](https://arxiv.org/abs/2609.17923)
   reports the relevance of RMS and peak loudness and the benefits of
   complementary visual cues.

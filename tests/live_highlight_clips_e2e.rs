@@ -347,10 +347,8 @@ fn live_highlight_clips_served_file_error_is_local_then_processes_both_rpc_shape
     server.highlights(r#"{"action":"status"}"#);
 }
 
-#[test]
-fn live_highlight_clips_served_capture_movie_plays_before_capture_stops() {
-    let dir = Scratch::new("capture");
-    let server = Server::start(&dir);
+fn live_scene(dir: &Scratch) -> Server {
+    let server = Server::start(dir);
     for pair in [
         r#"{"key":"capture.mode","value":"professional"}"#,
         r#"{"key":"cap.pro.fps","value":10}"#,
@@ -365,8 +363,29 @@ fn live_highlight_clips_served_capture_movie_plays_before_capture_stops() {
         true,
     );
     server.call("source_switch", r#"{"kind":"color","id":"black"}"#, true);
+    server
+}
+
+#[test]
+fn live_highlight_clips_served_capture_movie_plays_before_capture_stops() {
+    let dir = Scratch::new("capture");
+    let server = live_scene(&dir);
     server.call("capture_start", r#"{"name":"program"}"#, true);
-    server.highlights(r#"{"action":"start","feed":"capture","output":"clips","workers":2,"pre_roll_ms":250,"post_roll_ms":200,"merge_gap_ms":100,"audio_weight":0}"#);
+    fs::write(
+        dir.file("studio.peer"),
+        format!("127.0.0.1:{}\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+    let started = dir.cli(&[
+        "--studio", "studio.peer", "live_highlight_clips",
+        r#"{"action":"start","feed":"capture","output":"clips","workers":2,"pre_roll_ms":250,"post_roll_ms":200,"merge_gap_ms":100,"audio_weight":0}"#,
+    ], true);
+    assert!(started.contains(r#""state":"running""#), "{started}");
+    server.call(
+        "live_highlight_clips",
+        r#"{"action":"start","output":"clips"}"#,
+        false,
+    );
     server.wait(|s| s.contains(r#""workers_used":2"#));
     server.call("source_switch", r#"{"kind":"color","id":"white"}"#, true);
     let status = server.wait(|s| s.contains(r#""clip_count":1"#));
@@ -394,4 +413,62 @@ fn live_highlight_clips_served_capture_movie_plays_before_capture_stops() {
     assert_eq!(fs::read(&path).unwrap(), before);
     assert_eq!(fs::read_dir(dir.file("clips")).unwrap().count(), 1);
     server.call("capture_stop", "{}", true);
+}
+
+#[test]
+fn live_highlight_clips_served_stream_delivers_while_on_air_and_drains_at_stop() {
+    use disc_library::transport_rist::{RistConfig, RistLivePacket, RistReceiver, RistRole};
+    let dir = Scratch::new("stream");
+    let server = live_scene(&dir);
+    let mut receiver = RistReceiver::open(
+        RistRole::Listener,
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        RistConfig {
+            buffer_ms: 30,
+            ..RistConfig::default()
+        },
+    )
+    .unwrap();
+    let address = receiver.local_addr().unwrap();
+    let listener = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline && !receiver.peer_sent_bye() {
+            for (_, _, message) in receiver
+                .receive_messages(Duration::from_millis(20))
+                .unwrap()
+            {
+                if let Ok(packet) = RistLivePacket::decode(&message) {
+                    if matches!(packet.kind, 1 | 2) && !packet.payload.is_empty() {
+                        return receiver;
+                    }
+                }
+            }
+        }
+        panic!("No stream picture received");
+    });
+    server.call(
+        "stream_start",
+        &format!(r#"{{"endpoint":"rist://{address}?profile=main&buffer=30"}}"#),
+        true,
+    );
+    server.highlights(r#"{"action":"start","feed":"stream","output":"clips","workers":2,"orientation":"portrait","pre_roll_ms":200,"post_roll_ms":100,"merge_gap_ms":0,"audio_weight":0}"#);
+    server.wait(|s| s.contains(r#""workers_used":2"#));
+    server.call("source_switch", r#"{"kind":"color","id":"white"}"#, true);
+    let status = server.wait(|s| s.contains(r#""clip_count":1"#));
+    assert!(status.contains(r#""state":"running""#), "{status}");
+    let path = fs::read_dir(dir.file("clips"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let video = decode(&path);
+    assert!(video[0] < 60 && video.last().unwrap() > &190, "{video:?}");
+    let tracks = mp4::read_tracks(&path).unwrap();
+    assert_eq!((tracks[0].width, tracks[0].height), (36, 64));
+    let _listener = listener.join().unwrap();
+    server.call("stream_stop", "{}", true);
+    let status = server.wait(|s| s.contains(r#""state":"stopped""#));
+    assert!(status.contains(r#""clip_count":1"#), "{status}");
 }
