@@ -10421,6 +10421,42 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "media_metadata" {
+            let mut lines = vec![format!(
+                "Read {}   ·   Failed {}   ·   Workers {}",
+                resp["files_ok"], resp["files_failed"], resp["workers"]
+            )];
+            for file in resp["files"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format!("{}   ·   {} bytes   ·   {}",
+                    file["container"].as_str().unwrap_or_default(), file["size_bytes"],
+                    file["path"].as_str().unwrap_or_default()));
+                for error in file["errors"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+                    push_wrapped(&mut lines, format!("Error: {error}"));
+                }
+                for group in ["descriptive", "technical", "streams", "chapters", "cover_art"] {
+                    let records = &file[group];
+                    let rows = records.as_array().map(Vec::as_slice)
+                        .unwrap_or_else(|| std::slice::from_ref(records));
+                    for row in rows {
+                        let details = row.as_object().into_iter().flatten()
+                            .filter(|(key, _)| key.as_str() != "data")
+                            .map(|(key, value)| {
+                                let text = match value {
+                                    OperationValue::String(text) => text.clone(),
+                                    OperationValue::Array(items) => items.iter().filter_map(OperationValue::as_str).collect::<Vec<_>>().join(", "),
+                                    OperationValue::Object(tags) => tags.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
+                                    other => other.to_string(),
+                                };
+                                format!("{} {text}", key.replace('_', " "))
+                            }).collect::<Vec<_>>().join("   ·   ");
+                        if !details.is_empty() {
+                            push_wrapped(&mut lines, format!("{}   ·   {details}", group.replace('_', " ")));
+                        }
+                    }
+                }
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -12051,6 +12087,10 @@ impl OperationPanel {
                     allowed.contains(&key)
                 });
             }
+        } else if self.kind == "library_search" {
+            if let Ok(allowed) = crate::library_search::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
+            }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -13221,6 +13261,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "autopilot"
                 | "library_catalog"
+                | "library_search"
                 | "preview_viewport"
                 | "per_app_audio"
                 | "game_capture"
@@ -15140,6 +15181,12 @@ impl App {
                 || value == "sdi_input"
             {
                 "status"
+            } else if value == "library_search" {
+                self.operation.workers.clear();
+                "search"
+            } else if value == "media_metadata" {
+                self.operation.workers.clear();
+                "inspect"
             } else if value == "library_export" {
                 "scan"
             } else if value == "spectral_audio_editor" {
@@ -25393,6 +25440,56 @@ mod operation_tests {
             "{widget_lines:?}"
         );
         assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+    }
+
+    #[test]
+    fn media_metadata_operations_panel_reads_files_and_scopes_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("metadata-panel");
+        let root = data.path.join("media");
+        fs::create_dir_all(&root).unwrap();
+        let image = disc_library::jpeg::encode(&[128; 8 * 8 * 3], 8, 8, &Default::default()).unwrap();
+        fs::write(root.join("picture.jpg"), image).unwrap();
+        fs::write(root.join("broken.wav"), b"broken").unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:media_metadata").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:field:path"));
+        for (key, value) in [("root", root.to_str().unwrap()), ("fields", "technical"), ("workers", "301")] {
+            let action = format!("op:field:{key}");
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["files_ok"], 1);
+        assert_eq!(report["files_failed"], 1);
+        assert_eq!(report["workers"], 301);
+        assert_eq!(report["fields"], serde_json::json!(["technical"]));
+        let (lines, _) = operation_result_lines("media_metadata", Some(report), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("width 8")), "{lines:?}");
+        assert!(lines.iter().any(|line| line.contains("Error:")), "{lines:?}");
+        if let Some(path) = std::env::var_os("DISC_METADATA_PANEL_SNAPSHOT") {
+            app.draw(&mut canvas);
+            let rgb = canvas.data().iter().flat_map(|pixel| {
+                [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8]
+            }).collect::<Vec<_>>();
+            fs::write(path, disc_library::jpeg::encode(&rgb, 1200, 750, &Default::default()).unwrap()).unwrap();
+        }
+
+        app.action("op:kind:library_search").unwrap();
+        app.action("op:action:reindex").unwrap();
+        for (key, value) in [("root", root.to_str().unwrap()), ("fields", "technical"), ("refresh", "always")] {
+            *app.operation.field_mut(key).unwrap() = value.into();
+        }
+        execute(&mut app, &mut canvas);
+        let index = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(index["action"], "reindex");
+        assert_eq!(index["refresh"], "always");
+        assert_eq!(index["documents"], 2);
     }
 
     #[test]
