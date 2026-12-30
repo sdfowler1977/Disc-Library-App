@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:474065f62c96d8270fa0a58c56c770bdc85e631649e6bc8f9ce1583c6b6a856f",
+  "content_digest": "sha256:663c55ea34614bca8f7abc021187f95e9eb42a39dd026c3d6f6a3f3651961cae",
   "controls": {
     "eye_contact_correction": {
       "label": "Eye contact correction",
@@ -999,14 +999,29 @@
         "report",
         "save",
         "recover",
-        "status"
+        "status",
+        "collections",
+        "create_collection",
+        "rename_collection",
+        "order_collections",
+        "order_items",
+        "delete_collection",
+        "assign_items",
+        "remove_items",
+        "auto_group_franchises"
       ],
       "fields": [
         "root:path",
         "source:path",
         "destination:path",
         "file_name:text",
-        "directory:path"
+        "directory:path",
+        "name:text",
+        "collection:text",
+        "new_name:text",
+        "names:list:name.text",
+        "items:list:path.path",
+        "digest:bool"
       ]
     },
     "per_app_audio": {
