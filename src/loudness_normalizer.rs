@@ -113,6 +113,7 @@ fn profile_ceiling(profile: &str) -> Option<f64> {
 // ---------------------------------------------------------------------------
 
 /// One two-pole section of a biquad, in direct form one.
+#[derive(Clone)]
 struct TwoPole {
     b0: f64,
     b1: f64,
@@ -152,6 +153,7 @@ impl TwoPole {
 }
 
 /// The K-weighting filter: the high shelf followed by the high-pass removal.
+#[derive(Clone)]
 pub(crate) struct KWeighting {
     shelf: TwoPole,
     rumble: TwoPole,

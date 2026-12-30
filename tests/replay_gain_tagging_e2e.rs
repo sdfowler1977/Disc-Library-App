@@ -158,6 +158,59 @@ fn album_across_wave_and_flac_preserves_samples_metadata_and_relative_levels() {
 }
 
 #[test]
+fn mixed_rate_album_preserves_float_precision_and_reports_inter_sample_peaks() {
+    let w = Work::new("precision");
+    let source = w.path("wide.wav");
+    let second = w.path("quiet.wav");
+    let frames = 24_127u32;
+    // Stereo, 96 kHz, 64-bit IEEE float. A quarter-rate tone halfway
+    // between sample instants has a true peak above full scale.
+    let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x12\0\0\0\x03\0\x02\0".to_vec();
+    bytes.extend(96_000u32.to_le_bytes());
+    bytes.extend((96_000u32 * 16).to_le_bytes());
+    bytes.extend(b"\x10\0\x40\0\0\0fact\x04\0\0\0");
+    bytes.extend(frames.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend((frames * 16).to_le_bytes());
+    let peak = 0.750000003_f64;
+    for i in 0..frames {
+        let sample = if i % 4 < 2 { peak } else { -peak };
+        bytes.extend(sample.to_le_bytes());
+        bytes.extend((-sample).to_le_bytes());
+    }
+    let size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&size.to_le_bytes());
+    fs::write(&source, &bytes).unwrap();
+    let quiet = wave(0.125);
+    fs::write(&second, &quiet).unwrap();
+    let simple = w.run(json!({"action":"write","source":source,"in_place":true,"workers":2}));
+    near(&simple["tracks"][0]["tags"]["track_peak"], peak, 1e-12);
+    let result = w.run(json!({"action":"write","sources":[source,second],
+        "peak_mode":"true_peak","in_place":true,"workers":3}));
+    let tracks = &result["tracks"];
+    assert_eq!(tracks[0]["frames"], frames);
+    assert_eq!(tracks[0]["channels"], 2);
+    assert_eq!(tracks[0]["sample_rate"], 96000);
+    assert_eq!(tracks[1]["sample_rate"], 48000);
+    assert!(tracks[0]["tags"]["track_peak"].as_f64().unwrap() > 1.0);
+    assert_eq!(
+        tracks[0]["tags"]["track_peak"],
+        tracks[1]["tags"]["album_peak"]
+    );
+    assert_eq!(
+        tracks[0]["tags"]["album_gain_db"],
+        tracks[1]["tags"]["album_gain_db"]
+    );
+    for (path, before) in [(&source, &bytes), (&second, &quiet)] {
+        let tagged = fs::read(path).unwrap();
+        assert_eq!(&tagged[8..before.len()], &before[8..]);
+    }
+    w.run(json!({"action":"remove","sources":[source,second],"in_place":true}));
+    assert_eq!(fs::read(source).unwrap(), bytes);
+    assert_eq!(fs::read(second).unwrap(), quiet);
+}
+
+#[test]
 fn mpeg_aiff_and_vorbis_keep_their_encoded_audio_and_other_tags() {
     let w = Work::new("codecs");
     let t = tone(0.32, 24000);

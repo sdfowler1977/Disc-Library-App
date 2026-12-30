@@ -1397,6 +1397,28 @@ fn music_video_rip_settings_match_effective_defaults() {
 }
 
 #[test]
+fn replay_gain_preferences_round_trip_without_paths_or_file_actions() {
+    let key = "replay_gain_tagging";
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults, json!({
+        "target_lufs": -18.0, "peak_mode": "sample", "playback_mode": "track",
+        "preamp_db": 0.0, "prevent_clipping": true, "hardware": true,
+        "workers": 0, "resource_mode": "auto"
+    }));
+    let preferences = json!({
+        "target_lufs": -16.5, "peak_mode": "true_peak", "playback_mode": "album",
+        "preamp_db": 1.75, "prevent_clipping": false, "hardware": false,
+        "workers": 351, "resource_mode": "yolo"
+    });
+    registry.set_user(key, SettingValue::Text(preferences.to_string())).unwrap();
+    let mut loaded = SettingsRegistry::from_json(&registry.to_json().to_string()).unwrap();
+    loaded.set_mode(Mode::Professional);
+    let saved: Value = serde_json::from_str(&loaded.get_text(key).unwrap()).unwrap();
+    assert_eq!(saved, preferences);
+}
+
+#[test]
 fn desktop_audio_loopback_ships_a_valid_saved_default() {
     let (_, _, default) = settings_registry::OPERATIONS
         .iter()

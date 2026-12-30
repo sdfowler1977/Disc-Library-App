@@ -19,12 +19,17 @@ fn sine(freq: f64, phase: f64, frames: usize) -> Soundtrack {
 fn calibrated_tone_silence_surround_and_peak_are_deterministic() {
     let running = AtomicBool::new(false);
     let t = sine(1000.0, 0.0, 48000);
-    let one = analysis::measure(&t, false, false, 1, &running).unwrap();
-    let many = analysis::measure(&t, false, false, 7, &running).unwrap();
+    let one = analysis::Program::default()
+        .measure(&t, false, false, 1, &running)
+        .unwrap();
+    let many = analysis::Program::default()
+        .measure(&t, false, false, 7, &running)
+        .unwrap();
     assert_eq!(many.threads, 7);
     let short = sine(1000.0, 0.0, 3);
     assert_eq!(
-        analysis::measure(&short, false, false, 7, &running)
+        analysis::Program::default()
+            .measure(&short, false, false, 7, &running)
             .unwrap()
             .threads,
         7
@@ -33,17 +38,24 @@ fn calibrated_tone_silence_surround_and_peak_are_deterministic() {
     assert!((one.loudness().unwrap() + 23.0).abs() < 0.06);
     assert!((one.peak - 0.1).abs() < 1e-7);
     let inter = sine(12000.0, std::f64::consts::FRAC_PI_4, 2400);
-    let plain = analysis::measure(&inter, false, false, 1, &running).unwrap();
-    let oversampled = analysis::measure(&inter, false, true, 3, &running).unwrap();
+    let plain = analysis::Program::default()
+        .measure(&inter, false, false, 1, &running)
+        .unwrap();
+    let oversampled = analysis::Program::default()
+        .measure(&inter, false, true, 3, &running)
+        .unwrap();
     assert!(oversampled.peak > plain.peak * 1.3);
     assert_eq!(
         oversampled.peak,
-        analysis::measure(&inter, false, true, 1, &running)
+        analysis::Program::default()
+            .measure(&inter, false, true, 1, &running)
             .unwrap()
             .peak
     );
     let silence = Soundtrack::new(48000, 2, vec![0.0; 9600]);
-    let quiet = analysis::measure(&silence, false, false, 3, &running).unwrap();
+    let quiet = analysis::Program::default()
+        .measure(&silence, false, false, 3, &running)
+        .unwrap();
     assert_eq!(quiet.loudness(), None);
     assert_eq!(gain(-18.0, quiet.loudness()), 0.0);
     let lfe = Soundtrack::new(
@@ -54,7 +66,9 @@ fn calibrated_tone_silence_surround_and_peak_are_deterministic() {
             .flat_map(|v| [0., 0., 0., *v, 0., 0.])
             .collect(),
     );
-    let trace = analysis::measure(&lfe, false, false, 2, &running).unwrap();
+    let trace = analysis::Program::default()
+        .measure(&lfe, false, false, 2, &running)
+        .unwrap();
     assert_eq!(trace.loudness(), None);
     assert_eq!(trace.peak, one.peak);
 }
@@ -134,4 +148,45 @@ fn cancelled_stage_and_late_collision_restore_all_prior_outputs() {
     assert!(!paths[1].exists());
     assert_eq!(fs::read(&paths[2]).unwrap(), b"other writer");
     assert_eq!(fs::read_dir(&tmp.path).unwrap().count(), 2);
+}
+
+#[test]
+fn arbitrary_track_splits_preserve_continuous_album_loudness() {
+    let running = AtomicBool::new(false);
+    for rate in [48000, 44100, 11025] {
+        let mut samples = Vec::new();
+        for i in 0..rate {
+            let phase = std::f64::consts::TAU * i as f64 * 997.0 / rate as f64;
+            let level = if (0.382..0.406).contains(&(i as f64 / rate as f64)) {
+                0.75
+            } else {
+                0.025
+            };
+            samples.push((phase.sin() * level) as f32);
+        }
+        let whole = Soundtrack::new(rate, 1, samples);
+        let reference = analysis::Program::default()
+            .measure(&whole, false, false, 1, &running)
+            .unwrap();
+        let mut album = analysis::Program::default();
+        let boundaries = [0, rate / 8, rate * 39 / 100, rate * 43 / 100, rate];
+        for pair in boundaries.windows(2) {
+            let part = Soundtrack::new(
+                rate,
+                1,
+                whole.samples[pair[0] as usize..pair[1] as usize].to_vec(),
+            );
+            let track = album.measure(&part, false, false, 3, &running).unwrap();
+            let single = analysis::Program::default()
+                .measure(&part, false, false, 1, &running)
+                .unwrap();
+            assert_eq!(track.loudness(), single.loudness());
+        }
+        let difference = album.loudness().unwrap() - reference.loudness().unwrap();
+        assert!(
+            difference.abs() < 1e-10,
+            "{rate} Hz split changed loudness by {difference} LU"
+        );
+        assert_eq!(album.peak, reference.peak);
+    }
 }

@@ -5143,18 +5143,30 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+// Keep the basename visible even in a deeply nested collection. The input
+// retains the full path for editing and dispatch.
+fn replay_gain_path(path: &str, width: usize) -> String {
+    if path.chars().count() <= width {
+        return path.to_owned();
+    }
+    let tail = path.char_indices().rev().nth(width.saturating_sub(2))
+        .map_or(0, |(at, _)| at);
+    format!("…{}", &path[tail..])
+}
+
 fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
     let action = response["action"].as_str().unwrap_or_default();
-    let mut lines = vec![match action {
+    let mut lines = Vec::new();
+    let heading = match action {
         "analyze" => "ReplayGain analysis",
         "read" => "Saved ReplayGain tags",
         "remove" => "ReplayGain tags removed",
         "playback" => "ReplayGain playback",
         _ => "ReplayGain tags written",
-    }.to_owned()];
+    };
     for row in response["tracks"].as_array().into_iter().flatten() {
         let path = row["output"].as_str().or_else(|| row["source"].as_str()).unwrap_or_default();
-        push_wrapped(&mut lines, path.to_owned());
+        lines.push(format!("{heading}   ·   {}", replay_gain_path(path, 74)));
         let tags = if action == "analyze" { &row["analysis"] } else { &row["tags"] };
         for (label, gain, peak) in [
             ("Track", "track_gain_db", "track_peak"),
@@ -5173,8 +5185,8 @@ fn replay_gain_lines(response: &OperationValue) -> Vec<String> {
         if let Some(gain) = play["applied_gain_db"].as_f64() {
             let mode = play["used"].as_str().unwrap_or_default();
             let sink = if play["hardware_active"] == true { "Audio device" } else { "Monitor only" };
-            lines.push(format!("{sink}   ·   {mode}   {gain:+.2} dB"));
-            if play["clip_prevented"] == true { lines.push("Gain reduced to prevent clipping".into()); }
+            let limit = if play["clip_prevented"] == true { "   ·   Clipping prevented" } else { "" };
+            lines.push(format!("{sink}   ·   {mode}   {gain:+.2} dB{limit}"));
         }
     }
     lines
@@ -10933,7 +10945,7 @@ fn operation_result_lines(
             }
         }
         if kind == "replay_gain_tagging" {
-            return Some((replay_gain_lines(resp), "ReplayGain"));
+            return Some((replay_gain_lines(resp), "Page"));
         }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
@@ -13264,7 +13276,9 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "replay_gain_tagging") && editing == "output" {
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output")
+            || (self.kind == "replay_gain_tagging" && matches!(editing.as_str(), "source" | "output" | "output_directory"))
+        {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -15129,6 +15143,10 @@ impl App {
             } else {
                 return Err("Finish editing the list first".into());
             }
+            if self.operation.kind == "replay_gain_tagging" && matches!(key, "op:row" | "op:row-undo") {
+                // The album names determine which files the folder edit may replace.
+                self.operation.fields.remove("overwrite");
+            }
             self.operation
                 .fields
                 .retain(|name, _| !name.starts_with("cell."));
@@ -16806,7 +16824,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let album_folder = self.operation.kind == "replay_gain_tagging" && field == "output_directory";
+            let folder = color_report || timecode_report || movie || album_folder || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16815,7 +16834,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if album_folder {
+                "Choose the destination folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16823,6 +16844,9 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
+                if self.operation.kind == "replay_gain_tagging" {
+                    self.operation.fields.remove("overwrite");
+                }
                 if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
@@ -17277,6 +17301,11 @@ impl App {
         } else {
             w
         };
+        let compact_path = if self.operation.kind == "replay_gain_tagging" && path_field && !active {
+            Some(replay_gain_path(&value, ((entry_width - 12) / 10).max(2) as usize))
+        } else {
+            None
+        };
         self.btn(
             c,
             x,
@@ -17292,6 +17321,8 @@ impl App {
                 }
             } else if value.is_empty() {
                 &hint
+            } else if let Some(path) = &compact_path {
+                path
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else {
@@ -18431,7 +18462,10 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if self.operation.kind == "dvd_nav" {
+            if self.operation.kind == "replay_gain_tagging" {
+                let step = (width - 340) / 5;
+                (5, step - 8, 36, step, 44)
+            } else if self.operation.kind == "dvd_nav" {
                 let cols = 4usize;
                 let gap = 8;
                 let usable = (width - 48).max(560);
@@ -19078,6 +19112,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "replay_gain_tagging"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19153,6 +19188,10 @@ impl App {
                 for (n, choice) in choices.iter().enumerate() {
                     let choice_label = if self.operation.kind == "replay_gain_tagging" {
                         match *choice {
+                            "auto" => "Auto",
+                            "standard" => "Std",
+                            "performance" => "Perf",
+                            "yolo" => "YOLO",
                             "true_peak" => "True peak",
                             "sample" => "Sample",
                             "track" => "Track",
@@ -19569,8 +19608,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "replay_gain_tagging");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19589,7 +19628,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19603,7 +19642,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -20253,6 +20292,7 @@ impl App {
                                     | "drive_watch"
                                     | "drive_health"
                                     | "replay_save"
+                                    | "replay_gain_tagging"
                                     | "crash_safe_recover"
                                     | "recording_recovery_prompt"
                                     | "recording_pause"
@@ -31241,6 +31281,8 @@ mod operation_tests {
         for control in [
             "action:analyze", "action:write", "action:read", "action:remove", "action:playback",
             "field:source", "list:sources", "field:output", "field:output_directory",
+            "pick:output_directory", "choice:resource_mode:auto", "choice:resource_mode:performance",
+            "choice:resource_mode:yolo", "fields:1", "fields:0",
             "toggle:in_place", "toggle:overwrite", "field:target_lufs", "field:preamp_db",
             "choice:peak_mode:true_peak", "choice:playback_mode:album", "choice:playback_mode:off",
             "toggle:prevent_clipping", "toggle:hardware", "field:workers", "choice:resource_mode:standard",
@@ -31248,6 +31290,12 @@ mod operation_tests {
             assert!(reached.contains(&format!("op:{control}")), "Missing {control} in {reached:?}");
         }
         app.action("op:fields:0").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        app.action("op:field:output_directory").unwrap();
+        app.input("copies");
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.fields.remove("output_directory");
         for (key, value) in [("source",source.to_str().unwrap()), ("output",copy.to_str().unwrap()),
                             ("target_lufs","-17.5"), ("workers","3")] {
             app.action(&format!("op:field:{key}")).unwrap();
@@ -31273,6 +31321,10 @@ mod operation_tests {
         let played = &app.operation.last_response.as_ref().expect(&app.operation.result)["tracks"][0]["playback"];
         assert_eq!(played["used"], "album");
         assert_eq!(played["hardware_active"], false);
+        let lines = replay_gain_lines(app.operation.last_response.as_ref().unwrap());
+        assert!(lines[0].ends_with("copy.flac"));
+        assert!(lines.iter().take(4).any(|line| line.contains("Monitor only")));
+        assert!(lines.iter().all(|line| line.chars().count() <= 108));
         audio_panel_snapshot(&mut canvas, "gain-playback");
         app.action("op:action:remove").unwrap();
         app.action("op:toggle:in_place").unwrap();
@@ -31280,10 +31332,31 @@ mod operation_tests {
         assert_eq!(fs::read(&copy).unwrap(), bytes);
         app.action("op:action:analyze").unwrap();
         app.operation.source.clear();
-        app.operation.rows.insert("sources".into(),vec![json!({"source":source}),json!({"source":copy})]);
+        app.action("op:list:sources").unwrap();
+        for path in [&source, &copy] {
+            app.action("op:cell:source").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
         execute(&mut app,&mut canvas);
         assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["tracks"].as_array().unwrap().len(),2);
-        app.operation.rows.clear();
+        app.action("op:action:write").unwrap();
+        app.operation.output.clear();
+        let album = data.path.join("album");
+        app.action("op:field:output_directory").unwrap();
+        app.input(album.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(album.join("recording.flac").is_file(), "{}", app.operation.result);
+        assert!(album.join("copy.flac").is_file());
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        app.action("op:list:sources").unwrap();
+        app.action("op:row-undo").unwrap();
+        app.action("op:row-undo").unwrap();
+        app.action("op:row-close").unwrap();
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:action:analyze").unwrap();
         app.operation.source = data.path.join("missing.wav").to_string_lossy().into_owned();
         execute(&mut app,&mut canvas);
         assert!(app.operation.result.contains("missing.wav"),"{}",app.operation.result);

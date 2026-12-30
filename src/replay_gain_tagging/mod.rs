@@ -300,7 +300,7 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
         let mut row = json!({"source":source,"format":inspect.format.label(),"frames":track.frames(),
             "sample_rate":track.sample_rate,"channels":track.channels,"tags":tags(inspect.saved)});
         if analyzing {
-            let program = analysis::measure(
+            let program = album.measure(
                 &track,
                 inspect.format == Format::Vorbis,
                 true_peak,
@@ -310,7 +310,6 @@ pub(crate) fn operation(x: &Value, cancel: &AtomicBool) -> R<Value> {
             let loudness = program.loudness();
             row["integrated_lufs"] = json!(loudness);
             measured.push((gain(target, loudness), program.peak));
-            album.append(&program);
         } else if action == "playback" {
             row["playback"] = playback(&track, inspect.saved, x, cancel)?;
         }
