@@ -815,22 +815,24 @@ mod wayland_input_tests {
             s
         }
 
-        struct TempSockDir(std::path::PathBuf);
-        impl Drop for TempSockDir {
+        // A descriptive socket path overflows sockaddr_un's SUN_LEN limit
+        // when TMPDIR is deep, so the mock socket keeps a short, still
+        // unique name directly under the temp dir.
+        struct TempSock(std::path::PathBuf);
+        impl Drop for TempSock {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                let _ = std::fs::remove_file(&self.0);
             }
         }
-        let dir = TempSockDir(std::env::temp_dir().join(format!(
-            "disc-library-wayland-wire-{}-{}",
+        let sock = TempSock(std::env::temp_dir().join(format!(
+            "dlw{}{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
+                .map(|d| d.as_nanos() % 1_000_000)
                 .unwrap_or(0)
         )));
-        std::fs::create_dir_all(&dir.0).expect("create mock wayland socket dir");
-        let sock_path = dir.0.join("wayland-text-input-test.sock");
+        let sock_path = sock.0.clone();
         let listener = UnixListener::bind(&sock_path).expect("bind mock wayland socket");
 
         let received: Arc<Mutex<Vec<TextInputOp>>> = Arc::new(Mutex::new(Vec::new()));

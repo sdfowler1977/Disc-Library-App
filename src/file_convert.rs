@@ -473,12 +473,14 @@ pub fn convert_batch(
                 handles.push(
                     std::thread::Builder::new()
                         .spawn_scoped(scope, move || {
-                            convert_scheduled(req, local, |f| {
+                            let outcome = convert_scheduled(req, local, |f| {
                                 sender
                                     .send((index, f))
                                     .map_err(|_| "Conversion cancelled".to_owned())
                             })
-                            .map(|_| ())
+                            .map(|_| ());
+                            disc_library::job_notifications::conversion(&req.source, &outcome);
+                            outcome
                         })
                         .map_err(|e| format!("Start conversion: {e}"))?,
                 );
@@ -533,7 +535,9 @@ pub fn convert_file(
     req: &ConvertRequest,
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
-    convert_file_with_receipt(req, progress).map(|receipt| receipt.summary)
+    let outcome = convert_file_with_receipt(req, progress).map(|receipt| receipt.summary);
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
 }
 
 /// Converts any supported local media file and returns a structured, truthful
@@ -551,8 +555,10 @@ pub fn convert_measured(
     req: &ConvertRequest,
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<(String, serde_json::Value)> {
-    convert_scheduled(req, Profile::current(req.resources), progress)
-        .map(|(receipt, resources)| (receipt.summary, resources))
+    let outcome = convert_scheduled(req, Profile::current(req.resources), progress)
+        .map(|(receipt, resources)| (receipt.summary, resources));
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
 }
 
 fn convert_scheduled(
@@ -685,8 +691,7 @@ fn stream_wave(
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
     let (sr, ch, bits) = (wave.rate, wave.channels, req.bit_depth);
-    let tags = effective_tags(req);
-    let tags = (!tags.is_empty()).then_some(&tags);
+    let tags = (!req.tags.is_empty()).then_some(&req.tags);
     if fmt == TargetFormat::Wav {
         write_wav_input(
             &req.output,
@@ -2777,10 +2782,9 @@ fn build_vorbis_comment_payload(tags: &AudioTags) -> Vec<u8> {
     if fields.is_empty() {
         return Vec::new();
     }
-    let vendor = b"Disc Library";
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    payload.extend_from_slice(vendor);
+    // Vorbis comments require a vendor length. Leave the vendor empty.
+    payload.extend_from_slice(&0u32.to_le_bytes());
     payload.extend_from_slice(&(fields.len() as u32).to_le_bytes());
     for f in fields {
         let fb = f.as_bytes();
@@ -3670,19 +3674,6 @@ fn write_m4a_from_pcm(
     Ok((encoded.len(), out_sr, out_ch))
 }
 
-fn effective_tags(req: &ConvertRequest) -> AudioTags {
-    let mut t = req.tags.clone();
-    if t.title.trim().is_empty() {
-        t.title = req
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
-    }
-    t
-}
-
 fn convert_audio_only(
     req: &ConvertRequest,
     fmt: TargetFormat,
@@ -3706,7 +3697,7 @@ fn convert_audio_only(
     };
     job.ensure(samples.saturating_mul(bytes_per_sample))?;
     progress(0.35)?;
-    let base_tags = effective_tags(req);
+    let base_tags = req.tags.clone();
 
     // Chapter-split album export: split soundtrack into one tagged audio track per chapter!
     if req.split_chapters && matches!(fmt, TargetFormat::Flac | TargetFormat::Wav | TargetFormat::M4a)
@@ -4112,6 +4103,99 @@ mod tests {
     }
 
     #[test]
+    fn job_notifications_queue_success_follows_publication_and_is_not_replayed() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("notification-save");
+        let source = make_sample_mp4(&data.path, "Feature.mp4");
+        let mut cfg = crate::queue::Config::load();
+        cfg.dest = data.path.join("movies").to_string_lossy().into_owned();
+        fs::create_dir(&cfg.dest).unwrap();
+        cfg.height = 0;
+        cfg.hw = false;
+        cfg.eject = true;
+        let job = crate::queue::Job::new(source, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.clone().spawn(tx, cfg.clone(), true);
+        let saved = rx.into_iter().last().unwrap();
+        assert_eq!(saved.phase, "Saved", "{}", saved.note);
+        let published_tracks = mp4::read_tracks(&saved.saved).unwrap();
+        assert!(published_tracks.len() >= 3);
+        let audio_langs: Vec<[u8; 3]> = published_tracks
+            .iter()
+            .filter(|t| t.is_audio())
+            .map(|t| t.language)
+            .collect();
+        assert!(audio_langs.contains(b"spa"), "missing Spanish audio track: {audio_langs:?}");
+        assert!(audio_langs.contains(b"eng"), "missing English audio track: {audio_langs:?}");
+        let history = || disc_library::job_notifications::history(&data.path, 0, 0).unwrap();
+        let first = history();
+        assert_eq!(first["total"], 1);
+        assert_eq!(first["entries"][0]["job_id"], job.id);
+        assert_eq!(first["entries"][0]["event"], "success");
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.spawn(tx, cfg, true);
+        let events = rx.into_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].saved, saved.saved);
+        assert_eq!(history(), first);
+    }
+
+    #[test]
+    fn multitrack_mp4_remux_and_queue_routing_preserve_all_audio_tracks() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("multitrack-mp4-remux");
+        let multi = make_sample_mp4(&data.path, "MultiTrack.mp4");
+        assert!(
+            crate::queue::in_process_preserves_multitrack(&multi),
+            "multi-track MP4 must route through the in-process encoder on all platforms"
+        );
+
+        let remuxed = data.path.join("Remuxed.mp4");
+        let mut req = ConvertRequest::new(multi.clone(), remuxed.clone());
+        req.lossless = true;
+        convert_file(&req, |_| Ok(())).expect("lossless MP4 -> MP4 remux");
+
+        let tracks = mp4::read_tracks(&remuxed).unwrap();
+        assert_eq!(tracks.len(), 3, "expected 1 video + 2 audio tracks in remuxed MP4");
+        let audio: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(audio.len(), 2);
+        assert!(audio.iter().any(|t| t.language == *b"spa" && t.name == "Main" && t.is_ac3));
+        assert!(audio.iter().any(|t| t.language == *b"eng" && t.name == "Commentary" && t.is_ac3));
+
+        // Verify a single-audio-track MP4 does not claim multi-track routing.
+        let single = data.path.join("SingleTrack.mp4");
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(64, 48, 24, 500));
+        let mut writer = mp4::Mp4Writer::create(
+            &single,
+            64,
+            48,
+            24,
+            &media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags::default()),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let a0 = writer.add_audio(mp4::AudioTrackSpec::ac3("Main", *b"eng", 48_000, 2));
+        let topo = media_pipeline::compute::ComputeTopology::discover(
+            media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let ac3_main = ac3::split_syncframes(&ac3::generate_ac3_stream(2, ac3::Ac3Role::Main)).frames;
+        for i in 0..2u64 {
+            let y = vec![(64 + i * 20) as u8; 64 * 48];
+            let c = vec![128u8; 64 * 48 / 4];
+            let (s, _) = enc.encode_yuv420p(&topo, &y, &c, &c, i * 41_667, i == 0);
+            writer.write_video_sample(&s.avcc_sample, s.keyframe).unwrap();
+            if let Some(af) = ac3_main.get(i as usize) {
+                writer.set_audio_frame_samples(a0, 1536);
+                writer.write_audio_sample(a0, af).unwrap();
+            }
+        }
+        writer.finish().unwrap();
+        assert!(!crate::queue::in_process_preserves_multitrack(&single));
+    }
+
+    #[test]
     fn conversion_profiles_preserve_video_packets_transcode_and_ordered_batches() {
         use crate::memory_budget::{host_cpu_cores, ResourceMode};
         let _lock = crate::overrides::test_env_lock();
@@ -4164,7 +4248,7 @@ mod tests {
             );
             let bytes = fs::read(&req.output).unwrap();
             assert!(mov.get_or_insert_with(|| bytes.clone()) == &bytes);
-            assert_eq!(mp4::read_tracks(&req.output).unwrap().len(), 2);
+            assert_eq!(mp4::read_tracks(&req.output).unwrap().len(), 3);
             let mut started = false;
             let cancelled = convert_file(&req, |_| {
                 if std::mem::replace(&mut started, true) {
@@ -4567,6 +4651,7 @@ mod tests {
         assert!(t1.is_file() && t2.is_file());
         let t1_bytes = fs::read(&t1).unwrap();
         assert!(t1_bytes.windows(14).any(|w| w == b"TITLE=Overture"));
+        assert!(!t1_bytes.windows(12).any(|w| w == b"Disc Library"));
         assert!(t1_bytes.windows(16).any(|w| w == b"ARTIST=Orchestra"));
         let (_, _, bps1, dec1) = decode_flac(&t1_bytes).expect("decode tagged 24-bit FLAC");
         assert_eq!(bps1, 24);
