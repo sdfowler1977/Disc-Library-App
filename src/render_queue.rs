@@ -1279,6 +1279,8 @@ const IDLE_WAIT_MS: u64 = 25;
 pub trait JobHandler: Send + Sync {
     /// Run the job and write what it produces.
     fn run(&self, job: &RenderJob, context: &JobContext) -> Result<JobOutcome, String>;
+    /// Called once after the queue commits the final outcome, outside its mutex.
+    fn terminal(&self, _job: &RenderJob, _state: JobState) {}
 }
 
 /// What a handler is told while it runs.
@@ -1816,7 +1818,7 @@ fn run_job(
     };
     let handler = lock(handlers).get(&job.preset.name);
     let started = Instant::now();
-    let outcome = match handler {
+    let outcome = match handler.as_ref() {
         Some(handler) => handler.run(&job, &context),
         None => Err(format!(
             "the pool carries no handler for the preset {:?}",
@@ -1824,7 +1826,7 @@ fn run_job(
         )),
     };
     let duration = started.elapsed();
-    {
+    let terminal = {
         let mut queue = lock(queue);
         let running = queue
             .get(id)
@@ -1849,6 +1851,10 @@ fn run_job(
                 }
             }
         }
+        queue.get(id).filter(|_| running).map(|j| j.state)
+    };
+    if let (Some(handler), Some(state @ (JobState::Completed | JobState::DeadLettered))) = (handler, terminal) {
+        handler.terminal(&job, state);
     }
     forget(shared, id);
     shared.ready.notify_all();
