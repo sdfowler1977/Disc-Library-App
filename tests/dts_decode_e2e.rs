@@ -723,7 +723,8 @@ fn the_served_rpc_exposes_the_dts_decoder() {
         "dts_decode",
         json!({
             "action": "inspect",
-            "source": source.display().to_string()
+            "source": source.display().to_string(),
+            "workers": 2
         }),
     );
     assert_eq!(report["sample_rate"], 48_000);

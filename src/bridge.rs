@@ -11928,7 +11928,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "source": {"type": "string", "minLength": 1},
                     "output": {"type": "string", "minLength": 1},
                     "mode": {"type": "string", "enum": ["decode", "passthrough"]},
-                    "channels": {"type": "integer", "minimum": 0, "maximum": 8}
+                    "channels": {"type": "integer", "minimum": 0, "maximum": 8},
+                    "workers": {"type": "integer", "minimum": 0}
                 });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
