@@ -6474,14 +6474,39 @@ fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let width = response["width"].as_u64().unwrap_or(0);
     let height = response["height"].as_u64().unwrap_or(0);
     let frames = response["frames"].as_u64().unwrap_or(0);
-    let bit_depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let bit_depth = response["sample_bit_depth"].as_u64()
+        .or_else(|| response["bit_depth"].as_u64()).unwrap_or(0);
     let endianness = response["endianness"].as_str().unwrap_or("unknown");
     let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
     let transfer = response["transfer"].as_str().unwrap_or("unknown");
+    let version = response["version"].as_str().unwrap_or("v2");
+    let sample_format = response["sample_format"].as_str().unwrap_or("unknown");
     lines.push(format!(
         "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
     ));
-    lines.push(format!("Transfer: {transfer}"));
+    let header = response["header_version"].as_str().unwrap_or(version);
+    lines.push(format!("Format: DPX {header} · {sample_format} samples"));
+    let colorimetric = response["colorimetric"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "Transfer: {transfer} · colorimetric {colorimetric}"
+    ));
+    if let Some(mode) = response["hdr_metadata"].as_str() {
+        let mut hdr = format!("HDR metadata: {mode}");
+        if response["hdr_extended"].as_bool() == Some(true) {
+            hdr.push_str(" · static metadata");
+            if let Some(max_cll) = response["max_content_light_level"].as_u64() {
+                hdr.push_str(&format!(" · MaxCLL {max_cll} nits"));
+            }
+            if let Some(max_fall) = response["max_frame_average_light_level"].as_u64() {
+                hdr.push_str(&format!(" · MaxFALL {max_fall} nits"));
+            }
+            if let Some(luminance) = response["mastering_luminance"].as_f64() {
+                let min = response["mastering_min_luminance"].as_f64().unwrap_or(0.0);
+                hdr.push_str(&format!(" · mastering {min}–{luminance} nits"));
+            }
+        }
+        lines.push(hdr);
+    }
     let first = response["first"].as_u64().unwrap_or(0);
     let last = response["last"].as_u64().unwrap_or(0);
     let name_start = response["name_start"].as_i64().unwrap_or(0);
@@ -11337,6 +11362,38 @@ fn operation_result_lines(
             }
             return Some((lines, "Page"));
         }
+        if kind == "library_playlists" {
+            let mut lines = Vec::new();
+            if let Some(lists) = resp["playlists"].as_array() {
+                for (i, list) in lists.iter().enumerate() {
+                    let name = list["name"].as_str().unwrap_or_default();
+                    let state = if list["playing"] == true { "  ·  Playing" } else { "" };
+                    push_wrapped(&mut lines, format!("{i}   {name}  ·  {} items{state}", list["item_count"]));
+                    for (index, path) in list["items"].as_array().into_iter().flatten().enumerate() {
+                        push_wrapped(&mut lines, format!("     {index}   {}", path.as_str().unwrap_or_default()));
+                    }
+                }
+                if lines.is_empty() {
+                    lines.push("No playlists found. Choose New list to create one.".into());
+                }
+            } else {
+                let name = resp["playlist"].as_str().or_else(|| resp["playlist"]["name"].as_str())
+                    .or_else(|| resp["name"].as_str()).unwrap_or_default();
+                let message = match resp["action"].as_str() {
+                    Some("create") => format!("Created {name}"),
+                    Some("duplicate") => format!("Copied to {name}"),
+                    Some("delete") => format!("Deleted {name}"),
+                    Some("rename") => format!("Renamed to {name}"),
+                    Some("move_playlist" | "move_item") => format!("{name}  ·  Moved {} to {}", resp["from"], resp["to"]),
+                    Some("export") => format!("Saved {name} to {}", resp["export"]["output"].as_str().unwrap_or_default()),
+                    Some("stop") => "Playback stopped".into(),
+                    Some("set_mode") => format!("{name}  ·  {}", resp["mode"].as_str().unwrap_or_default()),
+                    _ => format!("{name}  ·  {} items", resp["item_count"]),
+                };
+                push_wrapped(&mut lines, message);
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "media_metadata" {
             let mut lines = vec![format!(
                 "Read {}   ·   Failed {}   ·   Workers {}",
@@ -13929,6 +13986,10 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "library_playlists" {
+            let allowed = crate::library_playlists::allowed_fields_for_action(self.action)
+                .unwrap_or_default();
+            fields.retain(|spec| allowed.contains(&spec.split(':').next().unwrap_or_default()));
         } else if self.kind == "disc_mastering" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -14416,6 +14477,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "watch_state"
+                | "library_playlists"
                 | "network_delivery"
                 | "dlna"
                 | "memory_budget"
@@ -15094,6 +15156,9 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == "library_playlists" && (self.action != "add_item" || key != "items") {
+                continue;
+            }
             if self.kind == "ad_breaks" {
                 if self.action == "auto" || (key == "cuts" && self.action != "export") { continue; }
                 if self.review_source.as_ref().is_some_and(|s| s != &self.source) {
@@ -16479,6 +16544,7 @@ impl App {
                 "deliver"
             } else if value == "memory_budget"
                 || value == "autopilot"
+                || value == "library_playlists"
                 || value == "library_catalog"
                 || value == "per_app_audio"
                 || value == "game_capture"
@@ -19465,6 +19531,22 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "library_playlists" {
+                    if let Some(value) = self.operation.last_response.clone() {
+                        match value["action"].as_str() {
+                            Some("play" | "next" | "previous") => {
+                                self.operation.previewing = true;
+                                if value["action"] == "play" {
+                                    self.playlist_missing.clear();
+                                }
+                                self.playlist_follow(&value);
+                                return;
+                            }
+                            Some("stop") => self.playlist_end(),
+                            _ => {}
+                        }
+                    }
+                }
                 if self.operation.kind == "job_notifications" && self.operation.action == "configure"
                     && self.operation.last_response.is_some() {
                     let _ = self.reload_studio_settings_from_disk();
@@ -20147,6 +20229,9 @@ impl App {
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
             ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
+            ("library_playlists", "import") => "Choose an existing list by name. Relative paths are resolved from the M3U8 file.",
+            ("library_playlists", "play") => "Enter a list name. Leave the starting index blank to play from the beginning.",
+            ("library_playlists", _) => "Use List to see playlist names and item paths. Positions start at zero.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
             ("silence_splitting", "analyze") => "Preview quiet intervals and track boundaries before export. Short sections stay with their neighbours.",
             ("silence_splitting", "split") => "Save a file for each segment. Adjacent tracks share short pauses without repeating audio.",
@@ -20330,6 +20415,8 @@ impl App {
                 ("output_projector", "close") => "Close",
                 ("output_projector", "close_all") => "Close all",
                 ("output_projector", "status") => "Status",
+                ("library_playlists", "status") => "List",
+                ("library_playlists", "play") => "Play",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
                 (_, "watch_stop") => "Stop watch",
@@ -20372,6 +20459,20 @@ impl App {
                 ("psd_sequence", "export") => "Export frames",
                 ("psd_sequence", "export_timeline") => "Export timeline",
                 ("psd_sequence", "import") => "Read frames",
+                ("library_playlists", "create") => "New list",
+                ("library_playlists", "rename") => "Rename",
+                ("library_playlists", "delete") => "Delete",
+                ("library_playlists", "duplicate") => "Duplicate",
+                ("library_playlists", "add_item") => "Add item",
+                ("library_playlists", "remove_item") => "Remove",
+                ("library_playlists", "move_playlist") => "Move list",
+                ("library_playlists", "move_item") => "Move item",
+                ("library_playlists", "import") => "Import",
+                ("library_playlists", "export") => "Export",
+                ("library_playlists", "next") => "Next",
+                ("library_playlists", "previous") => "Previous",
+                ("library_playlists", "stop") => "Stop",
+                ("library_playlists", "set_mode") => "Set mode",
                 ("farbfeld_sequence", "export") => "Export frames",
                 ("farbfeld_sequence", "export_timeline") => "Export timeline",
                 ("farbfeld_sequence", "import") => "Import pictures",
@@ -21490,6 +21591,14 @@ impl App {
                         "wishlist_remove" => "Wishlist ID",
                         _ => "ID",
                     }.to_owned()
+                } else if self.operation.kind == "dpx_sequence_export" {
+                    match key {
+                        "mastering_primaries" => "Mastering RGB primaries (x,y)",
+                        "mastering_white_point" => "Mastering white point (x,y)",
+                        "mastering_min_luminance" => "Mastering minimum (nits)",
+                        "mastering_luminance" => "Mastering peak (nits)",
+                        _ => key,
+                    }.replace('_', " ")
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -21553,7 +21662,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo" | "audio_phaser");
+                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -22293,11 +22402,12 @@ impl App {
                         .job_page
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
+                        let button_width = if self.operation.kind == "dpx_sequence_export" { 110 } else { 70 };
                         self.btn(
                             c,
-                            x + width - 178,
+                            x + width - 38 - button_width * 2,
                             result_y,
-                            70,
+                            button_width,
                             32,
                             &format!("op:jobs:{}", page.saturating_sub(1)),
                             &format!("{label} ‹"),
@@ -22305,9 +22415,9 @@ impl App {
                         );
                         self.btn(
                             c,
-                            x + width - 100,
+                            x + width - 30 - button_width,
                             result_y,
-                            70,
+                            button_width,
                             32,
                             &format!("op:jobs:{}", page + 1),
                             &format!("{label} ›"),
@@ -39797,6 +39907,51 @@ mod operation_tests {
             "the dpx sequence export panel exposes the bit depth choice"
         );
 
+        // The panel pages its fields, so every page is checked for the
+        // choices and fields the extended DPX formats added.
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_DPX_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1200, 750, c.data(), &[])).unwrap();
+            }
+        };
+        let mut choices = Vec::new();
+        let mut fields = Vec::new();
+        for page in 0..3 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            snapshot(&mut canvas, &format!("fields-{page}.png"));
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("op:choice:") {
+                    choices.push(rest.to_owned());
+                }
+                if let Some(rest) = hit.action.strip_prefix("op:field:") {
+                    fields.push(rest.to_owned());
+                }
+            }
+        }
+        for choice in ["version", "sample_format", "transfer", "colorimetric", "hdr_metadata"] {
+            assert!(
+                choices.iter().any(|c| c.starts_with(&format!("{choice}:"))),
+                "the dpx sequence export panel exposes the {choice} choice"
+            );
+        }
+        for field in [
+            "mastering_primaries",
+            "mastering_white_point",
+            "mastering_min_luminance",
+            "mastering_luminance",
+            "max_content_light_level",
+            "max_frame_average_light_level",
+        ] {
+            assert!(
+                fields.iter().any(|f| f == field),
+                "the dpx sequence export panel exposes the {field} field"
+            );
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+
         let output = data.path.join("gui-dpx");
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
@@ -39805,13 +39960,29 @@ mod operation_tests {
         app.action("op:choice:bit_depth:16").unwrap();
         app.action("op:choice:endianness:big").unwrap();
         app.action("op:choice:descriptor:rgb").unwrap();
+        app.action("op:choice:sample_format:float32").unwrap();
+        app.action("op:choice:transfer:pq").unwrap();
+        app.action("op:choice:colorimetric:bt2020").unwrap();
+        app.action("op:choice:hdr_metadata:replace").unwrap();
+        app.action("op:field:mastering_white_point").unwrap();
+        app.input("0.31,0.32");
+        app.action("op:field:mastering_min_luminance").unwrap();
+        app.input("0.005");
+        app.action("op:field:max_content_light_level").unwrap();
+        app.input("4000");
         execute(&mut app, &mut canvas);
+        snapshot(&mut canvas, "result.png");
         let first = output.with_file_name("gui-dpx_0000.dpx");
         assert!(
             first.is_file(),
             "the GUI dpx sequence export must write the first frame"
         );
         let bytes = std::fs::read(&first).unwrap();
+        assert_eq!(&bytes[8..16], b"V2.0HDR\0");
+        let hdr = disc_library::dpx_codec::read_header(&bytes).unwrap().hdr;
+        let display = hdr.extended.unwrap();
+        assert_eq!(display.mastering_white_point, [0.31, 0.32]);
+        assert_eq!(display.mastering_min_luminance, 0.005);
         let decoded = disc_library::preview_stills::decode_dpx_bytes(&bytes, 0)
             .expect("the GUI DPX export must decode cleanly");
         assert_eq!((decoded.width, decoded.height), (8, 4));
@@ -39824,6 +39995,13 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         assert_eq!(response["endianness"], "big");
         assert_eq!(response["descriptor"], "rgb");
+        assert_eq!(response["version"], "v2");
+        assert_eq!(response["sample_bit_depth"], 32);
+        assert_eq!(response["sample_format"], "float32");
+        assert_eq!(response["transfer"], "pq");
+        assert_eq!(response["colorimetric"], "bt2020");
+        assert_eq!(response["hdr_extended"], true);
+        assert_eq!(response["max_content_light_level"], 4000);
         assert!(
             response["workers"].as_u64().unwrap_or(0) >= 1,
             "the GUI response reports resolved CPU workers: {response}"
@@ -39839,8 +40017,20 @@ mod operation_tests {
         assert_eq!(label, "Details");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("16-bit big-endian rgb")),
+            lines.iter().any(|l| l.contains("32-bit big-endian rgb")),
             "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("DPX V2.0HDR") && l.contains("float32")),
+            "the details name the revision and the sample format: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("pq") && l.contains("bt2020")),
+            "the details name the transfer and the colorimetric: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("MaxCLL 4000 nits")),
+            "the details name the extended HDR metadata: {lines:?}"
         );
         assert!(
             lines.iter().any(|l| l.contains("Resources:")),

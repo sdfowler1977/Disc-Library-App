@@ -7148,7 +7148,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "dpx_sequence_export",
-        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, version, sample_format, transfer, colorimetric, hdr_metadata, mastering_primaries, mastering_white_point, mastering_min_luminance, mastering_luminance, max_content_light_level, max_frame_average_light_level, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
     ),
     (
@@ -7220,6 +7220,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "psd_sequence",
         "Layered document image sequence export and import (source, timeline, sources, output, compression, color_mode, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, read_cache_frames, queue_depth, codec, bitrate_kbps)",
         r#"{"compression":"rle","color_mode":"rgb","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"read_cache_frames":0,"queue_depth":0,"codec":"lossless","bitrate_kbps":8000}"#,
+    ),
+    (
+        "library_playlists",
+        "Local anonymous playlists for the built-in library player (name, new_name, path, items, index, from, to, file, output, mode, seed)",
+        r#"{"mode":"sequential"}"#,
     ),
     (
         "farbfeld_sequence",
@@ -8580,10 +8585,58 @@ static STUDIO_SPECS_6: &[DescriptorSpec] = &[
         BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
-        DefaultSpec::Text("bt709"),
-        Rule::Choice(&["linear", "bt709"]),
+        "dpx_sequence_export.version", "DPX header revision", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("v2"),
+        Rule::Choice(&["v1", "v2"]),
         BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.sample_format", "DPX sample format family", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("integer"),
+        Rule::Choice(&["integer", "bit1", "float16", "float32", "float64"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("inherit"),
+        Rule::Choice(&["inherit", "linear", "bt709", "pq", "hlg"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.colorimetric", "DPX colorimetric specification", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("inherit"),
+        Rule::Choice(&["inherit", "bt709", "bt2020"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.hdr_metadata", "How DPX export handles the source HDR metadata", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("preserve"),
+        Rule::Choice(&["preserve", "replace"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_primaries", "DPX mastering display chromaticity coordinates (six comma-separated numbers)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_white_point", "DPX mastering white point (x,y)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_min_luminance", "DPX mastering display minimum luminance in nits (-1 = leave unset)", ValueType::Float, Unit::Nits,
+        DefaultSpec::Float(-1.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_luminance", "DPX mastering display peak luminance in nits (0 = leave unset)", ValueType::Float, Unit::Nits,
+        DefaultSpec::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.max_content_light_level", "DPX maximum content light level in nits (0 = leave unset)", ValueType::Int, Unit::Nits,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.max_frame_average_light_level", "DPX maximum frame average light level in nits (0 = leave unset)", ValueType::Int, Unit::Nits,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dpx_sequence_export.first", "First DPX frame index", ValueType::Int, Unit::None,
@@ -9332,6 +9385,12 @@ static STUDIO_SPECS_8: &[DescriptorSpec] = &[
     DescriptorSpec::new(
         "psd_sequence.bitrate_kbps", "Target bit rate in kbps for bitrate-controlled H.264 import", ValueType::Int, Unit::None,
         DefaultSpec::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "library_playlists.mode", "Order the built-in library player walks a playlist in", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("sequential"),
+        Rule::Choice(&["sequential", "shuffle", "repeat_one", "repeat_all"]),
+        BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "farbfeld_sequence.encoding", "File encoding of written farbfeld frames (raw writes .ff; gzip writes standard .ff.gz; zlib writes standard .ff.zz)", ValueType::Text, Unit::Choice,
@@ -15192,6 +15251,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("disc.")
         || key == "dvd_remote"
         || key == "watch_state"
+        || key == "library_playlists"
+        || key.starts_with("library_playlists.")
         || key.starts_with("watch_state.")
         || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")

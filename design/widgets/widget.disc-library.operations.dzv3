@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:19a8d6576c22037a3ddb4366de00002327b8978e5187501facb0d7a17ccc9f7c",
+  "content_digest": "sha256:dbe255d16a6a5a809965e06ed783b24a1f259ba9ac9f1ad6be62d8fe1a4c5ce8",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -597,7 +597,17 @@
         "bit_depth:choice:8|10|12|16",
         "endianness:choice:big|little",
         "descriptor:choice:auto|luma|rgb|rgba|abgr",
-        "transfer:choice:linear|bt709",
+        "version:choice:v1|v2",
+        "sample_format:choice:integer|bit1|float16|float32|float64",
+        "transfer:choice:inherit|linear|bt709|pq|hlg",
+        "colorimetric:choice:inherit|bt709|bt2020",
+        "hdr_metadata:choice:preserve|replace",
+        "mastering_primaries:text",
+        "mastering_white_point:text",
+        "mastering_min_luminance:float",
+        "mastering_luminance:float",
+        "max_content_light_level:uint",
+        "max_frame_average_light_level:uint",
         "name_template:text",
         "name_start:int",
         "resource_mode:choice:auto|standard|performance|yolo",
@@ -974,6 +984,40 @@
         "yolo:bool",
         "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
+      ]
+    },
+    "library_playlists": {
+      "label": "Library playlists",
+      "actions": [
+        "status",
+        "create",
+        "rename",
+        "delete",
+        "duplicate",
+        "move_playlist",
+        "add_item",
+        "remove_item",
+        "move_item",
+        "import",
+        "export",
+        "play",
+        "next",
+        "previous",
+        "stop",
+        "set_mode"
+      ],
+      "fields": [
+        "name:text",
+        "new_name:text",
+        "path:text",
+        "items:list:path.path",
+        "index:uint",
+        "from:uint",
+        "to:uint",
+        "file:path",
+        "output:path",
+        "mode:choice:sequential|shuffle|repeat_one|repeat_all",
+        "seed:uint"
       ]
     },
     "farbfeld_sequence": {
