@@ -16,6 +16,50 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **[Lip-sync correction](docs/lip-sync-correction.md)** measures speech against mouth motion and corrects a fixed delay or gradual drift while preserving pitch.
 
 
+## Job notifications
+
+Choose **Notifications** on the import queue to see recent disc and conversion
+results. **Settings** lets you choose successful jobs, failed jobs, or both.
+Turning off an event excludes it from new history entries and desktop alerts.
+Both events are recorded locally by default. Desktop banners and sound are off.
+The app sends no notification data to a remote service.
+
+Quiet hours use the computer's local clock, including overnight ranges.
+The start minute is quiet and the end minute resumes alerts. Matching times
+mute the full day. Quiet jobs stay in history. Desktop sound requires banners
+and is subject to the operating system's sound and focus settings.
+
+```sh
+disc-library --job-notifications configure '{"desktop":true,"sound":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+disc-library --settings-set job_notifications.success=false
+disc-library --job-notifications history '{"offset":0,"limit":20}'
+disc-library --job-notifications clear '{"confirm_clear":true}'
+```
+
+The `job_notifications` RPC/MCP operation accepts the same fields with
+`"action"` set to `"configure"`, `"history"` or `"clear"`. Configuration
+changes only the supplied fields. On Linux, `bus_timeout_ms` sets the local
+desktop bus timeout in milliseconds. Its default is 5000.
+
+On Windows, open **Notifications → Settings → Shortcut** to adjust Start menu
+shortcut repair. The shell supplies the full target where available. For a
+path-only shortcut, `shortcut_path_units` sets the initial UTF-16 buffer size.
+Zero selects automatic sizing, and the buffer grows as needed. The initial
+write can be followed by `shortcut_retries` more attempts (default 2) spaced
+`shortcut_retry_delay_ms` milliseconds apart (default 25). Zero retries means
+one write. A delay of zero retries immediately.
+
+```sh
+disc-library --job-notifications configure '{"shortcut_path_units":0,"shortcut_retries":6,"shortcut_retry_delay_ms":100}'
+```
+
+History is newest first. A limit of zero returns all remaining entries.
+Each entry records the job name, local time, outcome and delivery status.
+`submitted` means the desktop service accepted the request. `unavailable`
+means desktop submission failed. Neither changes the saved job result.
+**Clear** requires confirmation and leaves queue status, eject settings and
+media files intact.
+
 ## Continue Watching
 
 Open **Library catalog → Continue Watching** or choose **Continue Watching**

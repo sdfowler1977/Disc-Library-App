@@ -3787,8 +3787,10 @@ fn finish_decision(
         }
         let source = document["file"].as_str().ok_or("Execution requires a readable source file")?;
         let path = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty()).map(Path::new);
-        run_execution_pipeline(Path::new(source), obs, plan, destination,
-            path("output"), path("audio_sync_reference"), compute).map(Some)
+        let outcome = run_execution_pipeline(Path::new(source), obs, plan, destination,
+            path("output"), path("audio_sync_reference"), compute);
+        disc_library::job_notifications::conversion(Path::new(source), &outcome);
+        outcome.map(Some)
     })();
     let result = match result {
         Ok(result) => result,
