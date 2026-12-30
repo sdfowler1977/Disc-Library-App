@@ -809,3 +809,7 @@ pub fn verify_copied_movie(path: &Path, expected_counts: &[usize]) -> R<()> {
     }
     Ok(())
 }
+
+#[path = "picture_replacement.rs"]
+mod picture_replacement;
+pub use picture_replacement::PictureReplacement;

@@ -10605,6 +10605,21 @@ fn operation_result_lines(
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
+        if kind == "multi_copy_video_fusion" {
+            let mut lines = vec![
+                format!("Reference {}   ·   {} × {}   ·   {} audio tracks", resp["reference"], resp["width"], resp["height"], resp["audio_tracks"]),
+                format!("{} of {} frames aligned   ·   {} pixels repaired", resp["supported_frames"], resp["frames"], resp["repaired_pixels"]),
+            ];
+            if let Some(path) = resp["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved to {path}"));
+            }
+            for copy in resp["copies"].as_array().into_iter().flatten() {
+                lines.push(format!("Copy {}   ·   {} frames used   ·   mean shift {:.2}, {:.2} px   ·   weight {:.2}",
+                    copy["copy"], copy["accepted"], copy["mean_shift_x"].as_f64().unwrap_or_default(),
+                    copy["mean_shift_y"].as_f64().unwrap_or_default(), copy["mean_weight"].as_f64().unwrap_or_default()));
+            }
+            return Some((lines, "Fusion"));
+        }
         if kind == "photo_slideshow" {
             let mut lines = vec![format!("{} {}   ·   {:.2} seconds   ·   {} × {}   ·   {}",
                 resp["images"], if resp["images"] == 1 { "photo" } else { "photos" },
@@ -11799,12 +11814,16 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    fusion: Option<std::sync::Arc<crate::multi_copy_video_fusion::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.fusion {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11903,6 +11922,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            fusion: None,
             quality: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
@@ -11912,6 +11932,9 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "multi_copy_video_fusion" && self.action == "analyze" {
+            fields.retain(|field| *field != "output:path");
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13175,6 +13198,7 @@ impl OperationPanel {
                 | "recording_pause"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "multi_copy_video_fusion"
                 | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
@@ -14643,6 +14667,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-fusion" {
+            if let Some(progress) = &self.operation.fusion {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15147,7 +15177,12 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "multi_copy_video_fusion" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                self.operation.action = "fuse";
+                crate::engine_cli::operation_input(value, "{}", true)?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -16631,7 +16666,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "multi_copy_video_fusion") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -16654,6 +16689,8 @@ impl App {
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
                     self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "multi_copy_video_fusion" && movie {
+                    path.push("Restored.mov");
                 } else if self.operation.kind == "video_stabilizer" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
@@ -16742,6 +16779,12 @@ impl App {
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::gui_target_quality(&payload, &progress));
+                });
+            } else if name == "multi_copy_video_fusion" {
+                let progress = std::sync::Arc::new(crate::multi_copy_video_fusion::Progress::default());
+                self.operation.fusion = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_video_fusion(&payload, &progress));
                 });
             } else if name == "photo_slideshow" {
                 let progress = std::sync::Arc::new(crate::photo_slideshow::Progress::default());
@@ -17010,6 +17053,13 @@ impl App {
                 "view_fov" => "90 degrees".into(),
                 _ => "Click to enter".into(),
             }
+        } else if self.operation.kind == "multi_copy_video_fusion" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "output" => "New MP4 or MOV path".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                _ => format!("Default   {default}"),
+            }
         } else if self.operation.kind == "video_stabilizer" {
             let default = &self.operation.remap_defaults[key];
             match key {
@@ -17083,7 +17133,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "multi_copy_video_fusion")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17402,6 +17452,9 @@ impl App {
             self.operation.paint_frame = None;
             self.operation.paint_view = false;
         }
+        if let Some(progress) = &self.operation.fusion {
+            self.operation.result = progress.status();
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -17439,6 +17492,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.fusion = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
@@ -17990,6 +18044,11 @@ impl App {
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
                 let label = match (self.operation.kind, *name) {
+                    ("multi_copy_video_fusion", "path") => "Video file".into(),
+                    ("multi_copy_video_fusion", "offset_frames") => "Frame offset (default 0)".into(),
+                    ("multi_copy_video_fusion", "shift_x") => "Horizontal shift (px)".into(),
+                    ("multi_copy_video_fusion", "shift_y") => "Vertical shift (px)".into(),
+                    ("multi_copy_video_fusion", "weight") => "Weight (default 1)".into(),
                     ("photo_slideshow", "path") => "Photo".into(),
                     ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
                     ("time_remap", "bezier_first") => "Bezier first speed".into(),
@@ -18184,6 +18243,7 @@ impl App {
             ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
             ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
             ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
+            ("multi_copy_video_fusion", _) => "Add two or more copies. The reference sets picture size, timing and sound. Analyze checks alignment without saving.",
             ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
             ("sdi_input", "probe") | ("sdi_input", "status") => "Inspect broadcast SDI hardware endpoints, active format, key/fill matte mode, embedded audio channels, and SMPTE timecode.",
             ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
@@ -18444,6 +18504,8 @@ impl App {
                 ("animated_gif", "probe") => "Probe",
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
+                ("multi_copy_video_fusion", "fuse") => "Fuse",
+                ("multi_copy_video_fusion", "analyze") => "Analyze",
                 ("render_delay", "list") => "List sources",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
@@ -18629,6 +18691,8 @@ impl App {
                         _ => key,
                     }
                     .to_owned()
+                } else if self.operation.kind == "multi_copy_video_fusion" {
+                    "Video copies in order".into()
                 } else if self.operation.kind == "photo_slideshow" {
                     "Photos in order".into()
                 } else if self.operation.kind == "clip_color_match" {
@@ -18835,6 +18899,8 @@ impl App {
                         ("photo_slideshow", "motion") => "Motion".into(),
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
+                        ("multi_copy_video_fusion", "mode") => "Fusion method".into(),
+                        ("multi_copy_video_fusion", "precision") => "Alignment precision".into(),
                         ("video_stabilizer", "border") => "Border".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
@@ -18962,6 +19028,11 @@ impl App {
                             "smooth" => "Smooth", "bezier" => "Bezier", "hold" => "Hold", "linear" => "Linear",
                             other => other,
                         }
+                    } else if self.operation.kind == "multi_copy_video_fusion" {
+                        match *choice {
+                            "weighted" => "Blend", "median" => "Median", "best" => "Best",
+                            "repair" => "Repair", "pixel" => "Pixel", "subpixel" => "Subpixel", other => other,
+                        }
                     } else if self.operation.kind == "video_stabilizer" {
                         match *choice {
                             "crop" => "Crop",
@@ -19080,7 +19151,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "multi_copy_video_fusion")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19207,6 +19278,25 @@ impl App {
                         "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
                         _ => key.replace('_', " "),
                     }
+                } else if self.operation.kind == "multi_copy_video_fusion" {
+                    match key {
+                        "reference" => "Reference copy (starts at 1)",
+                        "output" => "Restored movie",
+                        "strength" => "Blend strength (0 to 1)",
+                        "quality_power" => "Quality exponent",
+                        "temporal_radius" => "Time search (frames)",
+                        "spatial_radius" => "Shift search (px)",
+                        "local_radius" => "Local search (px)",
+                        "tile_size" => "Tile width (px)",
+                        "sample_step" => "Match spacing (px)",
+                        "grid_size" => "Time grid (cells per side)",
+                        "drift_penalty" => "Drift penalty (0 to 1)",
+                        "damage_threshold" => "Damage threshold (0 to 1)",
+                        "clip_margin" => "Clip margin (below 0.5)",
+                        "max_error" => "Max alignment error (0 to 1)",
+                        "workers" => "Workers (0 for automatic)",
+                        other => other,
+                    }.to_owned()
                 } else if self.operation.kind == "video_stabilizer" {
                     let label = match key {
                         "source" => "Source",
@@ -19445,6 +19535,8 @@ impl App {
                     "stop" => "Stop recording",
                     _ => "Refresh status",
                 }
+            } else if self.operation.kind == "multi_copy_video_fusion" {
+                if self.operation.action == "fuse" { "Save movie" } else { "Analyze copies" }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
@@ -19466,6 +19558,8 @@ impl App {
         );
         if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
+        } else if self.operation.fusion.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-fusion", "Cancel", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
         } else if self.operation.watch_folder_stop.is_some() {
@@ -36673,6 +36767,81 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn multi_copy_video_fusion_gui_controls_cancel_failure_and_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("fusion-panel");
+        let a = data.path.join("First.m2v");
+        let b = data.path.join("Second.m2v");
+        let movie = data.path.join("Restored.mov");
+        let film = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 48, aspect: VideoAspect::Ratio4x3, frame_count: 5,
+            telecined: false, letterboxed: false, luma_level: 145,
+        });
+        fs::write(&a, &film).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_FUSION_TEST_SNAPSHOTS") {
+                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            }
+        };
+        app.action(r#"cfg:set:multi_copy_video_fusion:{"mode":"best","workers":2,"grid_size":12}"#).unwrap();
+        assert!(app.action(r#"cfg:set:multi_copy_video_fusion:{"output":"x.mov"}"#).is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "multi_copy_video_fusion").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:multi_copy_video_fusion"));
+        app.action("op:kind:multi_copy_video_fusion").unwrap();
+        app.draw(&mut canvas);
+        for button in ["op:list:copies", "op:pick:output", "op:field:reference",
+                       "op:choice:mode:weighted", "op:action:analyze", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == button), "{button}");
+        }
+        app.action("op:list:copies").unwrap();
+        for path in [&a, &b] {
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "copies.png");
+        app.action("op:row-close").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:choice:mode:median").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "alignment.png");
+        for button in ["op:choice:precision:pixel", "op:field:local_radius", "op:field:max_error",
+                       "op:field:tile_size", "op:field:damage_threshold", "op:field:drift_penalty"] {
+            assert!(app.hits.iter().any(|h| h.action == button), "{button}");
+        }
+        app.action("op:choice:precision:pixel").unwrap();
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Second.m2v"), "{}", app.operation.result);
+        assert!(!movie.exists());
+        fs::write(&b, &film).unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-fusion").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(!movie.exists());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["mode"], "median");
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["frames"], 5);
+        assert_eq!(crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0].sizes.len(), 5);
+        snapshot(&mut canvas, "movie.png");
+        app.action("op:action:analyze").unwrap();
+        assert!(!app.operation.payload().unwrap().contains("output"));
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["action"], "analyze");
     }
 
     #[test]

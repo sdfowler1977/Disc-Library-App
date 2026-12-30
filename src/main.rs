@@ -84,6 +84,7 @@ mod scene_cut;
 mod scene_qc;
 mod smart_crop;
 mod rolling_shutter;
+mod multi_copy_video_fusion;
 mod spherical_video;
 mod series;
 mod subtitles_chapters;

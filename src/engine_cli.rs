@@ -7216,6 +7216,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE studio_hotkey JSON    Dispatch a configured key stroke\n\
          --studio CONNECTION_FILE stream_start [JSON] | stream_stop    Control streaming independently\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --multi-copy-video-fusion [fuse|analyze] JSON    Align and combine copies on a reference timeline\n\
          --watch-state ACTION JSON                    Local anonymous Continue Watching and resume state\n\
          --studio CONNECTION_FILE watch_state JSON     Continue Watching and playback resume\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
@@ -7469,6 +7470,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "multi_copy_video_fusion"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -8188,6 +8190,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "multi_copy_video_fusion" {
+        crate::multi_copy_video_fusion::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8501,6 +8506,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "multi_copy_video_fusion" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::multi_copy_video_fusion::operation(&x, cancel, None)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8539,6 +8549,12 @@ pub fn gui_watch_folder_auto_convert(
 
 pub fn gui_photo_slideshow(input: &str, progress: &crate::photo_slideshow::Progress) -> R<Value> {
     execute_operation("photo_slideshow", input, true, Some(progress))
+}
+
+pub fn gui_video_fusion(input: &str, progress: &crate::multi_copy_video_fusion::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let x = operation_input("multi_copy_video_fusion", input, true)?;
+    crate::multi_copy_video_fusion::operation(&x, &progress.cancel, Some(progress))
 }
 
 pub fn gui_disc_mastering(
@@ -9068,6 +9084,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "multi_copy_video_fusion"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10536,6 +10553,11 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "multi_copy_video_fusion" => {
+            sync_memory_budget_settings()?;
+            let stop = crate::net::operation_token().unwrap_or_default();
+            crate::multi_copy_video_fusion::operation(&x, &stop, None)
         }
         "rolling_shutter" => {
             sync_memory_budget_settings()?;

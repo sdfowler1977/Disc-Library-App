@@ -7131,6 +7131,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "multi_copy_video_fusion",
+        "Multi-copy video fusion (fuse or analyze). Supply copies in order and choose a reference starting at 1. Each copy accepts a path, offset_frames, shift_x, shift_y and weight. Output uses the reference clock and audio. Zero workers uses all available cores.",
+        r#"{"reference":1,"mode":"weighted","temporal_radius":12,"spatial_radius":8,"local_radius":2,"tile_size":48,"sample_step":4,"grid_size":16,"drift_penalty":0.025,"precision":"subpixel","damage_threshold":0.20,"clip_margin":0.025,"max_error":0.10,"quality_power":2,"strength":1,"workers":0}"#,
+    ),
+    (
         "rolling_shutter",
         "Rolling-shutter correction for video: measures the per-row shear and the inter-frame motion of the real pictures and de-skews, de-wobbles and removes partial-exposure distortion (analyze, correct or preview; source, output, report, correction_strength, wobble_strength, scan_direction, readout_ms, exposure_ms, smoothing_window, search_radius, shear_sample_rows, analysis_height, refinements, border, workers, bitrate_kbps, audio_bitrate_kbps, frame, timestamp_ms)",
         r#"{"correction_strength":1,"wobble_strength":0.5,"scan_direction":"auto","readout_ms":0,"exposure_ms":0,"smoothing_window":0,"search_radius":0,"shear_sample_rows":24,"analysis_height":0,"refinements":4,"border":"reflect","workers":0,"bitrate_kbps":8000,"audio_bitrate_kbps":256}"#,

@@ -4,8 +4,35 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:495c73a6c8c212e68ec3de9bf07ab2a848855f2891e0d395c140b4b376a67144",
   "controls": {
+    "multi_copy_video_fusion": {
+      "label": "Multi-copy video fusion",
+      "actions": [
+        "fuse",
+        "analyze"
+      ],
+      "fields": [
+        "copies:list:path.path|offset_frames.int|shift_x.float|shift_y.float|weight.float",
+        "reference:uint",
+        "output:path",
+        "mode:choice:weighted|median|best|repair",
+        "strength:float",
+        "quality_power:float",
+        "temporal_radius:uint",
+        "spatial_radius:uint",
+        "workers:uint",
+        "precision:choice:pixel|subpixel",
+        "local_radius:uint",
+        "tile_size:uint",
+        "sample_step:uint",
+        "grid_size:uint",
+        "drift_penalty:float",
+        "damage_threshold:float",
+        "clip_margin:float",
+        "max_error:float"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [

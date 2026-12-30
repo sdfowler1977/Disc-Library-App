@@ -405,6 +405,24 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "multi_copy_video_fusion" => {
+            let path = json!({"type":"string","minLength":1});
+            props["copies"] = json!({"type":"array","minItems":2,"items":{"oneOf":[path,
+                {"type":"object","required":["path"],"additionalProperties":false,
+                 "properties":{"path":path,"offset_frames":{"type":"integer"},
+                     "shift_x":{"type":"number"},"shift_y":{"type":"number"},
+                     "weight":{"type":"number","exclusiveMinimum":0}}}
+            ]}});
+            for key in ["reference","tile_size","sample_step","grid_size"] {
+                props[key]["minimum"] = json!(1);
+            }
+            for key in ["strength","drift_penalty","max_error"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            props["quality_power"]["minimum"] = json!(0);
+            props["damage_threshold"] = json!({"type":"number","exclusiveMinimum":0,"maximum":1});
+            props["clip_margin"] = json!({"type":"number","minimum":0,"exclusiveMaximum":0.5});
+        }
         "rolling_shutter" => {
             props["audio_bitrate_kbps"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["shear_sample_rows"] = json!({"type":"integer","minimum":2,"maximum":u32::MAX});
@@ -498,7 +516,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
-    if name == "watch_state" {
+    if name == "multi_copy_video_fusion" {
+        schema["additionalProperties"] = json!(false);
+    } else if name == "watch_state" {
         schema["required"] = json!(["action"]);
         schema["additionalProperties"] = json!(false);
     } else if name == "motion_graphics" {
