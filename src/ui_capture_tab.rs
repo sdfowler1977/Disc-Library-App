@@ -1677,7 +1677,7 @@ impl App {
         self.toggle(
             c,
             x1 + 12,
-            b1 + 2,
+            b1,
             iw1,
             "capautorec",
             "Record while streaming",
@@ -1697,15 +1697,15 @@ impl App {
         self.toggle(
             c,
             x1 + 12,
-            b1 + 58,
+            b1 + 60,
             iw1,
             "eject",
             if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
             self.edit.eject,
         );
         let half1 = (iw1 - 6) / 2;
-        self.btn(c, x1 + 12, b1 + 88, half1, 26, "cap_src_mgr_open", "Sources & Overlays", 0);
-        self.btn(c, x1 + 12 + half1 + 6, b1 + 88, iw1 - half1 - 6, 26, "cap_radio_open", "Radio & Podcasts", 0);
+        self.btn(c, x1 + 12, b1 + 91, half1, 26, "cap_src_mgr_open", "Sources & Overlays", 0);
+        self.btn(c, x1 + 12 + half1 + 6, b1 + 91, iw1 - half1 - 6, 26, "cap_radio_open", "Radio & Podcasts", 0);
 
         let pb_label = self
             .pb_list
