@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:98720cbf85b80faf3f693c196e6f24d1ce13118e5434000a61dd0f94fb3703d7",
+  "content_digest": "sha256:212c6f0dc83a78ad4500d8eeb68e38ca99bb7303d1f61392316a9edf1dc18f65",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -968,14 +968,29 @@
         "report",
         "save",
         "recover",
-        "status"
+        "status",
+        "collections",
+        "create_collection",
+        "rename_collection",
+        "order_collections",
+        "order_items",
+        "delete_collection",
+        "assign_items",
+        "remove_items",
+        "auto_group_franchises"
       ],
       "fields": [
         "root:path",
         "source:path",
         "destination:path",
         "file_name:text",
-        "directory:path"
+        "directory:path",
+        "name:text",
+        "collection:text",
+        "new_name:text",
+        "names:list:name.text",
+        "items:list:path.path",
+        "digest:bool"
       ]
     },
     "per_app_audio": {
