@@ -16,6 +16,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::speaker_diarization;
 pub use disc_library::spoken_language;
 
 #[path = "../src/settings_registry.rs"]
@@ -2761,6 +2762,39 @@ fn watch_state_preferences_round_trip_and_invalid_threshold_is_scoped() {
     assert_eq!(restored.get_float("watch_state.threshold_percent").unwrap(), 81.25);
     assert!(!restored.get_bool("watch_state.auto_resume").unwrap());
     assert_eq!(restored.get_int("watch_state.checkpoint_ms").unwrap(), 0);
+}
+
+#[test]
+fn speaker_diarization_controls_share_engine_defaults_and_preserve_user_choices() {
+    let mut registry = SettingsRegistry::new();
+    let defaults = speaker_diarization::Config::default();
+    assert_eq!(
+        registry.get_int("speaker_diarization.window_ms").unwrap(),
+        defaults.window_ms as i64
+    );
+    for (key, value) in [
+        ("speakers", SettingValue::Text("2,4".into())),
+        ("workers", SettingValue::Int(1025)),
+        ("gap_ms", SettingValue::Int(0)),
+        ("sensitivity", SettingValue::Float(1.0)),
+        ("threshold_db", SettingValue::Float(-75.0)),
+    ] {
+        registry.set_user(&format!("speaker_diarization.{key}"), value).unwrap();
+    }
+    for (key, invalid) in [
+        ("speakers", SettingValue::Text("1,0".into())),
+        ("workers", SettingValue::Int(-1)),
+        ("min_speech_ms", SettingValue::Int(0)),
+        ("sensitivity", SettingValue::Float(1.1)),
+        ("threshold_db", SettingValue::Float(0.1)),
+        ("cluster_threshold", SettingValue::Float(0.0)),
+    ] {
+        assert!(registry.set_user(&format!("speaker_diarization.{key}"), invalid).is_err(), "{key}");
+    }
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get_int("speaker_diarization.workers").unwrap(), 1025);
+    assert_eq!(loaded.get_text("speaker_diarization.speakers").unwrap(), "2,4");
+    assert!(loaded.audit().is_empty());
 }
 
 #[test]

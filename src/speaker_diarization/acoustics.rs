@@ -1,5 +1,6 @@
 //! Voice measurements used only for analysis. Export always uses source samples.
 use super::{check, Config, Stop};
+use crate::memory_budget::BudgetLease;
 use crate::spoken_language::dsp;
 use std::f64::consts::PI;
 
@@ -70,6 +71,12 @@ impl FilterBank {
         let center = start + HOP / 2;
         let offset = (SIZE / 2).saturating_sub(center);
         let samples = &signal[center.saturating_sub(SIZE / 2)..signal.len().min(center + SIZE / 2)];
+        if samples.is_empty() {
+            return Frame {
+                level: f64::NEG_INFINITY,
+                ..Frame::default()
+            };
+        }
         let mean = samples.iter().sum::<f64>() / samples.len() as f64;
         for (i, &sample) in samples.iter().enumerate() {
             let x = sample - mean;
@@ -138,11 +145,28 @@ pub(super) fn frames(
     rate: u32,
     config: &Config,
     stop: Stop<'_>,
-) -> Result<(Vec<Frame>, usize), String> {
+) -> Result<(Vec<Frame>, usize, BudgetLease), String> {
     let n = samples.len() / channels;
     let total = (n as u128 * 1000).div_ceil(rate as u128 * HOP_MS as u128);
     let total = usize::try_from(total).map_err(|_| "Speech timeline overflow")?;
     let workers = config.worker_slots().min(total);
+    // Keep the frame reservation alive through activity detection. Include
+    // simultaneous levels, pitch quantile scratch and possible speech spans.
+    let per_frame = size_of::<Frame>() + 4 * size_of::<f64>() + size_of::<std::ops::Range<usize>>();
+    let features = BudgetLease::reserve(
+        "speaker_features",
+        (total as u64).saturating_mul(per_frame as u64),
+        false,
+    )?;
+    let block = n.min((rate as usize).saturating_mul(3));
+    let scratch = block.saturating_add(2 * (dsp::ANALYSIS_RATE as usize + SIZE));
+    let _buffers = BudgetLease::reserve(
+        "speaker_buffers",
+        (workers as u64)
+            .saturating_mul(scratch as u64)
+            .saturating_mul(size_of::<f64>() as u64),
+        false,
+    )?;
     let bank = FilterBank::new();
     let mut out = Vec::new();
     out.try_reserve_exact(total)
@@ -166,6 +190,8 @@ pub(super) fn frames(
                         // Whole-second origins map exactly to both clocks, independent
                         // of worker partitioning. Include adjacent audio for both filters.
                         let mut mono = Vec::new();
+                        mono.try_reserve_exact(block)
+                            .map_err(|_| "Insufficient space for speech resampling")?;
                         let mut signal = Vec::new();
                         let mut signal_start = 0;
                         for (offset, output) in chunk.iter_mut().enumerate() {
@@ -228,5 +254,5 @@ pub(super) fn frames(
         }
         Ok::<_, String>(())
     })?;
-    Ok((out, workers))
+    Ok((out, workers, features))
 }

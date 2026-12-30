@@ -1,4 +1,5 @@
 use super::{acoustics::COEFFS, check, dsp, is_voiced, Config, Frame, Range, Stop, Turn, HOP_MS};
+use crate::memory_budget::BudgetLease;
 
 // Pitch quartiles in semitones, plus the mean and spread of the cepstrum.
 // Scale coordinates in comparable units of within-speaker variability.
@@ -48,23 +49,30 @@ fn observations(
     floor: f64,
     config: &Config,
     stop: Stop<'_>,
-) -> Result<Vec<Observation>, String> {
+) -> Result<(Vec<Observation>, BudgetLease), String> {
     let window = config.window_ms.div_ceil(HOP_MS);
     let step = window.div_ceil(4);
+    let cells = |len: usize| if len <= window { 1 } else { len.div_ceil(step) };
+    let count: usize = spans.iter().map(|s| cells(s.len())).sum();
+    let per_window = size_of::<Observation>() + size_of::<Turn>() + 6 * size_of::<usize>();
+    let lease = BudgetLease::reserve(
+        "speaker_windows",
+        (count as u64).saturating_mul(per_window as u64),
+        false,
+    )?;
     let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| "Insufficient space for speech windows")?;
     for span in spans {
         check(stop)?;
         let Some(whole) = profile(&frames[span.clone()], floor, config) else {
             continue;
         };
-        let count = if span.len() <= window {
-            1
-        } else {
-            span.len().div_ceil(step)
-        };
+        let count = cells(span.len());
         let boundary =
             |i: usize| span.start + (i as u128 * span.len() as u128 / count as u128) as usize;
         for i in 0..count {
+            check(stop)?;
             let cell = boundary(i)..boundary(i + 1);
             let center = cell.start + cell.len() / 2;
             let left = center.saturating_sub(window / 2).max(span.start);
@@ -81,7 +89,7 @@ fn observations(
             });
         }
     }
-    Ok(out)
+    Ok((out, lease))
 }
 
 fn distance(x: &Profile, y: &Profile) -> f64 {
@@ -171,6 +179,9 @@ fn path(
     }
     let mut k = best(&costs);
     let cost = costs[k];
+    if !cost.is_finite() {
+        return Err("Speaker transition cost exceeds the numeric range".into());
+    }
     let mut labels = vec![0; obs.len()];
     for i in (0..obs.len()).rev() {
         labels[i] = k;
@@ -186,11 +197,20 @@ pub(super) fn turns(
     config: &Config,
     stop: Stop<'_>,
 ) -> Result<Vec<Turn>, String> {
-    let obs = observations(frames, spans, floor, config, stop)?;
+    let (obs, _windows) = observations(frames, spans, floor, config, stop)?;
     let seeds = seeds(&obs, config, stop)?;
     if seeds.is_empty() {
         return Ok(Vec::new());
     }
+    let per_voice = obs
+        .len()
+        .saturating_mul(size_of::<usize>())
+        .saturating_add(2 * size_of::<Profile>() + 3 * size_of::<f64>());
+    let _timeline = BudgetLease::reserve(
+        "speaker_timeline",
+        (seeds.len() as u64).saturating_mul(per_voice as u64),
+        false,
+    )?;
     let mut centers: Vec<_> = seeds.iter().map(|&i| obs[i].profile).collect();
     let mut anchors = vec![None; obs.len()];
     if config.speaker_count != 0 {

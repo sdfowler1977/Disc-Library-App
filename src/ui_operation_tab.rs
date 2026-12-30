@@ -10417,10 +10417,14 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
 }
 fn speaker_lines(report: &OperationValue) -> Vec<String> {
     let list = |key: &str| report[key].as_array().map_or(&[][..], Vec::as_slice);
+    let count = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
     let mut lines = vec![format!(
-        "{} speakers detected  ·  {} selected turns  ·  {} Hz  ·  {} channels  ·  {} workers",
-        report["speaker_count"], list("segments").len(), report["sample_rate"],
-        report["channels"], report["workers_used"]
+        "{} detected  ·  {}  ·  {} Hz  ·  {}  ·  {}",
+        count(report["speaker_count"].as_u64().unwrap_or_default(), "speaker"),
+        count(list("segments").len() as u64, "selected turn"),
+        report["sample_rate"],
+        count(report["channels"].as_u64().unwrap_or_default(), "channel"),
+        count(report["workers_used"].as_u64().unwrap_or_default(), "worker")
     )];
     for key in ["output", "report"] {
         if let Some(path) = report[key].as_str() {
@@ -16805,7 +16809,7 @@ impl App {
                     let extension = if field == "report" { "json" }
                         else if self.operation.field("subtitles").to_ascii_lowercase().ends_with(".vtt") { "vtt" }
                         else { "srt" };
-                    let stem = Path::new(&self.operation.source).file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+                    let stem = std::path::Path::new(&self.operation.source).file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
                     path.push(format!("{stem}-speakers.{extension}"));
                 } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
@@ -18849,7 +18853,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "speaker_diarization" && key == "overwrite" {
+                    c.txt(fx, fy, col, "Existing outputs", 14, true, SOFT);
+                    if enabled { "Replace".into() } else { "Keep".into() }
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18938,7 +18945,7 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_reverb" | "speaker_diarization", "resource_mode") => "Resource mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -19053,6 +19060,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || (self.operation.kind == "speaker_diarization" && key == "resource_mode")
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19126,7 +19134,17 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "speaker_diarization" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "standard" if col < 410 => "Std",
+                            "standard" => "Standard",
+                            "performance" if col < 540 => "Perf",
+                            "performance" => "Performance",
+                            "yolo" => "YOLO",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -21448,7 +21466,12 @@ mod operation_tests {
             assert!(visible.contains(&action), "Missing {action}");
             if spec.ends_with(":path") { assert!(visible.contains(&format!("op:pick:{key}"))); }
         }
-        app.action("op:choice:resource_mode:yolo").unwrap();
+        for mode in ["auto", "standard", "performance", "yolo"] {
+            let action = format!("op:choice:resource_mode:{mode}");
+            assert!(visible.contains(&action), "Missing {action}");
+            app.action(&action).unwrap();
+            assert_eq!(app.operation.display_choice("resource_mode"), mode);
+        }
         app.action("op:field:workers").unwrap();
         app.input("2");
         app.action("op:fields:0").unwrap();

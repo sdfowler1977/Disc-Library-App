@@ -5,9 +5,10 @@ use disc_library::{
     audio_track_splitter::stream::read_wav,
     captions_engine::{parse_srt, parse_vtt},
     media_pipeline::{
-        compute::{ComputeTopology, MemoryPolicy},
+        compute::ComputeTopology,
         h264::{BaselineH264Decoder, RealH264Encoder},
         mkv::{extract_mkv_video, write_mkv, MkvAudioTrack, MkvPacket, MkvVideoTrack},
+        types::MemoryPolicy,
     },
 };
 use serde_json::{json, Value};
@@ -298,6 +299,55 @@ fn playable_movie_keeps_its_physical_track_order_delay_and_picture() {
 }
 
 #[test]
+fn movie_edit_trims_preroll_on_the_source_sample_clock() {
+    use disc_library::media_pipeline::mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer};
+    let dir = Scratch::new("edits");
+    let video = extract_mkv_video(&movie(&dir)).unwrap().unwrap();
+    let path = dir.0.join("interview.mov");
+    let mut writer = Mp4Writer::create(&path, 64, 48, 4, &Default::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_config(video.codec_private);
+    let track = writer.add_audio(AudioTrackSpec::pcm("Voice", *b"eng", RATE as u32, 1, 16));
+    let trim = RATE / 4;
+    writer.set_audio_media_start(track, trim as u64).unwrap();
+    for packet in video.packets {
+        writer
+            .write_video_sample(&packet.data, packet.keyframe)
+            .unwrap();
+    }
+    let pcm: Vec<i16> = speech()[..4 * RATE + 2 * trim]
+        .iter()
+        .map(|&x| (x * 28000.) as i16)
+        .collect();
+    for chunk in pcm.chunks(1024) {
+        let bytes: Vec<u8> = chunk.iter().flat_map(|x| x.to_le_bytes()).collect();
+        writer
+            .write_audio_sample_with_duration(track, &bytes, chunk.len() as u32)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let before = fs::read(&path).unwrap();
+    let stems = dir.0.join("tracks");
+    let response = dir.analyze(json!({"source":path,"speaker_count":1,"tracks_dir":stems}));
+    assert_eq!(response["video"], true);
+    assert_eq!(response["trim_frames"], trim);
+    assert_eq!(response["frames"], pcm.len() - trim);
+    let audio = read_wav(&fs::read(stems.join("speaker-1.wav")).unwrap()).unwrap();
+    assert_eq!(audio.samples.len(), pcm.len() - trim);
+    let mut expected = vec![0.0; pcm.len() - trim];
+    for turn in response["segments"].as_array().unwrap() {
+        let range = turn["start_frame"].as_u64().unwrap() as usize
+            ..turn["end_frame"].as_u64().unwrap() as usize;
+        for i in range {
+            expected[i] = f32::from(pcm[i + trim]) / 32768.0;
+        }
+    }
+    assert!(expected.iter().any(|x| x.abs() > 0.1));
+    assert!(audio.samples.iter().zip(expected).all(|(&x, y)| x == y));
+    assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
 fn saved_defaults_explicit_workers_and_scoped_invalid_requests() {
     let dir = Scratch::new("settings");
     let source = wave(&dir, 4);
@@ -343,6 +393,34 @@ fn saved_defaults_explicit_workers_and_scoped_invalid_requests() {
     assert_eq!(explicit["workers_used"], above_host.min(400));
     assert_eq!(explicit["settings"]["gap_ms"], 120);
     assert_eq!(explicit["settings"]["sensitivity"], 0.3);
+}
+
+#[test]
+fn malformed_wave_clocks_and_partial_or_ambiguous_frames_are_local_errors() {
+    let dir = Scratch::new("malformed");
+    let source = wave(&dir, 4);
+    let original = fs::read(&source).unwrap();
+    let report = dir.0.join("old.json");
+    fs::write(&report, "previous").unwrap();
+    let analyze = json!({"source":source,"report":report,"overwrite":true}).to_string();
+    for (offset, bytes) in [
+        (24, 0u32.to_le_bytes().to_vec()),
+        (32, 8u16.to_le_bytes().to_vec()),
+        (40, ((4 * RATE * 16 - 1) as u32).to_le_bytes().to_vec()),
+        (original.len() - 12, b"data".to_vec()),
+    ] {
+        let mut invalid = original.clone();
+        invalid[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        fs::write(&source, invalid).unwrap();
+        let error = dir.error(&["--speaker-diarization", &analyze]);
+        assert!(error.contains("wave"), "{error}");
+        assert_eq!(fs::read_to_string(&report).unwrap(), "previous");
+    }
+    fs::write(&source, original).unwrap();
+    assert_eq!(
+        dir.run(&["--speaker-diarization", &analyze])["speaker_count"],
+        1
+    );
 }
 
 #[test]

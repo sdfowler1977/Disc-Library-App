@@ -194,7 +194,8 @@ pub fn analyze(
     {
         return Err("Expected complete, finite audio frames and a nonzero sample rate".into());
     }
-    let (frames, workers_used) = acoustics::frames(samples, channels, sample_rate, config, cancel)?;
+    let (frames, workers_used, _features) =
+        acoustics::frames(samples, channels, sample_rate, config, cancel)?;
     check(cancel)?;
     let (activity_db, spans) = activity(&frames, config);
     let mut turns = clustering::turns(&frames, &spans, activity_db, config, cancel)?;
@@ -266,6 +267,57 @@ mod tests {
         let again = analyze(&dialogue, 1, 16000, &forced, &|| false).unwrap();
         assert_eq!(again.workers_used, 1);
         assert_eq!(result.turns, again.turns);
+    }
+
+    #[test]
+    fn continuous_dialogue_can_change_speakers_without_silence_boundaries() {
+        let a = recording("english_speech");
+        let b = recording("english_speech_alt");
+        let mut samples = Vec::new();
+        for start in [1, 7] {
+            for clip in [&a, &b] {
+                samples.extend_from_slice(&clip[start * 16000..(start + 4) * 16000]);
+            }
+        }
+        let config = Config {
+            gap_ms: 16_000,
+            ..Config::default()
+        };
+        let result = analyze(&samples, 1, 16000, &config, &|| false).unwrap();
+        assert!(result
+            .turns
+            .windows(2)
+            .all(|pair| pair[0].end == pair[1].start));
+        assert_eq!(
+            result
+                .turns
+                .iter()
+                .map(|turn| turn.speaker)
+                .collect::<Vec<_>>(),
+            [1, 2, 1, 2]
+        );
+        for (i, turn) in result.turns.iter().enumerate() {
+            let middle = (i * 4 + 2) * 16000;
+            assert!((turn.start..turn.end).contains(&middle));
+        }
+    }
+
+    #[test]
+    fn local_memory_budget_and_subsample_tail() {
+        use crate::memory_budget::{enter_local_config, BudgetConfig, Ceiling, ResourceMode};
+        let mut budget = BudgetConfig::new(ResourceMode::Standard);
+        budget.ceiling = Ceiling::Bytes(1);
+        let small = enter_local_config(budget);
+        let config = Config {
+            workers: 1,
+            ..Config::default()
+        };
+        assert!(analyze(&[0.; 16000], 1, 16000, &config, &|| false).is_err());
+        drop(small);
+        let _unbounded = enter_local_config(BudgetConfig::new(ResourceMode::Yolo));
+        let tail = analyze(&[0.1], 1, 192000, &config, &|| false).unwrap();
+        assert!(tail.turns.is_empty());
+        assert!(tail.activity_db.is_finite());
     }
 
     #[test]

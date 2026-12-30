@@ -1908,11 +1908,15 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
-    decode_wave_payload(bytes).map(|(track, _)| track)
+    decode_wave_parts(bytes, false).map(|(track, _)| track)
 }
 
 /// Return the exact interleaved bytes as well, for lossless sample masking.
 pub(crate) fn decode_wave_payload(bytes: &[u8]) -> R<(Soundtrack, std::ops::Range<usize>)> {
+    decode_wave_parts(bytes, true)
+}
+
+fn decode_wave_parts(bytes: &[u8], exact_payload: bool) -> R<(Soundtrack, std::ops::Range<usize>)> {
     let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
@@ -1946,7 +1950,19 @@ pub(crate) fn decode_wave_payload(bytes: &[u8]) -> R<(Soundtrack, std::ops::Rang
                     body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
                 ]));
             }
-            b"fmt " => format = Some(parse_format(body)?),
+            b"fmt " if exact_payload && format.is_some() => return Err("Ambiguous wave format".into()),
+            b"data" if exact_payload && sound.is_some() => return Err("Multiple wave data chunks cannot be masked as one track".into()),
+            b"fmt " => {
+                let parsed = parse_format(body)?;
+                if exact_payload {
+                    let (_, channels, rate, bits, _) = parsed;
+                    let stride = usize::from(u16::from_le_bytes([body[12], body[13]]));
+                    if rate == 0 || stride == 0 || stride != channels * usize::from(bits / 8) {
+                        return Err("Invalid wave clock or block alignment".into());
+                    }
+                }
+                format = Some(parsed);
+            }
             b"data" => sound = Some(start..end),
             _ => {}
         }
@@ -1957,6 +1973,9 @@ pub(crate) fn decode_wave_payload(bytes: &[u8]) -> R<(Soundtrack, std::ops::Rang
     }
     let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let payload = sound.ok_or("The wave file carries no sound")?;
+    if exact_payload && payload.len() % (channels * usize::from(bits / 8)) != 0 {
+        return Err("Incomplete interleaved wave frame".into());
+    }
     let mut track = decode_samples(&bytes[payload.clone()], channels, rate, bits, code)?;
     track.channel_mask = mask;
     Ok((track, payload))
