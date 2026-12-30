@@ -9481,6 +9481,106 @@ fn format_render_delay_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_source_scroll_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let capture_running = response["capture_running"].as_bool().unwrap_or(false);
+    let default = &response["default"];
+    let speed_x = default["speed_x"].as_f64().unwrap_or(0.0);
+    let speed_y = default["speed_y"].as_f64().unwrap_or(0.0);
+    let edge_mode = default["edge_mode"].as_str().unwrap_or("transparent");
+    let enabled = default["enabled"].as_bool().unwrap_or(false);
+    let paused = default["paused"].as_bool().unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Source scroll  ·  Action: {action}  ·  Default: {} at {speed_x} px/s across, {speed_y} px/s down  ·  Edges: {edge_mode}",
+            if !enabled {
+                "off".to_owned()
+            } else if paused {
+                "paused".to_owned()
+            } else {
+                "on".to_owned()
+            }
+        ),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(scroll) = response.get("scroll") {
+        let speed_x = scroll["speed_x"].as_f64().unwrap_or(0.0);
+        let speed_y = scroll["speed_y"].as_f64().unwrap_or(0.0);
+        let edge_mode = scroll["edge_mode"].as_str().unwrap_or("transparent");
+        let enabled = scroll["enabled"].as_bool().unwrap_or(false);
+        let paused = scroll["paused"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Scroll: {} at {speed_x} px/s across, {speed_y} px/s down  ·  Edges: {edge_mode}",
+                if !enabled {
+                    "off".to_owned()
+                } else if paused {
+                    "paused".to_owned()
+                } else {
+                    "on".to_owned()
+                }
+            ),
+        );
+    }
+    if let Some(applied) = response["applied"].as_bool() {
+        push_wrapped(
+            &mut lines,
+            if applied {
+                "The change reached the running capture".to_owned()
+            } else {
+                "No capture was running to take the change".to_owned()
+            },
+        );
+    }
+    if let Some(removed) = response["removed"].as_bool() {
+        push_wrapped(
+            &mut lines,
+            if removed {
+                "The source's scroll was removed".to_owned()
+            } else {
+                "The source carried no scroll".to_owned()
+            },
+        );
+    }
+    let listed = response["sources"].as_array().map(|a| a.len()).unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Sources with their own scroll: {listed}"),
+    );
+    if let Some(live) = response["capture_sources"].as_array() {
+        if !live.is_empty() {
+            for report in live {
+                let source = report["source"].as_str().unwrap_or("");
+                let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+                let offset_x = report["offset_x"].as_f64().unwrap_or(0.0);
+                let offset_y = report["offset_y"].as_f64().unwrap_or(0.0);
+                let paused = report["paused"].as_bool().unwrap_or(false);
+                let mut summary = format!(
+                    "{source}: moved {offset_x} px across, {offset_y} px down over {elapsed} ms"
+                );
+                if paused {
+                    summary.push_str("  ·  paused");
+                }
+                push_wrapped(&mut lines, summary);
+            }
+        }
+    }
+    push_wrapped(
+        &mut lines,
+        if capture_running {
+            "A capture is running: the scroll reaches it on the next frame".to_owned()
+        } else {
+            "No capture is running: the scroll is saved and applies to the next capture".to_owned()
+        },
+    );
+    lines
+}
+
 fn format_captions_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("report");
@@ -11873,6 +11973,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "source_scroll" {
+            let lines = format_source_scroll_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -11970,6 +12076,7 @@ fn operation_result_lines(
                 | "video_capture_device"
                 | "animated_gif"
                 | "render_delay"
+                | "source_scroll"
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
@@ -13273,6 +13380,17 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 allowed.contains(&key)
             });
+        } else if self.kind == "source_scroll" {
+            // Each action reads its own fields, and the engine refuses a
+            // field the action does not accept. The panel asks the module
+            // for the set, so it shows and sends exactly what the engine
+            // reads.
+            let allowed =
+                disc_library::source_scroll_filter::allowed_fields_for_action(&self.action);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                allowed.contains(&key)
+            });
         } else if self.kind == "streaming_outputs" {
             let allowed = crate::streaming_outputs::allowed_fields(self.action);
             fields.retain(|field| {
@@ -14052,6 +14170,7 @@ impl OperationPanel {
                 | "timecode_slate"
                 | "animated_gif"
                 | "render_delay"
+                | "source_scroll"
                 | "streaming_outputs"
                 | "stream_health"
                 | "conversion_profiles"
@@ -15110,6 +15229,44 @@ impl OperationPanel {
                 );
             }
         }
+        if self.kind == "source_scroll" {
+            // Bounds arrive as text from the panel but the engine reads them
+            // as objects: a JSON object with `min` and `max`, or a `min,max`
+            // pair. An axis left empty drops out, so the scroll keeps the
+            // bound it already carries.
+            for name in ["bounds_x", "bounds_y"] {
+                let raw = match values.remove(name) {
+                    Some(OperationValue::String(raw)) => raw.trim().to_owned(),
+                    _ => continue,
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let (min, max) = if let Ok(OperationValue::Object(map)) =
+                    serde_json::from_str::<OperationValue>(&raw)
+                {
+                    (
+                        map.get("min").and_then(|v| v.as_f64()),
+                        map.get("max").and_then(|v| v.as_f64()),
+                    )
+                } else {
+                    let mut parts = raw.split(',').map(str::trim);
+                    (
+                        parts.next().and_then(|v| v.parse::<f64>().ok()),
+                        parts.next().and_then(|v| v.parse::<f64>().ok()),
+                    )
+                };
+                let (Some(min), Some(max)) = (min, max) else {
+                    return Err(format!(
+                        "{name} needs a min and a max, as a number pair or a JSON object"
+                    ));
+                };
+                let mut bound = serde_json::Map::new();
+                bound.insert("min".into(), OperationValue::from(min));
+                bound.insert("max".into(), OperationValue::from(max));
+                values.insert(name.into(), OperationValue::Object(bound));
+            }
+        }
         if self.kind == "frame_interpolation" {
             crate::frame_interpolation::validate_request(&OperationValue::Object(values.clone()))?;
         }
@@ -16063,6 +16220,8 @@ impl App {
             } else if value == "captions" {
                 "report"
             } else if value == "render_delay" {
+                "set"
+            } else if value == "source_scroll" {
                 "set"
             } else if value == "bmp_sequence" {
                 "export"
@@ -19754,6 +19913,12 @@ impl App {
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
                 ("render_delay", "list") => "List sources",
+                ("source_scroll", "set") => "Scroll",
+                ("source_scroll", "clear") => "Clear scroll",
+                ("source_scroll", "pause") => "Pause",
+                ("source_scroll", "resume") => "Resume",
+                ("source_scroll", "reset") => "Reset",
+                ("source_scroll", "list") => "List sources",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -21583,6 +21748,7 @@ impl App {
                                     | "timecode_slate"
                                     | "animated_gif"
                                     | "render_delay"
+                                    | "source_scroll"
                                     | "streaming_outputs"
                                     | "transport_rist"
                                     | "disc_mastering"
@@ -31557,6 +31723,204 @@ mod operation_tests {
                 }]
             })),
             "clear",
+        );
+    }
+
+    #[test]
+    fn source_scroll_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("source-scroll-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        assert!(
+            operation_names().contains(&"source_scroll"),
+            "source_scroll must be listed in Operations"
+        );
+        app.action("op:kind:source_scroll").unwrap();
+        assert_eq!(app.operation.kind, "source_scroll");
+        assert_eq!(app.operation.action, "set");
+
+        // Every action the .dzv3 declaration names must be reachable from the
+        // panel, and the panel must not offer an action the declaration does
+        // not name. The two surfaces are the same list.
+        let declared: Vec<String> = operation_widget()["controls"]["source_scroll"]["actions"]
+            .as_array()
+            .expect("source_scroll actions")
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            declared,
+            vec!["set", "clear", "pause", "resume", "reset", "status", "list"]
+        );
+        for action in &declared {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, action.as_str());
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action.as_str());
+        }
+
+        // Each action reads its own fields. The panel shows and sends exactly
+        // the set the engine accepts for that action, and nothing another
+        // action's fields leak across the switch.
+        let expect_fields = |app: &App, action: &str, expected: &[&str]| {
+            let shown: Vec<&str> = app
+                .operation
+                .visible_fields()
+                .iter()
+                .filter_map(|spec| spec.split(':').next())
+                .collect();
+            assert_eq!(shown, expected, "source_scroll/{action} shows the wrong fields");
+        };
+        app.action("op:action:set").unwrap();
+        expect_fields(
+            &app,
+            "set",
+            &[
+                "source",
+                "speed_x",
+                "speed_y",
+                "edge_mode",
+                "bounds_x",
+                "bounds_y",
+                "paused",
+                "enabled",
+            ],
+        );
+        for action in ["clear", "pause", "resume", "reset"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            expect_fields(&app, action, &["source"]);
+        }
+        app.action("op:action:status").unwrap();
+        expect_fields(&app, "status", &[]);
+        app.action("op:action:list").unwrap();
+        expect_fields(&app, "list", &[]);
+
+        // A set payload carries the fields the panel filled in and nothing
+        // else. A bound axis typed as a number pair travels as the object the
+        // engine reads.
+        app.action("op:action:set").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input("studio-1");
+        app.action("op:field:speed_x").unwrap();
+        app.input("30");
+        app.action("op:field:speed_y").unwrap();
+        app.input("-12.5");
+        app.action("op:choice:edge_mode:wrap").unwrap();
+        app.action("op:field:bounds_x").unwrap();
+        app.input("0,1920");
+        let set_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            set_payload,
+            serde_json::json!({
+                "action": "set",
+                "source": "studio-1",
+                "speed_x": 30.0,
+                "speed_y": -12.5,
+                "edge_mode": "wrap",
+                "bounds_x": {"min": 0.0, "max": 1920.0}
+            })
+        );
+
+        // A pause payload names only the source it pauses. The panel keeps
+        // the value the field already carries, and the fields the pause
+        // action does not read do not travel with it.
+        app.action("op:action:pause").unwrap();
+        let pause_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            pause_payload,
+            serde_json::json!({"action": "pause", "source": "studio-1"})
+        );
+
+        // The formatter must read the real backend response shapes and never
+        // leak raw JSON or an unwrapped line into the panel.
+        let assert_clean = |lines: Vec<String>, label: &str| {
+            assert!(!lines.is_empty(), "{label}: the formatter produced no lines");
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+            }
+        };
+        assert_clean(
+            format_source_scroll_lines(&serde_json::json!({
+                "action": "status",
+                "capture_running": false,
+                "default": {
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": {"min": 0.0, "max": 1920.0},
+                    "bounds_y": null,
+                    "paused": false
+                },
+                "source": "studio-1",
+                "scroll": {
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": {"min": 0.0, "max": 1920.0},
+                    "bounds_y": null,
+                    "paused": false
+                },
+                "sources": [{
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": {"min": 0.0, "max": 1920.0},
+                    "bounds_y": null,
+                    "paused": false,
+                    "source": "studio-1"
+                }],
+                "capture_sources": []
+            })),
+            "status",
+        );
+        assert_clean(
+            format_source_scroll_lines(&serde_json::json!({
+                "action": "pause",
+                "capture_running": true,
+                "default": {
+                    "enabled": false,
+                    "speed_x": 0.0,
+                    "speed_y": 0.0,
+                    "edge_mode": "transparent",
+                    "bounds_x": null,
+                    "bounds_y": null,
+                    "paused": false
+                },
+                "source": "studio-1",
+                "scroll": {
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": null,
+                    "bounds_y": null,
+                    "paused": true
+                },
+                "applied": true,
+                "sources": [],
+                "capture_sources": [{
+                    "source": "studio-1",
+                    "elapsed_ms": 4000,
+                    "offset_x": 120.0,
+                    "offset_y": -50.0,
+                    "paused": true,
+                    "edge_mode": "wrap"
+                }]
+            })),
+            "pause",
         );
     }
 
