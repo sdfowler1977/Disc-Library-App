@@ -251,6 +251,7 @@ fn properties(name: &str, props: &mut Value) {
             props["blend"] = json!({"type":"number","minimum":0,"maximum":4});
             props["seed"] = json!({"type":"integer","minimum":0});
             props["workers"] = json!({"type":"integer","minimum":0});
+            props["accelerator"] = json!({"type":"string","enum":["auto","gpu","npu","simd","cpu"]});
             props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
         }
         "watercolor_effect" => {

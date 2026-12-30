@@ -32189,6 +32189,7 @@ mod operation_tests {
             "op:choice:style:graphite",
             "op:choice:style:colored_pencil",
             "op:choice:style:charcoal",
+            "op:choice:accelerator:auto",
         ] {
             assert!(
                 controls.iter().any(|hit| *hit == action),
@@ -32199,6 +32200,11 @@ mod operation_tests {
         for style in ["graphite", "colored_pencil", "charcoal", "graphite"] {
             app.action(&format!("op:choice:style:{style}")).unwrap();
             assert_eq!(app.operation.field("style"), style);
+        }
+        // Cycling the 5-option accelerator control reaches every mode and returns to auto.
+        for choice in ["auto", "gpu", "npu", "simd", "cpu", "auto"] {
+            app.action(&format!("op:choice:accelerator:{choice}")).unwrap();
+            assert_eq!(app.operation.field("accelerator"), choice);
         }
 
         // A source puts the live preview on show before the operation runs.

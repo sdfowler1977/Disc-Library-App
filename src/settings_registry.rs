@@ -6611,7 +6611,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "pencil_sketch",
-        "Pencil sketch effect for photos and video (source, output, style, line_strength, hatch_density, hatch_angle, detail, paper_texture, color_retention, blend, seed, workers, bitrate_kbps)",
+        "Pencil sketch effect for photos and video (source, output, style, line_strength, hatch_density, hatch_angle, detail, paper_texture, color_retention, blend, seed, workers, accelerator, bitrate_kbps)",
         "{}",
     ),
     (

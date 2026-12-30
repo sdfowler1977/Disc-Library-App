@@ -24,6 +24,9 @@ pub const OPERATION: &str = "pencil_sketch";
 /// The pencil styles a sketch can carry.
 pub const STYLES: &[&str] = &["graphite", "colored_pencil", "charcoal"];
 
+/// The compute accelerator preferences a sketch can carry.
+pub const ACCELERATORS: &[&str] = &["auto", "gpu", "npu", "simd", "cpu"];
+
 /// The fields one pencil sketch request carries.
 pub const REQUEST_FIELDS: &[&str] = &[
     "source",
@@ -38,6 +41,7 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "blend",
     "seed",
     "workers",
+    "accelerator",
     "bitrate_kbps",
 ];
 
@@ -160,6 +164,48 @@ impl Style {
     }
 }
 
+/// The compute accelerator preference a pencil sketch request carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceleratorMode {
+    /// Use any eligible discovered GPU/NPU or CPU vector SIMD unit with
+    /// deterministic multicore CPU fallback.
+    Auto,
+    /// Prefer an eligible GPU with deterministic multicore CPU SIMD fallback.
+    Gpu,
+    /// Prefer an eligible NPU with deterministic multicore CPU SIMD fallback.
+    Npu,
+    /// Run directly on runtime-dispatched multicore CPU SIMD vector kernels.
+    Simd,
+    /// Disable GPU/NPU and SIMD vector kernels and run deterministic multicore
+    /// scalar CPU code.
+    Cpu,
+}
+
+impl AcceleratorMode {
+    /// The name the operation surface uses.
+    pub fn key(&self) -> &'static str {
+        match self {
+            AcceleratorMode::Auto => "auto",
+            AcceleratorMode::Gpu => "gpu",
+            AcceleratorMode::Npu => "npu",
+            AcceleratorMode::Simd => "simd",
+            AcceleratorMode::Cpu => "cpu",
+        }
+    }
+
+    /// Read an accelerator preference from the name the operation surface uses.
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AcceleratorMode::Auto),
+            "gpu" => Ok(AcceleratorMode::Gpu),
+            "npu" => Ok(AcceleratorMode::Npu),
+            "simd" => Ok(AcceleratorMode::Simd),
+            "cpu" => Ok(AcceleratorMode::Cpu),
+            other => Err(format!("Unknown accelerator {other}")),
+        }
+    }
+}
+
 /// The control set one pencil sketch request carries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -184,6 +230,8 @@ pub struct Settings {
     /// The workers the sketch runs on. Zero lets the active resource policy
     /// choose the count.
     pub workers: usize,
+    /// The compute accelerator preference (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    pub accelerator: AcceleratorMode,
 }
 
 impl Default for Settings {
@@ -199,6 +247,7 @@ impl Default for Settings {
             blend: 1.0,
             seed: 0,
             workers: 0,
+            accelerator: AcceleratorMode::Auto,
         }
     }
 }
@@ -237,6 +286,12 @@ impl Settings {
                 .ok_or_else(|| format!("workers must be a whole number, got {value}"))?;
             settings.workers = usize::try_from(number)
                 .map_err(|_| format!("workers carries {number}, which is out of range"))?;
+        }
+        if let Some(value) = request.get("accelerator") {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("accelerator must be text, got {value}"))?;
+            settings.accelerator = AcceleratorMode::parse(text)?;
         }
         settings.validate()?;
         Ok(settings)
@@ -316,13 +371,14 @@ pub trait SketchPlane: Sized + Send {
 /// Measured compute execution receipt for R4/R16/R20 transparency.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExecutionReceipt {
-    /// Requested accelerator policy. The pencil engine executes on the CPU.
+    /// Requested accelerator policy (`auto`, `gpu`, `npu`, `simd`, `cpu`).
     pub requested: String,
-    /// Actual luminance kernel executed, including scalar fallback.
+    /// Actual compute backend executed (`gpu`, `npu`, `cpu_avx512f`, `cpu_avx2`,
+    /// `cpu_sse42`, `cpu_neon`, or `cpu_scalar`).
     pub selected: String,
     /// Human-readable device identity that executed the kernel.
     pub device_name: String,
-    /// Device class (`cpu` or `cpu_vector`).
+    /// Device class (`gpu`, `npu`, `cpu_vector`, or `cpu`).
     pub device_class: String,
     /// CPU vector/matrix ISA features detected on the host.
     pub cpu_isa: Vec<String>,
@@ -431,6 +487,7 @@ impl Report {
             "ink_pixels": self.ink_pixels,
             "coverage": self.coverage / pixels,
             "workers": self.workers,
+            "accelerator": settings.accelerator.key(),
             "elapsed_ms": self.elapsed_ms,
             "execution": self.execution.to_json(),
         })
@@ -987,14 +1044,15 @@ fn memory_mode_label(policy: &BudgetPolicy) -> String {
     }
 }
 
-/// Build a truthful CPU execution receipt. The pencil engine draws on the
-/// multicore CPU baseline; the receipt reports the hosts it measured.
+/// Build a truthful CPU or CPU-vector SIMD execution receipt.
 fn build_cpu_receipt(
+    settings: &Settings,
     selected: &str,
     workers: usize,
     resident_bytes: u64,
     precision: &str,
     elapsed_us: u64,
+    fallback: Option<(String, String)>,
     policy: &BudgetPolicy,
 ) -> ExecutionReceipt {
     let (accels, discovered) = discover_accelerators_snapshot();
@@ -1002,7 +1060,7 @@ fn build_cpu_receipt(
         || cfg!(target_arch = "aarch64")
         || accels.iter().any(|a| a.unified);
     ExecutionReceipt {
-        requested: "cpu".to_owned(),
+        requested: settings.accelerator.key().to_owned(),
         selected: selected.to_owned(),
         device_name: format!("Host CPU ({workers} threads, {selected})"),
         device_class: if selected == "cpu_scalar" {
@@ -1021,9 +1079,351 @@ fn build_cpu_receipt(
         memory_mode: memory_mode_label(policy),
         precision: precision.to_owned(),
         elapsed_us,
-        fallback: None,
+        fallback,
         discovered_accelerators: discovered,
     }
+}
+
+/// Measured metadata from a verified GPU/NPU luminance execution.
+struct DeviceLumaMeta {
+    backend: String,
+    device_name: String,
+    unified: bool,
+    resident_bytes: u64,
+    transfer_bytes: u64,
+}
+
+/// Outcome when attempting optional GPU/NPU luminance dispatch.
+enum DeviceAttemptError {
+    /// No eligible device was dispatched (explicit CPU/SIMD mode, masked env,
+    /// below tile threshold, or no verified device within budget).
+    Unavailable(String),
+    /// A verified device was dispatched or selected, but failed execution or
+    /// numerical verification and fell back to deterministic CPU execution.
+    Failed { backend: String, reason: String },
+}
+
+/// Verify that device-produced luminance readback has the expected length,
+/// carries only finite values, and matches the deterministic Rec. 709 reference
+/// across sampled pixels including the tail pixel.
+fn verify_device_luma_readback(
+    output: &[f32],
+    expected_len: usize,
+    sample_ref: impl Fn(usize) -> f64,
+) -> Result<(), String> {
+    if output.len() != expected_len || output.iter().any(|v| !v.is_finite()) {
+        return Err("accelerator returned non-finite or short luma readback".into());
+    }
+    if expected_len == 0 {
+        return Ok(());
+    }
+    let step = (expected_len / 64).max(1);
+    for idx in (0..expected_len).step_by(step) {
+        if (f64::from(output[idx]) - sample_ref(idx)).abs() > 1e-4 {
+            return Err("accelerator readback diverged from deterministic reference".into());
+        }
+    }
+    let last = expected_len - 1;
+    if (f64::from(output[last]) - sample_ref(last)).abs() > 1e-4 {
+        return Err("accelerator readback diverged from deterministic reference".into());
+    }
+    Ok(())
+}
+
+/// Attempt optional GPU/NPU 1x1 Rec. 709 luminance convolution for eligible
+/// pictures within the active memory budget. Returns `Err(DeviceAttemptError)`
+/// so callers record truthful fallback to multicore CPU SIMD/scalar execution.
+fn try_gpu_npu_luma(
+    settings: &Settings,
+    width: usize,
+    height: usize,
+    policy: &BudgetPolicy,
+    read: &impl Fn(usize) -> [f64; 3],
+    peak: f64,
+) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError> {
+    if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+        return Err(DeviceAttemptError::Unavailable(
+            "CPU/SIMD accelerator selected".into(),
+        ));
+    }
+    if gpu_masked_by_env() {
+        return Err(DeviceAttemptError::Unavailable(
+            "GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into(),
+        ));
+    }
+    if width < 16 || height < 16 {
+        return Err(DeviceAttemptError::Unavailable(
+            "picture dimensions below GPU/NPU tile threshold".into(),
+        ));
+    }
+    let report = match settings.accelerator {
+        AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
+        AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
+        AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
+    };
+    let plane = width
+        .checked_mul(height)
+        .ok_or_else(|| DeviceAttemptError::Unavailable("picture dimensions overflow".into()))?;
+    let input_len = plane
+        .checked_mul(3)
+        .ok_or_else(|| {
+            DeviceAttemptError::Unavailable("accelerator input tensor overflows".into())
+        })?;
+    let output_len = plane;
+    let input_bytes = (input_len.saturating_mul(std::mem::size_of::<f32>())) as u64;
+    let transfer_bytes = (input_len.saturating_add(output_len))
+        .saturating_mul(std::mem::size_of::<f32>()) as u64;
+    let device_resident_bytes = transfer_bytes.saturating_add(27 * 4);
+
+    let want_backend = match settings.accelerator {
+        AcceleratorMode::Gpu => Some("gpu"),
+        AcceleratorMode::Npu => Some("npu"),
+        _ => None,
+    };
+    let Some(device) = report.devices.iter().find(|d| {
+        let ok = match d.backend.as_str() {
+            "gpu" => report.gpu.is_ok(),
+            "npu" => report.npu.is_ok(),
+            _ => false,
+        };
+        if !ok || want_backend.is_some_and(|w| w != d.backend) {
+            return false;
+        }
+        let mut dev_policy = policy.clone();
+        dev_policy.capacity.accelerator_total = d
+            .dedicated_bytes
+            .filter(|v| *v != 0)
+            .or(d.shared_bytes)
+            .unwrap_or(0);
+        dev_policy.mode.is_yolo() || dev_policy.accelerator_ceiling() >= device_resident_bytes
+    }) else {
+        return Err(DeviceAttemptError::Unavailable(
+            "no verified compatible GPU/NPU device within memory budget".into(),
+        ));
+    };
+
+    let unified = device.dedicated_bytes.unwrap_or(0) == 0;
+    let id = format!("{}:{}", device.backend, device.id);
+    let local = device
+        .dedicated_bytes
+        .filter(|&v| v != 0)
+        .map(|total| (id.as_str(), device_resident_bytes, total));
+    let _dispatch_lease = reserve_dispatch(policy, input_bytes, local).map_err(|err| {
+        DeviceAttemptError::Failed {
+            backend: device.backend.clone(),
+            reason: format!("accelerator dispatch reservation failed: {err}"),
+        }
+    })?;
+    let mut input = Vec::new();
+    input.try_reserve_exact(input_len).map_err(|err| {
+        DeviceAttemptError::Failed {
+            backend: device.backend.clone(),
+            reason: format!("could not allocate accelerator luma input: {err}"),
+        }
+    })?;
+    input.resize(input_len, 0.0f32);
+    for px in 0..plane {
+        let [r, g, b] = read(px);
+        input[px] = (r / peak) as f32;
+        input[plane + px] = (g / peak) as f32;
+        input[plane * 2 + px] = (b / peak) as f32;
+    }
+
+    // 3x3 convolution kernel with only center tap [4] populated = exact 1x1 Rec. 709 luma.
+    let mut weights = [0.0f32; 27];
+    weights[4] = 0.2126;
+    weights[9 + 4] = 0.7152;
+    weights[18 + 4] = 0.0722;
+
+    struct RestoreDevice(Option<String>);
+    impl Drop for RestoreDevice {
+        fn drop(&mut self) {
+            disc_os_ffi::compute::JOB_DEVICE.set(self.0.take());
+        }
+    }
+    let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
+    let output = disc_os_ffi::compute::convolve(
+        device.backend == "npu",
+        &input,
+        width,
+        height,
+        3,
+        1,
+        &weights,
+    )
+    .map_err(|reason| DeviceAttemptError::Failed {
+        backend: device.backend.clone(),
+        reason,
+    })?;
+    drop(input);
+    drop(_dispatch_lease);
+
+    Ok((
+        output,
+        DeviceLumaMeta {
+            backend: device.backend.clone(),
+            device_name: format!("{} ({})", device.name, id),
+            unified,
+            resident_bytes: device_resident_bytes,
+            transfer_bytes: if unified { 0 } else { transfer_bytes },
+        },
+    ))
+}
+
+/// Result of computing the smoothed luminance plane along with execution metadata.
+struct LumaDispatch {
+    plane: ScreenBuffer<f64>,
+    device: Option<DeviceLumaMeta>,
+    cpu_selected: &'static str,
+    resident_bytes: u64,
+    fallback: Option<(String, String)>,
+}
+
+/// Build the final measured execution receipt from the luminance dispatch result.
+fn build_execution_receipt(
+    settings: &Settings,
+    dispatch: LumaDispatch,
+    workers: usize,
+    host_buffer_bytes: u64,
+    precision: &str,
+    elapsed_us: u64,
+    policy: &BudgetPolicy,
+) -> ExecutionReceipt {
+    let total_host = host_buffer_bytes.saturating_add(dispatch.resident_bytes);
+    if let Some(meta) = dispatch.device {
+        let (_, discovered) = discover_accelerators_snapshot();
+        ExecutionReceipt {
+            requested: settings.accelerator.key().to_owned(),
+            selected: meta.backend.clone(),
+            device_name: meta.device_name,
+            device_class: meta.backend,
+            cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            workers,
+            unified_memory: meta.unified,
+            resident_bytes: total_host.saturating_add(meta.resident_bytes),
+            transfer_bytes: meta.transfer_bytes,
+            memory_mode: memory_mode_label(policy),
+            precision: precision.to_owned(),
+            elapsed_us,
+            fallback: None,
+            discovered_accelerators: discovered,
+        }
+    } else {
+        build_cpu_receipt(
+            settings,
+            dispatch.cpu_selected,
+            workers,
+            total_host,
+            precision,
+            elapsed_us,
+            dispatch.fallback,
+            policy,
+        )
+    }
+}
+
+/// Draw the smoothed luminance plane of a picture under the working policy,
+/// using a supplied device-dispatch attempt function for GPU/NPU paths.
+fn luma_plane_with_attempt(
+    read: impl Fn(usize) -> [f64; 3],
+    peak: f64,
+    count: usize,
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    policy: &BudgetPolicy,
+    attempt_device: impl FnOnce(&dyn Fn(usize) -> [f64; 3]) -> Result<(Vec<f32>, DeviceLumaMeta), DeviceAttemptError>,
+) -> R<LumaDispatch> {
+    let mut plane = ScreenBuffer::allocate(count, policy, "luma plane")?;
+    plane.data.resize(count, 0.0);
+    let allow_simd = settings.accelerator != AcceleratorMode::Cpu;
+    let mut device: Option<DeviceLumaMeta> = None;
+    let mut cpu_selected = "cpu_scalar";
+    let mut fallback: Option<(String, String)> = None;
+
+    if matches!(
+        settings.accelerator,
+        AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+    ) {
+        match attempt_device(&read) {
+            Ok((values, meta)) => {
+                match verify_device_luma_readback(&values, count, |idx| {
+                    let [r, g, b] = read(idx);
+                    0.2126 * (r / peak) + 0.7152 * (g / peak) + 0.0722 * (b / peak)
+                }) {
+                    Ok(()) => {
+                        for (dst, &src) in plane.data.iter_mut().zip(values.iter()) {
+                            *dst = f64::from(src);
+                        }
+                        device = Some(meta);
+                    }
+                    Err(reason) => {
+                        fallback = Some((meta.backend, reason));
+                        cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
+                            &mut plane.data,
+                            &read,
+                            peak,
+                            allow_simd,
+                        );
+                    }
+                }
+            }
+            Err(DeviceAttemptError::Unavailable(reason)) => {
+                if matches!(settings.accelerator, AcceleratorMode::Gpu | AcceleratorMode::Npu) {
+                    fallback = Some((settings.accelerator.key().to_owned(), reason));
+                }
+                cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
+                    &mut plane.data,
+                    &read,
+                    peak,
+                    allow_simd,
+                );
+            }
+            Err(DeviceAttemptError::Failed { backend, reason }) => {
+                fallback = Some((backend, reason));
+                cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
+                    &mut plane.data,
+                    &read,
+                    peak,
+                    allow_simd,
+                );
+            }
+        }
+    } else {
+        cpu_selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
+            &mut plane.data,
+            &read,
+            peak,
+            allow_simd,
+        );
+        if settings.accelerator == AcceleratorMode::Simd && cpu_selected == "cpu_scalar" {
+            let reason = if count < 2 {
+                "picture pixel count below CPU SIMD vector width"
+            } else {
+                "no hardware CPU SIMD ISA detected on this processor"
+            };
+            fallback = Some(("simd".to_owned(), reason.to_owned()));
+        }
+    }
+
+    let mut resident = plane.lease.host_bytes();
+    let radius = blur_radius(settings.detail);
+    if radius > 0 {
+        let mut scratch = ScreenBuffer::allocate(count, policy, "blur scratch plane")?;
+        scratch.data.resize(count, 0.0);
+        resident = resident.saturating_add(scratch.lease.host_bytes());
+        box_blur(&mut plane.data, &mut scratch.data, width, height, radius);
+    }
+    Ok(LumaDispatch {
+        plane,
+        device,
+        cpu_selected,
+        resident_bytes: resident,
+        fallback,
+    })
 }
 
 /// Draw the smoothed luminance plane of a picture under the working policy.
@@ -1035,19 +1435,10 @@ fn luma_plane(
     height: usize,
     settings: &Settings,
     policy: &BudgetPolicy,
-) -> R<(ScreenBuffer<f64>, &'static str, u64)> {
-    let mut plane = ScreenBuffer::allocate(count, policy, "luma plane")?;
-    plane.data.resize(count, 0.0);
-    let selected = disc_os_ffi::simd_kernels::rec709_luma_f64(&mut plane.data, read, peak, true);
-    let mut resident = plane.lease.host_bytes();
-    let radius = blur_radius(settings.detail);
-    if radius > 0 {
-        let mut scratch = ScreenBuffer::allocate(count, policy, "blur scratch plane")?;
-        scratch.data.resize(count, 0.0);
-        resident = resident.saturating_add(scratch.lease.host_bytes());
-        box_blur(&mut plane.data, &mut scratch.data, width, height, radius);
-    }
-    Ok((plane, selected, resident))
+) -> R<LumaDispatch> {
+    luma_plane_with_attempt(read, peak, count, width, height, settings, policy, |reader| {
+        try_gpu_npu_luma(settings, width, height, policy, &reader, peak)
+    })
 }
 
 /// Draw a picture of eight bit pixels, held as red, green, blue and alpha
@@ -1064,7 +1455,16 @@ pub fn screen_bytes(
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let mut report = Report::default();
         report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt("cpu_scalar", 0, 0, "rgba8_f64", elapsed_us, policy);
+        report.execution = build_cpu_receipt(
+            settings,
+            "cpu_scalar",
+            0,
+            0,
+            "rgba8_f64",
+            elapsed_us,
+            None,
+            policy,
+        );
         return Ok(report);
     }
     let expected_pixels = width
@@ -1080,7 +1480,7 @@ pub fn screen_bytes(
         ));
     }
     let rgba = &mut rgba[..expected_bytes];
-    let (luma, selected, plane_bytes) = luma_plane(
+    let dispatch = luma_plane(
         |index| {
             let pixel = &rgba[index * 4..index * 4 + 4];
             [f64::from(pixel[0]), f64::from(pixel[1]), f64::from(pixel[2])]
@@ -1101,7 +1501,7 @@ pub fn screen_bytes(
             width,
             first: 0,
         };
-        sketch_band(&mut plane, settings, &luma.data, &mut report);
+        sketch_band(&mut plane, settings, &dispatch.plane.data, &mut report);
     } else {
         let mut rest = rgba;
         let mut first = 0usize;
@@ -1112,15 +1512,15 @@ pub fn screen_bytes(
             bands.push(BytesBand { data, width, first });
             first += pixels;
         }
-        report = sketch_bands(bands, settings, &luma.data)?;
+        report = sketch_bands(bands, settings, &dispatch.plane.data)?;
     }
-    drop(luma);
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
-    report.execution = build_cpu_receipt(
-        selected,
+    report.execution = build_execution_receipt(
+        settings,
+        dispatch,
         report.workers,
-        (expected_bytes as u64).saturating_add(plane_bytes),
+        expected_bytes as u64,
         "rgba8_f64",
         elapsed_us,
         policy,
@@ -1141,7 +1541,16 @@ pub fn screen_samples(
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         let mut report = Report::default();
         report.elapsed_ms = started.elapsed().as_millis();
-        report.execution = build_cpu_receipt("cpu_scalar", 0, 0, "rgba16_f64", elapsed_us, policy);
+        report.execution = build_cpu_receipt(
+            settings,
+            "cpu_scalar",
+            0,
+            0,
+            "rgba16_f64",
+            elapsed_us,
+            None,
+            policy,
+        );
         return Ok(report);
     }
     let expected_pixels = width
@@ -1154,7 +1563,7 @@ pub fn screen_samples(
         ));
     }
     let samples = &mut samples[..expected_pixels];
-    let (luma, selected, plane_bytes) = luma_plane(
+    let dispatch = luma_plane(
         |index| {
             let pixel = samples[index];
             [f64::from(pixel.r), f64::from(pixel.g), f64::from(pixel.b)]
@@ -1175,7 +1584,7 @@ pub fn screen_samples(
             width,
             first: 0,
         };
-        sketch_band(&mut plane, settings, &luma.data, &mut report);
+        sketch_band(&mut plane, settings, &dispatch.plane.data, &mut report);
     } else {
         let mut rest = samples;
         let mut first = 0usize;
@@ -1186,18 +1595,18 @@ pub fn screen_samples(
             bands.push(SamplesBand { data, width, first });
             first += pixels;
         }
-        report = sketch_bands(bands, settings, &luma.data)?;
+        report = sketch_bands(bands, settings, &dispatch.plane.data)?;
     }
-    drop(luma);
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
     let sample_bytes = (expected_pixels.saturating_mul(std::mem::size_of::<
         crate::video_filters::Sample16,
     >())) as u64;
-    report.execution = build_cpu_receipt(
-        selected,
+    report.execution = build_execution_receipt(
+        settings,
+        dispatch,
         report.workers,
-        sample_bytes.saturating_add(plane_bytes),
+        sample_bytes,
         "rgba16_f64",
         elapsed_us,
         policy,
@@ -1210,19 +1619,26 @@ pub fn screen<P: SketchPlane>(plane: &mut P, settings: &Settings) -> R<Report> {
     let started = Instant::now();
     let (width, height) = (plane.width(), plane.height());
     let mut report = Report::default();
+    let policy = crate::memory_budget::shared_system_policy();
     if width == 0 || height == 0 {
         let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
         report.elapsed_ms = started.elapsed().as_millis();
         report.execution = build_cpu_receipt(
-            "cpu_scalar", 0, 0, "generic_f64", elapsed_us, &crate::memory_budget::shared_system_policy(),
+            settings,
+            "cpu_scalar",
+            0,
+            0,
+            "generic_f64",
+            elapsed_us,
+            None,
+            &policy,
         );
         return Ok(report);
     }
     let count = width
         .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
-    let policy = crate::memory_budget::shared_system_policy();
-    let (luma, selected, plane_bytes) = luma_plane(
+    let dispatch = luma_plane(
         |index| plane.read(index).0,
         1.0,
         count,
@@ -1232,11 +1648,17 @@ pub fn screen<P: SketchPlane>(plane: &mut P, settings: &Settings) -> R<Report> {
         &policy,
     )?;
     report.workers = 1;
-    sketch_band(plane, settings, &luma.data, &mut report);
+    sketch_band(plane, settings, &dispatch.plane.data, &mut report);
     let elapsed_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     report.elapsed_ms = started.elapsed().as_millis();
-    report.execution = build_cpu_receipt(
-        selected, report.workers, plane_bytes, "generic_f64", elapsed_us, &policy,
+    report.execution = build_execution_receipt(
+        settings,
+        dispatch,
+        report.workers,
+        0,
+        "generic_f64",
+        elapsed_us,
+        &policy,
     );
     Ok(report)
 }
@@ -1551,11 +1973,22 @@ mod tests {
         let error = validate_defaults(&json!({"output": "/tmp/out.png"}))
             .expect_err("the saved output was accepted");
         assert!(error.contains("output"), "{error}");
-        validate_defaults(&json!({"style": "charcoal", "hatch_angle": 30.0, "seed": 3}))
-            .expect("the defaults");
+        validate_defaults(&json!({
+            "style": "charcoal",
+            "hatch_angle": 30.0,
+            "seed": 3,
+            "accelerator": "simd"
+        }))
+        .expect("the defaults");
         let error = Settings::from_json(&json!({"style": "crayon"}))
             .expect_err("unknown style must be refused");
         assert!(error.contains("crayon"), "{error}");
+        let error = Settings::from_json(&json!({"accelerator": "quantum"}))
+            .expect_err("unknown accelerator must be refused");
+        assert!(error.contains("quantum"), "{error}");
+        let error = validate_defaults(&json!({"accelerator": "quantum"}))
+            .expect_err("unknown accelerator default must be refused");
+        assert!(error.contains("quantum"), "{error}");
     }
 
     #[test]
@@ -1653,13 +2086,15 @@ mod tests {
         let settings = Settings::from_json(&json!({"workers": 2})).expect("settings");
         let mut picture = flat_picture(32, 32, [120, 120, 120]);
         let report = screen_bytes(&mut picture, 32, 32, &settings, &policy()).expect("sketch");
-        assert_eq!(report.execution.requested, "cpu");
+        assert_eq!(report.execution.requested, "auto");
         let selected = disc_os_ffi::simd_kernels::rec709_luma_f64(
             &mut [0.0; 8], |_| [0.5; 3], 1.0, true,
         );
-        assert_eq!(report.execution.selected, selected);
-        let class = if selected == "cpu_scalar" { "cpu" } else { "cpu_vector" };
-        assert_eq!(report.execution.device_class, class);
+        if report.execution.selected != "gpu" && report.execution.selected != "npu" {
+            assert_eq!(report.execution.selected, selected);
+            let class = if selected == "cpu_scalar" { "cpu" } else { "cpu_vector" };
+            assert_eq!(report.execution.device_class, class);
+        }
         assert_eq!(report.execution.precision, "rgba8_f64");
         assert!(matches!(
             report.execution.memory_mode.as_str(),
@@ -1669,8 +2104,18 @@ mod tests {
         assert!(report.workers >= 1);
         let receipt = report.to_json(&settings);
         assert_eq!(receipt["style"], json!("graphite"));
-        assert_eq!(receipt["execution"]["selected"], selected);
+        assert_eq!(receipt["accelerator"], json!("auto"));
+        assert_eq!(receipt["execution"]["requested"], json!("auto"));
         assert!(receipt["execution"]["cpu_isa"].is_array());
+
+        let cpu_settings = Settings::from_json(&json!({"workers": 2, "accelerator": "cpu"}))
+            .expect("cpu settings");
+        let mut cpu_picture = flat_picture(32, 32, [120, 120, 120]);
+        let cpu_report = screen_bytes(&mut cpu_picture, 32, 32, &cpu_settings, &policy()).unwrap();
+        assert_eq!(cpu_report.execution.requested, "cpu");
+        assert_eq!(cpu_report.execution.selected, "cpu_scalar");
+        assert_eq!(cpu_report.execution.device_class, "cpu");
+        assert!(cpu_report.execution.fallback.is_none());
 
         for size in [0, 1] {
             let mut tiny = flat_picture(size, 1, [120; 3]);
@@ -1678,6 +2123,297 @@ mod tests {
             assert_eq!(report.execution.selected, "cpu_scalar");
             assert_eq!(report.execution.device_class, "cpu");
         }
+    }
+
+    #[test]
+    fn simd_and_scalar_dispatch_match_bit_for_bit_and_report_truthful_receipts() {
+        let active = policy();
+        let expected_simd_backend = disc_os_ffi::simd_kernels::rec709_luma_f64(
+            &mut [0.0; 16],
+            |_| [0.5; 3],
+            1.0,
+            true,
+        );
+        let width = 37usize;
+        let height = 19usize;
+        let base_rgba: Vec<u8> = (0..(width * height))
+            .flat_map(|i| {
+                [
+                    ((i * 53 + 11) % 256) as u8,
+                    ((i * 97 + 29) % 256) as u8,
+                    ((i * 131 + 61) % 256) as u8,
+                    200u8,
+                ]
+            })
+            .collect();
+        let base_s16: Vec<crate::video_filters::Sample16> = (0..(width * height))
+            .map(|i| crate::video_filters::Sample16 {
+                r: ((i * 1021 + 137) % 65536) as u16,
+                g: ((i * 2039 + 523) % 65536) as u16,
+                b: ((i * 3067 + 911) % 65536) as u16,
+                a: 40123u16,
+            })
+            .collect();
+
+        for style in STYLES {
+            let simd_settings = Settings::from_json(&json!({
+                "style": style,
+                "detail": 2.5,
+                "workers": 4,
+                "accelerator": "simd",
+                "seed": 13,
+            }))
+            .expect("simd settings");
+            let mut cpu_settings = simd_settings;
+            cpu_settings.accelerator = AcceleratorMode::Cpu;
+            let mut auto_settings = simd_settings;
+            auto_settings.accelerator = AcceleratorMode::Auto;
+
+            let mut rgba_simd = base_rgba.clone();
+            let mut rgba_cpu = base_rgba.clone();
+            let mut rgba_auto = base_rgba.clone();
+            let r_simd = screen_bytes(&mut rgba_simd, width, height, &simd_settings, &active)
+                .expect("simd rgba8");
+            let r_cpu = screen_bytes(&mut rgba_cpu, width, height, &cpu_settings, &active)
+                .expect("cpu rgba8");
+            let r_auto = screen_bytes(&mut rgba_auto, width, height, &auto_settings, &active)
+                .expect("auto rgba8");
+            assert_eq!(rgba_simd, rgba_cpu, "simd diverged from scalar for {style}");
+            assert_eq!(r_simd.ink_pixels, r_cpu.ink_pixels);
+            assert_eq!(r_simd.execution.requested, "simd");
+            assert_eq!(r_simd.execution.selected, expected_simd_backend);
+            assert_eq!(r_cpu.execution.requested, "cpu");
+            assert_eq!(r_cpu.execution.selected, "cpu_scalar");
+            assert_eq!(r_cpu.execution.device_class, "cpu");
+            assert!(r_cpu.execution.fallback.is_none());
+            if expected_simd_backend != "cpu_scalar" {
+                assert_eq!(r_simd.execution.device_class, "cpu_vector");
+                assert!(r_simd.execution.fallback.is_none());
+            }
+            assert_eq!(r_auto.execution.requested, "auto");
+            if r_auto.execution.selected != "gpu" && r_auto.execution.selected != "npu" {
+                assert_eq!(rgba_auto, rgba_cpu);
+                assert_eq!(r_auto.execution.selected, expected_simd_backend);
+            }
+
+            let mut s16_simd = base_s16.clone();
+            let mut s16_cpu = base_s16.clone();
+            let rs_simd = screen_samples(&mut s16_simd, width, height, &simd_settings, &active)
+                .expect("simd s16");
+            let rs_cpu = screen_samples(&mut s16_cpu, width, height, &cpu_settings, &active)
+                .expect("cpu s16");
+            assert_eq!(s16_simd, s16_cpu, "16-bit simd diverged from scalar for {style}");
+            assert_eq!(rs_simd.ink_pixels, rs_cpu.ink_pixels);
+            assert_eq!(rs_simd.execution.selected, expected_simd_backend);
+            assert_eq!(rs_simd.execution.precision, "rgba16_f64");
+            assert_eq!(rs_cpu.execution.selected, "cpu_scalar");
+            assert!(s16_simd.iter().all(|s| s.a == 40123));
+        }
+    }
+
+    #[test]
+    fn gpu_npu_and_tiny_simd_fallbacks_are_truthfully_reported() {
+        let active = policy();
+        let cpu_settings = Settings::from_json(&json!({
+            "workers": 2,
+            "accelerator": "cpu",
+            "seed": 5,
+        }))
+        .expect("cpu settings");
+        let base = flat_picture(24, 16, [120, 140, 160]);
+        let mut expected = base.clone();
+        screen_bytes(&mut expected, 24, 16, &cpu_settings, &active).expect("cpu baseline");
+
+        for accel in ["gpu", "npu"] {
+            let settings = Settings::from_json(&json!({
+                "workers": 2,
+                "accelerator": accel,
+                "seed": 5,
+            }))
+            .expect("accelerator settings");
+            let mut rgba = base.clone();
+            let report = screen_bytes(&mut rgba, 24, 16, &settings, &active).expect("sketch");
+            assert_eq!(report.execution.requested, accel);
+            let receipt = report.to_json(&settings);
+            assert_eq!(receipt["accelerator"], json!(accel));
+            assert_eq!(receipt["execution"]["requested"], json!(accel));
+            if report.execution.selected != accel {
+                assert_eq!(rgba, expected, "{accel} fallback must match deterministic CPU output");
+                let (from, reason) = report
+                    .execution
+                    .fallback
+                    .as_ref()
+                    .expect("CPU fallback from explicit GPU/NPU request must be recorded");
+                assert_eq!(from, accel);
+                assert!(!reason.is_empty());
+                assert_eq!(receipt["execution"]["fallback"]["from"], json!(accel));
+                assert!(receipt["execution"]["fallback"]["reason"].is_string());
+            } else {
+                assert_eq!(report.execution.device_class, accel);
+                assert!(report.execution.fallback.is_none());
+            }
+        }
+
+        // Requesting SIMD on a 1-pixel plane truthfully reports scalar fallback.
+        let simd_settings = Settings::from_json(&json!({"accelerator": "simd"})).unwrap();
+        let mut tiny = flat_picture(1, 1, [120, 120, 120]);
+        let tiny_report = screen_bytes(&mut tiny, 1, 1, &simd_settings, &active).unwrap();
+        assert_eq!(tiny_report.execution.requested, "simd");
+        assert_eq!(tiny_report.execution.selected, "cpu_scalar");
+        assert_eq!(tiny_report.execution.device_class, "cpu");
+        assert!(tiny_report
+            .execution
+            .fallback
+            .as_ref()
+            .is_some_and(|(from, reason)| from == "simd" && reason.contains("width")));
+    }
+
+    #[test]
+    fn verified_device_luma_dispatch_accepts_accurate_readback_and_falls_back_on_divergence() {
+        let active = policy();
+        let (width, height) = (16usize, 16usize);
+        let count = width * height;
+        let pixels: Vec<[f64; 3]> = (0..count)
+            .map(|i| {
+                [
+                    ((i * 17) % 256) as f64,
+                    ((i * 31 + 5) % 256) as f64,
+                    ((i * 47 + 13) % 256) as f64,
+                ]
+            })
+            .collect();
+        let ref_luma: Vec<f64> = pixels
+            .iter()
+            .map(|&[r, g, b]| 0.2126 * (r / 255.0) + 0.7152 * (g / 255.0) + 0.0722 * (b / 255.0))
+            .collect();
+        let good_f32: Vec<f32> = ref_luma.iter().map(|&v| v as f32).collect();
+
+        // 1. Accurate discrete GPU readback is accepted and reported truthfully.
+        let gpu_settings = Settings::from_json(&json!({"accelerator": "gpu", "detail": 2.0})).unwrap();
+        let dispatch = luma_plane_with_attempt(
+            |i| pixels[i],
+            255.0,
+            count,
+            width,
+            height,
+            &gpu_settings,
+            &active,
+            |_| {
+                Ok((
+                    good_f32.clone(),
+                    DeviceLumaMeta {
+                        backend: "gpu".to_owned(),
+                        device_name: "Test GPU (gpu:0)".to_owned(),
+                        unified: false,
+                        resident_bytes: 4204,
+                        transfer_bytes: 4096,
+                    },
+                ))
+            },
+        )
+        .expect("discrete gpu dispatch");
+        assert!(dispatch.device.is_some());
+        assert!(dispatch.fallback.is_none());
+        let receipt = build_execution_receipt(&gpu_settings, dispatch, 2, 1024, "rgba8_f64", 12, &active);
+        assert_eq!(receipt.requested, "gpu");
+        assert_eq!(receipt.selected, "gpu");
+        assert_eq!(receipt.device_class, "gpu");
+        assert!(!receipt.unified_memory);
+        assert_eq!(receipt.transfer_bytes, 4096);
+        assert!(receipt.fallback.is_none());
+
+        // 2. Accurate unified NPU readback under Auto keeps transfer_bytes at zero.
+        let auto_settings = Settings::from_json(&json!({"accelerator": "auto", "detail": 2.0})).unwrap();
+        let dispatch = luma_plane_with_attempt(
+            |i| pixels[i],
+            255.0,
+            count,
+            width,
+            height,
+            &auto_settings,
+            &active,
+            |_| {
+                Ok((
+                    good_f32.clone(),
+                    DeviceLumaMeta {
+                        backend: "npu".to_owned(),
+                        device_name: "Test NPU (npu:0)".to_owned(),
+                        unified: true,
+                        resident_bytes: 4204,
+                        transfer_bytes: 0,
+                    },
+                ))
+            },
+        )
+        .expect("unified npu dispatch");
+        let receipt = build_execution_receipt(&auto_settings, dispatch, 2, 1024, "rgba8_f64", 15, &active);
+        assert_eq!(receipt.requested, "auto");
+        assert_eq!(receipt.selected, "npu");
+        assert_eq!(receipt.device_class, "npu");
+        assert!(receipt.unified_memory);
+        assert_eq!(receipt.transfer_bytes, 0);
+        assert!(receipt.fallback.is_none());
+
+        // 3. Divergent GPU readback is rejected and falls back cleanly to CPU.
+        let mut bad_f32 = good_f32.clone();
+        bad_f32[count - 1] += 0.25;
+        let dispatch = luma_plane_with_attempt(
+            |i| pixels[i],
+            255.0,
+            count,
+            width,
+            height,
+            &gpu_settings,
+            &active,
+            |_| {
+                Ok((
+                    bad_f32,
+                    DeviceLumaMeta {
+                        backend: "gpu".to_owned(),
+                        device_name: "Faulty GPU (gpu:0)".to_owned(),
+                        unified: false,
+                        resident_bytes: 4204,
+                        transfer_bytes: 4096,
+                    },
+                ))
+            },
+        )
+        .expect("divergent gpu fallback");
+        assert!(dispatch.device.is_none());
+        assert_eq!(dispatch.plane.data, ref_luma);
+        let receipt = build_execution_receipt(&gpu_settings, dispatch, 2, 1024, "rgba8_f64", 18, &active);
+        assert_eq!(receipt.requested, "gpu");
+        assert_ne!(receipt.selected, "gpu");
+        assert!(receipt
+            .fallback
+            .as_ref()
+            .is_some_and(|(from, reason)| from == "gpu" && reason.contains("diverged")));
+
+        // 4. Runtime device error under Auto triggers truthful fallback.
+        let dispatch = luma_plane_with_attempt(
+            |i| pixels[i],
+            255.0,
+            count,
+            width,
+            height,
+            &auto_settings,
+            &active,
+            |_| {
+                Err(DeviceAttemptError::Failed {
+                    backend: "gpu".to_owned(),
+                    reason: "simulated device execution failure".to_owned(),
+                })
+            },
+        )
+        .expect("device error fallback");
+        assert!(dispatch.device.is_none());
+        assert_eq!(dispatch.plane.data, ref_luma);
+        let receipt = build_execution_receipt(&auto_settings, dispatch, 2, 1024, "rgba8_f64", 20, &active);
+        assert_eq!(receipt.requested, "auto");
+        assert!(receipt
+            .fallback
+            .as_ref()
+            .is_some_and(|(from, reason)| from == "gpu" && reason.contains("simulated device execution failure")));
     }
 
     #[test]

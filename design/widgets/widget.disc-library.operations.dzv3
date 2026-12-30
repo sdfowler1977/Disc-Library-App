@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:9d808fbddddabe729df7138c7aa4b540a7bf0023a6104476bd7bb4ea7b028e6f",
+  "content_digest": "sha256:5cc8234c3b5ac1051c67904230cba483fec08ccb9632ab379b86d5152dc18cdd",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -296,6 +296,7 @@
         "blend:float",
         "seed:uint",
         "workers:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "bitrate_kbps:uint"
       ]
     },

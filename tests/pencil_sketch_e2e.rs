@@ -1171,11 +1171,9 @@ fn write_ppm_rows(path: &Path, rows: &[Vec<[u8; 3]>]) -> (u32, u32) {
 // The checks
 // ---------------------------------------------------------------------------
 
-fn assert_cpu_execution(measured: &Value) {
-    let execution = &measured["execution"];
+fn expected_cpu_simd_backend() -> (&'static str, &'static str) {
     let isa = disc_os_ffi::simd_kernels::detected_cpu_isa();
-    assert_eq!(execution["cpu_isa"], json!(isa));
-    let (backend, class) = if isa.contains(&"avx512f") {
+    if isa.contains(&"avx512f") {
         ("cpu_avx512f", "cpu_vector")
     } else if isa.contains(&"avx2") {
         ("cpu_avx2", "cpu_vector")
@@ -1185,11 +1183,22 @@ fn assert_cpu_execution(measured: &Value) {
         ("cpu_neon", "cpu_vector")
     } else {
         ("cpu_scalar", "cpu")
-    };
-    assert_eq!(execution["requested"], "cpu");
-    assert_eq!(execution["selected"], backend);
-    assert_eq!(execution["device_class"], class);
-    assert_eq!(execution["transfer_bytes"], 0);
+    }
+}
+
+fn assert_cpu_execution(measured: &Value) {
+    let execution = &measured["execution"];
+    let isa = disc_os_ffi::simd_kernels::detected_cpu_isa();
+    assert_eq!(execution["cpu_isa"], json!(isa));
+    assert_eq!(execution["requested"], "auto");
+    assert_eq!(measured["accelerator"], "auto");
+    let (backend, class) = expected_cpu_simd_backend();
+    let selected = execution["selected"].as_str().unwrap_or("");
+    if selected != "gpu" && selected != "npu" {
+        assert_eq!(selected, backend);
+        assert_eq!(execution["device_class"], class);
+        assert_eq!(execution["transfer_bytes"], 0);
+    }
 }
 
 /// A real still picture sketched over the command line: the picture that comes
@@ -1472,6 +1481,7 @@ fn the_served_surface_sketches_the_same_picture() {
         "blend",
         "seed",
         "workers",
+        "accelerator",
         "bitrate_kbps",
     ] {
         assert!(
@@ -1483,6 +1493,11 @@ fn the_served_surface_sketches_the_same_picture() {
         properties["style"]["enum"],
         json!(["graphite", "colored_pencil", "charcoal"]),
         "the published style enum does not match the pencil"
+    );
+    assert_eq!(
+        properties["accelerator"]["enum"],
+        json!(["auto", "gpu", "npu", "simd", "cpu"]),
+        "the published accelerator enum does not match the pencil"
     );
     assert_eq!(properties["line_strength"]["minimum"], json!(0));
     assert_eq!(properties["line_strength"]["maximum"], json!(4));
@@ -1999,4 +2014,127 @@ fn a_png_still_is_sketched_to_png() {
     // The published PNG writer emits RGBA, so the sketched picture carries
     // color type 6 just as the receipt's alpha claim says.
     assert_eq!((width, height, bit_depth, color_type), (24, 24, 8, 6));
+}
+
+/// Accelerator dispatch modes (`auto`, `simd`, `cpu`, `gpu`, `npu`) produce
+/// deterministic matching outputs over CLI and served MCP RPC, publish
+/// truthful measured execution receipts and fallback details, and refuse
+/// unknown accelerators without poisoning the served session.
+#[test]
+fn accelerator_dispatch_modes_and_fallbacks_work_over_cli_and_rpc() {
+    let home = ScratchDir::new("accel");
+    let source = home.join("gradient.ppm");
+    let rows: Vec<Vec<[u8; 3]>> = (0..16)
+        .map(|y| {
+            (0..32)
+                .map(|x| [((x * 8) % 256) as u8, ((y * 16) % 256) as u8, (((x + y) * 5) % 256) as u8])
+                .collect()
+        })
+        .collect();
+    write_ppm_rows(&source, &rows);
+
+    let req = |output: &Path, accel: &str| {
+        json!({
+            "source": source,
+            "output": output,
+            "style": "graphite",
+            "detail": 2.0,
+            "workers": 4,
+            "seed": 17,
+            "accelerator": accel,
+        })
+    };
+
+    let out_cpu = home.join("cpu.ppm");
+    let out_simd = home.join("simd.ppm");
+    let out_auto = home.join("auto.ppm");
+    let out_gpu = home.join("gpu.ppm");
+    let out_npu = home.join("npu.ppm");
+
+    let res_cpu = cli_ok(&home, &req(&out_cpu, "cpu"));
+    let res_simd = cli_ok(&home, &req(&out_simd, "simd"));
+    let res_auto = cli_ok(&home, &req(&out_auto, "auto"));
+    let res_gpu = cli_ok(&home, &req(&out_gpu, "gpu"));
+    let res_npu = cli_ok(&home, &req(&out_npu, "npu"));
+
+    let (expected_simd, expected_simd_class) = expected_cpu_simd_backend();
+    let bytes_cpu = fs::read(&out_cpu).unwrap();
+    let bytes_simd = fs::read(&out_simd).unwrap();
+    let bytes_auto = fs::read(&out_auto).unwrap();
+    let bytes_gpu = fs::read(&out_gpu).unwrap();
+    let bytes_npu = fs::read(&out_npu).unwrap();
+
+    assert_eq!(bytes_cpu, bytes_simd);
+    assert_eq!(res_cpu["pencil_sketch"]["accelerator"], json!("cpu"));
+    assert_eq!(res_cpu["pencil_sketch"]["execution"]["requested"], json!("cpu"));
+    assert_eq!(res_cpu["pencil_sketch"]["execution"]["selected"], json!("cpu_scalar"));
+    assert_eq!(res_cpu["pencil_sketch"]["execution"]["device_class"], json!("cpu"));
+    assert!(res_cpu["pencil_sketch"]["execution"]["fallback"].is_null());
+
+    assert_eq!(res_simd["pencil_sketch"]["accelerator"], json!("simd"));
+    assert_eq!(res_simd["pencil_sketch"]["execution"]["requested"], json!("simd"));
+    assert_eq!(res_simd["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
+    assert_eq!(res_simd["pencil_sketch"]["execution"]["device_class"], json!(expected_simd_class));
+    assert!(res_simd["pencil_sketch"]["execution"]["fallback"].is_null());
+
+    assert_eq!(res_auto["pencil_sketch"]["accelerator"], json!("auto"));
+    assert_eq!(res_auto["pencil_sketch"]["execution"]["requested"], json!("auto"));
+    if res_auto["pencil_sketch"]["execution"]["selected"] != json!("gpu")
+        && res_auto["pencil_sketch"]["execution"]["selected"] != json!("npu")
+    {
+        assert_eq!(bytes_cpu, bytes_auto);
+        assert_eq!(res_auto["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
+    }
+
+    for (accel, res, bytes) in [("gpu", &res_gpu, &bytes_gpu), ("npu", &res_npu, &bytes_npu)] {
+        assert_eq!(res["pencil_sketch"]["accelerator"], json!(accel));
+        assert_eq!(res["pencil_sketch"]["execution"]["requested"], json!(accel));
+        if res["pencil_sketch"]["execution"]["selected"] != json!(accel) {
+            assert_eq!(&bytes_cpu, bytes);
+            assert_eq!(res["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
+            assert_eq!(res["pencil_sketch"]["execution"]["fallback"]["from"], json!(accel));
+            assert!(
+                res["pencil_sketch"]["execution"]["fallback"]["reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "explicit {accel} fallback must explain why CPU ran: {}",
+                res["pencil_sketch"]["execution"]
+            );
+        }
+    }
+
+    let bad_cli_out = home.join("bad-cli-accel.ppm");
+    let cli_bad = cli_err(&home, &req(&bad_cli_out, "quantum"));
+    assert!(cli_bad.contains("quantum"), "{cli_bad}");
+    assert!(!bad_cli_out.exists(), "invalid CLI accelerator must not write an output file");
+
+    // Verify served MCP RPC publishes the accelerator enum, honors modes, and
+    // keeps invalid-accelerator refusals scoped to the failed call.
+    let server = ServeHarness::start(&home);
+    let tool = server.tool("pencil_sketch");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["accelerator"]["enum"],
+        json!(["auto", "gpu", "npu", "simd", "cpu"])
+    );
+
+    let bad_out = home.join("bad-accel.ppm");
+    let err = server.call_err(req(&bad_out, "quantum"));
+    assert!(err.contains("quantum"), "{err}");
+    assert!(!bad_out.exists(), "invalid accelerator must not write an output file");
+
+    let out_rpc_simd = home.join("rpc-simd.ppm");
+    let res_rpc_simd = server.call_ok(req(&out_rpc_simd, "simd"));
+    assert_eq!(bytes_cpu, fs::read(&out_rpc_simd).unwrap());
+    assert_eq!(res_rpc_simd["pencil_sketch"]["accelerator"], json!("simd"));
+    assert_eq!(res_rpc_simd["pencil_sketch"]["execution"]["requested"], json!("simd"));
+    assert_eq!(res_rpc_simd["pencil_sketch"]["execution"]["selected"], json!(expected_simd));
+
+    let out_rpc_gpu = home.join("rpc-gpu.ppm");
+    let res_rpc_gpu = server.call_ok(req(&out_rpc_gpu, "gpu"));
+    assert_eq!(res_rpc_gpu["pencil_sketch"]["accelerator"], json!("gpu"));
+    assert_eq!(res_rpc_gpu["pencil_sketch"]["execution"]["requested"], json!("gpu"));
+    if res_rpc_gpu["pencil_sketch"]["execution"]["selected"] != json!("gpu") {
+        assert_eq!(bytes_cpu, fs::read(&out_rpc_gpu).unwrap());
+        assert_eq!(res_rpc_gpu["pencil_sketch"]["execution"]["fallback"]["from"], json!("gpu"));
+    }
 }
