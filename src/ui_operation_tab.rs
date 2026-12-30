@@ -10383,6 +10383,29 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "eye_contact_correction" {
+            if resp["action"] == "live" {
+                let state = if resp["live_enabled"] == true { "on" } else { "off" };
+                return Some((vec![format!("Eye contact {state} for new studio camera sources")], "Studio cameras"));
+            }
+            let mut lines = vec![format!("{} × {}   ·   {} frames   ·   {} workers",
+                resp["width"], resp["height"], resp["frames"], resp["workers"])];
+            let (verb, count) = if resp["action"] == "analyze" {
+                ("Eligible", &resp["eligible_frames"])
+            } else {
+                ("Corrected", &resp["corrected_frames"])
+            };
+            lines.push(format!("{verb}  {count}    ·    Blinks  {}    ·    Outside range  {}    ·    No face  {}",
+                resp["blink_frames"], resp["outside_frames"], resp["no_face_frames"]));
+            let face = &resp["landmarks"];
+            if let (Some(yaw), Some(pitch)) = (face["yaw_degrees"].as_f64(), face["pitch_degrees"].as_f64()) {
+                lines.push(format!("Gaze at frame {}    ·    Horizontal {yaw:.1}°    ·    Vertical {pitch:.1}°", resp["landmark_frame"]));
+            }
+            if let Some(path) = resp["output"].as_str() {
+                push_wrapped(&mut lines, path.to_owned());
+            }
+            return Some((lines, "Eye contact"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11232,6 +11255,7 @@ fn operation_result_lines(
                 | "premiere_ingest"
                 | "halftone_print"
                 | "watercolor_effect"
+                | "eye_contact_correction"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11799,12 +11823,16 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    eye_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.eye_cancel {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11903,6 +11931,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            eye_cancel: None,
             quality: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
@@ -11912,6 +11941,16 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "eye_contact_correction" {
+            fields.retain(|field| match field.split(':').next() {
+                Some("source") => matches!(self.action, "correct" | "analyze"),
+                Some("output") => matches!(self.action, "correct" | "camera"),
+                Some("device" | "duration_ms") => self.action == "camera",
+                Some("live_enabled") => self.action == "live",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13175,6 +13214,7 @@ impl OperationPanel {
                 | "recording_pause"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "eye_contact_correction"
                 | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
@@ -14643,6 +14683,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-eye-contact" {
+            if let Some(cancel) = &self.operation.eye_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15024,7 +15070,11 @@ impl App {
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
-            self.operation.action = if value == "watch_state" {
+            self.operation.action = if value == "eye_contact_correction" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                "correct"
+            } else if value == "watch_state" {
                 self.operation.source.clear();
                 "continue"
             } else if value == "transport_srt" {
@@ -15151,7 +15201,7 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video") {
+            } else if matches!(value, "time_remap" | "spherical_video" | "eye_contact_correction") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -15166,6 +15216,10 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "eye_contact_correction" {
+                let live = self.operation.remap_defaults["live_enabled"] == true;
+                self.operation.bool_defaults.insert("live_enabled".into(), live);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16737,7 +16791,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "eye_contact_correction" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.eye_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &cancel));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17045,18 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "eye_contact_correction" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Video path".into(),
+                "output" => "MP4 or MOV path".into(),
+                "device" => "Configured camera".into(),
+                "duration_ms" => "Enter recording length".into(),
+                "workers" if default == 0 => "Automatic".into(),
+                "analysis_width" if default == 0 => "Source width".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17439,12 +17510,19 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.eye_cancel = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
+                        if self.operation.kind == "eye_contact_correction" && v["action"] == "live" {
+                            self.operation.remap_defaults = v["settings"].clone();
+                            if let Ok(registry) = crate::engine_cli::runtime_settings() {
+                                self.studio_settings = registry;
+                            }
+                        }
                         if self.operation.kind == "ad_breaks" && v["action"] == "analyze" {
                             self.operation.review_source = v["source"].as_str().map(str::to_owned);
                             if let Some(cuts) = v["proposed_cuts"].as_array() {
@@ -18270,6 +18348,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("eye_contact_correction", "correct") => "Video",
+                ("eye_contact_correction", "analyze") => "Analyze",
+                ("eye_contact_correction", "camera") => "Record",
+                ("eye_contact_correction", "live") => "Studio",
                 ("ad_breaks", "auto") => "Auto cut",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
@@ -18668,7 +18750,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "eye_contact_correction" && key == "live_enabled" {
+                    format!("Studio cameras   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19091,7 +19175,25 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "eye_contact_correction" {
+                    match key {
+                        "source" => "Recorded video",
+                        "output" => "Corrected video",
+                        "device" => "Camera name, path or index",
+                        "duration_ms" => "Capture duration (ms)",
+                        "correction_strength" => "Correction strength (0–1)",
+                        "blink_sensitivity" => "Blink sensitivity (0–1)",
+                        "gaze_yaw_low" => "Horizontal fade start (°)",
+                        "gaze_yaw_high" => "Horizontal cutoff (°)",
+                        "gaze_pitch_low" => "Vertical fade start (°)",
+                        "gaze_pitch_high" => "Vertical cutoff (°)",
+                        "temporal_smoothing" => "Gaze smoothing (0–1)",
+                        "min_confidence" => "Minimum confidence (0–1)",
+                        "analysis_width" => "Analysis width (px, 0 for source)",
+                        "workers" => "CPU workers (0 for auto)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19415,6 +19517,13 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "eye_contact_correction" {
+                match self.operation.action {
+                    "live" => "Save defaults",
+                    "camera" => "Record camera",
+                    "analyze" => "Analyze gaze",
+                    _ => "Correct video",
+                }
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19464,7 +19573,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.eye_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-eye-contact", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -36673,6 +36784,89 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn eye_contact_gui_fields_defaults_video_live_and_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("eye-contact-ui");
+        let source = data.path.join("presenter.mov");
+        let output = data.path.join("corrected.mov");
+        crate::engine_cli::eye_contact_media::material::movie(&source);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:eye_contact_correction:{"blink_sensitivity":0.22,"workers":1}"#).unwrap();
+        assert!(app.action(r#"cfg:set:eye_contact_correction:{"gaze_pitch_low":40}"#).is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "eye_contact_correction").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:eye_contact_correction"));
+        app.action("op:kind:eye_contact_correction").unwrap();
+        assert_eq!(app.operation.action, "correct");
+        assert_eq!(app.operation.remap_defaults["blink_sensitivity"], 0.22);
+        app.draw(&mut canvas);
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_LIBRARY_TEST_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(name);
+                c.save_snapshot(path.to_str().unwrap(), "Operations");
+            }
+        };
+        snapshot(&mut canvas, "eye-contact.png");
+        for key in ["source", "output", "correction_strength", "blink_sensitivity",
+            "gaze_yaw_low", "gaze_yaw_high", "gaze_pitch_low", "gaze_pitch_high", "temporal_smoothing"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")), "{key}");
+        }
+        for (key, value) in [("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("correction_strength", "0.8"), ("gaze_pitch_high", "27")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["workers", "analysis_width", "min_confidence"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")));
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["corrected_frames"], 3);
+        assert_eq!(result["blink_frames"], 2);
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["settings"]["correction_strength"], 0.8);
+        assert_eq!(result["settings"]["gaze_pitch_high"].as_f64(), Some(27.));
+        let old = fs::read(&output).unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "eye-contact-result.png");
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-eye-contact").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        app.operation.source = data.path.join("missing.mov").to_string_lossy().into();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("source"), "{}", app.operation.result);
+        assert!(fs::read(&output).unwrap() == old);
+        app.operation.source = source.to_string_lossy().into();
+        app.action("op:action:analyze").unwrap();
+        execute(&mut app, &mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["eligible_frames"], 3);
+        assert_eq!(report["corrected_frames"], 0);
+        app.action("op:action:camera").unwrap();
+        app.draw(&mut canvas);
+        for key in ["device", "output", "duration_ms"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")));
+        }
+        app.action("op:action:live").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:toggle:live_enabled"));
+        app.action("op:toggle:live_enabled").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(crate::engine_cli::eye_contact_media::live_tracker().unwrap().is_some());
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "eye-contact-studio.png");
     }
 
     #[test]

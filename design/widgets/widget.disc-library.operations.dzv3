@@ -4,8 +4,34 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:1b7d1e5f7c513f3a07db9b80fe415a80ed059536551a124007c8363c6291fde9",
   "controls": {
+    "eye_contact_correction": {
+      "label": "Eye contact correction",
+      "actions": [
+        "correct",
+        "analyze",
+        "camera",
+        "live"
+      ],
+      "fields": [
+        "source:path",
+        "device:text",
+        "output:path",
+        "duration_ms:uint",
+        "live_enabled:bool",
+        "correction_strength:float",
+        "blink_sensitivity:float",
+        "gaze_yaw_low:float",
+        "gaze_yaw_high:float",
+        "gaze_pitch_low:float",
+        "gaze_pitch_high:float",
+        "temporal_smoothing:float",
+        "min_confidence:float",
+        "analysis_width:uint",
+        "workers:uint"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [

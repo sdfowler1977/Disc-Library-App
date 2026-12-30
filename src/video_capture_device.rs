@@ -1439,6 +1439,7 @@ pub struct VideoCaptureFrameSource {
     device: CaptureDeviceInfo,
     request: CaptureRequest,
     session: Option<CaptureSession>,
+    eye_contact: Option<disc_library::eye_contact::Tracker>,
 }
 
 impl VideoCaptureFrameSource {
@@ -1451,6 +1452,7 @@ impl VideoCaptureFrameSource {
             device,
             request,
             session: None,
+            eye_contact: None,
         }
     }
 }
@@ -1467,7 +1469,10 @@ impl FrameSource for VideoCaptureFrameSource {
             Some(frame) => frame,
             None => return Ok(None),
         };
-        let bgra = to_bgra(&captured)?;
+        let mut bgra = to_bgra(&captured)?;
+        if let Some(filter) = &mut self.eye_contact {
+            filter.filter_bgra(&mut bgra, captured.width as usize, captured.height as usize)?;
+        }
         Frame::from_bgra(captured.width, captured.height, captured.pts_ms, bgra).map(Some)
     }
 }
@@ -1483,15 +1488,22 @@ pub fn register(registry: &mut SourceRegistry, id: &str) -> R<()> {
         .find(|candidate| candidate.index == index)
         .ok_or_else(|| format!("Capture device {index} is not present."))?;
     let selection = selection_for(&device, None, None, None, None, None)?;
-    registry.register(
-        id,
-        Box::new(VideoCaptureFrameSource::new(
-            id.to_owned(),
-            device,
-            selection.request,
-        )),
-    );
+    let mut source = VideoCaptureFrameSource::new(id.to_owned(), device, selection.request);
+    source.eye_contact = crate::engine_cli::eye_contact_media::live_tracker()?;
+    registry.register(id, Box::new(source));
     Ok(())
+}
+
+/// Open a configured camera for a filter that owns the incoming frames.
+/// The studio filter is not installed twice on this dedicated connection.
+pub(crate) fn camera_source(input: &Value) -> R<(VideoCaptureFrameSource, (u32, u32))> {
+    let (session, selection) = open_session(input)?;
+    let rate = (selection.request.rate_numerator, selection.request.rate_denominator);
+    let mut source = VideoCaptureFrameSource::new(
+        selection.device.name.clone(), selection.device, selection.request,
+    );
+    source.session = Some(session);
+    Ok((source, rate))
 }
 
 // ---------------------------------------------------------------------------

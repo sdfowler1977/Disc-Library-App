@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use crate::disc::R;
 use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
 
+#[path = "eye_contact_media.rs"]
+pub(crate) mod eye_contact_media;
+
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
@@ -7228,6 +7231,7 @@ pub fn help() -> String {
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
+         --eye-contact-correction [correct|analyze|camera|live] JSON    Gaze and blink controls for video and cameras\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
@@ -7528,6 +7532,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
             | "pcx_sequence"
+            | "eye_contact_correction"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -8191,6 +8196,9 @@ fn operation_defaults_inner(
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "eye_contact_correction" {
+        eye_contact_media::settings(&Value::Object(values.clone()), true)?;
+    }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
@@ -8501,6 +8509,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "eye_contact_correction" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            eye_contact_media::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9068,6 +9081,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "eye_contact_correction"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10540,6 +10554,10 @@ fn run_operation_inner(
         "rolling_shutter" => {
             sync_memory_budget_settings()?;
             crate::rolling_shutter::operation(&x)
+        }
+        "eye_contact_correction" => {
+            sync_memory_budget_settings()?;
+            eye_contact_media::operation(&x, None)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;
