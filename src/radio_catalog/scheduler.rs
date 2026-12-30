@@ -29,15 +29,26 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_progress: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_result: Option<Value>,
 }
 
 impl Job {
+    fn needs_completion(&self) -> bool {
+        self.completion.is_some()
+            && self.completion_result.is_none()
+            && self.output.is_some()
+            && matches!(self.state.as_str(), "completing" | "completed")
+    }
+
     fn due(&self, time: u64) -> bool {
-        matches!(
-            self.state.as_str(),
-            "scheduled" | "recording" | "publishing"
-        ) && self.start <= time
+        self.state == "completing"
+            || self.needs_completion()
+            || (matches!(
+                self.state.as_str(),
+                "scheduled" | "recording" | "publishing"
+            ) && self.start <= time)
     }
 
     pub(super) fn temporary(&self) -> PathBuf {
@@ -69,6 +80,7 @@ impl Job {
             attempt: String::new(),
             output: None,
             staged: None,
+            completion_progress: None,
             completion_result: None,
             episode: None,
             ..self.clone()
@@ -99,6 +111,7 @@ fn finish(
 struct Claim {
     store: Store,
     job: Job,
+    resumed_completion: bool,
     // Advisory ownership is released by the OS even on abnormal process exit.
     _lock: File,
 }
@@ -134,8 +147,17 @@ fn claim(store: &Store, id: u64) -> R<Option<Claim>> {
         if !job.due(now()) {
             return Ok(None);
         }
+        let mut resumed_completion = false;
         if job.state == "publishing" {
             // Bytes are already durable on disk; finish publication without re-fetching.
+        } else if job.state == "completing" || job.needs_completion() {
+            // Publication already committed; resume pending completion actions
+            // without re-recording or marking the job missed.
+            resumed_completion = true;
+            job.state = "completing".into();
+            if job.attempt.is_empty() {
+                job.attempt = fresh_attempt_token();
+            }
         } else if job.end() <= now() {
             finish(
                 data,
@@ -151,6 +173,7 @@ fn claim(store: &Store, id: u64) -> R<Option<Claim>> {
         Ok(Some(Claim {
             store: store.clone(),
             job: data.jobs[index].clone(),
+            resumed_completion,
             _lock: lock,
         }))
     })
@@ -189,7 +212,7 @@ impl Claim {
             let duplicate = data.jobs.iter().any(|j| {
                 j.id != job.id
                     && j.episode.as_ref().unwrap_or(&j.entry).id == episode.id
-                    && (matches!(j.state.as_str(), "recording" | "publishing")
+                    && (matches!(j.state.as_str(), "recording" | "publishing" | "completing")
                         || j.output.as_ref().is_some_and(|o| o.path.is_file()))
             });
             data.jobs[i].episode = Some(episode.clone());
@@ -238,7 +261,14 @@ impl Claim {
                 .position(|j| j.id == job.id && j.state == "publishing" && j.attempt == job.attempt)
                 .ok_or("Recording ownership changed")?;
             match publish {
-                Ok(()) => finish(data, i, "completed", String::new(), Some(output)),
+                Ok(()) => {
+                    let next_state = if data.jobs[i].completion.is_some() {
+                        "completing"
+                    } else {
+                        "completed"
+                    };
+                    finish(data, i, next_state, String::new(), Some(output))
+                }
                 Err(e) => finish(
                     data,
                     i,
@@ -248,7 +278,7 @@ impl Claim {
                 ),
             }
         })?;
-        if result.state == "completed" {
+        if matches!(result.state.as_str(), "completed" | "completing") {
             let _ = fs::remove_file(temp);
         }
         Ok(result)
@@ -256,31 +286,99 @@ impl Claim {
 
     fn execute(self, shutdown: &AtomicBool, timeout: Duration, background: bool) -> R<Job> {
         let mut published = self.record_and_publish(shutdown, timeout, background)?;
-        let (Some(plan), Some(media)) = (&published.completion, &published.output) else {
-            return Ok(published);
-        };
-        if published.state != "completed" {
+        if published.state != "completing" && !published.needs_completion() {
             return Ok(published);
         }
+        let (Some(plan), Some(media)) = (&published.completion, &published.output) else {
+            published.state = "completed".into();
+            published.completion_progress = None;
+            if published.completion.is_some() && published.completion_result.is_none() {
+                published.completion_result = Some(json!({
+                    "state": "failed",
+                    "error": "Published media output is missing",
+                }));
+            }
+            self.store.update(|data| {
+                let job = data
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == published.id && j.attempt == published.attempt)
+                    .ok_or("Recording ownership changed")?;
+                job.state = "completed".into();
+                job.completion_progress = None;
+                job.completion_result = published.completion_result.clone();
+                Ok(())
+            })?;
+            return Ok(published);
+        };
         // Publication has committed and released the catalog lock. Keep only
-        // this job's lease while processing, never replay a power request on
-        // restart, and never convert a failed follow-up into a failed capture.
-        let result = (|| {
+        // this job's lease while processing, checkpoint finished steps so
+        // interruptions resume without re-recording, never replay a power
+        // request on restart, and never convert a failed follow-up into a
+        // failed capture.
+        let mut progress = published
+            .completion_progress
+            .clone()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        let job_id = published.id;
+        let job_attempt = published.attempt.clone();
+        let store = &self.store;
+        let mut checkpoint = |state: &Value| -> R<()> {
+            store.update(|data| {
+                let job = data
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == job_id && j.attempt == job_attempt)
+                    .ok_or("Recording ownership changed")?;
+                job.completion_progress = Some(state.clone());
+                Ok(())
+            })
+        };
+        let outcome = (|| {
             if self.store.path() != Store::from_request(None).path() {
                 return Err("Completion actions require the app catalog".to_string());
             }
-            let actions = crate::stream_ingest::RECORDING_ACTIONS.get()
+            let actions = crate::stream_ingest::RECORDING_ACTIONS
+                .get()
                 .ok_or("Recording actions are unavailable in this host")?;
-            (actions.finish)(plan, &media.path, shutdown)
-        })().unwrap_or_else(|error| {
-            let state = if shutdown.load(Ordering::Acquire) { "cancelled" } else { "failed" };
-            json!({"state":state,"error":error})
+            (actions.finish)(
+                plan,
+                &media.path,
+                &mut progress,
+                &mut checkpoint,
+                self.resumed_completion,
+                shutdown,
+            )
+        })();
+        if outcome.is_err() && background && shutdown.load(Ordering::Acquire) {
+            // Graceful background service stop: keep state as "completing" with
+            // any completed-step checkpoints persisted so the next startup resumes.
+            published.completion_progress = progress
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+                .then_some(progress);
+            return Ok(published);
+        }
+        let result = outcome.unwrap_or_else(|error| {
+            let state = if shutdown.load(Ordering::Acquire) {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            json!({"state": state, "error": error})
         });
+        published.state = "completed".into();
+        published.completion_progress = None;
         published.completion_result = Some(result);
         self.store.update(|data| {
-            let job = data.jobs.iter_mut()
+            let job = data
+                .jobs
+                .iter_mut()
                 .find(|j| j.id == published.id && j.attempt == published.attempt)
                 .ok_or("Recording ownership changed")?;
+            job.state = "completed".into();
+            job.completion_progress = None;
             job.completion_result = published.completion_result.clone();
             Ok(())
         })?;
@@ -289,6 +387,9 @@ impl Claim {
 
     fn record_and_publish(&self, shutdown: &AtomicBool, timeout: Duration, background: bool) -> R<Job> {
         let job = &self.job;
+        if job.state == "completing" {
+            return Ok(job.clone());
+        }
         if job.state == "publishing" {
             return self.publish(job);
         }
@@ -426,6 +527,8 @@ pub(super) fn operation(
                     .ok_or("Schedule timestamp overflow")?;
                 job.repeat_seconds = 0;
                 job.error.clear();
+                job.completion_progress = None;
+                job.completion_result = None;
             }
             Ok(json!({"job": job}))
         }),
@@ -505,7 +608,10 @@ pub(super) fn operation(
                 if data.jobs.iter().any(|j| {
                     j.entry.url == entry.url
                         && j.start == start
-                        && matches!(j.state.as_str(), "scheduled" | "recording" | "publishing")
+                        && matches!(
+                            j.state.as_str(),
+                            "scheduled" | "recording" | "publishing" | "completing"
+                        )
                 }) {
                     return Err("This source is already scheduled at that time".into());
                 }
@@ -524,6 +630,7 @@ pub(super) fn operation(
                     output: None,
                     staged: None,
                     completion: req.completion.clone(),
+                    completion_progress: None,
                     completion_result: None,
                 };
                 let immediate = if req.action == "record" {
@@ -533,6 +640,7 @@ pub(super) fn operation(
                     Some(Claim {
                         store: store.clone(),
                         job: job.clone(),
+                        resumed_completion: false,
                         _lock: lock,
                     })
                 } else {
@@ -578,9 +686,18 @@ pub(crate) fn poll_due_jobs(
     let pending_count = data
         .jobs
         .iter()
-        .filter(|j| matches!(j.state.as_str(), "scheduled" | "recording" | "publishing"))
+        .filter(|j| {
+            matches!(
+                j.state.as_str(),
+                "scheduled" | "recording" | "publishing" | "completing"
+            ) || j.needs_completion()
+        })
         .count();
-    let completed_count = data.jobs.iter().filter(|j| j.state == "completed").count();
+    let completed_count = data
+        .jobs
+        .iter()
+        .filter(|j| j.state == "completed" && !j.needs_completion())
+        .count();
     let failed_count = data
         .jobs
         .iter()
@@ -590,7 +707,12 @@ pub(crate) fn poll_due_jobs(
     let mut active: Vec<&Job> = data
         .jobs
         .iter()
-        .filter(|j| matches!(j.state.as_str(), "scheduled" | "recording" | "publishing"))
+        .filter(|j| {
+            matches!(
+                j.state.as_str(),
+                "scheduled" | "recording" | "publishing" | "completing"
+            ) || j.needs_completion()
+        })
         .collect();
     active.sort_by_key(|j| (j.start, j.id));
     let time = now();

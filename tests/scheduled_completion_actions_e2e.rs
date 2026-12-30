@@ -658,3 +658,207 @@ fn served_scheduler_completes_without_manual_run_and_power_cancels_across_proces
         assert!(server.call(OP, json!({"action":"status"}))["pending"].is_null());
     }
 }
+
+#[test]
+fn interrupted_post_publication_completion_resumes_without_rerecording_or_replaying_power() {
+    let d = Scratch::new("resume-after-publish");
+    d.save_profile();
+    let source = d.0.join("broadcast.mp4");
+    movie(&source);
+
+    // 1. Simulate a process crash immediately after publication ("completing" state)
+    //    and a legacy pre-fix crash ("completed" state with completion_result = None),
+    //    both with elapsed recording windows (start = 1) and an unreachable source URL
+    //    so any attempt to re-record would fail or mark the job missed.
+    let folder_a = d.0.join("resumed-a");
+    let folder_b = d.0.join("resumed-b");
+    let folder_c = d.0.join("resumed-c");
+    let base_start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 10;
+    let sched_a = d.request(json!({
+        "action": "schedule",
+        "source": source,
+        "start": base_start,
+        "duration": 120,
+        "repeat_seconds": 604800,
+        "title": "Interrupted completing job",
+        "next_profile": "review",
+        "next_folder": folder_a,
+        "power": "sleep",
+        "confirm_power": true,
+        "confirmation_seconds": 86400
+    }));
+    let sched_b = d.request(json!({
+        "action": "schedule",
+        "source": source,
+        "start": base_start + 10,
+        "duration": 120,
+        "title": "Legacy completed without result",
+        "next_profile": "review",
+        "next_folder": folder_b
+    }));
+    let sched_c = d.request(json!({
+        "action": "schedule",
+        "source": source,
+        "start": base_start + 20,
+        "duration": 120,
+        "title": "Checkpointed partial completion",
+        "next_profile": "review",
+        "next_folder": folder_c,
+        "power": "shutdown",
+        "confirm_power": true,
+        "confirmation_seconds": 86400
+    }));
+
+    // Run once to produce real published recordings, then rewind the catalog to
+    // simulate crashes between publication and final completion_result persistence.
+    let jobs_before = d.cli(&[FLAG, "jobs"]);
+    let catalog = PathBuf::from(jobs_before["catalog_path"].as_str().unwrap());
+    let recordings_dir = d.0.join("radio").join("Recordings");
+    fs::create_dir_all(&recordings_dir).unwrap();
+    let media_a = recordings_dir.join("published-a.mp4");
+    let media_b = recordings_dir.join("published-b.mp4");
+    let media_c = recordings_dir.join("published-c.mp4");
+    fs::copy(&source, &media_a).unwrap();
+    fs::copy(&source, &media_b).unwrap();
+    fs::copy(&source, &media_c).unwrap();
+    let size = fs::metadata(&source).unwrap().len();
+
+    // Pre-populate folder_c with the already-converted file to verify that a
+    // checkpointed conversion step is reused rather than failing on collision.
+    fs::create_dir_all(&folder_c).unwrap();
+    let pre_converted = d.cli(&[
+        "--convert",
+        media_c.to_str().unwrap(),
+        folder_c.join("published-c.mov").to_str().unwrap(),
+        "--profile",
+        "review",
+    ]);
+    assert!(folder_c.join("published-c.mov").is_file());
+
+    let id_a = sched_a["job"]["id"].as_u64().unwrap();
+    let id_b = sched_b["job"]["id"].as_u64().unwrap();
+    let id_c = sched_c["job"]["id"].as_u64().unwrap();
+    let mut data: Value = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    for job in data["jobs"].as_array_mut().unwrap() {
+        let id = job["id"].as_u64().unwrap();
+        job["start"] = json!(1);
+        job["entry"]["url"] = json!("file:///missing-after-publish");
+        job["attempt"] = json!("resumetoken");
+        if id == id_a {
+            job["state"] = json!("completing");
+            job["output"] = json!({"path": media_a, "bytes": size, "segments": 1, "station": "Broadcast", "titles": []});
+            job.as_object_mut().unwrap().remove("completion_result");
+        } else if id == id_b {
+            job["state"] = json!("completed");
+            job["output"] = json!({"path": media_b, "bytes": size, "segments": 1, "station": "Broadcast", "titles": []});
+            job.as_object_mut().unwrap().remove("completion_result");
+        } else if id == id_c {
+            job["state"] = json!("completing");
+            job["output"] = json!({"path": media_c, "bytes": size, "segments": 1, "station": "Broadcast", "titles": []});
+            job["completion_progress"] = json!({
+                "next_profile": "review",
+                "conversion": {
+                    "converted": 1,
+                    "failed": 0,
+                    "workers": 1,
+                    "outputs": [pre_converted],
+                    "errors": []
+                }
+            });
+            job.as_object_mut().unwrap().remove("completion_result");
+        }
+    }
+    let job_count_before = data["jobs"].as_array().unwrap().len();
+    fs::write(&catalog, data.to_string()).unwrap();
+
+    // Resume via run_due: all three jobs must complete without re-recording,
+    // without marking missed, without duplicating successors, and without replaying power.
+    let resumed = d.request(json!({"action": "run_due"}));
+    assert_eq!(resumed["failed"], 0, "{resumed}");
+    assert_eq!(resumed["completion_failures"], 0, "{resumed}");
+    let jobs = resumed["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 3, "{resumed}");
+
+    let res_a = jobs.iter().find(|j| j["id"] == id_a).unwrap();
+    assert_eq!(res_a["state"], "completed", "{res_a}");
+    assert_eq!(res_a["completion_result"]["state"], "cancelled", "{res_a}");
+    assert!(res_a["completion_result"]["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("not replayed"));
+    assert_eq!(res_a["completion_result"]["conversion"]["converted"], 1);
+    check_movie(Path::new(
+        res_a["completion_result"]["conversion"]["outputs"][0]["media"]
+            .as_str()
+            .unwrap(),
+    ));
+
+    let res_b = jobs.iter().find(|j| j["id"] == id_b).unwrap();
+    assert_eq!(res_b["state"], "completed", "{res_b}");
+    assert_eq!(res_b["completion_result"]["state"], "completed", "{res_b}");
+    assert_eq!(res_b["completion_result"]["conversion"]["converted"], 1);
+    check_movie(Path::new(
+        res_b["completion_result"]["conversion"]["outputs"][0]["media"]
+            .as_str()
+            .unwrap(),
+    ));
+
+    let res_c = jobs.iter().find(|j| j["id"] == id_c).unwrap();
+    assert_eq!(res_c["state"], "completed", "{res_c}");
+    assert_eq!(res_c["completion_result"]["state"], "cancelled", "{res_c}");
+    assert_eq!(res_c["completion_result"]["conversion"]["converted"], 1);
+    check_movie(&folder_c.join("published-c.mov"));
+
+    // No power countdown may be armed on recovery, no duplicate successor created,
+    // and another run_due is a clean no-op.
+    assert!(d.cli(&[FLAG, "status"])["pending"].is_null());
+    assert_eq!(d.cli(&[FLAG, "jobs"])["total"], job_count_before);
+    assert_eq!(d.cli(&[FLAG, "run_due"])["jobs"], json!([]));
+
+    // 2. Verify the background scheduler in --serve also automatically resumes a
+    //    durable "completing" job on startup without manual run_due.
+    let folder_bg = d.0.join("resumed-bg");
+    let sched_bg = d.request(json!({
+        "action": "schedule",
+        "source": source,
+        "duration": 120,
+        "title": "Background resumed completing job",
+        "next_profile": "review",
+        "next_folder": folder_bg
+    }));
+    let id_bg = sched_bg["job"]["id"].as_u64().unwrap();
+    let media_bg = recordings_dir.join("published-bg.mp4");
+    fs::copy(&source, &media_bg).unwrap();
+    let mut data: Value = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+    for job in data["jobs"].as_array_mut().unwrap() {
+        if job["id"] == id_bg {
+            job["state"] = json!("completing");
+            job["start"] = json!(1);
+            job["entry"]["url"] = json!("file:///missing-bg-source");
+            job["attempt"] = json!("bgresumetoken");
+            job["output"] = json!({"path": media_bg, "bytes": size, "segments": 1, "station": "Broadcast", "titles": []});
+            job.as_object_mut().unwrap().remove("completion_result");
+        }
+    }
+    fs::write(&catalog, data.to_string()).unwrap();
+
+    let server = Rpc::start(&d);
+    let bg_done = server.wait(|| {
+        let rows = server.call(OP, json!({"action": "jobs", "id": id_bg}));
+        let job = &rows["jobs"][0];
+        assert_ne!(job["state"], "failed", "{job}");
+        assert_ne!(job["state"], "missed", "{job}");
+        (job["state"] == "completed" && job.get("completion_result").is_some())
+            .then(|| job.clone())
+    });
+    assert_eq!(bg_done["completion_result"]["state"], "completed", "{bg_done}");
+    check_movie(Path::new(
+        bg_done["completion_result"]["conversion"]["outputs"][0]["media"]
+            .as_str()
+            .unwrap(),
+    ));
+}

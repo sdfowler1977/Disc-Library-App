@@ -184,62 +184,123 @@ fn check(stopped: &dyn Fn() -> bool) -> R<()> {
     }
 }
 
-fn finish(prepared: Prepared, media: &[PathBuf], stopped: &dyn Fn() -> bool) -> R<Value> {
+fn finish_with_progress(
+    prepared: Prepared,
+    media: &[PathBuf],
+    progress: &mut Value,
+    checkpoint: &mut dyn FnMut(&Value) -> R<()>,
+    resumed: bool,
+    stopped: &dyn Fn() -> bool,
+) -> R<Value> {
     check(stopped)?;
     if media.is_empty() || media.iter().any(|p| !p.is_file()) {
         return Err("A published media file is missing".into());
     }
     let plan = prepared.actions;
     plan.validate()?;
+    if !progress.is_object() {
+        *progress = json!({});
+    }
     let mut result = json!({"state":"completed","files":media.len(),"power":plan.power});
     // Complete all writes before releasing a disc or requesting power.
+    // Checkpoint each completed step so interrupted scheduled jobs resume
+    // without re-executing finished side effects.
     if plan.stop_outputs {
-        result["outputs"] = crate::bridge::stop_completion_outputs()?;
+        let outputs = if let Some(saved) = progress.get("outputs") {
+            saved.clone()
+        } else {
+            let stopped_outputs = crate::bridge::stop_completion_outputs()?;
+            progress["outputs"] = stopped_outputs.clone();
+            checkpoint(progress)?;
+            stopped_outputs
+        };
+        result["outputs"] = outputs;
     }
     if let (Some(profile), Some(folder)) = (&plan.next_profile, &plan.next_folder) {
-        check(stopped)?;
-        let next =
-            conversion_profiles::apply_published(media, folder, profile, plan.workers, || {
-                check(stopped)
-            })?;
-        if next["failed"] != 0 {
-            return Err(format!(
-                "Follow-up profile {profile} failed: {}",
-                next["errors"]
-            ));
-        }
+        let next = if progress.get("next_profile").and_then(Value::as_str) == Some(profile.as_str())
+            && progress.get("conversion").is_some()
+        {
+            progress["conversion"].clone()
+        } else {
+            check(stopped)?;
+            let converted =
+                conversion_profiles::apply_published(media, folder, profile, plan.workers, || {
+                    check(stopped)
+                })?;
+            if converted["failed"] != 0 {
+                return Err(format!(
+                    "Follow-up profile {profile} failed: {}",
+                    converted["errors"]
+                ));
+            }
+            progress["next_profile"] = json!(profile);
+            progress["conversion"] = converted.clone();
+            checkpoint(progress)?;
+            converted
+        };
         result["next_profile"] = json!(profile);
         result["conversion"] = next;
     }
     if let Some(root) = &plan.eject_drive {
-        check(stopped)?;
-        let drive = drive_at(root)?;
-        if prepared.disc_key.as_ref() != Some(&drive.key) {
-            return Err("Disc changed before eject".into());
-        }
-        disc::eject(&drive)?;
-        result["ejected"] = json!(root);
+        let ejected = if let Some(saved) = progress.get("ejected") {
+            saved.clone()
+        } else {
+            check(stopped)?;
+            let drive = drive_at(root)?;
+            if prepared.disc_key.as_ref() != Some(&drive.key) {
+                return Err("Disc changed before eject".into());
+            }
+            disc::eject(&drive)?;
+            let marker = json!(root);
+            progress["ejected"] = marker.clone();
+            checkpoint(progress)?;
+            marker
+        };
+        result["ejected"] = ejected;
     }
     if plan.power != Power::None {
-        check(stopped)?;
-        let submitted = power::request(plan.power, plan.delay(), || check(stopped).is_err())?;
-        result["state"] = json!(if submitted {
-            "power_requested"
+        if resumed {
+            // An interrupted scheduled job never replays a power countdown or OS request after restart.
+            result["state"] = json!("cancelled");
+            result["reason"] = json!("Power action is not replayed after restart");
         } else {
-            "cancelled"
-        });
+            check(stopped)?;
+            let submitted = power::request(plan.power, plan.delay(), || check(stopped).is_err())?;
+            result["state"] = json!(if submitted {
+                "power_requested"
+            } else {
+                "cancelled"
+            });
+        }
     }
     Ok(result)
+}
+
+fn finish(prepared: Prepared, media: &[PathBuf], stopped: &dyn Fn() -> bool) -> R<Value> {
+    let mut progress = json!({});
+    finish_with_progress(
+        prepared,
+        media,
+        &mut progress,
+        &mut |_| Ok(()),
+        false,
+        stopped,
+    )
 }
 
 pub(crate) fn install() {
     stream_ingest::install_recording_actions(stream_ingest::RecordingActions {
         prepare: |request| serde_json::to_value(prepare(request)?).map_err(|e| e.to_string()),
-        finish: |value, path, stop| {
+        finish: |value, path, progress, checkpoint, resumed, stop| {
             let prepared = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-            finish(prepared, &[path.to_path_buf()], &|| {
-                stop.load(Ordering::Acquire)
-            })
+            finish_with_progress(
+                prepared,
+                &[path.to_path_buf()],
+                progress,
+                checkpoint,
+                resumed,
+                &|| stop.load(Ordering::Acquire),
+            )
         },
     });
 }
@@ -445,5 +506,87 @@ mod tests {
         std::fs::write(&output, b"prior output").unwrap();
         assert!(convert(&req, &mut |_, _| Ok(()), &|| true).is_err());
         assert_eq!(std::fs::read(output).unwrap(), b"prior output");
+    }
+
+    #[test]
+    fn resumed_completion_reuses_checkpoints_and_never_replays_power() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("completion-resume");
+        let input = dir.path.join("published.wav");
+        let folder = dir.path.join("copies");
+        crate::file_convert::write_wav(&input, 48000, 2, 16, &vec![1024; 9600]).unwrap();
+        let plan = json!({
+            "next_profile": "edit",
+            "next_folder": folder,
+            "power": "sleep",
+            "confirm_power": true,
+            "confirmation_seconds": 86400
+        });
+        let prepared = prepare(&plan).unwrap();
+        let mut progress = json!({});
+        let mut checkpoints = Vec::new();
+        let first = finish_with_progress(
+            prepared,
+            std::slice::from_ref(&input),
+            &mut progress,
+            &mut |state| {
+                checkpoints.push(state.clone());
+                Ok(())
+            },
+            true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0]["next_profile"], "edit");
+        assert_eq!(checkpoints[0]["conversion"]["converted"], 1);
+        assert_eq!(first["next_profile"], "edit");
+        assert_eq!(first["conversion"]["converted"], 1);
+        assert_eq!(first["state"], "cancelled");
+        assert!(first["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not replayed"));
+        assert!(power::pending().unwrap().is_none());
+
+        // Re-running with the saved checkpoint must reuse the finished follow-up
+        // conversion instead of failing on the already-written destination file.
+        let prepared_again = prepare(&plan).unwrap();
+        let mut checkpoint_calls = 0usize;
+        let second = finish_with_progress(
+            prepared_again,
+            std::slice::from_ref(&input),
+            &mut progress,
+            &mut |_| {
+                checkpoint_calls += 1;
+                Ok(())
+            },
+            true,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(checkpoint_calls, 0);
+        assert_eq!(second["conversion"], first["conversion"]);
+        assert_eq!(second["state"], "cancelled");
+        assert!(power::pending().unwrap().is_none());
+    }
+
+    #[test]
+    fn documentation_contains_no_vendor_or_brand_links() {
+        let doc = include_str!("../docs/scheduled-completion-actions.md").to_ascii_lowercase();
+        for forbidden in [
+            "audials",
+            "bhphotovideo",
+            "manualzz",
+            "learn.microsoft.com",
+            "freedesktop.org",
+            "microsoft",
+            "research references",
+        ] {
+            assert!(
+                !doc.contains(forbidden),
+                "docs/scheduled-completion-actions.md must not reference `{forbidden}`"
+            );
+        }
     }
 }

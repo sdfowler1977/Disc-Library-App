@@ -178,11 +178,13 @@ fn countdown(
 }
 
 pub(super) fn request(action: Power, seconds: u64, stopped: impl Fn() -> bool) -> R<bool> {
-    #[cfg(windows)]
-    use disc_os_ffi::platform_win::request_power;
-    #[cfg(target_os = "linux")]
-    use disc_os_ffi::wayland_pipewire::request_power;
-    countdown(&directory(), action, seconds, stopped, request_power)
+    countdown(
+        &directory(),
+        action,
+        seconds,
+        stopped,
+        disc_os_ffi::power::request_power,
+    )
 }
 
 #[cfg(test)]

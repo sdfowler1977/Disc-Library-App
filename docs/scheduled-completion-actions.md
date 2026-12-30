@@ -13,7 +13,7 @@ When publication succeeds, the following steps run in order.
 3. **Eject disc** takes the mounted optical disc's root path. **Status** lists identified discs. The original disc must still be present when the drive opens.
 4. **Power after completion** defaults to **None**. Select **Sleep** or **Shutdown**, enable **Confirm power**, and choose a positive countdown in seconds (default 60). Changing the power choice clears confirmation. Submitting a job clears both controls. A failed step prevents all later steps, including power.
 
-During the countdown use **Cancel power** in the bottom bar on any page. A second CLI or RPC client using the same app data can query **Status** and cancel by request ID. The job owner stays running through the countdown. Cancellation leaves finished recordings and conversions in place. An interrupted countdown cannot resume or issue an OS request after restart. OS authorization and inhibitors still apply. A submitted request describes what the app asked the OS to do.
+During the countdown use **Cancel power** in the bottom bar on any page. A second CLI or RPC client using the same app data can query **Status** and cancel by request ID. The job owner stays running through the countdown. Cancellation leaves finished recordings and conversions in place. If the process stops after a scheduled recording is published and before its follow-up steps finish, the catalog keeps the pending completion state and checkpoints finished steps so the next scheduler tick or **Run due** resumes remaining non-power actions without re-recording. An interrupted countdown or power request is never replayed after restart. OS authorization and inhibitors still apply. A submitted request describes what the app asked the OS to do.
 
 ## Command line and RPC
 
@@ -33,9 +33,3 @@ The RPC method and tool are both `scheduled_completion_actions`. Send the same f
 The same object accepts `"eject_drive":"/media/Disc"` or an explicit power selection such as `"power":"sleep","confirm_power":true,"confirmation_seconds":120`. The timer begins after all requested writes and device actions finish. A power cancellation applies only to that occurrence. The recording remains playable if a subsequent action fails. Inspect `failed`, `errors`, `completion_result` and, for recording batches, `completion_failures`.
 
 The settings entry accepts only `profile`, `workers` and `confirmation_seconds`. For example, use `--settings-set 'scheduled_completion_actions={"workers":0,"confirmation_seconds":90}'`. Explicit job fields take precedence. Automatic worker selection follows the current resource mode, including all usable cores in YOLO mode. A positive worker count starts exactly that many conversion workers, even when some are idle.
-
-## Research references
-
-The [scheduling guide](https://audials.com/how-to/en/schedule-radio-recordings/) describes timed and weekly recording windows. The [batch conversion reference](https://www.bhphotovideo.com/c/product/1022093-REG/audials_usa_4260114250647_audials_one_11.html/overview) includes automatic shutdown on completion. The [conversion profile guide](https://manualzz.com/doc/28775170/audials-one-12-software-user-manual) describes processing recorded material with saved profiles.
-
-The OS request adapters use the [session manager power methods](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.login1.html), [orderly shutdown](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-exitwindowsex) and [suspend](https://learn.microsoft.com/en-us/windows/win32/api/powrprof/nf-powrprof-setsuspendstate).

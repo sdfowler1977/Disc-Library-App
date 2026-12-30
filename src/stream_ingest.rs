@@ -7532,7 +7532,14 @@ pub(crate) fn radio_extension_for_url_pub(url: &str) -> String {
 /// for both foreground and unattended recording jobs.
 pub struct RecordingActions {
     pub prepare: fn(&serde_json::Value) -> Result<serde_json::Value, String>,
-    pub finish: fn(&serde_json::Value, &Path, &std::sync::atomic::AtomicBool) -> Result<serde_json::Value, String>,
+    pub finish: fn(
+        &serde_json::Value,
+        &Path,
+        &mut serde_json::Value,
+        &mut dyn FnMut(&serde_json::Value) -> Result<(), String>,
+        bool,
+        &std::sync::atomic::AtomicBool,
+    ) -> Result<serde_json::Value, String>,
 }
 
 pub(crate) static RECORDING_ACTIONS: std::sync::OnceLock<RecordingActions> = std::sync::OnceLock::new();
