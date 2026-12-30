@@ -6343,6 +6343,10 @@ fn crop_plane_u16(src: &[u16], src_w: usize, dst_w: usize, dst_h: usize) -> Vec<
 
 /// Pure-Rust multicore CPU AV1 v1.0.0 decoder supporting 8-bit and 10-bit 4:2:0.
 pub struct Av1SoftwareDecoder {
+    /// Frame header quantizer for the most recent displayed picture. A
+    /// show-existing reference consumes no new quantized coefficients.
+    pub displayed_qindex: Option<u8>,
+    pub displayed_keyframe: bool,
     seq: Option<Av1SeqHeader>,
     refs: [Option<Av1RefSlot>; 8],
     ref_cdfs: [Option<Box<Av1TileCdfs>>; 8],
@@ -6356,6 +6360,8 @@ pub struct Av1SoftwareDecoder {
 impl Av1SoftwareDecoder {
     pub fn new() -> Self {
         Self {
+            displayed_qindex: None,
+            displayed_keyframe: false,
             seq: None,
             refs: Default::default(),
             ref_cdfs: Default::default(),
@@ -6428,6 +6434,8 @@ impl Av1SoftwareDecoder {
     /// Decode one AV1 OBU temporal unit / MP4 sample into full-precision 8-bit
     /// or 10-bit `PlanarFrame`.
     pub fn decode_obu_sample_planar(&mut self, sample: &[u8]) -> R<Option<PlanarFrame>> {
+        self.displayed_qindex = None;
+        self.displayed_keyframe = false;
         if sample.is_empty() {
             return Err("AV1 sample is empty".into());
         }
@@ -6455,6 +6463,8 @@ impl Av1SoftwareDecoder {
                         .clone();
                     let fh = parse_av1_uncompressed_header(obu.payload, &seq, &self.refs)?;
                     if fh.show_existing_frame {
+                        self.displayed_qindex = None;
+                        self.displayed_keyframe = false;
                         if let Some(slot) = self.refs[fh.frame_to_show_map_idx & 7].as_ref() {
                             if let Some(cached) = &slot.cached_frame {
                                 self.width = cached.width as usize;
@@ -6479,6 +6489,8 @@ impl Av1SoftwareDecoder {
                         let fh_owned = current_fh.take().unwrap();
                         let decoded = self.decode_frame(&fh_owned, &bitstream, &tiles)?;
                         if fh_owned.show_frame {
+                            self.displayed_qindex = Some(fh_owned.base_q_idx);
+                            self.displayed_keyframe = fh_owned.frame_type == FRAME_TYPE_KEY;
                             shown_frame = Some(decoded);
                         }
                         bitstream.clear();
@@ -6493,6 +6505,8 @@ impl Av1SoftwareDecoder {
                         .clone();
                     let fh = parse_av1_uncompressed_header(obu.payload, &seq, &self.refs)?;
                     if fh.show_existing_frame {
+                        self.displayed_qindex = None;
+                        self.displayed_keyframe = false;
                         if let Some(slot) = self.refs[fh.frame_to_show_map_idx & 7].as_ref() {
                             if let Some(cached) = &slot.cached_frame {
                                 self.width = cached.width as usize;
@@ -6511,6 +6525,8 @@ impl Av1SoftwareDecoder {
                     parse_tile_group_payload(tg_payload, &fh, &mut bitstream, &mut tiles)?;
                     let decoded = self.decode_frame(&fh, &bitstream, &tiles)?;
                     if fh.show_frame {
+                        self.displayed_qindex = Some(fh.base_q_idx);
+                        self.displayed_keyframe = fh.frame_type == FRAME_TYPE_KEY;
                         shown_frame = Some(decoded);
                     }
                     bitstream.clear();

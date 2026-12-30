@@ -15087,7 +15087,42 @@ impl MbSlot {
     }
 }
 
+/// Optional entropy-domain measurements. Keep magnitudes separate by QP,
+/// transform size and prediction mode so unlike quantizers cannot form a comb.
+#[derive(Default)]
+pub struct AvcCodingStats {
+    pub qp: std::collections::BTreeMap<u8, u64>,
+    pub ac: std::collections::BTreeMap<(u8, bool, bool), [u64; 64]>,
+    pub intra: u64,
+    pub skipped: u64,
+    pub blocks: u64,
+    pub bidirectional: bool,
+    pub intra_picture: bool,
+    pub residual_blocks: u64,
+    pub motion_quarters: u64,
+}
+
+impl AvcCodingStats {
+    fn picture(&mut self, buf: &PicWorkBuf, sh: &SliceHeader) {
+        self.bidirectional |= sh.slice_type % 5 == 1;
+        self.intra_picture |= sh.slice_type % 5 == 2;
+        for mb in buf.mbs.iter().filter(|m| m.decoded) {
+            self.blocks += 1;
+            self.intra += u64::from(mb.is_intra);
+            self.skipped += u64::from(mb.is_skipped);
+            self.residual_blocks += u64::from(mb.cbp_luma != 0 || mb.cbf_luma_dc != 0);
+            if !mb.is_ipcm && !mb.is_skipped {
+                *self.qp.entry(mb.qp).or_default() += 1;
+            }
+            for &(x, y) in mb.mv_l0.iter().chain(&mb.mv_l1) {
+                self.motion_quarters += u64::from(x.unsigned_abs()) + u64::from(y.unsigned_abs());
+            }
+        }
+    }
+}
+
 struct PicWorkBuf {
+    coding: Option<Box<AvcCodingStats>>,
     mb_w: usize,
     mb_h: usize,
     coded_w: usize,
@@ -15120,6 +15155,7 @@ impl PicWorkBuf {
             (coded_w / 2) * (coded_h / 2)
         };
         Self {
+            coding: None,
             mb_w,
             mb_h: slice_mb_h,
             coded_w,
@@ -15132,6 +15168,18 @@ impl PicWorkBuf {
             u: vec![128u8; chroma_len],
             v: vec![128u8; chroma_len],
             mbs: vec![MbSlot::fresh(); total],
+        }
+    }
+
+    #[inline]
+    fn measure_ac(&mut self, qp: u8, intra: bool, levels: &[i32]) {
+        if let Some(stats) = self.coding.as_mut() {
+            let hist = stats.ac.entry((qp, levels.len() == 64, intra)).or_insert([0; 64]);
+            for level in &levels[1..] {
+                if let Some(n) = hist.get_mut(level.unsigned_abs() as usize) {
+                    *n += 1;
+                }
+            }
         }
     }
 
@@ -15982,6 +16030,7 @@ impl PicWorkBuf {
         for blk_y in 0..4 {
             for blk_x in 0..4 {
                 let bidx = blk_y * 4 + blk_x;
+                self.measure_ac(qp, true, &ac_q[bidx]);
                 let mut dq = dequant4x4_scaled(&ac_q[bidx], qp, s4);
                 dq[0] = dq_dc[bidx];
                 let idct = inverse_dct_4x4(&dq);
@@ -16544,6 +16593,7 @@ impl PicWorkBuf {
                         }
                     }
                 } else {
+                    self.measure_ac(qp, false, &luma_8x8_q[sub8]);
                     let idct = inverse_dct_8x8(&dequant8x8_scaled(&luma_8x8_q[sub8], qp, s8));
                     for dy in 0..8usize {
                         let row = base_y + (by_y + sy + dy) * stride_y;
@@ -16575,6 +16625,7 @@ impl PicWorkBuf {
                             }
                         }
                     } else {
+                        self.measure_ac(qp, false, &luma_4x4_q[bidx]);
                         let idct = inverse_dct_4x4(&dequant4x4_scaled(&luma_4x4_q[bidx], qp, s4));
                         for dy in 0..4usize {
                             let row = base_y + (by_y + blk_y * 4 + dy) * stride_y;
@@ -17030,6 +17081,7 @@ fn decode_slice_cabac(
                             q[scan8[z]] = zz[z];
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q);
                     let res = inverse_dct_8x8(&dequant8x8_scaled(&q, cur_qp, s8));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 2, pps.constrained_intra_pred);
@@ -17086,6 +17138,7 @@ fn decode_slice_cabac(
                             }
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q);
                     let res = inverse_dct_4x4(&dequant4x4_scaled(&q, cur_qp, s4));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 1, pps.constrained_intra_pred);
@@ -18040,6 +18093,7 @@ fn decode_slice_cavlc(
                             q64[scan8[z]] = zz64[z];
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q64);
                     let res = inverse_dct_8x8(&dequant8x8_scaled(&q64, cur_qp, s8));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 2, pps.constrained_intra_pred);
@@ -18085,6 +18139,7 @@ fn decode_slice_cavlc(
                             q[scan4[z]] = zz[z];
                         }
                     }
+                    buf.measure_ac(cur_qp, true, &q);
                     let res = inverse_dct_4x4(&dequant4x4_scaled(&q, cur_qp, s4));
                     let (ht, hl, htl, htr) =
                         buf.intra_avail_flags(mb_addr, dx, dy, 1, pps.constrained_intra_pred);
@@ -18724,6 +18779,17 @@ impl BaselineH264Decoder {
         &mut self,
         sample: &[u8],
         annex_b: bool,
+        admit: impl FnMut(u64) -> Result<(), String>,
+    ) -> Result<(DecodedYuvFrame, i32, bool, bool), String> {
+        self.decode_with_coding(sample, annex_b, None, admit)
+    }
+
+    /// Collect measurements in the same decode that supplies the picture.
+    pub fn decode_with_coding(
+        &mut self,
+        sample: &[u8],
+        annex_b: bool,
+        coding: Option<&mut AvcCodingStats>,
         mut admit: impl FnMut(u64) -> Result<(), String>,
     ) -> Result<(DecodedYuvFrame, i32, bool, bool), String> {
         let ls = self.nal_length_size;
@@ -18774,7 +18840,8 @@ impl BaselineH264Decoder {
         self.dpb
             .try_reserve_exact(2)
             .map_err(|_| "Cannot allocate AVC reference index")?;
-        let (frame, poc, idr) = self.decode_nal_list(&nals)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(&nals, true, false, coding)?;
+        let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr, self.pending_field_frame.is_some()))
     }
 
@@ -19711,6 +19778,7 @@ impl BaselineH264Decoder {
         nals: &[&[u8]],
         materialize: bool,
         luma_only: bool,
+        coding: Option<&mut AvcCodingStats>,
     ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
         let mut sei_nals = Vec::new();
@@ -19775,6 +19843,10 @@ impl BaselineH264Decoder {
                     first_field_poc = curr_poc;
                     first_field_idr = sh0.is_idr;
                     first_field_bottom = b0.bottom_field;
+                    let mut first_coding = b0.coding.take();
+                    if let Some(stats) = &mut first_coding {
+                        stats.picture(&b0, &sh0);
+                    }
                     self.deblock_picture(&mut b0);
                     let cg0 = self.build_col_grid(&b0);
                     let y_copy = b0.y.clone();
@@ -19797,6 +19869,7 @@ impl BaselineH264Decoder {
                     b1.y = y_copy;
                     b1.u = u_copy;
                     b1.v = v_copy;
+                    b1.coding = first_coding;
                     work_buf = Some(b1);
                 }
             }
@@ -19833,6 +19906,9 @@ impl BaselineH264Decoder {
                         }
                     }
                 }
+                if coding.is_some() {
+                    b.coding = Some(Box::default());
+                }
                 work_buf = Some(b);
             } else if is_new_field {
                 let (p, tp, bp) = self.compute_poc(&sh, &sps);
@@ -19860,6 +19936,10 @@ impl BaselineH264Decoder {
 
         let mut buf = work_buf.ok_or("no decodable H.264 slice")?;
         let sh = last_sh.ok_or("no decodable H.264 slice header")?;
+        if let (Some(out), Some(mut stats)) = (coding, buf.coding.take()) {
+            stats.picture(&buf, &sh);
+            *out = *stats;
+        }
         let sps = self.sps_list[last_sps_id]
             .as_ref()
             .ok_or("missing active SPS")?
@@ -19990,7 +20070,7 @@ impl BaselineH264Decoder {
     }
 
     fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
-        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false, None)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr))
     }
@@ -20034,7 +20114,7 @@ impl BaselineH264Decoder {
     /// avoiding chroma plane allocation and copy work for luma-only analysis.
     pub fn decode_avcc_sample_luma(&mut self, sample: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
         let nals = self.sample_nals(sample)?;
-        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true)?;
+        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true, None)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame.y, frame.width, frame.height))
     }
@@ -20122,7 +20202,7 @@ impl BaselineH264Decoder {
     /// moving megabytes per frame without changing decode work or errors.
     pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {
         let nals = self.sample_nals(sample)?;
-        self.decode_nal_list_impl(&nals, false, false).map(|_| ())
+        self.decode_nal_list_impl(&nals, false, false, None).map(|_| ())
     }
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
