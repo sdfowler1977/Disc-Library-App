@@ -6682,6 +6682,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "subtitle_image_recognition",
+        "Read the picture of image subtitles as text (source, output, format, mode, language, track_language, offset_ms, minimum_confidence, review_threshold, space_gap, workers, overwrite, report)",
+        "{}",
+    ),
+    (
         "dpx_sequence_export",
         "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
@@ -7194,7 +7199,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "library_search",
-        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, min_duration_seconds, max_duration_seconds, has_duplicate, sort, limit, offset, saved, name)",
+        "Search the local media library index (search, save, list_saved, delete_saved, index or reindex; root, directory, workers, digest, query, format, year_min, year_max, resolution, codec, audio_language, subtitle_language, genre, collection, person, artist, album_artist, album, composer, track_number, disc_number, min_bitrate_bps, max_bitrate_bps, has_chapters, has_cover_art, min_duration_seconds, max_duration_seconds, has_duplicate, refresh, fields, sort, limit, offset, saved, name)",
+        "{}",
+    ),
+    (
+        "media_metadata",
+        "In-house descriptive, technical, chapter, cover-art and stream metadata extraction for the audio, video and image containers the library carries (path or root, fields, workers)",
         "{}",
     ),
     (
@@ -7837,6 +7847,54 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.format", "The format the recognised subtitles are written in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("srt".into()),
+        Rule::Choice(&["srt", "vtt", "tx3g"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.mode", "What happens to the original subtitles", ValueType::Text, Unit::Choice,
+        SettingValue::Text("convert".into()),
+        Rule::Choice(&["convert", "keep", "both"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.language", "The language the subtitles are read in", ValueType::Text, Unit::None,
+        SettingValue::Text("eng".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.track_language", "The subtitle track to read, when the source holds more than one", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.offset_ms", "The time every cue is moved by, in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.minimum_confidence", "The confidence below which a cue is held for review", ValueType::Float, Unit::Fraction,
+        SettingValue::Float(0.0), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.review_threshold", "The confidence below which a word is looked at again", ValueType::Float, Unit::Fraction,
+        SettingValue::Float(0.55), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.space_gap", "The gap in pixels that starts a new word, or zero to let the line measure it", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.workers", "The number of workers the frames are read with, or zero for every core", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.overwrite", "Whether an existing output is written over", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "subtitle_image_recognition.report", "The file the report of the reading is written to", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
     ));
     for (key, label, unit, value, rule) in [
         (
@@ -13725,7 +13783,31 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "resolution",
             "genre",
             "collection",
+            "artist",
+            "album",
+            "bitrate",
+            "track",
         ]),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.fields",
+        "Metadata field groups library indexing reads (empty reads every group)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "library.search.refresh",
+        "How library indexing refreshes its documents: re-probe only changed files, or every file",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("incremental".to_owned()),
+        Rule::Choice(&["incremental", "always"]),
         BOTH_MODES,
         3,
     ));
@@ -14097,6 +14179,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "subtitle_image_recognition"
+        || key.starts_with("subtitle_image_recognition.")
         || key == "dpx_sequence_export"
         || key.starts_with("dpx_sequence_export.")
         || key == "radiance_hdr_export"
