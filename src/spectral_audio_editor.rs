@@ -571,7 +571,7 @@ fn reserve_budget(scope: &str, bytes: u64) -> R<BudgetLease> {
 /// Stage twiddles are stored contiguously per radix-2 butterfly stage so the
 /// runtime-dispatched AVX-512F / AVX2+FMA / SSE2 / NEON kernels load full
 /// vector lanes without gather overhead.
-struct Twiddles {
+pub(crate) struct Twiddles {
     n: usize,
     isa: FftIsa,
     bitrev: Vec<usize>,
@@ -581,7 +581,7 @@ struct Twiddles {
 }
 
 impl Twiddles {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         let mut bitrev = vec![0usize; n];
         let mut j = 0usize;
         for slot in bitrev.iter_mut().skip(1) {
@@ -624,7 +624,7 @@ impl Twiddles {
         self.isa
     }
 
-    fn fft(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+    pub(crate) fn fft(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
         self.fft_with_isa(re, im, inverse, self.isa);
     }
 

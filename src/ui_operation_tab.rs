@@ -10815,6 +10815,30 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_bass_enhancement" {
+            let mut lines = vec![format!(
+                "Bass enhancement   ·   {} dB below {} Hz",
+                resp["gain_db"], resp["cutoff_hz"]
+            )];
+            lines.push(format!("Original bass {}%   ·   Harmonics {}%   ·   Output {} dB",
+                resp["original_bass"].as_f64().unwrap_or_default() * 100.0,
+                resp["harmonics"].as_f64().unwrap_or_default() * 100.0, resp["output_db"]));
+            for track in resp["tracks"].as_array().into_iter().flatten() {
+                lines.push(format!("Track {}   ·   {} channels   ·   {} Hz   ·   {} frames",
+                    track["track"], track["channels"], track["sample_rate"], track["frames"]));
+                lines.push(format!("Peak {:.4} → {:.4}   ·   Bass change {:.1}%",
+                    track["input_peak"].as_f64().unwrap_or_default(), track["output_peak"].as_f64().unwrap_or_default(),
+                    track["effect_scale"].as_f64().unwrap_or_default() * 100.0));
+                if let Some(backend) = track["preview"]["backend"].as_str() {
+                    let mode = if track["preview"]["hardware_active"] == true { "Playback" } else { "Meter only" };
+                    lines.push(format!("{mode}   ·   {backend}"));
+                }
+            }
+            lines.push(format!("{} CPU workers   ·   {}",
+                resp["workers_used"], resp["resource_mode"].as_str().unwrap_or_default()));
+            if let Some(path) = resp["output"].as_str() { push_wrapped(&mut lines, format!("Saved   {path}")); }
+            return Some((lines, "Soundtrack"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11221,6 +11245,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_bass_enhancement"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "live_voice_chain"
@@ -11800,11 +11825,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    bass_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.bass_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11933,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            bass_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11942,15 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "audio_bass_enhancement" {
+            let preview = self.field("action") == "preview";
+            fields.retain(|field| match field.split(':').next() {
+                Some("hardware") => preview,
+                Some("output" | "overwrite" | "bitrate_kbps") => !preview,
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13080,7 +13119,9 @@ impl OperationPanel {
 
     fn display_choice(&self, key: &str) -> &str {
         let raw = self.field(key);
-        if raw.is_empty() && self.kind == "live_voice_chain" {
+        if raw.is_empty() && self.kind == "audio_bass_enhancement" {
+            self.remap_defaults[key].as_str().unwrap_or("render")
+        } else if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else {
             raw
@@ -13120,7 +13161,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_bass_enhancement") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14643,6 +14684,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-bass" {
+            if let Some(stop) = &self.operation.bass_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15151,6 +15199,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "audio_bass_enhancement" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::bass_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -15166,6 +15219,11 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "audio_bass_enhancement" {
+                let protect = self.operation.remap_defaults["protect_peaks"].as_bool().unwrap_or(true);
+                self.operation.bool_defaults.insert("protect_peaks".into(), protect);
+                self.operation.bool_defaults.insert("hardware".into(), true);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16728,7 +16786,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_bass_enhancement") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16795,14 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "audio_bass_enhancement" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.bass_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&stop, || crate::engine_cli::gui_operation(&name, &payload));
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17050,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "audio_bass_enhancement" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" => "New file path".into(),
+                "track" => "All tracks".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                "bitrate_kbps" if default.is_null() || default == 0 => "Automatic".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,6 +17515,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.bass_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18668,7 +18744,14 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "audio_bass_enhancement" {
+                    let caption = match key {
+                        "overwrite" => "Replace output",
+                        "hardware" => "Speaker playback",
+                        _ => "Protect peaks",
+                    };
+                    format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18758,6 +18841,8 @@ impl App {
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_bass_enhancement", "resource_mode") => "Resource mode".into(),
+                        ("audio_bass_enhancement", "action") => "Output mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -18945,7 +19030,9 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "audio_bass_enhancement" {
+                        match *choice { "preview" => "Preview", "render" => "Render", other => other }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19091,7 +19178,16 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "audio_bass_enhancement" {
+                    match key {
+                        "source" => "Source", "output" => "Output file",
+                        "gain_db" => "Bass gain (dB)", "cutoff_hz" => "Cutoff (Hz)",
+                        "harmonics" => "Harmonics (0–1)", "original_bass" => "Original bass (0–1)",
+                        "output_db" => "Output level (dB)", "track" => "Audio track (from 0)",
+                        "workers" => "CPU workers (0 for auto)",
+                        "bitrate_kbps" => "Lossy bitrate (kbps)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19449,6 +19545,8 @@ impl App {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
+            } else if self.operation.kind == "audio_bass_enhancement" {
+                if self.operation.field("action") == "preview" { "Preview audio" } else { "Render file" }
             } else if self.operation.kind == "library_export" {
                 match self.operation.action {
                     "export" if self.operation.effective_bool("dry_run") => "Preview export",
@@ -19464,7 +19562,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.bass_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bass", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -30938,6 +31038,98 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_bass_enhancement_panel_controls_preview_cancellation_and_render() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bass-panel");
+        let source = data.path.join("tone.wav");
+        let output = data.path.join("render.wav");
+        let samples = (0..48_000).map(|i| {
+            (0.12 * (std::f64::consts::TAU * 48.0 * i as f64 / 48_000.0).sin()) as f32
+        }).collect();
+        crate::audio_mastering::write_wave(&source, &crate::audio_mastering::Soundtrack::new(48_000, 1, samples),
+            crate::audio_mastering::WaveFormat::Pcm24).unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(), r#"audio_bass_enhancement={"gain_db":2,"protect_peaks":false,"workers":1}"#.into(),
+        ]).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_bass_enhancement").unwrap();
+        assert_eq!(app.operation.remap_defaults["gain_db"], 2);
+        assert!(!app.operation.effective_bool("protect_peaks"));
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, if page == 0 { "bass-controls" } else { "bass-output" });
+            for spec in app.operation.visible_fields().into_iter().skip(page*9).take(9) {
+                let mut parts = spec.split(':');
+                let key = parts.next().unwrap();
+                let action = match parts.next().unwrap() {
+                    "bool" => format!("op:toggle:{key}"),
+                    "choice" => format!("op:choice:{key}:"),
+                    _ => format!("op:field:{key}"),
+                };
+                assert!(app.hits.iter().any(|hit| hit.action.starts_with(&action)), "{action}");
+            }
+        }
+        for (page, name, text) in [
+            (0,"source",source.to_str().unwrap()), (0,"output",output.to_str().unwrap()),
+            (0,"gain_db","6"),(0,"cutoff_hz","180"),(0,"original_bass","0.9"),
+            (0,"harmonics","0.35"), (0,"output_db","-1"), (1,"workers","3"), (1,"track","0"),
+        ] {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.action(&format!("op:field:{name}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:choice:resource_mode:performance").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.action("op:toggle:protect_peaks").unwrap();
+        app.action("op:choice:action:preview").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:toggle:hardware"));
+        app.action("op:toggle:hardware").unwrap();
+        execute(&mut app,&mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["tracks"][0]["preview"]["frames"],48_000);
+        assert!(!output.exists());
+        app.action("op:fields:0").unwrap();
+        app.action("op:choice:action:render").unwrap();
+        fs::write(&output,b"keep").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-bass").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}",app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(),b"keep");
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:fields:0").unwrap();
+        execute(&mut app,&mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["gain_db"],6.0);
+        assert_eq!(report["harmonics"],0.35);
+        assert_eq!(report["original_bass"],0.9);
+        assert_eq!(report["cutoff_hz"],180.0);
+        assert_eq!(report["output_db"],-1.0);
+        assert_eq!(report["protect_peaks"],true);
+        assert_eq!(report["workers_used"],3);
+        assert_eq!(report["resource_mode"],"performance");
+        let out = crate::audio_mastering::read_wave(&output).unwrap();
+        assert_eq!(out.frames(),48_000);
+        assert!(out.samples.iter().any(|&v| v.abs() > 0.17));
+        let (lines,_) = operation_result_lines("audio_bass_enhancement",Some(report),&app.operation.result).unwrap();
+        assert!(lines.iter().any(|l| l.contains("48000 frames")));
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "bass-result");
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.starts_with("Error"));
     }
 
     #[test]

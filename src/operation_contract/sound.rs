@@ -4,6 +4,20 @@ use serde_json::{json, Value};
 /// handler's scalar and structured inputs. Nested records are closed so a
 /// misspelled control cannot silently change a different part of a render.
 pub(super) fn properties(name: &str, props: &mut Value) {
+    if name == "audio_bass_enhancement" {
+        for key in ["source", "output"] {
+            props[key]["minLength"] = json!(1);
+        }
+        for key in ["harmonics", "original_bass"] {
+            props[key] = json!({"type":"number","minimum":0,"maximum":1});
+        }
+        props["cutoff_hz"]["exclusiveMinimum"] = json!(0);
+        props["cutoff_hz"]["description"] = json!("Upper bass limit in Hz, below the track Nyquist frequency");
+        props["track"]["description"] = json!("Audio track in file order, starting at zero. Omit for all tracks.");
+        props["workers"]["description"] = json!("CPU workers. Zero selects available cores.");
+        props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+        return;
+    }
     if !matches!(
         name,
         "studio_audio_mixer"

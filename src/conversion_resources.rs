@@ -93,6 +93,10 @@ impl Profile {
     }
 
     pub fn current(config: BudgetConfig) -> Self {
+        Self::from_policy(config.to_policy(memory_budget::measure()))
+    }
+
+    pub fn from_policy(policy: BudgetPolicy) -> Self {
         let ledger = memory_budget::shared_ledger()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -103,7 +107,7 @@ impl Profile {
         };
         drop(ledger);
         Self::plan(
-            config.to_policy(memory_budget::measure()),
+            policy,
             resident,
             memory_budget::host_cpu_cores(),
         )

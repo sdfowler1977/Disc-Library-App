@@ -2215,7 +2215,7 @@ pub(crate) fn read_matroska_audio_track(
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
-fn read_matroska_audio_track_inner(
+pub(crate) fn read_matroska_audio_track_inner(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,
@@ -2701,6 +2701,40 @@ fn scan_avi_headers_streaming(
         Ok(())
     })?;
     Ok((streams, movie))
+}
+
+/// Locations of interleaved audio chunks in physical stream order. A
+/// length-preserving PCM edit can leave every picture and index in place.
+pub(crate) struct AviAudioChunks {
+    pub format: Vec<u8>,
+    pub chunks: Vec<std::ops::Range<usize>>,
+}
+
+pub(crate) fn avi_audio_chunks(path: &Path) -> Result<(bool, Vec<AviAudioChunks>), String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut budget = ParseBudget::system();
+    let (streams, movie) = scan_avi_headers_streaming(&mut file, &mut budget)?;
+    let video = streams.iter().any(|s| &s.kind == b"vids");
+    let mut audio = Vec::new();
+    let mut ids = Vec::new();
+    for (index, stream) in streams.into_iter().enumerate() {
+        if &stream.kind == b"auds" {
+            ids.push(index);
+            audio.push(AviAudioChunks { format: stream.format, chunks: Vec::new() });
+        }
+    }
+    avi_movie(&mut file, movie.ok_or("Missing AVI media")?, |_, tag, span| {
+        if &tag[2..] == b"wb" {
+            let id = std::str::from_utf8(&tag[..2]).ok().and_then(|s| s.parse::<usize>().ok())
+                .ok_or("Invalid AVI stream index")?;
+            let index = ids.iter().position(|&n| n == id).ok_or("Unknown AVI audio stream")?;
+            let start = usize::try_from(span.start).map_err(|_| "AVI offset overflow")?;
+            let end = usize::try_from(span.end).map_err(|_| "AVI offset overflow")?;
+            budget.push(&mut audio[index].chunks, start..end)?;
+        }
+        Ok(())
+    })?;
+    Ok((video, audio))
 }
 
 fn read_avi_audio_track_inner(

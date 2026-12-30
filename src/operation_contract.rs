@@ -495,6 +495,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
     }
+    if name == "audio_bass_enhancement" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);

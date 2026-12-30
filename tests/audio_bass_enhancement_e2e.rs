@@ -1,0 +1,552 @@
+// SPDX-License-Identifier: MITNC-1.0
+//! Public bass controls, independent sample measurements and playable movies.
+#[path = "support/movie_rpc.rs"]
+mod rpc;
+
+use disc_library::{
+    audio_codecs::{alac, flac, PcmTrack},
+    media_pipeline::{
+        compute::ComputeTopology,
+        h264::{BaselineH264Decoder, RealH264Encoder},
+        mkv::{self, MkvAudioTrack, MkvPacket, MkvVideoTrack},
+        mp4::{self, AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
+        types::{MediaTags, MemoryPolicy},
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    f64::consts::TAU,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+const EFFECT: &str = "audio_bass_enhancement";
+const FLAG: &str = "--audio-bass-enhancement";
+const RATE: u32 = 48000;
+
+struct Case(PathBuf);
+impl Case {
+    fn new(name: &str) -> Self {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("bass-{}-{name}", std::process::id()));
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn cli(&self, args: &[&str], success: bool) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .args(args)
+            .current_dir(&self.0)
+            .env("DISC_LIBRARY_DATA", &self.0)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            success,
+            "{args:?} {stdout} {stderr}"
+        );
+        if success {
+            stdout
+        } else {
+            format!("{stdout} {stderr}")
+        }
+    }
+    fn render(&self, args: &[&str]) -> Value {
+        let stdout = self.cli(args, true);
+        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{stdout}"))
+    }
+}
+impl Drop for Case {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sine(i: usize, frequency: f64) -> f64 {
+    (TAU * frequency * i as f64 / RATE as f64).sin()
+}
+fn stereo() -> PcmTrack {
+    PcmTrack::new(
+        RATE,
+        2,
+        (0..RATE as usize)
+            .flat_map(|i| {
+                [
+                    (0.12 * sine(i, 48.) + 0.07 * sine(i, 1800.)) as f32,
+                    (0.16 * sine(i, 720.)) as f32,
+                ]
+            })
+            .collect(),
+    )
+}
+fn measure(pcm: &[f32], channel: usize, frequency: f64, expected: f64) {
+    let middle = RATE as usize / 4..3 * RATE as usize / 4;
+    let measured = middle
+        .clone()
+        .map(|i| f64::from(pcm[2 * i + channel]) * sine(i, frequency))
+        .sum::<f64>()
+        * 2.0
+        / middle.len() as f64;
+    assert!(
+        (measured - expected).abs() < 0.00008,
+        "{frequency} Hz in channel {channel}: {measured}, expected {expected}"
+    );
+}
+
+fn wave(path: &Path) -> Vec<u8> {
+    let mut data = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x02\0".to_vec();
+    data.extend(RATE.to_le_bytes());
+    data.extend((RATE * 4).to_le_bytes());
+    data.extend(b"\x04\0\x10\0data");
+    data.extend((RATE * 4).to_le_bytes());
+    for x in stereo().samples {
+        data.extend(((x * 32768.).round() as i16).to_le_bytes());
+    }
+    data.extend(b"LIST\x12\0\0\0INFOINAM\x06\0\0\0Study\0");
+    let size = data.len() as u32 - 8;
+    data[4..8].copy_from_slice(&size.to_le_bytes());
+    fs::write(path, &data).unwrap();
+    data
+}
+fn read_wave(path: &Path, original: &[u8]) -> Vec<f32> {
+    let bytes = fs::read(path).unwrap();
+    let end = 44 + RATE as usize * 4;
+    assert_eq!(&bytes[..44], &original[..44]);
+    assert_eq!(&bytes[end..], &original[end..]);
+    bytes[44..end]
+        .chunks_exact(2)
+        .map(|c| f32::from(i16::from_le_bytes(c.try_into().unwrap())) / 32768.)
+        .collect()
+}
+
+#[test]
+fn cli_levels_defaults_workers_and_publication() {
+    let case = Case::new("wave");
+    let source = case.0.join("study.wav");
+    let input = wave(&source);
+    case.cli(
+        &[
+            "--settings-set",
+            r#"audio_bass_enhancement={"gain_db":3,"cutoff_hz":190,"workers":1}"#,
+        ],
+        true,
+    );
+    let info = case.render(&[
+        FLAG,
+        "study.wav",
+        "full.wav",
+        "--gain-db",
+        "6.020599913279624",
+        "--harmonics",
+        "0",
+        "--workers",
+        "37",
+        "--resource-mode",
+        "yolo",
+    ]);
+    assert_eq!(info["cutoff_hz"], 190);
+    assert_eq!(info["workers"], 37);
+    assert_eq!(info["workers_used"], 37);
+    let samples = read_wave(&case.0.join("full.wav"), &input);
+    measure(&samples, 0, 48., 0.24);
+    measure(&samples, 0, 1800., 0.07);
+    measure(&samples, 1, 720., 0.16);
+    measure(&samples, 1, 48., 0.);
+    let saved = case.render(&[
+        FLAG,
+        "study.wav",
+        "mix.wav",
+        "--original-bass",
+        "0.5",
+        "--output-db",
+        "-6.020599913279624",
+        "--protect-peaks",
+        "false",
+        "--harmonics",
+        "0",
+        "--cutoff-hz",
+        "150",
+    ]);
+    assert_eq!(saved["gain_db"], 3);
+    assert_eq!(saved["workers_used"], 1);
+    let mix = read_wave(&case.0.join("mix.wav"), &input);
+    measure(&mix, 0, 48., 0.03 * 10f64.powf(3. / 20.));
+    measure(&mix, 0, 1800., 0.035);
+    let preview = case.render(&[
+        FLAG,
+        "study.wav",
+        "--action",
+        "preview",
+        "--hardware",
+        "false",
+    ]);
+    assert_eq!(preview["tracks"][0]["preview"]["frames"], RATE);
+    assert_eq!(preview["tracks"][0]["preview"]["hardware_active"], false);
+    let dest = case.0.join("mix.wav");
+    let original = fs::read(&dest).unwrap();
+    case.cli(&[FLAG, "study.wav", "mix.wav"], false);
+    for (option, value) in [
+        ("--track", "1"),
+        ("--harmonics", "1.1"),
+        ("--cutoff-hz", "24000"),
+        ("--workers", "-1"),
+        ("--gain-db", "9000"),
+        ("--unknown", "42"),
+    ] {
+        case.cli(
+            &[
+                FLAG,
+                "study.wav",
+                "mix.wav",
+                "--overwrite",
+                "true",
+                option,
+                value,
+            ],
+            false,
+        );
+        assert_eq!(fs::read(&dest).unwrap(), original);
+    }
+    fs::hard_link(&source, case.0.join("alias.wav")).unwrap();
+    case.cli(
+        &[FLAG, "study.wav", "alias.wav", "--overwrite", "true"],
+        false,
+    );
+    assert_eq!(fs::read(&source).unwrap(), input);
+    assert!(!fs::read_dir(&case.0).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with(".bass-")));
+}
+
+#[test]
+fn served_schema_failure_isolation_and_render() {
+    let case = Case::new("serve");
+    let source = case.0.join("study.wav");
+    let input = wave(&source);
+    let output = case.0.join("result.wav");
+    fs::write(&output, b"leave this alone").unwrap();
+    rpc::enable_mcp_settings(&case.0);
+    let (_server, port, key) = rpc::start_serve(&case.0);
+    let list = rpc::rpc_call(port, &key, "tools/list", json!({}));
+    let schema = &list["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == EFFECT)
+        .unwrap()["inputSchema"];
+    for field in [
+        "source",
+        "output",
+        "gain_db",
+        "cutoff_hz",
+        "harmonics",
+        "original_bass",
+        "output_db",
+        "workers",
+        "resource_mode",
+        "action",
+        "track",
+        "hardware",
+        "overwrite",
+        "bitrate_kbps",
+        "protect_peaks",
+    ] {
+        assert!(schema["properties"][field].is_object(), "{field} {schema}");
+    }
+    for args in [
+        json!({"source":case.0.join("absent.wav"),"output":output,"overwrite":true}),
+        json!({"source":source,"output":output,"overwrite":true,"original_bass":-0.3}),
+    ] {
+        let error = rpc::rpc_call(
+            port,
+            &key,
+            "tools/call",
+            json!({"name":EFFECT,"arguments":args}),
+        );
+        assert_eq!(error["isError"], true, "{error}");
+        assert_eq!(fs::read(&output).unwrap(), b"leave this alone");
+    }
+    let pref = rpc::tool_call(port, &key, "settings_get", json!({"key":EFFECT}));
+    assert_eq!(pref["key"], EFFECT);
+    let result = rpc::tool_call(
+        port,
+        &key,
+        EFFECT,
+        json!({"source":source,"output":output,"overwrite":true,
+        "harmonics":0.6,"original_bass":0.0,"gain_db":0,"cutoff_hz":180,"output_db":0,
+        "protect_peaks":true,"workers":3,"resource_mode":"performance","track":0}),
+    );
+    assert_eq!(result["workers_used"], 3);
+    let samples = read_wave(&output, &input);
+    measure(&samples, 0, 48., 0.);
+    measure(&samples, 0, 1800., 0.07);
+    measure(&samples, 1, 720., 0.16);
+    let harmonic = (12000..36000)
+        .map(|i| f64::from(samples[2 * i]) * (TAU * 96. * i as f64 / 48000.).cos())
+        .sum::<f64>()
+        / 12000.;
+    assert!(harmonic.abs() > 0.03, "second harmonic {harmonic}");
+    let result = rpc::tool_call(
+        port,
+        &key,
+        EFFECT,
+        json!({"source":source,"output":output,"overwrite":true,"gain_db":0,"harmonics":0,"resource_mode":"yolo"}),
+    );
+    assert_eq!(result["workers_requested"], 0);
+    assert_eq!(result["workers"], result["workers_used"]);
+    assert_eq!(fs::read(&output).unwrap(), input);
+}
+
+fn pictures() -> MkvVideoTrack {
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::new(64, 48, 25, 256);
+    let uv = [128u8; 64 * 48 / 4];
+    let codec_private = encoder.avcc_record();
+    let packets = (0..25)
+        .map(|i| {
+            let y = vec![32 + i as u8 * 6; 64 * 48];
+            let (frame, _) = encoder.encode_yuv420p(&topology, &y, &uv, &uv, i * 40000, i == 0);
+            MkvPacket {
+                timestamp_ms: i * 40,
+                duration_ms: 40,
+                keyframe: frame.keyframe,
+                data: frame.avcc_sample,
+            }
+        })
+        .collect();
+    MkvVideoTrack {
+        codec_id: "V_MPEG4/ISO/AVC".into(),
+        codec_private,
+        width: 64,
+        height: 48,
+        fps: (25, 1),
+        packets,
+    }
+}
+
+fn movie(path: &Path) {
+    let video = pictures();
+    let tags = MediaTags {
+        title: "Bass study".into(),
+        ..MediaTags::default()
+    };
+    let mut writer = Mp4Writer::create(path, 64, 48, 25, &tags, &[]).unwrap();
+    writer.set_video_config(video.codec_private);
+    for frame in video.packets {
+        writer
+            .write_video_sample(&frame.data, frame.keyframe)
+            .unwrap();
+    }
+    let (cookie, packets) = alac::encode_alac_packets(&stereo()).unwrap();
+    for (title, language, default) in [("Alternate", *b"spa", false), ("Main", *b"eng", true)] {
+        let id = writer.add_audio(AudioTrackSpec::alac(
+            title,
+            language,
+            RATE,
+            2,
+            cookie.clone(),
+        ));
+        writer.set_audio_default(id, default);
+        if !default {
+            writer.set_audio_lead_ms(id, 35);
+        }
+        for (packet, frames) in &packets {
+            writer
+                .write_audio_sample_with_duration(id, packet, *frames)
+                .unwrap();
+        }
+    }
+    let text = writer.add_text_subtitle(SubtitleTrackSpec {
+        name: "Notes".into(),
+        language_iso639_2: *b"eng",
+        width: 64,
+        height: 48,
+        palette_yuv: [0; 64],
+        enabled: true,
+    });
+    writer
+        .write_subtitle_sample(text, 0, 1000, b"\0\x04Tone")
+        .unwrap();
+    writer.finish().unwrap();
+}
+fn packets(path: &Path, track: &mp4::Mp4Track) -> Vec<Vec<u8>> {
+    let mut file = File::open(path).unwrap();
+    (0..track.sizes.len())
+        .map(|i| mp4::read_sample(&mut file, track, i).unwrap())
+        .collect()
+}
+
+#[test]
+fn movie_selection_clocks_text_default_track_and_video_decode() {
+    let case = Case::new("movie");
+    let source = case.0.join("clip.mp4");
+    movie(&source);
+    let output = case.0.join("result.mp4");
+    let original = mp4::read_tracks(&source).unwrap();
+    assert_eq!(original.len(), 4);
+    let result = case.render(&[
+        FLAG,
+        "clip.mp4",
+        "result.mp4",
+        "--track",
+        "0",
+        "--gain-db",
+        "6.020599913279624",
+        "--harmonics",
+        "0",
+        "--workers",
+        "2",
+    ]);
+    assert_eq!(result["video_preserved"], true);
+    assert_eq!(result["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(result["audio_tracks"], 2);
+    let rendered = mp4::read_tracks(&output).unwrap();
+    assert_eq!(rendered.len(), original.len());
+    assert_eq!(
+        mp4::read_mp4_metadata(&output).unwrap().title,
+        Some("Bass study".into())
+    );
+    for (before, after) in original.iter().zip(&rendered) {
+        assert_eq!(before.handler, after.handler);
+        assert_eq!(before.name, after.name);
+        assert_eq!(before.language, after.language);
+        assert_eq!(before.enabled, after.enabled);
+        assert_eq!(before.timescale, after.timescale);
+        assert_eq!(before.duration_ticks, after.duration_ticks);
+        assert_eq!(before.edit_delay_ticks, after.edit_delay_ticks);
+        assert_eq!(before.media_start, after.media_start);
+        let data = packets(&output, after);
+        if after.is_audio() && &after.language == b"spa" {
+            let track = alac::decode_alac_packets(&after.alac_cookie, &data).unwrap();
+            assert_eq!(track.frames(), RATE as usize);
+            measure(&track.samples, 0, 48., 0.24);
+            measure(&track.samples, 0, 1800., 0.07);
+            measure(&track.samples, 1, 720., 0.16);
+        } else {
+            assert_eq!(before.sample_durations, after.sample_durations);
+            assert_eq!(packets(&source, before), data);
+        }
+        if after.is_video() {
+            assert_eq!((after.width, after.height), (64, 48));
+            let mut decoder = BaselineH264Decoder::from_avcc(&after.avcc_record).unwrap();
+            assert_eq!(data.len(), 25);
+            for frame in data {
+                decoder.decode_avcc_sample_checked(&frame).unwrap();
+            }
+        }
+    }
+    let keep = fs::read(&output).unwrap();
+    case.cli(
+        &[
+            FLAG,
+            "clip.mp4",
+            "result.mp4",
+            "--track",
+            "2",
+            "--overwrite",
+            "true",
+        ],
+        false,
+    );
+    assert_eq!(fs::read(&output).unwrap(), keep);
+    case.cli(&[FLAG, "clip.mp4", "result.wav"], false);
+    assert!(!case.0.join("result.wav").exists());
+    let result = case.render(&[
+        FLAG,
+        "clip.mp4",
+        "both.mp4",
+        "--bitrate-kbps",
+        "192",
+        "--workers",
+        "3",
+    ]);
+    assert_eq!(result["tracks"].as_array().unwrap().len(), 2);
+    let preview = case.render(&[
+        FLAG,
+        "both.mp4",
+        "--action",
+        "preview",
+        "--hardware",
+        "false",
+    ]);
+    for track in preview["tracks"].as_array().unwrap() {
+        assert_eq!(track["frames"], RATE);
+        assert!(track["input_peak"].as_f64().unwrap() > 0.05);
+    }
+}
+
+#[test]
+fn matroska_picture_and_delayed_lossless_audio() {
+    let case = Case::new("matroska");
+    let video = pictures();
+    let (private, packets) = flac::encode_flac_packets(&stereo()).unwrap();
+    let mut clock = 0u64;
+    let audio = MkvAudioTrack {
+        codec_id: "A_FLAC".into(),
+        codec_private: private,
+        channels: 2,
+        sample_rate: RATE,
+        bit_depth: 24,
+        language: *b"eng",
+        name: "Main".into(),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets: packets
+            .into_iter()
+            .map(|(data, frames)| {
+                let timestamp_ms = clock / 48;
+                clock += u64::from(frames);
+                MkvPacket {
+                    timestamp_ms: timestamp_ms + 80,
+                    duration_ms: clock / 48 - timestamp_ms,
+                    keyframe: true,
+                    data,
+                }
+            })
+            .collect(),
+    };
+    let source = case.0.join("clip.mkv");
+    mkv::write_mkv(&source, Some(&video), &[audio]).unwrap();
+    let output = case.0.join("render.mkv");
+    let info = case.render(&[
+        FLAG,
+        "clip.mkv",
+        "render.mkv",
+        "--gain-db",
+        "6.020599913279624",
+        "--harmonics",
+        "0",
+    ]);
+    assert_eq!(info["video_preserved"], true);
+    let demux = mkv::read_mkv_media(&output).unwrap();
+    assert_eq!(
+        demux.duration_ms,
+        mkv::read_mkv_media(&source).unwrap().duration_ms
+    );
+    let track = demux.tracks.iter().find(|t| t.track_type == 2).unwrap();
+    assert_eq!(track.name, "Main");
+    let blocks: Vec<_> = demux
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == track.track_number)
+        .collect();
+    assert_eq!(blocks[0].pts_ms, 80);
+    let data: Vec<_> = blocks.iter().map(|b| b.data.clone()).collect();
+    let sound = flac::decode_flac_packets(&track.codec_private, &data).unwrap();
+    assert_eq!(sound.frames(), 48000);
+    measure(&sound.samples, 0, 48., 0.24);
+    measure(&sound.samples, 1, 720., 0.16);
+    let actual = mkv::extract_mkv_video(&output).unwrap().unwrap();
+    assert_eq!(actual.codec_private, video.codec_private);
+    assert_eq!(actual.packets.len(), video.packets.len());
+    for (a, b) in actual.packets.iter().zip(&video.packets) {
+        assert_eq!(a.data, b.data);
+        assert_eq!(a.timestamp_ms, b.timestamp_ms);
+    }
+}

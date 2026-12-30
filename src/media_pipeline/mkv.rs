@@ -18,6 +18,8 @@ use std::path::Path;
 
 use super::mp4;
 use super::profile::Colour;
+#[path = "mkv_soundtrack.rs"]
+pub mod soundtrack;
 
 type R<T> = Result<T, String>;
 

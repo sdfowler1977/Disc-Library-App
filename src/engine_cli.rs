@@ -7202,6 +7202,7 @@ pub fn help() -> String {
          --accel-probe | --accel-bench INPUT --out DIR [--scale N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --accel-decode INPUT [--out PATH] [--start-frame N] [--max-frames N] [--backend auto|cpu|gpu|npu|dsp|gpu:ID|npu:ID]\n\
          --audio-master-check FILE [--loudness LUFS [--ceiling DB] [--dialogue]]\n\
+         --audio-bass-enhancement SOURCE [OUTPUT] [--action render|preview] [--gain-db DB] [--cutoff-hz HZ] [--harmonics 0..1] [--original-bass 0..1] [--output-db DB] [--protect-peaks BOOL] [--track INDEX] [--workers N] [--resource-mode auto|standard|performance|yolo] [--bitrate-kbps N] [--overwrite BOOL] [--hardware BOOL]\n\
          --accelerator auto|npu|gpu|cpu|dsp|gpu:ID|npu:ID [--accel-tile N] [--accel-halo N] [--accel-budget-ms MS]\n\
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
@@ -7348,6 +7349,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "audio_bass_enhancement" && !matches!(args, [body] if body.trim_start().starts_with('{')) {
+        return crate::audio_bass_enhancement::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -8011,6 +8015,9 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_bass_enhancement" {
+        crate::audio_bass_enhancement::validate_defaults(&values)?;
+    }
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
@@ -8501,6 +8508,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_bass_enhancement" => {
+            let x = operation_input(name, input, false)?;
+            crate::audio_bass_enhancement::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8671,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn bass_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_bass_enhancement", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9062,7 +9077,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "audio_bass_enhancement"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10390,6 +10405,10 @@ fn run_operation_inner(
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
+        }
+        "audio_bass_enhancement" => {
+            let stop = crate::net::operation_token();
+            crate::audio_bass_enhancement::operation(&x, stop.as_deref())
         }
         "audio_reverb" => {
             sync_memory_budget_settings()?;
