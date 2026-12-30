@@ -1942,3 +1942,88 @@ fn the_settings_registry_carries_the_operation() {
     assert_eq!(defaults["fps"], 0);
     assert_eq!(defaults["fps_den"], 1);
 }
+
+#[test]
+fn the_merged_surface_carries_both_operations() {
+    // The lane carries the teleprompter overlay; the master it merges with
+    // carries the teletext subtitles. A merge that resolves one side into the
+    // other silently drops a control, a route and a test, so both operations
+    // have to survive in the widget, in the registry and on the wire.
+    const WIDGET: &str = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let document: Value = serde_json::from_str(WIDGET).expect("the widget parses");
+    assert_eq!(
+        document["content_digest"].as_str(),
+        Some(disc_library::capture_studio_widgets::canonical_digest(WIDGET).as_str()),
+        "the widget digest covers the merged document"
+    );
+    for (name, label) in [
+        ("teleprompter_overlay", "Teleprompter overlay"),
+        ("teletext_subtitles", "Teletext subtitles"),
+    ] {
+        let entry = &document["controls"][name];
+        assert!(entry.is_object(), "the widget must carry {name}");
+        assert_eq!(entry["label"], json!(label));
+        assert!(
+            entry["actions"]
+                .as_array()
+                .is_some_and(|actions| !actions.is_empty()),
+            "the widget must carry the actions of {name}"
+        );
+    }
+
+    for name in ["teleprompter_overlay", "teletext_subtitles"] {
+        assert!(
+            disc_library::settings_registry::OPERATIONS
+                .iter()
+                .any(|(key, _, _)| *key == name),
+            "the registry must carry {name}"
+        );
+    }
+
+    let dir = scratch("merged-surface");
+    let server = Serve::start_in(dir.path());
+    let listed = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    }));
+    let tools = listed["tools"].as_array().unwrap();
+    for name in ["teleprompter_overlay", "teletext_subtitles"] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == json!(name))
+            .unwrap_or_else(|| panic!("the operation {name} is not served"));
+        assert_eq!(
+            tool["inputSchema"]["additionalProperties"],
+            json!(false),
+            "the served schema of {name} must forbid additionalProperties"
+        );
+        for field in ["source", "output"] {
+            assert!(
+                tool["inputSchema"]["properties"][field].is_object(),
+                "the served schema of {name} must carry {field}: {tool}"
+            );
+        }
+    }
+    let prompter = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("teleprompter_overlay"))
+        .unwrap();
+    let teletext = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("teletext_subtitles"))
+        .unwrap();
+    assert_ne!(
+        prompter["inputSchema"], teletext["inputSchema"],
+        "each operation must keep its own schema"
+    );
+    assert!(
+        prompter["inputSchema"]["properties"]["text"].is_object(),
+        "the prompter must keep its script field: {prompter}"
+    );
+    assert!(
+        teletext["inputSchema"]["properties"]["page"].is_object(),
+        "the teletext work must keep its page field: {teletext}"
+    );
+}

@@ -3472,6 +3472,8 @@ impl Studio {
                 "effective_window_method": effective_window_method.as_str(),
                 "window_method_fallback_reason": window_method_fallback_reason,
                 "capture_cursor": st.limits.get_bool("capture.capture_cursor").unwrap_or(st.settings.basic.capture_cursor),
+                "speech_boost_track_enabled": st.limits.get_bool("speech_boost.enabled").unwrap_or(false),
+                "speech_boost_notice": st.limits.container_notice("speech_boost.enabled"),
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
@@ -12361,7 +12363,6 @@ fn operation_tool_stream_health(entry: &mut V) {
                     "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
                     "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
                 });
-            
 }
 
 #[inline(never)]
@@ -12423,7 +12424,67 @@ fn operation_tool_jpeg2000(entry: &mut V) {
             
 }
 
+#[inline(never)]
+fn operation_tool_capture_performance(entry: &mut V) {
+// The capture performance tool is strict on the wire: the
+                // engine refuses a field or an action this schema does not
+                // declare, and every level a warning speaks against is a
+                // number an operator sets, not a cap this tool hides. The
+                // threshold levels travel either as the nested thresholds
+                // object or as the flat fields the settings panel binds.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::capture_performance::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "yolo": {"type": "boolean"},
+                    "thresholds": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "cpu_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "cpu_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "memory_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "memory_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "encoder_ms_warn": {"type": "number", "minimum": 0},
+                            "encoder_ms_critical": {"type": "number", "minimum": 0},
+                            "render_ms_warn": {"type": "number", "minimum": 0},
+                            "render_ms_critical": {"type": "number", "minimum": 0},
+                            "write_lag_ms_warn": {"type": "number", "minimum": 0},
+                            "write_lag_ms_critical": {"type": "number", "minimum": 0},
+                            "dropped_frames_warn": {"type": "integer", "minimum": 0},
+                            "dropped_frames_critical": {"type": "integer", "minimum": 0},
+                            "audio_underruns_warn": {"type": "integer", "minimum": 0},
+                            "audio_underruns_critical": {"type": "integer", "minimum": 0},
+                            "window_frames": {"type": "integer", "minimum": 1},
+                            "ring_capacity": {"type": "integer", "minimum": 0}
+                        }
+                    },
+                    "cpu_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "cpu_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "memory_warn_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "memory_critical_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "encoder_ms_warn": {"type": "number", "minimum": 0},
+                    "encoder_ms_critical": {"type": "number", "minimum": 0},
+                    "render_ms_warn": {"type": "number", "minimum": 0},
+                    "render_ms_critical": {"type": "number", "minimum": 0},
+                    "write_lag_ms_warn": {"type": "number", "minimum": 0},
+                    "write_lag_ms_critical": {"type": "number", "minimum": 0},
+                    "dropped_frames_warn": {"type": "integer", "minimum": 0},
+                    "dropped_frames_critical": {"type": "integer", "minimum": 0},
+                    "audio_underruns_warn": {"type": "integer", "minimum": 0},
+                    "audio_underruns_critical": {"type": "integer", "minimum": 0},
+                    "window_frames": {"type": "integer", "minimum": 1},
+                    "ring_capacity": {"type": "integer", "minimum": 0}
+                });
+}
+
 static OPERATION_TOOL_SCHEMAS: &[(&str, fn(&mut V))] = &[
+    ("capture_performance", operation_tool_capture_performance),
     ("audio_vibrato", operation_tool_audio_vibrato),
     ("autopilot", operation_tool_autopilot),
     ("network_delivery", operation_tool_network_delivery),
@@ -12618,6 +12679,10 @@ impl App for Desktop {
         if k == "teleprompter_overlay" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::engine_cli::teleprompter_operation(&merged, Some(cancel));
+        }
+        if k == "teletext_subtitles" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::engine_cli::teletext_operation(&merged, cancel);
         }
         if k == "combing_detection" {
             crate::engine_cli::sync_memory_budget_settings()?;
@@ -13134,15 +13199,24 @@ impl App for Desktop {
                 } else {
                     val.to_json()
                 };
-                Ok(json!({
+                let effective_default = reg
+                    .effective_default(desc.key)
+                    .unwrap_or_else(|| desc.default.clone());
+                let mut payload = json!({
                     "key": desc.key,
                     "label": desc.label,
                     "category": crate::settings_registry::setting_category(desc.key),
                     "mode": reg.mode().key(),
                     "origin": format!("{origin:?}"),
-                    "default": desc.default.to_json(),
+                    "default": effective_default.to_json(),
                     "value": rendered_value,
-                }))
+                });
+                if let Some(notice) = reg.container_notice(desc.key) {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("notice".to_owned(), V::String(notice.to_owned()));
+                    }
+                }
+                Ok(payload)
             }
             "settings_set" => {
                 let key = field(x, "key")?;
@@ -13409,6 +13483,9 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "output.container" {
+                    crate::overrides::remove_cli_override("capture_container");
+                }
                 if key == "compute.parallel_encodes" {
                     crate::overrides::remove_cli_override("parallel_encodes");
                 }
@@ -13495,12 +13572,18 @@ impl App for Desktop {
                 } else {
                     applied.to_json()
                 };
-                Ok(json!({
+                let mut response = json!({
                     "key": key,
                     "value": rendered_value,
                     "origin": format!("{origin:?}"),
                     "mode": refreshed.mode().key(),
-                }))
+                });
+                if let Some(notice) = refreshed.container_notice(key) {
+                    if let Some(map) = response.as_object_mut() {
+                        map.insert("notice".to_owned(), V::String(notice.to_owned()));
+                    }
+                }
+                Ok(response)
             }
             "discover_services" => net::discover(),
             "plan_dvd_restoration" => crate::planner::local_plan(x),

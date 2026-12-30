@@ -21,6 +21,7 @@ mod autopilot;
 mod beat_analysis;
 mod bridge;
 mod capture;
+mod capture_performance;
 mod capture_select;
 mod universal_auto_capture;
 mod audio_sub_widgets;
@@ -213,6 +214,9 @@ mod remote_disc;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
+#[cfg(test)]
+#[path = "../tests/support/teletext.rs"]
+mod teletext_recording;
 fn main() {
     disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
