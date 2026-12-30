@@ -10917,6 +10917,19 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "continuous_scale_upscaling" {
+            let mut lines = vec![
+                format!("{} × {}  →  {} × {} pixels",
+                    resp["source_width"], resp["source_height"], resp["width"], resp["height"]),
+                format!("{} frames   ·   {} bits   ·   {} audio tracks",
+                    resp["frames"], resp["bit_depth"], resp["audio_tracks"]),
+                format!("Detail {}   ·   Antialiasing {}   ·   {} workers",
+                    resp["detail_strength"], if resp["antialiasing"] == true { "on" } else { "off" },
+                    resp["workers"]),
+            ];
+            push_wrapped(&mut lines, resp["output"].as_str().unwrap_or_default().to_owned());
+            return Some((lines, "Scaled picture"));
+        }
         if kind == "watercolor_effect" {
             let lines = format_watercolor_effect_lines(resp);
             if !lines.is_empty() {
@@ -11232,6 +11245,7 @@ fn operation_result_lines(
                 | "premiere_ingest"
                 | "halftone_print"
                 | "watercolor_effect"
+                | "continuous_scale_upscaling"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11800,11 +11814,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    scale_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.scale_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11922,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            scale_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13120,7 +13139,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "continuous_scale_upscaling") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14643,6 +14662,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-scale" {
+            if let Some(stop) = &self.operation.scale_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15147,7 +15173,12 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "target_quality_encoding" {
+            self.operation.remap_defaults = if value == "continuous_scale_upscaling" {
+                self.operation.height.clear();
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::scale_panel_defaults()?
+            } else if value == "target_quality_encoding" {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
@@ -15166,6 +15197,10 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "continuous_scale_upscaling" {
+                let enabled = self.operation.remap_defaults["antialiasing"].as_bool().unwrap_or(true);
+                self.operation.bool_defaults.insert("antialiasing".into(), enabled);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16632,7 +16667,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let scale_output = self.operation.kind == "continuous_scale_upscaling" && field == "output";
+            let folder = color_report || timecode_report || movie || scale_output || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16677,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if scale_output {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16687,13 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if scale_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Picture");
+                    let ext = crate::picture::continuous::output_extension(source);
+                    path.push(format!("{stem}-scaled.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16772,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "continuous_scale_upscaling") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16781,18 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "continuous_scale_upscaling" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.scale_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::picture::continuous::operation(&input, &stop)
+                        });
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17040,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "continuous_scale_upscaling" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Image or movie".into(),
+                "output" => "PNG, PPM, MOV or MP4".into(),
+                "detail_strength" => format!("0 to 1   ·   Default {saved}"),
+                "workers" if saved == 0 => "Automatic (0)".into(),
+                _ if saved.is_number() => format!("Default   {saved}"),
+                _ => "Pixels".into(),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,6 +17505,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.scale_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -19447,6 +19513,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "continuous_scale_upscaling" {
+                "Scale picture"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,7 +19532,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.scale_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-scale", "Cancel scaling", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -21198,6 +21268,77 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn continuous_scale_panel_renders_and_cancels_without_replacing_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("scale-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("scaled.png");
+        let mut bytes = b"P6\n32 16\n65535\n".to_vec();
+        for n in 0..512u16 {
+            for v in [n * 123, 10019, 41380] {
+                bytes.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+        fs::write(&source, bytes).unwrap();
+        fs::write(data.path.join("studio.json"), serde_json::json!({
+            "overrides": {"continuous_scale_upscaling.workers": 2,
+                "continuous_scale_upscaling.antialiasing": false,
+                "continuous_scale_upscaling.height": 77}
+        }).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:continuous_scale_upscaling").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["height"], 77);
+        assert!(!app.operation.effective_bool("antialiasing"));
+        for key in ["op:pick:source", "op:pick:output", "op:field:width", "op:field:height",
+            "op:field:detail_strength", "op:field:workers", "op:toggle:antialiasing",
+            "op:toggle:overwrite", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == key), "Missing {key}");
+        }
+        for (key, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("width", "81"), ("height", "57"), ("detail_strength", "0.71"), ("workers", "3"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:toggle:antialiasing").unwrap();
+        app.action("op:execute").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["workers"], 3);
+        assert_eq!(result["detail_strength"], 0.71);
+        assert_eq!(result["antialiasing"], true);
+        let saved = fs::read(&output).unwrap();
+        let (frame, _) = crate::color_scopes::decode_still_picture(&output, &saved, true).unwrap();
+        assert_eq!((frame.width, frame.height, frame.depth), (81, 57, 16));
+        assert_eq!(frame.green[0], 10019);
+        let (lines, _) = operation_result_lines(app.operation.kind, Some(result), "").unwrap();
+        assert!(lines[0].contains("81 × 57"));
+        if let Ok(path) = std::env::var("DISC_SCALE_PANEL_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Continuous-scale upscaling");
+        }
+        app.operation.fields.insert("width".into(), "4096".into());
+        app.operation.height = "4096".into();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:cancel-scale"));
+        app.action("op:cancel-scale").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.to_lowercase().contains("cancel"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), saved);
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.operation.source = data.path.join("missing.ppm").display().to_string();
+        app.action("op:execute").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("missing.ppm"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+    }
+
     #[test]
     fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
         let _lock = crate::overrides::test_env_lock();

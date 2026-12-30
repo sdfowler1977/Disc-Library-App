@@ -80,6 +80,7 @@ pub mod music_video_rip;
 pub mod hdr_color;
 pub mod hdr_metadata;
 pub mod color_scopes;
+pub mod continuous_scale;
 pub mod halftone_print;
 pub mod watercolor_effect;
 pub mod overrides;

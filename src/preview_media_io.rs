@@ -2274,6 +2274,33 @@ fn read_mp4_frame(
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
 
     let (width, height, rgba16, codec_label) = match video.codec.as_str() {
+        "png " => {
+            let bytes = video.sizes[target_decode_idx] as usize;
+            let mut sample = reserve_byte_buffer(bytes, resident_bytes)?;
+            mp4::read_sample_into(&mut file, video, target_decode_idx, &mut sample.data)?;
+            let mut frame = read_png_buffer(path, resident_bytes, sample)?;
+            if (frame.width, frame.height) != (video.width, video.height) {
+                return Err("PNG sample dimensions differ from the video track".into());
+            }
+            if video.color_nclx.is_some() {
+                frame.color = color;
+            }
+            frame.media.kind = "video".into();
+            frame.media.container = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
+                "mov".into()
+            } else {
+                "mp4".into()
+            };
+            frame.media.frame_index = display_idx as u64;
+            frame.media.frame_count = frame_count as u64;
+            frame.media.fps = fps;
+            frame.media.pixel_aspect = par;
+            frame.media.time_ms = time_ms;
+            frame.media.duration_ms = duration_ms;
+            frame.media.timecode = format_smpte_timecode(display_idx as u64, fps);
+            frame.media.interlaced = interlaced;
+            return Ok(frame);
+        }
         "avc1" | "avc3" => {
             let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
             // Start from the closest sync sample at or before target_decode_idx.
@@ -4569,6 +4596,11 @@ fn png_defilter(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) -> Result<(
 /// preserving native 16-bit samples, real alpha, and `cICP`/`sRGB`/`gAMA`/`mDCv`/`cLLi` metadata.
 fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
     let data = reserve_file_within_budget(path, resident)?;
+    read_png_buffer(path, resident, data)
+}
+
+/// Decode one admitted PNG file or video access unit at its source depth.
+pub fn read_png_buffer(path: &Path, resident: usize, data: LeasedBytes) -> Result<FrameData, String> {
     if data.len() < 8 || data[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
         return Err(format!("{}: invalid PNG signature", path.display()));
     }

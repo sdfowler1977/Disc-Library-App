@@ -6572,6 +6572,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "continuous_scale_upscaling",
+        "Continuous-scale upscaling of images and video (source, output, width, height, detail_strength, antialiasing, workers, overwrite)",
+        r#"{"detail_strength":0.5,"antialiasing":true,"workers":0}"#,
+    ),
+    (
         "watercolor_effect",
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
@@ -7537,6 +7542,27 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        ("continuous_scale_upscaling.width", "Output width (zero leaves it unset)"),
+        ("continuous_scale_upscaling.height", "Output height (zero leaves it unset)"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Pixels,
+            SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "continuous_scale_upscaling.detail_strength", "Edge detail strength", ValueType::Float,
+        Unit::Ratio, SettingValue::Float(0.5), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "continuous_scale_upscaling.antialiasing", "Pixel area antialiasing", ValueType::Bool,
+        Unit::None, SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "continuous_scale_upscaling.workers", "Reconstruction workers (zero selects the mode default)",
+        ValueType::Int, Unit::Count, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "frame_interpolation.target_fps", "Target constant frame rate (source rate when empty)", ValueType::Text, Unit::FramesPerSecond,

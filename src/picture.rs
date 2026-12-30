@@ -1,4 +1,6 @@
 //! File-backed picture operations exposed by the command bridge.
+#[path = "continuous_scale_media.rs"]
+pub(crate) mod continuous;
 use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
 
@@ -2917,6 +2919,9 @@ pub(crate) fn validate_interchange_forms(x: &Value) -> R<()> {
 }
 
 pub fn operation(name: &str, x: &Value) -> R<Value> {
+    if name == "continuous_scale_upscaling" {
+        return continuous::operation(x, &std::sync::atomic::AtomicBool::new(false));
+    }
     if name == "interchange_atoms" {
         validate_interchange_forms(x)?;
     }

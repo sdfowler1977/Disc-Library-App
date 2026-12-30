@@ -38,6 +38,22 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn continuous_scale_settings_keep_fractional_detail_and_worker_overrides() {
+    let mut settings = SettingsRegistry::new();
+    let key = |field| format!("continuous_scale_upscaling.{field}");
+    assert!(settings.get_bool(&key("antialiasing")).unwrap());
+    assert_eq!(settings.get_float(&key("detail_strength")).unwrap(), 0.5);
+    for (name, value) in [("width", 17003), ("height", 9183), ("workers", 129)] {
+        settings.set_user(&key(name), SettingValue::Int(value)).unwrap();
+        assert_eq!(settings.get_int(&key(name)).unwrap(), value as i64);
+        assert!(settings.set_user(&key(name), SettingValue::Int(-1)).is_err());
+    }
+    settings.set_user(&key("detail_strength"), SettingValue::Float(0.125)).unwrap();
+    assert!(settings.set_user(&key("detail_strength"), SettingValue::Float(1.5)).is_err());
+    assert_eq!(settings.get_float(&key("detail_strength")).unwrap(), 0.125);
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

@@ -8227,6 +8227,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "continuous_scale_upscaling" && values.contains_key("overwrite") {
+        return Err("Choose overwrite for the current output only".into());
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8501,6 +8504,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "continuous_scale_upscaling" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::picture::continuous::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8668,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn scale_panel_defaults() -> R<Value> {
+    merged_operation_fields("continuous_scale_upscaling", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9086,6 +9098,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
+                | "continuous_scale_upscaling"
         )
     {
         if name == "capture_studio_widgets" {
@@ -9337,6 +9350,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "alpha_channel_export" => Some("alpha_channel_export."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
         "radiance_hdr_export" => Some("radiance_hdr_export."),
+        "continuous_scale_upscaling" => Some("continuous_scale_upscaling."),
         "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
@@ -9408,6 +9422,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
+            if name == "continuous_scale_upscaling" && matches!(field, "width" | "height")
+                && settings.get_int(key).map_err(|e| e.to_string())? == 0 {
+                continue;
+            }
             if name == "watch_state" && field != "threshold_percent" {
                 continue;
             }
@@ -10310,7 +10328,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "watercolor_effect" | "continuous_scale_upscaling" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),

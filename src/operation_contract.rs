@@ -240,6 +240,19 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "continuous_scale_upscaling" => {
+            for key in ["source", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for key in ["width", "height"] {
+                props[key] = json!({"type":"integer","minimum":1,"maximum":u32::MAX,
+                    "description":"Output pixels. Required unless supplied by settings."});
+            }
+            props["detail_strength"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["antialiasing"] = json!({"type":"boolean"});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({"type":"boolean"});
+        }
         "watercolor_effect" => {
             props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
             props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
@@ -492,7 +505,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "continuous_scale_upscaling") {
         schema["required"] = json!(["source", "output"]);
     }
     let props = &mut schema["properties"];
