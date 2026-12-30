@@ -84,8 +84,10 @@ fn describe(frame: &PrecisionFrame, cols: usize, rows: usize, s: &Settings) -> D
     let clean = 1. - clipped as f64 / n;
     let contrast = (detail - noise) / (2. * n);
     let noise = noise / (2. * n);
-    let quality = (clean + 1. / n) * (1. + contrast / s.damage_threshold)
-        / (1. + noise / s.damage_threshold).powi(2);
+    // A smaller rejection tolerance can insist on exact sample agreement,
+    // but it cannot resolve contrast below one working code value.
+    let unit = s.damage_threshold.max(1. / 65535.);
+    let quality = (clean + 1. / n) * (1. + contrast / unit) / (1. + noise / unit).powi(2);
     let mut distribution = grid.clone();
     distribution.sort_unstable();
     Descriptor {

@@ -374,7 +374,9 @@ impl Movie {
         {
             return Err("Movie does not match the reference tracks".into());
         }
-        fs::File::open(&self.stage.0)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&self.stage.0)
             .and_then(|file| file.sync_all())
             .map_err(|e| format!("Cannot save movie: {e}"))?;
         Ok(self.stage)

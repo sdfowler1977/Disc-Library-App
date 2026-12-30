@@ -2166,7 +2166,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
         },
         Rule::BoundedFloat { max, .. } => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(*max),
-            quantity: "the codec quantizer range",
+            quantity: if *max <= 1.0 { "the normalized sample range" } else { "the codec quantizer range" },
         },
         Rule::MonitorIndex => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i128::from(
@@ -10519,6 +10519,40 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Boolean,
         BOTH_MODES,
         1,
+    ));
+    for (key, label, default, rule) in [
+        ("multi_copy_video_fusion.reference", "Reference copy number", 1, Rule::Positive),
+        ("multi_copy_video_fusion.temporal_radius", "Time search radius in donor frames", 12, Rule::NonNegativeU64),
+        ("multi_copy_video_fusion.spatial_radius", "Picture search radius in pixels", 8, Rule::NonNegativeU64),
+        ("multi_copy_video_fusion.local_radius", "Tile search radius in pixels", 2, Rule::NonNegativeU64),
+        ("multi_copy_video_fusion.tile_size", "Registration tile side in pixels", 48, Rule::Positive),
+        ("multi_copy_video_fusion.sample_step", "Registration sample spacing in pixels", 4, Rule::Positive),
+        ("multi_copy_video_fusion.grid_size", "Luma grid cells per side", 16, Rule::Positive),
+        ("multi_copy_video_fusion.workers", "Fusion workers (zero for all available cores)", 0, Rule::NonNegativeU64),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(default), rule, BOTH_MODES, 1));
+    }
+    for (key, label, default, rule) in [
+        ("multi_copy_video_fusion.drift_penalty", "Cost per frame of offset change", 0.025, Rule::Fraction),
+        ("multi_copy_video_fusion.damage_threshold", "Sample disagreement limit", 0.20,
+            Rule::BoundedFloat { min: f64::from_bits(1), max: 1.0 }),
+        ("multi_copy_video_fusion.clip_margin", "Black and white clipping margin", 0.025,
+            Rule::BoundedFloat { min: 0.0, max: f64::from_bits(0.5f64.to_bits() - 1) }),
+        ("multi_copy_video_fusion.max_error", "Maximum alignment error", 0.10, Rule::Fraction),
+        ("multi_copy_video_fusion.quality_power", "Frame quality exponent", 2.0, Rule::NonNegative),
+        ("multi_copy_video_fusion.strength", "Restoration strength", 1.0, Rule::Fraction),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, Unit::Ratio,
+            SettingValue::Float(default), rule, BOTH_MODES, 1));
+    }
+    entries.push(descriptor(
+        "multi_copy_video_fusion.mode", "Fusion method", ValueType::Text, Unit::Choice,
+        SettingValue::Text("weighted".into()), Rule::Choice(&["weighted", "median", "best", "repair"]), BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "multi_copy_video_fusion.precision", "Registration precision", ValueType::Text, Unit::Choice,
+        SettingValue::Text("subpixel".into()), Rule::Choice(&["pixel", "subpixel"]), BOTH_MODES, 1,
     ));
     entries.push(descriptor(
         "target_quality_encoding.target_quality", "Minimum perceptual score on every frame (0–100)",

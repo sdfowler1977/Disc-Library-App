@@ -9414,6 +9414,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
         "target_quality_encoding" => Some("target_quality_encoding."),
+        "multi_copy_video_fusion" => Some("multi_copy_video_fusion."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the

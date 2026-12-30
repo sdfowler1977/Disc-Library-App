@@ -119,8 +119,8 @@ impl Raster {
 
 // Truncated absolute deviations keep dropouts from steering the warp.
 // Penalize small overlaps so a match on a sliver cannot win by accident.
-fn error(a: &Raster, b: &Raster, r: Region, d: Shift, s: &Settings) -> f64 {
-    let mut count = 0;
+fn error(a: &Raster, b: &Raster, r: Region, d: Shift, s: &Settings) -> (f64, f64) {
+    let mut count = 0usize;
     let mut loss = 0.;
     let step = s.sample_step.min(r.end_x - r.x).min(r.end_y - r.y);
     let possible = (r.end_x - r.x).div_ceil(step) * (r.end_y - r.y).div_ceil(step);
@@ -152,9 +152,16 @@ fn error(a: &Raster, b: &Raster, r: Region, d: Shift, s: &Settings) -> f64 {
         }
     }
     if count == 0 {
-        return f64::INFINITY;
+        return (f64::INFINITY, f64::INFINITY);
     }
-    loss / count as f64 * (possible as f64 / count as f64).sqrt()
+    // A single matching border sample has zero residual regardless of how
+    // little of the frame it explains. Charge missing area during search.
+    // The quadratic keeps small edge losses inexpensive.
+    let missing = (possible - count) as f64 / possible as f64;
+    // Keep the residual separate so that max_error=0 still allows an
+    // exact translation whose borders extend outside the reference.
+    let residual = loss / count as f64;
+    (residual + s.damage_threshold * missing * missing, residual)
 }
 
 fn register(
@@ -166,11 +173,11 @@ fn register(
     s: &Settings,
     job: &Job,
 ) -> R<(Shift, f64)> {
-    let evaluate = |d| error(a, b, area, d, s);
+    let evaluate = |d| error(a, b, area, d, s).0;
     let mut best = center;
-    let mut score = evaluate(center);
-    if radius == 0 || score == 0. {
-        return Ok((best, score));
+    let (mut score, original) = error(a, b, area, center, s);
+    if radius == 0 || original == 0. {
+        return Ok((best, original));
     }
     let bounds = |size: usize, c: f64| {
         let edge = (size - 1) as f64;
@@ -182,7 +189,7 @@ fn register(
     let (x0, x1) = bounds(a.width, center.x);
     let (y0, y1) = bounds(a.height, center.y);
     if x0 > x1 || y0 > y1 {
-        return Ok((best, score));
+        return Ok((best, original));
     }
     let mut rows = vec![(score, 0., center); (y1 - y0 + 1) as usize];
     let search = |start: usize, chunk: &mut [(f64, f64, Shift)]| -> R<()> {
@@ -190,6 +197,7 @@ fn register(
             job.check()?;
             let y = y0 + (start + j) as i64;
             for x in x0..=x1 {
+                job.check()?;
                 let d = Shift {
                     x: center.x + x as f64,
                     y: center.y + y as f64,
@@ -247,10 +255,9 @@ fn register(
         let e = evaluate(refined);
         if e < score {
             best = refined;
-            score = e;
         }
     }
-    Ok((best, score))
+    Ok((best, error(a, b, area, best, s).1))
 }
 
 struct Layer {
@@ -395,8 +402,14 @@ fn layers(
                     stats.last = Some(shift);
                 }
                 if s.local_radius > 0 && loss > 0. && !base.blank {
-                    for y in (0..p.height).step_by(s.tile_size) {
-                        for x in (0..p.width).step_by(s.tile_size) {
+                    let cols = p.width.div_ceil(s.tile_size);
+                    let rows = p.height.div_ceil(s.tile_size);
+                    warp.resize(cols * rows, shift);
+                    let tiles = |start: usize, part: &mut [Shift]| -> R<()> {
+                        for (k, tile) in part.iter_mut().enumerate() {
+                            job.check()?;
+                            let x = (start + k) % cols * s.tile_size;
+                            let y = (start + k) / cols * s.tile_size;
                             let area = Region {
                                 x,
                                 y,
@@ -406,8 +419,18 @@ fn layers(
                             let (d, e) =
                                 register(&base.raster, &p, area, shift, s.local_radius, s, job)?;
                             // Retain the global estimate inside damaged tiles.
-                            warp.push(if e <= s.max_error { d } else { shift });
+                            if e <= s.max_error {
+                                *tile = d;
+                            }
                         }
+                        Ok(())
+                    };
+                    // A full-frame search already divides its candidate rows
+                    // across the workers. Never nest both worker groups.
+                    if warp.len() == 1 {
+                        tiles(0, &mut warp)?;
+                    } else {
+                        parallel(&mut warp, s.workers, tiles)?;
                     }
                 }
             }
@@ -610,3 +633,6 @@ pub(super) fn render(
     result.pixels = pixels;
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests;

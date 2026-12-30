@@ -20,13 +20,16 @@ disc-library --multi-copy-video-fusion fuse '{
   "reference":2,"mode":"repair","output":"restored.mov"
 }'
 disc-library --settings-set 'multi_copy_video_fusion={"workers":6,"precision":"pixel"}'
+disc-library --settings-set multi_copy_video_fusion.workers=8
 ```
 
 Use the same object with the served method `multi_copy_video_fusion` or as
 `arguments` in `tools/call` with that name. Include `"action":"analyze"` for
-analysis and omit `output`. The default action is `fuse`. Explicit fields
-override saved settings. File lists, destinations and actions belong to a
-single request and cannot be saved as defaults.
+analysis and omit `output`. The default action is `fuse`. Each row in the
+settings table is also available under `multi_copy_video_fusion.` in Settings.
+Explicit fields override individual preferences, which override the saved
+operation document. File lists, destinations and actions belong to a single
+request and cannot be saved as defaults.
 
 Each entry in `copies` is a path or an object with a required `path`. The
 optional signed integer `offset_frames` is added to the nearest donor picture

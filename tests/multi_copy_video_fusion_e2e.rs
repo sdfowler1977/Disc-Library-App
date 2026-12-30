@@ -307,6 +307,40 @@ fn settings_precedence_manual_alignment_and_uncapped_workers() {
     assert_eq!(result["workers"], 11);
     assert_eq!(result["mode"], "repair");
     inspect(&dir, &dir.join("restored.mov"));
+
+    let saved = run(
+        &dir,
+        &["--settings-set", "multi_copy_video_fusion.workers=7"],
+    );
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    request.as_object_mut().unwrap().remove("output");
+    request.as_object_mut().unwrap().remove("mode");
+    // An exacting sample threshold must not make quality scores non-finite.
+    request["damage_threshold"] = json!(1e-300);
+    let analyze = |value: &Value| -> Value {
+        let out = run(
+            &dir,
+            &["--multi-copy-video-fusion", "analyze", &value.to_string()],
+        );
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let report = analyze(&request);
+    assert_eq!(report["workers"], 7);
+    assert_eq!(report["mode"], "best");
+    for copy in report["copies"].as_array().unwrap() {
+        assert!(copy["mean_quality"].as_f64().unwrap() > 0.);
+    }
+    request["workers"] = json!(2);
+    assert_eq!(analyze(&request)["workers"], 2);
 }
 
 #[test]
@@ -319,19 +353,24 @@ fn failed_decode_bad_reference_and_nonoverlap_do_not_publish() {
         ("copies", json!([dir.join("reference.mov"), bad])),
         (
             "copies",
-            json!([dir.join("reference.mov"),{"path":dir.join("late.mov"),"offset_frames":-1000}]),
+            json!([{"path":dir.join("late.mov"),"offset_frames":-1000},dir.join("reference.mov")]),
         ),
         (
             "copies",
             json!([dir.join("reference.mov"),{"path":dir.join("late.mov"),"weight":0}]),
         ),
         ("reference", json!(4)),
+        ("max_error", json!(0)),
         ("unexpected", json!(true)),
     ] {
         let mut broken = request.clone();
         broken[key] = value;
         let result = run(&dir, &["--multi-copy-video-fusion", &broken.to_string()]);
         assert!(!result.status.success(), "{broken}");
+        if key == "max_error" || broken["copies"][0]["offset_frames"] == -1000 {
+            let message = String::from_utf8_lossy(&result.stderr);
+            assert!(message.contains("No overlapping"), "{message}");
+        }
         assert!(!dir.join("restored.mov").exists());
         assert!(fs::read_dir(&dir).unwrap().all(|e| !e
             .unwrap()
@@ -339,4 +378,175 @@ fn failed_decode_bad_reference_and_nonoverlap_do_not_publish() {
             .to_string_lossy()
             .contains(".tmp-")));
     }
+}
+
+fn alternating_noise(path: &Path, noisy: usize) {
+    let mut writer = Mp4Writer::create(path, 32, 24, 30, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(mp4::Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", [0; 4], vec![]);
+    for (t, level) in [18000u16, 42000].into_iter().enumerate() {
+        let mut pixels = Vec::new();
+        for y in 0..24 {
+            for x in 0..32 {
+                let v = if t != noisy {
+                    level
+                } else if (x + y) % 2 == 0 {
+                    level + 4000
+                } else {
+                    level - 4000
+                };
+                for value in [55555, v, v, v] {
+                    pixels.extend(value.to_be_bytes());
+                }
+            }
+        }
+        writer.write_video_sample(&pixels, true).unwrap();
+    }
+    writer.finish().unwrap();
+}
+
+#[test]
+fn frame_weights_follow_changing_noise_and_preserve_sixteen_bit_alpha() {
+    let dir = dir("weights");
+    let a = dir.join("a.mov");
+    let b = dir.join("b.mov");
+    alternating_noise(&a, 0);
+    alternating_noise(&b, 1);
+    let output = dir.join("weighted.mov");
+    let mut request = json!({"copies":[a,b],"output":output,
+        "spatial_radius":0,"local_radius":0,"temporal_radius":0});
+    let result = cli(&dir, &request);
+    assert_eq!(result["mode"], "weighted");
+    let automatic = std::thread::available_parallelism().unwrap().get();
+    assert_eq!(result["workers"], automatic);
+    let mut read = File::open(&output).unwrap();
+    let track = &mp4::read_tracks(&output).unwrap()[0];
+    assert_eq!(track.codec, "b64a");
+    for (t, ideal) in [18000u16, 42000].into_iter().enumerate() {
+        let samples = mp4::read_sample(&mut read, track, t).unwrap();
+        assert_eq!(samples.len(), 32 * 24 * 8);
+        for pixel in samples.chunks_exact(8) {
+            assert_eq!(u16::from_be_bytes([pixel[0], pixel[1]]), 55555);
+            for pair in pixel[2..].chunks_exact(2) {
+                let actual = u16::from_be_bytes([pair[0], pair[1]]);
+                // Even blending leaves an error of 2000. The cleaner frame
+                // must dominate on both sides of the changeover.
+                assert!(actual.abs_diff(ideal) < 1000, "{t}: {actual} / {ideal}");
+            }
+        }
+    }
+    request.as_object_mut().unwrap().remove("output");
+    for workers in [0, automatic + 1] {
+        request["workers"] = json!(workers);
+        let response = run(
+            &dir,
+            &[
+                "--yolo",
+                "--multi-copy-video-fusion",
+                "analyze",
+                &request.to_string(),
+            ],
+        );
+        assert!(
+            response.status.success(),
+            "{}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let result: Value = serde_json::from_slice(&response.stdout).unwrap();
+        assert_eq!(
+            result["workers"],
+            if workers == 0 { automatic } else { workers }
+        );
+    }
+}
+
+#[test]
+fn default_alignment_recovers_leading_loss_and_skips_an_inserted_picture() {
+    let dir = dir("timing");
+    let reference = dir.join("first.mov");
+    let donor = dir.join("longer.mov");
+    let output = dir.join("fixed.mov");
+    let timeline = [4, 0, 1, 2, 3, 5, 6, 7];
+    movie(&reference, &timeline, (0, 0), true, false);
+    movie(&donor, &[4, 0, 1, 2, 6, 3, 5, 6, 7], (2, -1), false, false);
+    let result = cli(&dir, &json!({"copies":[reference,donor], "output":output}));
+    assert_eq!(result["copies"][1]["first_offset"], 0, "{result}");
+    assert_eq!(result["copies"][1]["last_offset"], 1, "{result}");
+    let video = &mp4::read_tracks(&output).unwrap()[0];
+    let mut file = File::open(&output).unwrap();
+    let packets: Vec<_> = (0..timeline.len())
+        .map(|i| mp4::read_sample(&mut file, video, i).unwrap())
+        .collect();
+    let (_, _, frames) = decode_hvcc_precision(&video.avcc_record, &packets).unwrap();
+    assert_eq!(frames.len(), timeline.len());
+    for (i, frame) in frames.iter().enumerate() {
+        let error = (11..25)
+            .flat_map(|y| (23..35).map(move |x| (x, y)))
+            .map(|(x, y)| u64::from(frame.y[y * W + x].abs_diff(signal(x, y, timeline[i]))))
+            .sum::<u64>();
+        assert!(error < 14 * 12 * 4, "frame {i} error {error}: {result}");
+    }
+}
+
+#[test]
+fn served_cancellation_after_staging_preserves_concurrent_destination() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::{Duration, Instant};
+
+    let dir = dir("cancel");
+    let mut request = recording(&dir);
+    request["sample_step"] = json!(1);
+    request["spatial_radius"] = json!(20);
+    request["workers"] = json!(1);
+    enable_mcp_settings(&dir);
+    let (_child, port, key) = start_serve(&dir);
+    let output = dir.join("restored.mov");
+    let staged = || {
+        fs::read_dir(&dir).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".fusion")
+        })
+    };
+    let reply = std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            rpc_reply(
+                port,
+                &key,
+                "tools/call",
+                json!({"name":OP,"arguments":request}),
+            )
+        });
+        let until = Instant::now() + Duration::from_secs(40);
+        while !staged() && !job.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(staged(), "movie never entered rendering");
+        fs::write(&output, b"independent writer").unwrap();
+        let body =
+            json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}})
+                .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        write!(stream,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 202"), "{response}");
+        job.join().unwrap()
+    });
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled"),
+        "{reply}"
+    );
+    assert_eq!(fs::read(&output).unwrap(), b"independent writer");
+    assert!(!staged());
+    assert_eq!(rpc_call(port, &key, "ping", json!({})), json!({}));
 }

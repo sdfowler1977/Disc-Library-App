@@ -366,6 +366,13 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool, progress: Option<&Prog
     let reference = inputs[s.reference].reader.header().clone();
     let format = media::Format::new(&reference);
     alignment::plan(&mut inputs, &s, &job)?;
+    if !inputs
+        .iter()
+        .enumerate()
+        .any(|(i, input)| i != s.reference && input.frames.iter().any(Option::is_some))
+    {
+        return Err("No overlapping times in the supplied copies".into());
+    }
     fusion::initial_shifts(&mut inputs, &format, &s, &job)?;
     if let Some(p) = job.progress {
         p.total.store(reference.frame_count, Ordering::Relaxed);
@@ -421,4 +428,51 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool, progress: Option<&Prog
         movie.publish(&path)?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    use std::fs;
+
+    #[test]
+    fn cancellation_after_staging_discards_partial_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("fusion-cancel");
+        let a = dir.path.join("main.m2v");
+        let b = dir.path.join("other.m2v");
+        let output = dir.path.join("result.mov");
+        let film = generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 128,
+            height: 96,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 12,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 140,
+        });
+        fs::write(&a, &film).unwrap();
+        fs::write(&b, &film).unwrap();
+        let request = json!({"copies":[a,b],"output":output,"workers":2}).to_string();
+        let p = Progress::default();
+        let result = std::thread::scope(|scope| {
+            let job = scope.spawn(|| crate::engine_cli::gui_video_fusion(&request, &p));
+            while p.done.load(Ordering::Relaxed) == 0 && !job.is_finished() {
+                std::thread::yield_now();
+            }
+            p.cancel.store(true, Ordering::Release);
+            job.join().unwrap()
+        });
+        assert!(result.unwrap_err().contains("cancelled"));
+        assert!(p.done.load(Ordering::Relaxed) > 0);
+        assert!(!output.exists());
+        assert_eq!(fs::read(&a).unwrap(), film);
+        assert_eq!(fs::read(&b).unwrap(), film);
+        assert!(fs::read_dir(&dir.path).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("fusion")));
+    }
 }

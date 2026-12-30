@@ -3458,3 +3458,33 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn multi_copy_video_fusion_settings_are_typed_and_match_movie_defaults() {
+    let key = "multi_copy_video_fusion";
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(registry.get(key).unwrap().as_text().unwrap()).unwrap();
+    for (field, value) in defaults.as_object().unwrap() {
+        let setting = registry.get(&format!("{key}.{field}")).unwrap();
+        if let SettingValue::Float(f) = setting {
+            assert_eq!(Some(f), value.as_f64(), "{field}");
+        } else {
+            assert_eq!(setting.to_json(), *value, "{field}");
+        }
+    }
+    for (field, invalid) in [
+        ("tile_size", SettingValue::Int(0)),
+        ("reference", SettingValue::Int(0)),
+        ("workers", SettingValue::Int(-1)),
+        ("damage_threshold", SettingValue::Float(0.0)),
+        ("clip_margin", SettingValue::Float(0.5)),
+        ("max_error", SettingValue::Float(1.1)),
+        ("mode", SettingValue::Text("unknown".to_owned())),
+    ] {
+        assert!(registry.set_user(&format!("{key}.{field}"), invalid).is_err(), "{field}");
+    }
+    let workers = format!("{key}.workers");
+    let count = i128::from(u32::MAX) + 1;
+    registry.set_user(&workers, SettingValue::Int(count)).unwrap();
+    assert_eq!(registry.get(&workers).unwrap(), SettingValue::Int(count));
+}

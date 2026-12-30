@@ -10688,15 +10688,23 @@ fn operation_result_lines(
         if kind == "multi_copy_video_fusion" {
             let mut lines = vec![
                 format!("Reference {}   ·   {} × {}   ·   {} audio tracks", resp["reference"], resp["width"], resp["height"], resp["audio_tracks"]),
-                format!("{} of {} frames aligned   ·   {} pixels repaired", resp["supported_frames"], resp["frames"], resp["repaired_pixels"]),
+                format!("{} of {} frames aligned   ·   {} pixels repaired   ·   {} changed",
+                    resp["supported_frames"], resp["frames"], resp["repaired_pixels"], resp["changed_pixels"]),
             ];
             if let Some(path) = resp["output"].as_str() {
                 push_wrapped(&mut lines, format!("Saved to {path}"));
             }
             for copy in resp["copies"].as_array().into_iter().flatten() {
-                lines.push(format!("Copy {}   ·   {} frames used   ·   mean shift {:.2}, {:.2} px   ·   weight {:.2}",
-                    copy["copy"], copy["accepted"], copy["mean_shift_x"].as_f64().unwrap_or_default(),
-                    copy["mean_shift_y"].as_f64().unwrap_or_default(), copy["mean_weight"].as_f64().unwrap_or_default()));
+                if copy["accepted"] == 0 {
+                    lines.push(format!("Copy {}   ·   No aligned frames", copy["copy"]));
+                    continue;
+                }
+                lines.push(format!("Copy {}   ·   {} frames aligned   ·   offset {} to {} frames   ·   mean shift {:.2}, {:.2} px",
+                    copy["copy"], copy["accepted"], copy["first_offset"], copy["last_offset"],
+                    copy["mean_shift_x"].as_f64().unwrap_or_default(), copy["mean_shift_y"].as_f64().unwrap_or_default()));
+                lines.push(format!("Quality {:.3}   ·   weight {:.3}   ·   error {:.3}   ·   {} contributing pixels",
+                    copy["mean_quality"].as_f64().unwrap_or_default(), copy["mean_weight"].as_f64().unwrap_or_default(),
+                    copy["mean_error"].as_f64().unwrap_or_default(), copy["contributing_pixels"]));
             }
             return Some((lines, "Fusion"));
         }
@@ -14926,9 +14934,11 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:list:") {
-            if self.operation.kind == "ad_breaks" {
+            if matches!(self.operation.kind, "ad_breaks" | "multi_copy_video_fusion") {
                 self.operation.review_row = None;
                 self.operation.job_page = 0;
+            }
+            if self.operation.kind == "ad_breaks" {
                 if self.operation.review_source.as_ref().is_some_and(|s| s != &self.operation.source) {
                     self.operation.rows.clear();
                 }
@@ -14986,11 +14996,13 @@ impl App {
         }
         if let Some(field) = self.operation.list.clone() {
             if field == "__steps" { return Err("Choose a media step action".into()); }
-            if self.operation.kind == "ad_breaks" {
+            if matches!(self.operation.kind, "ad_breaks" | "multi_copy_video_fusion") {
                 if let Some(index) = key.strip_prefix("op:review:") {
-                    let index = index.parse::<usize>().map_err(|_| "Invalid interval")?;
+                    let index = index.parse::<usize>().map_err(|_| "Invalid row")?;
                     let rows = self.operation.rows.entry(field.clone()).or_default();
                     if index >= rows.len() { return Err("Choose an existing row".into()); }
+                    self.operation.fields.retain(|name, _| !name.starts_with("cell."));
+                    self.operation.dynamic_editing.clear();
                     self.operation.review_row = Some(index);
                     let row = &rows[index];
                     for (name, value) in row.as_object().ok_or("Invalid row")? {
@@ -15067,8 +15079,16 @@ impl App {
                     crate::sound::validate_remap_options(&options)?;
                 }
                 let rows = self.operation.rows.entry(field).or_default();
-                if self.operation.kind == "ad_breaks" {
-                    if row.len() != 2 { return Err("Complete both fields before saving".into()); }
+                if matches!(self.operation.kind, "ad_breaks" | "multi_copy_video_fusion") {
+                    if self.operation.kind == "ad_breaks" && row.len() != 2 {
+                        return Err("Complete both fields before saving".into());
+                    }
+                    if self.operation.kind == "multi_copy_video_fusion" {
+                        if !row.contains_key("path") { return Err("Choose a video file".into()); }
+                        if row.get("weight").and_then(OperationValue::as_f64).is_some_and(|v| v <= 0.) {
+                            return Err("Copy weight must be positive".into());
+                        }
+                    }
                     if let Some(index) = self.operation.review_row.take() {
                         *rows.get_mut(index).ok_or("Choose an existing row")? = OperationValue::Object(row);
                     } else {
@@ -15079,7 +15099,7 @@ impl App {
                 }
             } else if key == "op:row-undo" {
                 let rows = self.operation.rows.entry(field).or_default();
-                if self.operation.kind == "ad_breaks" && self.operation.review_row.is_some() {
+                if matches!(self.operation.kind, "ad_breaks" | "multi_copy_video_fusion") && self.operation.review_row.is_some() {
                     let index = self.operation.review_row.take().unwrap();
                     if index >= rows.len() { return Err("Choose an existing row".into()); }
                     rows.remove(index);
@@ -18227,13 +18247,16 @@ impl App {
                 }
             }
             let y = 184 + columns.len().saturating_sub(page * per_page).min(per_page).div_ceil(3) as i32 * 76;
-            let editing_row = self.operation.kind == "ad_breaks" && self.operation.review_row.is_some();
+            let copies = self.operation.kind == "multi_copy_video_fusion";
+            let editable = self.operation.kind == "ad_breaks" || copies;
+            let editing_row = editable && self.operation.review_row.is_some();
             self.btn(c, x + 24, y, 152, 38, "op:row", if editing_row { "Save changes" } else { "Add row" }, 1);
             self.btn(c, x + 184, y, 152, 38, "op:row-undo", if editing_row { "Remove row" } else { "Undo last row" }, 0);
             self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
-            if self.operation.kind == "ad_breaks" {
+            if editable {
                 c.txt(x + 24, y + 50, width - 48,
-                    "Select a row to change or remove it. Done closes the editor without saving unfinished changes.",
+                    if copies { "Select a copy to edit it. Positive offsets sample later frames, to the right and down." }
+                    else { "Select a row to change or remove it. Done closes the editor without saving unfinished changes." },
                     14, false, SOFT);
                 let limit = ((h - y - 150) / 38).max(1) as usize;
                 let pages = count.div_ceil(limit).max(1);
@@ -18243,7 +18266,14 @@ impl App {
                 if page+1 < pages { self.btn(c, x + width - 100, y, 68, 38, &format!("op:jobs:{}",page+1), "›", 0); }
                 let rows = self.operation.rows.get(&field).into_iter().flatten().enumerate()
                     .skip(page * limit).take(limit).map(|(i,row)| {
-                        let label = if field == "cuts" {
+                        let label = if copies {
+                            let path = row["path"].as_str().unwrap_or_default();
+                            let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                            format!("{}   ·   {name}   ·   Offset {} frames   ·   Shift {}, {} px   ·   Weight {}",
+                                i+1, row["offset_frames"].as_i64().unwrap_or_default(),
+                                row["shift_x"].as_f64().unwrap_or_default(), row["shift_y"].as_f64().unwrap_or_default(),
+                                row["weight"].as_f64().unwrap_or(1.))
+                        } else if field == "cuts" {
                             format!("{} – {} ms", row["start_ms"], row["end_ms"])
                         } else {
                             format!("{} ms   {}", row["at_ms"], row["label"].as_str().unwrap_or_default())
@@ -19031,6 +19061,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "multi_copy_video_fusion"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -19530,8 +19561,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "multi_copy_video_fusion");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19550,7 +19581,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19564,7 +19595,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -19786,7 +19817,8 @@ impl App {
                 0,
             );
         }
-        if self.operation.kind != "photo_slideshow" {
+        if self.operation.kind != "photo_slideshow"
+            && (self.operation.kind != "multi_copy_video_fusion" || !self.operation.steps.is_empty()) {
             self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
         }
         let result_y = submit_y + 48;
@@ -20172,6 +20204,11 @@ impl App {
                         .job_page
                         .min(lines.len().saturating_sub(1) / per_page);
                     if lines.len() > per_page {
+                        let (back, next) = if self.operation.kind == "multi_copy_video_fusion" {
+                            ("Back".to_owned(), "Next".to_owned())
+                        } else {
+                            (format!("{label} ‹"), format!("{label} ›"))
+                        };
                         self.btn(
                             c,
                             x + width - 178,
@@ -20179,7 +20216,7 @@ impl App {
                             70,
                             32,
                             &format!("op:jobs:{}", page.saturating_sub(1)),
-                            &format!("{label} ‹"),
+                            &back,
                             0,
                         );
                         self.btn(
@@ -20189,7 +20226,7 @@ impl App {
                             70,
                             32,
                             &format!("op:jobs:{}", page + 1),
-                            &format!("{label} ›"),
+                            &next,
                             0,
                         );
                     }
@@ -36941,7 +36978,8 @@ mod operation_tests {
         app.action("op:kind:multi_copy_video_fusion").unwrap();
         app.draw(&mut canvas);
         for button in ["op:list:copies", "op:pick:output", "op:field:reference",
-                       "op:choice:mode:weighted", "op:action:analyze", "op:fields:1"] {
+                       "op:choice:mode:weighted", "op:choice:mode:median", "op:choice:mode:repair",
+                       "op:choice:mode:best", "op:action:analyze", "op:fields:1"] {
             assert!(app.hits.iter().any(|h| h.action == button), "{button}");
         }
         app.action("op:list:copies").unwrap();
@@ -36950,6 +36988,14 @@ mod operation_tests {
             app.input(path.to_str().unwrap());
             app.action("op:row").unwrap();
         }
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:review:1"));
+        app.action("op:review:1").unwrap();
+        app.action("op:cell:weight").unwrap();
+        app.input("1.25");
+        app.action("op:row").unwrap();
+        assert_eq!(app.operation.rows["copies"].len(), 2);
+        assert_eq!(app.operation.rows["copies"][1]["weight"], 1.25);
         app.draw(&mut canvas);
         snapshot(&mut canvas, "copies.png");
         app.action("op:row-close").unwrap();
