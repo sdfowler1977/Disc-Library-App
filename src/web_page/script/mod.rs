@@ -11,6 +11,7 @@ mod dom;
 mod eval;
 mod lexer;
 mod parser;
+mod peer_transport;
 
 use std::time::Duration;
 

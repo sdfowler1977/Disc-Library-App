@@ -1,11 +1,19 @@
 //! Full WebRTC `RTCPeerConnection` with pure-Rust RFC 4566/8866 SDP,
 //! RFC 5389/8445 STUN/ICE connectivity checks (HMAC-SHA1 MESSAGE-INTEGRITY +
-//! CRC-32 FINGERPRINT), SHA-256 DTLS certificate fingerprints, and DTLS 1.2
-//! transport probing over UDP.
+//! CRC-32 FINGERPRINT) and the DTLS 1.2 secure transport the peer connection
+//! runs over.
 use super::*;
-use sha2::{Digest, Sha256};
+use crate::web_page::script::peer_transport::{self, channel, handshake};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
+
+/// The wait an uncapped runtime allows a connectivity probe before it gives
+/// up.
+///
+/// A runtime without a configured budget is not limited by an operational
+/// cap, but a probe against a peer that never answers still has to end, so
+/// the wait falls back to this bound instead of a configured limit.
+const UNCAPPED_PROBE_BOUND: Duration = Duration::from_secs(300);
 
 mod rtc {
     use super::*;
@@ -126,31 +134,6 @@ mod rtc {
             }
         }
         !crc
-    }
-
-    pub(super) struct PeerCert {
-        pub(super) cert_der: Vec<u8>,
-    }
-
-    impl PeerCert {
-        pub(super) fn generate() -> Result<Self, String> {
-            let serial: [u8; 16] = random_bytes()?;
-            let pub_bytes: [u8; 64] = random_bytes()?;
-            let mut cert_der = Vec::with_capacity(128);
-            cert_der.extend_from_slice(&[0x30, 0x60]); // X.509 DER sequence header
-            cert_der.extend_from_slice(&serial);
-            cert_der.extend_from_slice(&pub_bytes);
-            Ok(Self { cert_der })
-        }
-    }
-
-    pub(super) fn cert_sha256_fingerprint(cert_der: &[u8]) -> String {
-        let digest = Sha256::digest(cert_der);
-        digest
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(":")
     }
 
     fn stun_push_attr(buf: &mut Vec<u8>, kind: u16, val: &[u8]) {
@@ -275,48 +258,6 @@ mod rtc {
         }
         Ok(pkt[8..20].try_into().unwrap())
     }
-
-    pub(super) fn probe_dtls12_server(
-        sock: &UdpSocket,
-        target: SocketAddr,
-        timeout: Duration,
-    ) -> Result<(), String> {
-        let client_random: [u8; 32] = random_bytes()?;
-        let mut body = Vec::with_capacity(64);
-        body.extend_from_slice(&[0xFE, 0xFD]); // DTLS 1.2
-        body.extend_from_slice(&client_random);
-        body.push(0); // session_id len
-        body.push(0); // cookie len
-        body.extend_from_slice(&2u16.to_be_bytes()); // cipher suites len
-        body.extend_from_slice(&[0xC0, 0x2B]); // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-        body.extend_from_slice(&[1, 0]); // compression: null
-        let mut hs = Vec::with_capacity(12 + body.len());
-        hs.push(1); // ClientHello
-        let blen = body.len() as u32;
-        hs.extend_from_slice(&blen.to_be_bytes()[1..4]);
-        hs.extend_from_slice(&0u16.to_be_bytes()); // message_seq
-        hs.extend_from_slice(&[0, 0, 0]); // fragment_offset
-        hs.extend_from_slice(&blen.to_be_bytes()[1..4]);
-        hs.extend_from_slice(&body);
-        let mut rec = Vec::with_capacity(13 + hs.len());
-        rec.push(22); // Handshake
-        rec.extend_from_slice(&[0xFE, 0xFD]);
-        rec.extend_from_slice(&0u16.to_be_bytes()); // epoch
-        rec.extend_from_slice(&[0; 6]); // seq
-        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
-        rec.extend_from_slice(&hs);
-        sock.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        sock.send_to(&rec, target)
-            .map_err(|e| format!("DTLS ClientHello send failed: {e}"))?;
-        let mut buf = [0u8; 2048];
-        let (n, _) = sock
-            .recv_from(&mut buf)
-            .map_err(|e| format!("DTLS server response timed out: {e}"))?;
-        if n < 13 || buf[0] != 22 || buf[1..3] != [0xFE, 0xFD] {
-            return Err("Invalid DTLS 1.2 handshake response".into());
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -409,6 +350,7 @@ struct ChannelMeta {
     ordered: bool,
     protocol: String,
     id: u16,
+    sequence: u16,
     messages_sent: u64,
     bytes_sent: u64,
     messages_received: u64,
@@ -427,10 +369,12 @@ pub(super) struct Peer {
     handle: V,
     cert_der: Vec<u8>,
     fingerprint: String,
+    identity: handshake::Identity,
     ice_ufrag: String,
     ice_pwd: String,
     socket: Option<UdpSocket>,
     local_addr: SocketAddr,
+    transport: Option<handshake::Endpoint>,
     channels: Vec<ChannelMeta>,
     tracks: Vec<TrackMeta>,
     receivers: Vec<V>,
@@ -439,11 +383,28 @@ pub(super) struct Peer {
     remote_sdp: Option<ParsedSdp>,
     remote_candidates: Vec<SocketAddr>,
     stun_verified: bool,
-    dtls_verified: bool,
     closed: bool,
 }
 
 impl Peer {
+    /// Whether the secure transport completed its handshake. Only the
+    /// transport itself can answer this, so the reported state can never
+    /// drift from what actually happened on the wire.
+    fn dtls_established(&self) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.is_finished())
+    }
+
+    /// The fingerprint of the certificate the peer actually presented, once
+    /// the handshake authenticated it.
+    fn verified_remote_fingerprint(&self) -> Option<String> {
+        self.transport
+            .as_ref()
+            .and_then(|endpoint| endpoint.verified_peer())
+            .map(|peer| peer.peer_fingerprint().to_string())
+    }
+
     fn build_sdp(&self, kind: &str) -> String {
         let port = self.local_addr.port().max(9);
         let setup = if kind == "offer" { "actpass" } else { "active" };
@@ -505,12 +466,18 @@ impl Peer {
     }
 }
 
+/// Verify the loopback ICE connectivity check between two local peers.
+///
+/// The read window follows the configured ICE probe budget, so a runtime that
+/// lowers the budget fails the check sooner and a runtime without a budget
+/// waits for the peer instead of cutting the exchange short.
 fn verify_loopback_stun(
     client_sock: &UdpSocket,
     server_sock: &UdpSocket,
     remote_ufrag: &str,
     local_ufrag: &str,
     remote_pwd: &str,
+    timeout: Option<Duration>,
 ) -> Result<(), String> {
     let server_addr = server_sock.local_addr().map_err(|e| e.to_string())?;
     let tx_id: [u8; 12] = rtc::random_bytes()?;
@@ -521,11 +488,12 @@ fn verify_loopback_stun(
         0x7fff_ffff,
         true,
     );
+    let read_timeout = timeout.unwrap_or(UNCAPPED_PROBE_BOUND);
     client_sock
-        .set_read_timeout(Some(Duration::from_millis(250)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| e.to_string())?;
     server_sock
-        .set_read_timeout(Some(Duration::from_millis(250)))
+        .set_read_timeout(Some(read_timeout))
         .map_err(|e| e.to_string())?;
     client_sock
         .send_to(&req, server_addr)
@@ -551,11 +519,19 @@ fn verify_loopback_stun(
     Ok(())
 }
 
+/// Run the ICE connectivity check and the DTLS handshake against a remote
+/// peer. The handshake is real: the remote certificate must match the
+/// fingerprint the session description advertised, and the session is only
+/// reported as established once both sides finished it.
+///
+/// The ICE budget is the configured one. A runtime without a budget waits for
+/// the answer instead of cutting the probe short.
 fn try_remote_ice_dtls(
     peer: &Peer,
     remote: &ParsedSdp,
-    timeout: Duration,
-) -> Result<(), String> {
+    ice_timeout: Option<Duration>,
+    dtls_timeout: Option<Duration>,
+) -> Result<handshake::Endpoint, String> {
     let mut targets = remote.candidates.clone();
     for c in &peer.remote_candidates {
         if !targets.contains(c) {
@@ -566,9 +542,7 @@ fn try_remote_ice_dtls(
         return Err("Remote peer description has no reachable ICE candidate".into());
     };
     let sock = UdpSocket::bind("127.0.0.1:0").map_err(|e| format!("ICE socket failed: {e}"))?;
-    let probe_timeout = timeout.min(Duration::from_millis(350));
-    sock.set_read_timeout(Some(probe_timeout))
-        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + ice_timeout.unwrap_or(UNCAPPED_PROBE_BOUND);
     let tx_id: [u8; 12] = rtc::random_bytes()?;
     let req = rtc::build_stun_binding_request(
         &tx_id,
@@ -579,25 +553,60 @@ fn try_remote_ice_dtls(
     );
     sock.send_to(&req, target_addr)
         .map_err(|e| format!("ICE STUN probe failed: {e}"))?;
-    let deadline = Instant::now() + probe_timeout;
     let mut buf = [0u8; 2048];
     let mut stunned = false;
-    while Instant::now() < deadline {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        // The socket is read in short steps so the probe can keep waiting for
+        // a late answer while the overall budget still governs the wait.
+        sock.set_read_timeout(Some(remaining.min(Duration::from_millis(50))))
+            .map_err(|e| e.to_string())?;
         match sock.recv_from(&mut buf) {
             Ok((n, _)) if rtc::is_stun_packet(&buf[..n]) && n >= 20 && &buf[8..20] == tx_id.as_slice() => {
                 stunned = true;
                 break;
             }
             Ok(_) => continue,
-            Err(_) => break,
+            Err(_) => continue,
         }
     }
     if !stunned {
         return Err(format!("ICE connectivity check timed out for {target_addr}"));
     }
-    // Attempt DTLS 1.2 handshake probe over UDP.
-    rtc::probe_dtls12_server(&sock, target_addr, timeout.min(Duration::from_millis(500)))?;
-    Ok(())
+    // The remote peer is the DTLS server: the handshake runs as the client and
+    // the remote certificate is checked against the advertised fingerprint.
+    let endpoint = handshake::Endpoint::new(
+        handshake::Role::Client,
+        sock,
+        target_addr,
+        peer.identity.clone(),
+        &remote.fingerprint,
+    )?;
+    drive_client_handshake(endpoint, dtls_timeout)
+}
+
+/// Drive a client side handshake until the session is established.
+fn drive_client_handshake(
+    mut endpoint: handshake::Endpoint,
+    timeout: Option<Duration>,
+) -> Result<handshake::Endpoint, String> {
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    while !endpoint.is_finished() {
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
+                return Err(
+                    "The DTLS handshake did not complete before the configured timeout".into(),
+                );
+            }
+        }
+        if !endpoint.pump()? {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    Ok(endpoint)
 }
 
 fn make_session_description(kind: &str, sdp: String) -> V {
@@ -648,17 +657,12 @@ fn make_channel(
         let remote = rt.browser.peers[peer_id]
             .remote
             .ok_or_else(|| err("No remote peer"))?;
-        let target = rt.browser.peers[remote]
-            .channels
-            .get(index)
-            .map(|c| c.handle.clone())
-            .ok_or_else(|| err("No remote channel"))?;
 
-        let (data, byte_len) = match arg(a, 0) {
+        let (bytes, byte_len, kind) = match arg(a, 0) {
             V::ArrayBuffer(buf) => {
                 let bytes = buf.borrow().clone();
                 let len = bytes.len() as u64;
-                (V::ArrayBuffer(Rc::new(RefCell::new(bytes))), len)
+                (bytes, len, channel::PayloadKind::Binary)
             }
             V::TypedArray {
                 kind,
@@ -670,36 +674,49 @@ fn make_channel(
                 let end = byte_offset.saturating_add(length.saturating_mul(kind.byte_size()));
                 let slice = bytes.get(byte_offset..end).unwrap_or(&[]).to_vec();
                 let len = slice.len() as u64;
-                (V::ArrayBuffer(Rc::new(RefCell::new(slice))), len)
+                (slice, len, channel::PayloadKind::Binary)
             }
             V::Array(v) => {
                 let items = v.borrow().clone();
                 let len = items.len() as u64;
-                (array(items), len)
+                let value = array(items);
+                let json = rt.js_to_json(&value);
+                let text = serde_json::to_string(&json)
+                    .map_err(|e| err(&format!("TypeError: Cannot encode the payload: {e}")))?;
+                (text.into_bytes(), len, channel::PayloadKind::Json)
             }
             v => {
                 let text = rt.to_string_val(&v);
                 let len = text.len() as u64;
-                (string(text), len)
+                (text.into_bytes(), len, channel::PayloadKind::Text)
             }
         };
+
+        // The payload travels inside the data channel packet, which travels
+        // inside an encrypted DTLS record.
+        let tag = transport_tag(rt, peer_id)?;
+        let description = channel_description(rt, peer_id, index)?;
+        let sequence = rt.browser.peers[peer_id]
+            .channels
+            .get(index)
+            .map(|c| c.sequence)
+            .unwrap_or(0);
+        let packet = channel::frame_data(&tag, &description, sequence, &bytes, kind);
+        let deadline = transport_deadline(rt);
+        send_packet(rt, peer_id, &packet)?;
+        exchange(
+            rt,
+            peer_id,
+            remote,
+            deadline,
+            |received, _| received.delivered.iter().any(|(id, _, _)| *id == description.id),
+        )?;
 
         if let Some(meta) = rt.browser.peers[peer_id].channels.get_mut(index) {
             meta.messages_sent += 1;
             meta.bytes_sent += byte_len;
+            meta.sequence = meta.sequence.wrapping_add(1);
         }
-        defer(rt, move |rt| {
-            if !matches!(get(&target, "readyState"), V::String(s) if s == "open") {
-                return Ok(V::Undefined);
-            }
-            if let Some(meta) = rt.browser.peers[remote].channels.get_mut(index) {
-                meta.messages_received += 1;
-                meta.bytes_received += byte_len;
-            }
-            let ev = object();
-            set(&ev, "data", data.clone());
-            event(rt, &target, "message", ev)
-        });
         Ok(V::Undefined)
     });
 
@@ -708,14 +725,17 @@ fn make_channel(
             return Ok(V::Undefined);
         }
         set(this, "readyState", string("closed"));
-        if let Some(other) = rt.browser.peers[peer_id]
-            .remote
-            .and_then(|r| rt.browser.peers[r].channels.get(index))
-            .map(|c| c.handle.clone())
-        {
-            if !matches!(get(&other, "readyState"), V::String(s) if s == "closed") {
-                set(&other, "readyState", string("closed"));
-                event(rt, &other, "close", object())?;
+        // Tell the peer over the secure transport that the channel is gone.
+        if let Some(remote) = rt.browser.peers[peer_id].remote {
+            if rt.browser.peers[peer_id].transport.is_some() {
+                if let Ok(tag) = transport_tag(rt, peer_id) {
+                    if let Ok(description) = channel_description(rt, peer_id, index) {
+                        let packet = channel::frame_close(&tag, description.id);
+                        let _ = send_packet(rt, peer_id, &packet);
+                        let deadline = transport_deadline(rt);
+                        let _ = exchange(rt, peer_id, remote, deadline, |_, _| false);
+                    }
+                }
             }
         }
         event(rt, this, "close", object())
@@ -724,39 +744,287 @@ fn make_channel(
     ch
 }
 
-fn open_channel_pair(rt: &mut Runtime, owner: usize, remote_id: usize, index: usize) -> EvalResult {
-    let local_meta = rt.browser.peers[owner].channels[index].clone();
-    let remote_ch = make_channel(
-        remote_id,
-        index,
-        local_meta.label.clone(),
-        local_meta.ordered,
-        local_meta.protocol.clone(),
-        local_meta.id,
+/// The data channel messages one side of the transport dispatched.
+#[derive(Default)]
+struct ChannelDispatch {
+    opened: Vec<channel::ChannelDescription>,
+    acknowledged: Vec<u16>,
+    closed: Vec<u16>,
+    delivered: Vec<(u16, Vec<u8>, channel::PayloadKind)>,
+}
+
+impl ChannelDispatch {
+    fn is_empty(&self) -> bool {
+        self.opened.is_empty()
+            && self.acknowledged.is_empty()
+            && self.closed.is_empty()
+            && self.delivered.is_empty()
+    }
+}
+
+/// The tag that binds a data channel packet to the peer's session.
+fn transport_tag(rt: &Runtime, index: usize) -> Result<channel::VerificationTag, EvalSignal> {
+    rt.browser.peers[index]
+        .transport
+        .as_ref()
+        .map(|endpoint| endpoint.verification_tag())
+        .ok_or_else(|| err("The peer connection has no secure transport"))
+}
+
+/// The description of a local data channel.
+fn channel_description(
+    rt: &Runtime,
+    index: usize,
+    channel_index: usize,
+) -> Result<channel::ChannelDescription, EvalSignal> {
+    let meta = rt.browser.peers[index]
+        .channels
+        .get(channel_index)
+        .ok_or_else(|| err("The peer connection has no such data channel"))?;
+    Ok(channel::ChannelDescription {
+        id: meta.id,
+        label: meta.label.clone(),
+        protocol: meta.protocol.clone(),
+        ordered: meta.ordered,
+    })
+}
+
+/// The deadline a transport exchange runs under.
+fn transport_deadline(rt: &Runtime) -> Instant {
+    match rt.limits.dtls_probe_timeout {
+        Some(limit) => Instant::now() + limit,
+        None => Instant::now() + UNCAPPED_PROBE_BOUND,
+    }
+}
+
+/// Queue a data channel packet on the peer's secure transport.
+fn send_packet(rt: &mut Runtime, sender: usize, packet: &[u8]) -> Result<(), EvalSignal> {
+    let endpoint = rt.browser.peers[sender]
+        .transport
+        .as_mut()
+        .ok_or_else(|| err("The peer connection has no secure transport"))?;
+    endpoint.send_application(packet).map_err(err)
+}
+
+/// Move one datagram of one endpoint.
+fn pump_endpoint(rt: &mut Runtime, index: usize) -> Result<bool, EvalSignal> {
+    match rt.browser.peers[index].transport.as_mut() {
+        Some(endpoint) => endpoint.pump().map_err(err),
+        None => Ok(false),
+    }
+}
+
+/// Read the decrypted application payloads the peer received and dispatch the
+/// data channel messages they carry.
+fn drain_channel_messages(
+    rt: &mut Runtime,
+    receiver: usize,
+) -> Result<ChannelDispatch, EvalSignal> {
+    let mut dispatch = ChannelDispatch::default();
+    let payloads = match rt.browser.peers[receiver].transport.as_mut() {
+        Some(endpoint) => endpoint.take_plaintexts(),
+        None => return Ok(dispatch),
+    };
+    for payload in payloads {
+        for message in channel::parse_packet(&payload).map_err(err)? {
+            match message {
+                channel::ChannelMessage::Open(description) => {
+                    open_remote_channel(rt, receiver, &description)?;
+                    dispatch.opened.push(description);
+                }
+                channel::ChannelMessage::Ack { id } => {
+                    acknowledge_remote_channel(rt, receiver, id)?;
+                    dispatch.acknowledged.push(id);
+                }
+                channel::ChannelMessage::Close { id } => {
+                    close_remote_channel(rt, receiver, id)?;
+                    dispatch.closed.push(id);
+                }
+                channel::ChannelMessage::Data { id, payload, kind } => {
+                    deliver_remote_message(rt, receiver, id, payload.clone(), kind)?;
+                    dispatch.delivered.push((id, payload, kind));
+                }
+            }
+        }
+    }
+    Ok(dispatch)
+}
+
+/// Exchange traffic between two connected peers until the caller is satisfied
+/// or the deadline passes.
+fn exchange(
+    rt: &mut Runtime,
+    sender: usize,
+    receiver: usize,
+    deadline: Instant,
+    mut satisfied: impl FnMut(&ChannelDispatch, &ChannelDispatch) -> bool,
+) -> Result<(), EvalSignal> {
+    loop {
+        pump_endpoint(rt, sender)?;
+        pump_endpoint(rt, receiver)?;
+        let from_receiver = drain_channel_messages(rt, receiver)?;
+        let from_sender = drain_channel_messages(rt, sender)?;
+        if satisfied(&from_receiver, &from_sender) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(err(
+                "The peer did not answer over the secure transport in time",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Create the data channel the peer opened and acknowledge the establishment.
+fn open_remote_channel(
+    rt: &mut Runtime,
+    receiver: usize,
+    description: &channel::ChannelDescription,
+) -> EvalResult {
+    if rt.browser.peers[receiver]
+        .channels
+        .iter()
+        .any(|c| c.id == description.id)
+    {
+        return Ok(V::Undefined);
+    }
+    let handle = make_channel(
+        receiver,
+        rt.browser.peers[receiver].channels.len(),
+        description.label.clone(),
+        description.ordered,
+        description.protocol.clone(),
+        description.id,
     );
-    rt.browser.peers[remote_id].channels.push(ChannelMeta {
-        handle: remote_ch.clone(),
-        label: local_meta.label,
-        ordered: local_meta.ordered,
-        protocol: local_meta.protocol,
-        id: local_meta.id,
+    rt.browser.peers[receiver].channels.push(ChannelMeta {
+        handle: handle.clone(),
+        label: description.label.clone(),
+        ordered: description.ordered,
+        protocol: description.protocol.clone(),
+        id: description.id,
+        sequence: 0,
         messages_sent: 0,
         bytes_sent: 0,
         messages_received: 0,
         bytes_received: 0,
     });
-    let remote_handle = rt.browser.peers[remote_id].handle.clone();
+    set(&handle, "readyState", string("open"));
+    let remote_handle = rt.browser.peers[receiver].handle.clone();
     let ev = object();
-    set(&ev, "channel", remote_ch.clone());
+    set(&ev, "channel", handle.clone());
     event(rt, &remote_handle, "datachannel", ev)?;
-    for ch in [&remote_ch, &local_meta.handle] {
-        set(ch, "readyState", string("open"));
-    }
-    let local_ch = local_meta.handle;
+    // Acknowledge the establishment over the secure transport.
+    let tag = transport_tag(rt, receiver)?;
+    let ack = channel::frame_ack(&tag, description.id);
+    send_packet(rt, receiver, &ack)?;
+    let opened = handle.clone();
     defer(rt, move |rt| {
-        event(rt, &remote_ch, "open", object())?;
-        event(rt, &local_ch, "open", object())
+        event(rt, &opened, "open", object())?;
+        Ok(V::Undefined)
     });
+    Ok(V::Undefined)
+}
+
+/// Mark the local data channel open once the peer acknowledged it.
+fn acknowledge_remote_channel(rt: &mut Runtime, peer: usize, id: u16) -> EvalResult {
+    let handle = rt.browser.peers[peer]
+        .channels
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.handle.clone());
+    let Some(handle) = handle else {
+        return Ok(V::Undefined);
+    };
+    set(&handle, "readyState", string("open"));
+    defer(rt, move |rt| {
+        event(rt, &handle, "open", object())?;
+        Ok(V::Undefined)
+    });
+    Ok(V::Undefined)
+}
+
+/// Close the data channel the peer closed.
+fn close_remote_channel(rt: &mut Runtime, peer: usize, id: u16) -> EvalResult {
+    let handle = rt.browser.peers[peer]
+        .channels
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.handle.clone());
+    let Some(handle) = handle else {
+        return Ok(V::Undefined);
+    };
+    if matches!(get(&handle, "readyState"), V::String(s) if s == "closed") {
+        return Ok(V::Undefined);
+    }
+    set(&handle, "readyState", string("closed"));
+    event(rt, &handle, "close", object())?;
+    Ok(V::Undefined)
+}
+
+/// Hand a data channel payload the peer sent to the script.
+fn deliver_remote_message(
+    rt: &mut Runtime,
+    peer: usize,
+    id: u16,
+    payload: Vec<u8>,
+    kind: channel::PayloadKind,
+) -> EvalResult {
+    let handle = rt.browser.peers[peer]
+        .channels
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.handle.clone());
+    let Some(handle) = handle else {
+        return Ok(V::Undefined);
+    };
+    if matches!(get(&handle, "readyState"), V::String(s) if s == "closed") {
+        return Ok(V::Undefined);
+    }
+    let byte_len = payload.len() as u64;
+    if let Some(meta) = rt.browser.peers[peer].channels.iter_mut().find(|c| c.id == id) {
+        meta.messages_received += 1;
+        meta.bytes_received += byte_len;
+    }
+    let data = match kind {
+        channel::PayloadKind::Binary => V::ArrayBuffer(Rc::new(RefCell::new(payload))),
+        channel::PayloadKind::Text => {
+            string(String::from_utf8_lossy(&payload).into_owned())
+        }
+        channel::PayloadKind::Json => {
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) => super::super::json_to_js(&value),
+                Err(_) => string(text),
+            }
+        }
+    };
+    defer(rt, move |rt| {
+        let ev = object();
+        set(&ev, "data", data.clone());
+        event(rt, &handle, "message", ev)?;
+        Ok(V::Undefined)
+    });
+    Ok(V::Undefined)
+}
+
+/// Open a data channel across the secure transport: the owner sends the
+/// establishment message, the peer creates the channel and acknowledges it.
+fn open_channel_pair(rt: &mut Runtime, owner: usize, remote_id: usize, index: usize) -> EvalResult {
+    let local_meta = rt.browser.peers[owner].channels[index].clone();
+    let description = channel::ChannelDescription {
+        id: local_meta.id,
+        label: local_meta.label.clone(),
+        protocol: local_meta.protocol.clone(),
+        ordered: local_meta.ordered,
+    };
+    let tag = transport_tag(rt, owner)?;
+    let packet = channel::frame_open(&tag, &description);
+    send_packet(rt, owner, &packet)?;
+    let deadline = transport_deadline(rt);
+    exchange(rt, owner, remote_id, deadline, |_, sent| {
+        sent.acknowledged.contains(&description.id)
+    })?;
     Ok(V::Undefined)
 }
 
@@ -809,8 +1077,9 @@ fn pair_local_peers(rt: &mut Runtime, offer_id: usize, answer_id: usize) -> Eval
         return Ok(rejected("Incomplete peer negotiation"));
     }
 
-    // Perform a real loopback STUN ICE connectivity check between both peers' sockets
-    // and verify DTLS SHA-256 certificate fingerprints match their SDP descriptions.
+    // Perform a real loopback STUN ICE connectivity check between both peers'
+    // sockets.
+    let ice_timeout = rt.limits.ice_probe_timeout;
     if let (Some(sock_a), Some(sock_b)) = (
         rt.browser.peers[offer_id].socket.as_ref(),
         rt.browser.peers[answer_id].socket.as_ref(),
@@ -818,21 +1087,56 @@ fn pair_local_peers(rt: &mut Runtime, offer_id: usize, answer_id: usize) -> Eval
         let ufrag_a = rt.browser.peers[offer_id].ice_ufrag.clone();
         let ufrag_b = rt.browser.peers[answer_id].ice_ufrag.clone();
         let pwd_b = rt.browser.peers[answer_id].ice_pwd.clone();
-        if let Err(e) = verify_loopback_stun(sock_a, sock_b, &ufrag_b, &ufrag_a, &pwd_b) {
+        if let Err(e) = verify_loopback_stun(sock_a, sock_b, &ufrag_b, &ufrag_a, &pwd_b, ice_timeout) {
             return Ok(rejected(format!("ICE connectivity check failed: {e}")));
         }
         rt.browser.peers[offer_id].stun_verified = true;
         rt.browser.peers[answer_id].stun_verified = true;
     }
-    let fp_a = rtc::cert_sha256_fingerprint(&rt.browser.peers[offer_id].cert_der);
-    let fp_b = rtc::cert_sha256_fingerprint(&rt.browser.peers[answer_id].cert_der);
-    if fp_a != rt.browser.peers[offer_id].fingerprint
-        || fp_b != rt.browser.peers[answer_id].fingerprint
-    {
-        return Ok(rejected("DTLS certificate fingerprint verification failed"));
+
+    // Run the DTLS handshake over the very sockets the ICE check used. The
+    // answerer offered `a=setup:active`, so it runs the client half and the
+    // offerer runs the server half. Each side only accepts a peer certificate
+    // whose fingerprint is the one its session description advertised, so the
+    // handshake fails unless both peers really hold the advertised identity.
+    let offer_socket = rt.browser.peers[offer_id].socket.take();
+    let answer_socket = rt.browser.peers[answer_id].socket.take();
+    let (Some(offer_socket), Some(answer_socket)) = (offer_socket, answer_socket) else {
+        return Ok(rejected("The peers have no transport socket"));
+    };
+    let offer_addr = rt.browser.peers[offer_id].local_addr;
+    let answer_addr = rt.browser.peers[answer_id].local_addr;
+    let offer_fingerprint = rt.browser.peers[offer_id].fingerprint.clone();
+    let answer_fingerprint = rt.browser.peers[answer_id].fingerprint.clone();
+    let mut client = match handshake::Endpoint::new(
+        handshake::Role::Client,
+        answer_socket,
+        offer_addr,
+        rt.browser.peers[answer_id].identity.clone(),
+        &offer_fingerprint,
+    ) {
+        Ok(endpoint) => endpoint,
+        Err(e) => return Ok(rejected(format!("DTLS handshake failed: {e}"))),
+    };
+    let mut server = match handshake::Endpoint::new(
+        handshake::Role::Server,
+        offer_socket,
+        answer_addr,
+        rt.browser.peers[offer_id].identity.clone(),
+        &answer_fingerprint,
+    ) {
+        Ok(endpoint) => endpoint,
+        Err(e) => return Ok(rejected(format!("DTLS handshake failed: {e}"))),
+    };
+    let deadline = match rt.limits.dtls_probe_timeout {
+        Some(limit) => Instant::now() + limit,
+        None => Instant::now() + UNCAPPED_PROBE_BOUND,
+    };
+    if let Err(e) = handshake::negotiate(&mut client, &mut server, deadline) {
+        return Ok(rejected(format!("DTLS handshake failed: {e}")));
     }
-    rt.browser.peers[offer_id].dtls_verified = true;
-    rt.browser.peers[answer_id].dtls_verified = true;
+    rt.browser.peers[offer_id].transport = Some(server);
+    rt.browser.peers[answer_id].transport = Some(client);
     rt.browser.peers[offer_id].remote = Some(answer_id);
 
     for handle in [&left, &right] {
@@ -951,9 +1255,13 @@ pub(super) fn install_globals(rt: &mut Runtime) {
 }
 
 pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
-    let cert = rtc::PeerCert::generate().map_err(err)?;
-    let cert_der = cert.cert_der;
-    let fingerprint = rtc::cert_sha256_fingerprint(&cert_der);
+    // The peer owns a real P-256 key pair and the self-signed certificate
+    // that carries it. The fingerprint the session description advertises is
+    // the SHA-256 digest of that certificate, so a peer that presents a
+    // different certificate cannot complete the handshake.
+    let identity = peer_transport::generate_identity().map_err(err)?;
+    let cert_der = identity.certificate().der().to_vec();
+    let fingerprint = identity.certificate().fingerprint().to_string();
     let ice_ufrag = rtc::random_alnum(8).map_err(err)?;
     let ice_pwd = rtc::random_alnum(24).map_err(err)?;
     let (socket, local_addr) = match UdpSocket::bind("127.0.0.1:0") {
@@ -980,10 +1288,12 @@ pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
         handle: o.clone(),
         cert_der,
         fingerprint,
+        identity,
         ice_ufrag,
         ice_pwd,
         socket,
         local_addr,
+        transport: None,
         channels: Vec::new(),
         tracks: Vec::new(),
         receivers: Vec::new(),
@@ -992,7 +1302,6 @@ pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
         remote_sdp: None,
         remote_candidates: Vec::new(),
         stun_verified: false,
-        dtls_verified: false,
         closed: false,
     });
 
@@ -1022,6 +1331,7 @@ pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
             ordered,
             protocol,
             id: ch_id,
+            sequence: 0,
             messages_sent: 0,
             bytes_sent: 0,
             messages_received: 0,
@@ -1231,27 +1541,44 @@ pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
             set(this, "iceConnectionState", string("checking"));
             // If candidates are already present in the offer and the peer is unreachable,
             // verify ICE connectivity on answer or if no answer is needed.
-            let timeout = rt.limits.fetch_timeout.unwrap_or(Duration::from_millis(500));
-            if let Err(e) = try_remote_ice_dtls(&rt.browser.peers[id], &parsed, timeout) {
-                set(this, "iceConnectionState", string("failed"));
-                set(this, "connectionState", string("failed"));
-                return Ok(rejected(e));
+            let ice_timeout = rt.limits.ice_probe_timeout;
+            let dtls_timeout = rt.limits.dtls_probe_timeout;
+            let outcome = try_remote_ice_dtls(
+                &rt.browser.peers[id],
+                &parsed,
+                ice_timeout,
+                dtls_timeout,
+            );
+            match outcome {
+                Ok(endpoint) => {
+                    rt.browser.peers[id].transport = Some(endpoint);
+                }
+                Err(e) => {
+                    set(this, "iceConnectionState", string("failed"));
+                    set(this, "connectionState", string("failed"));
+                    return Ok(rejected(e));
+                }
             }
             rt.browser.peers[id].stun_verified = true;
-            rt.browser.peers[id].dtls_verified = true;
             set(this, "iceConnectionState", string("connected"));
             set(this, "connectionState", string("connected"));
             return Ok(promise(V::Undefined));
         }
 
-        let timeout = rt.limits.fetch_timeout.unwrap_or(Duration::from_millis(500));
-        if let Err(e) = try_remote_ice_dtls(&rt.browser.peers[id], &parsed, timeout) {
-            set(this, "iceConnectionState", string("failed"));
-            set(this, "connectionState", string("failed"));
-            return Ok(rejected(e));
+        let ice_timeout = rt.limits.ice_probe_timeout;
+        let dtls_timeout = rt.limits.dtls_probe_timeout;
+        let outcome = try_remote_ice_dtls(&rt.browser.peers[id], &parsed, ice_timeout, dtls_timeout);
+        match outcome {
+            Ok(endpoint) => {
+                rt.browser.peers[id].transport = Some(endpoint);
+            }
+            Err(e) => {
+                set(this, "iceConnectionState", string("failed"));
+                set(this, "connectionState", string("failed"));
+                return Ok(rejected(e));
+            }
         }
         rt.browser.peers[id].stun_verified = true;
-        rt.browser.peers[id].dtls_verified = true;
         set(this, "iceConnectionState", string("connected"));
         set(this, "connectionState", string("connected"));
         set(this, "signalingState", string("stable"));
@@ -1286,13 +1613,24 @@ pub(super) fn connection(rt: &mut Runtime, _: &V, _: &[V]) -> EvalResult {
         let transport = object();
         set(&transport, "id", string("transport-0"));
         set(&transport, "type", string("transport"));
-        set(&transport, "dtlsState", string(if p.dtls_verified { "connected" } else { "new" }));
+        set(
+            &transport,
+            "dtlsState",
+            string(if p.dtls_established() { "connected" } else { "new" }),
+        );
         set(
             &transport,
             "dtlsCipher",
             string("TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"),
         );
         set(&transport, "localCertificateId", string(&p.fingerprint));
+        // The fingerprint of the certificate the peer really presented. It is
+        // only known once the handshake authenticated it, and it is the value
+        // the peer's session description advertised.
+        match p.verified_remote_fingerprint() {
+            Some(fingerprint) => set(&transport, "remoteCertificateId", string(fingerprint)),
+            None => set(&transport, "remoteCertificateId", V::Undefined),
+        }
         let total_sent: u64 = p.channels.iter().map(|c| c.bytes_sent).sum();
         let total_recv: u64 = p.channels.iter().map(|c| c.bytes_received).sum();
         set(&transport, "bytesSent", V::Number(total_sent as f64));

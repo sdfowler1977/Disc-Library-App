@@ -5513,7 +5513,7 @@ impl Runtime {
         }
     }
 
-    fn js_to_json(&self, val: &JsValue) -> JsonValue {
+    pub(super) fn js_to_json(&self, val: &JsValue) -> JsonValue {
         match val {
             JsValue::Null | JsValue::Undefined => JsonValue::Null,
             JsValue::Bool(b) => JsonValue::Bool(*b),
@@ -5562,7 +5562,7 @@ impl Runtime {
     }
 }
 
-fn json_to_js(v: &JsonValue) -> JsValue {
+pub(super) fn json_to_js(v: &JsonValue) -> JsValue {
     match v {
         JsonValue::Null => JsValue::Null,
         JsonValue::Bool(b) => JsValue::Bool(*b),

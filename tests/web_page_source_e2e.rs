@@ -1413,6 +1413,159 @@ fn resource_limits_are_configurable_across_settings_cli_rpc_and_yolo_uncapped() 
     drop(server);
 }
 
+/// The shader, texture, and peer handshake limits must be reachable the same
+/// way the other operational limits are: the settings registry, the command
+/// line, the operations widget, and the status surface — and YOLO must lift
+/// every one of them.
+#[test]
+fn shader_texture_and_peer_limits_are_configurable_across_settings_cli_rpc_and_yolo_uncapped() {
+    let dir = scratch_dir("source-limits");
+    let page = write_page(&dir);
+    let url = page.to_str().unwrap();
+
+    // 1. Settings registry registers every new operational limit with no fixed upper cap.
+    let mut registry = SettingsRegistry::new();
+    for key in [
+        "web_page.max_shader_steps",
+        "web_page.max_shader_parse_depth",
+        "web_page.max_texture_dimension",
+        "web_page.ice_probe_timeout_ms",
+        "web_page.dtls_probe_timeout_ms",
+    ] {
+        let desc = registry
+            .descriptor(key)
+            .unwrap_or_else(|| panic!("missing setting {key}"));
+        assert!(desc.reader_count > 0, "{key} must be read");
+        assert!(
+            !matches!(
+                desc.upper_bound,
+                disc_library::settings_registry::UpperBound::Artificial { .. }
+            ),
+            "{key} must have no artificial cap"
+        );
+        registry
+            .set_user(key, SettingValue::Int(4_000_000))
+            .unwrap_or_else(|e| panic!("setting {key} to large value failed: {e}"));
+    }
+    assert!(registry.audit().is_empty(), "{:?}", registry.audit());
+
+    // 2. Operations .dzv3 exposes every new limit control.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let ops_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let fields: Vec<&str> = ops_doc["controls"]["web_page"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    for field in [
+        "max_shader_steps:uint",
+        "max_shader_parse_depth:uint",
+        "max_texture_dimension:uint",
+        "ice_probe_timeout_ms:uint",
+        "dtls_probe_timeout_ms:uint",
+    ] {
+        assert!(fields.contains(&field), "operations.dzv3 missing {field}");
+    }
+
+    // 3. The command line accepts every new limit and enforces it.
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+
+    let capped = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": url,
+                "width": 16,
+                "height": 16,
+                "max_shader_parse_depth": 2
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        capped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped.stderr)
+    );
+
+    let raised = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "render",
+                "url": url,
+                "width": 16,
+                "height": 16,
+                "max_shader_steps": 200000,
+                "max_shader_parse_depth": 256,
+                "max_texture_dimension": 8192,
+                "ice_probe_timeout_ms": 1500,
+                "dtls_probe_timeout_ms": 9000
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        raised.status.success(),
+        "{}",
+        String::from_utf8_lossy(&raised.stderr)
+    );
+
+    // 4. Persisted settings reach the status surface, and YOLO lifts them all.
+    let port = pick_port();
+    let server = Server::start(&home, port);
+
+    for (key, value) in [
+        ("web_page.max_shader_steps", 250000),
+        ("web_page.max_shader_parse_depth", 128),
+        ("web_page.max_texture_dimension", 2048),
+        ("web_page.ice_probe_timeout_ms", 1200),
+        ("web_page.dtls_probe_timeout_ms", 7500),
+    ] {
+        let set = server.rpc(
+            "tools/call",
+            json!({"name": "settings_set", "arguments": {"key": key, "value": value.to_string()}}),
+        );
+        assert_eq!(set["result"]["isError"], false, "{key}: {set}");
+    }
+
+    let std_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(std_status["isError"], false, "{std_status}");
+    assert_eq!(std_status["structuredContent"]["resource_mode"], "standard");
+    let limits = &std_status["structuredContent"]["effective_limits"];
+    assert_eq!(limits["max_shader_steps"], 250000);
+    assert_eq!(limits["max_shader_parse_depth"], 128);
+    assert_eq!(limits["max_texture_dimension"], 2048);
+    assert_eq!(limits["ice_probe_timeout_ms"], 1200);
+    assert_eq!(limits["dtls_probe_timeout_ms"], 7500);
+
+    let yolo = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+
+    let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(yolo_status["isError"], false, "{yolo_status}");
+    assert_eq!(yolo_status["structuredContent"]["resource_mode"], "yolo");
+    let yolo_limits = &yolo_status["structuredContent"]["effective_limits"];
+    assert!(yolo_limits["max_shader_steps"].is_null());
+    assert!(yolo_limits["max_shader_parse_depth"].is_null());
+    assert!(yolo_limits["max_texture_dimension"].is_null());
+    assert!(yolo_limits["ice_probe_timeout_ms"].is_null());
+    assert!(yolo_limits["dtls_probe_timeout_ms"].is_null());
+
+    drop(server);
+}
+
 // ---------------------------------------------------------------------------
 // Real binary fixtures for JPEG, GIF, WebP (VP8L & VP8), SVG, and MP4 video
 // ---------------------------------------------------------------------------

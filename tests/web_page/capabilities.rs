@@ -1170,6 +1170,186 @@ fn webrtc_full_sdp_ice_dtls_binary_channels_tracks_and_stats() {
     );
 }
 
+/// The transport must only report `connected` once a real handshake
+/// authenticated the certificate the peer advertised, and the fingerprint it
+/// authenticated must be the one the session description carried.
+#[test]
+fn webrtc_transport_authenticates_the_certificate_the_session_description_advertised() {
+    let dir = scratch_dir("webrtc-fingerprint");
+    let page = dir.join("rtc.html");
+    std::fs::write(
+        &page,
+        r#"<html><script>
+        const fingerprintOf = function(sdp) {
+            const lines = sdp.split('\n');
+            for (let i = 0; i < lines.length; i++) {
+                const line = lines[i].trim();
+                if (line.indexOf('a=fingerprint:sha-256 ') === 0) {
+                    return line.slice('a=fingerprint:sha-256 '.length).trim();
+                }
+            }
+            return '';
+        };
+        const a = new RTCPeerConnection();
+        const b = new RTCPeerConnection();
+        const offer = await a.createOffer();
+        const offerFingerprint = fingerprintOf(offer.sdp);
+        await a.setLocalDescription(offer);
+        await b.setRemoteDescription(offer);
+        const answer = await b.createAnswer();
+        const answerFingerprint = fingerprintOf(answer.sdp);
+        await b.setLocalDescription(answer);
+        await a.setRemoteDescription(answer);
+        const stats = await a.getStats();
+        let local = '';
+        let remote = '';
+        let dtls = '';
+        stats.forEach(function(v) {
+            if (v.type === 'transport') {
+                local = v.localCertificateId;
+                remote = v.remoteCertificateId;
+                dtls = v.dtlsState;
+            }
+        });
+        document.title = [
+            offerFingerprint.length,
+            answerFingerprint.length,
+            local === offerFingerprint,
+            remote === answerFingerprint,
+            dtls
+        ].join('|');
+        </script></html>"#,
+    )
+    .unwrap();
+
+    let mut request = web_page::WebPageRequest::default();
+    request.url = page.to_str().unwrap().to_string();
+    request.width = 32;
+    request.height = 32;
+    request.timeout_ms = 20_000;
+    let rendered = web_page::render(&request).expect("the page renders");
+
+    // Both descriptions carry a full SHA-256 fingerprint, the transport
+    // authenticated exactly those certificates, and the session is only
+    // connected because the handshake really finished.
+    assert_eq!(rendered.document.title, "95|95|true|true|connected");
+}
+
+/// A peer that cannot be reached must fail loudly: the connection must never
+/// report a connected transport, and the failure must be visible to the page.
+#[test]
+fn webrtc_unreachable_peer_never_reports_a_connected_transport() {
+    let dir = scratch_dir("webrtc-unreachable");
+    let page = dir.join("rtc.html");
+    std::fs::write(
+        &page,
+        r#"<html><script>
+        const a = new RTCPeerConnection();
+        const offer = {
+            type: 'offer',
+            sdp: [
+                'v=0',
+                'm=application 9 DTLS/SCTP 5000',
+                'a=ice-ufrag:remoteufrag',
+                'a=ice-pwd:remotepasswordpasswordpassword',
+                'a=fingerprint:sha-256 ' + 'AB:CD',
+                'a=candidate:1 1 udp 2122260223 127.0.0.1 49321 typ host',
+                ''
+            ].join('\r\n')
+        };
+        let failure = '';
+        try {
+            await a.setRemoteDescription(offer);
+        } catch (e) {
+            failure = 'rejected';
+        }
+        const stats = await a.getStats();
+        let dtls = '';
+        stats.forEach(function(v) {
+            if (v.type === 'transport') {
+                dtls = v.dtlsState;
+            }
+        });
+        document.title = [failure, dtls, a.connectionState, a.iceConnectionState].join('|');
+        </script></html>"#,
+    )
+    .unwrap();
+
+    let mut request = web_page::WebPageRequest::default();
+    request.url = page.to_str().unwrap().to_string();
+    request.width = 32;
+    request.height = 32;
+    request.timeout_ms = 20_000;
+    let rendered = web_page::render(&request).expect("the page renders");
+
+    // The unreachable peer is refused, no transport is established, and the
+    // connection reports the failure instead of a connected session.
+    assert_eq!(
+        rendered.document.title,
+        "rejected|new|failed|failed"
+    );
+}
+
+/// The shader and texture limits must follow the runtime configuration: the
+/// configured parse depth decides whether a nested source compiles, and the
+/// configured texture edge length is both advertised and enforced.
+#[test]
+fn shader_and_texture_limits_follow_the_runtime_configuration() {
+    let dir = scratch_dir("shader-limits");
+    let page = dir.join("gl.html");
+    std::fs::write(
+        &page,
+        r#"<html><body style="margin:0">
+        <canvas id="gl" width="64" height="64"></canvas>
+        <script>
+        const gl = document.getElementById('gl').getContext('webgl');
+        const deep = 'void main(){gl_FragColor=' + '('.repeat(40) + 'vec4(1.)' + ')'.repeat(40) + ';}';
+        const compile = function(source) {
+            const s = gl.createShader(gl.FRAGMENT_SHADER);
+            gl.shaderSource(s, source);
+            gl.compileShader(s);
+            return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? 'ok' : 'rejected';
+        };
+        const tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        let texture = 'ok';
+        try {
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 64, 64, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        } catch (e) {
+            texture = e.name;
+        }
+        document.title = [compile(deep), texture, gl.getParameter(gl.MAX_TEXTURE_SIZE)].join('|');
+        </script></body></html>"#,
+    )
+    .unwrap();
+
+    let url = page.to_str().unwrap().to_string();
+
+    // The default parse depth refuses the deeply nested source, and the
+    // configured texture limit is advertised and enforced.
+    let mut request = web_page::WebPageRequest::default();
+    request.url = url.clone();
+    request.width = 32;
+    request.height = 32;
+    request.timeout_ms = 20_000;
+    request.max_shader_parse_depth = 64;
+    request.max_texture_dimension = 16;
+    let capped = web_page::render(&request).expect("the page renders");
+    assert_eq!(capped.document.title, "rejected|RangeError|16");
+
+    // Raising the limits at runtime — no rebuild — lets the same source
+    // compile and the same texture be accepted.
+    let mut raised = web_page::WebPageRequest::default();
+    raised.url = url;
+    raised.width = 32;
+    raised.height = 32;
+    raised.timeout_ms = 20_000;
+    raised.max_shader_parse_depth = 400;
+    raised.max_texture_dimension = 4096;
+    let roomy = web_page::render(&raised).expect("the page renders");
+    assert_eq!(roomy.document.title, "ok|ok|4096");
+}
+
 #[test]
 fn indexeddb_full_indexes_cursors_key_ranges_compound_keys_and_structured_clone() {
     let dir = scratch_dir("idb-full");

@@ -1208,7 +1208,7 @@ pub(super) fn install(rt: &mut Runtime) {
     peers::install_globals(rt);
 
     let nav = get(&V::Object(rt.window_obj.clone()), "navigator");
-    set(&nav, "gpu", graphics::gpu());
+    set(&nav, "gpu", graphics::gpu(rt.limits.max_texture_dimension));
     let workers = object();
     attach_event_target(&workers);
     set(&workers, "controller", V::Null);

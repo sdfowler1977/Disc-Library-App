@@ -3050,6 +3050,11 @@ fn run_widget_command(
                             "js_time_advance_ms",
                             "max_js_string_bytes",
                             "max_js_iterable_items",
+                            "max_shader_steps",
+                            "max_shader_parse_depth",
+                            "max_texture_dimension",
+                            "ice_probe_timeout_ms",
+                            "dtls_probe_timeout_ms",
                         ] {
                             if let Some(val) = object.get(key) {
                                 cfg.insert(key.to_owned(), val.clone());

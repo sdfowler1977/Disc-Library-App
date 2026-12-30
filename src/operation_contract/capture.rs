@@ -127,7 +127,12 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
                 "js_timeout_ms":count.clone(),
                 "js_time_advance_ms":count.clone(),
                 "max_js_string_bytes":count.clone(),
-                "max_js_iterable_items":count.clone()
+                "max_js_iterable_items":count.clone(),
+                "max_shader_steps":count.clone(),
+                "max_shader_parse_depth":count.clone(),
+                "max_texture_dimension":count.clone(),
+                "ice_probe_timeout_ms":count.clone(),
+                "dtls_probe_timeout_ms":count.clone()
             }),
             &[],
         ));

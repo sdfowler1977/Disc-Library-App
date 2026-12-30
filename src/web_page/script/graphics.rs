@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 mod shader;
 use shader::{
     eval_glsl_fragment, eval_glsl_vertex, eval_wgsl_compute, eval_wgsl_fragment, eval_wgsl_vertex,
-    find_wgsl_entry, parse_glsl, parse_wgsl, GlslShader, SamplerConfig, Texture2d, Val, WgslModule,
-    WgslResource, WrapMode,
+    find_wgsl_entry, parse_glsl, parse_wgsl, GlslShader, SamplerConfig, ShaderLimits, Texture2d, Val,
+    WgslModule, WgslResource, WrapMode,
 };
 
 type Color = [u8; 4];
@@ -27,6 +27,26 @@ fn require_non_negative_u32(rt: &Runtime, v: f64, label: &str) -> EvalResult<u32
         return Err(rt.range_error(format!("{label} exceeds u32 range")));
     }
     Ok(n.trunc() as u32)
+}
+
+/// The shader limits the runtime configuration asks for.
+fn shader_limits(rt: &Runtime) -> ShaderLimits {
+    ShaderLimits {
+        max_steps: rt.limits.max_shader_steps,
+        max_parse_depth: rt.limits.max_shader_parse_depth,
+    }
+}
+
+/// The texture edge length the runtime configuration allows, or `None` when the
+/// runtime places no limit on it.
+fn texture_dimension_limit(rt: &Runtime) -> Option<usize> {
+    rt.limits.max_texture_dimension
+}
+
+/// The texture edge length a context advertises, which is the largest the
+/// runtime allows and the largest a texture address can hold.
+fn advertised_texture_dimension(rt: &Runtime) -> usize {
+    texture_dimension_limit(rt).unwrap_or(u32::MAX as usize)
 }
 
 fn require_non_negative_usize(rt: &Runtime, v: f64, label: &str) -> EvalResult<usize> {
@@ -1449,7 +1469,7 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId, is_webgl2: bool) -> V {
                 }
                 "getParameter" => {
                     return Ok(match val(0) as u32 {
-                        3379 => V::Number(4096.0),
+                        3379 => V::Number(advertised_texture_dimension(rt) as f64),
                         34921 => V::Number(16.0),
                         34930 => V::Number(16.0),
                         7938 => string(if gl.is_webgl2 { "WebGL 2.0" } else { "WebGL 1.0" }),
@@ -1621,7 +1641,7 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId, is_webgl2: bool) -> V {
                             return Ok(V::Undefined);
                         }
                     };
-                    match parse_glsl(&sh.source, is_vertex) {
+                    match parse_glsl(&sh.source, is_vertex, shader_limits(rt)) {
                         Ok(parsed) => {
                             sh.compiled = Some(parsed);
                             sh.log.clear();
@@ -2014,6 +2034,13 @@ pub(super) fn gl(rt: &mut Runtime, id: NodeId, is_webgl2: bool) -> V {
                     // 9-arg form: (target, level, internalformat, width, height, border, format, type, pixels)
                     let tw = require_non_negative_u32(rt, val(3), "texImage2D width")?;
                     let th = require_non_negative_u32(rt, val(4), "texImage2D height")?;
+                    if let Some(max) = texture_dimension_limit(rt) {
+                        if tw as usize > max || th as usize > max {
+                            return Err(rt.range_error(format!(
+                                "Texture dimension exceeds the configured maximum of {max}"
+                            )));
+                        }
+                    }
                     let format = val(6) as u32;
                     let count = (tw as usize)
                         .checked_mul(th as usize)
@@ -2603,17 +2630,21 @@ pub(super) fn gpu_context(id: NodeId) -> V {
     ctx
 }
 
-pub(super) fn gpu() -> V {
+pub(super) fn gpu(max_texture_dimension: Option<usize>) -> V {
     let g = object();
     method(&g, "getPreferredCanvasFormat", |_, _, _| {
         Ok(string("bgra8unorm"))
     });
-    method(&g, "requestAdapter", |_, _, _| {
+    method(&g, "requestAdapter", move |_, _, _| {
         let adapter = object();
         set(&adapter, "isFallbackAdapter", V::Bool(true));
         set(&adapter, "features", V::Set(Rc::new(RefCell::new(Vec::new()))));
         let limits = object();
-        set(&limits, "maxTextureDimension2D", V::Number(4096.0));
+        set(
+            &limits,
+            "maxTextureDimension2D",
+            V::Number(max_texture_dimension.unwrap_or(u32::MAX as usize) as f64),
+        );
         set(&limits, "maxBindGroups", V::Number(4.0));
         set(&limits, "maxStorageBufferBindingSize", V::Number(134_217_728.0));
         set(&limits, "maxComputeWorkgroupSizeX", V::Number(256.0));
@@ -2627,7 +2658,9 @@ pub(super) fn gpu() -> V {
             set(&info, "description", string("In-house Rust WebGPU implementation"));
             Ok(promise(info))
         });
-        method(&adapter, "requestDevice", |_, _, _| Ok(promise(device())));
+        method(&adapter, "requestDevice", move |_, _, _| {
+            Ok(promise(device(max_texture_dimension)))
+        });
         Ok(promise(adapter))
     });
     g
@@ -2790,7 +2823,7 @@ fn parse_render_pipeline(
     })
 }
 
-fn device() -> V {
+fn device(max_texture_dimension: Option<usize>) -> V {
     let st = Rc::new(RefCell::new(GpuDeviceState::new()));
     let d = object();
     let q = object();
@@ -2801,11 +2834,11 @@ fn device() -> V {
 
     {
         let st = st.clone();
-        method(&d, "createShaderModule", move |_, _, a| {
+        method(&d, "createShaderModule", move |rt, _, a| {
             let V::String(code) = get(&arg(a, 0), "code") else {
                 return Err(err("Expected WGSL shader source"));
             };
-            let parsed = parse_wgsl(&code).map_err(err)?;
+            let parsed = parse_wgsl(&code, shader_limits(rt)).map_err(err)?;
             let mut s = st.borrow_mut();
             let mid = s.alloc();
             s.modules.insert(mid, Rc::new(parsed));
@@ -2929,6 +2962,13 @@ fn device() -> V {
                 ),
                 _ => return Err(err("Invalid GPUTexture size")),
             };
+            if let Some(max) = max_texture_dimension {
+                if tw as usize > max || th as usize > max {
+                    return Err(rt.range_error(format!(
+                        "GPUTexture dimension exceeds the configured maximum of {max}"
+                    )));
+                }
+            }
             let count = (tw as usize)
                 .checked_mul(th as usize)
                 .ok_or_else(|| rt.range_error("GPUTexture dimensions overflow".into()))?;

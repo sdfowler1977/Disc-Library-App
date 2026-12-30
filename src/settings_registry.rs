@@ -6917,7 +6917,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "web_page",
-        "A web page, local HTML document or image URL source drawn in this process with in-house JavaScript and live DOM execution, schema/capability negotiation, and persisted descriptor migration (action, schema, accepted_schemas, required_capabilities, source_descriptor, url, width, height, fps, css, refresh_ms, transparent, refreshes, max_http_bytes, fetch_timeout_ms, max_input_bytes, max_refreshes, max_workers, javascript, max_js_ops, js_timeout_ms, js_time_advance_ms, max_js_string_bytes, max_js_iterable_items, output)",
+        "A web page, local HTML document or image URL source drawn in this process with in-house JavaScript and live DOM execution, schema/capability negotiation, and persisted descriptor migration (action, schema, accepted_schemas, required_capabilities, source_descriptor, url, width, height, fps, css, refresh_ms, transparent, refreshes, max_http_bytes, fetch_timeout_ms, max_input_bytes, max_refreshes, max_workers, javascript, max_js_ops, js_timeout_ms, js_time_advance_ms, max_js_string_bytes, max_js_iterable_items, max_shader_steps, max_shader_parse_depth, max_texture_dimension, ice_probe_timeout_ms, dtls_probe_timeout_ms, output)",
         r#"{}"#,
     ),
     (
@@ -13770,6 +13770,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("web_page.js_time_advance_ms", "Web page JavaScript deterministic virtual clock advance for timers", 0, Unit::Milliseconds, Rule::NonNegative),
         ("web_page.max_js_string_bytes", "Web page JavaScript generated string byte limit (zero follows resource mode)", 0, Unit::Bytes, Rule::NonNegative),
         ("web_page.max_js_iterable_items", "Web page JavaScript array-like iterable item limit (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
+        ("web_page.max_shader_steps", "Web page shader execution step limit (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
+        ("web_page.max_shader_parse_depth", "Web page shader source nesting depth limit (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
+        ("web_page.max_texture_dimension", "Web page texture edge length limit (zero follows resource mode)", 0, Unit::Pixels, Rule::NonNegative),
+        ("web_page.ice_probe_timeout_ms", "Web page ICE probe timeout (zero follows resource mode)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("web_page.dtls_probe_timeout_ms", "Web page DTLS handshake timeout (zero follows resource mode)", 0, Unit::Milliseconds, Rule::NonNegative),
         ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
         ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
         ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),

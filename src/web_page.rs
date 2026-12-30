@@ -161,6 +161,36 @@ pub const DEFAULT_MAX_JS_STRING_BYTES: usize = 16 * 1024 * 1024;
 /// The default JavaScript array-like iterable item limit in Standard mode when `max_js_iterable_items` is zero.
 pub const DEFAULT_MAX_JS_ITERABLE_ITEMS: usize = 1_000_000;
 
+/// The default shader interpreter step budget in Standard mode when `max_shader_steps` is zero.
+pub const DEFAULT_MAX_SHADER_STEPS: usize = 50_000;
+
+/// The default shader interpreter step budget in Performance mode when `max_shader_steps` is zero.
+pub const PERFORMANCE_MAX_SHADER_STEPS: usize = 500_000;
+
+/// The default shader source nesting depth in Standard mode when `max_shader_parse_depth` is zero.
+pub const DEFAULT_MAX_SHADER_PARSE_DEPTH: usize = 64;
+
+/// The default shader source nesting depth in Performance mode when `max_shader_parse_depth` is zero.
+pub const PERFORMANCE_MAX_SHADER_PARSE_DEPTH: usize = 256;
+
+/// The default texture dimension in Standard mode when `max_texture_dimension` is zero.
+pub const DEFAULT_MAX_TEXTURE_DIMENSION: usize = 4096;
+
+/// The default texture dimension in Performance mode when `max_texture_dimension` is zero.
+pub const PERFORMANCE_MAX_TEXTURE_DIMENSION: usize = 8192;
+
+/// The default ICE connectivity probe timeout in Standard mode when `ice_probe_timeout_ms` is zero.
+pub const DEFAULT_ICE_PROBE_TIMEOUT_MS: u64 = 350;
+
+/// The default ICE connectivity probe timeout in Performance mode when `ice_probe_timeout_ms` is zero.
+pub const PERFORMANCE_ICE_PROBE_TIMEOUT_MS: u64 = 1_000;
+
+/// The default DTLS handshake timeout in Standard mode when `dtls_probe_timeout_ms` is zero.
+pub const DEFAULT_DTLS_PROBE_TIMEOUT_MS: u64 = 2_000;
+
+/// The default DTLS handshake timeout in Performance mode when `dtls_probe_timeout_ms` is zero.
+pub const PERFORMANCE_DTLS_PROBE_TIMEOUT_MS: u64 = 5_000;
+
 /// The default Standard-mode fetch timeout duration.
 pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS);
 
@@ -236,6 +266,16 @@ pub struct WebPageRequest {
     pub max_js_string_bytes: u64,
     /// Maximum JavaScript array-like iterable / array length in items (0 follows the active resource mode; YOLO is uncapped).
     pub max_js_iterable_items: u64,
+    /// Maximum shader interpreter steps per evaluation (0 follows the active resource mode; YOLO is uncapped).
+    pub max_shader_steps: u64,
+    /// Maximum shader source nesting depth (0 follows the active resource mode; YOLO is uncapped).
+    pub max_shader_parse_depth: u64,
+    /// Maximum texture dimension the graphics stack reports (0 follows the active resource mode; YOLO is uncapped).
+    pub max_texture_dimension: u64,
+    /// Maximum ICE connectivity probe timeout in milliseconds (0 follows the active resource mode; YOLO is uncapped).
+    pub ice_probe_timeout_ms: u64,
+    /// Maximum DTLS handshake timeout in milliseconds (0 follows the active resource mode; YOLO is uncapped).
+    pub dtls_probe_timeout_ms: u64,
 }
 
 impl Default for WebPageRequest {
@@ -259,6 +299,11 @@ impl Default for WebPageRequest {
             js_time_advance_ms: 0,
             max_js_string_bytes: 0,
             max_js_iterable_items: 0,
+            max_shader_steps: 0,
+            max_shader_parse_depth: 0,
+            max_texture_dimension: 0,
+            ice_probe_timeout_ms: 0,
+            dtls_probe_timeout_ms: 0,
         }
     }
 }
@@ -278,6 +323,11 @@ pub struct EffectiveResourceLimits {
     pub js_timeout: Option<Duration>,
     pub max_js_string_bytes: Option<usize>,
     pub max_js_iterable_items: Option<usize>,
+    pub max_shader_steps: Option<usize>,
+    pub max_shader_parse_depth: Option<usize>,
+    pub max_texture_dimension: Option<usize>,
+    pub ice_probe_timeout: Option<Duration>,
+    pub dtls_probe_timeout: Option<Duration>,
 }
 
 /// Resolve the active HTTP body limit, fetch timeout, local/data input byte
@@ -305,6 +355,11 @@ pub fn effective_resource_limits(
             js_timeout: None,
             max_js_string_bytes: None,
             max_js_iterable_items: None,
+            max_shader_steps: None,
+            max_shader_parse_depth: None,
+            max_texture_dimension: None,
+            ice_probe_timeout: None,
+            dtls_probe_timeout: None,
         },
         ResourceMode::Standard => {
             let workspace = workspace_for_policy(policy);
@@ -348,6 +403,31 @@ pub fn effective_resource_limits(
             } else {
                 DEFAULT_MAX_JS_ITERABLE_ITEMS.min((workspace / item_bytes).max(1))
             };
+            let max_shader_steps = if request.max_shader_steps > 0 {
+                usize::try_from(request.max_shader_steps).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_SHADER_STEPS
+            };
+            let max_shader_parse_depth = if request.max_shader_parse_depth > 0 {
+                usize::try_from(request.max_shader_parse_depth).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_SHADER_PARSE_DEPTH
+            };
+            let max_texture_dimension = if request.max_texture_dimension > 0 {
+                usize::try_from(request.max_texture_dimension).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_TEXTURE_DIMENSION
+            };
+            let ice_probe_timeout_ms = if request.ice_probe_timeout_ms > 0 {
+                request.ice_probe_timeout_ms
+            } else {
+                DEFAULT_ICE_PROBE_TIMEOUT_MS
+            };
+            let dtls_probe_timeout_ms = if request.dtls_probe_timeout_ms > 0 {
+                request.dtls_probe_timeout_ms
+            } else {
+                DEFAULT_DTLS_PROBE_TIMEOUT_MS
+            };
             EffectiveResourceLimits {
                 mode: ResourceMode::Standard,
                 max_http_bytes: Some(max_http_bytes),
@@ -359,6 +439,11 @@ pub fn effective_resource_limits(
                 js_timeout: Some(Duration::from_millis(js_timeout_ms)),
                 max_js_string_bytes: Some(max_js_string_bytes),
                 max_js_iterable_items: Some(max_js_iterable_items),
+                max_shader_steps: Some(max_shader_steps),
+                max_shader_parse_depth: Some(max_shader_parse_depth),
+                max_texture_dimension: Some(max_texture_dimension),
+                ice_probe_timeout: Some(Duration::from_millis(ice_probe_timeout_ms)),
+                dtls_probe_timeout: Some(Duration::from_millis(dtls_probe_timeout_ms)),
             }
         }
         ResourceMode::Performance => {
@@ -403,6 +488,31 @@ pub fn effective_resource_limits(
             } else {
                 (workspace / item_bytes).max(1)
             };
+            let max_shader_steps = if request.max_shader_steps > 0 {
+                usize::try_from(request.max_shader_steps).unwrap_or(usize::MAX)
+            } else {
+                PERFORMANCE_MAX_SHADER_STEPS
+            };
+            let max_shader_parse_depth = if request.max_shader_parse_depth > 0 {
+                usize::try_from(request.max_shader_parse_depth).unwrap_or(usize::MAX)
+            } else {
+                PERFORMANCE_MAX_SHADER_PARSE_DEPTH
+            };
+            let max_texture_dimension = if request.max_texture_dimension > 0 {
+                usize::try_from(request.max_texture_dimension).unwrap_or(usize::MAX)
+            } else {
+                PERFORMANCE_MAX_TEXTURE_DIMENSION
+            };
+            let ice_probe_timeout_ms = if request.ice_probe_timeout_ms > 0 {
+                request.ice_probe_timeout_ms
+            } else {
+                PERFORMANCE_ICE_PROBE_TIMEOUT_MS
+            };
+            let dtls_probe_timeout_ms = if request.dtls_probe_timeout_ms > 0 {
+                request.dtls_probe_timeout_ms
+            } else {
+                PERFORMANCE_DTLS_PROBE_TIMEOUT_MS
+            };
             EffectiveResourceLimits {
                 mode: ResourceMode::Performance,
                 max_http_bytes: Some(max_http_bytes),
@@ -414,6 +524,11 @@ pub fn effective_resource_limits(
                 js_timeout: Some(Duration::from_millis(js_timeout_ms)),
                 max_js_string_bytes: Some(max_js_string_bytes),
                 max_js_iterable_items: Some(max_js_iterable_items),
+                max_shader_steps: Some(max_shader_steps),
+                max_shader_parse_depth: Some(max_shader_parse_depth),
+                max_texture_dimension: Some(max_texture_dimension),
+                ice_probe_timeout: Some(Duration::from_millis(ice_probe_timeout_ms)),
+                dtls_probe_timeout: Some(Duration::from_millis(dtls_probe_timeout_ms)),
             }
         }
     }
@@ -454,6 +569,11 @@ impl WebPageRequest {
         request.js_time_advance_ms = optional_u64(object, "js_time_advance_ms", 0)?;
         request.max_js_string_bytes = optional_u64(object, "max_js_string_bytes", 0)?;
         request.max_js_iterable_items = optional_u64(object, "max_js_iterable_items", 0)?;
+        request.max_shader_steps = optional_u64(object, "max_shader_steps", 0)?;
+        request.max_shader_parse_depth = optional_u64(object, "max_shader_parse_depth", 0)?;
+        request.max_texture_dimension = optional_u64(object, "max_texture_dimension", 0)?;
+        request.ice_probe_timeout_ms = optional_u64(object, "ice_probe_timeout_ms", 0)?;
+        request.dtls_probe_timeout_ms = optional_u64(object, "dtls_probe_timeout_ms", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -732,6 +852,11 @@ fn migrate_persisted_object(value: &Value) -> R<(Map<String, Value>, Vec<String>
         "js_time_advance_ms",
         "max_js_string_bytes",
         "max_js_iterable_items",
+        "max_shader_steps",
+        "max_shader_parse_depth",
+        "max_texture_dimension",
+        "ice_probe_timeout_ms",
+        "dtls_probe_timeout_ms",
     ];
 
     // Copy canonical keys first so explicit canonical keys always win over legacy aliases.
@@ -852,6 +977,11 @@ pub fn scene_source_request(
             ("web_page.js_time_advance_ms", "js_time_advance_ms"),
             ("web_page.max_js_string_bytes", "max_js_string_bytes"),
             ("web_page.max_js_iterable_items", "max_js_iterable_items"),
+            ("web_page.max_shader_steps", "max_shader_steps"),
+            ("web_page.max_shader_parse_depth", "max_shader_parse_depth"),
+            ("web_page.max_texture_dimension", "max_texture_dimension"),
+            ("web_page.ice_probe_timeout_ms", "ice_probe_timeout_ms"),
+            ("web_page.dtls_probe_timeout_ms", "dtls_probe_timeout_ms"),
         ] {
             if object.contains_key(field) {
                 continue;
@@ -6742,6 +6872,11 @@ fn draw_page_inner(
                             js_time_advance_ms: request.js_time_advance_ms,
                             max_js_string_bytes: request.max_js_string_bytes,
                             max_js_iterable_items: request.max_js_iterable_items,
+                            max_shader_steps: request.max_shader_steps,
+                            max_shader_parse_depth: request.max_shader_parse_depth,
+                            max_texture_dimension: request.max_texture_dimension,
+                            ice_probe_timeout_ms: request.ice_probe_timeout_ms,
+                            dtls_probe_timeout_ms: request.dtls_probe_timeout_ms,
                         };
                         let mut sub_warn = Vec::new();
                         ancestry.push((request.url.clone(), Sha256::digest(bytes).into()));
@@ -7014,6 +7149,11 @@ fn status_for_request(request: &WebPageRequest, contract: &NegotiatedContract) -
             "js_time_advance_ms": 0,
             "max_js_string_bytes": 0,
             "max_js_iterable_items": 0,
+            "max_shader_steps": 0,
+            "max_shader_parse_depth": 0,
+            "max_texture_dimension": 0,
+            "ice_probe_timeout_ms": 0,
+            "dtls_probe_timeout_ms": 0,
         },
         "effective_limits": {
             "max_http_bytes": limits.max_http_bytes.map(|v| v as u64),
@@ -7025,6 +7165,11 @@ fn status_for_request(request: &WebPageRequest, contract: &NegotiatedContract) -
             "js_timeout_ms": limits.js_timeout.map(|d| d.as_millis() as u64),
             "max_js_string_bytes": limits.max_js_string_bytes.map(|v| v as u64),
             "max_js_iterable_items": limits.max_js_iterable_items.map(|v| v as u64),
+            "max_shader_steps": limits.max_shader_steps.map(|v| v as u64),
+            "max_shader_parse_depth": limits.max_shader_parse_depth.map(|v| v as u64),
+            "max_texture_dimension": limits.max_texture_dimension.map(|v| v as u64),
+            "ice_probe_timeout_ms": limits.ice_probe_timeout.map(|d| d.as_millis() as u64),
+            "dtls_probe_timeout_ms": limits.dtls_probe_timeout.map(|d| d.as_millis() as u64),
         },
         "scheduler": {
             "live_workers": sched.live_workers,
@@ -7069,6 +7214,11 @@ pub fn operation(value: &Value) -> R<Value> {
             req.js_time_advance_ms = optional_u64(object, "js_time_advance_ms", 0)?;
             req.max_js_string_bytes = optional_u64(object, "max_js_string_bytes", 0)?;
             req.max_js_iterable_items = optional_u64(object, "max_js_iterable_items", 0)?;
+            req.max_shader_steps = optional_u64(object, "max_shader_steps", 0)?;
+            req.max_shader_parse_depth = optional_u64(object, "max_shader_parse_depth", 0)?;
+            req.max_texture_dimension = optional_u64(object, "max_texture_dimension", 0)?;
+            req.ice_probe_timeout_ms = optional_u64(object, "ice_probe_timeout_ms", 0)?;
+            req.dtls_probe_timeout_ms = optional_u64(object, "dtls_probe_timeout_ms", 0)?;
             if let Some(Value::Bool(flag)) = object.get("javascript") {
                 req.javascript = *flag;
             }

@@ -4,8 +4,27 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-const MAX_SHADER_STEPS: usize = 50_000;
-const MAX_PARSE_DEPTH: usize = 64;
+/// The operational limits a shader compile or evaluation runs under.
+///
+/// The limits reach the compiler from the runtime configuration, so a page can
+/// raise or lower them without a rebuild. An absent limit means the run is
+/// uncapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ShaderLimits {
+    /// The interpreter step budget, or `None` when the run is uncapped.
+    pub max_steps: Option<usize>,
+    /// The expression nesting depth the parser accepts, or `None` when uncapped.
+    pub max_parse_depth: Option<usize>,
+}
+
+impl Default for ShaderLimits {
+    fn default() -> Self {
+        Self {
+            max_steps: Some(crate::web_page::DEFAULT_MAX_SHADER_STEPS),
+            max_parse_depth: Some(crate::web_page::DEFAULT_MAX_SHADER_PARSE_DEPTH),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WrapMode {
@@ -442,6 +461,8 @@ pub(super) struct GlslShader {
     pub varyings: Vec<GlslVar>,
     pub frag_output: String,
     pub structs: BTreeMap<String, StructDef>,
+    /// The limits the shader was compiled under and runs under.
+    pub limits: ShaderLimits,
     globals: Vec<Stmt>,
     functions: BTreeMap<String, FuncDecl>,
 }
@@ -461,6 +482,8 @@ pub(super) struct WgslModule {
     pub structs: BTreeMap<String, StructDef>,
     pub bindings: Vec<WgslBinding>,
     pub functions: BTreeMap<String, FuncDecl>,
+    /// The limits the module was compiled under and runs under.
+    pub limits: ShaderLimits,
     globals: Vec<Stmt>,
 }
 
@@ -615,15 +638,22 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     is_wgsl: bool,
+    max_depth: Option<usize>,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>, is_wgsl: bool) -> Self {
+    fn new(tokens: Vec<Token>, is_wgsl: bool, max_depth: Option<usize>) -> Self {
         Self {
             tokens,
             pos: 0,
             is_wgsl,
+            max_depth,
         }
+    }
+
+    /// Report whether the expression nesting depth budget is spent.
+    fn depth_exceeded(&self, depth: usize) -> bool {
+        self.max_depth.is_some_and(|max| depth >= max)
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -743,7 +773,7 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, depth: usize) -> Result<Expr, String> {
-        if depth >= MAX_PARSE_DEPTH {
+        if self.depth_exceeded(depth) {
             return Err("Shader expression nesting limit exceeded".into());
         }
         self.parse_assign(depth + 1)
@@ -824,7 +854,7 @@ impl Parser {
     }
 
     fn parse_unary(&mut self, depth: usize) -> Result<Expr, String> {
-        if depth >= MAX_PARSE_DEPTH {
+        if self.depth_exceeded(depth) {
             return Err("Shader expression nesting limit exceeded".into());
         }
         match self.peek_str() {
@@ -1003,7 +1033,7 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self, depth: usize) -> Result<Stmt, String> {
-        if depth >= MAX_PARSE_DEPTH {
+        if self.depth_exceeded(depth) {
             return Err("Shader statement nesting limit exceeded".into());
         }
         if self.eat(";") {
@@ -1144,9 +1174,13 @@ impl Parser {
 // GLSL Parser
 // ---------------------------------------------------------------------------
 
-pub(super) fn parse_glsl(source: &str, is_vertex: bool) -> Result<GlslShader, String> {
+pub(super) fn parse_glsl(
+    source: &str,
+    is_vertex: bool,
+    limits: ShaderLimits,
+) -> Result<GlslShader, String> {
     let tokens = tokenize(source, true)?;
-    let mut p = Parser::new(tokens, false);
+    let mut p = Parser::new(tokens, false, limits.max_parse_depth);
     let mut shader = GlslShader {
         is_vertex,
         attributes: Vec::new(),
@@ -1154,6 +1188,7 @@ pub(super) fn parse_glsl(source: &str, is_vertex: bool) -> Result<GlslShader, St
         varyings: Vec::new(),
         frag_output: "gl_FragColor".into(),
         structs: BTreeMap::new(),
+        limits,
         globals: Vec::new(),
         functions: BTreeMap::new(),
     };
@@ -1421,13 +1456,14 @@ fn parse_wgsl_attrs(p: &mut Parser) -> Result<AttrMeta, String> {
     Ok(meta)
 }
 
-pub(super) fn parse_wgsl(source: &str) -> Result<WgslModule, String> {
+pub(super) fn parse_wgsl(source: &str, limits: ShaderLimits) -> Result<WgslModule, String> {
     let tokens = tokenize(source, false)?;
-    let mut p = Parser::new(tokens, true);
+    let mut p = Parser::new(tokens, true, limits.max_parse_depth);
     let mut module = WgslModule {
         structs: BTreeMap::new(),
         bindings: Vec::new(),
         functions: BTreeMap::new(),
+        limits,
         globals: Vec::new(),
     };
 
@@ -1552,12 +1588,13 @@ struct ExecCtx<'a> {
     textures: &'a BTreeMap<usize, Texture2d>,
     samplers: &'a BTreeMap<usize, SamplerConfig>,
     steps: usize,
+    max_steps: Option<usize>,
 }
 
 impl<'a> ExecCtx<'a> {
     fn tick(&mut self) -> Result<(), Flow> {
         self.steps += 1;
-        if self.steps > MAX_SHADER_STEPS {
+        if self.max_steps.is_some_and(|max| self.steps > max) {
             return Err(Flow::Err("Shader execution step limit exceeded".into()));
         }
         Ok(())
@@ -2660,6 +2697,7 @@ pub(super) fn eval_glsl_vertex(
         textures,
         samplers: &samplers,
         steps: 0,
+        max_steps: shader.limits.max_steps,
     };
     ctx.exec_stmts(&shader.globals).map_err(flow_to_err)?;
     let main = shader
@@ -2724,6 +2762,7 @@ pub(super) fn eval_glsl_fragment(
         textures,
         samplers: &samplers,
         steps: 0,
+        max_steps: shader.limits.max_steps,
     };
     ctx.exec_stmts(&shader.globals).map_err(flow_to_err)?;
     let main = shader
@@ -3089,6 +3128,7 @@ pub(super) fn eval_wgsl_vertex(
         textures,
         samplers,
         steps: 0,
+        max_steps: module.limits.max_steps,
     };
     ctx.exec_stmts(&module.globals).map_err(flow_to_err)?;
     let mut frame = BTreeMap::new();
@@ -3179,6 +3219,7 @@ pub(super) fn eval_wgsl_fragment(
         textures,
         samplers,
         steps: 0,
+        max_steps: module.limits.max_steps,
     };
     ctx.exec_stmts(&module.globals).map_err(flow_to_err)?;
     let mut frame = BTreeMap::new();
@@ -3272,6 +3313,7 @@ pub(super) fn eval_wgsl_compute(
         textures,
         samplers,
         steps: 0,
+        max_steps: module.limits.max_steps,
     };
     ctx.exec_stmts(&module.globals).map_err(flow_to_err)?;
     let mut frame = BTreeMap::new();
@@ -3305,7 +3347,7 @@ mod tests {
 
     fn eval_frag(expr: &str) -> Option<[f32; 4]> {
         let src = format!("void main() {{ gl_FragColor = {expr}; }}");
-        let sh = parse_glsl(&src, false).ok()?;
+        let sh = parse_glsl(&src, false, ShaderLimits::default()).ok()?;
         eval_glsl_fragment(
             &sh,
             &BTreeMap::new(),
@@ -3337,7 +3379,7 @@ mod tests {
             // gl_FragColor = vec4(1.);
             layout(location=0) out vec4 tint;
             void main(void) { /* tint=vec4(0.); */ tint = vec4(.25) /*scale*/ * 2.; }";
-        let sh = parse_glsl(source, false).unwrap();
+        let sh = parse_glsl(source, false, ShaderLimits::default()).unwrap();
         let out = eval_glsl_fragment(
             &sh,
             &BTreeMap::new(),
@@ -3364,12 +3406,30 @@ mod tests {
             "undefined_symbol",
         ] {
             let src = format!("void main(){{gl_FragColor={expression};}}");
-            assert!(parse_glsl(&src, false).is_err(), "should fail: {expression}");
+            assert!(
+                parse_glsl(&src, false, ShaderLimits::default()).is_err(),
+                "should fail: {expression}"
+            );
         }
-        assert!(parse_glsl("// void main() { gl_FragColor=vec4(1.); }", false).is_err());
-        assert!(parse_glsl("void main(){gl_FragColor=vec4(1.);} junk", false).is_err());
+        assert!(parse_glsl(
+            "// void main() { gl_FragColor=vec4(1.); }",
+            false,
+            ShaderLimits::default()
+        )
+        .is_err());
+        assert!(parse_glsl(
+            "void main(){gl_FragColor=vec4(1.);} junk",
+            false,
+            ShaderLimits::default()
+        )
+        .is_err());
         let nested = format!("{}vec4(1.){}", "(".repeat(1000), ")".repeat(1000));
-        assert!(parse_glsl(&format!("void main(){{gl_FragColor={nested};}}"), false).is_err());
+        assert!(parse_glsl(
+            &format!("void main(){{gl_FragColor={nested};}}"),
+            false,
+            ShaderLimits::default()
+        )
+        .is_err());
     }
 
     #[test]
@@ -3382,7 +3442,7 @@ mod tests {
             }
             @fragment fn fs(in: Out) -> @location(0) vec4f { return in.col; }
         ";
-        let m = parse_wgsl(src).unwrap();
+        let m = parse_wgsl(src, ShaderLimits::default()).unwrap();
         let vs = find_wgsl_entry(&m, "vertex", Some("vs")).unwrap();
         let (pos, locs) = eval_wgsl_vertex(
             &m,
@@ -3417,7 +3477,7 @@ mod tests {
                 data[id.x] = data[id.x] * 3u + 1u;
             }
         ";
-        let cm = parse_wgsl(compute_src).unwrap();
+        let cm = parse_wgsl(compute_src, ShaderLimits::default()).unwrap();
         let cs = find_wgsl_entry(&cm, "compute", Some("main")).unwrap();
         let buf = Rc::new(RefCell::new(
             [1u32, 2, 3, 4]
@@ -3454,5 +3514,73 @@ mod tests {
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         assert_eq!(result, vec![4, 7, 10, 13]);
+    }
+
+    #[test]
+    fn shader_limits_follow_the_configured_budget_and_can_be_lifted() {
+        // A source whose expression nests deeply enough that the configured
+        // parse depth decides whether it compiles.
+        let nested = format!(
+            "void main() {{ gl_FragColor = {}vec4(1.){}; }}",
+            "(".repeat(40),
+            ")".repeat(40)
+        );
+        let capped = ShaderLimits {
+            max_steps: None,
+            max_parse_depth: Some(64),
+        };
+        assert!(parse_glsl(&nested, false, capped).is_err());
+        // Lifting the cap at runtime lets the very same source compile.
+        let lifted = ShaderLimits {
+            max_steps: None,
+            max_parse_depth: None,
+        };
+        assert!(parse_glsl(&nested, false, lifted).is_ok());
+
+        // The step budget stops a long evaluation.
+        let source = "void main() { float s = 0.0; float i = 0.0; while (i < 200.0) { s = s + 1.0; i = i + 1.0; } gl_FragColor = vec4(s); }";
+        let starved = parse_glsl(
+            source,
+            false,
+            ShaderLimits {
+                max_steps: Some(10),
+                max_parse_depth: None,
+            },
+        )
+        .unwrap();
+        let error = eval_glsl_fragment(
+            &starved,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            [0.5, 0.5, 0.0, 1.0],
+            true,
+            [0.5, 0.5],
+        )
+        .unwrap_err();
+        assert!(error.contains("step limit"), "{error}");
+
+        // Lifting the step budget at runtime lets the very same evaluation
+        // finish.
+        let roomy = parse_glsl(
+            source,
+            false,
+            ShaderLimits {
+                max_steps: None,
+                max_parse_depth: None,
+            },
+        )
+        .unwrap();
+        let out = eval_glsl_fragment(
+            &roomy,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            [0.5, 0.5, 0.0, 1.0],
+            true,
+            [0.5, 0.5],
+        )
+        .unwrap();
+        assert_eq!(out, Some([200.0, 200.0, 200.0, 1.0]));
     }
 }

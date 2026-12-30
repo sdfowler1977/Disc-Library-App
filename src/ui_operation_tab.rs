@@ -1558,7 +1558,7 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}, workers {}, JS ops {}, JS timeout {}, JS string {}, JS iterable {}",
+                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}, workers {}, JS ops {}, JS timeout {}, JS string {}, JS iterable {}, shader steps {}, shader depth {}, texture {}, ICE {}, DTLS {}",
                     fmt_opt(&limits["max_http_bytes"], " B"),
                     fmt_opt(&limits["fetch_timeout_ms"], " ms"),
                     fmt_opt(&limits["max_input_bytes"], " B"),
@@ -1568,6 +1568,11 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
                     fmt_opt(&limits["js_timeout_ms"], " ms"),
                     fmt_opt(&limits["max_js_string_bytes"], " B"),
                     fmt_opt(&limits["max_js_iterable_items"], ""),
+                    fmt_opt(&limits["max_shader_steps"], ""),
+                    fmt_opt(&limits["max_shader_parse_depth"], ""),
+                    fmt_opt(&limits["max_texture_dimension"], " px"),
+                    fmt_opt(&limits["ice_probe_timeout_ms"], " ms"),
+                    fmt_opt(&limits["dtls_probe_timeout_ms"], " ms"),
                 ),
             );
         }
