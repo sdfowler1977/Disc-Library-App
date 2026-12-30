@@ -327,6 +327,18 @@ fn build_vts_pgcit(vts: &VtsSpec) -> Vec<u8> {
         let total_secs: u32 = pgc.cells.iter().map(|c| u32::from(c.duration_secs)).sum();
         pgc_buf[4..8].copy_from_slice(&encode_dvd_time(total_secs));
 
+        // Program map: the cell that starts each program, one byte per
+        // program and padded to an even boundary. The chapter-map readers
+        // resolve programs and chapter markers through it.
+        let pgm_off = pgc_buf.len() as u16;
+        pgc_buf[0xE6..0xE8].copy_from_slice(&pgm_off.to_be_bytes());
+        for program in 0..pgc.chapters {
+            pgc_buf.push(((program + 1) as usize).min(pgc.cells.len()).max(1) as u8);
+        }
+        if pgc_buf.len() % 2 != 0 {
+            pgc_buf.push(0);
+        }
+
         // Command table
         if !pgc.vm_commands.is_empty() {
             let cmd_off = pgc_buf.len() as u16;

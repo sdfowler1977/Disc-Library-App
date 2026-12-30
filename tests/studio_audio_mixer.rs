@@ -4,10 +4,10 @@
 //! way a host drives it: sources in, two mixes out, and the numbers the desk
 //! reports checked against what the signal path has to produce.
 
-#[path = "../src/studio_audio_mixer.rs"]
-mod studio_audio_mixer;
-
-use studio_audio_mixer::*;
+use disc_library::memory_budget::{
+    apply_shared_config, shared_status, BudgetConfig, Ceiling, ResourceMode, SharedBudgetTestGuard,
+};
+use disc_library::studio_audio_mixer::*;
 
 const RATE: u32 = 48_000;
 
@@ -737,4 +737,529 @@ fn equalizer_accepts_more_than_three_bands() {
     mixer.add_track(settings).expect("track");
     let report = mixer.mix(&[source.clone()]).expect("mix");
     assert!(level_db(report.output.samples()) > level_db(source.samples()) + 7.0);
+}
+
+#[test]
+fn balance_and_constant_power_panning_shape_left_and_right_gains() {
+    assert_eq!(PanLaw::ALL.len(), 3);
+    assert_eq!(PanLaw::parse("constant_power"), Some(PanLaw::ConstantPower));
+    assert_eq!(PanLaw::ConstantPower.as_str(), "constant_power");
+
+    // Linear balance keeps unity at center and attenuates the opposite side.
+    assert_eq!(pan_gains(0.0, PanLaw::Balance), (1.0, 1.0));
+    assert_eq!(pan_gains(0.5, PanLaw::Balance), (0.5, 1.0));
+    assert_eq!(pan_gains(-1.0, PanLaw::Balance), (1.0, 0.0));
+
+    // Constant-power panning satisfies left^2 + right^2 == 1.0 across the sweep.
+    for pan in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+        let (l, r) = pan_gains(pan, PanLaw::ConstantPower);
+        let power = l * l + r * r;
+        assert!(
+            (power - 1.0).abs() < 1e-12,
+            "constant-power pan at {pan} must preserve unit power, got {power}"
+        );
+    }
+
+    // Unity-centered cosine balance is 0 dB at center and 0 at extremes.
+    let (cl, cr) = pan_gains(0.0, PanLaw::EqualPowerBalance);
+    assert!((cl - 1.0).abs() < 1e-12 && (cr - 1.0).abs() < 1e-12);
+    let (rl, rr) = pan_gains(1.0, PanLaw::EqualPowerBalance);
+    assert!(rl.abs() < 1e-12 && (rr - 1.0).abs() < 1e-12);
+
+    // Mixer applies PanLaw::ConstantPower across stereo tracks.
+    let frames = 256;
+    let source = stereo_of(&vec![0.5; frames]);
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.pan = 0.0;
+    settings.pan_law = PanLaw::ConstantPower;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    mixer.add_track(settings).expect("track");
+    let report = mixer.mix(&[source]).expect("mix");
+    let expected = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+    for &sample in report.output.samples() {
+        assert!(
+            (f64::from(sample) - expected).abs() < 1e-5,
+            "constant-power center expected {expected}, found {sample}"
+        );
+    }
+}
+
+#[test]
+fn stereo_to_mono_downmix_and_panning_on_mono_fold() {
+    let frames = 256;
+    let mut interleaved = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let l = 0.8 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / RATE as f64).sin();
+        let r = 0.4 * (2.0 * std::f64::consts::PI * 880.0 * i as f64 / RATE as f64).sin();
+        interleaved.push(l as f32);
+        interleaved.push(r as f32);
+    }
+    let source = Block::new(2, interleaved.clone()).expect("stereo block");
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.mono_downmix = true;
+    settings.pan = 0.0;
+    settings.pan_law = PanLaw::Balance;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let track = mixer.add_track(settings.clone()).expect("track");
+
+    let report = mixer.mix(&[source.clone()]).expect("mono downmix");
+    for frame in 0..frames {
+        let expected = 0.5 * (f64::from(interleaved[frame * 2]) + f64::from(interleaved[frame * 2 + 1]));
+        let out_l = f64::from(report.output.samples()[frame * 2]);
+        let out_r = f64::from(report.output.samples()[frame * 2 + 1]);
+        assert!((out_l - expected).abs() < 1e-5);
+        assert!((out_r - expected).abs() < 1e-5);
+    }
+
+    // Panning the mono-downmixed track hard right with constant power routes
+    // the full mono sum to the right channel and silences the left channel.
+    settings.pan = 1.0;
+    settings.pan_law = PanLaw::ConstantPower;
+    mixer.set_track_settings(track, settings).expect("update");
+    let panned = mixer.mix(&[source]).expect("panned mono downmix");
+    for frame in 0..frames {
+        let expected = 0.5 * (f64::from(interleaved[frame * 2]) + f64::from(interleaved[frame * 2 + 1]));
+        let out_l = f64::from(panned.output.samples()[frame * 2]);
+        let out_r = f64::from(panned.output.samples()[frame * 2 + 1]);
+        assert!(out_l.abs() < 1e-5, "left channel must be silent at pan=+1, got {out_l}");
+        assert!((out_r - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn multichannel_5_1_and_7_1_balance_preserves_center_and_lfe() {
+    let frames = 128;
+    // 5.1 layout: FL, FR, FC, LFE, BL, BR
+    let mut samples_51 = Vec::with_capacity(frames * 6);
+    for _ in 0..frames {
+        samples_51.extend_from_slice(&[0.6f32, 0.4, 0.8, 0.5, 0.3, 0.2]);
+    }
+    let block_51 = Block::new(6, samples_51).expect("5.1 block");
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer
+        .add_bus(BusSettings {
+            channels: 6,
+            ..Default::default()
+        })
+        .expect("5.1 bus");
+    let mut settings = TrackSettings::default();
+    settings.channels = 6;
+    settings.pan = 0.5;
+    settings.pan_law = PanLaw::Balance;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    mixer.add_track(settings).expect("5.1 track");
+
+    let report = mixer.mix(&[block_51.clone()]).expect("5.1 balance mix");
+    let out = report.output.samples();
+    // FL and BL attenuate by 0.5; FR and BR stay 1.0; FC and LFE stay untouched at 1.0.
+    assert!((f64::from(out[0]) - 0.30).abs() < 1e-5, "FL={}", out[0]);
+    assert!((f64::from(out[1]) - 0.40).abs() < 1e-5, "FR={}", out[1]);
+    assert!((f64::from(out[2]) - 0.80).abs() < 1e-5, "FC={}", out[2]);
+    assert!((f64::from(out[3]) - 0.50).abs() < 1e-5, "LFE={}", out[3]);
+    assert!((f64::from(out[4]) - 0.15).abs() < 1e-5, "BL={}", out[4]);
+    assert!((f64::from(out[5]) - 0.20).abs() < 1e-5, "BR={}", out[5]);
+
+    // 7.1 layout: FL, FR, FC, LFE, BL, BR, SL, SR
+    let mut samples_71 = Vec::with_capacity(frames * 8);
+    for _ in 0..frames {
+        samples_71.extend_from_slice(&[0.6f32, 0.4, 0.8, 0.5, 0.3, 0.2, 0.7, 0.9]);
+    }
+    let block_71 = Block::new(8, samples_71).expect("7.1 block");
+    let mut mixer71 = Mixer::new(RATE);
+    let bus71 = mixer71
+        .add_bus(BusSettings {
+            channels: 8,
+            ..Default::default()
+        })
+        .expect("7.1 bus");
+    let mut s71 = TrackSettings::default();
+    s71.channels = 8;
+    s71.pan = -0.5;
+    s71.pan_law = PanLaw::Balance;
+    s71.routes = vec![Route::post_fader(bus71, 0.0)];
+    mixer71.add_track(s71).expect("7.1 track");
+    let r71 = mixer71.mix(&[block_71]).expect("7.1 balance mix");
+    let o71 = r71.output.samples();
+    assert!((f64::from(o71[0]) - 0.60).abs() < 1e-5);
+    assert!((f64::from(o71[1]) - 0.20).abs() < 1e-5);
+    assert!((f64::from(o71[2]) - 0.80).abs() < 1e-5, "FC preserved");
+    assert!((f64::from(o71[3]) - 0.50).abs() < 1e-5, "LFE preserved");
+    assert!((f64::from(o71[4]) - 0.30).abs() < 1e-5);
+    assert!((f64::from(o71[5]) - 0.10).abs() < 1e-5);
+    assert!((f64::from(o71[6]) - 0.70).abs() < 1e-5);
+    assert!((f64::from(o71[7]) - 0.45).abs() < 1e-5);
+
+    // ITU-R BS.775 5.1 mono downmix excludes LFE while preserving front/center/surrounds.
+    let mono_from_51 = downmix_frame_to_mono(&[0.6, 0.4, 0.8, 10.0, 0.3, 0.2]);
+    let expected_mono =
+        0.5 * (0.6 + 0.4) + std::f64::consts::FRAC_1_SQRT_2 * 0.8 + 0.5 * std::f64::consts::FRAC_1_SQRT_2 * (0.3 + 0.2);
+    assert!((mono_from_51 - expected_mono).abs() < 1e-9);
+}
+
+#[test]
+fn smooth_runtime_transitions_eliminate_clicks_for_balance_mono_and_sync() {
+    let block_frames = 960; // 20 ms at 48 kHz
+    let mut proc = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            balance: -1.0,
+            pan_law: PanLaw::Balance,
+            mono_downmix: false,
+            sync_offset_ms: 0.0,
+            smoothing_ms: 10.0,
+        },
+    )
+    .expect("initial processor allocation must succeed");
+    let make_block = |start: usize| -> Vec<f64> {
+        let mut out = Vec::with_capacity(block_frames * 2);
+        for i in 0..block_frames {
+            let n = (start + i) as f64;
+            let l = 0.7 * (2.0 * std::f64::consts::PI * 220.0 * n / RATE as f64).sin();
+            let r = 0.7 * (2.0 * std::f64::consts::PI * 220.0 * n / RATE as f64).cos();
+            out.push(l);
+            out.push(r);
+        }
+        out
+    };
+    let mut b0 = make_block(0);
+    let init_cfg = SourceBalanceSyncConfig {
+        balance: -1.0,
+        pan_law: PanLaw::Balance,
+        mono_downmix: false,
+        sync_offset_ms: 0.0,
+        smoothing_ms: 10.0,
+    };
+    proc.process_interleaved_f64(&mut b0, 2, RATE, init_cfg, 0.0)
+        .expect("initial zero-delay block");
+
+    // Mid-stream jump: hard left -> hard right, constant-power, mono downmix on, +12 ms delay.
+    let mut b1 = make_block(block_frames);
+    let next_cfg = SourceBalanceSyncConfig {
+        balance: 1.0,
+        pan_law: PanLaw::ConstantPower,
+        mono_downmix: true,
+        sync_offset_ms: 12.0,
+        smoothing_ms: 10.0,
+    };
+    proc.process_interleaved_f64(&mut b1, 2, RATE, next_cfg, 12.0)
+        .expect("12 ms smooth delay transition");
+    assert!(proc.held_delay_frames() > 500);
+    let drained = proc
+        .drain_interleaved_f64(64, next_cfg, 12.0)
+        .expect("drain 64 frames");
+    assert_eq!(drained.len(), 128);
+
+    // Check continuity across the block boundary and throughout the transition window.
+    let mut max_step_l = (b1[0] - b0[(block_frames - 1) * 2]).abs();
+    let mut max_step_r = (b1[1] - b0[(block_frames - 1) * 2 + 1]).abs();
+    for f in 1..block_frames {
+        max_step_l = max_step_l.max((b1[f * 2] - b1[(f - 1) * 2]).abs());
+        max_step_r = max_step_r.max((b1[f * 2 + 1] - b1[(f - 1) * 2 + 1]).abs());
+    }
+    // An unsmoothed hard step at 0.7 amplitude creates a ~0.7 discontinuity; smooth
+    // 10 ms ramping keeps the maximum per-sample derivative tiny (< 0.05).
+    assert!(
+        max_step_l < 0.05 && max_step_r < 0.05,
+        "smooth runtime transition must not click: max_step_l={max_step_l}, max_step_r={max_step_r}"
+    );
+}
+
+#[test]
+fn group_sync_delays_and_application_inputs_validate_cleanly() {
+    let (master_align, delays) = compute_group_sync_delays(&[0.0, -30.0, 25.0], 10.0);
+    assert!((master_align - (-20.0)).abs() < 1e-9);
+    assert_eq!(delays, vec![30.0, 0.0, 55.0]);
+    for (i, &orig) in [0.0, -30.0, 25.0].iter().enumerate() {
+        assert!(((master_align + delays[i]) - (10.0 + orig)).abs() < 1e-9);
+    }
+
+    let valid_cfg = SourceBalanceSyncConfig {
+        balance: -0.25,
+        pan_law: PanLaw::ConstantPower,
+        mono_downmix: true,
+        sync_offset_ms: -45.0,
+        smoothing_ms: 15.0,
+    };
+    assert!(valid_cfg.validate().is_ok());
+    assert!(!valid_cfg.is_identity());
+    assert!(SourceBalanceSyncConfig::default().is_identity());
+    assert!(SourceBalanceSyncConfig { balance: 1.5, ..Default::default() }.validate().is_err());
+
+    let parsed = application_inputs(
+        r#"[{"label":"Game","executable":"game.exe","balance":-0.4,"pan_law":"constant_power","mono_downmix":true,"sync_offset_ms":-25.0}]"#,
+    )
+    .expect("valid application input with balance and sync");
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].balance, -0.4);
+    assert_eq!(parsed[0].pan_law, PanLaw::ConstantPower);
+    assert!(parsed[0].mono_downmix);
+    assert_eq!(parsed[0].sync_offset_ms, -25.0);
+    assert_eq!(parsed[0].target()["executable"], "game.exe");
+
+    assert!(application_inputs(
+        r#"[{"label":"Bad","executable":"bad.exe","balance":2.0}]"#
+    )
+    .is_err());
+
+    // Verify mix_buses with runtime smoothing produces smooth output across blocks.
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.smoothing_ms = 5.0;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let t = mixer.add_track(settings.clone()).expect("track");
+    let block = stereo_of(&vec![0.5; 256]);
+    let b0 = mixer.mix_buses(&[block.clone()]).expect("first bus mix");
+    settings.pan = 1.0;
+    settings.pan_law = PanLaw::ConstantPower;
+    mixer.set_track_settings(t, settings).expect("update track");
+    let b1 = mixer.mix_buses(&[block]).expect("second bus mix");
+    let step = (b1[0].samples()[0] - b0[0].samples()[510]).abs();
+    assert!(step < 0.05, "mixer bus smoothing must avoid click, got {step}");
+}
+
+#[test]
+fn sync_delay_enforces_active_memory_budget_and_recovers_without_fixed_cap() {
+    let _guard = SharedBudgetTestGuard::lock();
+    let ceiling = 16 * 1024 * 1024; // 16 MiB Standard ceiling
+    apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(ceiling),
+        reserve: None,
+    });
+
+    // 1. A small valid offset succeeds and reserves live delay-line bytes in the R16 ledger.
+    let mut proc_a = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 50.0,
+            smoothing_ms: 5.0,
+            ..Default::default()
+        },
+    )
+    .expect("50 ms stereo delay fits in 16 MiB");
+    let reserved_a = proc_a.reserved_delay_bytes();
+    assert!(
+        reserved_a >= 38_400,
+        "50 ms stereo f64 delay must reserve at least 38,400 bytes, got {reserved_a}"
+    );
+    assert!(
+        shared_status().resident_system >= reserved_a,
+        "shared R16 ledger must account for live delay-line reservation"
+    );
+
+    // 2. Requesting a 60 s stereo delay (~46 MiB) exceeds the 16 MiB Standard budget,
+    // returns a scoped error, and preserves proc_a's prior 50 ms state untouched.
+    let mut block = vec![0.25f64; 128 * 2];
+    let err = proc_a
+        .process_interleaved_f64(
+            &mut block,
+            2,
+            RATE,
+            SourceBalanceSyncConfig {
+                sync_offset_ms: 60_000.0,
+                smoothing_ms: 5.0,
+                ..Default::default()
+            },
+            60_000.0,
+        )
+        .expect_err("60 s delay (~46 MiB) must be refused under 16 MiB Standard budget");
+    assert!(
+        err.contains("memory") || err.contains("budget"),
+        "error must truthfully explain memory budget refusal: {err}"
+    );
+    assert_eq!(
+        proc_a.held_delay_frames(),
+        2_400,
+        "refused delay increase must preserve prior 50 ms delay"
+    );
+    // Subsequent valid processing continues cleanly without corruption.
+    proc_a
+        .process_interleaved_f64(
+            &mut block,
+            2,
+            RATE,
+            SourceBalanceSyncConfig {
+                sync_offset_ms: 50.0,
+                smoothing_ms: 5.0,
+                ..Default::default()
+            },
+            50.0,
+        )
+        .expect("processor must remain usable after scoped budget refusal");
+
+    // 3. Multiple valid sources share the same active Standard budget:
+    // 1 second of 48 kHz stereo f64 delay history is 768,000 bytes (~0.73 MiB).
+    // Source 1 holds 12 s (~9.22 MB), so source 2 requesting 15 s (~11.52 MB;
+    // combined ~20.74 MB > 16 MiB = 16.78 MB) is refused until source 1 shrinks.
+    let mut src1 = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 12_000.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect("12 s delay (~9.22 MB) fits in 16 MiB");
+    let src1_bytes = src1.reserved_delay_bytes();
+    assert!(src1_bytes >= 9_000_000, "12 s stereo f64 delay must reserve > 9 MB, got {src1_bytes}");
+
+    let err_second = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 15_000.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect_err("second source pushing combined residency (~20.7 MB) over 16 MiB must be refused");
+    assert!(
+        err_second.contains("memory") || err_second.contains("budget"),
+        "{err_second}"
+    );
+
+    // Lowering src1 back to 0 ms immediately shrinks and returns its budget.
+    let mut small = vec![0.0f64; 32 * 2];
+    src1.process_interleaved_f64(
+        &mut small,
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 0.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+        0.0,
+    )
+    .expect("shrinking delay to 0 ms must succeed");
+    assert!(
+        src1.reserved_delay_bytes() < 4_096,
+        "shrinking back to 0 ms must release delay bytes, got {}",
+        src1.reserved_delay_bytes()
+    );
+    drop(src1);
+    drop(proc_a);
+
+    // 4. YOLO mode lifts software budget caps (no arbitrary fixed millisecond cap!):
+    // a 30 s stereo delay (~23 MiB, larger than the prior 16 MiB Standard ceiling) succeeds.
+    apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Yolo,
+        ceiling: Ceiling::Bytes(ceiling),
+        reserve: None,
+    });
+    let mut yolo_proc = SourceBalanceSyncProcessor::new(
+        2,
+        RATE,
+        SourceBalanceSyncConfig {
+            sync_offset_ms: 30_000.0,
+            smoothing_ms: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect("YOLO mode must allow delays exceeding the prior 16 MiB Standard ceiling");
+    assert_eq!(yolo_proc.held_delay_frames(), 1_440_000);
+    assert_eq!(
+        yolo_proc.reserved_delay_bytes(),
+        0,
+        "YOLO mode lifts software ledger caps"
+    );
+
+    // 5. Even in YOLO mode, impossible finite offsets return a truthful scoped
+    // allocation/overflow error without aborting or disturbing existing state.
+    for huge_ms in [1e10_f64, 1e12_f64, 1e18_f64, f64::MAX] {
+        let mut s = vec![0.1f64; 16 * 2];
+        let huge_err = yolo_proc
+            .process_interleaved_f64(
+                &mut s,
+                2,
+                RATE,
+                SourceBalanceSyncConfig {
+                    sync_offset_ms: huge_ms,
+                    smoothing_ms: 0.0,
+                    ..Default::default()
+                },
+                huge_ms,
+            )
+            .expect_err("impossible finite delay must fail fallibly instead of aborting");
+        assert!(
+            huge_err.contains("overflow")
+                || huge_err.contains("allocate")
+                || huge_err.contains("capacity")
+                || huge_err.contains("finite"),
+            "unexpected error for {huge_ms}: {huge_err}"
+        );
+    }
+    assert_eq!(
+        yolo_proc.held_delay_frames(),
+        1_440_000,
+        "prior valid YOLO delay state must remain intact after fallible allocation error"
+    );
+}
+
+#[test]
+fn mixer_streaming_sync_delay_refuses_over_budget_and_preserves_state() {
+    let _guard = SharedBudgetTestGuard::lock();
+    apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(16 * 1024 * 1024),
+        reserve: None,
+    });
+
+    let mut mixer = Mixer::new(RATE);
+    let bus = mixer.add_bus(BusSettings::default()).expect("bus");
+    let mut settings = TrackSettings::default();
+    settings.smoothing_ms = 5.0;
+    settings.sync_offset_ms = 10.0;
+    settings.routes = vec![Route::post_fader(bus, 0.0)];
+    let t0 = mixer.add_track(settings.clone()).expect("10 ms track fits");
+
+    let block = stereo_of(&vec![0.5; 128]);
+    mixer.mix(&[block.clone()]).expect("initial mix succeeds");
+
+    // Over-budget streaming delay on track 0 must fail cleanly and preserve track 0 settings.
+    let mut too_large = settings.clone();
+    too_large.sync_offset_ms = 60_000.0; // ~46 MiB > 16 MiB
+    let err = mixer
+        .set_track_settings(t0, too_large)
+        .expect_err("60 s smoothed track delay must exceed 16 MiB Standard budget");
+    assert!(matches!(err, MixerError::MemoryBudgetExceeded { .. }), "{err:?}");
+    assert_eq!(mixer.track_settings(t0).unwrap().sync_offset_ms, 10.0);
+
+    // Two tracks whose individual delays fit (~9.22 MB each < 16 MiB) fail when combined
+    // in mix() (~18.43 MB > 16 MiB) because both streaming delay lines pin resident bytes
+    // in the shared R16 ledger.
+    let mut t1_settings = settings.clone();
+    t1_settings.sync_offset_ms = 12_000.0;
+    let t1 = mixer.add_track(t1_settings).expect("first 12 s track fits individually");
+    let mut t0_large = settings.clone();
+    t0_large.sync_offset_ms = 12_000.0;
+    mixer
+        .set_track_settings(t0, t0_large)
+        .expect("second 12 s track fits individually before concurrent residency");
+    let combined_err = mixer
+        .mix(&[block.clone(), block.clone()])
+        .expect_err("two concurrent 12 s stereo f64 delay lines (~18.4 MB) must exceed 16 MiB Standard budget");
+    assert!(
+        matches!(combined_err, MixerError::MemoryBudgetExceeded { .. }),
+        "{combined_err:?}"
+    );
+
+    // Lowering track 1 back to 10 ms lets the desk recover cleanly.
+    let mut recovered = settings;
+    recovered.sync_offset_ms = 10.0;
+    mixer.set_track_settings(t0, recovered.clone()).unwrap();
+    mixer.set_track_settings(t1, recovered).unwrap();
+    mixer
+        .mix(&[block.clone(), block])
+        .expect("mixer must recover cleanly after scoped budget refusal");
 }
