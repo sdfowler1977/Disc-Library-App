@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:17056a04a834df9c258fd79712f7741db17102acfea380494ed83146d1757e5f",
+  "content_digest": "sha256:8bd511fc3ce948b484e6d861f0ddfbcfc0f7648812e43acf5e96fda96d01f20b",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -2415,6 +2415,11 @@
         "overlay_weight:float"
       ]
     },
+    "intro_credits_markers": {
+      "label": "Intro/credits markers",
+      "actions": ["analyze", "markers", "export"],
+      "fields": ["action_value:choice:list|add|edit|remove", "source:path", "sources:text", "sidecar:path", "output:path", "overwrite:bool", "save:bool", "index:uint", "kind:choice:intro|recap|preview|end_credits", "start_ms:uint", "end_ms:uint", "note:text", "formats:text", "duration_ms:uint", "sample_fps:float", "black_threshold:uint", "black_spread:uint", "black_min_ms:uint", "silence_threshold_db:float", "silence_min_ms:uint", "audio_block_ms:uint", "match_threshold:float", "match_min_ms:uint", "match_step_ms:uint", "repeat_search_seconds:uint", "intro_min_ms:uint", "credits_edge_density:float", "credits_min_ms:uint", "credits_tail_share:float", "min_confidence:float", "max_frames:uint", "workers:uint", "auto_skip:bool"]
+    },
     "audio_ducking": {
       "label": "Audio ducking",
       "actions": [
@@ -3196,15 +3201,36 @@
         "genre:text",
         "collection:text",
         "person:text",
+        "artist:text",
+        "album_artist:text",
+        "album:text",
+        "composer:text",
+        "track_number:uint",
+        "disc_number:uint",
+        "min_bitrate_bps:uint",
+        "max_bitrate_bps:uint",
+        "has_chapters:bool",
+        "has_cover_art:bool",
         "min_duration_seconds:uint",
         "max_duration_seconds:uint",
         "has_duplicate:bool",
+        "refresh:text",
+        "fields:text",
         "sort:text",
         "limit:uint",
         "offset:uint",
         "saved:text",
         "name:text",
         "digest:bool",
+        "workers:uint"
+      ]
+    },
+    "media_metadata": {
+      "label": "Media metadata extraction",
+      "fields": [
+        "path:path",
+        "root:path",
+        "fields:text",
         "workers:uint"
       ]
     },
@@ -3889,6 +3915,24 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "subtitle_image_recognition": {
+      "label": "Subtitle image recognition",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:srt|vtt|tx3g",
+        "mode:choice:convert|keep|both",
+        "language:text",
+        "track_language:text",
+        "offset_ms:int",
+        "minimum_confidence:float",
+        "review_threshold:float",
+        "space_gap:uint",
+        "workers:uint",
+        "overwrite:bool",
+        "report:path"
       ]
     }
   }
