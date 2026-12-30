@@ -2868,6 +2868,42 @@ fn radio_transport_timeout_setting_defaults_validates_and_round_trips() {
 }
 
 #[test]
+fn the_library_playlist_mode_setting_carries_the_four_playback_orders() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every order the built-in player understands is accepted.
+    for mode in ["sequential", "shuffle", "repeat_one", "repeat_all"] {
+        registry
+            .set_user("library_playlists.mode", SettingValue::Text(mode.into()))
+            .unwrap_or_else(|e| panic!("library_playlists.mode={mode} is refused: {e}"));
+        assert_eq!(registry.get_text("library_playlists.mode").unwrap(), mode);
+    }
+
+    // An order the player does not have is refused, and the last good one
+    // survives the refusal.
+    assert!(registry
+        .set_user("library_playlists.mode", SettingValue::Text("random".into()))
+        .is_err());
+    assert_eq!(
+        registry.get_text("library_playlists.mode").unwrap(),
+        "repeat_all"
+    );
+
+    // The setting round-trips through saved JSON.
+    let saved = registry.to_json_string();
+    let loaded = SettingsRegistry::from_json(&saved).unwrap();
+    assert_eq!(
+        loaded.get_text("library_playlists.mode").unwrap(),
+        "repeat_all"
+    );
+
+    // The operation is described alongside the other published operations.
+    assert!(settings_registry::OPERATIONS
+        .iter()
+        .any(|(name, _, _)| *name == "library_playlists"));
+}
+
+#[test]
 fn jpeg_xl_sequence_export_overwrite_setting_defaults_false_and_round_trips() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(
@@ -3813,4 +3849,65 @@ fn motion_blur_max_cached_frames_setting_validates_and_roundtrips_cli_rpc_and_js
     let doc = via_rpc.to_json_string();
     let reloaded = SettingsRegistry::from_json(&doc).unwrap();
     assert_eq!(reloaded.get_u64("motion_blur.max_cached_frames").unwrap(), 24);
+}
+
+#[test]
+fn audio_vibrato_job_notifications_and_audio_fingerprint_validations_coexist() {
+    let mut reg = SettingsRegistry::new();
+
+    // Valid values for all three merged validators succeed.
+    reg.set_user(
+        "audio_vibrato",
+        SettingValue::Text(r#"{"waveform":"triangle","rate_hz":5.5,"depth_cents":35,"mix":0.75}"#.into()),
+    )
+    .expect("valid audio_vibrato preset");
+    reg.set_user(
+        "job_notifications.quiet_start",
+        SettingValue::Text("22:30".into()),
+    )
+    .expect("valid job_notifications.quiet_start");
+    reg.set_user(
+        "job_notifications.quiet_end",
+        SettingValue::Text("07:15".into()),
+    )
+    .expect("valid job_notifications.quiet_end");
+    reg.set_user(
+        "audio_fingerprint.audio_track",
+        SettingValue::Text("1".into()),
+    )
+    .expect("valid audio_fingerprint.audio_track");
+
+    // Invalid values for each merged validator are still refused without corrupting state.
+    assert!(
+        reg.set_user(
+            "audio_vibrato",
+            SettingValue::Text(r#"{"waveform":"pulse"}"#.into()),
+        )
+        .is_err()
+    );
+    assert!(
+        reg.set_user(
+            "audio_vibrato",
+            SettingValue::Text(r#"{"source":"voice.wav"}"#.into()),
+        )
+        .is_err()
+    );
+    assert!(
+        reg.set_user(
+            "job_notifications.quiet_start",
+            SettingValue::Text("25:99".into()),
+        )
+        .is_err()
+    );
+    assert!(
+        reg.set_user(
+            "audio_fingerprint.audio_track",
+            SettingValue::Text("not-a-track".into()),
+        )
+        .is_err()
+    );
+
+    assert_eq!(reg.get_text("job_notifications.quiet_start").unwrap(), "22:30");
+    assert_eq!(reg.get_text("audio_fingerprint.audio_track").unwrap(), "1");
+    assert!(reg.get_text("audio_vibrato").unwrap().contains("triangle"));
 }

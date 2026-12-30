@@ -285,6 +285,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             | "teleprompter_overlay"
             | "combing_detection"
             | "bloom_effect"
+            | "audio_vibrato"
     ) {
         disc_os_ffi::fs::install_shutdown_handler();
     }

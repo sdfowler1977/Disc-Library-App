@@ -13,6 +13,7 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **Live Capture & Broadcast Studio**: Standard Mode (automated defaults with full tuning access) and Professional Mode (multi-pane studio workspace), both exposing **[application audio](docs/application_audio.md)** (per-process and per-window capture to separate files or labeled Studio tracks with independent program, stream, VOD, and isolated routing), sources, scenes, transitions, video/audio filters, multi-track audio mixing, hotkeys, replay buffers, output projectors, scene collections/profiles, crash-safe hybrid MP4 recording, virtual camera output, hardware H.264/HEVC/AV1 encoding with multicore CPU fallback, and native RTMP/RTMPS, SRT, WHIP/WHEP, HLS, MPEG-DASH, RTSP, and MPEG-TS stream protocols.
 - **Native Desktop Interface & Headless Automation**: Native Windows GUI and native Linux X11/Wayland wire-protocol GUI (zero external UI toolkits), paired with full CLI parity and local JSON-RPC/MCP/ACP/A2A operation surfaces, measured Autopilot planning with explicit review/acceptance and reversible review-folder undo.
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
+- **[Audio vibrato](docs/audio-vibrato.md)** — Modulate pitch in a recording or a selected movie soundtrack with adjustable depth, timing, stereo phase and wet/dry mix.
 
 
 ## Job notifications

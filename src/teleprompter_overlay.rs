@@ -2531,9 +2531,9 @@ mod tests {
         let mut overlay = Overlay::new(&config, 640, 362, false).unwrap();
         for (sx, sy) in [(2, 2), (2, 1), (1, 1)] {
             let mut draw = |workers| {
-                let mut y = vec![32; 640 * 362];
-                let mut u = vec![125; y.len() / (sx * sy) as usize];
-                let mut v = vec![127; u.len()];
+                let mut y = vec![32u8; 640 * 362];
+                let mut u = vec![125u8; y.len() / (sx * sy) as usize];
+                let mut v = vec![127u8; u.len()];
                 overlay.apply(
                     &config,
                     154,

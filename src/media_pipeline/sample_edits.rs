@@ -1103,3 +1103,6 @@ pub fn verify_copied_movie(path: &Path, expected_counts: &[usize]) -> R<()> {
     }
     Ok(())
 }
+
+#[path = "soundtrack.rs"]
+pub mod soundtrack;
