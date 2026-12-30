@@ -8078,6 +8078,9 @@ fn operation_defaults_inner(
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
     }
+    if name == "intro_credits_markers" {
+        crate::intro_credits_markers::validate_defaults(&values)?;
+    }
     if name == "jpeg_sequence" {
         crate::jpeg_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -9168,6 +9171,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
+                | "intro_credits_markers"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -9196,6 +9200,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
+                "intro_credits_markers" => crate::intro_credits_markers::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -9231,6 +9236,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
+            }
+            if name == "intro_credits_markers" {
+                crate::intro_credits_markers::validate_defaults(&saved_map)?;
             }
         } else if matches!(
             name,
@@ -9359,6 +9367,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
+        "intro_credits_markers" => Some("intro_credits_markers."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -10390,6 +10399,10 @@ fn run_operation_inner(
         "music_video_rip" => {
             sync_memory_budget_settings()?;
             crate::music_video_rip::operation(&x)
+        }
+        "intro_credits_markers" => {
+            sync_memory_budget_settings()?;
+            crate::intro_credits_markers::operation(&x)
         }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
