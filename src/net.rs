@@ -507,6 +507,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "music_video_rip"
                 | "intro_credits_markers"
                 | "spectral_audio_editor"
+                | "audio_fingerprint"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
@@ -524,10 +525,12 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "spoken_language"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "audio_phaser"
                 | "audio_reverb"
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"
+                | "media_metadata"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
@@ -3479,6 +3482,7 @@ pub fn listen_with_endpoints(
     }
     let subs = Arc::new(Subs::default());
     let count = Arc::new(AtomicUsize::new(0));
+    disc_os_ffi::fs::ensure_system_env();
     let mut bound_port = port;
     for host in addresses {
         let sock = TcpListener::bind((host, bound_port)).s()?;

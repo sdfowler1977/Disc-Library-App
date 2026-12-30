@@ -353,6 +353,41 @@ fn read_ppm(path: &Path) -> (usize, usize, Vec<[u8; 3]>) {
     (width, height, pixels)
 }
 
+fn jpeg_segment(bytes: &[u8], marker: [u8; 2]) -> &[u8] {
+    let offset = bytes
+        .windows(2)
+        .position(|pair| pair == marker)
+        .unwrap_or_else(|| panic!("JPEG output has no {:?} segment", marker));
+    let length = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]) as usize;
+    assert!(length >= 2, "JPEG marker segment length is invalid");
+    let end = offset + 2 + length;
+    assert!(end <= bytes.len(), "JPEG marker segment exceeds the file");
+    &bytes[offset + 4..end]
+}
+
+fn jpeg_luma_quantization_table(bytes: &[u8]) -> Vec<u8> {
+    let payload = jpeg_segment(bytes, [0xff, 0xdb]);
+    assert_eq!(payload[0], 0, "first JPEG quantization table is luma table 0");
+    payload[1..65].to_vec()
+}
+
+fn jpeg_luma_sampling(bytes: &[u8]) -> u8 {
+    let payload = jpeg_segment(bytes, [0xff, 0xc0]);
+    assert_eq!(payload[0], 8, "Oil Paint writes eight-bit baseline JPEG");
+    payload[7]
+}
+
+fn expected_jpeg_luma_quantization_table(quality: u8) -> Vec<u8> {
+    let quantized = disc_library::jpeg::tables::scaled_quant(
+        &disc_library::jpeg::tables::LUMA_QUANT,
+        quality,
+    );
+    disc_library::jpeg::tables::ZIGZAG
+        .iter()
+        .map(|index| quantized[*index] as u8)
+        .collect()
+}
+
 /// A still whose left third is dark and whose right two thirds are light, so
 /// the picture carries one strong vertical contour.
 fn vertical_edge(width: usize, height: usize) -> Vec<[u8; 3]> {
@@ -1532,7 +1567,7 @@ fn the_settings_registry_carries_the_oil_painting_operation() {
     let set = bin_cmd(&home)
         .args([
             "--settings-set",
-            "oil_paint_effect={\"brush_size\":12,\"detail\":0.5,\"blend\":0.9}",
+            r#"oil_paint_effect={"brush_size":12,"detail":0.5,"blend":0.9,"jpeg_quality":71,"jpeg_subsampling":"422"}"#,
         ])
         .output()
         .expect("run disc-library --settings-set");
@@ -1553,7 +1588,7 @@ fn the_settings_registry_carries_the_oil_painting_operation() {
     );
     let row: Value = serde_json::from_slice(&got.stdout).expect("the settings row");
     assert_eq!(row["key"], json!("oil_paint_effect"));
-    assert_eq!(row["value"], json!("{\"brush_size\":12,\"detail\":0.5,\"blend\":0.9}"));
+    assert_eq!(row["value"], json!(r#"{"brush_size":12,"detail":0.5,"blend":0.9,"jpeg_quality":71,"jpeg_subsampling":"422"}"#));
 
     // A saved default the engine cannot work with is refused.
     let refused = bin_cmd(&home)
@@ -1572,6 +1607,21 @@ fn the_settings_registry_carries_the_oil_painting_operation() {
         error.contains("brush_size"),
         "the refusal must name the control out of range: {error}"
     );
+
+    for value in [
+        r#"oil_paint_effect={"jpeg_quality":0}"#,
+        r#"oil_paint_effect={"jpeg_quality":101}"#,
+        r#"oil_paint_effect={"jpeg_subsampling":"440"}"#,
+    ] {
+        let refused = bin_cmd(&home)
+            .args(["--settings-set", value])
+            .output()
+            .expect("run disc-library --settings-set");
+        assert!(
+            !refused.status.success(),
+            "the settings registry accepted invalid JPEG output setting {value}"
+        );
+    }
 }
 
 #[test]
@@ -1618,6 +1668,8 @@ fn the_operations_widget_declares_the_oil_painting_controls() {
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
         "accelerator_min_edge:uint",
+        "jpeg_quality:uint",
+        "jpeg_subsampling:choice:444|422|420",
         "bitrate_kbps:uint",
     ] {
         assert!(
@@ -2360,6 +2412,59 @@ fn visual_quality_benchmark_verifies_multiscale_palette_and_impasto_relief_cli_a
 // ---------------------------------------------------------------------------
 
 #[test]
+fn jpeg_quality_and_subsampling_reach_the_encoder_over_cli_and_served_rpc() {
+    let home = ScratchDir::new("jpeg-output-controls");
+    let (width, height) = (48usize, 36usize);
+    let source = home.join("source.ppm");
+    write_ppm(&source, width, height, &painterly_benchmark_scene(width, height));
+
+    let cli_output = home.join("quality-37-422.jpg");
+    let cli_result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_output,
+            "workers": 2,
+            "jpeg_quality": 37,
+            "jpeg_subsampling": "422",
+        }),
+    );
+    assert_eq!(cli_result["jpeg_quality"], 37);
+    assert_eq!(cli_result["jpeg_subsampling"], "422");
+    let cli_bytes = fs::read(cli_output).expect("read CLI JPEG");
+    assert_eq!(jpeg_luma_sampling(&cli_bytes), 0x21, "4:2:2 sampling factor");
+    assert_eq!(
+        jpeg_luma_quantization_table(&cli_bytes),
+        expected_jpeg_luma_quantization_table(37),
+        "the JPEG quantization table must encode the requested quality"
+    );
+
+    let harness = ServeHarness::start(&home);
+    let rpc_output = home.join("quality-91-420.jpg");
+    let rpc_result = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_output,
+        "workers": 2,
+        "jpeg_quality": 91,
+        "jpeg_subsampling": "420",
+    }));
+    assert_eq!(rpc_result["jpeg_quality"], 91);
+    assert_eq!(rpc_result["jpeg_subsampling"], "420");
+    let rpc_bytes = fs::read(rpc_output).expect("read served JPEG");
+    assert_eq!(jpeg_luma_sampling(&rpc_bytes), 0x22, "4:2:0 sampling factor");
+    assert_eq!(
+        jpeg_luma_quantization_table(&rpc_bytes),
+        expected_jpeg_luma_quantization_table(91),
+        "served JPEG quantization table must encode the requested quality"
+    );
+    assert_ne!(
+        jpeg_luma_quantization_table(&cli_bytes),
+        jpeg_luma_quantization_table(&rpc_bytes),
+        "different requested qualities must produce their own quantization tables"
+    );
+}
+
+#[test]
 fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc() {
     let home = ScratchDir::new("still-formats");
     let (width, height) = (48usize, 36usize);
@@ -2410,6 +2515,16 @@ fn still_input_and_output_matrix_covers_all_supported_still_formats_cli_and_rpc(
         }
         if ext == "webp" {
             assert_eq!(&bytes[8..12], b"WEBP", "WebP output must carry WEBP FourCC");
+        }
+        if ext == "jpg" {
+            assert_eq!(res["jpeg_quality"], 92, "existing default JPEG quality");
+            assert_eq!(res["jpeg_subsampling"], "444", "existing default JPEG sampling");
+            assert_eq!(jpeg_luma_sampling(&bytes), 0x11, "default 4:4:4 sampling factor");
+            assert_eq!(
+                jpeg_luma_quantization_table(&bytes),
+                expected_jpeg_luma_quantization_table(92),
+                "default JPEG quantization table"
+            );
         }
         if ext == "tga" {
             assert!(

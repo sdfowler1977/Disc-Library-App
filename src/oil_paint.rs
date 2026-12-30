@@ -60,6 +60,8 @@ pub const REQUEST_FIELDS: &[&str] = &[
     "workers",
     "accelerator",
     "accelerator_min_edge",
+    "jpeg_quality",
+    "jpeg_subsampling",
     "bitrate_kbps",
 ];
 
@@ -389,6 +391,22 @@ pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()>
     for key in fields.keys() {
         if !REQUEST_FIELDS.contains(&key.as_str()) {
             return Err(format!("Unknown {OPERATION} field '{key}'"));
+        }
+    }
+    if let Some(value) = fields.get("jpeg_quality") {
+        let quality = value
+            .as_u64()
+            .ok_or("jpeg_quality must be an integer from 1 through 100")?;
+        if !(1..=100).contains(&quality) {
+            return Err("jpeg_quality must be an integer from 1 through 100".into());
+        }
+    }
+    if let Some(value) = fields.get("jpeg_subsampling") {
+        let subsampling = value
+            .as_str()
+            .ok_or("jpeg_subsampling must be 444, 422, or 420")?;
+        if !matches!(subsampling, "444" | "422" | "420") {
+            return Err("jpeg_subsampling must be 444, 422, or 420".into());
         }
     }
     Ok(())
