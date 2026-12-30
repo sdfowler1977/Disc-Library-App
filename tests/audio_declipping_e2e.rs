@@ -733,7 +733,8 @@ fn matroska_compressed_sound_keeps_packet_gaps_and_picture_colour() {
     ];
     let tags = vec![("TITLE".to_owned(), "Field".to_owned())];
     let mut writer = mkv::MkvWriter::create_with_tags(&src, "Capture", &tracks, &tags).unwrap();
-    let packets = encoder.encode_pcm_f32(&pcm(4096), 0);
+    // Three program packets and one encoder overlap flush packet.
+    let packets = encoder.encode_pcm_f32(&pcm(3072), 0);
     assert_eq!(packets.len(), 4);
     for (i, picture) in pictures.iter().enumerate() {
         writer.write_block(1, i as u64 * 40, true, picture).unwrap();

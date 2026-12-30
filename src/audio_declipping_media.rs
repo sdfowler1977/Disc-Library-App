@@ -95,6 +95,23 @@ fn extension(path: &Path) -> R<String> {
         .ok_or_else(|| format!("Missing extension on {}", path.display()))
 }
 
+/// Suggest a lossless destination when the source codec cannot be written
+/// back without further compression. The path remains editable in the panel.
+pub(crate) fn output_name(source: &str) -> String {
+    let file = Path::new(source);
+    let stem = file
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("Recording");
+    let ext = extension(file).unwrap_or_default();
+    let suffix = match ext.as_str() {
+        "wav" | "wave" | "flac" | "alac" | "aif" | "aiff" | "aifc" | "mka" | "mkv" | "mp4"
+        | "mov" | "m4a" | "m4b" | "m4v" | "avi" => ext.as_str(),
+        _ => "wav",
+    };
+    format!("{stem}-declipped.{suffix}")
+}
+
 struct Stage {
     dir: PathBuf,
     media: PathBuf,

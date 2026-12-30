@@ -10905,9 +10905,14 @@ fn operation_result_lines(
             ));
             for row in resp["tracks"].as_array().into_iter().flatten() {
                 let gain = 20.0 * row["gain"].as_f64().unwrap_or(1.0).log10();
+                let layout = match row["channels"].as_u64() {
+                    Some(1) => "Mono".to_owned(),
+                    Some(2) => "Stereo".to_owned(),
+                    _ => format!("{} channels", row["channels"]),
+                };
                 push_wrapped(&mut lines, format!(
-                    "Track {}  ·  {} channels at {} Hz  ·  {} of {} samples {}  ·  gain {gain:.2} dB",
-                    row["track"], row["channels"], row["sample_rate"], row["repaired_samples"],
+                    "Track {}  ·  {layout} at {} Hz  ·  {} of {} samples {}  ·  gain {gain:.2} dB",
+                    row["track"], row["sample_rate"], row["repaired_samples"],
                     row["clipped_samples"], if analyzed { "repairable" } else { "repaired" }
                 ));
             }
@@ -16778,7 +16783,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let declipped = self.operation.kind == "audio_declipping" && field == "output";
+            let folder = color_report || timecode_report || movie || declipped || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16787,7 +16793,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if declipped {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16795,7 +16803,10 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if declipped {
+                    path.push(crate::audio_declipping_media::output_name(&self.operation.source));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -17144,7 +17155,7 @@ impl App {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Audio or video file".into(),
-                "output" => "New file in source format".into(),
+                "output" => "New file path".into(),
                 "negative_threshold" if default.is_null() => "Same as positive".into(),
                 "workers" if default == 0 => "Automatic".into(),
                 "track" => "All soundtracks".into(),
@@ -17248,7 +17259,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_declipping")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17273,6 +17284,9 @@ impl App {
                 &hint
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
+            } else if self.operation.kind == "audio_declipping" && path_field && !active
+                && crate::ui_font::measure_width(&value, 13, true) > entry_width - 8 {
+                std::path::Path::new(&value).file_name().and_then(|name| name.to_str()).unwrap_or(&value)
             } else {
                 &value
             },
@@ -18777,6 +18791,17 @@ impl App {
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
             let fy = top + (i / 3) as i32 * 70;
+            // Leave room for all four resource labels on the second page.
+            let (fx, col) = if self.operation.kind == "audio_declipping" && start > 0 {
+                let edge = col * 7 / 10;
+                match key {
+                    "workers" => (fx, edge),
+                    "resource_mode" if visible == 1 => (fx, col * 3 + 16),
+                    "resource_mode" => (fx - (col - edge), col * 3 - edge * 2),
+                    "overwrite" => (fx + col - edge, edge),
+                    _ => (fx, col),
+                }
+            } else { (fx, col) };
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
                 let summary = if self.operation.kind == "ad_breaks" && key == "cuts" {
@@ -18817,6 +18842,11 @@ impl App {
                     &summary,
                     0,
                 );
+            } else if self.operation.kind == "audio_declipping" && key == "overwrite" {
+                let enabled = self.operation.effective_bool(key);
+                c.txt(fx, fy, col, "Replace existing file", 14, true, SOFT);
+                self.btn(c, fx, fy + 22, col, 35, "op:toggle:overwrite",
+                    if enabled { "On" } else { "Off" }, if enabled { 2 } else { 0 });
             } else if self.operation.kind == "autopilot" && kind == "bool" {
                 let label = match key {
                     "peer_access" => "Peer access for this plan",
@@ -19275,7 +19305,7 @@ impl App {
                         "headroom_db" => "Headroom (dB)",
                         "max_lift_db" => "Maximum peak lift (dB)",
                         "track" => "Soundtrack (first is 0)",
-                        "workers" => "CPU workers (0 for auto)", _ => key,
+                        "workers" => "Workers (0 = auto)", _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "target_quality_encoding" {
                     match key {
@@ -19533,8 +19563,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "audio_declipping");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19553,7 +19583,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19567,7 +19597,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -31201,9 +31231,11 @@ mod operation_tests {
         app.action("op:kind:audio_declipping").unwrap();
         app.draw(&mut canvas);
         snapshot(&mut canvas, "declipping-panel.png");
-        for action in ["op:action:analyze", "op:action:render", "op:pick:source", "op:execute", "op:fields:1"] {
+        for action in ["op:action:analyze", "op:action:render", "op:pick:source", "op:pick:output", "op:execute", "op:fields:1"] {
             assert!(app.hits.iter().any(|h| h.action == action), "{action}");
         }
+        assert_eq!(crate::audio_declipping_media::output_name("talk.mp3"), "talk-declipped.wav");
+        assert_eq!(crate::audio_declipping_media::output_name("film.mkv"), "film-declipped.mkv");
         for (key, value) in [
             ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
             ("threshold", "0.97"), ("negative_threshold", "0.98"), ("sensitivity", "0.2"),
@@ -31218,6 +31250,11 @@ mod operation_tests {
         app.draw(&mut canvas);
         for hit in ["op:field:workers", "op:toggle:overwrite", "op:choice:resource_mode:performance"] {
             assert!(app.hits.iter().any(|h| h.action == hit), "{hit}");
+        }
+        for name in ["Auto", "Standard", "Performance", "YOLO"] {
+            let key = format!("op:choice:resource_mode:{}", name.to_lowercase());
+            let hit = app.hits.iter().find(|h| h.action == key).unwrap();
+            assert!(hit.w - 8 >= crate::ui_font::measure_width(name, 13, true), "{name}");
         }
         app.action("op:field:workers").unwrap();
         app.input("3");
@@ -31251,6 +31288,7 @@ mod operation_tests {
         assert_ne!(repaired.samples, sound.samples);
         let (lines, _) = operation_result_lines("audio_declipping", Some(&report), "").unwrap();
         assert!(lines[0].contains("100 positive"));
+        assert!(lines[1].contains("Mono at 48000 Hz"));
         app.draw(&mut canvas);
         snapshot(&mut canvas, "declipping-delivery.png");
     }
