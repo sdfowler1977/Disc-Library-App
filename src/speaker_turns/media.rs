@@ -112,12 +112,11 @@ impl Recording {
                 }
             };
             drop(stream);
-            let (track, _, _, _) = legacy_footage::read_matroska_audio_track_inner(
+            let (track, _, _, _) = legacy_footage::read_matroska_audio_track_with_peak(
                 path,
                 index,
                 Some(policy.system_ceiling()),
                 false,
-                None,
             )?;
             let start = pts - i128::from(codec_delay);
             let ticks =

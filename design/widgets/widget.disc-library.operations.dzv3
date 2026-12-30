@@ -2748,6 +2748,28 @@
         "frame_rate_den:uint"
       ]
     },
+    "source_scroll": {
+      "label": "Source scroll",
+      "actions": [
+        "set",
+        "clear",
+        "pause",
+        "resume",
+        "reset",
+        "status",
+        "list"
+      ],
+      "fields": [
+        "source:text",
+        "speed_x:float",
+        "speed_y:float",
+        "edge_mode:choice:wrap|transparent",
+        "bounds_x:object",
+        "bounds_y:object",
+        "paused:bool",
+        "enabled:bool"
+      ]
+    },
     "conversion_profiles": {
       "label": "Conversion profiles",
       "actions": [
@@ -4155,5 +4177,5 @@
       ]
     }
   },
-  "content_digest": "sha256:c5d07a0f51a8370ba3d52cf8a00670c053c64ad76f3de60b26d038ac36a41232"
+  "content_digest": "sha256:22ecbed1d5274888195225adfc9ac2991f7df6e3144536a78793386040dd0a6c"
 }
