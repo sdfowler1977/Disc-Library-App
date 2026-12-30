@@ -47,7 +47,7 @@ fn process(dir: &Path) -> Command {
 }
 
 fn relocated(binary: &Path, dir: &Path, cwd: &Path) -> Command {
-    let mut command = Command::new(binary);
+    let mut command = Command::new(workspace_binary::verified(binary));
     command.current_dir(cwd);
     command.env("DISC_LIBRARY_DATA", dir);
     command.env("XDG_DATA_HOME", dir);
@@ -548,3 +548,6 @@ fn whep_studio_relocated_binary_serves_whip_and_whep_from_a_foreign_directory() 
     drop(server);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[path = "support/workspace_binary.rs"]
+mod workspace_binary;

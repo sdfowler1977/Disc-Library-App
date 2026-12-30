@@ -456,14 +456,7 @@ impl FrameData {
         media: MediaMetadata,
     ) -> Result<Self, String> {
         Self::from_rgba16_within_budget(
-            width,
-            height,
-            rgba16,
-            bit_depth,
-            has_alpha,
-            color,
-            media,
-            0,
+            width, height, rgba16, bit_depth, has_alpha, color, media, 0,
         )
     }
 
@@ -698,9 +691,7 @@ impl FrameData {
             .map_err(|e| format!("Cannot allocate preview: {e}"))?;
         if !self.has_alpha {
             for px in self.rgb.chunks_exact(3) {
-                out.push(
-                    (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
-                );
+                out.push((u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]));
             }
             return Ok(LeasedU32 {
                 data: out,
@@ -793,9 +784,7 @@ impl FrameData {
         let mut out = Vec::with_capacity(w * h);
         if !self.has_alpha {
             for px in self.rgb.chunks_exact(3) {
-                out.push(
-                    (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]),
-                );
+                out.push((u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]));
             }
             return out;
         }
@@ -853,7 +842,13 @@ impl FrameData {
     /// lease is dropped.
     pub fn to_scopes_frame_leased(
         &self,
-    ) -> Result<(crate::color_scopes::Frame, crate::memory_budget::HostMemoryLease), String> {
+    ) -> Result<
+        (
+            crate::color_scopes::Frame,
+            crate::memory_budget::HostMemoryLease,
+        ),
+        String,
+    > {
         let count = (self.width as usize)
             .checked_mul(self.height as usize)
             .ok_or("Picture dimensions overflow")?;
@@ -962,8 +957,7 @@ fn parallel_chunks_1<E: Send>(
         .map(std::sync::Mutex::new)
         .collect();
     let actual_tasks = bands.len();
-    let threads =
-        std::sync::Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(actual_tasks));
+    let threads = std::sync::Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(actual_tasks));
     crate::media_pipeline::compute::parallel_for(actual_tasks, |i| {
         let tid = std::thread::current().id();
         {
@@ -1012,8 +1006,7 @@ fn parallel_chunks_2<A: Send, B: Send>(
         .map(std::sync::Mutex::new)
         .collect();
     let actual_tasks = bands.len();
-    let threads =
-        std::sync::Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(actual_tasks));
+    let threads = std::sync::Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(actual_tasks));
     crate::media_pipeline::compute::parallel_for(actual_tasks, |i| {
         let tid = std::thread::current().id();
         {
@@ -1311,10 +1304,7 @@ impl DerefMut for LeasedU32 {
 
 /// Reserve `len * 4` bytes in the shared R16 ledger and allocate a `Vec<u32>`
 /// with exact capacity `len` backed by an RAII lease.
-pub fn reserve_u32_capacity(
-    len: usize,
-    unreserved_resident: usize,
-) -> Result<LeasedU32, String> {
+pub fn reserve_u32_capacity(len: usize, unreserved_resident: usize) -> Result<LeasedU32, String> {
     let byte_len = len
         .checked_mul(std::mem::size_of::<u32>())
         .ok_or("Picture size overflow")?;
@@ -1327,10 +1317,7 @@ pub fn reserve_u32_capacity(
 
 /// Reserve `len * 4` bytes in the shared R16 ledger and allocate a zeroed
 /// `u32` buffer backed by an RAII lease.
-pub fn reserve_u32_buffer(
-    len: usize,
-    unreserved_resident: usize,
-) -> Result<LeasedU32, String> {
+pub fn reserve_u32_buffer(len: usize, unreserved_resident: usize) -> Result<LeasedU32, String> {
     let mut buf = reserve_u32_capacity(len, unreserved_resident)?;
     buf.data.resize(len, 0);
     Ok(buf)
@@ -1338,10 +1325,7 @@ pub fn reserve_u32_buffer(
 
 /// Reserve `len` bytes in the shared R16 ledger and allocate a zeroed byte buffer
 /// backed by an RAII lease.
-pub fn reserve_byte_buffer(
-    len: usize,
-    unreserved_resident: usize,
-) -> Result<LeasedBytes, String> {
+pub fn reserve_byte_buffer(len: usize, unreserved_resident: usize) -> Result<LeasedBytes, String> {
     let lease = reserve_preview_memory(len, unreserved_resident)?;
     let mut data = Vec::new();
     data.try_reserve_exact(len)
@@ -1352,10 +1336,7 @@ pub fn reserve_byte_buffer(
 
 /// Reserve `samples * 2` bytes in the shared R16 ledger and allocate a zeroed
 /// `u16` buffer backed by an RAII lease.
-pub fn reserve_u16_buffer(
-    samples: usize,
-    unreserved_resident: usize,
-) -> Result<LeasedU16, String> {
+pub fn reserve_u16_buffer(samples: usize, unreserved_resident: usize) -> Result<LeasedU16, String> {
     let byte_len = samples
         .checked_mul(std::mem::size_of::<u16>())
         .ok_or("Picture size overflow")?;
@@ -1651,7 +1632,10 @@ pub fn read_source_frame_with_chunk(
     let mut file = std::fs::File::open(path).map_err(io_error)?;
     let metadata = file.metadata().map_err(io_error)?;
     if !metadata.is_file() {
-        return Err(format!("Expected a media or picture file at {}", path.display()));
+        return Err(format!(
+            "Expected a media or picture file at {}",
+            path.display()
+        ));
     }
     let mut magic = [0u8; 16];
     let head_len = file.read(&mut magic).map_err(io_error)?;
@@ -1698,8 +1682,7 @@ pub fn read_source_frame_with_chunk(
         return Ok(frame);
     }
     if head_len >= 4
-        && ((&magic[0..2] == b"II"
-            && matches!(u16::from_le_bytes([magic[2], magic[3]]), 42 | 43))
+        && ((&magic[0..2] == b"II" && matches!(u16::from_le_bytes([magic[2], magic[3]]), 42 | 43))
             || (&magic[0..2] == b"MM"
                 && matches!(u16::from_be_bytes([magic[2], magic[3]]), 42 | 43)))
     {
@@ -1800,7 +1783,8 @@ pub fn read_source_frame_with_chunk(
     if head_len >= 8 && &magic[4..8] == b"icpf" {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
-        let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, resident_bytes)?;
+        let dec =
+            crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, resident_bytes)?;
         let peak_with_file = dec.rgba16.len().saturating_mul(2).saturating_add(file_len);
         drop(bytes);
         let mut frame = mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0, resident_bytes)?;
@@ -2061,7 +2045,15 @@ pub(crate) fn yuv420p_to_rgba16_public(
     color: &ColorMetadata,
     resident_bytes: usize,
 ) -> Result<Vec<u16>, String> {
-    yuv420p_to_rgba16(y_plane, u_plane, v_plane, width, height, color, resident_bytes)
+    yuv420p_to_rgba16(
+        y_plane,
+        u_plane,
+        v_plane,
+        width,
+        height,
+        color,
+        resident_bytes,
+    )
 }
 
 /// Convert YUV420p planes to full 16-bit RGBA using the exact source color matrix
@@ -2187,17 +2179,53 @@ fn read_media_frame(
     let interlaced = prof.as_ref().is_some_and(|p| p.interlaced);
 
     match kind {
-        SourceKind::Mp4 => read_mp4_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced),
-        SourceKind::Matroska => read_mkv_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced),
-        SourceKind::ProgramStream => {
-            read_mpeg2_frame(path, true, selector, resident_bytes, color, bit_depth, par, interlaced)
-        }
-        SourceKind::Mpeg2Elementary => {
-            read_mpeg2_frame(path, false, selector, resident_bytes, color, bit_depth, par, interlaced)
-        }
-        SourceKind::TransportStream => {
-            read_transport_frame(path, selector, resident_bytes, color, bit_depth, par, interlaced)
-        }
+        SourceKind::Mp4 => read_mp4_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            bit_depth,
+            par,
+            interlaced,
+        ),
+        SourceKind::Matroska => read_mkv_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            bit_depth,
+            par,
+            interlaced,
+        ),
+        SourceKind::ProgramStream => read_mpeg2_frame(
+            path,
+            true,
+            selector,
+            resident_bytes,
+            color,
+            bit_depth,
+            par,
+            interlaced,
+        ),
+        SourceKind::Mpeg2Elementary => read_mpeg2_frame(
+            path,
+            false,
+            selector,
+            resident_bytes,
+            color,
+            bit_depth,
+            par,
+            interlaced,
+        ),
+        SourceKind::TransportStream => read_transport_frame(
+            path,
+            selector,
+            resident_bytes,
+            color,
+            bit_depth,
+            par,
+            interlaced,
+        ),
         SourceKind::Avi => crate::preview_av_codecs::read_avi_frame(path, selector, resident_bytes),
         SourceKind::Asf => crate::preview_av_codecs::decode_via_os_media_reader(
             path,
@@ -2241,7 +2269,10 @@ fn read_mp4_frame(
         .find(|t| t.is_video())
         .ok_or_else(|| format!("{}: MP4 contains no video track", path.display()))?;
     if video.sizes.is_empty() || video.timescale == 0 {
-        return Err(format!("{}: MP4 video track has no timed frames", path.display()));
+        return Err(format!(
+            "{}: MP4 video track has no timed frames",
+            path.display()
+        ));
     }
     let sample_delta = video.sample_delta.max(1);
     let fps = (video.timescale, sample_delta);
@@ -2253,7 +2284,12 @@ fn read_mp4_frame(
     for i in 0..frame_count {
         let cto = i128::from(video.composition_offsets.get(i).copied().unwrap_or(0));
         order.push((dts + cto, i));
-        let dur = video.sample_durations.get(i).copied().unwrap_or(sample_delta).max(1);
+        let dur = video
+            .sample_durations
+            .get(i)
+            .copied()
+            .unwrap_or(sample_delta)
+            .max(1);
         dts += i128::from(dur);
     }
     order.sort_by_key(|&(pts, idx)| (pts, idx));
@@ -2273,7 +2309,7 @@ fn read_mp4_frame(
     let time_ms = timestamps_ms[display_idx];
     let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
 
-    let bit_depth = match video.codec.as_str() {
+    let mut bit_depth = match video.codec.as_str() {
         "P016" | "Y216" | "Y416" => 16,
         _ => bit_depth,
     };
@@ -2285,21 +2321,37 @@ fn read_mp4_frame(
                 "Y216" => ChromaSubsampling::Yuv422,
                 _ => ChromaSubsampling::Yuv444,
             };
-            let signal = video.color_nclx.map(|(primaries, transfer_characteristics,
-                matrix_coefficients, full_range)| Signal {
-                    primaries, transfer_characteristics, matrix_coefficients, full_range,
-                }).unwrap_or_default();
+            let signal = video
+                .color_nclx
+                .map(
+                    |(primaries, transfer_characteristics, matrix_coefficients, full_range)| {
+                        Signal {
+                            primaries,
+                            transfer_characteristics,
+                            matrix_coefficients,
+                            full_range,
+                        }
+                    },
+                )
+                .unwrap_or_default();
             let (w, h) = (video.width as usize, video.height as usize);
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
-            let bytes = w.checked_mul(h).and_then(|n| n.checked_mul(20))
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let bytes = w
+                .checked_mul(h)
+                .and_then(|n| n.checked_mul(20))
                 .ok_or("Planar preview size overflow")?;
-            let _lease = reserve_preview_memory(bytes, resident_bytes.saturating_add(sample.len()))?;
+            let _lease =
+                reserve_preview_memory(bytes, resident_bytes.saturating_add(sample.len()))?;
             let yuv = unpack_yuv16(&sample, w, h, chroma, signal)?;
             drop(sample);
             let picture = yuv.to_picture16();
             drop(yuv);
-            let rgba16 = picture.pixels().iter()
-                .flat_map(|p| [p.r, p.g, p.b, u16::MAX]).collect();
+            let rgba16 = picture
+                .pixels()
+                .iter()
+                .flat_map(|p| [p.r, p.g, p.b, u16::MAX])
+                .collect();
             (video.width, video.height, rgba16, video.codec.clone())
         }
         "avc1" | "avc3" => {
@@ -2330,7 +2382,12 @@ fn read_mp4_frame(
                 &color,
                 resident_bytes,
             )?;
-            (pic.width as u32, pic.height as u32, rgba16, "h264".to_owned())
+            (
+                pic.width as u32,
+                pic.height as u32,
+                rgba16,
+                "h264".to_owned(),
+            )
         }
         "hvc1" | "hev1" => {
             let mut samples = Vec::with_capacity(target_decode_idx + 1);
@@ -2348,7 +2405,8 @@ fn read_mp4_frame(
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
         "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
@@ -2366,7 +2424,8 @@ fn read_mp4_frame(
             );
         }
         "AVdn" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
@@ -2384,7 +2443,8 @@ fn read_mp4_frame(
             );
         }
         "FFV1" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let w = video.width as usize;
             let h = video.height as usize;
             let yuv_bytes = w
@@ -2400,12 +2460,8 @@ fn read_mp4_frame(
                 .checked_add(rgba_bytes)
                 .ok_or("FFV1 dimensions overflow")?;
             check_preview_allocation(work_bytes, resident_bytes.saturating_add(sample.len()))?;
-            let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
-                &video.avcc_record,
-                &sample,
-                w,
-                h,
-            )?;
+            let (y, u, v) =
+                crate::media_pipeline::ffv1::decode_ffv1_frame(&video.avcc_record, &sample, w, h)?;
             let rgba16 = yuv420p_to_rgba16(
                 &y,
                 &u,
@@ -2418,7 +2474,8 @@ fn read_mp4_frame(
             (w as u32, h as u32, rgba16, "ffv1".to_owned())
         }
         "jpeg" | "mjpa" | "mjpg" | "AVDJ" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let mut f = crate::preview_stills::decode_jpeg_bytes(
                 &sample,
                 resident_bytes.saturating_add(sample.len()),
@@ -2436,7 +2493,8 @@ fn read_mp4_frame(
             return Ok(f);
         }
         "v210" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_v210_within_budget(
                 &sample,
                 video.width as usize,
@@ -2457,7 +2515,8 @@ fn read_mp4_frame(
             );
         }
         "2vuy" | "yuvs" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_packed_422_8bit_within_budget(
                 &sample,
                 video.width as usize,
@@ -2479,7 +2538,8 @@ fn read_mp4_frame(
             );
         }
         "r210" | "b64a" | "raw " => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
                 &sample,
                 video.width as usize,
@@ -2500,7 +2560,8 @@ fn read_mp4_frame(
             );
         }
         "vp08" => {
-            let sample = read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
             let (w, h, y, u, v) = crate::preview_av_codecs::decode_vp8_keyframe(&sample)?;
             let rgba16 = yuv420p_to_rgba16(
                 &y,
@@ -2636,14 +2697,52 @@ fn read_mp4_frame(
             }
         }
         other => {
-            return crate::preview_av_codecs::decode_via_os_media_reader(
-                path,
-                selector,
-                Some(color),
-                "mp4",
-                other,
-                resident_bytes,
-            );
+            let Some(chroma) = crate::planar_video::yuv16_chroma_for_fourcc(other.as_bytes())
+            else {
+                return crate::preview_av_codecs::decode_via_os_media_reader(
+                    path,
+                    selector,
+                    Some(color),
+                    "mp4",
+                    other,
+                    resident_bytes,
+                );
+            };
+            // Use the same planar sample layout and transfer metadata as
+            // the precision reader. Narrow only at the display boundary.
+            let sample =
+                read_mp4_sample_budgeted(&mut file, video, target_decode_idx, resident_bytes)?;
+            let (w, h) = (video.width as usize, video.height as usize);
+            let pixels = w.checked_mul(h).ok_or("Planar picture size overflow")?;
+            let _workspace = reserve_preview_memory(
+                pixels
+                    .checked_mul(20)
+                    .ok_or("Planar picture size overflow")?,
+                resident_bytes.saturating_add(sample.len()),
+            )?;
+            let metadata = video
+                .color_nclx
+                .map(
+                    |(primaries, transfer_characteristics, matrix_coefficients, full_range)| {
+                        crate::time_remap::ColorMetadata {
+                            primaries,
+                            transfer_characteristics,
+                            matrix_coefficients,
+                            full_range,
+                        }
+                    },
+                )
+                .unwrap_or_else(crate::time_remap::ColorMetadata::bt709);
+            let frame = crate::planar_video::unpack_yuv16(&sample, w, h, chroma, metadata)?;
+            let picture = frame.to_picture16();
+            let mut rgba = Vec::new();
+            rgba.try_reserve_exact(pixels * 4)
+                .map_err(|e| e.to_string())?;
+            for p in picture.pixels() {
+                rgba.extend_from_slice(&[p.r, p.g, p.b, u16::MAX]);
+            }
+            bit_depth = 16;
+            (video.width, video.height, rgba, other.to_owned())
         }
     };
 
@@ -2687,10 +2786,17 @@ fn read_mkv_frame(
     // Stream-index the Matroska/WebM container via seek-based EBML reads without ever
     // loading the entire container file into RAM, enforcing the active R16 headroom.
     let headroom = active_preview_headroom(resident_bytes)?;
-    let track = mkv::index_mkv_video_streaming(path, headroom)?
-        .ok_or_else(|| format!("{}: Matroska file contains no decodable video track", path.display()))?;
+    let track = mkv::index_mkv_video_streaming(path, headroom)?.ok_or_else(|| {
+        format!(
+            "{}: Matroska file contains no decodable video track",
+            path.display()
+        )
+    })?;
     if track.packets.is_empty() {
-        return Err(format!("{}: Matroska video track has no packets", path.display()));
+        return Err(format!(
+            "{}: Matroska video track has no packets",
+            path.display()
+        ));
     }
     let fps = if track.fps.0 > 0 && track.fps.1 > 0 {
         track.fps
@@ -2826,7 +2932,12 @@ fn read_mkv_frame(
                 &color,
                 resident_bytes,
             )?;
-            (pic.width as u32, pic.height as u32, rgba16, "h264".to_owned())
+            (
+                pic.width as u32,
+                pic.height as u32,
+                rgba16,
+                "h264".to_owned(),
+            )
         }
         "V_MPEGH/ISO/HEVC" => {
             let start_idx = track.packets[..=target_decode_idx]
@@ -3044,7 +3155,10 @@ fn read_mkv_frame(
                     resident_bytes,
                 );
             }
-            if matches!(qt_fourcc.as_ref(), Some(b"jpeg" | b"mjpa" | b"mjpg" | b"AVDJ")) {
+            if matches!(
+                qt_fourcc.as_ref(),
+                Some(b"jpeg" | b"mjpa" | b"mjpg" | b"AVDJ")
+            ) {
                 let mut f = crate::preview_stills::decode_jpeg_bytes(&pkt, res_with_pkt)?;
                 f.media.kind = "video".to_owned();
                 f.media.container = "mkv".to_owned();
@@ -3146,12 +3260,8 @@ fn read_mkv_frame(
                 .checked_add(rgba_bytes)
                 .ok_or("FFV1 dimensions overflow")?;
             check_preview_allocation(work_bytes, resident_bytes.saturating_add(pkt.len()))?;
-            let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(
-                &track.codec_private,
-                &pkt,
-                w,
-                h,
-            )?;
+            let (y, u, v) =
+                crate::media_pipeline::ffv1::decode_ffv1_frame(&track.codec_private, &pkt, w, h)?;
             let rgba16 = yuv420p_to_rgba16(
                 &y,
                 &u,
@@ -3198,14 +3308,7 @@ fn read_mkv_frame(
                 ..Default::default()
             };
             let mut f = crate::preview_av_codecs::decode_mpeg2_packets_frame(
-                &pkts,
-                fps,
-                color,
-                bit_depth,
-                par,
-                interlaced,
-                &local_sel,
-                gop_bytes,
+                &pkts, fps, color, bit_depth, par, interlaced, &local_sel, gop_bytes,
             )?;
             f.media.container = "mkv".to_owned();
             f.media.frame_index = display_idx as u64;
@@ -3384,7 +3487,12 @@ fn read_mpeg2_frame(
     let duration_ms = cadence.time_at(frame_count);
     let media = MediaMetadata {
         kind: "video".to_owned(),
-        container: if program_stream { "mpeg2_ps" } else { "mpeg2_es" }.to_owned(),
+        container: if program_stream {
+            "mpeg2_ps"
+        } else {
+            "mpeg2_es"
+        }
+        .to_owned(),
         codec: "mpeg2video".to_owned(),
         bit_depth,
         channels: 3,
@@ -3430,7 +3538,12 @@ fn read_transport_frame(
                 transport::Codec::Video | transport::Codec::H264 | transport::Codec::Hevc
             )
         })
-        .ok_or_else(|| format!("{}: transport stream has no decodable video track", path.display()))?;
+        .ok_or_else(|| {
+            format!(
+                "{}: transport stream has no decodable video track",
+                path.display()
+            )
+        })?;
     match video_track.codec {
         transport::Codec::Video => {
             let fps = crate::media_pipeline::mpeg2::find_sequence_header(&video_track.bytes)
@@ -3648,7 +3761,10 @@ fn read_ppm(
     let (width, height, maxval, bytes_per_sample, pixels, payload_len, data_offset) = {
         let mut hdr = PpmHeaderReader::new(&mut file);
         if hdr.next_token()? != "P6" {
-            return Err(format!("{}: only binary P6 PPM is supported", path.display()));
+            return Err(format!(
+                "{}: only binary P6 PPM is supported",
+                path.display()
+            ));
         }
         let width = hdr
             .next_token()?
@@ -3663,7 +3779,10 @@ fn read_ppm(
             .parse::<u32>()
             .map_err(|_| format!("{}: invalid PPM maxval", path.display()))?;
         if maxval == 0 || maxval > 65_535 {
-            return Err(format!("{}: unsupported PPM maxval {maxval}", path.display()));
+            return Err(format!(
+                "{}: unsupported PPM maxval {maxval}",
+                path.display()
+            ));
         }
         if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
             return Err(format!("{}: invalid picture dimensions", path.display()));
@@ -3684,13 +3803,12 @@ fn read_ppm(
             return Err(format!("{}: invalid PPM data separator", path.display()));
         }
         let next_is_lf = sep == b'\r' && hdr.peek()? == Some(b'\n');
-        let data_offset = if next_is_lf
-            && file_len.checked_sub(sep_pos + 2) == Some(payload_len as u64)
-        {
-            sep_pos + 2
-        } else {
-            sep_pos + 1
-        };
+        let data_offset =
+            if next_is_lf && file_len.checked_sub(sep_pos + 2) == Some(payload_len as u64) {
+                sep_pos + 2
+            } else {
+                sep_pos + 1
+            };
         if file_len.checked_sub(data_offset) != Some(payload_len as u64) {
             return Err(format!("{}: PPM pixel count mismatch", path.display()));
         }
@@ -3883,7 +4001,12 @@ fn read_ppm(
     let media = MediaMetadata {
         kind: "image".to_owned(),
         container: "ppm".to_owned(),
-        codec: if bit_depth == 16 { "raw_rgb16" } else { "raw_rgb8" }.to_owned(),
+        codec: if bit_depth == 16 {
+            "raw_rgb16"
+        } else {
+            "raw_rgb8"
+        }
+        .to_owned(),
         bit_depth,
         channels: 3,
         has_alpha: false,
@@ -3957,7 +4080,12 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
             _ => {}
         }
     }
-    if !ended || width == 0 || height == 0 || !matches!(depth, 1..=4) || maxval == 0 || maxval > 65_535
+    if !ended
+        || width == 0
+        || height == 0
+        || !matches!(depth, 1..=4)
+        || maxval == 0
+        || maxval > 65_535
     {
         return Err(format!("{}: invalid PAM header parameters", path.display()));
     }
@@ -4166,7 +4294,10 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
     let bpp = u16::from_le_bytes([data[28], data[29]]);
     let compression = u32::from_le_bytes([data[30], data[31], data[32], data[33]]);
     if width_i <= 0 || height_i == 0 || planes != 1 || !matches!(bpp, 24 | 32) {
-        return Err(format!("{}: unsupported BMP geometry or depth {bpp}", path.display()));
+        return Err(format!(
+            "{}: unsupported BMP geometry or depth {bpp}",
+            path.display()
+        ));
     }
     if !matches!(compression, 0 | 3) {
         return Err(format!("{}: compressed BMP is unsupported", path.display()));
@@ -4177,7 +4308,11 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
     let bpp_bytes = usize::from(bpp / 8);
     let row_stride = ((width as usize) * bpp_bytes).div_ceil(4) * 4;
     let needed = pixel_offset
-        .checked_add(row_stride.checked_mul(height as usize).ok_or("BMP overflow")?)
+        .checked_add(
+            row_stride
+                .checked_mul(height as usize)
+                .ok_or("BMP overflow")?,
+        )
         .ok_or("BMP offset overflow")?;
     if data.len() < needed {
         return Err(format!("{}: truncated BMP raster", path.display()));
@@ -4195,8 +4330,8 @@ fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
         for r in 0..rows {
             let y = start_row + r;
             let src_y = if top_down { y } else { (h - 1) - y };
-            let row =
-                &data_ref[pixel_offset + src_y * row_stride..pixel_offset + (src_y + 1) * row_stride];
+            let row = &data_ref
+                [pixel_offset + src_y * row_stride..pixel_offset + (src_y + 1) * row_stride];
             let dst_row = &mut band[r * w * 4..(r + 1) * w * 4];
             for x in 0..w {
                 let s = x * bpp_bytes;
@@ -4435,7 +4570,10 @@ fn inflate_zlib_into(data: &[u8], out: &mut Vec<u8>, max_bytes: usize) -> Result
                     lit[256..280].fill(7);
                     lit[280..288].fill(8);
                     let dist = vec![5u8; 32];
-                    (HuffTable::from_lengths(&lit)?, HuffTable::from_lengths(&dist)?)
+                    (
+                        HuffTable::from_lengths(&lit)?,
+                        HuffTable::from_lengths(&dist)?,
+                    )
                 } else {
                     let hlit = bits.read_bits(5)? as usize + 257;
                     let hdist = bits.read_bits(5)? as usize + 1;
@@ -4619,7 +4757,11 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
             data[scan_off + 6],
             data[scan_off + 7],
         ];
-        if scan_off.checked_add(12).and_then(|n| n.checked_add(clen)).is_none_or(|end| end > data.len()) {
+        if scan_off
+            .checked_add(12)
+            .and_then(|n| n.checked_add(clen))
+            .is_none_or(|end| end > data.len())
+        {
             return Err(format!("{}: truncated PNG chunk", path.display()));
         }
         match &kind {
@@ -4693,7 +4835,10 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                 depth = payload[8];
                 color_type = payload[9];
                 if payload[10] != 0 || payload[11] != 0 || payload[12] > 1 {
-                    return Err(format!("{}: unsupported PNG compression/filter/interlace", path.display()));
+                    return Err(format!(
+                        "{}: unsupported PNG compression/filter/interlace",
+                        path.display()
+                    ));
                 }
                 interlace = payload[12];
             }
@@ -4753,7 +4898,8 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                 }
             }
             b"mDCv" if clen == 24 => {
-                let max_l = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let max_l =
+                    u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
                 if max_l > 0 {
                     let nits = f64::from(max_l) / 10_000.0;
                     color.mastering_max_nits = Some(nits);
@@ -4773,7 +4919,8 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                     }
                 }
                 if max_fall > 0 {
-                    color.max_fall = Some(((max_fall / 10_000).min(u32::from(u16::MAX)) as u16).max(1));
+                    color.max_fall =
+                        Some(((max_fall / 10_000).min(u32::from(u16::MAX)) as u16).max(1));
                 }
             }
             b"IEND" => {
@@ -4800,7 +4947,12 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         3 => 1,
         4 => 2,
         6 => 4,
-        _ => return Err(format!("{}: unsupported PNG colour type {color_type}", path.display())),
+        _ => {
+            return Err(format!(
+                "{}: unsupported PNG colour type {color_type}",
+                path.display()
+            ))
+        }
     };
     let allowed: &[u8] = match color_type {
         0 => &[1, 2, 4, 8, 16],
@@ -4808,7 +4960,10 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         _ => &[8, 16],
     };
     if !allowed.contains(&depth) {
-        return Err(format!("{}: unsupported PNG bit depth {depth}", path.display()));
+        return Err(format!(
+            "{}: unsupported PNG bit depth {depth}",
+            path.display()
+        ));
     }
     if color_type == 3 && palette.is_empty() {
         return Err(format!("{}: indexed PNG missing PLTE", path.display()));
@@ -4906,7 +5061,9 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                 let g = to16(v);
                 let a = trns
                     .as_deref()
-                    .and_then(|t| (t.len() == 2).then(|| u32::from(u16::from_be_bytes([t[0], t[1]]))))
+                    .and_then(|t| {
+                        (t.len() == 2).then(|| u32::from(u16::from_be_bytes([t[0], t[1]])))
+                    })
                     .map(|key| if key == v { 0 } else { 65_535 })
                     .unwrap_or(65_535);
                 Ok([g, g, g, a])
@@ -4922,7 +5079,11 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                         let kr = u32::from(u16::from_be_bytes([t[0], t[1]]));
                         let kg = u32::from(u16::from_be_bytes([t[2], t[3]]));
                         let kb = u32::from(u16::from_be_bytes([t[4], t[5]]));
-                        if kr == r && kg == g && kb == b { 0 } else { 65_535 }
+                        if kr == r && kg == g && kb == b {
+                            0
+                        } else {
+                            65_535
+                        }
                     })
                     .unwrap_or(65_535);
                 Ok([to16(r), to16(g), to16(b), a])
@@ -4994,7 +5155,10 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
                 .checked_mul(ph)
                 .ok_or("PNG Adam7 size overflow")?;
             if pos + need > raw.len() {
-                return Err(format!("{}: truncated interlaced PNG raster", path.display()));
+                return Err(format!(
+                    "{}: truncated interlaced PNG raster",
+                    path.display()
+                ));
             }
             let (prev_full, curr_full) = scanline_scratch.split_at_mut(max_stride);
             let prev = &mut prev_full[..stride];
@@ -5041,14 +5205,7 @@ fn read_png(path: &Path, resident: usize) -> Result<FrameData, String> {
         ..Default::default()
     };
     let mut frame = FrameData::from_leased_rgba16(
-        width,
-        height,
-        rgba16,
-        bit_depth,
-        has_alpha,
-        color,
-        media,
-        resident,
+        width, height, rgba16, bit_depth, has_alpha, color, media, resident,
     )?;
     frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_bytes);
     Ok(frame)
@@ -5081,9 +5238,7 @@ impl OutputFormat {
             Some(ext) => Err(format!(
                 "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff, got .{ext}"
             )),
-            None => Err(
-                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff".into()
-            ),
+            None => Err("The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff".into()),
         }
     }
 
@@ -5337,7 +5492,9 @@ mod tests {
             (60_000, 1_001),
             (60, 1),
         ] {
-            for f in [0u64, 1, 23, 24, 29, 30, 59, 60, 1798, 1799, 1800, 17_982, 18_000] {
+            for f in [
+                0u64, 1, 23, 24, 29, 30, 59, 60, 1798, 1799, 1800, 17_982, 18_000,
+            ] {
                 let tc = format_smpte_timecode(f, fps);
                 let parsed = parse_smpte_timecode(&tc, fps).unwrap();
                 assert_eq!(parsed, f, "fps={fps:?} tc={tc}");
@@ -5373,12 +5530,26 @@ mod tests {
         .unwrap();
 
         let checked = frame.to_xrgb_with_checkerboard(true);
-        assert_eq!(checked[0], 0x0040_4040, "alpha=0 at (0,0) renders dark checkerboard");
-        assert_eq!(checked[8], 0x0080_8080, "alpha=0 at (8,0) renders light checkerboard");
+        assert_eq!(
+            checked[0], 0x0040_4040,
+            "alpha=0 at (0,0) renders dark checkerboard"
+        );
+        assert_eq!(
+            checked[8], 0x0080_8080,
+            "alpha=0 at (8,0) renders light checkerboard"
+        );
         let semi = checked[w as usize];
         let (sr, sg, sb) = ((semi >> 16) & 0xff, (semi >> 8) & 0xff, semi & 0xff);
-        assert!((sr as i32 - 160).abs() <= 2 && (sg as i32 - 32).abs() <= 2 && (sb as i32 - 32).abs() <= 2);
-        assert_eq!(checked[w as usize + 1], 0x0000_FF00, "opaque pixel preserved");
+        assert!(
+            (sr as i32 - 160).abs() <= 2
+                && (sg as i32 - 32).abs() <= 2
+                && (sb as i32 - 32).abs() <= 2
+        );
+        assert_eq!(
+            checked[w as usize + 1],
+            0x0000_FF00,
+            "opaque pixel preserved"
+        );
 
         let on_backdrop = frame.to_xrgb();
         assert_eq!(
@@ -5433,13 +5604,13 @@ mod tests {
         tif.extend_from_slice(&42u16.to_le_bytes());
         tif.extend_from_slice(&8u32.to_le_bytes()); // IFD at 8
         let entries: [(u16, u16, u32, u32); 7] = [
-            (256, 4, 1, 2),       // width = 2
-            (257, 4, 1, 1),       // height = 1
-            (258, 3, 3, 98),      // bps = [16,16,16] at offset 98
-            (259, 3, 1, 1),       // uncompressed
-            (262, 3, 1, 2),       // RGB
-            (273, 4, 1, 104),     // strip offset = 104
-            (277, 3, 1, 3),       // samples per pixel = 3
+            (256, 4, 1, 2),   // width = 2
+            (257, 4, 1, 1),   // height = 1
+            (258, 3, 3, 98),  // bps = [16,16,16] at offset 98
+            (259, 3, 1, 1),   // uncompressed
+            (262, 3, 1, 2),   // RGB
+            (273, 4, 1, 104), // strip offset = 104
+            (277, 3, 1, 3),   // samples per pixel = 3
         ];
         tif.extend_from_slice(&(entries.len() as u16).to_le_bytes());
         for (tag, ty, cnt, val) in entries {
@@ -5493,7 +5664,11 @@ mod tests {
         // 5. IVF VP8 keyframe round-trip
         let ivf_path = tmp_file("test.ivf");
         let mut enc = crate::media_pipeline::vp8::Vp8Encoder::new(32, 32, 18, 2000);
-        let pkt = enc.encode_keyframe(&vec![180u8; 32 * 32], &vec![128u8; 16 * 16], &vec![128u8; 16 * 16]);
+        let pkt = enc.encode_keyframe(
+            &vec![180u8; 32 * 32],
+            &vec![128u8; 16 * 16],
+            &vec![128u8; 16 * 16],
+        );
         let mut ivf = Vec::new();
         ivf.extend_from_slice(b"DKIF");
         ivf.extend_from_slice(&0u16.to_le_bytes());
@@ -5624,7 +5799,12 @@ mod tests {
                 .expect("create POC MKV");
             for (decode_idx, frame) in coded.iter().enumerate() {
                 writer
-                    .write_block(1, decode_idx as u64 * 40, frame.keyframe, &frame.avcc_sample)
+                    .write_block(
+                        1,
+                        decode_idx as u64 * 40,
+                        frame.keyframe,
+                        &frame.avcc_sample,
+                    )
                     .expect("write DTS-stamped block");
             }
             writer.finish(Some(280)).expect("finish POC MKV");
@@ -5634,7 +5814,9 @@ mod tests {
             let sum: f64 = frame
                 .rgb
                 .chunks_exact(3)
-                .map(|p| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]))
+                .map(|p| {
+                    0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])
+                })
                 .sum();
             sum / (frame.width as f64 * frame.height as f64)
         };
@@ -5755,10 +5937,8 @@ mod tests {
         }
         let _guard = BudgetGuard(crate::memory_budget::shared_config());
 
-        let tmp = std::env::temp_dir().join(format!(
-            "disc_ppm_budget_parallel_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("disc_ppm_budget_parallel_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let w = 128u32;
         let h = 64u32;
@@ -5805,7 +5985,10 @@ mod tests {
         });
         let err_ppm = read_source_frame(&ppm8_path, &FrameSelector::default(), 0)
             .expect_err("8-bit PPM must refuse when RGBA16+RGB exceeds Standard ceiling");
-        assert!(err_ppm.contains("memory budget"), "unexpected error: {err_ppm}");
+        assert!(
+            err_ppm.contains("memory budget"),
+            "unexpected error: {err_ppm}"
+        );
 
         // Direct FrameData::from_rgba16 must also refuse when RGBA16 + newly allocated RGB exceeds ceiling.
         let err_from = FrameData::from_rgba16(
@@ -5818,7 +6001,10 @@ mod tests {
             MediaMetadata::default(),
         )
         .expect_err("from_rgba16 must check RGB allocation against Standard budget");
-        assert!(err_from.contains("memory budget"), "unexpected error: {err_from}");
+        assert!(
+            err_from.contains("memory budget"),
+            "unexpected error: {err_from}"
+        );
 
         // Exact Standard ceiling = frame_bytes (90,112): streaming 8-bit PPM has zero extra
         // full-file copy, so it MUST succeed while keeping peak <= 90,112!
@@ -5930,9 +6116,13 @@ mod tests {
         assert_eq!(f_small_chunk.decode_chunk_bytes(), Some(65_532));
         drop(f_small_chunk);
 
-        let f_big_chunk =
-            read_source_frame_with_chunk(&large16_path, &FrameSelector::default(), 0, Some(512 * 1024))
-                .expect("explicit 512 KiB chunk exceeds 256 KiB default");
+        let f_big_chunk = read_source_frame_with_chunk(
+            &large16_path,
+            &FrameSelector::default(),
+            0,
+            Some(512 * 1024),
+        )
+        .expect("explicit 512 KiB chunk exceeds 256 KiB default");
         assert_eq!(f_big_chunk.decode_chunk_bytes(), Some(lpayload));
         drop(f_big_chunk);
 
@@ -5959,13 +6149,9 @@ mod tests {
         );
         drop(f8_yolo);
 
-        let f16_yolo = read_source_frame_with_chunk(
-            &large16_path,
-            &FrameSelector::default(),
-            0,
-            Some(65_532),
-        )
-        .expect("YOLO must lift Standard memory and chunk caps for 16-bit PPM");
+        let f16_yolo =
+            read_source_frame_with_chunk(&large16_path, &FrameSelector::default(), 0, Some(65_532))
+                .expect("YOLO must lift Standard memory and chunk caps for 16-bit PPM");
         assert_eq!(f16_yolo.retained_bytes(), lframe_bytes);
         assert_eq!(
             f16_yolo.decode_chunk_bytes(),
@@ -5995,10 +6181,8 @@ mod tests {
         }
         let _guard = BudgetGuard(crate::memory_budget::shared_config());
 
-        let tmp = std::env::temp_dir().join(format!(
-            "disc_ppm_concurrent_budget_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("disc_ppm_concurrent_budget_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         // 256 x 256 8-bit PPM -> FrameData retained = 720,896 bytes.
         let w = 256u32;
@@ -6173,9 +6357,9 @@ mod tests {
             ceiling: Ceiling::Bytes(base_reserved + frame_bytes as u64 + 1024),
             reserve: None,
         });
-        let clone_err = png_frame
-            .try_clone()
-            .expect_err("FrameData::try_clone must refuse when second copy exceeds Standard ceiling");
+        let clone_err = png_frame.try_clone().expect_err(
+            "FrameData::try_clone must refuse when second copy exceeds Standard ceiling",
+        );
         assert!(
             clone_err.contains("memory budget"),
             "unexpected clone error: {clone_err}"
@@ -6223,8 +6407,7 @@ mod tests {
         drop(png_frame);
         // After FrameData is dropped, the XRGB buffer's lease MUST remain live in the shared ledger!
         assert!(
-            crate::memory_budget::shared_reserved_host_bytes()
-                >= base_reserved + xrgb_bytes as u64,
+            crate::memory_budget::shared_reserved_host_bytes() >= base_reserved + xrgb_bytes as u64,
             "retained XRGB display buffer must not outlive its RAII lease"
         );
         let _ = crate::memory_budget::apply_shared_config(BudgetConfig {
@@ -6264,13 +6447,9 @@ mod tests {
                 validate_decode_chunk_bytes(bad as i64).is_err(),
                 "decode_chunk_bytes={bad} must fail validation"
             );
-            let err = read_source_frame_with_chunk(
-                &ppm16_path,
-                &FrameSelector::default(),
-                0,
-                Some(bad),
-            )
-            .expect_err("16-bit PPM decode must reject decode_chunk_bytes in 1..=5");
+            let err =
+                read_source_frame_with_chunk(&ppm16_path, &FrameSelector::default(), 0, Some(bad))
+                    .expect_err("16-bit PPM decode must reject decode_chunk_bytes in 1..=5");
             assert!(
                 !err.contains("memory budget"),
                 "decode_chunk_bytes={bad} must return a validation error, not a budget error: {err}"
@@ -6284,13 +6463,9 @@ mod tests {
         }
         for (good, expected_chunk) in [(6usize, 6usize), (7usize, 6usize), (0usize, 16 * 8 * 6)] {
             assert_eq!(validate_decode_chunk_bytes(good as i64).unwrap(), good);
-            let frame = read_source_frame_with_chunk(
-                &ppm16_path,
-                &FrameSelector::default(),
-                0,
-                Some(good),
-            )
-            .unwrap_or_else(|e| panic!("decode_chunk_bytes={good} must succeed: {e}"));
+            let frame =
+                read_source_frame_with_chunk(&ppm16_path, &FrameSelector::default(), 0, Some(good))
+                    .unwrap_or_else(|e| panic!("decode_chunk_bytes={good} must succeed: {e}"));
             assert_eq!(frame.decode_chunk_bytes(), Some(expected_chunk));
             assert_eq!(frame.rgba16[4], 257);
             drop(frame);
@@ -6332,7 +6507,9 @@ mod tests {
                 .write_video_sample(&[0xABu8; 32], true)
                 .expect("the timestamp test sample is written");
         }
-        writer.finish().expect("the timestamp test movie is finalized");
+        writer
+            .finish()
+            .expect("the timestamp test movie is finalized");
     }
 
     /// Write a real Matroska `.mkv` movie (`V_UNCOMPRESSED` RGB24) with
@@ -6361,7 +6538,9 @@ mod tests {
                 .write_block(1, pts_ms, true, &payload)
                 .expect("the mkv timestamp test block is written");
         }
-        writer.finish(None).expect("the timestamp test mkv is finalized");
+        writer
+            .finish(None)
+            .expect("the timestamp test mkv is finalized");
     }
 
     /// Write a real WebM `.webm` movie (`DocType = "webm"`, `V_VP8`) with
@@ -6395,7 +6574,9 @@ mod tests {
                 .write_block(1, pts_ms, true, &vp8_frame)
                 .expect("the webm timestamp test block is written");
         }
-        writer.finish(None).expect("the timestamp test webm is finalized");
+        writer
+            .finish(None)
+            .expect("the timestamp test webm is finalized");
     }
 
     /// The ledger entries whose scope name begins with `prefix`, as
@@ -6429,9 +6610,7 @@ mod tests {
 
     /// Apply `config` to the shared budget and return a guard restoring the
     /// configuration that was in force.
-    fn apply_timestamp_budget(
-        config: crate::memory_budget::BudgetConfig,
-    ) -> TimestampBudgetGuard {
+    fn apply_timestamp_budget(config: crate::memory_budget::BudgetConfig) -> TimestampBudgetGuard {
         let previous = crate::memory_budget::shared_config();
         let _ = crate::memory_budget::apply_shared_config(config);
         TimestampBudgetGuard(previous)
@@ -6459,7 +6638,10 @@ mod tests {
         let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
             .expect("a generous Standard ceiling must read the timestamp index")
             .expect("the b64a movie must carry a timestamp index");
-        assert_eq!(timestamps.as_slice(), expected_cfr_timestamps_ms(6).as_slice());
+        assert_eq!(
+            timestamps.as_slice(),
+            expected_cfr_timestamps_ms(6).as_slice()
+        );
 
         // Temporary parse and display-order leases have already released,
         // while the returned timestamp vector stays charged in the ledger
@@ -6541,7 +6723,10 @@ mod tests {
         let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
             .expect("a generous Standard ceiling must read the MOV timestamp index")
             .expect("the QuickTime movie must carry a timestamp index");
-        assert_eq!(timestamps.as_slice(), expected_cfr_timestamps_ms(6).as_slice());
+        assert_eq!(
+            timestamps.as_slice(),
+            expected_cfr_timestamps_ms(6).as_slice()
+        );
 
         // While live: timestamp_index is charged; temporary scopes are released.
         assert_eq!(
@@ -6669,10 +6854,8 @@ mod tests {
         assert!(tables > 0, "the parse must reserve the per-sample tables");
         drop(held);
 
-        let order_bytes =
-            frames as u64 * std::mem::size_of::<(i128, usize)>() as u64;
-        let index_bytes =
-            frames as u64 * std::mem::size_of::<u64>() as u64;
+        let order_bytes = frames as u64 * std::mem::size_of::<(i128, usize)>() as u64;
+        let index_bytes = frames as u64 * std::mem::size_of::<u64>() as u64;
         let index_total = order_bytes + index_bytes;
         assert!(index_total > 0);
 
@@ -6682,9 +6865,8 @@ mod tests {
                 ceiling: Ceiling::Bytes(tables + order_bytes + index_bytes / 2),
                 reserve: None,
             });
-            let error = read_source_frame_timestamps_ms(&tmp, 0).expect_err(
-                "a ceiling half a timestamp index short must refuse the index",
-            );
+            let error = read_source_frame_timestamps_ms(&tmp, 0)
+                .expect_err("a ceiling half a timestamp index short must refuse the index");
             assert!(
                 error.contains("preview_media_io:timestamp_index"),
                 "the refusal must name the timestamp index scope: {error}"
@@ -7208,8 +7390,7 @@ mod tests {
                 mkv::MkvWriter::create_webm(&tmp, "Large CodecID WebM TS", &[track])
                     .expect("create webm")
             } else {
-                mkv::MkvWriter::create(&tmp, "Large CodecID MKV TS", &[track])
-                    .expect("create mkv")
+                mkv::MkvWriter::create(&tmp, "Large CodecID MKV TS", &[track]).expect("create mkv")
             };
             for &pts_ms in &pts {
                 writer

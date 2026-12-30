@@ -2,10 +2,18 @@ use crate::{disc::*, media, queue::*};
 use std::{fs, path::Path, sync::mpsc};
 
 fn explicit_weights(value: &str) -> R<std::path::PathBuf> {
-    if value.starts_with("--") { return Err("--weights requires a file path".into()); }
+    if value.starts_with("--") {
+        return Err("--weights requires a file path".into());
+    }
     let path = std::path::absolute(value).msg()?;
-    if !path.is_file() { return Err(format!("Weight file does not exist or is not a regular file: {}", path.display())); }
-    fs::File::open(&path).map_err(|e| format!("Cannot read weight file {}: {e}", path.display()))?;
+    if !path.is_file() {
+        return Err(format!(
+            "Weight file does not exist or is not a regular file: {}",
+            path.display()
+        ));
+    }
+    fs::File::open(&path)
+        .map_err(|e| format!("Cannot read weight file {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -30,30 +38,83 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
         ("--capture-audio-hz", "capture_audio_hz"),
         ("--capture-audio-channels", "capture_audio_channels"),
         ("--capture-audio-bitrate", "capture_audio_bitrate_kbps"),
-        ("--capture-ad-skip-enter-frames", "capture_ad_skip_enter_frames"),
-        ("--capture-ad-skip-resume-frames", "capture_ad_skip_resume_frames"),
+        (
+            "--capture-ad-skip-enter-frames",
+            "capture_ad_skip_enter_frames",
+        ),
+        (
+            "--capture-ad-skip-resume-frames",
+            "capture_ad_skip_resume_frames",
+        ),
         ("--capture-ad-skip-chroma-min", "capture_ad_skip_chroma_min"),
         ("--capture-ad-skip-luma-min", "capture_ad_skip_luma_min"),
         ("--capture-ad-skip-motion-min", "capture_ad_skip_motion_min"),
-        ("--capture-ad-skip-black-luma-max", "capture_ad_skip_black_luma_max"),
-        ("--capture-ad-skip-dark-luma-max", "capture_ad_skip_dark_luma_max"),
-        ("--capture-ad-skip-bright-luma-min", "capture_ad_skip_bright_luma_min"),
-        ("--capture-ad-skip-dark-scene-luma-max", "capture_ad_skip_dark_scene_luma_max"),
-        ("--capture-ad-skip-dark-pct-min", "capture_ad_skip_dark_pct_min"),
-        ("--capture-ad-skip-grayscale-chroma-max", "capture_ad_skip_grayscale_chroma_max"),
-        ("--capture-ad-skip-low-sat-chroma-max", "capture_ad_skip_low_sat_chroma_max"),
-        ("--capture-ad-skip-static-motion-max", "capture_ad_skip_static_motion_max"),
-        ("--capture-ad-skip-audio-gate-dbfs-tenths", "capture_ad_skip_audio_gate_dbfs_tenths"),
-        ("--capture-ad-skip-audio-loud-dbfs-tenths", "capture_ad_skip_audio_loud_dbfs_tenths"),
-        ("--capture-ad-skip-credits-dark-pct-min", "capture_ad_skip_credits_dark_pct_min"),
-        ("--capture-ad-skip-credits-bright-pct-min", "capture_ad_skip_credits_bright_pct_min"),
-        ("--capture-ad-skip-credits-bright-pct-max", "capture_ad_skip_credits_bright_pct_max"),
-        ("--capture-ad-skip-credits-chroma-max", "capture_ad_skip_credits_chroma_max"),
-        ("--capture-ad-skip-credits-motion-min", "capture_ad_skip_credits_motion_min"),
+        (
+            "--capture-ad-skip-black-luma-max",
+            "capture_ad_skip_black_luma_max",
+        ),
+        (
+            "--capture-ad-skip-dark-luma-max",
+            "capture_ad_skip_dark_luma_max",
+        ),
+        (
+            "--capture-ad-skip-bright-luma-min",
+            "capture_ad_skip_bright_luma_min",
+        ),
+        (
+            "--capture-ad-skip-dark-scene-luma-max",
+            "capture_ad_skip_dark_scene_luma_max",
+        ),
+        (
+            "--capture-ad-skip-dark-pct-min",
+            "capture_ad_skip_dark_pct_min",
+        ),
+        (
+            "--capture-ad-skip-grayscale-chroma-max",
+            "capture_ad_skip_grayscale_chroma_max",
+        ),
+        (
+            "--capture-ad-skip-low-sat-chroma-max",
+            "capture_ad_skip_low_sat_chroma_max",
+        ),
+        (
+            "--capture-ad-skip-static-motion-max",
+            "capture_ad_skip_static_motion_max",
+        ),
+        (
+            "--capture-ad-skip-audio-gate-dbfs-tenths",
+            "capture_ad_skip_audio_gate_dbfs_tenths",
+        ),
+        (
+            "--capture-ad-skip-audio-loud-dbfs-tenths",
+            "capture_ad_skip_audio_loud_dbfs_tenths",
+        ),
+        (
+            "--capture-ad-skip-credits-dark-pct-min",
+            "capture_ad_skip_credits_dark_pct_min",
+        ),
+        (
+            "--capture-ad-skip-credits-bright-pct-min",
+            "capture_ad_skip_credits_bright_pct_min",
+        ),
+        (
+            "--capture-ad-skip-credits-bright-pct-max",
+            "capture_ad_skip_credits_bright_pct_max",
+        ),
+        (
+            "--capture-ad-skip-credits-chroma-max",
+            "capture_ad_skip_credits_chroma_max",
+        ),
+        (
+            "--capture-ad-skip-credits-motion-min",
+            "capture_ad_skip_credits_motion_min",
+        ),
     ];
     for (index, value) in a.iter().enumerate() {
         let container = if value == "--capture-container" {
-            a.get(index + 1).filter(|next| !next.starts_with("--")).map(String::as_str)
+            a.get(index + 1)
+                .filter(|next| !next.starts_with("--"))
+                .map(String::as_str)
         } else {
             value.strip_prefix("--capture-container=")
         };
@@ -64,7 +125,10 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
                 ));
             }
         }
-        for flag in ["--capture-ad-skip-enter-frames", "--capture-ad-skip-resume-frames"] {
+        for flag in [
+            "--capture-ad-skip-enter-frames",
+            "--capture-ad-skip-resume-frames",
+        ] {
             let raw = if value == flag {
                 Some(
                     a.get(index + 1)
@@ -78,24 +142,34 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
             if let Some(raw) = raw {
                 let parsed = raw.trim().parse::<u64>().ok().filter(|&n| n >= 1);
                 if parsed.is_none() {
-                    return Err(format!("{flag} must be a positive whole number, not {raw:?}"));
+                    return Err(format!(
+                        "{flag} must be a positive whole number, not {raw:?}"
+                    ));
                 }
             }
         }
-        for &(_, cli_key, _, min, max) in &crate::screen_capture::analysis::FrameAnalysisConfig::SPECS {
+        for &(_, cli_key, _, min, max) in
+            &crate::screen_capture::analysis::FrameAnalysisConfig::SPECS
+        {
             let flag = format!("--{}", cli_key.replace('_', "-"));
             let raw = if value == &flag {
                 Some(
                     a.get(index + 1)
                         .filter(|next| !next.starts_with("--"))
                         .map(String::as_str)
-                        .ok_or_else(|| format!("{flag} requires an integer between {min} and {max}"))?,
+                        .ok_or_else(|| {
+                            format!("{flag} requires an integer between {min} and {max}")
+                        })?,
                 )
             } else {
                 value.strip_prefix(&format!("{flag}="))
             };
             if let Some(raw) = raw {
-                let parsed = raw.trim().parse::<i64>().ok().filter(|&n| n >= min && n <= max);
+                let parsed = raw
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n >= min && n <= max);
                 if parsed.is_none() {
                     return Err(format!(
                         "{flag} must be an integer between {min} and {max}, not {raw:?}"
@@ -130,9 +204,9 @@ fn capture_cli_overrides(a: &[String]) -> R<Vec<String>> {
             continue;
         }
         if idx > 0
-            && FLAGS
-                .iter()
-                .any(|(flag, _)| token.starts_with(flag) && token.as_bytes().get(flag.len()) == Some(&b'='))
+            && FLAGS.iter().any(|(flag, _)| {
+                token.starts_with(flag) && token.as_bytes().get(flag.len()) == Some(&b'=')
+            })
         {
             idx += 1;
             continue;
@@ -161,17 +235,19 @@ pub fn cli(a: &[String]) -> R<String> {
     // calls use embedded controls and validate their actual operation inputs.
     if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
         let operations = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
-        let document: serde_json::Value = serde_json::from_str(operations)
-            .map_err(|e| format!("Operations declaration: {e}"))?;
-        if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
+        let document: serde_json::Value =
+            serde_json::from_str(operations).map_err(|e| format!("Operations declaration: {e}"))?;
+        if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations)
+        {
             return Err("Operations declaration digest mismatch".into());
         }
         crate::capture_studio_widgets::diagnose_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         disc_library::studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        disc_library::hdr_replay_widgets::validate_shipped_declarations()
-            .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
+        disc_library::hdr_replay_widgets::validate_shipped_declarations().map_err(|e| {
+            format!("the shipped tone map and replay clip declarations drifted: {e}")
+        })?;
         crate::codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
         crate::jpeg2000_widgets::validate_shipped_declaration()
@@ -191,9 +267,15 @@ pub fn cli(a: &[String]) -> R<String> {
     a = crate::engine_cli::configure_and_strip_streaming_limits_cli(&a)?;
     a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
     a = capture_cli_overrides(&a)?;
-    if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
-    if a.iter().any(|v| v == "--accel-bench") { return crate::engine_cli::accelerator_bench(&a); }
-    if a.iter().any(|v| v == "--accel-decode") { return crate::engine_cli::accelerator_decode(&a); }
+    if a.iter().any(|v| v == "--accel-probe") {
+        return crate::engine_cli::accelerator_probe(&a);
+    }
+    if a.iter().any(|v| v == "--accel-bench") {
+        return crate::engine_cli::accelerator_bench(&a);
+    }
+    if a.iter().any(|v| v == "--accel-decode") {
+        return crate::engine_cli::accelerator_decode(&a);
+    }
     let guided_dvd = a.get(1).is_some_and(|s| s == "--guided-dvd");
     if guided_dvd {
         a[1] = "--queen-dvd".into();
@@ -204,7 +286,11 @@ pub fn cli(a: &[String]) -> R<String> {
             .map(String::as_str)
             .ok_or("Missing argument".to_string())
     };
-    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| name != "dvd_nav" || a.get(2).is_some_and(|arg| arg.trim_start().starts_with('{'))) {
+    if let Some(name) = crate::engine_cli::operation_name(arg(1)?).filter(|&name| {
+        name != "dvd_nav"
+            || a.get(2)
+                .is_some_and(|arg| arg.trim_start().starts_with('{'))
+    }) {
         let input = crate::engine_cli::operation_arguments(name, &a[2..])?;
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
@@ -214,22 +300,32 @@ pub fn cli(a: &[String]) -> R<String> {
                 .is_ok_and(|value| value["action"] == "start");
         let watch_folder_stream = name == "watch_folder_auto_convert"
             && serde_json::from_str::<serde_json::Value>(&input).is_ok_and(|value| {
-                value["action"] == "watch" && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
+                value["action"] == "watch"
+                    && value.get("duration_ms").and_then(|v| v.as_u64()).is_none()
             });
         if watch_folder_stream {
             let resolved = crate::engine_cli::operation_input(name, &input, false)?;
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
         }
-        if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "space_time_restoration") {
+        if matches!(
+            name,
+            "tiff_sequence_export"
+                | "tga_sequence_export"
+                | "space_time_restoration"
+                | "combing_detection"
+        ) {
             disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);
         // The GNU startup thread on x86 Windows uses extended x87 precision.
         // Run loudness analysis with the same binary64 math environment as
         // the server and parallel track workers, including single-track files.
-        let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
-            && name == "audio_loudness"
+        let result = if cfg!(all(
+            windows,
+            target_env = "gnu",
+            any(target_arch = "x86", target_arch = "x86_64")
+        )) && name == "audio_loudness"
         {
             std::thread::scope(|scope| {
                 std::thread::Builder::new()
@@ -243,7 +339,10 @@ pub fn cli(a: &[String]) -> R<String> {
         };
         if name == "per_app_audio" && result["recording"] == true {
             // A one-shot process must retain the endpoint and writer until interruption.
-            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+            return crate::per_app_audio::wait_for_console(
+                result["label"].as_str().ok_or("Missing track label")?,
+            )
+            .map(|r| r.to_string());
         }
         if name == "desktop_audio_loopback" && result["running"] == true {
             // A one-shot CLI process cannot leave a process-local worker alive after exit:
@@ -1090,13 +1189,19 @@ mod capture_test_validation_tests {
     fn capture_test_duration_defaults_and_honors_positive_seconds() {
         assert_eq!(capture_test_duration(None).unwrap(), 2);
         assert_eq!(capture_test_duration(Some("31")).unwrap(), 31);
-        assert_eq!(capture_test_duration(Some("18446744073709551615")).unwrap(), u64::MAX);
+        assert_eq!(
+            capture_test_duration(Some("18446744073709551615")).unwrap(),
+            u64::MAX
+        );
     }
 
     #[test]
     fn capture_test_duration_rejects_invalid_values() {
         for value in ["0", "-1", "not-a-number", "18446744073709551616"] {
-            assert!(capture_test_duration(Some(value)).is_err(), "accepted {value}");
+            assert!(
+                capture_test_duration(Some(value)).is_err(),
+                "accepted {value}"
+            );
         }
     }
 }
@@ -1121,7 +1226,9 @@ fn watch_drives(a: &[String]) -> R<String> {
     let deadline = bounded.map(|secs| Instant::now() + Duration::from_secs(secs));
     let checkpoint = home().join(CHECKPOINT_FILE);
     let watch = WatchPolicy::default();
-    let tray = TrayPolicy { auto_eject: cfg.eject };
+    let tray = TrayPolicy {
+        auto_eject: cfg.eject,
+    };
     let ingest = IngestPolicy::new(cfg.dest.clone(), cfg.auto, DEFAULT_MAX_ATTEMPTS)?;
     let mut watcher = match DriveWatcher::restore(&checkpoint, watch, tray, ingest.clone()) {
         Ok(watcher) => watcher,
@@ -1150,7 +1257,11 @@ fn watch_drives(a: &[String]) -> R<String> {
             eprintln!("{e}");
         }
         while let Some(id) = watcher.queue().next_id() {
-            let job = watcher.queue().get(id).expect("the queue listed it").clone();
+            let job = watcher
+                .queue()
+                .get(id)
+                .expect("the queue listed it")
+                .clone();
             let drive = Drive {
                 root: job.root.clone(),
                 label: job.label.clone(),
@@ -1236,9 +1347,15 @@ mod hw_decode_cli_tests {
         let (w, h) = (64usize, 48usize);
         let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
         let mut enc = RealH264Encoder::new(w, h, 24, 600);
-        let mut writer =
-            Mp4Writer::create(&mp4_path, w as u32, h as u32, 24, &MediaTags::default(), &[])
-                .unwrap();
+        let mut writer = Mp4Writer::create(
+            &mp4_path,
+            w as u32,
+            h as u32,
+            24,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
         writer.set_video_config(enc.avcc_record());
         for f in 0..3usize {
             let mut y = vec![0u8; w * h];
@@ -1452,9 +1569,19 @@ mod ad_skip_cli_tests {
             vec!["disc-library", "--capture-ad-skip-chroma-min", "256"],
             vec!["disc-library", "--capture-ad-skip-luma-min=-1"],
             vec!["disc-library", "--capture-ad-skip-dark-pct-min=101"],
-            vec!["disc-library", "--capture-ad-skip-audio-gate-dbfs-tenths=10"],
-            vec!["disc-library", "--capture-ad-skip-audio-loud-dbfs-tenths=-2500"],
-            vec!["disc-library", "--capture-ad-skip-motion-min", "not-a-number"],
+            vec![
+                "disc-library",
+                "--capture-ad-skip-audio-gate-dbfs-tenths=10",
+            ],
+            vec![
+                "disc-library",
+                "--capture-ad-skip-audio-loud-dbfs-tenths=-2500",
+            ],
+            vec![
+                "disc-library",
+                "--capture-ad-skip-motion-min",
+                "not-a-number",
+            ],
         ] {
             let vec_s: Vec<String> = bad.into_iter().map(String::from).collect();
             assert!(

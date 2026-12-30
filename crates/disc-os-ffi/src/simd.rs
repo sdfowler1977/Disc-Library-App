@@ -1,6 +1,6 @@
 //! Runtime-dispatched CPU SIMD kernels (Arm64 NEON, x86_64 AVX2/SSE2) with
 //! bit-exact deterministic scalar fallbacks for RGB8 comparison reductions,
-//! byte absdiff, and RGB24->BGRA32 row conversion.
+//! float motion-cost reductions, byte absdiff, and RGB24->BGRA32 row conversion.
 //!
 //! All unsafe SIMD intrinsics are isolated in `disc-os-ffi` with explicit
 //! runtime feature detection and slice-bounds invariants.
@@ -147,7 +147,12 @@ unsafe fn reduce_rgb8_neon(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8
 
     let tail_px = chunks * 16;
     if tail_px < pixels {
-        reduce_rgb8_scalar(&a[tail_px * 3..], &b[tail_px * 3..], base_pixel + tail_px, acc);
+        reduce_rgb8_scalar(
+            &a[tail_px * 3..],
+            &b[tail_px * 3..],
+            base_pixel + tail_px,
+            acc,
+        );
     }
 }
 
@@ -216,7 +221,12 @@ unsafe fn reduce_rgb8_sse2(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8
 
     let tail_px = chunks * 16;
     if tail_px < pixels {
-        reduce_rgb8_scalar(&a[tail_px * 3..], &b[tail_px * 3..], base_pixel + tail_px, acc);
+        reduce_rgb8_scalar(
+            &a[tail_px * 3..],
+            &b[tail_px * 3..],
+            base_pixel + tail_px,
+            acc,
+        );
     }
 }
 
@@ -286,7 +296,12 @@ unsafe fn reduce_rgb8_avx2(a: &[u8], b: &[u8], base_pixel: usize, acc: &mut Rgb8
 
     let tail_px = chunks * 32;
     if tail_px < pixels {
-        reduce_rgb8_scalar(&a[tail_px * 3..], &b[tail_px * 3..], base_pixel + tail_px, acc);
+        reduce_rgb8_scalar(
+            &a[tail_px * 3..],
+            &b[tail_px * 3..],
+            base_pixel + tail_px,
+            acc,
+        );
     }
 }
 
@@ -415,6 +430,113 @@ pub fn absdiff_bytes_row(a: &[u8], b: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Sum corresponding floating point absolute differences in source order.
+///
+/// Runtime-dispatched SIMD computes each group of differences in parallel,
+/// then adds those lanes in the same order as the scalar path. Motion-search
+/// tie breaking therefore stays bit-for-bit deterministic across CPU ISAs.
+pub fn sum_abs_diff_f32(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && n >= 8 {
+            // SAFETY: AVX2 is enabled by the runtime feature check; the kernel
+            // only loads complete 8-value chunks and handles the remaining tail.
+            return unsafe { sum_abs_diff_f32_avx2(a, b) };
+        }
+        if std::arch::is_x86_feature_detected!("sse2") && n >= 4 {
+            // SAFETY: SSE2 is enabled by the runtime feature check; the kernel
+            // only loads complete 4-value chunks and handles the remaining tail.
+            return unsafe { sum_abs_diff_f32_sse2(a, b) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") && n >= 4 {
+            // SAFETY: NEON is enabled by the runtime feature check; the kernel
+            // only loads complete 4-value chunks and handles the remaining tail.
+            return unsafe { sum_abs_diff_f32_neon(a, b) };
+        }
+    }
+    a.iter()
+        .zip(b)
+        .fold(0.0, |sum, (&x, &y)| sum + (x - y).abs())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sum_abs_diff_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut sum = 0.0f32;
+    let mut i = 0;
+    let sign = _mm256_set1_ps(-0.0);
+    let mut lanes = [0.0f32; 8];
+    while i + 8 <= a.len() {
+        let x = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y = _mm256_loadu_ps(b.as_ptr().add(i));
+        let diff = _mm256_andnot_ps(sign, _mm256_sub_ps(x, y));
+        _mm256_storeu_ps(lanes.as_mut_ptr(), diff);
+        for value in lanes {
+            sum += value;
+        }
+        i += 8;
+    }
+    while i < a.len() {
+        sum += (a[i] - b[i]).abs();
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sum_abs_diff_f32_sse2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut sum = 0.0f32;
+    let mut i = 0;
+    let sign = _mm_set1_ps(-0.0);
+    let mut lanes = [0.0f32; 4];
+    while i + 4 <= a.len() {
+        let x = _mm_loadu_ps(a.as_ptr().add(i));
+        let y = _mm_loadu_ps(b.as_ptr().add(i));
+        let diff = _mm_andnot_ps(sign, _mm_sub_ps(x, y));
+        _mm_storeu_ps(lanes.as_mut_ptr(), diff);
+        for value in lanes {
+            sum += value;
+        }
+        i += 4;
+    }
+    while i < a.len() {
+        sum += (a[i] - b[i]).abs();
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sum_abs_diff_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    let mut sum = 0.0f32;
+    let mut i = 0;
+    let mut lanes = [0.0f32; 4];
+    while i + 4 <= a.len() {
+        let x = vld1q_f32(a.as_ptr().add(i));
+        let y = vld1q_f32(b.as_ptr().add(i));
+        vst1q_f32(lanes.as_mut_ptr(), vabsq_f32(vsubq_f32(x, y)));
+        for value in lanes {
+            sum += value;
+        }
+        i += 4;
+    }
+    while i < a.len() {
+        sum += (a[i] - b[i]).abs();
+        i += 1;
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +571,26 @@ mod tests {
                 assert_eq!(diff[i], a[i].abs_diff(b[i]));
             }
         }
+    }
+
+    #[test]
+    fn motion_cost_simd_matches_scalar_bit_exact_for_each_row_length() {
+        for len in 0usize..=257 {
+            let a = (0..len)
+                .map(|i| (((i * 37 + 11) % 2048) as f32) / 31.0)
+                .collect::<Vec<_>>();
+            let b = (0..len)
+                .map(|i| (((i * 53 + 7) % 2048) as f32) / 29.0)
+                .collect::<Vec<_>>();
+            let expected = a
+                .iter()
+                .zip(&b)
+                .fold(0.0, |sum, (&x, &y)| sum + (x - y).abs());
+            assert_eq!(sum_abs_diff_f32(&a, &b), expected, "len={len}");
+        }
+        assert!(matches!(
+            active_simd_isa(),
+            "aarch64-neon" | "x86_64-avx2" | "x86_64-sse2" | "scalar"
+        ));
     }
 }

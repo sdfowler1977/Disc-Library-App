@@ -209,9 +209,7 @@ impl Patch<'_> {
             let b = (y as i32 + dy) as usize * w + (x0 as i32 + dx) as usize;
             let from = &self.from.signal[a..a + x1 - x0];
             let to = &self.to.signal[b..b + x1 - x0];
-            for (&p, &q) in from.iter().zip(to) {
-                sum += (p - q).abs();
-            }
+            sum += disc_os_ffi::simd::sum_abs_diff_f32(from, to);
         }
         sum / ((x1 - x0) * (y1 - y0)) as f32
     }

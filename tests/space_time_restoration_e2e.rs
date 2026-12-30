@@ -42,6 +42,9 @@ impl Work {
         let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .current_dir(&self.0)
             .env("DISC_LIBRARY_DATA", &self.0)
+            .env("DISC_LIBRARY_DISABLE_ACCELERATORS", "1")
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("LIBVA_DRIVERS_PATH", "/nonexistent")
             .args(args)
             .output()
             .unwrap();
@@ -280,6 +283,12 @@ fn served_failure_is_local_and_the_same_server_restores_playable_media() {
     );
     assert_eq!(reply["height"], 72);
     assert_eq!(reply["video_frames"], 16);
+    assert_eq!(reply["execution"]["accelerator_policy_enabled"], false);
+    assert_eq!(reply["execution"]["hardware_accelerated"], false);
+    assert_eq!(reply["execution"]["fallback_used"], false);
+    assert_eq!(reply["execution"]["device_id"], "cpu:0");
+    assert_ne!(reply["execution"]["cpu_vector_isa"], "");
+    assert_eq!(reply["execution"]["host_bytes_submitted"], 0);
     assert_eq!(pictures(&output).len(), 16);
     check_sound(&source, &output);
     let next = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));

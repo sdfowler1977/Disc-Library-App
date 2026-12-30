@@ -9,6 +9,7 @@ use crate::media_pipeline::{
     source::{self, SourceKind},
     types::{MediaTags, MemoryPolicy},
 };
+use crate::screen_capture::studio::recorder::LiveVideoEncoder;
 use disc_library::{
     memory_budget::BudgetLease,
     space_time_restoration::{Codec, Engine, Frame, Options, Timeline},
@@ -228,10 +229,57 @@ fn decoded_audio(
     Ok(())
 }
 
-enum Encoder {
-    H264(Box<RealH264Encoder>),
+const HARDWARE_RETRY_PREFIX: &str = "space-time hardware retry: ";
+
+struct HardwareH264 {
+    encoder: Box<LiveVideoEncoder>,
+    pixel_buffer: Vec<u8>,
+    config_set: bool,
+    submitted_frames: usize,
+    written_frames: usize,
+    host_bytes_submitted: u64,
+    adapter_label: String,
+}
+
+enum H264Backend {
+    Cpu(Box<RealH264Encoder>),
+    Hardware(HardwareH264),
+}
+
+enum EncoderKind {
+    H264(H264Backend),
     Yuv,
     Rgba,
+}
+
+struct Encoder {
+    kind: EncoderKind,
+    fallback_reason: Option<String>,
+}
+
+fn select_hardware_encoder<T>(
+    allowed: bool,
+    full_range: bool,
+    open: impl FnOnce() -> Result<T, String>,
+) -> (Option<T>, Option<String>) {
+    if !allowed {
+        return (None, None);
+    }
+    if full_range {
+        return (
+            None,
+            Some("full-range H.264 requires the deterministic CPU encoder".into()),
+        );
+    }
+    match open() {
+        Ok(encoder) => (Some(encoder), None),
+        Err(reason) => (
+            None,
+            Some(format!(
+                "no compatible native H.264 media encoder: {reason}"
+            )),
+        ),
+    }
 }
 
 impl Encoder {
@@ -241,6 +289,8 @@ impl Encoder {
         header: &PrecisionHeader,
         rate: (u32, u32),
         (width, height): (u32, u32),
+        accelerators_allowed: bool,
+        prior_fallback_reason: Option<String>,
     ) -> Result<Self, String> {
         let avc_size = width >= 16 && height >= 16 && width % 2 == 0 && height % 2 == 0;
         let codec = match options.video_codec {
@@ -295,9 +345,48 @@ impl Encoder {
                 cfg.transfer_characteristics =
                     header.color.transfer_characteristics.try_into().ok();
                 cfg.matrix_coefficients = header.color.matrix_coefficients.try_into().ok();
+                let gop = cfg.keyframe_interval.max(1);
+                let fps = h264::rounded_fps(rate.0, rate.1);
+                let (hardware, fallback_reason) =
+                    select_hardware_encoder(accelerators_allowed, header.color.full_range, || {
+                        LiveVideoEncoder::open_hardware_h264(
+                            width as usize,
+                            height as usize,
+                            fps,
+                            bitrate,
+                            gop,
+                        )
+                    });
+                if hardware.is_some() || fallback_reason.is_some() {
+                    let fallback_reason = fallback_reason.or(prior_fallback_reason);
+                    if let Some(encoder) = hardware {
+                        let adapter_label = encoder.label();
+                        return Ok(Self {
+                            kind: EncoderKind::H264(H264Backend::Hardware(HardwareH264 {
+                                encoder: Box::new(encoder),
+                                pixel_buffer: Vec::new(),
+                                config_set: false,
+                                submitted_frames: 0,
+                                written_frames: 0,
+                                host_bytes_submitted: 0,
+                                adapter_label,
+                            })),
+                            fallback_reason,
+                        });
+                    }
+                    let encoder = Box::new(RealH264Encoder::with_config(cfg));
+                    writer.set_video_config(encoder.avcc_record());
+                    return Ok(Self {
+                        kind: EncoderKind::H264(H264Backend::Cpu(encoder)),
+                        fallback_reason,
+                    });
+                }
                 let encoder = Box::new(RealH264Encoder::with_config(cfg));
                 writer.set_video_config(encoder.avcc_record());
-                Ok(Self::H264(encoder))
+                Ok(Self {
+                    kind: EncoderKind::H264(H264Backend::Cpu(encoder)),
+                    fallback_reason: prior_fallback_reason,
+                })
             }
             Codec::Yuv16 | Codec::Rgba16 => {
                 let rgba = codec == Codec::Rgba16;
@@ -305,7 +394,19 @@ impl Encoder {
                     return Err("Uncompressed picture exceeds the movie sample size field".into());
                 }
                 writer.set_video_codec(if rgba { *b"b64a" } else { *b"Y416" }, [0; 4], Vec::new());
-                Ok(if rgba { Self::Rgba } else { Self::Yuv })
+                let fallback_reason = prior_fallback_reason.or_else(|| {
+                    accelerators_allowed.then(|| {
+                        "selected uncompressed precision and alpha format has no compatible native media encoder".into()
+                    })
+                });
+                Ok(Self {
+                    kind: if rgba {
+                        EncoderKind::Rgba
+                    } else {
+                        EncoderKind::Yuv
+                    },
+                    fallback_reason,
+                })
             }
             Codec::Auto => unreachable!(),
         }
@@ -318,21 +419,130 @@ impl Encoder {
         frame: &Frame,
         color: ColorMetadata,
         ns: u64,
+        fps: u32,
         key: bool,
     ) -> Result<(), String> {
-        match self {
-            Self::H264(enc) => {
+        match &mut self.kind {
+            EncoderKind::H264(H264Backend::Cpu(enc)) => {
                 let (y, u, v) = frame.to_yuv(color)?.to_yuv420p8();
                 let (sample, _) = enc.encode_yuv420p_checked(cpu, &y, &u, &v, ns / 1000, key)?;
                 writer.write_video_sample(&sample.avcc_sample, sample.keyframe)
             }
-            Self::Yuv => {
+            EncoderKind::H264(H264Backend::Hardware(hw)) => {
+                let (y, u, v) = frame.to_yuv(color)?.to_yuv420p8();
+                hw.submitted_frames += 1;
+                let pts_ms = ns.saturating_add(500_000) / 1_000_000;
+                let emitted = hw
+                    .encoder
+                    .encode_i420(cpu, &y, &u, &v, &mut hw.pixel_buffer, fps, pts_ms, key)
+                    .map_err(|error| {
+                        format!("{HARDWARE_RETRY_PREFIX}{}: {error}", hw.adapter_label)
+                    })?;
+                hw.host_bytes_submitted = hw
+                    .host_bytes_submitted
+                    .saturating_add(hw.pixel_buffer.len() as u64);
+                for packet in emitted {
+                    if packet.codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264 {
+                        return Err(format!(
+                            "{HARDWARE_RETRY_PREFIX}{} returned a non-H.264 access unit",
+                            hw.adapter_label
+                        ));
+                    }
+                    if !hw.config_set {
+                        if let Some(config) = packet.config_record {
+                            writer.set_video_config(config);
+                            hw.config_set = true;
+                        }
+                    }
+                    writer
+                        .write_video_sample(&packet.sample, packet.keyframe)
+                        .map_err(|error| {
+                            format!("{HARDWARE_RETRY_PREFIX}{}: {error}", hw.adapter_label)
+                        })?;
+                    hw.written_frames += 1;
+                }
+                Ok(())
+            }
+            EncoderKind::Yuv => {
                 writer.write_video_sample(&footage::pack_yuv16(&frame.to_yuv(color)?)?.1, true)
             }
-            Self::Rgba => {
+            EncoderKind::Rgba => {
                 writer.write_video_sample(&footage::pack_b64a(&frame.to_picture(color)?), true)
             }
         }
+    }
+
+    fn finish(&mut self, writer: &mut Mp4Writer) -> Result<(), String> {
+        let EncoderKind::H264(H264Backend::Hardware(hw)) = &mut self.kind else {
+            return Ok(());
+        };
+        for packet in hw.encoder.flush_frames() {
+            if packet.codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264 {
+                return Err(format!(
+                    "{HARDWARE_RETRY_PREFIX}{} returned a non-H.264 flush packet",
+                    hw.adapter_label
+                ));
+            }
+            if !hw.config_set {
+                if let Some(config) = packet.config_record {
+                    writer.set_video_config(config);
+                    hw.config_set = true;
+                }
+            }
+            writer
+                .write_video_sample(&packet.sample, packet.keyframe)
+                .map_err(|error| {
+                    format!("{HARDWARE_RETRY_PREFIX}{} flush: {error}", hw.adapter_label)
+                })?;
+            hw.written_frames += 1;
+        }
+        if !hw.config_set || hw.written_frames != hw.submitted_frames {
+            return Err(format!(
+                "{HARDWARE_RETRY_PREFIX}{} emitted {} of {} pictures with configuration={}",
+                hw.adapter_label, hw.written_frames, hw.submitted_frames, hw.config_set
+            ));
+        }
+        Ok(())
+    }
+
+    fn hardware(&self) -> Option<&HardwareH264> {
+        match &self.kind {
+            EncoderKind::H264(H264Backend::Hardware(hw)) => Some(hw),
+            _ => None,
+        }
+    }
+
+    fn device_id(&self) -> String {
+        self.hardware().map_or_else(
+            || "cpu:0".into(),
+            |hw| hw.encoder.execution_device_id().to_owned(),
+        )
+    }
+
+    fn engine_name(&self) -> String {
+        self.hardware().map_or_else(
+            || match &self.kind {
+                EncoderKind::H264(_) => "owned-h264-cpu".into(),
+                EncoderKind::Yuv => "owned-yuv16-cpu".into(),
+                EncoderKind::Rgba => "owned-rgba16-cpu".into(),
+            },
+            |hw| hw.adapter_label.clone(),
+        )
+    }
+
+    fn precision_bits(&self) -> u8 {
+        match &self.kind {
+            EncoderKind::H264(_) => 8,
+            EncoderKind::Yuv | EncoderKind::Rgba => 16,
+        }
+    }
+
+    fn host_bytes_submitted(&self) -> u64 {
+        self.hardware().map_or(0, |hw| hw.host_bytes_submitted)
+    }
+
+    fn adapter_frames(&self) -> usize {
+        self.hardware().map_or(0, |hw| hw.written_frames)
     }
 }
 
@@ -353,6 +563,29 @@ pub(crate) fn operation_with_stop(
     stop: &(dyn Fn() -> bool + Sync),
     progress: Option<&Progress>,
 ) -> Result<Value, String> {
+    let accelerators_allowed = crate::timecode_slate::accelerators_enabled_by_policy();
+    match operation_attempt(input, stop, progress, accelerators_allowed, None) {
+        Err(error) if accelerators_allowed => {
+            let Some(reason) = error.strip_prefix(HARDWARE_RETRY_PREFIX) else {
+                return Err(error);
+            };
+            if let Some(progress) = progress {
+                progress.completed.store(0, Ordering::Relaxed);
+                progress.total.store(0, Ordering::Relaxed);
+            }
+            operation_attempt(input, stop, progress, false, Some(reason.to_owned()))
+        }
+        result => result,
+    }
+}
+
+fn operation_attempt(
+    input: &Value,
+    stop: &(dyn Fn() -> bool + Sync),
+    progress: Option<&Progress>,
+    accelerators_allowed: bool,
+    prior_fallback_reason: Option<String>,
+) -> Result<Value, String> {
     // Structured agent requests can carry a thread-local token. Capture it
     // before dispatch so the workers also observe the caller's cancellation.
     let token = crate::net::operation_token();
@@ -363,6 +596,7 @@ pub(crate) fn operation_with_stop(
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
             || disc_os_ffi::fs::shutdown_requested()
     };
+    let started = std::time::Instant::now();
     check(&cancelled)?;
     let fields = input.as_object().ok_or("Expected restoration fields")?;
     let options = Options::parse(fields)?;
@@ -386,7 +620,7 @@ pub(crate) fn operation_with_stop(
     if !matches!(extension.as_str(), "mp4" | "mov") {
         return Err("Choose an MP4 or MOV output".into());
     }
-    let mut cpu = active_topology(false);
+    let mut cpu = active_topology(accelerators_allowed);
     if options.workers > 0 {
         cpu.default_workers = options.workers;
     }
@@ -464,7 +698,15 @@ pub(crate) fn operation_with_stop(
     if extension == "mov" {
         writer.set_brand(Mp4Brand::QuickTime);
     }
-    let mut encoder = Encoder::new(&mut writer, &options, &header, clock.rate, dims)?;
+    let mut encoder = Encoder::new(
+        &mut writer,
+        &options,
+        &header,
+        clock.rate,
+        dims,
+        accelerators_allowed,
+        prior_fallback_reason,
+    )?;
     let color = header.color;
     writer.set_color_info(
         color.primaries,
@@ -545,7 +787,15 @@ pub(crate) fn operation_with_stop(
             };
             check(&cancelled)?;
             durations.push(clock.duration(i)?);
-            encoder.write(&mut writer, &cpu, &frame, color, clock.start(i), key)?;
+            encoder.write(
+                &mut writer,
+                &cpu,
+                &frame,
+                color,
+                clock.start(i),
+                h264::rounded_fps(clock.rate.0, clock.rate.1),
+                key,
+            )?;
             key = false;
             previous_time = Some(phase);
             if cut || phase == 1. || pair.is_none() {
@@ -560,6 +810,7 @@ pub(crate) fn operation_with_stop(
         last = second.map(|frame| (left + 1, frame));
     }
     check(&cancelled)?;
+    encoder.finish(&mut writer)?;
     writer.set_video_durations(&durations)?;
     writer.finish()?;
     check(&cancelled)?;
@@ -587,6 +838,36 @@ pub(crate) fn operation_with_stop(
     let bytes = completed.metadata().map_err(|e| e.to_string())?.len();
     drop(completed);
     let m = &engine.measurements;
+    let hardware = encoder.hardware().is_some();
+    let simd_isa = disc_os_ffi::simd::active_simd_isa();
+    let execution_engine = if hardware {
+        "cpu-multicore+hardware-media"
+    } else if m.workers_used > 1 {
+        "cpu-multicore"
+    } else {
+        "cpu-single"
+    };
+    let execution = json!({
+        "engine":execution_engine,
+        "device_id":encoder.device_id(),
+        "encoder_engine":encoder.engine_name(),
+        "hardware_accelerated":hardware,
+        "accelerator_policy_enabled":accelerators_allowed,
+        "fallback_used":accelerators_allowed && !hardware && encoder.fallback_reason.is_some(),
+        "fallback_reason":encoder.fallback_reason.clone(),
+        "motion_engine":"cpu-multicore",
+        "cpu_vector_isa":simd_isa,
+        "motion_numeric_format":"f32",
+        "precision_bits":encoder.precision_bits(),
+        "workers":m.workers_used,
+        "scheduled_workers":engine.workers(),
+        "encoded_frames":encoder.adapter_frames(),
+        "native_adapter_calls":encoder.hardware().map_or(0, |hw| hw.submitted_frames),
+        "host_bytes_submitted":encoder.host_bytes_submitted(),
+        "residency":if hardware { "host staging buffer; OS adapter owns device residency" } else { "system memory" },
+        "elapsed_us":started.elapsed().as_micros() as u64,
+        "resource_mode":format!("{:?}",cpu.memory.policy).to_ascii_lowercase()
+    });
     let report = json!({
         "operation":"space_time_restoration","source":source,"output":output,
         "source_width":header.width,"source_height":header.height,"source_frames":header.frame_count,
@@ -596,8 +877,7 @@ pub(crate) fn operation_with_stop(
         "chapters":chapters.len(),"bytes":bytes,"scene_cuts":m.scene_cuts,
         "occluded_samples":m.occluded_samples,"motion_pairs":m.motion_pairs,
         "settings":fields, "workers":m.workers_used,"requested_workers":options.workers,
-        "execution":{"engine":"cpu","workers":m.workers_used,"scheduled_workers":engine.workers(),
-            "resource_mode":format!("{:?}",cpu.memory.policy).to_ascii_lowercase()}
+        "execution":execution
     });
     crate::container_recording::validate_safe_new_output_path(output)?;
     check(&cancelled)?;
@@ -611,6 +891,44 @@ pub(crate) fn operation_with_stop(
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn accelerator_policy_attempts_native_dispatch_and_keeps_cpu_fallback_local() {
+        let mut opened = false;
+        let (encoder, reason) = select_hardware_encoder(true, false, || {
+            opened = true;
+            Err::<(), _>("no compatible device".into())
+        });
+        assert!(opened, "enabled policy must attempt native media dispatch");
+        assert!(encoder.is_none());
+        assert_eq!(
+            reason.as_deref(),
+            Some("no compatible native H.264 media encoder: no compatible device")
+        );
+
+        let mut disabled_probe = false;
+        let (encoder, reason) = select_hardware_encoder(false, false, || {
+            disabled_probe = true;
+            Err::<(), _>("must not probe".into())
+        });
+        assert!(!disabled_probe, "explicit CPU mode must not open a device");
+        assert!(encoder.is_none());
+        assert!(reason.is_none());
+
+        let mut full_range_probe = false;
+        let (encoder, reason) = select_hardware_encoder(true, true, || {
+            full_range_probe = true;
+            Err::<(), _>("must not probe".into())
+        });
+        assert!(
+            !full_range_probe,
+            "unsupported full-range data stays on CPU"
+        );
+        assert!(encoder.is_none());
+        assert!(reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("full-range")));
+    }
 
     #[test]
     fn space_time_restoration_cancellation_token_is_scoped_to_one_dispatch() {
