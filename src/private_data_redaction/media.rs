@@ -108,6 +108,9 @@ fn write_audio(
                 return Err("Audio sample rate and media clock disagree".into());
             }
             let id = writer.add_audio(spec);
+            if track.codec == "mp4a" {
+                writer.set_aac_config(id, track.aac_config())?;
+            }
             writer.set_audio_default(id, track.enabled);
             writer.set_audio_lead_ms(id, track.start_delay_ms);
             writer.set_audio_media_start(id, track.media_start)?;
@@ -196,6 +199,9 @@ fn video_clock(writer: &mut Mp4Writer, h: &PrecisionHeader, tracks: &[Mp4Track])
                     .ok_or("Invalid picture duration")
             })
             .collect::<Result<Vec<_>, _>>()?;
+        if durations.len() != h.frame_count || durations.is_empty() {
+            return Err("Picture timing table disagrees with the decoded frames".into());
+        }
         writer.set_picture_rate(track.timescale, durations[0])?;
         if track.start_delay_ms != 0 {
             let (scale, _) =
@@ -282,7 +288,12 @@ fn planar(
     original
 }
 
-pub(super) fn process(request: &Value, policy: &Policy, cancel: Option<&AtomicBool>) -> R<Value> {
+pub(super) fn process(
+    request: &Value,
+    policy: &Policy,
+    cancel: Option<&AtomicBool>,
+    mut view: Option<super::Preview<'_>>,
+) -> R<Value> {
     let source = path(request, "source")?;
     let output = path(request, "output")?;
     let preview = request["action"] == "preview";
@@ -324,6 +335,7 @@ pub(super) fn process(request: &Value, policy: &Policy, cancel: Option<&AtomicBo
         .checked_mul(48usize.saturating_add(retained.saturating_mul(10)))
         .ok_or("Movie size overflow")?;
     let _frames = reserve(bytes)?;
+    // Forward-only decoding needs just the reader's current/next picture pair.
     let mut reader = PrecisionVideoReader::open(source, 2)?;
     let mut h = reader.header().clone();
     if h.frame_count == 0 || h.fps.0 == 0 || h.fps.1 == 0 || h.width == 0 || h.height == 0 {
@@ -464,8 +476,8 @@ pub(super) fn process(request: &Value, policy: &Policy, cancel: Option<&AtomicBo
         if !areas.is_empty() {
             changed += 1;
         }
-        for &(area, kind) in &areas {
-            mask::paint(policy, &mut picture, area)?;
+        mask::paint_all(policy, &mut picture, &areas)?;
+        for &(_, kind) in &areas {
             counts[kind as usize] += 1;
         }
         if let Some((writer, encoder)) = &mut movie {
@@ -504,6 +516,9 @@ pub(super) fn process(request: &Value, policy: &Policy, cancel: Option<&AtomicBo
                 .flat_map(|(i, c)| [c.r, c.g, c.b, picture.alpha().map_or(65535, |a| a[i])])
                 .collect();
             let png = crate::snapshot_png::encode_rgba16(h.width, h.height, &rgba);
+            if let Some(render) = view.take() {
+                render(h.width, h.height, &rgba)?;
+            }
             let mut file = destination.take().unwrap();
             file.write_all(&png)
                 .and_then(|_| file.sync_all())

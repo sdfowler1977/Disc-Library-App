@@ -10424,7 +10424,7 @@ fn operation_result_lines(
         if kind == crate::private_data_redaction::NAME {
             let mut lines = Vec::new();
             if let Some(windows) = resp["windows"].as_array() {
-                lines.push(format!("{} visible windows   ·   Enter IDs in Live setup", windows.len()));
+                lines.push(format!("{} visible windows   ·   Select windows here, then save in Live setup", windows.len()));
                 for window in windows {
                     lines.push(format!("{}   ·   Display {}   ·   {} × {} at {}, {}   {}",
                         window["id"], window["monitor"], window["width"], window["height"],
@@ -10437,7 +10437,7 @@ fn operation_result_lines(
                     resp["emails"], resp["phones"], resp["cards"], resp["regions"]));
                 lines.push(output.to_owned());
             } else {
-                lines.push(format!("Live {}   ·   {}   ·   {} protected windows or sources   ·   {} regions",
+                lines.push(format!("Live {}   ·   {}   ·   Protected windows or sources {}   ·   Regions {}",
                     if resp["enabled"] == true { "on" } else { "off" },
                     resp["style"].as_str().unwrap_or(""), resp["protected_windows"], resp["regions"]));
                 let state = |key: &str| if resp[key] == true { "on" } else { "off" };
@@ -12023,6 +12023,16 @@ impl Default for OperationPanel {
     }
 }
 impl OperationPanel {
+    fn redaction_submit_label(&self) -> &'static str {
+        match self.action {
+            "status" => "Check status",
+            "configure" => "Save setup",
+            "windows" => "List windows",
+            "preview" => "Preview frame",
+            _ => "Export movie",
+        }
+    }
+
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
         if self.kind == crate::private_data_redaction::NAME {
@@ -14781,6 +14791,18 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if let Some(raw) = key.strip_prefix("op:protected-window:") {
+            if self.operation.kind != crate::private_data_redaction::NAME || self.operation.action != "windows"
+                || self.operation.running { return Ok(()); }
+            let id = raw.parse::<u64>().map_err(|_| "Invalid window ID")?;
+            let mut selected = self.operation.field("protected_windows").split(',')
+                .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+            let len = selected.len();
+            selected.retain(|s| crate::private_data_redaction::window_id(s) != Some(id));
+            if selected.len() == len { selected.push(id.to_string()); }
+            self.operation.fields.insert("protected_windows".into(), selected.join(", "));
+            return Ok(());
+        }
         if key == "op:cancel-redaction" {
             if let Some(stop) = &self.operation.redaction_stop {
                 stop.store(true, std::sync::atomic::Ordering::Release);
@@ -16906,8 +16928,28 @@ impl App {
             if name == crate::private_data_redaction::NAME && matches!(self.operation.action, "apply" | "preview") {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.redaction_stop = Some(stop.clone());
+                let (frame_tx, frame_rx) = mpsc::channel();
+                self.operation.picture_result = Some(frame_rx);
                 thread::spawn(move || {
-                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &stop));
+                    let mut frame = None;
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::private_data_redaction::operation_with_preview(&input, Some(&stop),
+                                Some(&mut |width, height, rgba| {
+                                    let lease = crate::memory_budget::reserve_host_memory(rgba.len() as u64, 0)?;
+                                    frame = Some(OperationFrame {
+                                        width, height, channels: 4,
+                                        pixels: rgba.iter().map(|v| (v >> 8) as u8).collect(),
+                                        _memory_lease: Some(lease),
+                                    });
+                                    Ok(())
+                                }))
+                        });
+                    if result.is_ok() {
+                        if let Some(picture) = frame { let _ = frame_tx.send(picture); }
+                    }
+                    let _ = tx.send(result);
                 });
             } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
@@ -18115,7 +18157,10 @@ impl App {
                         }
                     }
                 }
-                c.txt(x + 24, 107, width - 200, "DVD menu", 22, true, WHITE);
+                let title = if self.operation.kind == crate::private_data_redaction::NAME {
+                    "Redacted preview"
+                } else { "DVD menu" };
+                c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
                 return;
             }
@@ -18534,7 +18579,6 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
-                ("live_private_data_redaction", "status") => "Status",
                 ("live_private_data_redaction", "windows") => "Windows",
                 ("live_private_data_redaction", "configure") => "Live setup",
                 ("live_private_data_redaction", "preview") => "Preview",
@@ -18818,7 +18862,9 @@ impl App {
                 } else {
                     format!("Edit list   ·   {rows} rows")
                 };
-                let label = if self.operation.kind == "time_remap" {
+                let label = if self.operation.kind == crate::private_data_redaction::NAME && key == "regions" {
+                    "Protected regions".into()
+                } else if self.operation.kind == "time_remap" {
                     match key {
                         "speed_points" => "Speed points",
                         "segments" => "Timeline segments",
@@ -19039,6 +19085,7 @@ impl App {
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
+                        ("live_private_data_redaction", "style") => "Mask style".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
                     }
@@ -19559,7 +19606,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "live_private_data_redaction");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19627,6 +19674,8 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == crate::private_data_redaction::NAME {
+                self.operation.redaction_submit_label()
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19715,7 +19764,9 @@ impl App {
                 0,
             );
         } else if self.operation.picture_frame.is_some() {
-            let label = if self.operation.kind == "preview_viewport" { "View preview" } else { "View menu" };
+            let label = if matches!(self.operation.kind, "preview_viewport" | "live_private_data_redaction") {
+                "View preview"
+            } else { "View menu" };
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", label, 0);
         } else if self.operation.menu_frame.is_some() {
             let view_label = if self.operation.kind == "dvd_remote" {
@@ -20193,7 +20244,10 @@ impl App {
                     &self.operation.result,
                 );
                 if let Some((lines, label)) = rendered {
-                    let per_page = ((h - 68 - lines_y) / 20).max(1) as usize;
+                    let picking = self.operation.kind == crate::private_data_redaction::NAME
+                        && self.operation.action == "windows";
+                    let line_height = if picking { 36 } else { 20 };
+                    let per_page = ((h - 68 - lines_y) / line_height).max(1) as usize;
                     let page = self
                         .operation
                         .job_page
@@ -20226,6 +20280,17 @@ impl App {
                         .take(per_page)
                         .enumerate()
                     {
+                        let line_y = lines_y + row as i32 * line_height;
+                        if picking {
+                            let id = (page * per_page + row).checked_sub(1)
+                                .and_then(|index| self.operation.last_response.as_ref()?.get("windows")?.get(index)?["id"].as_u64());
+                            if let Some(id) = id {
+                                let selected = self.operation.field("protected_windows").split(',')
+                                    .any(|s| crate::private_data_redaction::window_id(s.trim()) == Some(id));
+                                self.btn(c, x + width - 148, line_y, 120, 32, &format!("op:protected-window:{id}"),
+                                    if selected { "Selected" } else { "Select" }, if selected { 2 } else { 0 });
+                            }
+                        }
                         let color = if line.starts_with("Below target")
                             || line.starts_with("Condition: unavailable")
                             || line.starts_with("Condition: unmeasured")
@@ -20289,8 +20354,8 @@ impl App {
                         };
                         c.txt(
                             x + 24,
-                            lines_y + row as i32 * 20,
-                            width - 48,
+                            line_y,
+                            width - if picking { 186 } else { 48 },
                             line,
                             13,
                             false,
@@ -36937,6 +37002,128 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn private_data_redaction_gui_setup_export_and_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("redaction-panel");
+        let source = data.path.join("clip.m2v");
+        fs::write(&source, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 48, frame_count: 4, aspect: VideoAspect::Ratio4x3,
+            telecined: false, letterboxed: false, luma_level: 176,
+        })).unwrap();
+        let output = data.path.join("protected.mp4");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let name = crate::private_data_redaction::NAME;
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == name).unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        let open = format!("op:kind:{name}");
+        assert!(app.hits.iter().any(|h| h.action == open));
+        app.action(&open).unwrap();
+        app.draw(&mut canvas);
+        let button = app.hits.iter().find(|h| h.action == "op:execute").unwrap();
+        let label = app.operation.redaction_submit_label();
+        assert!(disc_library::ui_font::measure_width(label, 14, true) <= button.w - 8);
+        for key in ["op:action:configure", "op:action:windows", "op:action:preview",
+                    "op:action:apply", "op:toggle:enabled", "op:toggle:phones",
+                    "op:toggle:cards", "op:toggle:emails", "op:field:protected_windows"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.action("op:toggle:enabled").unwrap();
+        app.action("op:toggle:phones").unwrap();
+        app.action("op:field:protected_windows").unwrap();
+        app.input("window:12,slides");
+        app.action("op:action:windows").unwrap();
+        app.action("op:protected-window:12").unwrap();
+        assert_eq!(app.operation.field("protected_windows"), "slides");
+        app.action("op:protected-window:12").unwrap();
+        app.action("op:action:configure").unwrap();
+        app.action("op:list:regions").unwrap();
+        for (key, value) in [("x","8"), ("y","8"), ("width","16"), ("height","16")] {
+            app.action(&format!("op:cell:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:choice:style:pixelate").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["padding", "min_height", "contrast", "tolerance", "workers"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")));
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["enabled"], true);
+        assert_eq!(response["protected_windows"], 2);
+        assert_eq!(response["regions"], 1);
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["style"], "pixelate");
+        assert_eq!(response["phones"], false);
+        assert_eq!(response["cards"], true);
+        app.draw(&mut canvas);
+        if let Some(path) = std::env::var_os("DISC_LIBRARY_REDACTION_SNAPSHOT") {
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:action:preview").unwrap();
+        app.action("op:choice:style:solid").unwrap();
+        let preview = data.path.join("protected.png");
+        for (key, path) in [("source", &source), ("output", &preview)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_open, "{}", app.operation.result);
+        let picture = app.operation.picture_frame.as_ref().unwrap();
+        assert_eq!((picture.width, picture.height), (64, 48));
+        let mut reader = crate::footage::PrecisionVideoReader::open(&source, 2).unwrap();
+        let original = match reader.load_frame(0).unwrap() {
+            crate::footage::PrecisionFrame::Rgb16(p) => p,
+            crate::footage::PrecisionFrame::Yuv(p) => p.to_picture16(),
+        };
+        // The 16x16 selection has three pixels of padding on each edge.
+        for (i, pixel) in picture.pixels.chunks_exact(4).enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let c = original.pixels()[i];
+            let expected = if (5..27).contains(&x) && (5..27).contains(&y) {
+                [0, 0, 0, 255]
+            } else {
+                [(c.r >> 8) as u8, (c.g >> 8) as u8, (c.b >> 8) as u8, 255]
+            };
+            assert_eq!(pixel, expected, "preview pixel ({x}, {y})");
+        }
+        app.action("op:menu-close").unwrap();
+        app.action("op:action:apply").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        let payload = app.operation.payload().unwrap();
+        assert!(!payload.contains("protected_windows"), "{payload}");
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-redaction").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancel"), "{}", app.operation.result);
+        assert!(!output.exists());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["frames_redacted"], 4);
+        assert_eq!(response["style"], "solid");
+        let before = fs::read(&output).unwrap();
+        app.operation.source = data.path.join("missing.mp4").to_string_lossy().into_owned();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), before);
+        assert!(!app.operation.effective_bool("overwrite"));
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["enabled"], true);
     }
 
     #[test]

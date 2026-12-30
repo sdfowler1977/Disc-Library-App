@@ -1407,7 +1407,7 @@ mod tests {
     #[test]
     fn private_data_redaction_precedes_preview_record_and_stream() {
         let _guard = crate::overrides::test_env_lock();
-        let _dir = crate::overrides::TestDataDir::new("redaction-studio");
+        let dir = crate::overrides::TestDataDir::new("redaction-studio");
         let mut session = StudioSession::new(&EngineSettings::default(), studio_scene()).unwrap();
         let original = [17, 88, 205, 255];
         session.registry_mut().register("backdrop", Box::new(backdrop_source(original, 64, 64)));
@@ -1417,8 +1417,12 @@ mod tests {
         session.add_sink_raw(Box::new(stream));
         assert_eq!(session.step(0, None).unwrap().canvas.pixel(10, 10), original);
         let name = crate::private_data_redaction::NAME;
-        crate::engine_cli::operation(name, r##"{"action":"configure","enabled":true,
-            "protected_windows":["backdrop"],"color":"#123456","workers":2}"##).unwrap();
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        let mut settings = SettingsRegistry::new();
+        settings.set_user(name, SettingValue::Text(r##"{"enabled":true,
+            "protected_windows":["backdrop"],"color":"#123456","workers":2}"##.into())).unwrap();
+        let path = dir.path.join("studio.json");
+        settings.save_file(&path).unwrap();
         let step = session.step(33, None).unwrap();
         assert_eq!(step.canvas.pixel(10, 10), [0x56, 0x34, 0x12, 255]);
         for sink in [recorded, streamed] {
@@ -1427,7 +1431,8 @@ mod tests {
             assert_eq!(key.bytes, step.canvas.bgra);
             assert_eq!(key.pts_ms, 33);
         }
-        crate::engine_cli::operation(name, r#"{"action":"configure","enabled":false}"#).unwrap();
+        settings.set_user(name, SettingValue::Text(r#"{"enabled":false}"#.into())).unwrap();
+        settings.save_file(&path).unwrap();
         assert_eq!(session.step(66, None).unwrap().canvas.pixel(10, 10), original);
         session.finish().unwrap();
     }

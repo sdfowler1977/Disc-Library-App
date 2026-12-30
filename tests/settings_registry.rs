@@ -3458,3 +3458,28 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn private_data_redaction_settings_round_trip_with_categories_and_uncapped_workers() {
+    let key = "live_private_data_redaction";
+    let mut registry = SettingsRegistry::new();
+    let mut config: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(config["enabled"], false);
+    assert_eq!(config["workers"], 0);
+    assert_eq!(config["style"], "solid");
+    for field in ["emails", "phones", "cards"] {
+        assert_eq!(config[field], true);
+    }
+    config["workers"] = json!(memory_budget::host_cpu_cores() + 7);
+    config["protected_windows"] = json!(["slides", "window:12"]);
+    config["enabled"] = json!(true);
+    config["phones"] = json!(false);
+    config["regions"] = json!([{"x":20,"y":16,"width":60,"height":30}]);
+    for mode in [Mode::Standard, Mode::Professional] {
+        registry.set_mode(mode);
+        registry.set_user(key, SettingValue::Text(config.to_string())).unwrap();
+        let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+        let actual: Value = serde_json::from_str(&restored.get_text(key).unwrap()).unwrap();
+        assert_eq!(actual, config);
+    }
+}

@@ -4535,6 +4535,34 @@ mod tests {
     }
 
     #[test]
+    fn private_data_redaction_masks_file_stream_before_scaling_and_on_loop() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("redaction-stream");
+        let path = dir.path.join("stream.mp4");
+        let clip = crate::footage::Clip {
+            width: 64, height: 48, fps: (25, 1),
+            frames: vec![vec![220; 64 * 48 * 3]; 3], audio: vec![],
+        };
+        crate::footage::write(&path, &clip, 400).unwrap();
+        let media = StreamingMediaSource::open(&path.to_string_lossy(), false).unwrap();
+        let baseline = media.frame_i420(0, 32, 24).unwrap();
+        assert!(baseline.as_slice()[8 * 32 + 8] > 180);
+        crate::engine_cli::operation(crate::private_data_redaction::NAME,
+            r#"{"action":"configure","enabled":true,"emails":false,"cards":false,"phones":false,
+                "regions":[{"x":8,"y":8,"width":24,"height":24,"end_ms":40}],"workers":2}"#).unwrap();
+        for sequence in 0..6 {
+            let frame = media.frame_i420(sequence, 32, 24).unwrap();
+            let y = frame.as_slice();
+            assert!(y[20 * 32 + 24] > 180);
+            if sequence % 3 == 0 {
+                assert!(y[8 * 32 + 8] < 30);
+            } else {
+                assert!(y[8 * 32 + 8] > 180);
+            }
+        }
+    }
+
+    #[test]
     fn streaming_mp4_media_source_bounds_live_memory_and_honors_budget_policy() {
         use disc_library::memory_budget::{
             apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,

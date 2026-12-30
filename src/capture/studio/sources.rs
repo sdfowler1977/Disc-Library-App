@@ -3644,6 +3644,7 @@ pub struct GameCaptureSource {
     mock_backend: Option<Box<dyn FrameSource>>,
     bgra_buf: Vec<u8>,
     last_frame: Option<Frame>,
+    frame_policy: Option<Arc<crate::private_data_redaction::Policy>>,
     last_emit: Option<Instant>,
     budget: StudioBudgetGuard,
 }
@@ -3677,6 +3678,7 @@ impl GameCaptureSource {
             mock_backend: None,
             bgra_buf: Vec::new(),
             last_frame: None,
+            frame_policy: None,
             last_emit: None,
             budget,
         }
@@ -3775,6 +3777,24 @@ impl GameCaptureSource {
     }
 
     fn post_process_frame(&mut self, w: u32, h: u32, mut bgra: Vec<u8>, pts_ms: u64) -> R<Frame> {
+        if let Some(policy) = self.frame_policy.as_ref().filter(|p| p.enabled) {
+            let mut original = Frame::from_bgra(w, h, pts_ms, bgra)?;
+            match &self.current_target {
+                Some(ResolvedGameTarget::Window(window)) => {
+                    policy.layer(&mut original, &window.id.to_string())?;
+                }
+                None => {
+                    if let GameCaptureMode::SpecificWindow(id) = &self.mode {
+                        policy.layer(&mut original, id)?;
+                    }
+                }
+                Some(ResolvedGameTarget::Display { .. }) => {}
+            }
+            if self.options.force_scaling.is_some() {
+                policy.source_text(&mut original)?;
+            }
+            bgra = original.bgra;
+        }
         if !self.options.allow_transparency {
             for px in bgra.chunks_exact_mut(4) {
                 px[3] = 255;
@@ -3801,6 +3821,12 @@ impl GameCaptureSource {
 
 impl FrameSource for GameCaptureSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        let policy = crate::private_data_redaction::live()?;
+        if self.frame_policy.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &policy)) {
+            self.last_frame = None;
+            self.last_emit = None;
+            self.frame_policy = Some(policy.clone());
+        }
         if let Some(limit_fps) = self.options.limit_framerate {
             if limit_fps > 0 {
                 let min_gap = Duration::from_millis((1000 / u64::from(limit_fps)).max(1));
@@ -3827,6 +3853,7 @@ impl FrameSource for GameCaptureSource {
 
         #[cfg(windows)]
         if let Some(ref mut gpu) = self.direct_gpu {
+            let positions = policy.observe();
             let (ew, eh) = gpu.dimensions();
             if ew >= 2 && eh >= 2 {
                 self.budget.resize(u64::from(ew) * u64::from(eh) * 4)?;
@@ -3836,8 +3863,12 @@ impl FrameSource for GameCaptureSource {
                     let bytes = u64::from(w) * u64::from(h) * 4;
                     self.budget.resize(bytes)?;
                     let pts_ms = self.clock.load(Ordering::Relaxed);
-                    let pixels = self.bgra_buf[..bytes as usize].to_vec();
-                    return self.post_process_frame(w, h, pixels, pts_ms).map(Some);
+                    let mut frame = Frame::from_bgra(w, h, pts_ms, self.bgra_buf[..bytes as usize].to_vec())?;
+                    let target = self.current_target.as_ref().ok_or("No capture target")?;
+                    if let ResolvedGameTarget::Display { rect, .. } = target {
+                        policy.desktop(&mut frame, *rect, None, &positions, &policy.observe())?;
+                    }
+                    return self.post_process_frame(w, h, frame.bgra, pts_ms).map(Some);
                 }
                 Ok(None) => return Ok(self.last_frame.clone()),
                 Err(_) => {

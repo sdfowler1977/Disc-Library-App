@@ -1,5 +1,9 @@
 use super::*;
+use crate::screen_capture::frame::Frame;
 use crate::screen_capture::studio::sources::glyph_5x7;
+use disc_library::memory_budget;
+use disc_os_ffi::capture_devices::{CaptureRect, WindowInfo};
+use std::sync::{Arc, Mutex};
 
 fn configured(params: Value) -> Policy {
     let mut value = defaults();
@@ -175,6 +179,45 @@ fn desktop_projection_handles_negative_origins_motion_and_direct_capture() {
 }
 
 #[test]
+fn stale_frames_are_unavailable_after_protection_changes() {
+    use crate::screen_capture::studio::{
+        recorder::LiveCaptureControl,
+        sources::{DelayedFrameSource, FrameSource, MockFrameSource},
+    };
+    use disc_library::render_delay_filter::RenderDelaySpec;
+    let _lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("redaction-delay");
+    let old = Frame::solid([122, 122, 122, 255], 32, 24, 0);
+    let mut latest = LiveCaptureControl::default();
+    latest.latest_program_frame = Some(Arc::new(old.clone()));
+    assert!(latest.protected_program().is_some());
+    let mut source = DelayedFrameSource::new(Box::new(MockFrameSource::new("desktop", vec![old])));
+    use crate::screen_capture::studio::sources::{GameCaptureMode, GameCaptureSource};
+    let frames = vec![Frame::solid([100, 100, 100, 255], 32, 24, 0); 2];
+    let mut target = GameCaptureSource::with_mock_backend(
+        GameCaptureMode::SpecificWindow("123".into()),
+        Box::new(MockFrameSource::new("target", frames)),
+    );
+    assert_eq!(
+        target.read_frame().unwrap().unwrap().pixel(8, 8),
+        [100, 100, 100, 255]
+    );
+    source.set_render_delay(&RenderDelaySpec::milliseconds(100));
+    assert!(source.read_frame_at(50).unwrap().is_none());
+    crate::engine_cli::operation(
+        NAME,
+        r#"{"action":"configure","enabled":true,"protected_windows":[123]}"#,
+    )
+    .unwrap();
+    assert!(latest.protected_program().is_none());
+    assert!(source.read_frame_at(100).unwrap().is_none());
+    assert_eq!(
+        target.read_frame().unwrap().unwrap().pixel(8, 8),
+        [0, 0, 0, 255]
+    );
+}
+
+#[test]
 fn explicit_workers_and_invalid_settings() {
     let automatic = Policy::parse(&defaults()).unwrap();
     assert_eq!(automatic.workers, memory_budget::host_cpu_cores());
@@ -204,4 +247,149 @@ fn explicit_workers_and_invalid_settings() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn antialiased_proportional_text_and_labels() {
+    let p = configured(json!({}));
+    for (s, kind) in [
+        ("user@example.org", Kind::Email),
+        ("202-555-0147", Kind::Phone),
+        ("4111 1111 1111 1111", Kind::Card),
+    ] {
+        for height in [13, 18, 23] {
+            let mut pixels = vec![0x00e0e0e0; 400 * 48];
+            disc_library::ui_font::draw_text(
+                &mut pixels,
+                400,
+                48,
+                10,
+                6,
+                380,
+                height,
+                s,
+                height,
+                false,
+                0x00222222,
+                0,
+            );
+            let mut picture = Frame::new(400, 48, 0);
+            for (pixel, &rgb) in picture.bgra.chunks_exact_mut(4).zip(&pixels) {
+                pixel.copy_from_slice(&(rgb | 0xff000000).to_le_bytes());
+            }
+            let hits = p.areas(&picture, 0).unwrap();
+            assert_eq!(
+                hits.iter().map(|hit| hit.1).collect::<Vec<_>>(),
+                vec![kind],
+                "{s}, height {height} {hits:?}"
+            );
+            p.frame(&mut picture).unwrap();
+            for (i, &rgb) in pixels.iter().enumerate() {
+                if (rgb & 255) < 140 {
+                    assert_eq!(
+                        picture.bgra[i * 4],
+                        0,
+                        "{s} at {height} px, ({},{})",
+                        i % 400,
+                        i / 400
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cancellation_after_masking_keeps_existing_output() {
+    let _lock = crate::overrides::test_env_lock();
+    let dir = crate::overrides::TestDataDir::new("redaction-cancel");
+    let source = dir.path.join("clip.mp4");
+    let output = dir.path.join("frame.png");
+    let clip = crate::footage::Clip {
+        width: 64,
+        height: 48,
+        fps: (25, 1),
+        frames: vec![vec![230; 64 * 48 * 3]; 3],
+        audio: Vec::new(),
+    };
+    crate::footage::write(&source, &clip, 600).unwrap();
+    std::fs::write(&output, b"keep this preview").unwrap();
+    let request = json!({"action":"preview","source":source,"output":output,"overwrite":true,
+        "regions":[{"x":5,"y":5,"width":10,"height":8}],"workers":2});
+    let input = crate::engine_cli::operation_input(NAME, &request.to_string(), true).unwrap();
+    let before = std::fs::read_dir(&dir.path).unwrap().count();
+    let cancel = AtomicBool::new(false);
+    let result = operation_with_preview(
+        &input,
+        Some(&cancel),
+        Some(&mut |width, height, pixels| {
+            assert_eq!((width, height), (64, 48));
+            assert_eq!(pixels[(7 * width + 7) * 4], 0);
+            assert!(pixels[0] > 32768);
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        }),
+    );
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep this preview");
+    assert_eq!(std::fs::read_dir(&dir.path).unwrap().count(), before);
+    assert!(
+        crate::engine_cli::operation_cancellable(NAME, &request.to_string(), &cancel)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), b"keep this preview");
+}
+
+#[test]
+fn studio_masks_text_before_a_layer_is_scaled_and_clipped() {
+    use crate::screen_capture::studio::{
+        compositor::render_scene,
+        scene::{Layer, Scene, SourceSpec},
+        sources::SourceKind,
+    };
+    let _lock = crate::overrides::test_env_lock();
+    let _dir = crate::overrides::TestDataDir::new("redaction-clipped");
+    let text = caption("202-555-0144", 3, false);
+    let mut scene = Scene::new("Desk", 160, 48);
+    let mut layer = Layer::full_canvas(
+        "Panel",
+        SourceSpec {
+            kind: SourceKind::Window,
+            id: "unselected".into(),
+        },
+        text.width,
+        text.height,
+    );
+    layer.transform.x = -112;
+    scene.layers.push(layer);
+    let clear = render_scene(&scene, 20, &mut |_| Ok(Some(text.clone()))).unwrap();
+    assert_ne!(clear.pixel(4, 11), [0, 0, 0, 255]);
+    crate::engine_cli::operation(NAME, r#"{"action":"configure","enabled":true,"workers":2}"#)
+        .unwrap();
+    let masked = render_scene(&scene, 40, &mut |_| Ok(Some(text.clone()))).unwrap();
+    assert_eq!(masked.pixel(4, 11), [0, 0, 0, 255]);
+    assert_eq!(masked.pixel(4, 0), clear.pixel(4, 0));
+    assert_eq!(masked.pts_ms, 40);
+}
+
+#[test]
+fn live_settings_refresh_is_scoped_to_redaction() {
+    let _lock = crate::overrides::test_env_lock();
+    let dir = crate::overrides::TestDataDir::new("redaction-preferences");
+    let path = dir.path.join("studio.json");
+    let mut prefs =
+        json!({"overrides":{"other_operation":"broken", NAME:r#"{"enabled":true,"workers":2}"#}});
+    std::fs::write(&path, prefs.to_string()).unwrap();
+    let policy = live().unwrap();
+    assert!(policy.enabled);
+    prefs["overrides"]["other_operation"] = "unrelated change".into();
+    std::fs::write(&path, prefs.to_string()).unwrap();
+    assert!(Arc::ptr_eq(&policy, &live().unwrap()));
+    prefs["overrides"][NAME] = r#"{"enabled":true,"style":"invalid"}"#.into();
+    std::fs::write(&path, prefs.to_string()).unwrap();
+    assert!(live().is_err());
+    prefs["overrides"][NAME] = r#"{"enabled":false}"#.into();
+    std::fs::write(&path, prefs.to_string()).unwrap();
+    assert!(!live().unwrap().enabled);
 }

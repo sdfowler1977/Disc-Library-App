@@ -1,10 +1,10 @@
-use super::{reserve, Frame, Policy, Rect, Style, R};
+use super::{reserve, Frame, Kind, Policy, Rect, Style, R};
 use disc_library::time_remap::{Colour, Picture};
 
 type Rgb = [u16; 3];
 
 /// Disjoint, ordered stripes. No pool is nested inside another worker.
-pub(super) fn stripes<T: Send>(
+pub(crate) fn stripes<T: Send>(
     data: &mut [T],
     stride: usize,
     workers: usize,
@@ -41,11 +41,40 @@ pub(super) fn stripes<T: Send>(
     })
 }
 
-pub(super) trait Raster: Sync {
+// Split the union of covered rows once. Even overlapping masks have a single
+// writer for each row and solid masks need only one team per picture.
+fn covered_rows<T: Send>(
+    plane: &mut [T],
+    stride: usize,
+    workers: usize,
+    areas: &[(Rect, Kind)],
+    fill: impl Fn(&mut [T], Rect) + Sync,
+) -> R<()> {
+    let Some(range) = areas.iter().map(|e| e.0).reduce(Rect::union) else {
+        return Ok(());
+    };
+    stripes(
+        &mut plane[range.y * stride..range.end_y * stride],
+        stride,
+        workers,
+        |offset, rows| {
+            let start = range.y + offset;
+            let end = start + rows.len() / stride;
+            for &(area, _) in areas {
+                for y in area.y.max(start)..area.end_y.min(end) {
+                    let i = (y - start) * stride;
+                    fill(&mut rows[i..i + stride], area);
+                }
+            }
+        },
+    )
+}
+
+pub(crate) trait Raster: Sync {
     fn size(&self) -> (usize, usize);
     fn rgb(&self, index: usize) -> Rgb;
     fn put(&mut self, x: usize, y: usize, rgb: Rgb);
-    fn solid(&mut self, r: Rect, color: Rgb, workers: usize) -> R<()>;
+    fn solid(&mut self, areas: &[(Rect, Kind)], color: Rgb, workers: usize) -> R<()>;
 }
 
 impl Raster for Frame {
@@ -60,21 +89,14 @@ impl Raster for Frame {
         let i = 4 * (y * self.width as usize + x);
         self.bgra[i..i + 4].copy_from_slice(&bgra(rgb));
     }
-    fn solid(&mut self, r: Rect, color: Rgb, workers: usize) -> R<()> {
+    fn solid(&mut self, areas: &[(Rect, Kind)], color: Rgb, workers: usize) -> R<()> {
         let stride = self.width as usize * 4;
         let px = bgra(color);
-        stripes(
-            &mut self.bgra[r.y * stride..r.end_y * stride],
-            stride,
-            workers,
-            |_, rows| {
-                for row in rows.chunks_exact_mut(stride) {
-                    for pixel in row[4 * r.x..4 * r.end_x].chunks_exact_mut(4) {
-                        pixel.copy_from_slice(&px);
-                    }
-                }
-            },
-        )
+        covered_rows(&mut self.bgra, stride, workers, areas, |row, r| {
+            for pixel in row[4 * r.x..4 * r.end_x].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&px);
+            }
+        })
     }
 }
 
@@ -96,24 +118,17 @@ impl Raster for Picture {
             self.set_alpha(x as u32, y as u32, u16::MAX);
         }
     }
-    fn solid(&mut self, r: Rect, [red, green, blue]: Rgb, workers: usize) -> R<()> {
+    fn solid(&mut self, areas: &[(Rect, Kind)], [red, green, blue]: Rgb, workers: usize) -> R<()> {
         let stride = self.width() as usize;
         let (pixels, alpha) = self.planes_mut();
         let color = Colour::new(red, green, blue);
-        stripes(
-            &mut pixels[r.y * stride..r.end_y * stride],
-            stride,
-            workers,
-            |_, rows| {
-                for row in rows.chunks_exact_mut(stride) {
-                    row[r.x..r.end_x].fill(color);
-                }
-            },
-        )?;
+        covered_rows(pixels, stride, workers, areas, |row, r| {
+            row[r.x..r.end_x].fill(color)
+        })?;
         if let Some(alpha) = alpha {
-            for y in r.y..r.end_y {
-                alpha[y * stride + r.x..y * stride + r.end_x].fill(u16::MAX);
-            }
+            covered_rows(alpha, stride, workers, areas, |row, r| {
+                row[r.x..r.end_x].fill(u16::MAX)
+            })?;
         }
         Ok(())
     }
@@ -151,19 +166,27 @@ fn blur_line(
     }
 }
 
+pub(crate) fn paint_all(
+    policy: &Policy,
+    picture: &mut impl Raster,
+    areas: &[(Rect, Kind)],
+) -> R<()> {
+    if let Style::Solid(color) = policy.style {
+        return picture.solid(areas, color, policy.workers);
+    }
+    for &(r, _) in areas {
+        paint(policy, picture, r)?;
+    }
+    Ok(())
+}
+
 pub(super) fn paint(policy: &Policy, picture: &mut impl Raster, r: Rect) -> R<()> {
     let (stride, _) = picture.size();
     let (w, h) = (r.width(), r.height());
-    // Recognition already parallelized the picture. Small text rectangles
-    // need no second thread team for their row fills.
-    let workers = if policy.text() && w < stride {
-        1
-    } else {
-        policy.workers
-    };
+    let workers = policy.workers;
     let size = policy.strength;
     match policy.style {
-        Style::Solid(color) => picture.solid(r, color, workers),
+        Style::Solid(color) => picture.solid(&[(r, Kind::Region)], color, workers),
         Style::Pixelate => {
             // Distribute the remainder instead of leaking single-pixel edge tiles.
             let nx = (w / size).max(1);

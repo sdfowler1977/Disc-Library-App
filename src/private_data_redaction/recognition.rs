@@ -184,7 +184,10 @@ fn lines(pieces: &mut [Rect], min_height: usize, mut consume: impl FnMut(&[Rect]
             }
             merged.push(r);
         }
-        for group in merged.chunk_by(|a, b| b.x.saturating_sub(a.end_x) * 2 <= h * 3) {
+        // Punctuation can seed a line. Derive spacing from the actual glyphs
+        // so a short plus sign cannot split off a telephone country code.
+        let height = merged.iter().map(|r| r.height()).max().unwrap_or(h);
+        for group in merged.chunk_by(|a, b| b.x.saturating_sub(a.end_x) * 2 <= height * 3) {
             if group.len() >= 5 && group.iter().filter(|r| r.height() >= min_height).count() >= 3 {
                 consume(group);
             }
@@ -254,6 +257,7 @@ fn templates() -> &'static [Template] {
 struct Glyph {
     area: Rect,
     best: u8,
+    best_distance: f64,
     digit: u8,
     distance: f64,
     at: f64,
@@ -267,17 +271,17 @@ fn classify(area: Rect, pixels: &[u8], stride: usize, polarity: u8) -> Glyph {
     let mut glyph = Glyph {
         area,
         best: 0,
+        best_distance: 2.,
         digit: 0,
         distance: 2.,
         at: 2.,
     };
-    let mut closest = f64::INFINITY;
     for t in templates() {
         let difference =
             (shape ^ t.shape).count_ones() as f64 / 126.0 + (ratio - t.ratio).abs() * 0.16;
-        if difference < closest {
+        if difference < glyph.best_distance {
             glyph.best = t.ch;
-            closest = difference;
+            glyph.best_distance = difference;
         }
         if t.ch.is_ascii_digit() && difference < glyph.distance {
             glyph.digit = t.ch - b'0';
@@ -361,8 +365,15 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
     if !(policy.phones || policy.cards) {
         return;
     }
+    let narrow_one =
+        |g: &Glyph| g.digit == 1 && matches!(g.best, b'l' | b'I' | b'|') && g.area.width() * 2 <= h;
     let numeric = |g: &Glyph| {
-        g.area.height() * 4 >= h * 3 && g.area.width() <= h && g.distance <= policy.tolerance
+        // A smoothed edge can shift a stroke by a sample. Allow an ambiguous
+        // digit within a run only if it is close to the best competing glyph.
+        g.area.height() * 4 >= h * 3
+            && g.area.width() <= h
+            && g.distance <= policy.tolerance * 1.35
+            && (narrow_one(g) || g.distance <= g.best_distance + policy.tolerance * 0.45)
     };
     let separator =
         |g: &Glyph| g.area.height() * 2 <= h || matches!(g.best, b'(' | b')' | b'+' | b'-');
@@ -378,7 +389,7 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
         let mut end = i;
         while i < line.len() {
             let g = &line[i];
-            if i > start && gap(i) * 4 > h * 5 {
+            if i > start && gap(i) * 2 > h * 3 {
                 break;
             }
             if separator(g) {
@@ -387,7 +398,10 @@ fn recognize(line: &[Glyph], policy: &Policy, out: &mut Vec<(Rect, Kind)>) {
                 }
             } else if numeric(g) {
                 digits.push(g.digit);
-                if g.best.is_ascii_digit() || g.distance <= policy.tolerance * 0.65 {
+                if g.best.is_ascii_digit()
+                    || g.distance <= policy.tolerance * 0.65
+                    || (narrow_one(g) && g.distance <= policy.tolerance)
+                {
                     certain += 1;
                 }
                 end = i + 1;
