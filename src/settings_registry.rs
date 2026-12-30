@@ -1994,6 +1994,10 @@ pub struct SettingView {
     pub visible: bool,
     /// How many readers read the setting.
     pub reader_count: u32,
+    /// Optional container- or context-specific note explaining when a
+    /// setting's effective default or runtime behavior depends on another
+    /// active setting (for example FLV single-track audio compatibility).
+    pub notice: Option<&'static str>,
 }
 
 /// One thing the audit found.
@@ -3752,7 +3756,7 @@ static BUILT_IN_SPECS: &[DescriptorSpec] = &[
         // how speech is recognised, and the front-end the track runs through.
         DescriptorSpec::new(
             "speech_boost.enabled",
-            "Write the extra speech track",
+            "Write the extra speech track (off by default for FLV)",
             ValueType::Bool,
             Unit::None,
             DefaultSpec::Bool(true),
@@ -5415,6 +5419,46 @@ impl SettingsRegistry {
         }
     }
 
+    /// Whether the active recording container is standard FLV.
+    pub fn is_flv_container(&self) -> bool {
+        self.effective("output.container")
+            .and_then(|(value, _)| value.as_text().map(|s| s.eq_ignore_ascii_case("flv")))
+            .unwrap_or(false)
+    }
+
+    /// Container-aware built-in default for `key`.
+    ///
+    /// Standard FLV v1 carries a single legacy audio track (`0xAF` AAC/PCM);
+    /// interleaving Enhanced FLV multitrack audio tags (`0x95`) causes
+    /// standard FLV demuxers to misinterpret `0x95` and emit `PARAM_CHANGE`
+    /// on every primary AAC frame. `speech_boost.enabled` therefore defaults
+    /// to `false` when `output.container` is `flv`, while remaining `true`
+    /// for multitrack containers and always honoring explicit overrides.
+    pub fn effective_default(&self, key: &str) -> Option<SettingValue> {
+        let descriptor = self.descriptor(key)?;
+        if key == "speech_boost.enabled" && self.is_flv_container() {
+            return Some(SettingValue::Bool(false));
+        }
+        Some(descriptor.default.clone())
+    }
+
+    /// Optional container/context notice for a setting when its active
+    /// container-specific behavior differs from the general default.
+    pub fn container_notice(&self, key: &str) -> Option<&'static str> {
+        if key == "speech_boost.enabled" && self.is_flv_container() {
+            let explicit_on = self.effective(key).is_some_and(|(value, origin)| {
+                value.as_bool() == Some(true) && origin != Origin::BuiltInDefault
+            });
+            if explicit_on {
+                Some("FLV multitrack override active: writes Enhanced FLV extra speech track")
+            } else {
+                Some("Off by default for FLV single-track compatibility; enable explicitly for Enhanced FLV multitrack")
+            }
+        } else {
+            None
+        }
+    }
+
     /// The value a setting holds and the layer it came from.
     ///
     /// The layers are walked from the highest to the lowest and the first one
@@ -5437,7 +5481,12 @@ impl SettingsRegistry {
         if let Some(value) = self.profile.get(key) {
             return Some((value.clone(), Origin::Profile));
         }
-        Some((descriptor.default.clone(), Origin::BuiltInDefault))
+        let default = if key == "speech_boost.enabled" && self.is_flv_container() {
+            SettingValue::Bool(false)
+        } else {
+            descriptor.default.clone()
+        };
+        Some((default, Origin::BuiltInDefault))
     }
 
     /// The value one layer holds for a key, for a caller that resolves the
@@ -5533,9 +5582,12 @@ impl SettingsRegistry {
             .ok_or_else(|| RegistryError::UnknownKey {
                 key: key.to_owned(),
             })?;
+        let effective_default = self
+            .effective_default(key)
+            .unwrap_or_else(|| descriptor.default.clone());
         let (value, origin) = self.effective(key).unwrap_or_else(|| {
             (
-                descriptor.default.clone(),
+                effective_default.clone(),
                 Origin::BuiltInDefault,
             )
         });
@@ -5544,12 +5596,13 @@ impl SettingsRegistry {
             label: descriptor.label,
             kind: descriptor.kind,
             unit: descriptor.unit,
-            default: descriptor.default.clone(),
+            default: effective_default,
             value,
             origin,
             visible_modes: descriptor.visible_modes,
             visible: descriptor.visible_modes.contains(&self.mode()),
             reader_count: descriptor.reader_count,
+            notice: self.container_notice(key),
         })
     }
 
@@ -6894,7 +6947,7 @@ pub fn cli_dispatch(args: &[String], registry: &mut SettingsRegistry) -> CliOutc
 
 /// The JSON one setting is described by.
 pub fn view_to_json(view: &SettingView) -> Value {
-    json!({
+    let mut obj = json!({
         "key": view.key,
         "label": view.label,
         "type": view.kind.label(),
@@ -6905,7 +6958,13 @@ pub fn view_to_json(view: &SettingView) -> Value {
         "modes": view.visible_modes.iter().map(|m| m.key()).collect::<Vec<_>>(),
         "visible": view.visible,
         "readers": view.reader_count,
-    })
+    });
+    if let Some(notice) = view.notice {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("notice".to_owned(), Value::String(notice.to_owned()));
+        }
+    }
+    obj
 }
 
 /// Answer a request about the settings.
