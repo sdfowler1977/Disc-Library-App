@@ -8270,6 +8270,7 @@ impl RealH264Encoder {
                         mvp_x,
                         mvp_y,
                         qp,
+                        self.config.resolved_profile_idc() == 100,
                     );
                     mb_mvs[idx] = (mvx, mvy);
                     inter_mbs += 1;
@@ -8462,6 +8463,11 @@ impl RealH264Encoder {
             }
         }
         self.display_index = display_index;
+        // The refresh picture itself belongs to the new POC epoch. Waiting
+        // pictures above still belong to the old one and must be drained first.
+        if is_idr {
+            self.poc_base = display_index;
+        }
         let (frame, receipt) =
             self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)?;
         out.push((frame, receipt));
@@ -11874,6 +11880,7 @@ fn encode_inter_16x16_mb(
     mvp_x: i32,
     mvp_y: i32,
     qp: u8,
+    pps_transform_8x8: bool,
 ) {
     let bx = (mbx * 16) as i32;
     let by = (mby * 16) as i32;
@@ -11958,6 +11965,12 @@ fn encode_inter_16x16_mb(
     // Inter coded_block_pattern via ITU-T H.264 Table 9-4 me(v)
     let cbp = ((cbp_chroma << 4) | cbp_luma) as usize;
     bw.write_ue(INTER_CBP_TO_CODENUM[cbp]);
+    // When the PPS enables adaptive transforms, inter macroblocks with
+    // coded luma signal the chosen transform before mb_qp_delta. This
+    // CAVLC path writes sixteen 4x4 transforms.
+    if pps_transform_8x8 && cbp_luma != 0 {
+        bw.write_bit(false);
+    }
 
     let w4 = mb_w * 4;
     let w2 = mb_w * 2;
@@ -16910,7 +16923,35 @@ fn decode_slice_cabac(
         };
 
         if is_ipcm {
-            return Err("I_PCM macroblocks in CABAC stream are unsupported".into());
+            if sps.chroma_format_idc > 1 {
+                return Err("Unsupported CABAC PCM chroma format".into());
+            }
+            let chroma = sps.chroma_format_idc == 1;
+            let samples = cabac.pcm_bytes(if chroma { 384 } else { 256 })?;
+            let (base_y, stride_y, _, base_c, stride_c, _, bx_y, by_y, bx_c, by_c) =
+                buf.mb_plane_geom(mb_addr);
+            let mb = &mut buf.mbs[mb_addr];
+            mb.is_intra = true;
+            mb.is_ipcm = true;
+            mb.qp = 0;
+            mb.nz_luma.fill(16);
+            for (dy, row) in samples[..256].chunks_exact(16).enumerate() {
+                let pos = base_y + (by_y + dy) * stride_y + bx_y;
+                buf.y[pos..pos + 16].copy_from_slice(row);
+            }
+            if chroma {
+                mb.nz_chroma[0].fill(16);
+                mb.nz_chroma[1].fill(16);
+                if !buf.luma_only {
+                    for dy in 0..8 {
+                        let pos = base_c + (by_c + dy) * stride_c + bx_c;
+                        let src = 256 + dy * 8;
+                        buf.u[pos..pos + 8].copy_from_slice(&samples[src..src + 8]);
+                        buf.v[pos..pos + 8].copy_from_slice(&samples[src + 64..src + 72]);
+                    }
+                }
+            }
+            prev_qp_delta_nz = false;
         } else if is_inxn {
             buf.mbs[mb_addr].is_intra = true;
             buf.mbs[mb_addr].is_i4x4 = true;

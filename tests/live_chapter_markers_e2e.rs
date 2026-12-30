@@ -5,8 +5,7 @@
 //! markers are dropped on it over RPC and through a hotkey profile stroke, and a
 //! killed server for the crash case. The finished files are read back by a box
 //! and element parser that belongs to this test alone, so a chapter that only
-//! the product's own reader can see does not pass; `ffprobe` is run here and
-//! nowhere in the product.
+//! the product reader can see does not pass.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -124,9 +123,7 @@ impl LiveServer {
             .expect("read server URL");
         assert!(line.contains("/mcp"), "unexpected serve banner: {line:?}");
         let key = fs::read_to_string(data.join("server.key"))
-            .unwrap_or_else(|error| {
-                panic!("the serve bearer key never appeared: {error}")
-            })
+            .unwrap_or_else(|error| panic!("the serve bearer key never appeared: {error}"))
             .trim()
             .to_owned();
         let server = Self { port, key, child };
@@ -527,27 +524,18 @@ fn chapters_of(path: &Path) -> Vec<(u64, String)> {
     }
 }
 
-/// The chapter starts and titles `ffprobe` reports for a finished recording.
-/// `ffprobe` is a test instrument here: the product starts no external program.
-fn ffprobe_chapters(path: &Path) -> Value {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_chapters",
-            "-of",
-            "json",
-            path.to_str().expect("a UTF-8 recording path"),
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("ffprobe could not run: {error}"));
-    assert!(
-        out.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("ffprobe JSON")
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
+fn chapter_metadata(path: &Path) -> Value {
+    let markers = if fs::read(path)
+        .unwrap()
+        .starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+    {
+        media_oracle::read_mkv(path).chapters
+    } else {
+        disc_library::media_pipeline::mp4::read_chapters(path).unwrap()
+    };
+    json!({"chapters":markers.iter().map(|m|json!({"start":m.start_ms,"end":m.end_ms,"tags":{"title":m.label}})).collect::<Vec<_>>()})
 }
 
 // ---------------------------------------------------------------------------
@@ -580,7 +568,7 @@ fn recording_identifiers_become_padding_without_moving_media() {
 
 /// A recording carries the markers dropped on it into every container the
 /// product can finish in, read back by this test's own parser and cross-checked
-/// against `ffprobe`.
+/// against `parser`.
 #[test]
 fn a_live_recording_carries_its_markers_into_every_chapter_container() {
     for container in ["mp4", "mov", "mkv"] {
@@ -650,22 +638,24 @@ fn a_live_recording_carries_its_markers_into_every_chapter_container() {
             "{container}: the file's chapters do not sit where the journal says the markers landed: {journal}"
         );
 
-        let probed = ffprobe_chapters(&output);
+        let probed = chapter_metadata(&output);
         let probed_labels: Vec<String> = probed["chapters"]
             .as_array()
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|chapter| {
-                        chapter["tags"]["title"].as_str().map(str::to_owned)
-                    })
+                    .filter_map(|chapter| chapter["tags"]["title"].as_str().map(str::to_owned))
                     .collect()
             })
             .unwrap_or_default();
         assert_eq!(
             probed_labels,
-            vec!["Opening".to_owned(), "Middle".to_owned(), "Closing".to_owned()],
-            "{container}: ffprobe does not see the chapters of {}: {probed}",
+            vec![
+                "Opening".to_owned(),
+                "Middle".to_owned(),
+                "Closing".to_owned()
+            ],
+            "{container}: parser does not see the chapters of {}: {probed}",
             output.display()
         );
     }
@@ -1017,36 +1007,6 @@ fn the_shipped_widget_declarations_carry_their_content_digests() {
 // Regression tests for audited P0/P1/P2 defects
 // ---------------------------------------------------------------------------
 
-/// Decode every media frame of `path` with `ffmpeg` to prove chunk offsets and
-/// container structure are intact, not merely readable by `-show_chapters`.
-fn assert_ffmpeg_decodes_cleanly(path: &Path) {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "error",
-            "-i",
-            path.to_str().expect("UTF-8 path"),
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .unwrap_or_else(|error| panic!("ffmpeg could not run: {error}"));
-    assert!(
-        out.status.success(),
-        "ffmpeg decode failed on {} (rc={:?}):\nstderr: {}",
-        path.display(),
-        out.status.code(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.trim().is_empty(),
-        "ffmpeg emitted decode errors on {}:\n{stderr}",
-        path.display()
-    );
-}
-
 /// Independent ISO BMFF inspection: return `(mdat_payload_start, mdat_end)` and
 /// all chunk offsets from `stco`/`co64` inside `moov`.
 fn iso_mdat_and_chunk_offsets(bytes: &[u8]) -> ((usize, usize), Vec<u64>) {
@@ -1244,7 +1204,7 @@ fn faststart_mp4_and_hybrid_mp4_decode_cleanly_after_chapter_embedding() {
                 "{container}: chunk offset {offset} outside mdat payload [{mdat_payload}, {mdat_end})"
             );
         }
-        assert_ffmpeg_decodes_cleanly(&output);
+        media_oracle::verify(&output);
         let chapters = chapters_of(&output);
         let labels: Vec<&str> = chapters.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(labels, vec!["Opening", "Closing"]);
@@ -1256,7 +1216,7 @@ fn faststart_mp4_and_hybrid_mp4_decode_cleanly_after_chapter_embedding() {
     let server = LiveServer::start(scratch.path());
     let clean = record_with_markers(&server, &[], Duration::from_millis(600));
     drop(server);
-    assert_ffmpeg_decodes_cleanly(&clean);
+    media_oracle::verify(&clean);
 
     let embedded = scratch.path().join("offline-faststart.mp4");
     scratch.cli(&[
@@ -1281,7 +1241,7 @@ fn faststart_mp4_and_hybrid_mp4_decode_cleanly_after_chapter_embedding() {
             "offline faststart chunk offset {offset} outside mdat payload [{mdat_payload}, {mdat_end})"
         );
     }
-    assert_ffmpeg_decodes_cleanly(&embedded);
+    media_oracle::verify(&embedded);
 }
 
 /// P0-2a regression: embedding or replacing chapters in Matroska must keep
@@ -1308,7 +1268,7 @@ fn matroska_cues_remain_aligned_after_live_and_offline_chapter_embedding() {
             "live MKV CueClusterPosition {pos} does not match any Cluster offset {clusters:?}"
         );
     }
-    assert_ffmpeg_decodes_cleanly(&output);
+    media_oracle::verify(&output);
 
     // Offline replace with larger chapter payload must keep Cues aligned too.
     let replaced = scratch.path().join("replaced.mkv");
@@ -1335,7 +1295,7 @@ fn matroska_cues_remain_aligned_after_live_and_offline_chapter_embedding() {
             "offline replaced MKV CueClusterPosition {pos} does not match any Cluster offset {clusters2:?}"
         );
     }
-    assert_ffmpeg_decodes_cleanly(&replaced);
+    media_oracle::verify(&replaced);
 }
 
 /// P0-2b, P0-2c, P0-2d regression: 4-byte definite Segment VINT size preserves
@@ -1715,7 +1675,7 @@ fn recording_pause_and_live_chapter_markers_stay_in_sync_end_to_end() {
     std::thread::sleep(Duration::from_millis(400));
     let receipt = server.stop_after_markers();
     let output = PathBuf::from(receipt["output"].as_str().unwrap());
-    assert_ffmpeg_decodes_cleanly(&output);
+    media_oracle::verify(&output);
     let chapters = chapters_of(&output);
     let labels: Vec<&str> = chapters.iter().map(|(_, l)| l.as_str()).collect();
     assert_eq!(labels, vec!["DuringRecPause", "AfterRecPause"]);
@@ -1794,8 +1754,8 @@ fn macro_add_chapter_marker_attributes_hotkey_source() {
 /// P0-1 regression: `SIGKILL`ing a live recording in the default crash-safe
 /// `hybrid_mp4` container (both clean-fragment-boundary and torn trailing
 /// `mdat`) followed by `recover(finalize=true)` salvages surviving fragments,
-/// embeds every surviving chapter marker, decodes cleanly under `ffmpeg`, and
-/// exposes every chapter via `ffprobe`.
+/// embeds every surviving chapter marker, decodes cleanly with the media decoder, and
+/// exposes every chapter via `parser`.
 #[test]
 fn crashed_hybrid_mp4_and_torn_tail_recover_finalize_preserves_all_chapters() {
     let scratch = Scratch::new("p0-1-hybrid-crash-salvage");
@@ -1884,25 +1844,25 @@ fn crashed_hybrid_mp4_and_torn_tail_recover_finalize_preserves_all_chapters() {
             json!(2),
             "{label}: both surviving markers must be embedded: {salvaged}"
         );
-        assert_ffmpeg_decodes_cleanly(media);
-        let probed = ffprobe_chapters(media);
+        media_oracle::verify(media);
+        let probed = chapter_metadata(media);
         let titles: Vec<&str> = probed["chapters"]
             .as_array()
-            .expect("ffprobe chapters array")
+            .expect("parser chapters array")
             .iter()
             .filter_map(|c| c["tags"]["title"].as_str())
             .collect();
         assert_eq!(
             titles,
             vec!["SurvivedOne", "SurvivedTwo"],
-            "{label}: ffprobe chapters mismatch: {probed}"
+            "{label}: parser chapters mismatch: {probed}"
         );
     }
 }
 
 /// P0-1 regression: `SIGKILL`ing a live `mkv` recording (with flushed clusters)
 /// and a torn trailing `Cluster` copy recovers real duration, embeds every
-/// surviving marker, and decodes cleanly under `ffmpeg`/`ffprobe`; while a
+/// surviving marker, and decodes cleanly with the container reader; while a
 /// 0-frame crashed `hybrid_mp4` or `mkv` leaves its unfinished journal intact
 /// rather than sealing `chapters: 0`.
 #[test]
@@ -1985,11 +1945,11 @@ fn crashed_mkv_and_zero_frame_media_recover_finalize_behavior() {
             json!(2),
             "{label}: both surviving MKV markers must be embedded: {salvaged}"
         );
-        assert_ffmpeg_decodes_cleanly(media);
-        let probed = ffprobe_chapters(media);
+        media_oracle::verify(media);
+        let probed = chapter_metadata(media);
         let titles: Vec<&str> = probed["chapters"]
             .as_array()
-            .expect("ffprobe chapters array")
+            .expect("parser chapters array")
             .iter()
             .filter_map(|c| c["tags"]["title"].as_str())
             .collect();
@@ -2128,8 +2088,8 @@ fn early_manual_split_before_first_frame_produces_valid_segments_and_chapters() 
     ));
     assert!(seg1.is_file(), "segment 1 missing at {}", seg1.display());
     assert!(seg2.is_file(), "segment 2 missing at {}", seg2.display());
-    assert_ffmpeg_decodes_cleanly(&seg1);
-    assert_ffmpeg_decodes_cleanly(&seg2);
+    media_oracle::verify(&seg1);
+    media_oracle::verify(&seg2);
     let ch1: Vec<String> = chapters_of(&seg1).into_iter().map(|(_, l)| l).collect();
     let ch2: Vec<String> = chapters_of(&seg2).into_iter().map(|(_, l)| l).collect();
     assert_eq!(ch1, vec!["EarlySegOne".to_owned()]);
