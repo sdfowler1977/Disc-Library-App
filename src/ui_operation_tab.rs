@@ -33930,6 +33930,20 @@ mod operation_tests {
         assert!(phaser.contains("\"stages\""), "{phaser}");
         assert!(!phaser.contains("bass_mono_hz"), "{phaser}");
         assert!(!phaser.contains("index_path"), "{phaser}");
+        app.action("op:kind:motion_blur").unwrap();
+        app.action("op:field:strength").unwrap();
+        app.input("30");
+        let motion = app.operation.payload().unwrap();
+        assert!(motion.contains("\"strength\""), "{motion}");
+        assert!(!motion.contains("bass_mono_hz"), "{motion}");
+        assert!(!motion.contains("index_path"), "{motion}");
+        app.action("op:kind:bloom_effect").unwrap();
+        app.action("op:field:intensity").unwrap();
+        app.input("12");
+        let bloom = app.operation.payload().unwrap();
+        assert!(bloom.contains("\"intensity\""), "{bloom}");
+        assert!(!bloom.contains("bass_mono_hz"), "{bloom}");
+        assert!(!bloom.contains("index_path"), "{bloom}");
     }
 
     #[test]
