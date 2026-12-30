@@ -384,7 +384,8 @@ fn flat_override_keys() -> Vec<String> {
 
 /// Moves flat override control names into the nested `overrides` object so a
 /// published flat field reaches the engine the same way the GUI payload
-/// does. A nested value for the same key wins.
+/// does. A nested value for the same key wins, and `"auto"` or blank choice
+/// values keep the profile's own setting just like the Operations panel.
 fn hoist_flat_overrides(value: &mut Value) {
     let Some(root) = value.as_object_mut() else {
         return;
@@ -396,6 +397,15 @@ fn hoist_flat_overrides(value: &mut Value) {
     let mut moved = false;
     for key in flat_override_keys() {
         if let Some(flat) = root.remove(&key) {
+            if matches!(
+                key.as_str(),
+                "codec" | "container" | "rate_control" | "multipass" | "audio_codec"
+            ) && flat
+                .as_str()
+                .is_some_and(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("auto"))
+            {
+                continue;
+            }
             moved = true;
             nested.entry(key).or_insert(flat);
         }
@@ -1036,5 +1046,47 @@ mod tests {
         )
         .unwrap();
         let _ = crate::engine_cli::sync_memory_budget_settings();
+    }
+
+    #[test]
+    fn flat_override_hoisting_preserves_nested_precedence_and_skips_auto() {
+        let mut req = json!({
+            "action": "validate",
+            "profile": "share",
+            "codec": "auto",
+            "container": "",
+            "quantizer": 20,
+            "target_kbps": 8000,
+            "overrides": {
+                "target_kbps": 12000
+            }
+        });
+        hoist_flat_overrides(&mut req);
+        assert!(req.get("codec").is_none());
+        assert!(req.get("container").is_none());
+        assert!(req.get("quantizer").is_none());
+        assert!(req.get("target_kbps").is_none());
+        let overrides = req["overrides"].as_object().expect("hoisted overrides");
+        assert!(overrides.get("codec").is_none());
+        assert!(overrides.get("container").is_none());
+        assert_eq!(overrides["quantizer"], json!(20));
+        // Nested override takes precedence over flat override for the same key.
+        assert_eq!(overrides["target_kbps"], json!(12000));
+
+        // End-to-end validate succeeds with flat "auto" choices and hoisted numeric overrides.
+        let validated = operation(
+            &json!({
+                "action": "validate",
+                "profile": "share",
+                "codec": "auto",
+                "quantizer": 20,
+                "overrides": { "target_kbps": 12000 }
+            }),
+            |_, _| Ok(()),
+        )
+        .expect("validate with flat and nested overrides");
+        assert_eq!(validated["profile"]["codec"], json!("h264"));
+        assert_eq!(validated["profile"]["quantizer"], json!(20));
+        assert_eq!(validated["profile"]["target_kbps"], json!(12000));
     }
 }

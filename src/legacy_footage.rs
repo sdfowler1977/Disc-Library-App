@@ -394,6 +394,13 @@ pub(crate) fn alpha_video(path: &Path) -> Result<AlphaVideo, String> {
 }
 
 fn read_avi(path: &Path) -> Result<Clip, String> {
+    read_avi_budgeted(path, &mut |_, _, _, _, _| Ok(()))
+}
+
+fn read_avi_budgeted(
+    path: &Path,
+    admit: &mut dyn FnMut(usize, usize, usize, u64, u64) -> Result<(), String>,
+) -> Result<Clip, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system();
     let (streams, movie) = scan_avi_headers_streaming(&mut file, &mut budget)?;
@@ -491,46 +498,60 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             let packet = span.read(file, &budget)?;
             let payload = packet.as_slice();
             if mpeg2 || digital_video || (avc && avc_decoder.is_none()) {
+                let next_compressed = compressed_video
+                    .len()
+                    .checked_add(payload.len())
+                    .ok_or("AVI compressed video size overflow")?;
+                admit(0, 0, 0, 0, u64::try_from(next_compressed).unwrap_or(u64::MAX))?;
                 budget.reserve(&mut compressed_video, payload.len())?;
                 compressed_video.extend_from_slice(payload);
-            } else if let Some(decoder) = avc_decoder.as_mut() {
-                let picture = decoder.decode_avcc_sample(payload)?;
-                if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
-                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
-            } else if v210 {
-                let yuv = crate::footage::unpack_v210(payload, width, height, disc_library::time_remap::ColorMetadata::bt709())?;
-                frames.push(yuv.to_rgb24());
-            } else if i420 || yv12 {
-                let y_len = width * height;
-                let c_len = (width / 2) * (height / 2);
-                if payload.len() < y_len + 2 * c_len {
-                    return Err("Truncated planar YUV420 AVI frame".into());
-                }
-                let y = &payload[..y_len];
-                let (u, v) = if yv12 {
-                    (
-                        &payload[y_len + c_len..y_len + 2 * c_len],
-                        &payload[y_len..y_len + c_len],
-                    )
-                } else {
-                    (
-                        &payload[y_len..y_len + c_len],
-                        &payload[y_len + c_len..y_len + 2 * c_len],
-                    )
-                };
-                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
-                    y, u, v, width, height,
-                )?);
-            } else if let Some(chroma) = yuv16_chroma {
-                let yuv = crate::footage::unpack_yuv16(
-                    payload,
-                    width,
-                    height,
-                    chroma,
-                    disc_library::time_remap::ColorMetadata::bt709(),
-                )?;
-                frames.push(yuv.to_rgb24());
-            } else { frames.push(frame_rgb::<3>(payload, width, height, depth, raw_height < 0)?); }
+            } else {
+                let next_count = frames.len().checked_add(1).ok_or("AVI frame count overflow")?;
+                let live_rgb = u64::try_from(rgb_bytes)
+                    .ok()
+                    .and_then(|b| b.checked_mul(u64::try_from(next_count).ok()?))
+                    .and_then(|b| b.checked_add(u64::try_from(payload.len()).ok()?))
+                    .ok_or("AVI video working set overflow")?;
+                admit(width, height, next_count, 0, live_rgb)?;
+                if let Some(decoder) = avc_decoder.as_mut() {
+                    let picture = decoder.decode_avcc_sample(payload)?;
+                    if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
+                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
+                } else if v210 {
+                    let yuv = crate::footage::unpack_v210(payload, width, height, disc_library::time_remap::ColorMetadata::bt709())?;
+                    frames.push(yuv.to_rgb24());
+                } else if i420 || yv12 {
+                    let y_len = width * height;
+                    let c_len = (width / 2) * (height / 2);
+                    if payload.len() < y_len + 2 * c_len {
+                        return Err("Truncated planar YUV420 AVI frame".into());
+                    }
+                    let y = &payload[..y_len];
+                    let (u, v) = if yv12 {
+                        (
+                            &payload[y_len + c_len..y_len + 2 * c_len],
+                            &payload[y_len..y_len + c_len],
+                        )
+                    } else {
+                        (
+                            &payload[y_len..y_len + c_len],
+                            &payload[y_len + c_len..y_len + 2 * c_len],
+                        )
+                    };
+                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                        y, u, v, width, height,
+                    )?);
+                } else if let Some(chroma) = yuv16_chroma {
+                    let yuv = crate::footage::unpack_yuv16(
+                        payload,
+                        width,
+                        height,
+                        chroma,
+                        disc_library::time_remap::ColorMetadata::bt709(),
+                    )?;
+                    frames.push(yuv.to_rgb24());
+                } else { frames.push(frame_rgb::<3>(payload, width, height, depth, raw_height < 0)?); }
+            }
         }
         Ok(())
     })?;
@@ -542,6 +563,13 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
             if (picture.width, picture.height) != (width, height) {
                 return Err("AVI AVC picture dimensions change".into());
             }
+            let next_count = frames.len().checked_add(1).ok_or("AVI frame count overflow")?;
+            let live_rgb = u64::try_from(rgb_bytes)
+                .ok()
+                .and_then(|b| b.checked_mul(u64::try_from(next_count).ok()?))
+                .and_then(|b| b.checked_add(u64::try_from(compressed_video.len()).ok()?))
+                .ok_or("AVI AVC working set overflow")?;
+            admit(width, height, next_count, 0, live_rgb)?;
             frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
                 &picture.y,
                 &picture.u,
@@ -556,10 +584,17 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
         decoder.push(&compressed_video);
         decoder.finish();
         loop {
-            let pictures = decoder.next_pictures()?;
+            let pictures = decoder.next_pictures_admitted(|_, _| Ok(()))?;
             if pictures.is_empty() { break; }
             for picture in pictures {
                 if (picture.width, picture.height) != (width, height) { return Err("AVI MPEG-2 picture dimensions change".into()); }
+                let next_count = frames.len().checked_add(1).ok_or("AVI frame count overflow")?;
+                let live_rgb = u64::try_from(rgb_bytes)
+                    .ok()
+                    .and_then(|b| b.checked_mul(u64::try_from(next_count).ok()?))
+                    .and_then(|b| b.checked_add(u64::try_from(compressed_video.len()).ok()?))
+                    .ok_or("AVI MPEG-2 working set overflow")?;
+                admit(width, height, next_count, 0, live_rgb)?;
                 frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.cb, &picture.cr, width, height)?);
             }
         }
@@ -2890,6 +2925,7 @@ fn read_avi_audio_track_inner(
     }
     let mut sound = Soundtrack::new(sound_rate, sound_channels, samples);
     if matches!(codec, 1 | 3) { sound.source_pcm_bits = Some(bits); }
+    if codec == 3 { sound.source_pcm_float = true; }
     sound.name = format!("Sound {}", audio_track_index + 1);
     sound.language = *b"und";
     Ok(Some((sound, bytes_read, decode_peak_bytes)))
@@ -2898,6 +2934,15 @@ fn read_avi_audio_track_inner(
 /// Precision reader for RIFF AVI preserving 10-bit 4:2:2 `v210`, 32-bit BGRA alpha,
 /// and planar H.264 YUV without unnecessary RGB24 truncation.
 pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::PrecisionClip, String> {
+    read_avi_precision_budgeted(path, &mut |_| Ok(()))
+}
+
+/// Budget-guarded precision reader for RIFF AVI that invokes `admit` before
+/// allocating each decoded picture or retained RGB16 output frame.
+pub(crate) fn read_avi_precision_budgeted(
+    path: &Path,
+    admit: &mut dyn FnMut(crate::footage::DecodeBudgetProgress) -> Result<(), String>,
+) -> Result<crate::footage::PrecisionClip, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system();
     let (streams, movie) = scan_avi_headers_streaming(&mut file, &mut budget)?;
@@ -2921,6 +2966,7 @@ pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::Precisio
         let mut frames = Vec::new();
         let expected = avi_picture_size(video, width, height)?;
         let frame_bytes = picture_bytes(width, height, 8)?;
+        let native_yuv = v210 || yuv16_chroma.is_some();
         if video.scale == 0 || video.rate == 0 {
             return Err("Invalid AVI frame rate".into());
         }
@@ -2929,6 +2975,19 @@ pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::Precisio
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok());
             if index == Some(video_index) && (&tag[2..] == b"db" || &tag[2..] == b"dc") {
+                let next_count = frames.len().checked_add(1).ok_or("AVI frame count overflow")?;
+                let live_bytes = u64::try_from(frame_bytes)
+                    .ok()
+                    .and_then(|b| b.checked_mul(u64::try_from(next_count).ok()?))
+                    .ok_or("AVI frame memory footprint overflow")?;
+                admit(crate::footage::DecodeBudgetProgress {
+                    width,
+                    height,
+                    frame_count: next_count,
+                    is_native_yuv: native_yuv,
+                    audio_bytes: 0,
+                    live_bytes,
+                })?;
                 budget.claim(frame_bytes)?;
                 budget.reserve(&mut frames, 1)?;
                 let packet = picture_span(span, expected, &budget)?.read(file, &budget)?;
@@ -3010,12 +3069,50 @@ pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::Precisio
             audio,
         });
     }
-    let standard = read_avi(path)?;
+    let standard = read_avi_budgeted(path, &mut |w, h, count, audio_bytes, live_bytes| {
+        admit(crate::footage::DecodeBudgetProgress {
+            width: w,
+            height: h,
+            frame_count: count,
+            is_native_yuv: false,
+            audio_bytes,
+            live_bytes,
+        })
+    })?;
     let bytes = picture_bytes(standard.width, standard.height, 9)?;
+    let total_rgb24 = u64::try_from(picture_bytes(standard.width, standard.height, 3)?)
+        .ok()
+        .and_then(|b| b.checked_mul(u64::try_from(standard.frames.len()).ok()?))
+        .ok_or("AVI clip RGB24 size overflow")?;
+    let rgb16_frame = u64::try_from(picture_bytes(standard.width, standard.height, 6)?)
+        .map_err(|_| "AVI clip RGB16 frame size overflow")?;
+    let mut audio_bytes = 0u64;
+    for sound in &standard.audio {
+        let track = u64::try_from(sound.samples.len())
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>() as u64))
+            .ok_or("AVI audio size overflow")?;
+        audio_bytes = audio_bytes.checked_add(track).ok_or("AVI audio size overflow")?;
+    }
     budget.claim(bytes.checked_mul(standard.frames.len()).ok_or("AVI clip size overflow")?)?;
     let mut frames = Vec::new();
     budget.reserve(&mut frames, standard.frames.len())?;
-    for rgb in &standard.frames {
+    for (idx, rgb) in standard.frames.iter().enumerate() {
+        let live_rgb16 = rgb16_frame
+            .checked_mul(u64::try_from(idx + 1).map_err(|_| "AVI frame index overflow")?)
+            .ok_or("AVI RGB16 size overflow")?;
+        let live_bytes = total_rgb24
+            .checked_add(live_rgb16)
+            .and_then(|b| b.checked_add(audio_bytes))
+            .ok_or("AVI conversion working set overflow")?;
+        admit(crate::footage::DecodeBudgetProgress {
+            width: standard.width,
+            height: standard.height,
+            frame_count: standard.frames.len(),
+            is_native_yuv: false,
+            audio_bytes,
+            live_bytes,
+        })?;
         frames.push(crate::footage::PrecisionFrame::Rgb16(
             disc_library::time_remap::Picture::from_rgb24(standard.width, standard.height, rgb)
                 .map_err(|e| e.to_string())?,
@@ -3282,6 +3379,7 @@ pub(crate) struct MkvPrecisionIndex {
     pub(crate) chroma: disc_library::time_remap::ChromaSubsampling,
     pub(crate) has_alpha: bool,
     pub(crate) color: disc_library::time_remap::ColorMetadata,
+    pub(crate) color_explicit: bool,
     pub(crate) codec: String,
     pub(crate) private: Vec<u8>,
     pub(crate) fourcc: [u8; 4],
@@ -3337,7 +3435,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         .color
         .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
     let fourcc = video.fourcc();
-    let (bit_depth, chroma, has_alpha, color) = match video.codec.as_str() {
+    let (bit_depth, chroma, has_alpha, color, color_explicit) = match video.codec.as_str() {
         "V_MPEGH/ISO/HEVC" => {
             let cfg = crate::hevc_av1::parse_hvcc(&video.private)?;
             let ch = match cfg.chroma_format {
@@ -3356,6 +3454,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                 ch,
                 false,
                 video.color.or(sps_col).unwrap_or(fallback_color),
+                video.color.is_some() || sps_col.is_some(),
             )
         }
         "V_MPEG4/ISO/AVC" | "V_VP9" | "V_AV1" => (
@@ -3363,6 +3462,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             disc_library::time_remap::ChromaSubsampling::Yuv420,
             false,
             fallback_color,
+            video.color.is_some(),
         ),
         "V_QUICKTIME" => {
             // The QuickTime ImageDescription carries the ProRes fourcc behind
@@ -3382,6 +3482,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                     },
                     profile.is_444(),
                     fallback_color,
+                    video.color.is_some(),
                 ),
                 None => {
                     return Err(format!(
@@ -3397,18 +3498,21 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
                 disc_library::time_remap::ChromaSubsampling::Yuv444,
                 true,
                 fallback_color,
+                video.color.is_some(),
             ),
             b"v210" => (
                 10u8,
                 disc_library::time_remap::ChromaSubsampling::Yuv422,
                 false,
                 fallback_color,
+                video.color.is_some(),
             ),
             other if crate::footage::yuv16_chroma_for_fourcc(other).is_some() => (
                 16u8,
                 crate::footage::yuv16_chroma_for_fourcc(other).unwrap(),
                 false,
                 fallback_color,
+                video.color.is_some(),
             ),
             _ => {
                 return Err(format!(
@@ -3459,6 +3563,7 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
         chroma,
         has_alpha,
         color,
+        color_explicit,
         codec: video.codec.clone(),
         private: video.private.clone(),
         fourcc,
@@ -4476,5 +4581,81 @@ mod tests {
         assert_eq!(parsed.number, 2);
         assert_eq!(parsed.language, *b"fra");
         assert_eq!(parsed.name, "French");
+    }
+
+    #[test]
+    fn matroska_precision_index_preserves_explicit_bt709_colour_flag() {
+        let build_mkv = |colour_children: Option<&[u8]>| -> Vec<u8> {
+            let mut geometry = [
+                element(&[0xB0], &[1]),
+                element(&[0xBA], &[1]),
+                element(&[0x2E, 0xB5, 0x24], b"b64a"),
+            ]
+            .concat();
+            if let Some(children) = colour_children {
+                geometry.extend(element(&[0x55, 0xB0], children));
+            }
+            let track = [
+                element(&[0xD7], &[1]),
+                element(&[0x83], &[1]),
+                element(&[0x86], b"V_UNCOMPRESSED"),
+                element(&[0x23, 0xE3, 0x83], &41_666_666u32.to_be_bytes()),
+                element(&[0xE0], &geometry),
+            ]
+            .concat();
+            let block = [
+                0x81, 0x00, 0x00, 0x80,
+                0xFF, 0xFF, 0x40, 0x00, 0x80, 0x00, 0xC0, 0x00,
+            ];
+            let cluster_body = [element(&[0xE7], &[0]), element(&[0xA3], &block)].concat();
+            let mut data = element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"matroska"));
+            let segment_body = [
+                element(&[0x15, 0x49, 0xA9, 0x66], &element(&[0x2A, 0xD7, 0xB1], &[1])),
+                element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)),
+                element(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body),
+            ]
+            .concat();
+            data.extend(element(&[0x18, 0x53, 0x80, 0x67], &segment_body));
+            data
+        };
+
+        // 1. Explicit BT.709 Matroska Colour tags must set color_explicit = true.
+        let bt709_colour = [
+            element(&[0x55, 0xB1], &[1]), // MatrixCoefficients = BT.709
+            element(&[0x55, 0xB2], &[16]),
+            element(&[0x55, 0xB9], &[1]), // Range = broadcast/limited
+            element(&[0x55, 0xBA], &[1]), // TransferCharacteristics = BT.709
+            element(&[0x55, 0xBB], &[1]), // Primaries = BT.709
+        ]
+        .concat();
+        let explicit_path = media_path("explicit-bt709.mkv");
+        std::fs::write(&explicit_path, build_mkv(Some(&bt709_colour))).unwrap();
+        let explicit_idx = probe_matroska_precision_index(&explicit_path).unwrap();
+        assert_eq!(explicit_idx.color, disc_library::time_remap::ColorMetadata::bt709());
+        assert!(explicit_idx.color_explicit, "explicit BT.709 Matroska tags must be preserved");
+        let explicit_header = crate::footage::probe_precision_header(&explicit_path).unwrap();
+        assert_eq!(explicit_header.color, disc_library::time_remap::ColorMetadata::bt709());
+        assert!(explicit_header.color_explicit, "probe_precision_header must preserve explicit BT.709");
+        let explicit_reader = crate::footage::PrecisionVideoReader::open(&explicit_path, 2).unwrap();
+        assert!(explicit_reader.header().color_explicit, "PrecisionVideoReader must preserve explicit BT.709");
+
+        // 2. Absent Colour element must keep color_explicit = false.
+        let untagged_path = media_path("untagged.mkv");
+        std::fs::write(&untagged_path, build_mkv(None)).unwrap();
+        let untagged_idx = probe_matroska_precision_index(&untagged_path).unwrap();
+        assert_eq!(untagged_idx.color, disc_library::time_remap::ColorMetadata::bt709());
+        assert!(!untagged_idx.color_explicit, "untagged Matroska must keep color_explicit = false");
+        let untagged_header = crate::footage::probe_precision_header(&untagged_path).unwrap();
+        assert!(!untagged_header.color_explicit);
+        let untagged_reader = crate::footage::PrecisionVideoReader::open(&untagged_path, 2).unwrap();
+        assert!(!untagged_reader.header().color_explicit);
+
+        // 3. Colour element carrying only BitsPerChannel (no primaries/transfer/matrix/range)
+        //    must still treat colourimetry as absent (color_explicit = false).
+        let bits_only_colour = element(&[0x55, 0xB2], &[16]);
+        let bits_only_path = media_path("bits-only.mkv");
+        std::fs::write(&bits_only_path, build_mkv(Some(&bits_only_colour))).unwrap();
+        let bits_only_idx = probe_matroska_precision_index(&bits_only_path).unwrap();
+        assert!(!bits_only_idx.color_explicit, "BitsPerChannel alone is not an explicit colour tag");
     }
 }
