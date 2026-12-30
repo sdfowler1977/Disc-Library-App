@@ -367,6 +367,16 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "subtitle_image_recognition" => {
+            // The confidence of a reading is a fraction of one, and the time a
+            // cue moves by may be a negative number of milliseconds.
+            props["minimum_confidence"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["review_threshold"] = json!({"type":"number","minimum":0.0,"maximum":1.0});
+            props["offset_ms"] = json!({"type":"integer"});
+            props["space_gap"] = json!({"type":"integer","minimum":0});
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["overwrite"] = json!({"type":"boolean"});
+        }
         "watch_folder_auto_convert" => {
             props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
             props["queue"] = text.clone();
