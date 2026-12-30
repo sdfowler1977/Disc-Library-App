@@ -38,6 +38,8 @@ the current request.
 | `temporal_smoothing` | 0.4 | Exponential time constant in seconds. Zero disables smoothing |
 | `drift_tracking` | 0.5 | Within-shot adaptation to changing neutral color. Zero holds each shot estimate before smoothing |
 | `workers` | 0 | Automatic CPU scheduling. A positive integer requests that many workers, independently of the resource mode |
+| `read_cache_frames` | 0 | Decoded frame cache capacity per reader. Zero scales automatically by resource mode (4 in Standard, 16 in Performance, uncapped full clip in YOLO); positive values floor at 2 |
+| `accelerator` | `auto` | Compute accelerator policy (`auto`, `gpu`, `npu`, `simd`, `cpu`). `auto` schedules compatible GPU, NPU, media, and CPU-vector accelerators by default with deterministic CPU fallback |
 | `bitrate_kbps` | 0 | Lossless output coding. A positive video bitrate selects variable-rate encoding for AVC or HEVC |
 | `overwrite` | false | Replace an existing regular destination atomically after successful verification |
 

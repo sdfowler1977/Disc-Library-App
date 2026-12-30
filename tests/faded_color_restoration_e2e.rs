@@ -346,18 +346,24 @@ fn served_rpc_exposes_controls_and_recovers_after_a_missing_source() {
         "drift_tracking",
         "temporal_smoothing",
         "workers",
+        "read_cache_frames",
+        "accelerator",
         "bitrate_kbps",
     ] {
         assert!(properties[field].is_object(), "missing {field}");
     }
     assert!(properties["workers"].get("maximum").is_none());
+    assert!(properties["read_cache_frames"].get("maximum").is_none());
     let result = movie_rpc::tool_call(
         port,
         &key,
         NAME,
-        json!({"source":source,"output":output,"action":"restore","workers":2}),
+        json!({"source":source,"output":output,"action":"restore","workers":2,"read_cache_frames":6,"accelerator":"auto"}),
     );
     assert_eq!(result["shot_count"], 3);
+    assert_eq!(result["read_cache_frames"], 6);
+    assert_eq!(result["accelerator"], "auto");
+    assert_eq!(result["compute"]["accelerators_enabled"], true);
     verify(&source, &output);
     let before = fs::read(&output).unwrap();
     let failed = movie_rpc::rpc_call(
@@ -554,4 +560,169 @@ fn tape_capture_keeps_pcm_and_fractional_frame_rate() {
     let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
     assert_eq!(audio.channels, 2);
     assert_eq!(audio.read_pcm_samples(&mut file).unwrap(), tape.samples);
+}
+
+#[test]
+fn accelerators_and_read_cache_frames_follow_resource_modes_and_explicit_overrides() {
+    let dir = scratch("accel-cache");
+    let source = dir.join("transfer.mp4");
+    recording(&source);
+
+    // 1. Automatic read_cache_frames scales across Standard, Performance, and uncapped YOLO,
+    //    and R20 accelerators are enabled by default in auto mode.
+    let std_run = success(cli(&dir, json!({"action":"analyze","source":source})));
+    assert_eq!(std_run["resource_mode"], "standard");
+    assert_eq!(std_run["read_cache_frames"], 4);
+    assert_eq!(std_run["accelerator"], "auto");
+    assert_eq!(std_run["compute"]["accelerators_enabled"], true);
+    assert!(!std_run["compute"]["cpu_isa"].as_array().unwrap().is_empty());
+
+    let perf_run = success(
+        command(&dir)
+            .args([
+                "--memory-budget-mode",
+                "performance",
+                "--faded-color-restoration",
+                "analyze",
+                &json!({"source":source}).to_string(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(perf_run["resource_mode"], "performance");
+    assert_eq!(perf_run["read_cache_frames"], 16);
+
+    let yolo_run = success(
+        command(&dir)
+            .args([
+                "--yolo",
+                "--faded-color-restoration",
+                "analyze",
+                &json!({"source":source}).to_string(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(yolo_run["resource_mode"], "yolo");
+    let yolo_cache = yolo_run["read_cache_frames"].as_u64().unwrap();
+    assert!(
+        yolo_cache >= 32 && yolo_cache > perf_run["read_cache_frames"].as_u64().unwrap(),
+        "expected uncapped YOLO cache > performance, got {yolo_run}"
+    );
+
+    // 2. Explicit read_cache_frames and saved defaults are honored without artificial clamping.
+    let saved = command(&dir)
+        .args([
+            "--settings-set",
+            &format!(r#"{NAME}={{"read_cache_frames":10,"accelerator":"simd"}}"#),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let from_saved = success(cli(&dir, json!({"action":"analyze","source":source})));
+    assert_eq!(from_saved["read_cache_frames"], 10);
+    assert_eq!(from_saved["accelerator"], "simd");
+    assert_eq!(from_saved["compute"]["accelerators_enabled"], false);
+
+    let explicit_large = success(cli(
+        &dir,
+        json!({"action":"analyze","source":source,"read_cache_frames":48,"accelerator":"auto"}),
+    ));
+    assert_eq!(explicit_large["read_cache_frames"], 48);
+    assert_eq!(explicit_large["accelerator"], "auto");
+    assert_eq!(explicit_large["compute"]["accelerators_enabled"], true);
+
+    // 3. Explicit accelerator modes produce bit-identical restored frames and truthful receipts.
+    let out_auto = dir.join("out_auto.mp4");
+    let out_auto_masked = dir.join("out_auto_masked.mp4");
+    let out_simd = dir.join("out_simd.mp4");
+    let out_cpu = dir.join("out_cpu.mp4");
+    let out_gpu_masked = dir.join("out_gpu_masked.mp4");
+
+    let r_auto = success(cli(
+        &dir,
+        json!({"source":source,"output":out_auto,"accelerator":"auto","read_cache_frames":9}),
+    ));
+    assert_eq!(r_auto["read_cache_frames"], 9);
+    assert_eq!(r_auto["compute"]["accelerators_enabled"], true);
+    assert_eq!(r_auto["compute"]["media_encoder"], "owned-h264");
+
+    let r_auto_masked = success(
+        command(&dir)
+            .env("CUDA_VISIBLE_DEVICES", "-1")
+            .args([
+                "--faded-color-restoration",
+                &json!({"source":source,"output":out_auto_masked,"accelerator":"auto","read_cache_frames":9}).to_string(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(r_auto_masked["compute"]["accelerators_enabled"], true);
+    assert_eq!(r_auto_masked["compute"]["gpu_npu_dispatches"], 0);
+
+    let r_simd = success(cli(
+        &dir,
+        json!({"source":source,"output":out_simd,"accelerator":"simd","read_cache_frames":6}),
+    ));
+    assert_eq!(r_simd["read_cache_frames"], 6);
+    assert_eq!(r_simd["compute"]["accelerators_enabled"], false);
+
+    let r_cpu = success(cli(
+        &dir,
+        json!({"source":source,"output":out_cpu,"accelerator":"cpu","read_cache_frames":5}),
+    ));
+    assert_eq!(r_cpu["read_cache_frames"], 5);
+    assert_eq!(r_cpu["compute"]["accelerators_enabled"], false);
+    assert_eq!(r_cpu["compute"]["selected_backend"], "cpu_scalar");
+
+    let r_gpu = success(
+        command(&dir)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .args([
+                "--faded-color-restoration",
+                &json!({"source":source,"output":out_gpu_masked,"accelerator":"gpu","bitrate_kbps":1500}).to_string(),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(r_gpu["compute"]["accelerators_enabled"], true);
+    assert_eq!(r_gpu["compute"]["fallback_used"], true);
+    assert!(r_gpu["compute"]["fallback_reason"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+
+    let pics_cpu = pictures(&out_cpu);
+    let pics_simd = pictures(&out_simd);
+    let pics_auto_masked = pictures(&out_auto_masked);
+    let pics_auto = pictures(&out_auto);
+    assert_eq!(pics_simd, pics_cpu);
+    assert_eq!(pics_auto_masked, pics_cpu);
+    if r_auto["compute"]["gpu_npu_dispatches"].as_u64().unwrap_or(0) > 0 {
+        assert_eq!(pics_auto.len(), pics_cpu.len());
+        for (a, b) in pics_auto.iter().zip(&pics_cpu) {
+            assert_eq!(a.0, b.0);
+            assert!(a.1.iter().zip(&b.1).all(|(x, y)| x.abs_diff(*y) <= 1));
+            assert!(a.2.iter().zip(&b.2).all(|(x, y)| x.abs_diff(*y) <= 1));
+        }
+    } else {
+        assert_eq!(pics_auto, pics_cpu);
+    }
+    verify(&source, &out_auto);
+    assert_eq!(pictures(&out_gpu_masked).len(), DELTAS.len());
+
+    // 4. Scoped failure isolation for invalid accelerator or read_cache_frames.
+    let protected = dir.join("protected.mp4");
+    fs::write(&protected, b"keep-me").unwrap();
+    for bad in [
+        json!({"source":source,"output":protected,"overwrite":true,"accelerator":"quantum"}),
+        json!({"source":source,"output":protected,"overwrite":true,"read_cache_frames":-3}),
+    ] {
+        let refused = cli(&dir, bad);
+        assert!(!refused.status.success());
+        assert_eq!(fs::read(&protected).unwrap(), b"keep-me");
+    }
 }

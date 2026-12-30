@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:70068cada249fdf25b384b2efb380841b292e55bdf592d38b1a8df00e14f702b",
+  "content_digest": "sha256:576546ce745048a2ee9c625ef96078cbe7cb6486f056d2a6e257d767f3afe302",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -262,6 +262,26 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "kaleidoscope": {
+      "label": "Kaleidoscope",
+      "fields": [
+        "source:path",
+        "output:path",
+        "segments:uint",
+        "center_x:float",
+        "center_y:float",
+        "rotation:float",
+        "source_rotation:float",
+        "zoom:float",
+        "blend:float",
+        "edge_mode:choice:mirror|clamp|wrap|transparent|color",
+        "edge_color:text",
+        "sampling:choice:bicubic|bilinear|lanczos",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|rotation.float|zoom.float|easing.text",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
@@ -3023,6 +3043,8 @@
         "cut_threshold:float",
         "drift_tracking:float",
         "bitrate_kbps:uint",
+        "read_cache_frames:uint",
+        "accelerator:choice:auto|gpu|npu|simd|cpu",
         "overwrite:bool"
       ]
     },

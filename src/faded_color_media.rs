@@ -13,7 +13,9 @@ use crate::media_pipeline::{
 use crate::memory_budget::{effective_config, BudgetLease};
 use crate::tape_media::{self, LoadedMedia, MediaFieldOrder};
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
-use disc_library::faded_color_restoration::{Analysis, Plan, Settings};
+use disc_library::faded_color_restoration::{
+    gpu_masked_by_env, AcceleratorMode, Analysis, ComputeReceipt, Plan, Settings,
+};
 use serde_json::{json, Map, Value};
 use std::fs::{self, File};
 use std::io::Read;
@@ -23,6 +25,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 type R<T> = Result<T, String>;
 
 pub const OPERATION: &str = "faded_color_restoration";
+
+/// Resolve whether hardware accelerators are enabled under the active R20
+/// scheduling policy (enabled by default unless explicitly disabled).
+fn accelerators_enabled_by_policy() -> bool {
+    if std::env::var("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return false;
+    }
+    if !crate::overrides::accelerators_enabled() {
+        return false;
+    }
+    let extra = crate::overrides::load_extra_settings();
+    if crate::overrides::resolve_force_software(&extra).value {
+        return false;
+    }
+    true
+}
+
+fn resolve_hw_accelerators(mode: AcceleratorMode) -> bool {
+    match mode {
+        AcceleratorMode::Cpu | AcceleratorMode::Simd => false,
+        AcceleratorMode::Auto => accelerators_enabled_by_policy(),
+        AcceleratorMode::Gpu | AcceleratorMode::Npu => true,
+    }
+}
 
 fn tuning(input: &Map<String, Value>) -> R<(Settings, u32)> {
     let mut config = Settings::default();
@@ -57,6 +86,16 @@ fn tuning(input: &Map<String, Value>) -> R<(Settings, u32)> {
                 config.workers =
                     usize::try_from(unsigned()?).map_err(|_| "Worker count overflows")?
             }
+            "read_cache_frames" => {
+                config.read_cache_frames =
+                    usize::try_from(unsigned()?).map_err(|_| "Read cache frame count overflows")?
+            }
+            "accelerator" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("{name} needs a text value"))?;
+                config.accelerator = AcceleratorMode::parse(text)?;
+            }
             "bitrate_kbps" => {
                 bitrate = u32::try_from(unsigned()?).map_err(|_| "Video bitrate overflows")?
             }
@@ -90,6 +129,7 @@ struct Source {
     rate: (u32, u32),
     audio: usize,
     format: &'static str,
+    read_cache_frames: usize,
     _memory: BudgetLease,
 }
 
@@ -108,75 +148,84 @@ impl Source {
         let format = crate::engine_cli::scope_container(path)?;
         let yolo = effective_config().mode.is_yolo();
         let mut memory = BudgetLease::empty();
-        let (decoder, count, rate, audio, width, height, depth, retained) = if is_tape {
-            memory.resize(OPERATION, meta.len().saturating_mul(8), yolo)?;
-            let tape = tape_media::load_media(
-                path.to_str().ok_or("Invalid tape path")?,
-                None,
-                MediaFieldOrder::Unknown,
-            )?;
-            let info = (
-                tape.frames.len(),
-                tape.fps,
-                tape.audio_tracks.len(),
-                tape.width,
-                tape.height,
-            );
-            (
-                Decoder::Tape(tape),
-                info.0,
-                info.1,
-                info.2,
-                info.3,
-                info.4,
-                8,
-                memory.reserved_bytes(),
-            )
-        } else {
-            let probe = footage::probe_precision_header(path)?;
-            let pixels = (probe.width as u64).saturating_mul(probe.height as u64);
-            let estimate = if probe.supports_streaming {
-                0
+        let (decoder, count, rate, audio, width, height, depth, retained, read_cache_frames) =
+            if is_tape {
+                memory.resize(OPERATION, meta.len().saturating_mul(8), yolo)?;
+                let tape = tape_media::load_media(
+                    path.to_str().ok_or("Invalid tape path")?,
+                    None,
+                    MediaFieldOrder::Unknown,
+                )?;
+                let info = (
+                    tape.frames.len(),
+                    tape.fps,
+                    tape.audio_tracks.len(),
+                    tape.width,
+                    tape.height,
+                );
+                let cache_frames =
+                    settings.effective_read_cache_frames(topology.memory.policy, info.0);
+                (
+                    Decoder::Tape(tape),
+                    info.0,
+                    info.1,
+                    info.2,
+                    info.3,
+                    info.4,
+                    8,
+                    memory.reserved_bytes(),
+                    cache_frames,
+                )
             } else {
-                pixels
-                    .saturating_mul(probe.frame_count as u64)
-                    .saturating_mul(16)
-                    .saturating_add(meta.len().saturating_mul(3))
-                    .saturating_add(probe.estimated_audio_bytes)
-            };
-            memory.resize(
-                OPERATION,
-                estimate.saturating_add(pixels.saturating_mul(64)),
-                yolo,
-            )?;
-            let reader = PrecisionVideoReader::open(path, 2)?;
-            let header = reader.header();
-            let info = (
-                header.frame_count,
-                header.fps,
-                header.audio_tracks,
-                header.width,
-                header.height,
-                if header.is_native_yuv {
-                    header.bit_depth
+                let probe = footage::probe_precision_header(path)?;
+                let pixels = (probe.width as u64).saturating_mul(probe.height as u64);
+                let read_cache_frames = settings
+                    .effective_read_cache_frames(topology.memory.policy, probe.frame_count);
+                let cache_slots = read_cache_frames.min(probe.frame_count.max(1)) as u64;
+                let cache_estimate = pixels.saturating_mul(16).saturating_mul(cache_slots);
+                let estimate = if probe.supports_streaming {
+                    cache_estimate
                 } else {
-                    16
-                },
-            );
-            let retained = estimate
-                .max(reader.cache_resident_bytes())
-                .saturating_add(reader.decode_group_bytes()?);
-            (
-                Decoder::Movie(reader),
-                info.0,
-                info.1,
-                info.2,
-                info.3,
-                info.4,
-                info.5,
-                retained,
-            )
-        };
+                    pixels
+                        .saturating_mul(probe.frame_count as u64)
+                        .saturating_mul(16)
+                        .saturating_add(meta.len().saturating_mul(3))
+                        .saturating_add(probe.estimated_audio_bytes)
+                };
+                memory.resize(
+                    OPERATION,
+                    estimate.saturating_add(pixels.saturating_mul(64)),
+                    yolo,
+                )?;
+                let reader = PrecisionVideoReader::open(path, read_cache_frames)?;
+                let header = reader.header();
+                let info = (
+                    header.frame_count,
+                    header.fps,
+                    header.audio_tracks,
+                    header.width,
+                    header.height,
+                    if header.is_native_yuv {
+                        header.bit_depth
+                    } else {
+                        16
+                    },
+                );
+                let retained = estimate
+                    .max(reader.cache_resident_bytes())
+                    .saturating_add(reader.decode_group_bytes()?);
+                (
+                    Decoder::Movie(reader),
+                    info.0,
+                    info.1,
+                    info.2,
+                    info.3,
+                    info.4,
+                    info.5,
+                    retained,
+                    read_cache_frames,
+                )
+            };
         if count == 0 || rate.0 == 0 || rate.1 == 0 {
             return Err("Source needs timed video pictures".into());
         }
@@ -194,6 +243,7 @@ impl Source {
             rate,
             audio,
             format,
+            read_cache_frames,
             _memory: memory,
         })
     }
@@ -257,7 +307,126 @@ impl Source {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn i420_to_nv12(y: &[u8], u: &[u8], v: &[u8], dst: &mut Vec<u8>) {
+    let uv = u.len().min(v.len());
+    dst.clear();
+    dst.reserve(y.len() + uv * 2);
+    dst.extend_from_slice(y);
+    for i in 0..uv {
+        dst.push(u[i]);
+        dst.push(v[i]);
+    }
+}
+
+enum HardwareAvc {
+    #[cfg(windows)]
+    Mf(disc_os_ffi::media_mf::MfLiveVideoEncoder),
+    #[cfg(target_os = "linux")]
+    Nvenc(disc_os_ffi::media_linux::NvencLiveVideoEncoder),
+    #[cfg(target_os = "linux")]
+    Vulkan(disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder),
+    #[cfg(target_os = "linux")]
+    Vaapi(disc_os_ffi::media_linux::VaapiLiveVideoEncoder),
+}
+
+impl HardwareAvc {
+    fn open(width: usize, height: usize, fps: u32, bitrate_kbps: u32) -> R<Self> {
+        let safe_w = width.max(2) as u32;
+        let safe_h = height.max(2) as u32;
+        let safe_fps = fps.max(1);
+        let safe_br = bitrate_kbps.max(1);
+        let mut errors = Vec::new();
+        #[cfg(windows)]
+        {
+            use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
+            match MfLiveVideoEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                safe_w,
+                safe_h,
+                safe_fps,
+                safe_br,
+                1,
+                true,
+            ) {
+                Ok(hw) => return Ok(Self::Mf(hw)),
+                Err(e) => errors.push(format!("Media Foundation: {e}")),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use disc_os_ffi::media_linux::{
+                NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
+            };
+            match NvencLiveVideoEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                safe_w,
+                safe_h,
+                safe_fps,
+                safe_br,
+                1,
+            ) {
+                Ok(hw) => return Ok(Self::Nvenc(hw)),
+                Err(e) => errors.push(format!("NVENC: {e}")),
+            }
+            match disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                safe_w,
+                safe_h,
+                safe_fps,
+                safe_br,
+                1,
+            ) {
+                Ok(hw) => return Ok(Self::Vulkan(hw)),
+                Err(e) => errors.push(format!("Vulkan Video: {e}")),
+            }
+            match VaapiLiveVideoEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                safe_w,
+                safe_h,
+                safe_fps,
+                safe_br,
+                1,
+            ) {
+                Ok(hw) => return Ok(Self::Vaapi(hw)),
+                Err(e) => errors.push(format!("VA-API: {e}")),
+            }
+        }
+        if errors.is_empty() {
+            Err("no hardware H.264 encoder compiled for this platform".into())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            #[cfg(windows)]
+            Self::Mf(_) => "hw-h264-media-foundation",
+            #[cfg(target_os = "linux")]
+            Self::Nvenc(_) => "hw-h264-nvenc",
+            #[cfg(target_os = "linux")]
+            Self::Vulkan(_) => "hw-h264-vulkan-video",
+            #[cfg(target_os = "linux")]
+            Self::Vaapi(_) => "hw-h264-vaapi",
+        }
+    }
+}
+
 enum Encoder {
+    HwAvc {
+        hw: Box<HardwareAvc>,
+        fallback: Box<RealH264Encoder>,
+        fps: u32,
+        nv12: Vec<u8>,
+        avcc_record: Option<Vec<u8>>,
+        used_fallback: bool,
+        frames_emitted: usize,
+    },
     Avc(Box<RealH264Encoder>),
     Hevc(Box<HevcPrecisionIntraEncoder>, u8),
     Rgba,
@@ -265,7 +434,14 @@ enum Encoder {
 }
 
 impl Encoder {
-    fn new(first: &YuvPicture, source: &Source, mov: bool, bitrate: u32) -> R<(Self, IntraFormat)> {
+    fn new(
+        first: &YuvPicture,
+        source: &Source,
+        settings: Settings,
+        topology: &ComputeTopology,
+        mov: bool,
+        bitrate: u32,
+    ) -> R<(Self, IntraFormat, Option<String>)> {
         let w = first.width() as usize;
         let h = first.height() as usize;
         let color = first.color();
@@ -288,6 +464,7 @@ impl Encoder {
         } else {
             RateControlMode::Vbr
         };
+        let mut hw_fallback_note: Option<String> = None;
         let encoder = if first.alpha().is_some() || depth == 16 {
             if !mov || bitrate != 0 {
                 return Err("Use lossless MOV (bitrate_kbps 0) for 16-bit video or alpha".into());
@@ -313,9 +490,34 @@ impl Encoder {
             cfg.transfer_characteristics = u8::try_from(color.transfer_characteristics).ok();
             cfg.matrix_coefficients = u8::try_from(color.matrix_coefficients).ok();
             cfg.full_range = color.full_range;
-            let encoder = RealH264Encoder::with_config(cfg);
-            format.config = Some((*b"avcC", encoder.avcc_record()));
-            Self::Avc(Box::new(encoder))
+            let sw = RealH264Encoder::with_config(cfg);
+            format.config = Some((*b"avcC", sw.avcc_record()));
+            let want_hw = bitrate > 0
+                && topology.accelerators_enabled
+                && !gpu_masked_by_env()
+                && matches!(settings.accelerator, AcceleratorMode::Auto | AcceleratorMode::Gpu);
+            if want_hw {
+                let nominal_fps = ((f64::from(fps.0) / f64::from(fps.1)).round() as u32).max(1);
+                match HardwareAvc::open(w, h, nominal_fps, bitrate) {
+                    Ok(hw) => Self::HwAvc {
+                        hw: Box::new(hw),
+                        fallback: Box::new(sw),
+                        fps: nominal_fps,
+                        nv12: Vec::new(),
+                        avcc_record: None,
+                        used_fallback: false,
+                        frames_emitted: 0,
+                    },
+                    Err(err) => {
+                        hw_fallback_note = Some(format!(
+                            "hardware H.264 encoder unavailable ({err}); executed on multicore CPU"
+                        ));
+                        Self::Avc(Box::new(sw))
+                    }
+                }
+            } else {
+                Self::Avc(Box::new(sw))
+            }
         } else {
             let encoder = HevcPrecisionIntraEncoder::with_rate_control(
                 w,
@@ -332,11 +534,126 @@ impl Encoder {
             format.config = Some((*b"hvcC", encoder.hvcc()));
             Self::Hevc(Box::new(encoder), depth)
         };
-        Ok((encoder, format))
+        Ok((encoder, format, hw_fallback_note))
+    }
+
+    fn backend_label(&self) -> &'static str {
+        match self {
+            Self::HwAvc {
+                hw,
+                used_fallback,
+                ..
+            } => {
+                if *used_fallback {
+                    "owned-h264"
+                } else {
+                    hw.label()
+                }
+            }
+            Self::Avc(_) => "owned-h264",
+            Self::Hevc(_, _) => "owned-hevc",
+            Self::Rgba => "b64a",
+            Self::Planar => "yuv16",
+        }
+    }
+
+    fn updated_avcc(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::HwAvc {
+                avcc_record,
+                used_fallback,
+                fallback,
+                ..
+            } => {
+                if *used_fallback {
+                    Some(fallback.avcc_record())
+                } else {
+                    avcc_record.clone()
+                }
+            }
+            _ => None,
+        }
     }
 
     fn encode(&mut self, frame: &YuvPicture, time: f64, topology: &ComputeTopology) -> R<Vec<u8>> {
         match self {
+            Self::HwAvc {
+                hw,
+                fallback,
+                fps,
+                nv12,
+                avcc_record,
+                used_fallback,
+                frames_emitted,
+            } => {
+                let (y, u, v) = frame.to_yuv420p8();
+                if !*used_fallback {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    {
+                        i420_to_nv12(&y, &u, &v, nv12);
+                        let pts_us = (time * 1e6).round() as u64;
+                        let packets = match hw.as_mut() {
+                            #[cfg(windows)]
+                            HardwareAvc::Mf(enc) => {
+                                let dur_hns = 10_000_000i64 / i64::from((*fps).max(1));
+                                let pts_hns = (pts_us as i64).saturating_mul(10);
+                                enc.encode_frame(nv12, pts_hns, dur_hns, true)
+                            }
+                            #[cfg(target_os = "linux")]
+                            HardwareAvc::Nvenc(enc) => {
+                                let dur_us = 1_000_000u64 / u64::from((*fps).max(1));
+                                enc.encode_frame(nv12, pts_us, dur_us, true)
+                            }
+                            #[cfg(target_os = "linux")]
+                            HardwareAvc::Vulkan(enc) => {
+                                let dur_us = 1_000_000u64 / u64::from((*fps).max(1));
+                                enc.encode_frame(nv12, pts_us, dur_us, true)
+                            }
+                            #[cfg(target_os = "linux")]
+                            HardwareAvc::Vaapi(enc) => {
+                                let dur_us = 1_000_000u64 / u64::from((*fps).max(1));
+                                enc.encode_frame(nv12, pts_us, dur_us, true)
+                            }
+                        };
+                        if let Ok(mut pkts) = packets {
+                            if pkts.len() == 1 && pkts[0].keyframe && !pkts[0].sample.is_empty() {
+                                let pkt = pkts.remove(0);
+                                if let Some(cfg) = pkt.config_record.filter(|c| !c.is_empty()) {
+                                    *avcc_record = Some(cfg);
+                                }
+                                if avcc_record.is_some() {
+                                    *frames_emitted += 1;
+                                    return Ok(pkt.sample);
+                                }
+                            }
+                        }
+                        if *frames_emitted > 0 {
+                            return Err(
+                                "Hardware H.264 encoder failed mid-stream; rerun with accelerator cpu"
+                                    .into(),
+                            );
+                        }
+                        *used_fallback = true;
+                    }
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    {
+                        *used_fallback = true;
+                    }
+                }
+                let (sample, _) = fallback.encode_yuv420p_checked(
+                    topology,
+                    &y,
+                    &u,
+                    &v,
+                    (time * 1e6).round() as u64,
+                    true,
+                )?;
+                if !sample.keyframe {
+                    return Err("Expected an independently decodable video frame".into());
+                }
+                *frames_emitted += 1;
+                Ok(sample.avcc_sample)
+            }
             Self::Avc(encoder) => {
                 let (y, u, v) = frame.to_yuv420p8();
                 let (sample, _) = encoder.encode_yuv420p_checked(
@@ -540,12 +857,20 @@ impl Export<'_> {
         &self,
         source: &mut Source,
         plan: &Plan,
+        settings: Settings,
         topology: &ComputeTopology,
+        receipt: &mut ComputeReceipt,
         cancel: &dyn Fn() -> bool,
     ) -> R<Value> {
         check_cancel(cancel)?;
         let first = source.frame(0)?;
-        let (mut encoder, format) = Encoder::new(&first, source, self.mov, self.bitrate)?;
+        let (mut encoder, mut format, hw_note) =
+            Encoder::new(&first, source, settings, topology, self.mov, self.bitrate)?;
+        if let Some(note) = hw_note {
+            if receipt.fallback_reason.is_none() {
+                receipt.fallback_reason = Some(note);
+            }
+        }
         let codec = String::from_utf8_lossy(&format.codec).into_owned();
         let (temporary, mut file) =
             mp4::open_unique_scratch_file(self.output, if self.mov { "mov" } else { "mp4" })?;
@@ -560,30 +885,34 @@ impl Export<'_> {
             },
             _ => None,
         };
-        let mut write_frames = |count: usize, write: &mut dyn FnMut(&[u8]) -> R<()>| -> R<()> {
-            if count != source.count {
-                return Err("Source frame count changed".into());
-            }
-            for i in 0..count {
-                check_cancel(cancel)?;
-                // An untouched RGB sample must avoid even the last bit of
-                // rounding from a round trip through the working matrix.
-                if matches!(encoder, Encoder::Rgba) && plan.corrections[i] == Default::default() {
-                    if let Decoder::Movie(reader) = &mut source.decoder {
-                        if let PrecisionFrame::Rgb16(pic) = reader.load_frame(i)? {
-                            write(&footage::pack_b64a(&pic))?;
-                            continue;
+        let mut write_frames =
+            |count: usize, write: &mut dyn FnMut(&[u8]) -> R<()>| -> R<Option<Vec<u8>>> {
+                if count != source.count {
+                    return Err("Source frame count changed".into());
+                }
+                for i in 0..count {
+                    check_cancel(cancel)?;
+                    // An untouched RGB sample must avoid even the last bit of
+                    // rounding from a round trip through the working matrix.
+                    if matches!(encoder, Encoder::Rgba) && plan.corrections[i] == Default::default()
+                    {
+                        if let Decoder::Movie(reader) = &mut source.decoder {
+                            if let PrecisionFrame::Rgb16(pic) = reader.load_frame(i)? {
+                                write(&footage::pack_b64a(&pic))?;
+                                continue;
+                            }
                         }
                     }
+                    let frame = source.frame(i)?;
+                    let (restored, frame_receipt) =
+                        plan.restore_with_receipt(i, &frame, topology)?;
+                    receipt.merge(&frame_receipt);
+                    let sample = encoder.encode(&restored, source.time(i), topology)?;
+                    check_cancel(cancel)?;
+                    write(&sample)?;
                 }
-                let frame = source.frame(i)?;
-                let restored = plan.restore(i, &frame, topology)?;
-                let sample = encoder.encode(&restored, source.time(i), topology)?;
-                check_cancel(cancel)?;
-                write(&sample)?;
-            }
-            Ok(())
-        };
+                Ok(encoder.updated_avcc())
+            };
         if iso {
             render_intra(
                 self.source,
@@ -591,7 +920,9 @@ impl Export<'_> {
                 self.mov,
                 cancel,
                 |_, count, write| {
-                    write_frames(count, write)?;
+                    if let Some(avcc) = write_frames(count, write)? {
+                        format.config = Some((*b"avcC", avcc));
+                    }
                     Ok(format)
                 },
             )?;
@@ -621,14 +952,17 @@ impl Export<'_> {
                 color.matrix_coefficients,
                 color.full_range,
             );
-            write_frames(plan.corrections.len(), &mut |sample| {
+            if let Some(avcc) = write_frames(plan.corrections.len(), &mut |sample| {
                 writer.write_video_sample(sample, true)
-            })?;
+            })? {
+                writer.set_video_codec(format.codec, *b"avcC", avcc);
+            }
             timeline(&mut writer, source)?;
             write_audio(source, self.source, &mut writer, cancel)?;
             check_cancel(cancel)?;
             writer.finish()?;
         }
+        receipt.media_encoder = Some(encoder.backend_label().to_owned());
         file.sync_all()
             .map_err(|e| format!("Cannot sync video: {e}"))?;
         drop(file);
@@ -640,7 +974,9 @@ impl Export<'_> {
         {
             return Err("Staged video dimensions, frame count or soundtrack count changed".into());
         }
-        let mut verification = PrecisionVideoReader::open(&stage.0, 2)?;
+        let verify_cache_frames =
+            settings.effective_read_cache_frames(topology.memory.policy, source.count);
+        let mut verification = PrecisionVideoReader::open(&stage.0, verify_cache_frames)?;
         verification.load_frame(0)?;
         verification.load_frame(source.count - 1)?;
         drop(verification);
@@ -704,9 +1040,10 @@ fn run(input: &Value, cancel: &dyn Fn() -> bool) -> R<Value> {
         }
         _ => return Err("Choose analyze or restore".into()),
     };
-    let topology = active_topology(false);
+    let topology = active_topology(resolve_hw_accelerators(settings.accelerator));
     let mut source = Source::open(input_path, settings, &topology)?;
     let plan = source.analyze(settings, &topology, cancel)?;
+    let mut receipt = plan.compute_receipt(&topology);
     let shots: Vec<_> = plan.shots.iter().map(|shot| {
         let correction = plan.corrections[(shot.start + shot.end) / 2];
         json!({
@@ -726,12 +1063,15 @@ fn run(input: &Value, cancel: &dyn Fn() -> bool) -> R<Value> {
         "frames":source.count, "frame_rate":source.rate, "audio_tracks":source.audio,
         "duration_seconds":source.time(source.count), "shot_count":shots.len(), "shots":shots,
         "settings":options, "workers":settings.worker_count(&topology), "threads_used":plan.threads,
+        "read_cache_frames":source.read_cache_frames, "accelerator":settings.accelerator.key(),
         "resource_mode":effective_config().mode.key()});
     check_cancel(cancel)?;
     if let Some(export) = export {
-        response["video"] = export.render(&mut source, &plan, &topology, cancel)?;
+        response["video"] =
+            export.render(&mut source, &plan, settings, &topology, &mut receipt, cancel)?;
         response["output"] = input["output"].clone();
     }
+    response["compute"] = receipt.to_json();
     Ok(response)
 }
 
@@ -788,5 +1128,57 @@ mod tests {
         for i in 0..3 {
             assert_eq!(mp4::read_sample(&mut file, &tracks[0], i).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn faded_color_restoration_wires_default_accelerators_and_configurable_read_cache() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-accel-cache");
+        let source = data.path.join("input.mov");
+        let output = data.path.join("output.mov");
+        let mut movie = Mp4Writer::create(&source, 32, 32, 25, &Default::default(), &[]).unwrap();
+        movie.set_brand(Mp4Brand::QuickTime);
+        movie.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        let bytes: Vec<_> = (0..1024)
+            .flat_map(|x| {
+                let light = 8000 + x * 44;
+                [u16::MAX, light + 2048, light, light - 1024]
+                    .into_iter()
+                    .flat_map(u16::to_be_bytes)
+            })
+            .collect();
+        for _ in 0..3 {
+            movie.write_video_sample(&bytes, true).unwrap();
+        }
+        movie.finish().unwrap();
+
+        let auto = run(
+            &json!({"action":"analyze","source":source}),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(auto["accelerator"], "auto");
+        assert_eq!(auto["compute"]["accelerators_enabled"], true);
+        assert_eq!(
+            auto["read_cache_frames"],
+            disc_library::faded_color_restoration::DEFAULT_STANDARD_READ_CACHE_FRAMES
+        );
+
+        let explicit = run(
+            &json!({
+                "action":"restore",
+                "source":source,
+                "output":output,
+                "accelerator":"cpu",
+                "read_cache_frames":11
+            }),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(explicit["accelerator"], "cpu");
+        assert_eq!(explicit["compute"]["accelerators_enabled"], false);
+        assert_eq!(explicit["compute"]["selected_backend"], "cpu_scalar");
+        assert_eq!(explicit["compute"]["media_encoder"], "b64a");
+        assert_eq!(explicit["read_cache_frames"], 11);
     }
 }

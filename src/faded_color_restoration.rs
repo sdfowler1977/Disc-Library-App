@@ -2,11 +2,229 @@
 //! source signal's own code range. Only coefficients cross a shot boundary.
 //! The decoder can discard each picture as soon as it has been measured.
 
-use crate::media_pipeline::compute::{parallel_map_workers, ComputeTopology};
+use crate::media_pipeline::{
+    compute::{parallel_map_workers, ComputeTopology},
+    types::MemoryPolicy,
+};
 use crate::time_remap::{ChromaSubsampling, YuvPicture};
+use serde_json::{json, Value};
 use std::ops::Range;
 
 type Result<T> = std::result::Result<T, String>;
+
+/// Minimum decoded frame cache capacity per video reader.
+pub const MIN_READ_CACHE_FRAMES: usize = 2;
+
+/// Default automatic decoded frame cache capacity in Standard mode.
+pub const DEFAULT_STANDARD_READ_CACHE_FRAMES: usize = 4;
+
+/// Default automatic decoded frame cache capacity in Performance mode.
+pub const DEFAULT_PERFORMANCE_READ_CACHE_FRAMES: usize = 16;
+
+/// Minimum automatic decoded frame cache capacity in YOLO mode; longer clips
+/// scale to the full clip length without an artificial software cache cap.
+pub const DEFAULT_YOLO_MIN_READ_CACHE_FRAMES: usize = 32;
+
+/// Resolve effective decoded frame cache capacity from the runtime setting,
+/// active R16 resource policy, and source frame count.
+///
+/// - Positive explicit values are honored without capping (floored at
+///   `MIN_READ_CACHE_FRAMES` to match `PrecisionVideoReader`).
+/// - Zero selects automatically from the active Standard, Performance, or YOLO
+///   resource mode.
+pub fn resolve_read_cache_frames(
+    requested: usize,
+    policy: MemoryPolicy,
+    frame_count: usize,
+) -> usize {
+    if requested > 0 {
+        requested.max(MIN_READ_CACHE_FRAMES)
+    } else {
+        match policy {
+            MemoryPolicy::Standard => DEFAULT_STANDARD_READ_CACHE_FRAMES,
+            MemoryPolicy::Performance => DEFAULT_PERFORMANCE_READ_CACHE_FRAMES,
+            MemoryPolicy::Yolo => frame_count.max(DEFAULT_YOLO_MIN_READ_CACHE_FRAMES),
+        }
+    }
+}
+
+/// Compute accelerator policy for faded-color restoration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceleratorMode {
+    /// Discover and schedule compatible GPU, NPU, media, and CPU-vector
+    /// accelerators by default (R20), falling back deterministically to
+    /// multicore CPU when unavailable or over budget.
+    Auto,
+    /// Prefer verified OS-native GPU compute/media accelerators with CPU fallback.
+    Gpu,
+    /// Prefer verified OS-native NPU compute accelerators with CPU fallback.
+    Npu,
+    /// Use runtime-dispatched multicore CPU SIMD vector kernels without
+    /// discrete GPU/NPU offload.
+    Simd,
+    /// Explicitly disable hardware and SIMD accelerators (scalar multicore CPU).
+    Cpu,
+}
+
+impl AcceleratorMode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Npu => "npu",
+            Self::Simd => "simd",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "gpu" => Ok(Self::Gpu),
+            "npu" => Ok(Self::Npu),
+            "simd" => Ok(Self::Simd),
+            "cpu" => Ok(Self::Cpu),
+            other => Err(format!(
+                "Unknown accelerator {other:?}; expected one of auto, gpu, npu, simd, cpu"
+            )),
+        }
+    }
+}
+
+/// True when GPU/NPU probing is masked via `CUDA_VISIBLE_DEVICES=""` or `"-1"`.
+pub fn gpu_masked_by_env() -> bool {
+    std::env::var_os("CUDA_VISIBLE_DEVICES")
+        .is_some_and(|value| value.is_empty() || value == "-1")
+}
+
+/// Snapshot of OS-discovered accelerators without touching masked GPU devices.
+pub fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
+    if gpu_masked_by_env() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut found = disc_os_ffi::accel::accelerators();
+    found.sort_by(|a, b| {
+        (a.device.kind.label(), &a.device.name, &a.device.path)
+            .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+    });
+    let summary = found
+        .iter()
+        .map(|a| {
+            json!({
+                "kind": a.device.kind.label().to_ascii_lowercase(),
+                "name": a.device.name,
+                "path": a.device.path,
+                "unified": a.unified,
+                "compute": a.compute,
+                "device_bytes": a.device_bytes,
+                "shared_bytes": a.shared_bytes,
+            })
+        })
+        .collect();
+    (found, summary)
+}
+
+/// Measured R20 execution receipt for faded-color restoration.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComputeReceipt {
+    pub requested_accelerator: String,
+    pub accelerators_enabled: bool,
+    pub selected_backend: String,
+    pub device_class: String,
+    pub device_name: String,
+    pub cpu_isa: Vec<String>,
+    pub media_encoder: Option<String>,
+    pub unified_memory: bool,
+    pub gpu_npu_dispatches: u64,
+    pub transfer_bytes: u64,
+    pub fallback_used: bool,
+    pub fallback_reason: Option<String>,
+    pub discovered_accelerators: Vec<Value>,
+}
+
+impl ComputeReceipt {
+    pub fn cpu_baseline(
+        settings: Settings,
+        topology: &ComputeTopology,
+        workers: usize,
+        simd_executed: bool,
+        fallback_used: bool,
+        fallback_reason: Option<String>,
+    ) -> Self {
+        let (accels, discovered) = discover_accelerators_snapshot();
+        let backend = disc_os_ffi::simd_kernels::faded_color_vector_backend(simd_executed);
+        let device_class = if backend == "cpu_scalar" {
+            "cpu"
+        } else {
+            "cpu_vector"
+        };
+        let unified = topology.memory.unified_memory || accels.iter().any(|a| a.unified);
+        Self {
+            requested_accelerator: settings.accelerator.key().to_owned(),
+            accelerators_enabled: topology.accelerators_enabled,
+            selected_backend: backend.to_owned(),
+            device_class: device_class.to_owned(),
+            device_name: format!("Host CPU ({workers} threads, {backend})"),
+            cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            media_encoder: None,
+            unified_memory: unified,
+            gpu_npu_dispatches: 0,
+            transfer_bytes: 0,
+            fallback_used,
+            fallback_reason,
+            discovered_accelerators: discovered,
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.gpu_npu_dispatches = self
+            .gpu_npu_dispatches
+            .saturating_add(other.gpu_npu_dispatches);
+        self.transfer_bytes = self.transfer_bytes.saturating_add(other.transfer_bytes);
+        self.unified_memory |= other.unified_memory;
+        if other.gpu_npu_dispatches > 0 {
+            self.selected_backend = other.selected_backend.clone();
+            self.device_class = other.device_class.clone();
+            self.device_name = other.device_name.clone();
+        } else if self.gpu_npu_dispatches == 0 && other.device_class == "cpu_vector" {
+            self.selected_backend = other.selected_backend.clone();
+            self.device_class = other.device_class.clone();
+            self.device_name = other.device_name.clone();
+        }
+        if other.fallback_used {
+            self.fallback_used = true;
+            if self.fallback_reason.is_none() {
+                self.fallback_reason = other.fallback_reason.clone();
+            }
+        } else if self.fallback_reason.is_none() && other.fallback_reason.is_some() {
+            self.fallback_reason = other.fallback_reason.clone();
+        }
+        if other.media_encoder.is_some() {
+            self.media_encoder = other.media_encoder.clone();
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "requested_accelerator": self.requested_accelerator,
+            "accelerators_enabled": self.accelerators_enabled,
+            "selected_backend": self.selected_backend,
+            "device_class": self.device_class,
+            "device_name": self.device_name,
+            "cpu_isa": self.cpu_isa,
+            "media_encoder": self.media_encoder,
+            "unified_memory": self.unified_memory,
+            "gpu_npu_dispatches": self.gpu_npu_dispatches,
+            "transfer_bytes": self.transfer_bytes,
+            "fallback_used": self.fallback_used,
+            "fallback_reason": self.fallback_reason,
+            "discovered_accelerators": self.discovered_accelerators,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -27,6 +245,10 @@ pub struct Settings {
     /// Fraction of measured within-shot balance drift to follow.
     pub drift_tracking: f64,
     pub workers: usize,
+    /// Compute accelerator policy (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    pub accelerator: AcceleratorMode,
+    /// Decoded frame cache capacity (`0` = automatic per active resource mode).
+    pub read_cache_frames: usize,
 }
 
 impl Settings {
@@ -350,6 +572,10 @@ impl Settings {
         let each = (1u64 << depth) * 8 + std::mem::size_of::<Histogram>() as u64;
         (self.worker_count(topology).min(pixels) as u64 + 3).saturating_mul(each)
     }
+
+    pub fn effective_read_cache_frames(&self, policy: MemoryPolicy, frame_count: usize) -> usize {
+        resolve_read_cache_frames(self.read_cache_frames, policy, frame_count)
+    }
 }
 
 impl Analysis {
@@ -552,13 +778,217 @@ impl Analysis {
     }
 }
 
+struct DeviceChromaBalance {
+    u: Vec<f32>,
+    v: Vec<f32>,
+    backend: String,
+    device_name: String,
+    unified: bool,
+    transfer_bytes: u64,
+}
+
+fn compute_memory_mode(policy: MemoryPolicy) -> disc_os_ffi::compute::ComputeMemoryMode {
+    match policy {
+        MemoryPolicy::Standard => disc_os_ffi::compute::ComputeMemoryMode::Standard,
+        MemoryPolicy::Performance => disc_os_ffi::compute::ComputeMemoryMode::Performance,
+        MemoryPolicy::Yolo => disc_os_ffi::compute::ComputeMemoryMode::Yolo,
+    }
+}
+
+/// Optional OS-native GPU/NPU chroma white-balance offload via a 1x1 CHW
+/// convolution (`[cb_norm, cr_norm, luma_t, 1.0] -> [u_balanced, v_balanced]`).
+/// Validates readback precision against the deterministic f64 reference before
+/// accepting; any absence, policy disable, budget limit, or mismatch falls back
+/// cleanly to multicore CPU SIMD.
+#[allow(clippy::too_many_arguments)]
+fn try_device_chroma_balance(
+    settings: Settings,
+    topology: &ComputeTopology,
+    cw: usize,
+    ch: usize,
+    signal: Signal,
+    cb: &[u16],
+    cr: &[u16],
+    t_vals: &[f64],
+    cast: [[f64; 2]; 2],
+) -> std::result::Result<DeviceChromaBalance, String> {
+    if matches!(settings.accelerator, AcceleratorMode::Cpu | AcceleratorMode::Simd) {
+        return Err("CPU/SIMD accelerator selected".into());
+    }
+    if !topology.accelerators_enabled {
+        return Err("accelerators disabled by policy".into());
+    }
+    if gpu_masked_by_env() {
+        return Err("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".into());
+    }
+    if signal.depth > 12 {
+        return Err("16-bit chroma precision uses exact f64 multicore CPU SIMD".into());
+    }
+    if cw < 16 || ch < 16 {
+        return Err("chroma plane below GPU/NPU tile threshold".into());
+    }
+    let plane = cw
+        .checked_mul(ch)
+        .ok_or_else(|| "chroma dimensions overflow".to_owned())?;
+    if cb.len() < plane || cr.len() < plane || t_vals.len() < plane {
+        return Err("chroma plane buffer length mismatch".into());
+    }
+    let input_len = plane
+        .checked_mul(4)
+        .ok_or_else(|| "accelerator input tensor overflows".to_owned())?;
+    let output_len = plane
+        .checked_mul(2)
+        .ok_or_else(|| "accelerator output tensor overflows".to_owned())?;
+    let transfer_bytes = (input_len.saturating_add(output_len))
+        .saturating_mul(std::mem::size_of::<f32>()) as u64;
+    let resident_bytes = transfer_bytes.saturating_add(72 * 4);
+
+    let report = match settings.accelerator {
+        AcceleratorMode::Gpu => disc_os_ffi::compute::probe_gpu_only(),
+        AcceleratorMode::Npu | AcceleratorMode::Auto => disc_os_ffi::compute::probe(),
+        AcceleratorMode::Simd | AcceleratorMode::Cpu => unreachable!(),
+    };
+    let want_backend = match settings.accelerator {
+        AcceleratorMode::Gpu => Some("gpu"),
+        AcceleratorMode::Npu => Some("npu"),
+        _ => None,
+    };
+    let Some(device) = report.devices.iter().find(|d| {
+        let ok = match d.backend.as_str() {
+            "gpu" => report.gpu.is_ok(),
+            "npu" => report.npu.is_ok(),
+            _ => false,
+        };
+        if !ok || want_backend.is_some_and(|w| w != d.backend) {
+            return false;
+        }
+        if topology.memory.policy == MemoryPolicy::Yolo {
+            return true;
+        }
+        let dev_cap = d
+            .dedicated_bytes
+            .filter(|&v| v > 0)
+            .or(d.shared_bytes)
+            .unwrap_or(topology.memory.total_system_bytes);
+        let ceiling = match topology.memory.policy {
+            MemoryPolicy::Standard => dev_cap / 2,
+            MemoryPolicy::Performance => dev_cap
+                .saturating_sub(crate::media_pipeline::compute::MemoryBudget::PERFORMANCE_RESERVE_BYTES)
+                .max(dev_cap / 2),
+            MemoryPolicy::Yolo => u64::MAX,
+        };
+        ceiling >= resident_bytes
+    }) else {
+        return Err("no verified compatible GPU/NPU device within memory budget".into());
+    };
+
+    let mut input = vec![0.0f32; input_len];
+    let (ch0, rest) = input.split_at_mut(plane);
+    let (ch1, rest) = rest.split_at_mut(plane);
+    let (ch2, ch3) = rest.split_at_mut(plane);
+    for j in 0..plane {
+        ch0[j] = ((f64::from(cb[j]) - signal.center) / signal.chroma_span) as f32;
+        ch1[j] = ((f64::from(cr[j]) - signal.center) / signal.chroma_span) as f32;
+        ch2[j] = t_vals[j] as f32;
+        ch3[j] = 1.0f32;
+    }
+
+    // OIHW [2][4][3][3] with only center tap [4] nonzero = exact 1x1 affine white balance:
+    // u = ch0 - (cast[1][0] - cast[0][0]) * t - cast[0][0]
+    // v = ch1 - (cast[1][1] - cast[0][1]) * t - cast[0][1]
+    let mut weights = [0.0f32; 2 * 4 * 9];
+    weights[4] = 1.0;
+    weights[2 * 9 + 4] = -(cast[1][0] - cast[0][0]) as f32;
+    weights[3 * 9 + 4] = -cast[0][0] as f32;
+    weights[4 * 9 + 9 + 4] = 1.0;
+    weights[4 * 9 + 2 * 9 + 4] = -(cast[1][1] - cast[0][1]) as f32;
+    weights[4 * 9 + 3 * 9 + 4] = -cast[0][1] as f32;
+
+    let device_id = format!("{}:{}", device.backend, device.id);
+    let is_npu = device.backend == "npu";
+    let output = disc_os_ffi::compute::with_job_device(&device_id, || {
+        disc_os_ffi::compute::with_job_memory_mode(
+            compute_memory_mode(topology.memory.policy),
+            || disc_os_ffi::compute::convolve(is_npu, &input, cw, ch, 4, 2, &weights),
+        )
+    })?;
+    drop(input);
+    if output.len() != output_len || output.iter().any(|v| !v.is_finite()) {
+        return Err("accelerator returned non-finite or short chroma readback".into());
+    }
+    let (u_out, v_out) = output.split_at(plane);
+    let step = (plane / 64).max(1);
+    for idx in (0..plane).step_by(step) {
+        let t = t_vals[idx];
+        let cast_u = cast[0][0] * (1.0 - t) + cast[1][0] * t;
+        let cast_v = cast[0][1] * (1.0 - t) + cast[1][1] * t;
+        let ref_u = (f64::from(cb[idx]) - signal.center) / signal.chroma_span - cast_u;
+        let ref_v = (f64::from(cr[idx]) - signal.center) / signal.chroma_span - cast_v;
+        if (f64::from(u_out[idx]) - ref_u).abs() > 1e-4
+            || (f64::from(v_out[idx]) - ref_v).abs() > 1e-4
+        {
+            return Err("accelerator chroma readback diverged from deterministic reference".into());
+        }
+    }
+    let unified = device.unified || device.dedicated_bytes.unwrap_or(0) == 0;
+    Ok(DeviceChromaBalance {
+        u: u_out.to_vec(),
+        v: v_out.to_vec(),
+        backend: device.backend.clone(),
+        device_name: format!("{} ({})", device.name, device_id),
+        unified,
+        transfer_bytes: if unified { 0 } else { transfer_bytes },
+    })
+}
+
 impl Plan {
+    pub fn compute_receipt(&self, topology: &ComputeTopology) -> ComputeReceipt {
+        let allow_simd = self.settings.accelerator != AcceleratorMode::Cpu;
+        let workers = self.settings.worker_count(topology);
+        let fallback_reason = if !topology.accelerators_enabled
+            && matches!(self.settings.accelerator, AcceleratorMode::Auto)
+        {
+            Some("accelerators disabled by policy".to_owned())
+        } else if gpu_masked_by_env()
+            && matches!(
+                self.settings.accelerator,
+                AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+            )
+        {
+            Some("GPU/NPU dispatch disabled by CUDA_VISIBLE_DEVICES".to_owned())
+        } else {
+            None
+        };
+        let fallback_used = matches!(
+            self.settings.accelerator,
+            AcceleratorMode::Gpu | AcceleratorMode::Npu
+        ) && fallback_reason.is_some();
+        ComputeReceipt::cpu_baseline(
+            self.settings,
+            topology,
+            workers,
+            allow_simd,
+            fallback_used,
+            fallback_reason,
+        )
+    }
+
     pub fn restore(
         &self,
         index: usize,
         frame: &YuvPicture,
         topology: &ComputeTopology,
     ) -> Result<YuvPicture> {
+        self.restore_with_receipt(index, frame, topology)
+            .map(|(picture, _)| picture)
+    }
+
+    pub fn restore_with_receipt(
+        &self,
+        index: usize,
+        frame: &YuvPicture,
+        topology: &ComputeTopology,
+    ) -> Result<(YuvPicture, ComputeReceipt)> {
         let correction = *self
             .corrections
             .get(index)
@@ -567,19 +997,112 @@ impl Plan {
         if Signal::new(frame) != s {
             return Err("Source picture format changed between passes".into());
         }
+        let workers = self.settings.worker_count(topology);
+        let allow_simd = self.settings.accelerator != AcceleratorMode::Cpu;
         if correction == Correction::default() {
-            return Ok(frame.clone());
+            return Ok((
+                frame.clone(),
+                ComputeReceipt::cpu_baseline(
+                    self.settings,
+                    topology,
+                    workers,
+                    allow_simd,
+                    false,
+                    None,
+                ),
+            ));
         }
         let shot = &self.shots[self.shots.partition_point(|shot| shot.end <= index)];
-        let workers = self.settings.worker_count(topology);
         let ranges = partitions(frame.y().len(), workers);
-        let (cw, _) = frame.chroma_dimensions();
+        let (cw, ch) = frame.chroma_dimensions();
         let (sx, sy) = match s.chroma {
             ChromaSubsampling::Yuv420 => (2, 2),
             ChromaSubsampling::Yuv422 => (2, 1),
             ChromaSubsampling::Yuv444 => (1, 1),
         };
-        let (parts, _) = parallel_map_workers(
+        let low = correction
+            .shadows
+            .min((shot.black - self.settings.target_black).max(0.0));
+        let high = correction
+            .highlights
+            .min((self.settings.target_white - shot.white).max(0.0));
+
+        // Precompute chroma local normalized luma anchors in parallel when GPU/NPU
+        // offload is eligible so a single tensor dispatch balances the whole chroma plane.
+        let mut device_balance: Option<DeviceChromaBalance> = None;
+        let mut fallback_used = false;
+        let mut fallback_reason: Option<String> = None;
+        if matches!(
+            self.settings.accelerator,
+            AcceleratorMode::Auto | AcceleratorMode::Gpu | AcceleratorMode::Npu
+        ) {
+            let chroma_len = frame.cb().len();
+            let chroma_ranges = partitions(chroma_len, workers);
+            let (t_parts, _) = parallel_map_workers(
+                topology,
+                "chroma luma anchors",
+                workers,
+                self.settings.workers != 0,
+                &chroma_ranges,
+                |range| {
+                    let mut ts = Vec::with_capacity(range.len());
+                    for j in range.clone() {
+                        let x = j % cw as usize * sx;
+                        let y = j / cw as usize * sy;
+                        let mut level = 0.0;
+                        let mut count = 0;
+                        for row in y..(y + sy).min(s.height) {
+                            for col in x..(x + sx).min(s.width) {
+                                level += s.luma(frame.y()[row * s.width + col]);
+                                count += 1;
+                            }
+                        }
+                        let t = ((level / count as f64 - shot.black)
+                            / (shot.white - shot.black).max(f64::EPSILON))
+                        .clamp(0.0, 1.0);
+                        ts.push(t);
+                    }
+                    ts
+                },
+            );
+            let mut t_all = Vec::with_capacity(chroma_len);
+            for part in t_parts {
+                t_all.extend(part);
+            }
+            match try_device_chroma_balance(
+                self.settings,
+                topology,
+                cw as usize,
+                ch as usize,
+                s,
+                frame.cb(),
+                frame.cr(),
+                &t_all,
+                correction.cast,
+            ) {
+                Ok(dev) => device_balance = Some(dev),
+                Err(reason) => {
+                    if matches!(
+                        self.settings.accelerator,
+                        AcceleratorMode::Gpu | AcceleratorMode::Npu
+                    ) || !topology.accelerators_enabled
+                        || gpu_masked_by_env()
+                    {
+                        fallback_used = matches!(
+                            self.settings.accelerator,
+                            AcceleratorMode::Gpu | AcceleratorMode::Npu
+                        ) || gpu_masked_by_env();
+                        fallback_reason = Some(reason);
+                    }
+                }
+            }
+        }
+
+        let dev_uv = device_balance
+            .as_ref()
+            .map(|dev| (dev.u.as_slice(), dev.v.as_slice()));
+
+        let (parts, exec_receipt) = parallel_map_workers(
             topology,
             "color restoration",
             workers,
@@ -588,32 +1111,25 @@ impl Plan {
             |range| {
                 // Continue the curve to the signal endpoints. Values in the
                 // footroom and headroom are retained, not clipped to legal range.
-                let low = correction
-                    .shadows
-                    .min((shot.black - self.settings.target_black).max(0.0));
-                let high = correction
-                    .highlights
-                    .min((self.settings.target_white - shot.white).max(0.0));
-                let mut luma = Vec::with_capacity(range.len());
-                for &code in &frame.y()[range.clone()] {
-                    let y = s.luma(code);
-                    let delta = if y <= 0.0 || y >= 1.0 || shot.white <= shot.black {
-                        0.0
-                    } else if y < shot.black {
-                        -low * y / shot.black
-                    } else if y > shot.white {
-                        high * (1.0 - y) / (1.0 - shot.white)
-                    } else {
-                        (low + high) * (y - shot.black) / (shot.white - shot.black) - low
-                    };
-                    luma.push((f64::from(code) + delta * s.span).round().clamp(0.0, s.max) as u16);
-                }
+                let mut luma = vec![0u16; range.len()];
+                disc_os_ffi::simd_kernels::faded_color_restore_luma_u16(
+                    &frame.y()[range.clone()],
+                    &mut luma,
+                    s.black,
+                    s.span,
+                    s.max,
+                    shot.black,
+                    shot.white,
+                    low,
+                    high,
+                    allow_simd,
+                );
                 let boundary =
                     |i| (i as u128 * frame.cb().len() as u128 / frame.y().len() as u128) as usize;
                 let chroma = boundary(range.start)..boundary(range.end);
-                let mut cb = Vec::with_capacity(chroma.len());
-                let mut cr = Vec::with_capacity(chroma.len());
-                for j in chroma {
+                let clen = chroma.len();
+                let mut t_slice = Vec::with_capacity(clen);
+                for j in chroma.clone() {
                     let x = j % cw as usize * sx;
                     let y = j / cw as usize * sy;
                     let mut level = 0.0;
@@ -627,24 +1143,25 @@ impl Plan {
                     let t = ((level / count as f64 - shot.black)
                         / (shot.white - shot.black).max(f64::EPSILON))
                     .clamp(0.0, 1.0);
-                    let balance = |c: usize, code: u16| {
-                        let cast = correction.cast[0][c] * (1.0 - t) + correction.cast[1][c] * t;
-                        (f64::from(code) - s.center) / s.chroma_span - cast
-                    };
-                    let u = balance(0, frame.cb()[j]);
-                    let v = balance(1, frame.cr()[j]);
-                    // Taper the boost at the boundary with one factor for both
-                    // components so saturated detail keeps its hue.
-                    let room = (1.0 - 2.0 * u.abs().max(v.abs())).max(0.0);
-                    let gain = 1.0 + correction.chroma_boost * room;
-                    let sample = |value: f64| {
-                        (s.center + value * gain * s.chroma_span)
-                            .round()
-                            .clamp(0.0, s.max) as u16
-                    };
-                    cb.push(sample(u));
-                    cr.push(sample(v));
+                    t_slice.push(t);
                 }
+                let mut cb = vec![0u16; clen];
+                let mut cr = vec![0u16; clen];
+                let pre = dev_uv.map(|(pu, pv)| (&pu[chroma.clone()], &pv[chroma.clone()]));
+                disc_os_ffi::simd_kernels::faded_color_restore_chroma_u16(
+                    &frame.cb()[chroma.clone()],
+                    &frame.cr()[chroma.clone()],
+                    &t_slice,
+                    &mut cb,
+                    &mut cr,
+                    s.center,
+                    s.chroma_span,
+                    s.max,
+                    correction.cast,
+                    correction.chroma_boost,
+                    pre,
+                    allow_simd,
+                );
                 (luma, cb, cr)
             },
         );
@@ -656,7 +1173,7 @@ impl Plan {
             cb.extend(u);
             cr.extend(v);
         }
-        YuvPicture::new(
+        let picture = YuvPicture::new(
             frame.width(),
             frame.height(),
             s.depth,
@@ -667,7 +1184,38 @@ impl Plan {
             cr,
             frame.alpha().map(<[u16]>::to_vec),
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        let receipt = if let Some(dev) = device_balance {
+            let (_, discovered) = discover_accelerators_snapshot();
+            ComputeReceipt {
+                requested_accelerator: self.settings.accelerator.key().to_owned(),
+                accelerators_enabled: topology.accelerators_enabled,
+                selected_backend: dev.backend.clone(),
+                device_class: dev.backend,
+                device_name: dev.device_name,
+                cpu_isa: disc_os_ffi::simd_kernels::detected_cpu_isa()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+                media_encoder: None,
+                unified_memory: dev.unified,
+                gpu_npu_dispatches: 1,
+                transfer_bytes: dev.transfer_bytes,
+                fallback_used: false,
+                fallback_reason: None,
+                discovered_accelerators: discovered,
+            }
+        } else {
+            ComputeReceipt::cpu_baseline(
+                self.settings,
+                topology,
+                exec_receipt.threads.max(1),
+                allow_simd,
+                fallback_used,
+                fallback_reason,
+            )
+        };
+        Ok((picture, receipt))
     }
 }
 
@@ -689,6 +1237,8 @@ impl Default for Settings {
             temporal_smoothing: 0.4,
             drift_tracking: 0.5,
             workers: 0,
+            accelerator: AcceleratorMode::Auto,
+            read_cache_frames: 0,
         }
     }
 }
@@ -903,5 +1453,68 @@ mod tests {
         };
         assert_eq!(run(0), run(1));
         assert_eq!(run(1), run(7));
+    }
+
+    #[test]
+    fn read_cache_frames_honors_explicit_overrides_and_uncapped_yolo() {
+        assert_eq!(
+            resolve_read_cache_frames(0, MemoryPolicy::Standard, 120),
+            DEFAULT_STANDARD_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            resolve_read_cache_frames(0, MemoryPolicy::Performance, 120),
+            DEFAULT_PERFORMANCE_READ_CACHE_FRAMES
+        );
+        let yolo_small = resolve_read_cache_frames(0, MemoryPolicy::Yolo, 12);
+        assert_eq!(yolo_small, DEFAULT_YOLO_MIN_READ_CACHE_FRAMES);
+        assert!(yolo_small > DEFAULT_PERFORMANCE_READ_CACHE_FRAMES);
+        let yolo_long = resolve_read_cache_frames(0, MemoryPolicy::Yolo, 500);
+        assert_eq!(yolo_long, 500);
+        assert_eq!(resolve_read_cache_frames(1, MemoryPolicy::Standard, 120), 2);
+        assert_eq!(resolve_read_cache_frames(9, MemoryPolicy::Standard, 120), 9);
+        assert_eq!(resolve_read_cache_frames(64, MemoryPolicy::Standard, 120), 64);
+        assert_eq!(resolve_read_cache_frames(7, MemoryPolicy::Yolo, 500), 7);
+    }
+
+    #[test]
+    fn accelerator_modes_produce_bit_identical_output_and_truthful_receipts() {
+        assert_eq!(AcceleratorMode::parse("auto").unwrap(), AcceleratorMode::Auto);
+        assert_eq!(AcceleratorMode::parse("gpu").unwrap(), AcceleratorMode::Gpu);
+        assert_eq!(AcceleratorMode::parse("npu").unwrap(), AcceleratorMode::Npu);
+        assert_eq!(AcceleratorMode::parse("simd").unwrap(), AcceleratorMode::Simd);
+        assert_eq!(AcceleratorMode::parse("cpu").unwrap(), AcceleratorMode::Cpu);
+        assert!(AcceleratorMode::parse("quantum").is_err());
+
+        let frame = bars(7, false);
+        let topo_enabled = active_topology(true);
+        let topo_disabled = active_topology(false);
+        let cpu_settings = Settings {
+            accelerator: AcceleratorMode::Cpu,
+            ..Default::default()
+        };
+        let simd_settings = Settings {
+            accelerator: AcceleratorMode::Simd,
+            ..Default::default()
+        };
+        let auto_settings = Settings {
+            accelerator: AcceleratorMode::Auto,
+            ..Default::default()
+        };
+        let (pic_cpu, rc_cpu) = plan(cpu_settings, std::slice::from_ref(&frame))
+            .restore_with_receipt(0, &frame, &topo_disabled)
+            .unwrap();
+        let (pic_simd, rc_simd) = plan(simd_settings, std::slice::from_ref(&frame))
+            .restore_with_receipt(0, &frame, &topo_disabled)
+            .unwrap();
+        let (pic_auto, rc_auto) = plan(auto_settings, std::slice::from_ref(&frame))
+            .restore_with_receipt(0, &frame, &topo_enabled)
+            .unwrap();
+        assert_eq!(pic_cpu, pic_simd);
+        assert_eq!(pic_cpu, pic_auto);
+        assert_eq!(rc_cpu.selected_backend, "cpu_scalar");
+        assert!(!rc_cpu.accelerators_enabled);
+        assert_eq!(rc_simd.requested_accelerator, "simd");
+        assert!(rc_auto.accelerators_enabled);
+        assert!(!rc_auto.cpu_isa.is_empty());
     }
 }

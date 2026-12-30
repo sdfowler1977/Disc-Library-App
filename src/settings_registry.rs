@@ -6687,6 +6687,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "tilt_shift",
         "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
         "{}",
@@ -7247,8 +7252,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "faded_color_restoration",
-        "Faded color restoration (analyze or restore a recording with per-shot neutral balance, black and white percentiles, chroma recovery, lighting protection and temporal smoothing in seconds)",
-        r#"{"strength":1.0,"balance_strength":1.0,"contrast_strength":1.0,"color_strength":1.0,"black_percentile":1.0,"white_percentile":99.0,"target_black":0.02,"target_white":0.98,"target_chroma":0.09,"neutral_radius":0.085,"lighting_protection":1.0,"cut_threshold":0.22,"temporal_smoothing":0.4,"drift_tracking":0.5,"workers":0,"bitrate_kbps":0}"#,
+        "Faded color restoration (analyze or restore a recording with per-shot neutral balance, black and white percentiles, chroma recovery, lighting protection, temporal smoothing in seconds, runtime-configurable accelerator policy and decoded read_cache_frames)",
+        r#"{"strength":1.0,"balance_strength":1.0,"contrast_strength":1.0,"color_strength":1.0,"black_percentile":1.0,"white_percentile":99.0,"target_black":0.02,"target_white":0.98,"target_chroma":0.09,"neutral_radius":0.085,"lighting_protection":1.0,"cut_threshold":0.22,"temporal_smoothing":0.4,"drift_tracking":0.5,"workers":0,"read_cache_frames":0,"accelerator":"auto","bitrate_kbps":0}"#,
     ),
     (
         "clip_color_match",
