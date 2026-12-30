@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8467066c2c6ae30f781578a259775fe7791953e5fccd5396ddc8f11072da0ec3",
+  "content_digest": "sha256:542cec67ac08a6c07aa3e7fb13b9ef8e23e7de165affa536913a7518ed1c7c8e",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -313,10 +313,16 @@
         "output:path",
         "gain_db:float",
         "pan:float",
+        "balance:float",
+        "pan_law:choice:balance|constant_power|equal_power_balance",
+        "mono_downmix:bool",
+        "sync_offset_ms:float",
+        "smoothing_ms:float",
+        "output_channels:uint",
         "mute:bool",
         "solo:bool",
         "eq_bands:list:kind.text|frequency_hz.float|gain_db.float|q.float",
-        "tracks:list:source.path|gain_db.float|pan.float|mute.bool|solo.bool|offset_seconds.float",
+        "tracks:list:source.path|gain_db.float|pan.float|balance.float|pan_law.text|mono_downmix.bool|sync_offset_ms.float|mute.bool|solo.bool|offset_seconds.float",
         "bitrate_kbps:uint"
       ]
     },
@@ -582,6 +588,30 @@
         "sources:list:reel.text|path.path"
       ]
     },
+    "job_notifications": {
+      "label": "Job notifications",
+      "actions": [
+        "history",
+        "configure",
+        "clear"
+      ],
+      "fields": [
+        "success:bool",
+        "failure:bool",
+        "desktop:bool",
+        "sound:bool",
+        "quiet_enabled:bool",
+        "quiet_start:text",
+        "quiet_end:text",
+        "bus_timeout_ms:uint",
+        "shortcut_path_units:uint",
+        "shortcut_retries:uint",
+        "shortcut_retry_delay_ms:uint",
+        "offset:uint",
+        "limit:uint",
+        "confirm_clear:bool"
+      ]
+    },
     "contact_sheet": {
       "label": "Contact sheet",
       "actions": [
@@ -632,7 +662,11 @@
     },
     "adaptive_stream_export": {
       "label": "Adaptive streaming export",
-      "actions": ["export", "inspect", "validate"],
+      "actions": [
+        "export",
+        "inspect",
+        "validate"
+      ],
       "fields": [
         "source:path",
         "output:path",
@@ -958,14 +992,29 @@
         "report",
         "save",
         "recover",
-        "status"
+        "status",
+        "collections",
+        "create_collection",
+        "rename_collection",
+        "order_collections",
+        "order_items",
+        "delete_collection",
+        "assign_items",
+        "remove_items",
+        "auto_group_franchises"
       ],
       "fields": [
         "root:path",
         "source:path",
         "destination:path",
         "file_name:text",
-        "directory:path"
+        "directory:path",
+        "name:text",
+        "collection:text",
+        "new_name:text",
+        "names:list:name.text",
+        "items:list:path.path",
+        "digest:bool"
       ]
     },
     "per_app_audio": {
@@ -2320,8 +2369,69 @@
     },
     "music_video_rip": {
       "label": "Music video rip",
-      "actions": ["status", "detect", "rip", "identify", "lyrics"],
-      "fields": ["input:path", "output_dir:path", "output:path", "catalog_dir:path", "cover_path:path", "container:choice:source|mp4|mkv", "cut_mode:choice:stream_copy|reencode", "name_template:text", "lyrics_source:choice:auto|embedded|sidecar|none", "write_tags:bool", "write_cover:bool", "write_lyrics_sidecar:bool", "overwrite:bool", "video_bitrate_kbps:uint", "audio_bitrate_kbps:uint", "workers:uint", "sensitivity:float", "min_clip_ms:uint", "max_clip_ms:uint", "silence_db:float", "min_silence_ms:uint", "boundary_window_ms:uint", "confidence_floor:float", "confidence_span:float", "level_window_ms:uint", "level_hop_ms:uint", "fft_size:uint", "frame_hop_ms:uint", "peak_floor_percent:uint", "peaks_per_frame:uint", "peak_tolerance:uint", "spectral_change_percent:uint", "onset_match_ms:uint", "tempo_min_bpm:float", "tempo_max_bpm:float", "grid_size:uint", "black_luma:uint", "shot_change_level:uint", "still_level:uint", "title_card_frames:uint", "title_card_extreme_percent:uint", "overlay_change_level:uint", "silence_weight:float", "spectral_weight:float", "onset_weight:float", "shot_weight:float", "title_card_weight:float", "letterbox_weight:float", "overlay_weight:float"]
+      "actions": [
+        "status",
+        "detect",
+        "rip",
+        "identify",
+        "lyrics"
+      ],
+      "fields": [
+        "input:path",
+        "output_dir:path",
+        "output:path",
+        "catalog_dir:path",
+        "cover_path:path",
+        "container:choice:source|mp4|mkv",
+        "cut_mode:choice:stream_copy|reencode",
+        "name_template:text",
+        "lyrics_source:choice:auto|embedded|sidecar|none",
+        "write_tags:bool",
+        "write_cover:bool",
+        "write_lyrics_sidecar:bool",
+        "overwrite:bool",
+        "video_bitrate_kbps:uint",
+        "audio_bitrate_kbps:uint",
+        "workers:uint",
+        "sensitivity:float",
+        "min_clip_ms:uint",
+        "max_clip_ms:uint",
+        "silence_db:float",
+        "min_silence_ms:uint",
+        "boundary_window_ms:uint",
+        "confidence_floor:float",
+        "confidence_span:float",
+        "level_window_ms:uint",
+        "level_hop_ms:uint",
+        "fft_size:uint",
+        "frame_hop_ms:uint",
+        "peak_floor_percent:uint",
+        "peaks_per_frame:uint",
+        "peak_tolerance:uint",
+        "spectral_change_percent:uint",
+        "onset_match_ms:uint",
+        "tempo_min_bpm:float",
+        "tempo_max_bpm:float",
+        "grid_size:uint",
+        "black_luma:uint",
+        "shot_change_level:uint",
+        "still_level:uint",
+        "title_card_frames:uint",
+        "title_card_extreme_percent:uint",
+        "overlay_change_level:uint",
+        "silence_weight:float",
+        "spectral_weight:float",
+        "onset_weight:float",
+        "shot_weight:float",
+        "title_card_weight:float",
+        "letterbox_weight:float",
+        "overlay_weight:float"
+      ]
+    },
+    "intro_credits_markers": {
+      "label": "Intro/credits markers",
+      "actions": ["analyze", "markers", "export"],
+      "fields": ["action_value:choice:list|add|edit|remove", "source:path", "sources:text", "sidecar:path", "output:path", "overwrite:bool", "save:bool", "index:uint", "kind:choice:intro|recap|preview|end_credits", "start_ms:uint", "end_ms:uint", "note:text", "formats:text", "duration_ms:uint", "sample_fps:float", "black_threshold:uint", "black_spread:uint", "black_min_ms:uint", "silence_threshold_db:float", "silence_min_ms:uint", "audio_block_ms:uint", "match_threshold:float", "match_min_ms:uint", "match_step_ms:uint", "repeat_search_seconds:uint", "intro_min_ms:uint", "credits_edge_density:float", "credits_min_ms:uint", "credits_tail_share:float", "min_confidence:float", "max_frames:uint", "workers:uint", "auto_skip:bool"]
     },
     "audio_ducking": {
       "label": "Audio ducking",
@@ -2679,8 +2789,30 @@
     },
     "video_capture_device": {
       "label": "Video capture device",
-      "actions": ["list", "configure", "controls", "set_control", "start", "stop", "status"],
-      "fields": ["device:text", "width:uint", "height:uint", "pixel_format:choice:yuyv|uyvy|nv12|nv21|nv16|nv61|yu12|yv12|rgb24|bgr24|rgb32|bgr32|mjpeg", "frame_rate:text", "input:uint", "control:choice:brightness|contrast|saturation|hue|gamma|sharpness|gain|auto_gain|backlight|white_balance|auto_white_balance|red_balance|blue_balance|exposure|auto_exposure|exposure_bias|focus|auto_focus|iris|zoom|power_line_frequency|horizontal_flip|vertical_flip|privacy", "value:int", "output:path", "container:choice:mp4|mkv|webm|mov|ts", "video_codec:choice:auto|h264|hevc|av1", "bitrate_kbps:uint", "duration_ms:uint"]
+      "actions": [
+        "list",
+        "configure",
+        "controls",
+        "set_control",
+        "start",
+        "stop",
+        "status"
+      ],
+      "fields": [
+        "device:text",
+        "width:uint",
+        "height:uint",
+        "pixel_format:choice:yuyv|uyvy|nv12|nv21|nv16|nv61|yu12|yv12|rgb24|bgr24|rgb32|bgr32|mjpeg",
+        "frame_rate:text",
+        "input:uint",
+        "control:choice:brightness|contrast|saturation|hue|gamma|sharpness|gain|auto_gain|backlight|white_balance|auto_white_balance|red_balance|blue_balance|exposure|auto_exposure|exposure_bias|focus|auto_focus|iris|zoom|power_line_frequency|horizontal_flip|vertical_flip|privacy",
+        "value:int",
+        "output:path",
+        "container:choice:mp4|mkv|webm|mov|ts",
+        "video_codec:choice:auto|h264|hevc|av1",
+        "bitrate_kbps:uint",
+        "duration_ms:uint"
+      ]
     },
     "color_scopes": {
       "label": "Colour grading",
@@ -2963,8 +3095,27 @@
     },
     "beat_analysis": {
       "label": "Beat and tempo analysis",
-      "actions": ["analyze", "export", "split"],
-      "fields": ["input:path", "output:path", "overwrite:bool", "sensitivity:float", "tempo_min_bpm:uint", "tempo_max_bpm:uint", "window_ms:float", "beats_per_bar:uint", "tempo_window_seconds:float", "tempo_change_tolerance_percent:uint", "split_mode:choice:beats|bars", "split_format:choice:pcm16|float32", "write_bpm_tag:bool", "workers:uint"]
+      "actions": [
+        "analyze",
+        "export",
+        "split"
+      ],
+      "fields": [
+        "input:path",
+        "output:path",
+        "overwrite:bool",
+        "sensitivity:float",
+        "tempo_min_bpm:uint",
+        "tempo_max_bpm:uint",
+        "window_ms:float",
+        "beats_per_bar:uint",
+        "tempo_window_seconds:float",
+        "tempo_change_tolerance_percent:uint",
+        "split_mode:choice:beats|bars",
+        "split_format:choice:pcm16|float32",
+        "write_bpm_tag:bool",
+        "workers:uint"
+      ]
     },
     "scene_cut": {
       "label": "Scene cut detection",
@@ -3063,15 +3214,36 @@
         "genre:text",
         "collection:text",
         "person:text",
+        "artist:text",
+        "album_artist:text",
+        "album:text",
+        "composer:text",
+        "track_number:uint",
+        "disc_number:uint",
+        "min_bitrate_bps:uint",
+        "max_bitrate_bps:uint",
+        "has_chapters:bool",
+        "has_cover_art:bool",
         "min_duration_seconds:uint",
         "max_duration_seconds:uint",
         "has_duplicate:bool",
+        "refresh:text",
+        "fields:text",
         "sort:text",
         "limit:uint",
         "offset:uint",
         "saved:text",
         "name:text",
         "digest:bool",
+        "workers:uint"
+      ]
+    },
+    "media_metadata": {
+      "label": "Media metadata extraction",
+      "fields": [
+        "path:path",
+        "root:path",
+        "fields:text",
         "workers:uint"
       ]
     },
@@ -3245,8 +3417,28 @@
     },
     "dlna": {
       "label": "Media server",
-      "actions": ["status", "start", "stop", "discover", "renderers", "browse", "search", "send", "control"],
-      "fields": ["renderer:text", "source:path", "object_id:text", "filter:text", "command:choice:play|pause|stop|next|previous|seek|volume|transport_info|position_info", "position:text", "volume:uint", "timeout_ms:uint", "title:text"]
+      "actions": [
+        "status",
+        "start",
+        "stop",
+        "discover",
+        "renderers",
+        "browse",
+        "search",
+        "send",
+        "control"
+      ],
+      "fields": [
+        "renderer:text",
+        "source:path",
+        "object_id:text",
+        "filter:text",
+        "command:choice:play|pause|stop|next|previous|seek|volume|transport_info|position_info",
+        "position:text",
+        "volume:uint",
+        "timeout_ms:uint",
+        "title:text"
+      ]
     },
     "watch_folder_auto_convert": {
       "label": "Watch folder convert",
@@ -3562,6 +3754,12 @@
         "label:text"
       ]
     },
+    "audio_fingerprint": {
+      "label": "Acoustic fingerprint",
+      "description": "Fingerprint the primary track, a numbered track or all tracks. Match against every reference track.",
+      "actions": ["status", "fingerprint", "scan", "match", "index"],
+      "fields": ["source:path", "sources:text", "audio_track:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
+    },
     "autopilot": {
       "label": "Autopilot",
       "description": "Measure a source, review and accept a workflow plan, and execute hardware-accelerated media conversion.",
@@ -3736,6 +3934,24 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "subtitle_image_recognition": {
+      "label": "Subtitle image recognition",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:srt|vtt|tx3g",
+        "mode:choice:convert|keep|both",
+        "language:text",
+        "track_language:text",
+        "offset_ms:int",
+        "minimum_confidence:float",
+        "review_threshold:float",
+        "space_gap:uint",
+        "workers:uint",
+        "overwrite:bool",
+        "report:path"
       ]
     },
     "mute_source": {
