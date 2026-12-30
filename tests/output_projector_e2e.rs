@@ -1103,7 +1103,6 @@ fn serve_states_the_projector_bounds_in_its_schema() {
 
 #[test]
 fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
-
     let data = scratch_dir("safe-write");
     let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
     open_windowed(&data, &targets, 64, 64);
@@ -1372,33 +1371,18 @@ fn render_frame_refuses_live_and_dangling_output_links() {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn create_windows_junction(link: &std::path::Path, target_dir: &std::path::Path) {
-    let status = Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(link)
-        .arg(target_dir)
-        .status()
-        .expect("mklink /J launches");
-    assert!(status.success(), "mklink /J failed with {status}");
-}
-
+#[path = "support/junction.rs"]
+mod junction;
+#[cfg(windows)]
+use junction::create as create_windows_junction;
 
 #[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the
     // frame the projector draws reaches the screen with accurate RGB colors.
-    let _xvfb = XvfbGuard::start(false);
-    let display = match _xvfb.as_ref() {
-        Some(guard) => guard.display.clone(),
-        None => match std::env::var("DISPLAY").ok().filter(|v| !v.is_empty()) {
-            Some(v) => v,
-            None => {
-                eprintln!("this host reports no display; the native window check needs one");
-                return;
-            }
-        },
-    };
+    let server = display_server::Display::new(1920, 1080, false);
+    let display = server.display.clone();
     let data = scratch_dir("native-window");
     enable_mcp_settings(&data);
     let (_server, port, key) = start_serve_on_display(&data, &display);
@@ -1436,17 +1420,7 @@ fn the_server_owns_a_native_projector_window() {
     #[cfg(windows)]
     assert!(disc_os_ffi::platform_win::get_window_rect(window as isize).is_some());
     #[cfg(target_os = "linux")]
-    let listed = std::process::Command::new("xwininfo")
-        .args(["-root", "-tree", "-display", &display])
-        .output();
-    #[cfg(target_os = "linux")]
-    if let Ok(listed) = listed {
-        let tree = String::from_utf8_lossy(&listed.stdout);
-        assert!(
-            tree.contains(&format!("0x{window:x}")),
-            "the window {window:x} is not on the display server:\n{tree}"
-        );
-    }
+    assert!(server.contains(window), "projector window is absent");
 
     // The frame the projector draws is on the screen (capture the projector window directly).
     let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
@@ -1709,94 +1683,8 @@ fn open_refuses_a_field_the_mode_cannot_use() {
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
-struct XvfbGuard {
-    num: u32,
-    display: String,
-    xvfb: Child,
-    wm: Option<Child>,
-}
-
-#[cfg(target_os = "linux")]
-impl XvfbGuard {
-    fn start(with_openbox: bool) -> Option<Self> {
-        use disc_os_ffi::platform_linux as x11;
-        x11::init_threads();
-        static NEXT_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let base = 7300u32 + (std::process::id() % 300);
-        for _ in 0..40u32 {
-            let offset = NEXT_OFFSET.fetch_add(1, Ordering::SeqCst);
-            let num = base + offset;
-            let sock = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
-            let lock = PathBuf::from(format!("/tmp/.X{num}-lock"));
-            if sock.exists() || lock.exists() {
-                continue;
-            }
-            let display = format!(":{num}");
-            let Ok(mut xvfb) = Command::new("Xvfb")
-                .args([&display, "-screen", "0", "1280x720x24", "-nolisten", "tcp", "-noreset"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            else {
-                return None;
-            };
-            let mut ready = false;
-            let name = x11::make_cstring(&display);
-            for _ in 0..50 {
-                if sock.exists() {
-                    // A listening socket can precede display initialization.
-                    // Wait for a real protocol round trip before server startup.
-                    let connection = x11::safe_XOpenDisplay(name.as_ptr() as x11::P);
-                    if !connection.is_null() {
-                        x11::safe_XSync(connection, 0);
-                        x11::safe_XCloseDisplay(connection);
-                        ready = true;
-                        break;
-                    }
-                }
-                if xvfb.try_wait().ok().flatten().is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(40));
-            }
-            if !ready {
-                let _ = xvfb.kill();
-                let _ = xvfb.wait();
-                continue;
-            }
-            let wm = if with_openbox {
-                let child = Command::new("openbox")
-                    .env("DISPLAY", &display)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok();
-                if child.is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(350));
-                }
-                child
-            } else {
-                None
-            };
-            return Some(Self { num, display, xvfb, wm });
-        }
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for XvfbGuard {
-    fn drop(&mut self) {
-        if let Some(ref mut wm) = self.wm {
-            let _ = wm.kill();
-            let _ = wm.wait();
-        }
-        let _ = self.xvfb.kill();
-        let _ = self.xvfb.wait();
-        let _ = fs::remove_file(format!("/tmp/.X{}-lock", self.num));
-        let _ = fs::remove_file(format!("/tmp/.X11-unix/X{}", self.num));
-    }
-}
+#[path = "support/display_server.rs"]
+mod display_server;
 
 #[cfg(target_os = "linux")]
 fn start_serve_on_display(data_dir: &Path, display: &str) -> (ChildGuard, u16, String) {
@@ -2004,10 +1892,7 @@ fn large_canvas_beyond_8k_squared_is_consistent_between_settings_open_and_render
 #[cfg(target_os = "linux")]
 #[test]
 fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
-    let Some(xvfb) = XvfbGuard::start(true) else {
-        eprintln!("Xvfb/openbox unavailable; skipping X11 native projector regression test");
-        return;
-    };
+    let xvfb = display_server::Display::new(1920, 1080, true);
     let data = scratch_dir("x11-audit");
     enable_mcp_settings(&data);
     let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
@@ -2025,17 +1910,19 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
             "style": "exclusive"
         }),
     );
-    let excl_win = excl["window"]["window_id"].as_u64().expect("exclusive window_id");
-    let info = Command::new("xwininfo")
-        .args(["-display", &xvfb.display, "-id", &format!("0x{excl_win:x}")])
-        .output()
-        .expect("xwininfo");
-    let info_text = String::from_utf8_lossy(&info.stdout);
+    let excl_win = excl["window"]["window_id"]
+        .as_u64()
+        .expect("exclusive window_id");
     assert!(
-        info_text.contains("Override Redirect State: yes"),
-        "exclusive fullscreen must set override_redirect=yes:\n{info_text}"
+        xvfb.geometry(excl_win).2,
+        "exclusive window must set override_redirect"
     );
-    tool_call(port, &key, "output_projector", json!({"action": "close", "projector": excl["projector"]["id"]}));
+    tool_call(
+        port,
+        &key,
+        "output_projector",
+        json!({"action": "close", "projector": excl["projector"]["id"]}),
+    );
 
     // 2. Findings 3, 5, Minor 1: Windowed 640x360 resizable under Openbox is NOT crushed to 360x360,
     //    _NET_WM_STATE has type ATOM, _MOTIF_WM_HINTS has no stack garbage, _NET_WM_NAME has no trailing NUL.
@@ -2060,46 +1947,36 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
     let pid = win_open["projector"]["id"].as_str().unwrap().to_owned();
     std::thread::sleep(std::time::Duration::from_millis(200));
 
-    let info = Command::new("xwininfo")
-        .args(["-display", &xvfb.display, "-id", &format!("0x{wid:x}")])
-        .output()
-        .expect("xwininfo");
-    let info_text = String::from_utf8_lossy(&info.stdout);
-    assert!(
-        info_text.contains("Width: 640") && info_text.contains("Height: 360"),
-        "Openbox must not crush 640x360 resizable window:\n{info_text}"
+    let (w, h, _) = xvfb.geometry(wid);
+    assert_eq!((w, h), (640, 360));
+    let (kind, format, state) = xvfb.property(wid, "_NET_WM_STATE");
+    assert_eq!((kind.as_str(), format), ("ATOM", 32));
+    assert!(state
+        .chunks_exact(4)
+        .any(|s| s == xvfb.atom("_NET_WM_STATE_ABOVE").to_le_bytes()));
+    let (kind, format, hints) = xvfb.property(wid, "_MOTIF_WM_HINTS");
+    assert_eq!((kind.as_str(), format), ("_MOTIF_WM_HINTS", 32));
+    assert_eq!(
+        hints,
+        [2u32, 0, 0, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
     );
-
-    let prop = Command::new("xprop")
-        .args([
-            "-display",
-            &xvfb.display,
-            "-id",
-            &format!("0x{wid:x}"),
-            "_NET_WM_STATE",
-            "_MOTIF_WM_HINTS",
-            "_NET_WM_NAME",
-            "WM_NORMAL_HINTS",
-        ])
-        .output()
-        .expect("xprop");
-    let prop_text = String::from_utf8_lossy(&prop.stdout);
-    assert!(
-        prop_text.contains("_NET_WM_STATE(ATOM)") && prop_text.contains("_NET_WM_STATE_ABOVE"),
-        "_NET_WM_STATE must have type ATOM and contain _NET_WM_STATE_ABOVE:\n{prop_text}"
+    assert_eq!(
+        xvfb.property(wid, "_NET_WM_NAME"),
+        ("UTF8_STRING".into(), 8, b"Disc Library - program".to_vec())
     );
-    assert!(
-        prop_text.contains("_MOTIF_WM_HINTS(_MOTIF_WM_HINTS) = 0x2, 0x0, 0x0, 0x0, 0x0"),
-        "_MOTIF_WM_HINTS must have exact 5 zero-padded words with no stack garbage:\n{prop_text}"
-    );
-    assert!(
-        !prop_text.contains("\\000") && prop_text.contains("_NET_WM_NAME(UTF8_STRING) = \"Disc Library - program\""),
-        "_NET_WM_NAME must not carry a trailing NUL:\n{prop_text}"
-    );
-    assert!(
-        !prop_text.contains("maximum size: 360 by 360"),
-        "resizable window must not clamp max size to min(w,h):\n{prop_text}"
-    );
+    let sizes = |id| {
+        let (_, bits, bytes) = xvfb.property(id, "WM_NORMAL_HINTS");
+        assert_eq!(bits, 32);
+        bytes
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let normal = sizes(wid);
+    assert!(normal[0] & 32 == 0 || normal[7..9] != [360, 360]);
 
     // 3. Finding 2: Pure Red renders as Red (not Blue) and Pure Blue renders as Blue (not Red) on X11!
     let red = write_ppm(&data, "pure_red.ppm", 640, 360, [255, 0, 0]);
@@ -2159,25 +2036,18 @@ fn x11_exclusive_override_redirect_properties_colors_and_openbox_sizing() {
             "badge": ""
         }),
     );
-    let fwid = fixed["window"]["window_id"].as_u64().expect("fixed window_id");
-    let fprop = Command::new("xprop")
-        .args(["-display", &xvfb.display, "-id", &format!("0x{fwid:x}"), "WM_NORMAL_HINTS"])
-        .output()
-        .expect("xprop fixed");
-    let fprop_text = String::from_utf8_lossy(&fprop.stdout);
-    assert!(
-        fprop_text.contains("minimum size: 400 by 240") && fprop_text.contains("maximum size: 400 by 240"),
-        "non-resizable window must set fixed min=max=400x240:\n{fprop_text}"
-    );
+    let fwid = fixed["window"]["window_id"]
+        .as_u64()
+        .expect("fixed window_id");
+    let fixed = sizes(fwid);
+    assert_eq!(fixed[0] & 48, 48);
+    assert_eq!(fixed[5..9], [400, 240, 400, 240]);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
-    let Some(xvfb) = XvfbGuard::start(false) else {
-        eprintln!("Xvfb unavailable; skipping live studio scene projector test");
-        return;
-    };
+    let xvfb = display_server::Display::new(1920, 1080, false);
     let data = scratch_dir("live-scenes");
     enable_mcp_settings(&data);
     let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
@@ -2258,11 +2128,11 @@ fn live_feed_connects_to_studio_scenes_and_refreshes_on_scene_switch() {
 #[cfg(target_os = "linux")]
 fn stop_serve_sigterm(mut server: ChildGuard) {
     let pid = server.0.id();
-    let st = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status()
-        .expect("kill -TERM");
-    assert!(st.success());
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: The live child is owned by this guard.
+    assert_eq!(unsafe { kill(i32::try_from(pid).unwrap(), 15) }, 0);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut exited = false;
     while std::time::Instant::now() < deadline {
@@ -2279,10 +2149,7 @@ fn stop_serve_sigterm(mut server: ChildGuard) {
 #[cfg(target_os = "linux")]
 #[test]
 fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed() {
-    let Some(xvfb) = XvfbGuard::start(false) else {
-        eprintln!("Xvfb unavailable; skipping SIGTERM save_on_exit / restore test");
-        return;
-    };
+    let xvfb = display_server::Display::new(1920, 1080, false);
     let data = scratch_dir("sigterm-restore");
     enable_mcp_settings(&data);
 
@@ -2374,14 +2241,9 @@ fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed(
     assert_eq!(closed0["active_projectors"], json!(1));
     assert_eq!(closed0["window_closed"], json!(true));
 
-    let tree = Command::new("xwininfo")
-        .args(["-root", "-tree", "-display", &xvfb.display])
-        .output()
-        .expect("xwininfo");
-    let tree_text = String::from_utf8_lossy(&tree.stdout);
     assert!(
-        !tree_text.contains(&format!("0x{wid0:x}")),
-        "closed restored window 0x{wid0:x} must be destroyed on X server:\n{tree_text}"
+        !xvfb.contains(wid0),
+        "closed projector window remains on server"
     );
     stop_serve_sigterm(server2);
 
@@ -2428,10 +2290,7 @@ fn serve_sigterm_persists_save_on_exit_and_closed_restored_sessions_stay_closed(
 #[cfg(target_os = "linux")]
 #[test]
 fn x11_projector_window_closes_cleanly_on_escape_key() {
-    let Some(xvfb) = XvfbGuard::start(false) else {
-        eprintln!("Xvfb unavailable; skipping Escape close test");
-        return;
-    };
+    let xvfb = display_server::Display::new(1920, 1080, false);
     let data = scratch_dir("x11-escape");
     enable_mcp_settings(&data);
     let (_server, port, key) = start_serve_on_display(&data, &xvfb.display);
@@ -2452,14 +2311,7 @@ fn x11_projector_window_closes_cleanly_on_escape_key() {
         }),
     );
     let wid = opened["window"]["window_id"].as_u64().expect("window_id");
-    // Send Escape directly to the projector window using xdotool if installed.
-    let send = Command::new("xdotool")
-        .env("DISPLAY", &xvfb.display)
-        .args(["key", "--window", &wid.to_string(), "Escape"])
-        .status();
-    if !send.is_ok_and(|s| s.success()) {
-        return;
-    }
+    xvfb.escape(wid);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     let mut closed = false;
     while std::time::Instant::now() < deadline {
@@ -2813,7 +2665,14 @@ fn png_and_bmp_input_roundtrip_and_all_filters_preserve_exact_pixels() {
     let rgba_rows: Vec<Vec<u8>> = (0..10u32)
         .map(|ry| {
             (0..10u32)
-                .flat_map(|rx| [((rx * 20) & 0xFF) as u8, ((ry * 20) & 0xFF) as u8, 180u8, 255u8])
+                .flat_map(|rx| {
+                    [
+                        ((rx * 20) & 0xFF) as u8,
+                        ((ry * 20) & 0xFF) as u8,
+                        180u8,
+                        255u8,
+                    ]
+                })
                 .collect()
         })
         .collect();

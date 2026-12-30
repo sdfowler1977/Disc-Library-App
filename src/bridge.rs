@@ -10435,6 +10435,27 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "audio_phaser" {
+                entry["inputSchema"] = json!({
+                    "type":"object", "additionalProperties":false,
+                    "required":["source", "output"],
+                    "properties":{
+                        "source":{"type":"string","minLength":1},
+                        "output":{"type":"string","minLength":1},
+                        "stages":{"type":"integer","minimum":1},
+                        "rate_hz":{"type":"number","minimum":0,"description":"Sweep rate below track Nyquist, zero holds the initial phase"},
+                        "depth":{"type":"number","minimum":0,"maximum":1},
+                        "center_hz":{"type":"number","exclusiveMinimum":0,"description":"All-pass center below track Nyquist"},
+                        "feedback":{"type":"number","exclusiveMinimum":-1,"exclusiveMaximum":1},
+                        "stereo_phase_deg":{"type":"number","description":"Right speaker modulation offset in degrees"},
+                        "mix":{"type":"number","minimum":0,"maximum":1,"description":"0 is dry, 1 is wet"},
+                        "track":{"type":"integer","minimum":0,"description":"Zero-based physical audio track, omitted for all"},
+                        "bitrate_kbps":{"type":"integer","minimum":0,"maximum":4294967295u64,"description":"Lossy audio export bitrate, zero for automatic or lossless output"},
+                        "workers":{"type":"integer","minimum":0,"description":"0 for automatic multicore scheduling"},
+                        "resource_mode":{"type":"string","enum":["auto","standard","performance","yolo"]},
+                        "overwrite":{"type":"boolean"}
+                    }
+                });
             } else if name == "audio_reverb" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -12182,6 +12203,20 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == "combing_detection" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::combing_video::operation(&merged, cancel, None);
+        }
+        if k == "audio_tremolo" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tremolo_media::operation(&merged, cancel);
+        }
+        if k == "audio_phaser" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::audio_phaser::operation(&merged, cancel);
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
