@@ -414,6 +414,67 @@ impl Drop for ServedMcp {
 }
 
 #[test]
+fn decimal_radio_slugs_and_numeric_store_ids_remain_distinct_across_cli_and_rpc() {
+    let dir = scratch("radio-removal");
+    let mcp = ServedMcp::start(&dir);
+    let radio =
+        |action: &str, args: Value| cli(&dir, &["--radio-recorder", action, &args.to_string()]);
+    let legacy = radio(
+        "wishlist_add",
+        json!({"store_path": dir.join("radio_schedules.json"), "title": "Evening show"}),
+    );
+    let number = legacy["entry"]["id"].as_u64().unwrap();
+    let slug = number.to_string();
+    for id in [&slug, "0042"] {
+        let item = radio("wishlist_add", json!({"id": id, "query": "Morning show"}));
+        assert_eq!(item["item"]["id"], id);
+    }
+    let (ok, removed) = mcp.call_tool(
+        "radio_recorder",
+        json!({"action":"wishlist_remove", "id":slug}),
+    );
+    assert!(ok, "{removed}");
+    assert_eq!(removed["removed_id"], slug);
+    let (ok, missing) = mcp.call_tool(
+        "radio_recorder",
+        json!({"action":"wishlist_remove", "id":slug}),
+    );
+    assert!(
+        !ok && missing.to_string().contains("not found"),
+        "{missing}"
+    );
+    let (ok, status) = mcp.call_tool("podcast_manager", json!({"action":"status"}));
+    assert!(ok, "{status}");
+    assert_eq!(status["action"], "status");
+    let numeric = radio("wishlist_remove", json!({"id":number}));
+    assert_eq!(numeric["removed"], true, "{numeric}");
+    let remaining = radio("wishlist_list", json!({}));
+    assert_eq!(remaining["count"], 1);
+    assert_eq!(remaining["items"][0]["id"], "0042");
+
+    radio(
+        "station_add",
+        json!({"id":"station", "name":"News", "url":"http://127.0.0.1:9/stream"}),
+    );
+    let schedule = radio(
+        "schedule_add",
+        json!({
+            "id":"42", "name":"News", "station_id":"station", "start_utc":"2040-01-01T00:00:00Z"
+        }),
+    );
+    assert_eq!(schedule["schedule"]["id"], "42");
+    let (ok, removed) = mcp.call_tool(
+        "radio_recorder",
+        json!({"action":"schedule_remove", "id":"42"}),
+    );
+    assert!(ok, "{removed}");
+    assert_eq!(removed["removed_id"], "42");
+    assert_eq!(radio("schedule_list", json!({}))["schedules"], json!([]));
+    drop(mcp);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn radio_recording_multi_station_wishlist_and_schedules_work_end_to_end() {
     let dir = scratch("radio-e2e");
     let server = MockMediaServer::start();
