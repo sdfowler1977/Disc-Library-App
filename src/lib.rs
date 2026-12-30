@@ -247,6 +247,7 @@ pub mod png_encoder;
 pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
+pub mod dpx_codec;
 pub mod preview_viewport;
 pub mod psd;
 pub mod tiff;
