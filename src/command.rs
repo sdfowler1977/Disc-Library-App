@@ -160,6 +160,12 @@ pub fn cli(a: &[String]) -> R<String> {
     // Development declarations and their digests are diagnostics. Ordinary
     // calls use embedded controls and validate their actual operation inputs.
     if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
+        let operations = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+        let document: serde_json::Value = serde_json::from_str(operations)
+            .map_err(|e| format!("Operations declaration: {e}"))?;
+        if document["content_digest"] != crate::capture_studio_widgets::canonical_digest(operations) {
+            return Err("Operations declaration digest mismatch".into());
+        }
         crate::capture_studio_widgets::diagnose_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         disc_library::studio_shell::validate_shipped_studio_shell()
@@ -284,7 +290,9 @@ pub fn cli(a: &[String]) -> R<String> {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
-            | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
+            | "source_switch" | "audio_gain" | "audio_mute" | "audio_solo"
+            | "audio_balance" | "audio_mono_downmix" | "audio_sync_offset" | "audio_source_mix"
+            | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
             | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
             | "scene_collections" | "settings_get" | "settings_set"
@@ -292,7 +300,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan" | "radio_catalog"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-            | "preview_viewport" | "autopilot"
+            | "preview_viewport" | "autopilot" | "watch_state"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
             | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "custom_capture_profiles" | "sdi_input") {
@@ -356,6 +364,39 @@ pub fn cli(a: &[String]) -> R<String> {
         .map_err(|e| e.to_string())
     }
     "--settings-get" | "--settings-set" | "--settings-describe" => crate::engine_cli::settings_command(&a[1..]),
+    "--moved-media-status" | "--moved-media-scan" | "--moved-media-relink"
+    | "--moved-media-retry" | "--moved-media-skip" | "--moved-media-remove" => {
+        let key = match arg(1)? {
+            "--moved-media-status" => "moved_media_status",
+            "--moved-media-scan" => "moved_media_scan",
+            "--moved-media-relink" => "moved_media_relink",
+            "--moved-media-retry" => "moved_media_retry",
+            "--moved-media-skip" => "moved_media_skip",
+            _ => "moved_media_remove",
+        };
+        let mut args = serde_json::Map::new();
+        match key {
+            "moved_media_status" | "moved_media_scan" => {}
+            "moved_media_relink" => {
+                args.insert("id".into(), serde_json::json!(arg(2)?));
+                args.insert("path".into(), serde_json::json!(arg(3)?));
+                if a.iter().any(|v| v == "--force") {
+                    args.insert("force".into(), serde_json::json!(true));
+                }
+            }
+            "moved_media_remove" => {
+                args.insert("id".into(), serde_json::json!(arg(2)?));
+                if a.iter().any(|v| v == "--delete-file") {
+                    args.insert("delete_file".into(), serde_json::json!(true));
+                }
+            }
+            _ => {
+                args.insert("id".into(), serde_json::json!(arg(2)?));
+            }
+        }
+        crate::moved_media::dispatch(&Config::load(), key, &serde_json::Value::Object(args))
+            .map(|value| value.to_string())
+    },
     "--retry-disc"=>{
         let mut j=history().into_iter().find(|j|j.id==arg(2).unwrap_or("") && matches!(j.phase.as_str(),"Attention"|"Needs selection"|"Stopped")).ok_or("Select a stopped disc job")?;
         let cfg=Config::load();cfg.validate()?;
@@ -517,6 +558,7 @@ pub fn cli(a: &[String]) -> R<String> {
  },
  "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
  "--convert"=>{
+     crate::engine_cli::sync_memory_budget_settings()?;
      let src=std::path::absolute(arg(2)?).msg()?;
      let dst=std::path::absolute(arg(3)?).msg()?;
      const PROFILE_FLAGS: [&str; 27] = [
@@ -677,15 +719,19 @@ pub fn cli(a: &[String]) -> R<String> {
          })?;
          Ok(serde_json::json!({
              "converted": report.converted,
+             "parallel_files": report.parallel_files,
+             "resource_mode": req.resources.mode.key(),
              "failed": report.failed,
              "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
              "errors": report.errors,
          }).to_string())
      } else {
-         crate::file_convert::convert_file(&req,|f|{
+         let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
              eprintln!("Converting {:.0}%",f*100.0);
              Ok(())
-         })
+         })?;
+         eprintln!("Conversion resources {resources}");
+         Ok(summary)
      }
  },
  "--import"=>{
