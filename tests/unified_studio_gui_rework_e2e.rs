@@ -269,9 +269,15 @@ fn capture_window(work: &Work, cmd: &mut Command) -> std::process::Output {
         }
     }
     let hwnd = win::create_window(
-        &win::wide("STATIC"), &win::wide("Studio capture fixture"),
+        &win::wide("STATIC"),
+        &win::wide("Studio capture fixture"),
         0x80c0_0001, // WS_POPUP | WS_CAPTION | SS_CENTER
-        32, 32, 640, 360, 0, win::module_handle(),
+        32,
+        32,
+        640,
+        360,
+        0,
+        win::module_handle(),
     );
     assert_ne!(hwnd, 0, "create capture fixture");
     let _window = Fixture(hwnd);
@@ -319,14 +325,19 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     // counter. Each recording has a fresh directory in this fixture.
     let live_mp4 = |start: Value, title: &str| {
         let dir = Path::new(start["output_directory"].as_str().unwrap());
-        let files: Vec<_> = fs::read_dir(dir).unwrap()
+        let files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|p| {
                 p.extension().is_some_and(|ext| ext == "mp4")
                     && p.file_stem().unwrap().to_string_lossy().starts_with(title)
             })
             .collect();
-        assert_eq!(files.len(), 1, "expected one live {title} recording in {dir:?}");
+        assert_eq!(
+            files.len(),
+            1,
+            "expected one live {title} recording in {dir:?}"
+        );
         files.into_iter().next().unwrap()
     };
     // 1. Basic Mode default -> standard MP4 via CLI screen capture.
@@ -337,7 +348,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     let basic_target = basic_work.file("basic_default_capture.mp4");
     let receipt = run_cli_screen_capture(&basic_work, &basic_target, &[]);
     let saved_basic = basic_target;
-    assert!(saved_basic.is_file(), "Basic capture file missing: {receipt}");
+    assert!(
+        saved_basic.is_file(),
+        "Basic capture file missing: {receipt}"
+    );
     let basic_bytes = fs::read(&saved_basic).unwrap();
     assert_eq!(&basic_bytes[4..8], b"ftyp");
     assert!(
@@ -346,7 +360,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     );
     let probe_basic = media_oracle::describe(&saved_basic);
     let fmt_basic = probe_basic["format"]["format_name"].as_str().unwrap();
-    assert!(fmt_basic.contains("mp4"), "unexpected basic format: {fmt_basic}");
+    assert!(
+        fmt_basic.contains("mp4"),
+        "unexpected basic format: {fmt_basic}"
+    );
     assert_eq!(probe_basic["streams"][0]["codec_name"], "h264");
     let dur_basic: f64 = probe_basic["format"]["duration"]
         .as_str()
@@ -363,7 +380,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     let pro_work = Work::new("pro-hybrid");
     pro_work.set_setting("capture.mode", "professional");
     pro_work.set_setting("output.keyframe_interval_sec", "1");
-    assert_eq!(pro_work.get_setting("output.container")["value"], "hybrid_mp4");
+    assert_eq!(
+        pro_work.get_setting("output.container")["value"],
+        "hybrid_mp4"
+    );
 
     let fixture_media = pro_work.media_fixture_with_sound("hybrid_src", 120, 440.0, 660.0);
 
@@ -372,10 +392,19 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     assert_eq!(status["workspace"]["mode"], "professional");
     assert_eq!(status["workspace"]["container"], "hybrid_mp4");
 
-    server.call("scene_new", json!({"name": "HybridScene", "width": 96, "height": 64}));
-    server.call("source_switch", json!({"kind": "media", "id": fixture_media, "scene": "HybridScene"}));
+    server.call(
+        "scene_new",
+        json!({"name": "HybridScene", "width": 96, "height": 64}),
+    );
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": fixture_media, "scene": "HybridScene"}),
+    );
 
-    let start = server.call("capture_start", json!({"name": "hybrid_clean", "scene": "HybridScene"}));
+    let start = server.call(
+        "capture_start",
+        json!({"name": "hybrid_clean", "scene": "HybridScene"}),
+    );
     let live_path = live_mp4(start, "hybrid_clean");
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut saw_live_moof = false;
@@ -425,9 +454,18 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     let kill_media = kill_work.media_fixture_with_sound("kill_src", 150, 523.25, 783.99);
 
     let mut kill_server = Server::start(&kill_work);
-    kill_server.call("scene_new", json!({"name": "KillScene", "width": 96, "height": 64}));
-    kill_server.call("source_switch", json!({"kind": "media", "id": kill_media, "scene": "KillScene"}));
-    let start = kill_server.call("capture_start", json!({"name": "hybrid_killed", "scene": "KillScene"}));
+    kill_server.call(
+        "scene_new",
+        json!({"name": "KillScene", "width": 96, "height": 64}),
+    );
+    kill_server.call(
+        "source_switch",
+        json!({"kind": "media", "id": kill_media, "scene": "KillScene"}),
+    );
+    let start = kill_server.call(
+        "capture_start",
+        json!({"name": "hybrid_killed", "scene": "KillScene"}),
+    );
     let killed_file = live_mp4(start, "hybrid_killed");
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut flushed = false;
@@ -440,7 +478,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         }
         std::thread::sleep(Duration::from_millis(80));
     }
-    assert!(flushed, "killed test never observed a flushed moof fragment");
+    assert!(
+        flushed,
+        "killed test never observed a flushed moof fragment"
+    );
 
     // Abruptly SIGKILL the server mid-recording without calling capture_stop!
     kill_server.child.kill().unwrap();
@@ -490,12 +531,24 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
         let media_src = work.media_fixture_with_sound("src", 110, 330.0, 550.0);
 
         let server = Server::start(&work);
-        server.call("encode_profile", json!({"codec": v_enc, "preference": "software"}));
-        server.call("scene_new", json!({"name": "ContainerScene", "width": 96, "height": 64}));
-        server.call("source_switch", json!({"kind": "media", "id": media_src, "scene": "ContainerScene"}));
+        server.call(
+            "encode_profile",
+            json!({"codec": v_enc, "preference": "software"}),
+        );
+        server.call(
+            "scene_new",
+            json!({"name": "ContainerScene", "width": 96, "height": 64}),
+        );
+        server.call(
+            "source_switch",
+            json!({"kind": "media", "id": media_src, "scene": "ContainerScene"}),
+        );
 
         let cap_name = format!("rec_{container}");
-        server.call("capture_start", json!({"name": cap_name, "scene": "ContainerScene"}));
+        server.call(
+            "capture_start",
+            json!({"name": cap_name, "scene": "ContainerScene"}),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let st = server.call("studio_status", json!({}));
@@ -506,31 +559,54 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
                 let summary = server.call("capture_stop", json!({}));
                 panic!("{container} recording ended before twelve frames: {summary}");
             }
-            assert!(Instant::now() < deadline, "timeout waiting for frames in {container}: {st}");
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for frames in {container}: {st}"
+            );
             std::thread::sleep(Duration::from_millis(60));
         }
         let stopped = server.call("capture_stop", json!({}));
         let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
-        assert!(out_path.is_file(), "missing output for {container}: {stopped}");
+        assert!(
+            out_path.is_file(),
+            "missing output for {container}: {stopped}"
+        );
         let bytes = fs::read(&out_path).unwrap();
 
         // Inspect real container magic bytes (zero spoofing).
         match container {
             "mkv" => {
                 assert_eq!(out_path.extension().unwrap(), "mkv");
-                assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3], "MKV missing EBML magic");
-                assert!(bytes.windows(8).any(|w| w == b"matroska"), "MKV missing matroska doctype");
+                assert_eq!(
+                    &bytes[0..4],
+                    &[0x1A, 0x45, 0xDF, 0xA3],
+                    "MKV missing EBML magic"
+                );
+                assert!(
+                    bytes.windows(8).any(|w| w == b"matroska"),
+                    "MKV missing matroska doctype"
+                );
             }
             "mov" => {
                 assert_eq!(out_path.extension().unwrap(), "mov");
-                assert_eq!(&bytes[4..12], b"ftypqt  ", "MOV missing QuickTime ftyp qt  ");
-                assert!(bytes.windows(4).any(|w| w == b"mhlr"), "MOV missing QuickTime mhlr");
+                assert_eq!(
+                    &bytes[4..12],
+                    b"ftypqt  ",
+                    "MOV missing QuickTime ftyp qt  "
+                );
+                assert!(
+                    bytes.windows(4).any(|w| w == b"mhlr"),
+                    "MOV missing QuickTime mhlr"
+                );
             }
             "ts" => {
                 assert_eq!(out_path.extension().unwrap(), "ts");
                 assert_eq!(bytes.len() % 188, 0, "MPEG-TS must be 188-byte aligned");
                 assert_eq!(bytes[0], 0x47, "MPEG-TS missing 0x47 sync byte");
-                assert_eq!(bytes[188], 0x47, "MPEG-TS missing second packet 0x47 sync byte");
+                assert_eq!(
+                    bytes[188], 0x47,
+                    "MPEG-TS missing second packet 0x47 sync byte"
+                );
             }
             "flv" => {
                 assert_eq!(out_path.extension().unwrap(), "flv");
@@ -539,7 +615,10 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             "fmp4" => {
                 assert_eq!(out_path.extension().unwrap(), "mp4");
                 assert_eq!(&bytes[4..8], b"ftyp");
-                assert!(bytes.windows(4).any(|w| w == b"moof"), "fMP4 missing moof box");
+                assert!(
+                    bytes.windows(4).any(|w| w == b"moof"),
+                    "fMP4 missing moof box"
+                );
             }
             _ => unreachable!(),
         }
@@ -563,16 +642,21 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
     }
 
     // Also verify CLI --capture-container writes real MKV, MOV, TS, and Hybrid MP4!
-    for (cli_container, ext) in [("mkv", "mkv"), ("mov", "mov"), ("ts", "ts"), ("hybrid_mp4", "mp4")] {
+    for (cli_container, ext) in [
+        ("mkv", "mkv"),
+        ("mov", "mov"),
+        ("ts", "ts"),
+        ("hybrid_mp4", "mp4"),
+    ] {
         let work = Work::new(&format!("cli-{cli_container}"));
         let target = work.file(&format!("cli_out.{ext}"));
-        let receipt = run_cli_screen_capture(
-            &work,
-            &target,
-            &["--capture-container", cli_container],
-        );
+        let receipt =
+            run_cli_screen_capture(&work, &target, &["--capture-container", cli_container]);
         let out_path = target;
-        assert!(out_path.is_file(), "CLI capture missing for {cli_container}: {receipt}");
+        assert!(
+            out_path.is_file(),
+            "CLI capture missing for {cli_container}: {receipt}"
+        );
         assert_eq!(out_path.extension().unwrap(), ext);
         let bytes = fs::read(&out_path).unwrap();
         match cli_container {
@@ -647,14 +731,20 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
     assert_eq!(work.get_setting("capture.mode")["value"], "professional");
 
     // 4. Switch back to Standard Mode via `settings_set`.
-    server.call("settings_set", json!({"key": "capture.mode", "value": "standard"}));
+    server.call(
+        "settings_set",
+        json!({"key": "capture.mode", "value": "standard"}),
+    );
     assert_eq!(
         server.call("studio_status", json!({}))["workspace"]["mode"],
         "standard"
     );
     assert_eq!(work.get_setting("capture.mode")["value"], "standard");
     let widgets = server.call("capture_studio_widgets", json!({}));
-    for id in ["widget.disc-library.capture-studio", "widget.disc-library.macro-pad"] {
+    for id in [
+        "widget.disc-library.capture-studio",
+        "widget.disc-library.macro-pad",
+    ] {
         assert_eq!(widgets["state"][id]["mode"], "standard", "{id}");
     }
 }
@@ -693,7 +783,10 @@ fn solo_gating_mutes_non_soloed_tracks_in_real_recorded_output() {
     let right_only = work.media_fixture_with_sound("right_track5", 140, 0.0, 1000.0);
 
     let server = Server::start(&work);
-    server.call("scene_new", json!({"name": "SoloScene", "width": 96, "height": 64}));
+    server.call(
+        "scene_new",
+        json!({"name": "SoloScene", "width": 96, "height": 64}),
+    );
     server.call(
         "source_switch",
         json!({"kind": "media", "id": left_only, "layer": "Track4Left", "scene": "SoloScene"}),
@@ -704,14 +797,20 @@ fn solo_gating_mutes_non_soloed_tracks_in_real_recorded_output() {
     );
 
     let record_clip = |clip_name: &str| -> PathBuf {
-        server.call("capture_start", json!({"name": clip_name, "scene": "SoloScene"}));
+        server.call(
+            "capture_start",
+            json!({"name": clip_name, "scene": "SoloScene"}),
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let st = server.call("studio_status", json!({}));
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 18 {
                 break;
             }
-            assert!(Instant::now() < deadline, "timeout recording {clip_name}: {st}");
+            assert!(
+                Instant::now() < deadline,
+                "timeout recording {clip_name}: {st}"
+            );
             std::thread::sleep(Duration::from_millis(60));
         }
         let stopped = server.call("capture_stop", json!({}));
@@ -756,20 +855,32 @@ fn scene_transition_renders_real_intermediate_blended_frames_in_recorded_video()
     work.set_setting("video.transition_duration_ms", "700");
 
     let server = Server::start(&work);
-    server.call("scene_new", json!({"name": "SceneBlue", "width": 96, "height": 64}));
+    server.call(
+        "scene_new",
+        json!({"name": "SceneBlue", "width": 96, "height": 64}),
+    );
     server.call(
         "source_switch",
         json!({"kind": "color", "id": "0020dc", "layer": "BlueFill", "scene": "SceneBlue"}),
     );
-    server.call("scene_new", json!({"name": "SceneRed", "width": 96, "height": 64}));
+    server.call(
+        "scene_new",
+        json!({"name": "SceneRed", "width": 96, "height": 64}),
+    );
     server.call(
         "source_switch",
         json!({"kind": "color", "id": "dc2000", "layer": "RedFill", "scene": "SceneRed"}),
     );
 
     // Start on SceneBlue, record initial blue frames, then execute a 700 ms fade transition to SceneRed.
-    server.call("scene_switch", json!({"scene": "SceneBlue", "transition": "cut", "duration_ms": 0}));
-    server.call("capture_start", json!({"name": "fade_transition", "scene": "SceneBlue"}));
+    server.call(
+        "scene_switch",
+        json!({"scene": "SceneBlue", "transition": "cut", "duration_ms": 0}),
+    );
+    server.call(
+        "capture_start",
+        json!({"name": "fade_transition", "scene": "SceneBlue"}),
+    );
 
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -867,40 +978,72 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
     );
     assert_eq!(idle_status["track_count"], 80);
     for tr in tracks {
-        assert_eq!(tr["level"].as_f64().unwrap(), 0.0, "idle track level must be 0.0: {tr}");
-        assert_eq!(tr["peak"].as_f64().unwrap(), 0.0, "idle track peak must be 0.0: {tr}");
+        assert_eq!(
+            tr["level"].as_f64().unwrap(),
+            0.0,
+            "idle track level must be 0.0: {tr}"
+        );
+        assert_eq!(
+            tr["peak"].as_f64().unwrap(),
+            0.0,
+            "idle track peak must be 0.0: {tr}"
+        );
     }
 
     // 2. Record with scaled 160x120 output, mono audio, VHS TBC/bob deinterlace, NLE sidecars (EDL + FCPXML + AAF), and proxy MP4.
     let src_media = work.media_fixture_with_sound("op_src", 130, 440.0, 880.0);
-    server.call("scene_new", json!({"name": "OpScene", "width": 96, "height": 64}));
-    server.call("source_switch", json!({"kind": "media", "id": src_media, "layer": "MediaLayer", "scene": "OpScene"}));
+    server.call(
+        "scene_new",
+        json!({"name": "OpScene", "width": 96, "height": 64}),
+    );
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": src_media, "layer": "MediaLayer", "scene": "OpScene"}),
+    );
 
     // Verify canvas guide snapping (`studio.snapping_enabled` + `studio.snap_distance_px`).
     let snapped = server.call(
         "layer_transform",
         json!({"scene": "OpScene", "layer": "MediaLayer", "x": 7, "y": 9, "width": 96, "height": 64}),
     );
-    assert_eq!(snapped["x"], 0, "x=7 within snap_distance_px=12 must snap to 0: {snapped}");
-    assert_eq!(snapped["y"], 0, "y=9 within snap_distance_px=12 must snap to 0: {snapped}");
+    assert_eq!(
+        snapped["x"], 0,
+        "x=7 within snap_distance_px=12 must snap to 0: {snapped}"
+    );
+    assert_eq!(
+        snapped["y"], 0,
+        "y=9 within snap_distance_px=12 must snap to 0: {snapped}"
+    );
     assert_eq!(snapped["snapped"], true);
-    server.call("settings_set", json!({"key": "studio.snapping_enabled", "value": "false"}));
+    server.call(
+        "settings_set",
+        json!({"key": "studio.snapping_enabled", "value": "false"}),
+    );
     let unsnapped = server.call(
         "layer_transform",
         json!({"scene": "OpScene", "layer": "MediaLayer", "x": 7, "y": 9, "width": 96, "height": 64}),
     );
-    assert_eq!((unsnapped["x"].as_i64(), unsnapped["y"].as_i64()), (Some(7), Some(9)));
+    assert_eq!(
+        (unsnapped["x"].as_i64(), unsnapped["y"].as_i64()),
+        (Some(7), Some(9))
+    );
     assert_eq!(unsnapped["snapped"], false);
     server.call("layer_transform", json!({"scene": "OpScene", "layer": "MediaLayer", "x": 0, "y": 0, "width": 96, "height": 64}));
 
-    server.call("capture_start", json!({"name": "op_deliverable", "scene": "OpScene"}));
+    server.call(
+        "capture_start",
+        json!({"name": "op_deliverable", "scene": "OpScene"}),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let st = server.call("studio_status", json!({}));
         if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
             break;
         }
-        assert!(Instant::now() < deadline, "timeout waiting for op_deliverable frames");
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for op_deliverable frames"
+        );
         std::thread::sleep(Duration::from_millis(60));
     }
     let stopped = server.call("capture_stop", json!({}));
@@ -909,18 +1052,35 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
     let streams = probe["streams"].as_array().unwrap();
     let v_stream = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
     let a_stream = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
-    assert_eq!(v_stream["width"], 160, "video.output_width must scale real recorded video");
-    assert_eq!(v_stream["height"], 120, "video.output_height must scale real recorded video");
-    assert_eq!(a_stream["channels"], 1, "audio.channels=mono must record real 1-channel audio");
+    assert_eq!(
+        v_stream["width"], 160,
+        "video.output_width must scale real recorded video"
+    );
+    assert_eq!(
+        v_stream["height"], 120,
+        "video.output_height must scale real recorded video"
+    );
+    assert_eq!(
+        a_stream["channels"], 1,
+        "audio.channels=mono must record real 1-channel audio"
+    );
 
     // Verify NLE interchange sidecars (.edl, .fcpxml, .aaf) and proxy clip were written and valid.
     let sidecars = stopped["interchange_files"]
         .as_array()
         .expect("interchange_files sidecars");
-    assert_eq!(sidecars.len(), 3, "nle.interchange_format=all must emit EDL, FCPXML, and AAF");
+    assert_eq!(
+        sidecars.len(),
+        3,
+        "nle.interchange_format=all must emit EDL, FCPXML, and AAF"
+    );
     for s in sidecars {
         let p = PathBuf::from(s.as_str().unwrap());
-        assert!(p.is_file() && fs::metadata(&p).unwrap().len() > 32, "empty sidecar {}", p.display());
+        assert!(
+            p.is_file() && fs::metadata(&p).unwrap().len() > 32,
+            "empty sidecar {}",
+            p.display()
+        );
         if p.extension().and_then(|e| e.to_str()) == Some("aaf") {
             let aaf = fs::read_to_string(&p).unwrap();
             assert!(aaf.contains("timecode_source=\"zero_start\""), "{aaf}");
@@ -943,11 +1103,26 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     // 1. Verify shipped declarations and product mode labels contain zero banned tokens.
     let forbidden_live = format!("{} {}", "live", "config");
     for (name, body) in [
-        ("header", disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE),
-        ("pro", disc_library::studio_shell::PRO_STUDIO_WORKSPACE_SOURCE),
-        ("settings_widget", disc_library::studio_shell::SETTINGS_STUDIO_JSON_SOURCE),
-        ("studio_page", disc_library::studio_shell::STUDIO_PAGE_SOURCE),
-        ("settings_page", disc_library::studio_shell::SETTINGS_PAGE_SOURCE),
+        (
+            "header",
+            disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE,
+        ),
+        (
+            "pro",
+            disc_library::studio_shell::PRO_STUDIO_WORKSPACE_SOURCE,
+        ),
+        (
+            "settings_widget",
+            disc_library::studio_shell::SETTINGS_STUDIO_JSON_SOURCE,
+        ),
+        (
+            "studio_page",
+            disc_library::studio_shell::STUDIO_PAGE_SOURCE,
+        ),
+        (
+            "settings_page",
+            disc_library::studio_shell::SETTINGS_PAGE_SOURCE,
+        ),
     ] {
         let lower = body.to_ascii_lowercase();
         assert!(
@@ -960,7 +1135,9 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
         );
     }
     assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Standard Mode\""));
-    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\""));
+    assert!(
+        disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\"")
+    );
 
     // 2. Copy disc-library binary to an isolated temp folder with NO design/ directory beside it
     //    and run CLI, --serve, and GUI --snapshot from an empty working directory outside CARGO_MANIFEST_DIR.
@@ -1027,12 +1204,18 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     assert_eq!(ready_line.trim(), format!("http://127.0.0.1:{port}/mcp"));
     srv.key = fs::read_to_string(data_dir.join("server.key")).unwrap();
     srv.call("studio_set_mode", json!({"mode": "professional"}));
-    srv.call("scene_new", json!({"name": "PreviewAmber", "width": 640, "height": 360}));
+    srv.call(
+        "scene_new",
+        json!({"name": "PreviewAmber", "width": 640, "height": 360}),
+    );
     srv.call(
         "source_switch",
         json!({"kind": "color", "id": "c8741a", "layer": "AmberFill", "scene": "PreviewAmber"}),
     );
-    srv.call("scene_new", json!({"name": "ProgramBlue", "width": 640, "height": 360}));
+    srv.call(
+        "scene_new",
+        json!({"name": "ProgramBlue", "width": 640, "height": 360}),
+    );
     srv.call(
         "source_switch",
         json!({"kind": "color", "id": "1c58a6", "layer": "BlueFill", "scene": "ProgramBlue"}),
@@ -1049,11 +1232,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
             .env("DISC_LIBRARY_DATA", &data_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .env_remove("XAUTHORITY")
-            .args([
-                "--snapshot",
-                png.to_str().unwrap(),
-                screen,
-            ]);
+            .args(["--snapshot", png.to_str().unwrap(), screen]);
         let snap_out = output_retrying_etxtbsy(&mut snap_cmd);
         assert!(
             snap_out.status.success(),
@@ -1092,7 +1271,10 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
 
 #[test]
 fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
-    for (timing, extra) in [("cfr", &["--capture-timing", "cfr"][..]), ("vfr", &["--capture-timing", "vfr"][..])] {
+    for (timing, extra) in [
+        ("cfr", &["--capture-timing", "cfr"][..]),
+        ("vfr", &["--capture-timing", "vfr"][..]),
+    ] {
         let work = Work::new(&format!("timing-{timing}"));
         let target = work.file(&format!("capture_{timing}.mp4"));
         let receipt = run_cli_screen_capture(&work, &target, extra);
@@ -1116,11 +1298,7 @@ fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
             .unwrap();
         assert_eq!(v_stream["codec_name"], "h264");
         if timing == "cfr" {
-            let nb_frames: u64 = v_stream["nb_frames"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap();
+            let nb_frames: u64 = v_stream["nb_frames"].as_str().unwrap().parse().unwrap();
             assert!(
                 nb_frames >= 25,
                 "CFR 1s capture at 30fps must emit held frames to cover wall time, got {nb_frames} frames (dur={dur}s)"
@@ -1145,7 +1323,10 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
 
         let src_media = work.media_fixture_with_sound("discrete_src", 120, 440.0, 660.0);
         let server = Server::start(&work);
-        server.call("scene_new", json!({"name": "DiscreteScene", "width": 96, "height": 64}));
+        server.call(
+            "scene_new",
+            json!({"name": "DiscreteScene", "width": 96, "height": 64}),
+        );
         server.call(
             "source_switch",
             json!({"kind": "media", "id": src_media, "scene": "DiscreteScene"}),
@@ -1160,7 +1341,10 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 6 {
                 break;
             }
-            assert!(Instant::now() < deadline, "timeout waiting for frames in discrete_{count}");
+            assert!(
+                Instant::now() < deadline,
+                "timeout waiting for frames in discrete_{count}"
+            );
             std::thread::sleep(Duration::from_millis(60));
         }
         let stopped = server.call("capture_stop", json!({}));
@@ -1190,7 +1374,8 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
                     assert_eq!(channels.len(), count);
                     let unique: BTreeSet<AudioChannel> = channels.iter().copied().collect();
                     assert_eq!(unique.len(), count);
-                    let desigs: BTreeSet<String> = channels.iter().map(|c| c.designation()).collect();
+                    let desigs: BTreeSet<String> =
+                        channels.iter().map(|c| c.designation()).collect();
                     assert_eq!(desigs.len(), count);
                 }
                 Some("edl") => {
@@ -1282,16 +1467,14 @@ fn amf0_skip_value(buf: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
             *pos = pos.checked_add(len)?;
             (*pos <= buf.len()).then_some(())
         }
-        0x03 => {
-            loop {
-                if buf.get(*pos..*pos + 3) == Some(&[0x00, 0x00, 0x09]) {
-                    *pos += 3;
-                    return Some(());
-                }
-                let _key = amf0_read_string(buf, pos)?;
-                amf0_skip_value(buf, pos, depth + 1)?;
+        0x03 => loop {
+            if buf.get(*pos..*pos + 3) == Some(&[0x00, 0x00, 0x09]) {
+                *pos += 3;
+                return Some(());
             }
-        }
+            let _key = amf0_read_string(buf, pos)?;
+            amf0_skip_value(buf, pos, depth + 1)?;
+        },
         0x05 | 0x06 => Some(()),
         0x08 => {
             *pos = pos.checked_add(4)?;
@@ -1438,7 +1621,8 @@ fn verify_flv_h264_aac_in_house(work: &Work, path: &Path) -> VerifiedFlvReport {
     let probed = probe_flv(path)
         .unwrap_or_else(|e| panic!("in-house probe_flv failed on {}: {e}", path.display()));
     assert_eq!(
-        probed.video, VIDEO_H264,
+        probed.video,
+        VIDEO_H264,
         "probe_flv must identify H.264 video in {}",
         path.display()
     );
@@ -1580,7 +1764,10 @@ fn verify_flv_h264_aac_in_house(work: &Work, path: &Path) -> VerifiedFlvReport {
                         );
                         nal_length_size = usize::from(avcc[4] & 0x03) + 1;
                         let dec = BaselineH264Decoder::from_avcc(avcc).unwrap_or_else(|e| {
-                            panic!("in-house H.264 avcC parse failed on {}: {e}", path.display())
+                            panic!(
+                                "in-house H.264 avcC parse failed on {}: {e}",
+                                path.display()
+                            )
                         });
                         h264_dec = Some(dec);
                         report.avc_sequence_headers += 1;
@@ -1858,7 +2045,11 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     let flv_boost = work.get_setting("speech_boost.enabled");
     assert_eq!(flv_boost["value"], json!(false), "{flv_boost}");
     assert_eq!(flv_boost["default"], json!(false), "{flv_boost}");
-    assert_eq!(flv_boost["origin"], json!("built-in default"), "{flv_boost}");
+    assert_eq!(
+        flv_boost["origin"],
+        json!("built-in default"),
+        "{flv_boost}"
+    );
     assert!(
         flv_boost["notice"]
             .as_str()
@@ -1892,8 +2083,14 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
         "studio_status must include FLV speech_boost notice: {status_before}"
     );
 
-    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
-    server.call("scene_new", json!({"name": "FlvScene", "width": 96, "height": 64}));
+    server.call(
+        "encode_profile",
+        json!({"codec": "h264", "preference": "software"}),
+    );
+    server.call(
+        "scene_new",
+        json!({"name": "FlvScene", "width": 96, "height": 64}),
+    );
     server.call(
         "source_switch",
         json!({"kind": "media", "id": media_src, "scene": "FlvScene"}),
@@ -1901,12 +2098,18 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
 
     // 1. Scoped failure: invalid codec selection and missing-scene capture_start must fail
     //    cleanly via served RPC without wedging or degrading the server or unrelated workflows.
-    let refused_codec = server.call_raw("encode_profile", json!({"codec": "vp8", "preference": "software"}));
+    let refused_codec = server.call_raw(
+        "encode_profile",
+        json!({"codec": "vp8", "preference": "software"}),
+    );
     assert_eq!(
         refused_codec["isError"], true,
         "unsupported studio encode_profile codec must fail cleanly via served RPC: {refused_codec}"
     );
-    let refused_start = server.call_raw("capture_start", json!({"name": "refused_missing", "scene": "NoSuchScene"}));
+    let refused_start = server.call_raw(
+        "capture_start",
+        json!({"name": "refused_missing", "scene": "NoSuchScene"}),
+    );
     assert_eq!(
         refused_start["isError"], true,
         "capture_start on a nonexistent scene must fail cleanly via served RPC: {refused_start}"
@@ -1919,15 +2122,24 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     );
 
     // 2. Ordinary FLV H.264 + AAC recording immediately after the scoped failures must succeed.
-    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
-    server.call("capture_start", json!({"name": "clean_flv_aac", "scene": "FlvScene"}));
+    server.call(
+        "encode_profile",
+        json!({"codec": "h264", "preference": "software"}),
+    );
+    server.call(
+        "capture_start",
+        json!({"name": "clean_flv_aac", "scene": "FlvScene"}),
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let st = server.call("studio_status", json!({}));
         if st["capture"]["frames"].as_u64().unwrap_or(0) >= 14 {
             break;
         }
-        assert!(Instant::now() < deadline, "timeout waiting for FLV frames: {st}");
+        assert!(
+            Instant::now() < deadline,
+            "timeout waiting for FLV frames: {st}"
+        );
         std::thread::sleep(Duration::from_millis(60));
     }
     let stopped = server.call("capture_stop", json!({}));
@@ -2022,14 +2234,32 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
         json!(true),
         "{status_on}"
     );
-    server.call("capture_start", json!({"name": "explicit_multitrack_flv", "scene": "FlvScene"}));
+    // The first recording drains the short media fixture. Give the multitrack
+    // recording a fresh source so its frame-count check measures recorder
+    // output instead of the tail left by the earlier capture.
+    let multitrack_src = work.media_fixture_with_sound("flv_multitrack_src", 115, 440.0, 660.0);
+    server.call(
+        "scene_new",
+        json!({"name": "FlvMultitrackScene", "width": 96, "height": 64}),
+    );
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": multitrack_src, "scene": "FlvMultitrackScene"}),
+    );
+    server.call(
+        "capture_start",
+        json!({"name": "explicit_multitrack_flv", "scene": "FlvMultitrackScene"}),
+    );
     let deadline_multi = Instant::now() + Duration::from_secs(10);
     loop {
         let st = server.call("studio_status", json!({}));
         if st["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
             break;
         }
-        assert!(Instant::now() < deadline_multi, "timeout waiting for multitrack FLV frames: {st}");
+        assert!(
+            Instant::now() < deadline_multi,
+            "timeout waiting for multitrack FLV frames: {st}"
+        );
         std::thread::sleep(Duration::from_millis(60));
     }
     let stopped_multi = server.call("capture_stop", json!({}));
@@ -2047,7 +2277,12 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     let cli_work = Work::new("cli-flv-regression");
     let cli_boost_out = cli_work
         .command()
-        .args(["--capture-container", "flv", "--settings-get", "speech_boost.enabled"])
+        .args([
+            "--capture-container",
+            "flv",
+            "--settings-get",
+            "speech_boost.enabled",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2076,7 +2311,10 @@ fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
     assert_eq!(cli_audit["container"], json!("flv"), "{cli_audit}");
     assert_eq!(cli_audit["clean"], json!(true), "{cli_audit}");
     let cli_flv = verify_flv_h264_aac_in_house(&cli_work, &cli_target);
-    assert!(cli_flv.has_video_flag, "CLI FLV must declare video: {cli_flv:?}");
+    assert!(
+        cli_flv.has_video_flag,
+        "CLI FLV must declare video: {cli_flv:?}"
+    );
     assert!(
         cli_flv.has_on_metadata && cli_flv.metadata_duration_sec.is_some_and(|d| d > 0.0),
         "CLI FLV must carry valid positive duration metadata: {cli_flv:?}"

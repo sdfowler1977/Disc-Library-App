@@ -588,10 +588,7 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
                     if generation == seen_generation {
                         pool.sleepers.fetch_add(1, Ordering::SeqCst);
                         if pool.generation.load(Ordering::SeqCst) == seen_generation {
-                            guard = pool
-                                .sleep_cv
-                                .wait(guard)
-                                .unwrap_or_else(|e| e.into_inner());
+                            guard = pool.sleep_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         pool.sleepers.fetch_sub(1, Ordering::SeqCst);
                         generation = pool.generation.load(Ordering::Acquire);
@@ -748,7 +745,11 @@ impl ConversionPool {
 impl Drop for ConversionPool {
     fn drop(&mut self) {
         {
-            let _guard = self.pool.sleep_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = self
+                .pool
+                .sleep_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             self.pool.ctx.store(0, Ordering::Release);
             self.pool.generation.fetch_add(1, Ordering::SeqCst);
             self.pool.sleep_cv.notify_all();
@@ -812,8 +813,16 @@ impl ConversionSchedule {
     /// An explicit worker request must be satisfiable before starting a render.
     /// Automatic jobs can still use the dispatcher's ordinary CPU fallback.
     pub fn prepare_workers(&self) -> Result<(), String> {
-        if self.workers > 1 && self.pool.get_or_init(|| ConversionPool::start(self.workers - 1)).is_none() {
-            return Err(format!("Could not start the requested pool of {} workers", self.workers));
+        if self.workers > 1
+            && self
+                .pool
+                .get_or_init(|| ConversionPool::start(self.workers - 1))
+                .is_none()
+        {
+            return Err(format!(
+                "Could not start the requested pool of {} workers",
+                self.workers
+            ));
         }
         Ok(())
     }
@@ -1043,7 +1052,14 @@ where
     F: Fn(&T) -> R + Sync,
 {
     let workers = topology.resolve_workers(requested_workers, items.len());
-    parallel_map_workers(topology, operation, workers, requested_workers != 0, items, f)
+    parallel_map_workers(
+        topology,
+        operation,
+        workers,
+        requested_workers != 0,
+        items,
+        f,
+    )
 }
 
 /// Execute a batch with a caller-resolved memory and worker budget. Explicit
@@ -1254,7 +1270,9 @@ where
     let per_worker = per_worker_bytes.max(1);
     let policy = topology.memory.policy;
     let is_yolo = policy == MemoryPolicy::Yolo
-        || disc_library::memory_budget::effective_config().mode.is_yolo();
+        || disc_library::memory_budget::effective_config()
+            .mode
+            .is_yolo();
 
     if items.is_empty() {
         let (out, receipt) = parallel_map_workers(topology, operation, 0, explicit, items, f);
@@ -1284,7 +1302,8 @@ where
     };
 
     let (admitted_workers, admitted_bytes, _retained_lease, _worker_lease, ceiling) = if is_yolo {
-        let needed = retained_bytes.saturating_add(per_worker.saturating_mul(desired_workers as u64));
+        let needed =
+            retained_bytes.saturating_add(per_worker.saturating_mul(desired_workers as u64));
         let lease = disc_library::memory_budget::record_host_memory(needed);
         (
             desired_workers,
@@ -1296,13 +1315,12 @@ where
     } else {
         let topology_ceiling = topology.memory.resident_ceiling_bytes;
         let min_workers = if explicit { desired_workers } else { 1 };
-        let min_total = retained_bytes
-            .checked_add(
-                per_worker
-                    .checked_mul(min_workers as u64)
-                    .ok_or_else(|| format!("{operation}: working-set memory estimate overflows u64"))?,
-            )
-            .ok_or_else(|| format!("{operation}: total memory estimate overflows u64"))?;
+        let min_total =
+            retained_bytes
+                .checked_add(per_worker.checked_mul(min_workers as u64).ok_or_else(|| {
+                    format!("{operation}: working-set memory estimate overflows u64")
+                })?)
+                .ok_or_else(|| format!("{operation}: total memory estimate overflows u64"))?;
         if min_total > topology_ceiling {
             return Err(format!(
                 "{operation}: requires {min_total} bytes ({min_workers} worker(s) x {per_worker} bytes + {retained_bytes} retained bytes), exceeding resident memory ceiling of {topology_ceiling} bytes in {} mode",
@@ -1332,17 +1350,16 @@ where
         let min_worker_bytes = per_worker
             .checked_mul(min_workers as u64)
             .ok_or_else(|| format!("{operation}: minimum worker memory estimate overflows u64"))?;
-        let (worker_lease, granted_worker_bytes) =
-            disc_library::memory_budget::reserve_host_chunk(
-                preferred_worker_bytes,
-                min_worker_bytes,
-                per_worker,
-                0,
-            )
-            .map_err(|error| format!("{operation}: {error}"))?;
+        let (worker_lease, granted_worker_bytes) = disc_library::memory_budget::reserve_host_chunk(
+            preferred_worker_bytes,
+            min_worker_bytes,
+            per_worker,
+            0,
+        )
+        .map_err(|error| format!("{operation}: {error}"))?;
 
-        let admitted_workers = ((granted_worker_bytes / per_worker) as usize)
-            .clamp(min_workers, topo_max_workers);
+        let admitted_workers =
+            ((granted_worker_bytes / per_worker) as usize).clamp(min_workers, topo_max_workers);
         let admitted_bytes = retained_bytes.saturating_add(granted_worker_bytes);
         (
             admitted_workers,
@@ -1395,7 +1412,10 @@ mod tests {
                 }
             });
         });
-        assert!(caught.is_err(), "panic from worker must propagate to caller");
+        assert!(
+            caught.is_err(),
+            "panic from worker must propagate to caller"
+        );
 
         // Subsequent jobs on the same shared pool must still complete cleanly
         // without deadlocking.
@@ -1448,14 +1468,19 @@ mod tests {
 
     #[test]
     fn target_quality_explicit_workers_outnumber_automatic_slots() {
-        for policy in [MemoryPolicy::Standard, MemoryPolicy::Performance, MemoryPolicy::Yolo] {
+        for policy in [
+            MemoryPolicy::Standard,
+            MemoryPolicy::Performance,
+            MemoryPolicy::Yolo,
+        ] {
             let topo = ComputeTopology {
-                cpu_cores: 1, default_workers: 1,
+                cpu_cores: 1,
+                default_workers: 1,
                 memory: MemoryBudget::compute(32 << 30, false, policy),
                 accelerators_enabled: false,
             };
-            let (items, receipt) = parallel_map_workers(&topo, "quantizers", 3, true,
-                &[1, 2, 3], |&n| n * 2);
+            let (items, receipt) =
+                parallel_map_workers(&topo, "quantizers", 3, true, &[1, 2, 3], |&n| n * 2);
             assert_eq!(items, [2, 4, 6]);
             assert_eq!(receipt.threads, 3);
         }
@@ -1673,13 +1698,10 @@ mod tests {
             &nested_items,
             |&outer| {
                 let inner_src = [outer, outer + 1, outer + 2];
-                let (inner_vals, inner_receipt) = parallel_map_scheduled(
-                    &perf_topo,
-                    "inner_default_perf",
-                    0,
-                    &inner_src,
-                    |&v| v * 2,
-                );
+                let (inner_vals, inner_receipt) =
+                    parallel_map_scheduled(&perf_topo, "inner_default_perf", 0, &inner_src, |&v| {
+                        v * 2
+                    });
                 assert_eq!(inner_receipt.threads, 1);
                 let acc = AtomicUsize::new(0);
                 parallel_for(3, |k| {
@@ -1873,7 +1895,8 @@ mod tests {
     }
 
     #[test]
-    fn non_yolo_single_worker_batches_coordinate_without_deadlock_while_preserving_overrides_and_yolo() {
+    fn non_yolo_single_worker_batches_coordinate_without_deadlock_while_preserving_overrides_and_yolo(
+    ) {
         use std::sync::atomic::AtomicBool;
         use std::sync::Barrier;
 
@@ -1917,12 +1940,8 @@ mod tests {
             let topo_full = perf_topo.clone();
             let items_full = full_items.clone();
             let t_full = scope.spawn(move || {
-                let (out, receipt) = parallel_map_scheduled(
-                    &topo_full,
-                    "full_core_peer",
-                    0,
-                    &items_full,
-                    |&item| {
+                let (out, receipt) =
+                    parallel_map_scheduled(&topo_full, "full_core_peer", 0, &items_full, |&item| {
                         let active = f_full.fetch_add(1, Ordering::SeqCst) + 1;
                         p_full.fetch_max(active, Ordering::SeqCst);
                         if !full_notified.swap(true, Ordering::SeqCst) {
@@ -1931,8 +1950,7 @@ mod tests {
                         std::thread::sleep(std::time::Duration::from_millis(12));
                         f_full.fetch_sub(1, Ordering::SeqCst);
                         item * 2
-                    },
-                );
+                    });
                 assert!(receipt.threads >= 1 && receipt.threads <= host_cores);
                 assert_eq!(out, items_full.iter().map(|&i| i * 2).collect::<Vec<_>>());
             });
@@ -1984,12 +2002,8 @@ mod tests {
         // 2. Nested parallel_map_scheduled and parallel_for inside a single-worker
         //    coordinated batch (both default single-item and explicit workers=1)
         //    must run inline without deadlocking.
-        let (nested_single, nested_single_receipt) = parallel_map_scheduled(
-            &std_topo,
-            "outer_single_item",
-            0,
-            &[10usize],
-            |&v| {
+        let (nested_single, nested_single_receipt) =
+            parallel_map_scheduled(&std_topo, "outer_single_item", 0, &[10usize], |&v| {
                 let (inner, inner_r) = parallel_map_scheduled(
                     &perf_topo,
                     "inner_from_single",
@@ -2003,17 +2017,12 @@ mod tests {
                     sum.fetch_add(inner[i], Ordering::Relaxed);
                 });
                 sum.load(Ordering::Relaxed)
-            },
-        );
+            });
         assert_eq!(nested_single_receipt.threads, 1);
         assert_eq!(nested_single, vec![30 + 33 + 36]);
 
-        let (nested_explicit, nested_explicit_receipt) = parallel_map_scheduled(
-            &std_topo,
-            "outer_explicit_one",
-            1,
-            &[1usize, 2, 3],
-            |&v| {
+        let (nested_explicit, nested_explicit_receipt) =
+            parallel_map_scheduled(&std_topo, "outer_explicit_one", 1, &[1usize, 2, 3], |&v| {
                 let (inner, inner_r) = parallel_map_scheduled(
                     &std_topo,
                     "inner_single_from_explicit",
@@ -2023,8 +2032,7 @@ mod tests {
                 );
                 assert_eq!(inner_r.threads, 1);
                 inner[0]
-            },
-        );
+            });
         assert_eq!(nested_explicit_receipt.threads, 1);
         assert_eq!(nested_explicit, vec![10, 20, 30]);
 
@@ -2158,7 +2166,9 @@ mod tests {
             });
 
             t_perf.join().expect("full-core perf batch completes");
-            t_yolo.join().expect("YOLO single-item batch bypasses coordinator");
+            t_yolo
+                .join()
+                .expect("YOLO single-item batch bypasses coordinator");
         });
     }
 
