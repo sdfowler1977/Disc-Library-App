@@ -1798,14 +1798,14 @@ fn push_decoded_block_bounded(
 }
 
 /// Incremental single-packet FLAC decoder for streaming containers (e.g. Ogg FLAC).
-pub(crate) struct FlacPacketDecoder {
+pub struct FlacPacketDecoder {
     info: StreamInfo,
     pub(crate) language: [u8; 3],
     pub(crate) name: String,
 }
 
 impl FlacPacketDecoder {
-    pub(crate) fn from_header(header: &[u8]) -> Result<Self, String> {
+    pub fn from_header(header: &[u8]) -> Result<Self, String> {
         let mut language = *b"und";
         let mut name = "Sound".to_owned();
         let info = if header.len() >= 42 && &header[..4] == b"fLaC" {
@@ -1845,19 +1845,19 @@ impl FlacPacketDecoder {
         })
     }
 
-    pub(crate) fn sample_rate(&self) -> u32 {
+    pub fn sample_rate(&self) -> u32 {
         self.info.sample_rate
     }
 
-    pub(crate) fn channels(&self) -> usize {
+    pub fn channels(&self) -> usize {
         self.info.channels
     }
 
-    pub(crate) fn total_samples(&self) -> u64 {
+    pub fn total_samples(&self) -> u64 {
         self.info.total_samples
     }
 
-    pub(crate) fn decode_packet_bounded(
+    pub fn decode_packet_bounded(
         &self,
         packet: &[u8],
         out: &mut Vec<f32>,
