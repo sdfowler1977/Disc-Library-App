@@ -7255,6 +7255,10 @@ pub fn help() -> String {
     }
     lines.push_str(r#"
 --ad-breaks auto     '{"source":"recording.mp4"}'
+--silence-splitting analyze  '{"source":"recording.wav","threshold_db":-48,"min_silence_ms":500}'
+--silence-splitting split    '{"source":"concert.mp4","output":"tracks","keep_silence_ms":80,"min_segment_ms":1000,"audio_track":1,"workers":0}'
+--silence-splitting trim     '{"source":"recording.wav","output":"trimmed.wav","overwrite":false}'
+--silence-splitting chapters '{"source":"concert.mp4","output":"chapters.xml"}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7506,6 +7510,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_delay"
             | "streaming_outputs"
             | "ad_breaks"
+            | "silence_splitting"
             | "stream_health"
             | "conversion_profiles"
             | "jpeg2000"
@@ -7945,6 +7950,9 @@ fn operation_defaults_inner(
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
     if name == "ad_breaks" {
         crate::ad_breaks::validate_defaults(&values)?;
+    }
+    if name == "silence_splitting" && values.contains_key("overwrite") {
+        return Err("Set overwrite for each export".into());
     }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
@@ -8501,6 +8509,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "silence_splitting" => {
+            let x = operation_input(name, input, false)?;
+            crate::silence_splitting::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8672,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn silence_panel_defaults() -> R<Value> {
+    merged_operation_fields("silence_splitting", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9068,6 +9084,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "silence_splitting"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9327,6 +9344,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     if let Some(prefix) = match name {
         "ad_breaks" => Some("ad_breaks."),
+        "silence_splitting" => Some("silence_splitting."),
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "audio_visualization" => Some("audio_visualization."),
@@ -10358,6 +10376,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "silence_splitting" => crate::silence_splitting::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;

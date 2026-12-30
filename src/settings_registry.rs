@@ -6516,6 +6516,11 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
 
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
+        "silence_splitting",
+        "Silence splitting for audio and video. Analyze source, split to an output folder, trim to a file, or export chapters to XML or JSON. Audio tracks start at 1. Workers 0 selects all available cores.",
+        r#"{"threshold_db":-48.0,"min_silence_ms":500,"keep_silence_ms":100,"min_segment_ms":1000,"audio_track":1,"workers":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",
@@ -9496,6 +9501,20 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "silence_splitting.threshold_db", "Silence ceiling (dBFS)",
+        ValueType::Float, Unit::Decibels, SettingValue::Float(-48.0),
+        Rule::BoundedFloat { min: f64::MIN, max: 0.0 }, BOTH_MODES, 1,
+    ));
+    for (key, label, unit, value, rule) in [
+        ("silence_splitting.min_silence_ms", "Minimum silence", Unit::Milliseconds, 500, Rule::Positive),
+        ("silence_splitting.keep_silence_ms", "Silence kept on each side", Unit::Milliseconds, 100, Rule::NonNegativeU64),
+        ("silence_splitting.min_segment_ms", "Minimum segment length", Unit::Milliseconds, 1000, Rule::NonNegativeU64),
+        ("silence_splitting.audio_track", "Detection audio track (first is 1)", Unit::Count, 1, Rule::Positive),
+        ("silence_splitting.workers", "Silence analysis workers (0 uses all cores)", Unit::Count, 0, Rule::NonNegativeU64),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(value), rule, BOTH_MODES, 1));
+    }
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
     entries.push(descriptor(

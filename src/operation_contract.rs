@@ -16,6 +16,13 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "silence_splitting" => {
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+            props["threshold_db"]["maximum"] = json!(0);
+            props["min_silence_ms"]["minimum"] = json!(1);
+            props["audio_track"]["minimum"] = json!(1);
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -495,6 +502,10 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
     }
+    if name == "silence_splitting" {
+        schema["required"] = json!(["source"]);
+        schema["additionalProperties"] = json!(false);
+    }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
     properties(name, props);
@@ -619,7 +630,9 @@ mod tests {
                 let high = schema["exclusiveMaximum"].as_f64().unwrap();
                 json!((low + high) / 2.0)
             }
-            Some("integer") | Some("number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
+            Some("integer") | Some("number") => schema.get("minimum")
+                .or_else(|| schema.get("maximum").filter(|v| v.as_f64().is_some_and(|n| n < 1.0)))
+                .cloned().unwrap_or(json!(1)),
             Some("string") => json!("test"),
             Some("null") => Value::Null,
             _ => panic!("Missing example for {schema}"),

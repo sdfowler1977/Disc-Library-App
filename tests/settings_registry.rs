@@ -1418,6 +1418,35 @@ fn desktop_audio_loopback_ships_a_valid_saved_default() {
 }
 
 #[test]
+fn silence_splitting_defaults_persist_and_respect_physical_bounds() {
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(
+        settings_registry::OPERATIONS.iter().find(|op| op.0 == "silence_splitting").unwrap().2
+    ).unwrap();
+    for (field, setting) in defaults.as_object().unwrap() {
+        let key = format!("silence_splitting.{field}");
+        assert_eq!(registry.get_with_origin(&key).unwrap().0.to_json(), *setting);
+    }
+    for (field, value) in [
+        ("workers", 513), ("min_silence_ms", 60001), ("keep_silence_ms", 40000),
+        ("min_segment_ms", 630000), ("audio_track", 4)
+    ] {
+        registry.set_user(&format!("silence_splitting.{field}"), SettingValue::Int(value)).unwrap();
+    }
+    registry.set_user("silence_splitting.threshold_db", SettingValue::Float(-125.25)).unwrap();
+    assert!(registry.set_user("silence_splitting.threshold_db", SettingValue::Float(0.25)).is_err());
+    for (field, invalid) in [
+        ("min_silence_ms", 0), ("keep_silence_ms", -1), ("min_segment_ms", -1),
+        ("workers", -1), ("audio_track", 0)
+    ] {
+        assert!(registry.set_user(&format!("silence_splitting.{field}"), SettingValue::Int(invalid)).is_err());
+    }
+    let loaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(loaded.get_float("silence_splitting.threshold_db").unwrap(), -125.25);
+    assert_eq!(loaded.get_int("silence_splitting.workers").unwrap(), 513);
+}
+
+#[test]
 fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
     use std::collections::BTreeSet;
 
