@@ -152,14 +152,42 @@ fn read_isobmff_inner(
     reorder_english_first: bool,
 ) -> Result<(MediaProgram, Vec<bool>), String> {
     let tracks = mp4::read_tracks(path)?;
+    read_iso_program(path, &tracks, reorder_english_first, false)
+}
+
+/// When copying to another movie, allow packets from visual sample entries
+/// that can be remuxed without an RGB decode or a change of precision.
+pub(crate) fn read_iso_program(
+    path: &Path,
+    tracks: &[mp4::Mp4Track],
+    reorder_english_first: bool,
+    remux: bool,
+) -> Result<(MediaProgram, Vec<bool>), String> {
     let mut file =
         fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
 
     let video_compressed =
         if let Some(v) = tracks.iter().find(|t| t.is_video() && !t.sizes.is_empty()) {
-            if matches!(v.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+            let is_avc = matches!(v.codec.as_str(), "avc1" | "avc3");
+            if remux || matches!(v.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
                 let is_hevc = matches!(v.codec.as_str(), "hvc1" | "hev1");
-                let (sample_fourcc, config_fourcc, mkv_codec_id) = if is_hevc {
+                let (sample_fourcc, config_fourcc, mkv_codec_id) = if remux {
+                    let code: [u8; 4] = v.codec.as_bytes().try_into().map_err(|_| "Invalid video sample entry")?;
+                    let (config, matroska) = match &code {
+                        b"avc1" | b"avc3" => (*b"avcC", "V_MPEG4/ISO/AVC"),
+                        b"hvc1" | b"hev1" => (*b"hvcC", "V_MPEGH/ISO/HEVC"),
+                        b"av01" => (*b"av1C", "V_AV1"),
+                        b"vp08" => (*b"vpcC", "V_VP8"),
+                        b"vp09" => (*b"vpcC", "V_VP9"),
+                        b"FFV1" => (*b"glbl", ""),
+                        b"v210" | b"b64a" | b"P016" | b"Y216" | b"Y416" | b"jpeg"
+                        | b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x"
+                        | b"AVdh" | b"AVdn" | b"mjpa" | b"mjpg" | b"png " | b"2vuy"
+                        | b"yuvs" | b"r210" | b"raw " => ([0; 4], ""),
+                        _ => return Err(format!("Cannot preserve picture codec {}", v.codec)),
+                    };
+                    (code, config, matroska.to_owned())
+                } else if is_hevc {
                     (*b"hvc1", *b"hvcC", "V_MPEGH/ISO/HEVC".to_owned())
                 } else {
                     (*b"avc1", *b"avcC", "V_MPEG4/ISO/AVC".to_owned())
@@ -168,8 +196,10 @@ fn read_isobmff_inner(
                 mp4::visit_samples(path, (0..v.sizes.len()).map(|i| (v, i, ())), |(), raw| {
                     let cleaned = if is_hevc {
                         strip_hevc_non_playback_sei(&raw)
-                    } else {
+                    } else if is_avc {
                         strip_non_playback_sei(&raw)
+                    } else {
+                        raw
                     };
                     samples.push(cleaned);
                     Ok(())
@@ -180,7 +210,7 @@ fn read_isobmff_inner(
                     vec![v.sample_delta.max(1); samples.len()]
                 };
                 let keyframes: Vec<bool> = if v.sync_samples.is_empty() {
-                    (0..samples.len()).map(|i| i == 0).collect()
+                    (0..samples.len()).map(|i| remux || i == 0).collect()
                 } else {
                     (0..samples.len())
                         .map(|i| v.sync_samples.binary_search(&((i + 1) as u32)).is_ok())
@@ -646,7 +676,7 @@ fn read_media_inner(
 
 /// Encode decoded RGB24 frames into a `CompressedVideo` (H.264 AVCC) for
 /// muxing into MP4, MOV, or MKV.
-fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
+pub(crate) fn encode_decoded_video(vid: &DecodedVideo) -> Result<CompressedVideo, String> {
     let fps_f = (f64::from(vid.fps.0.max(1)) / f64::from(vid.fps.1.max(1)))
         .round()
         .clamp(1.0, 120.0) as u32;
@@ -716,6 +746,18 @@ fn write_isobmff(
         }
     }
 
+    write_iso_audio(&mut writer, tracks, default_flags, prefer_alac, bitrate_kbps, false)?;
+    writer.finish()
+}
+
+pub(crate) fn write_iso_audio(
+    writer: &mut Mp4Writer,
+    tracks: &[Soundtrack],
+    default_flags: Option<&[bool]>,
+    prefer_alac: bool,
+    bitrate_kbps: u32,
+    exact_timing: bool,
+) -> Result<(), String> {
     for (track_pos, tr) in tracks.iter().enumerate() {
         let track_name = clean_track_name(&tr.name);
         let use_alac = prefer_alac || !matches!(tr.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8);
@@ -738,6 +780,9 @@ fn write_isobmff(
             }
         } else {
             let rate = AacEncoder::nearest_sample_rate(tr.sample_rate);
+            if exact_timing && rate != tr.sample_rate {
+                return Err("Choose lossless audio to keep the source sample rate".into());
+            }
             let pcm = if rate != tr.sample_rate {
                 resample_f32(&tr.samples, tr.channels, tr.sample_rate, rate)
             } else {
@@ -760,14 +805,29 @@ fn write_isobmff(
             if let Some(is_default) = explicit_default {
                 writer.set_audio_default(idx, is_default);
             }
-            writer.set_audio_frame_samples(idx, 1024);
-            for frame in enc.encode_pcm_f32(&pcm, 0) {
-                writer.write_audio_sample(idx, &frame.data)?;
+            if exact_timing {
+                // The encoder flushes one overlap block. Exclude priming
+                // and final padding from the playable duration.
+                writer.set_audio_media_start(idx, 1024)?;
+                let mut left = tr.frames() + 1024;
+                for frame in enc.encode_pcm_f32(&pcm, 0) {
+                    let duration = left.min(1024);
+                    writer.write_audio_sample_with_duration(idx, &frame.data, duration as u32)?;
+                    left -= duration;
+                }
+                if left != 0 {
+                    return Err("Incomplete audio packet sequence".into());
+                }
+            } else {
+                writer.set_audio_frame_samples(idx, 1024);
+                for frame in enc.encode_pcm_f32(&pcm, 0) {
+                    writer.write_audio_sample(idx, &frame.data)?;
+                }
             }
         }
     }
 
-    writer.finish()
+    Ok(())
 }
 
 fn write_matroska(

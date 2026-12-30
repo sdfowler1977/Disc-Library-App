@@ -6811,6 +6811,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_tempo_stretch",
+        "Audio tempo for a recording or every soundtrack in a movie. Tempo is a playback multiplier. Choose a destination extension, pitch and transient preservation and whether the picture follows the audio.",
+        r#"{"tempo":1.0,"preserve_pitch":true,"preserve_transients":true,"match_video":true,"window_ms":40.0,"search_ms":15.0,"transient_ms":6.0,"transient_threshold":4.0,"sinc_lobes":16,"bitrate_kbps":0,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
@@ -7418,6 +7423,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, unit, value, rule) in [
+        ("audio_tempo_stretch.tempo", "Playback speed multiplier", Unit::Ratio, 1.0, Rule::Positive),
+        ("audio_tempo_stretch.window_ms", "Overlap-add window", Unit::Milliseconds, 40.0, Rule::Positive),
+        ("audio_tempo_stretch.search_ms", "Waveform search radius", Unit::Milliseconds, 15.0, Rule::NonNegative),
+        ("audio_tempo_stretch.transient_ms", "Protected attack length", Unit::Milliseconds, 6.0, Rule::Positive),
+        ("audio_tempo_stretch.transient_threshold", "Attack energy ratio", Unit::Ratio, 4.0, Rule::AtLeastOne),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, unit,
+            SettingValue::Float(value), rule, BOTH_MODES, 2));
+    }
+    for (key, label) in [
+        ("audio_tempo_stretch.preserve_pitch", "Preserve pitch"),
+        ("audio_tempo_stretch.preserve_transients", "Preserve transients"),
+        ("audio_tempo_stretch.match_video", "Match picture timing to audio"),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2));
+    }
+    for (key, label, unit, value, rule) in [
+        ("audio_tempo_stretch.workers", "Tempo workers (zero for automatic)", Unit::Count, 0, Rule::NonNegativeU64),
+        ("audio_tempo_stretch.sinc_lobes", "Resampling filter lobes", Unit::Count, 16, Rule::Positive),
+        ("audio_tempo_stretch.bitrate_kbps", "Lossy audio bitrate (zero for automatic)", Unit::KilobitsPerSecond, 0, Rule::NonNegativeU32),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit,
+            SettingValue::Int(value), rule, BOTH_MODES, 2));
+    }
+    entries.push(descriptor(
+        "audio_tempo_stretch.resource_mode", "Tempo resource mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()), Rule::Choice(&["auto", "standard", "performance", "yolo"]), BOTH_MODES, 2,
+    ));
     entries.push(descriptor(
         "time_remap.speed", "Output duration ratio", ValueType::Float, Unit::Ratio,
         SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
@@ -13787,6 +13822,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "broadcast_output"
     } else if key.starts_with("audio.")
+        || key == "audio_tempo_stretch"
+        || key.starts_with("audio_tempo_stretch.")
         || key.starts_with("video.")
         || key.starts_with("jpeg2000.")
         || key == "jpeg2000"

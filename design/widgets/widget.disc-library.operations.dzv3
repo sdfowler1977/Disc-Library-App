@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:2610fcea50b84a5bdd7b2146ae1fca16fa23b271c87ed666af7729997d1fd118",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1592,6 +1592,26 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_tempo_stretch": {
+      "label": "Audio tempo",
+      "fields": [
+        "source:path",
+        "output:path",
+        "tempo:float",
+        "preserve_pitch:bool",
+        "preserve_transients:bool",
+        "match_video:bool",
+        "window_ms:float",
+        "search_ms:float",
+        "transient_ms:float",
+        "transient_threshold:float",
+        "sinc_lobes:uint",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     },
     "audio_reverb": {

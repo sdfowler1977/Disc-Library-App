@@ -7270,6 +7270,9 @@ pub fn help() -> String {
 --transport-rist inspect '{"url":"rist://127.0.0.1:1968?profile=main&buffer=200&encryption=aes256"}'
 --time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
 --time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
+--audio-tempo-stretch '{"source":"track.wav","output":"faster.wav","tempo":1.25,"preserve_pitch":true,"preserve_transients":true}'
+--audio-tempo-stretch '{"source":"movie.mp4","output":"slower.mp4","tempo":0.8,"match_video":true,"workers":0,"resource_mode":"auto"}'
+Tempo is playback speed (1 is unchanged). Output extension selects the format. Additional options include window_ms, search_ms, transient_ms, transient_threshold, sinc_lobes, bitrate_kbps and overwrite.
 Time remap settings include time_remap.speed, time_remap.direction, time_remap.ramp_shape, time_remap.interpolation, time_remap.refinements, time_remap.search_radius, time_remap.window_radius, time_remap.container, time_remap.video_codec, time_remap.audio_codec, time_remap.rate_control, time_remap.bitrate_kbps, time_remap.max_bitrate_kbps, time_remap.qp, time_remap.crf, time_remap.passes, time_remap.target_fps, time_remap.cfr, time_remap.bit_depth, time_remap.chroma, time_remap.preserve_alpha, time_remap.audio_mode, time_remap.audio_resync, time_remap.audio_sync_offset_ms, time_remap.audio_sync_max_offset_ms, time_remap.audio_resync_horizon_ms, time_remap.audio_bitrate_kbps, time_remap.audio_bit_depth and time_remap.accelerator.
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
@@ -8014,6 +8017,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_tempo_stretch" && values.contains_key("overwrite") {
+        return Err("Choose overwrite for the current output only".into());
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8501,6 +8507,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_tempo_stretch" => {
+            sync_memory_budget_settings()?;
+            let fields = operation_input(name, input, false)?;
+            crate::audio_tempo_stretch::operation(&fields, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8671,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn tempo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_tempo_stretch", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9080,6 +9095,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
+                | "audio_tempo_stretch"
                 | "time_remap"
                 | "frame_interpolation"
                 | "interchange_atoms"
@@ -9376,6 +9392,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
         "target_quality_encoding" => Some("target_quality_encoding."),
+        "audio_tempo_stretch" => Some("audio_tempo_stretch."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -10359,6 +10376,7 @@ fn run_operation_inner(
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
+        "audio_tempo_stretch" => crate::audio_tempo_stretch::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

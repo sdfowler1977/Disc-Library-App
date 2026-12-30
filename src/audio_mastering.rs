@@ -1887,7 +1887,7 @@ fn format_code(format: WaveFormat, extended: bool) -> u16 {
 }
 
 /// The speaker positions a wave header names for an arrangement.
-fn channel_mask(channels: usize) -> u32 {
+pub(crate) fn channel_mask(channels: usize) -> u32 {
     match channels {
         1 => 0x4,
         2 => 0x3,
@@ -1908,6 +1908,15 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
+    decode_wave_inner(bytes, false)
+}
+
+/// Keep all significant bits for processing in double precision.
+pub(crate) fn decode_wave_precise(bytes: &[u8]) -> R<Soundtrack> {
+    decode_wave_inner(bytes, true)
+}
+
+fn decode_wave_inner(bytes: &[u8], precise: bool) -> R<Soundtrack> {
     let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
@@ -1953,6 +1962,17 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
     let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
     let body = sound.ok_or("The wave file carries no sound")?;
     let mut track = decode_samples(body, channels, rate, bits, code)?;
+    if precise {
+        if rate == 0 || body.len() % (channels * wave_sample_stride(code, bits)?) != 0 {
+            return Err("Invalid wave sample rate or incomplete sample frame".into());
+        }
+        track.source_pcm_bits = Some(bits);
+        if (code, bits) == (1, 32) {
+            track.source_f64_samples = Some(body.chunks_exact(4).map(|b| {
+                f64::from(i32::from_le_bytes(b.try_into().unwrap())) / 2147483648.0
+            }).collect());
+        }
+    }
     track.channel_mask = mask;
     Ok(track)
 }

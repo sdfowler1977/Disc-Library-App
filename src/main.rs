@@ -43,6 +43,7 @@ mod watercolor_effect;
 mod motion_tracking_masks;
 mod loudness_normalizer;
 mod audio_reverb;
+mod audio_tempo_stretch;
 mod surround_upmix;
 mod clip_color_match;
 mod command;

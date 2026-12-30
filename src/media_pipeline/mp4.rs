@@ -450,6 +450,9 @@ pub fn delayed_rate(numerator: u32, denominator: u32, delay_ms: u64) -> R<(u32, 
 }
 
 struct VideoState {
+    /// A remux can supply exact signed composition ticks on a variable-rate
+    /// clock. Its audio and picture tracks can also end independently.
+    independent_timing: bool,
     delay_ms: u32,
     sizes: AccountedVec<u32>,
     keyframes: AccountedVec<u32>,
@@ -460,7 +463,8 @@ struct VideoState {
     /// time of every picture here, so the file plays at the speed the disc
     /// was recorded at.
     durations: AccountedVec<u32>,
-    /// The composition offset of every sample, in frames, in decode order.
+    /// The composition offset of every sample, in frames (media ticks for
+    /// independent timing), in decode order.
     ///
     /// A negative offset means the picture is shown before the sample that
     /// carries it is decoded, which is what a B picture does.
@@ -496,6 +500,8 @@ pub struct Mp4Writer {
     video_fourcc: [u8; 4],
     video_config_fourcc: [u8; 4],
     video_sample_depth: u16,
+    // Track matrix and fixed-point display dimensions for a copied picture.
+    picture_layout: Option<[u8; 44]>,
     color_nclx: Option<(u16, u16, u16, bool)>,
     color_icc: Option<Vec<u8>>,
     /// The boxes of the visual sample entry that carry the high dynamic
@@ -636,12 +642,14 @@ impl Mp4Writer {
             video_fourcc: *b"avc1",
             video_config_fourcc: *b"avcC",
             video_sample_depth: 0x0018,
+            picture_layout: None,
             color_nclx: None,
             color_icc: None,
             hdr_boxes: Vec::new(),
             avcc_record: Vec::new(),
             video_has_config: true,
             video: VideoState {
+                independent_timing: false,
                 delay_ms: 0,
                 sizes: AccountedVec::new("mp4_writer:video_sizes", false),
                 keyframes: AccountedVec::new("mp4_writer:video_keyframes", false),
@@ -775,6 +783,53 @@ impl Mp4Writer {
         }
         self.picture_rate = Some((numerator, denominator));
         Ok(())
+    }
+
+    /// Remux mode. Composition offsets passed to `write_video_sample_at`
+    /// are signed ticks on the picture clock. The movie spans the longer
+    /// of its tracks without extending or truncating either track.
+    pub fn set_independent_timing(&mut self) -> R<()> {
+        if !self.video.sizes.is_empty() {
+            return Err("Choose the picture clock before writing samples".into());
+        }
+        self.video.independent_timing = true;
+        Ok(())
+    }
+
+    /// Carry orientation, pixel aspect, aperture and field layout when the
+    /// source picture packets are copied. Only playback fields are imported.
+    pub fn copy_picture_layout(&mut self, path: &Path) -> R<()> {
+        let moov = top_level_box_budgeted(path, b"moov", self.yolo)?;
+        for (kind, (start, end)) in iter_boxes(&moov) {
+            if &kind != b"trak" { continue; }
+            let trak = &moov[start..end];
+            let Some(mdia) = find_box(trak, b"mdia") else { continue };
+            if find_box(mdia, b"hdlr").and_then(|body| body.get(8..12)) != Some(b"vide") {
+                continue;
+            }
+            let header = find_box(trak, b"tkhd").ok_or("Missing video track header")?;
+            let at = if header.first() == Some(&1) { 52 } else { 40 };
+            let layout = header.get(at..at + 44).ok_or("Truncated picture transform")?;
+            self.picture_layout = Some(layout.try_into().unwrap());
+            let entries = find_box(mdia, b"minf")
+                .and_then(|body| find_box(body, b"stbl"))
+                .and_then(|body| find_box(body, b"stsd"))
+                .and_then(|body| body.get(8..))
+                .ok_or("Missing visual sample entry")?;
+            let (_, (first, last)) = iter_boxes(entries).next().ok_or("Empty visual sample entry")?;
+            let entry = &entries[first..last];
+            if let Some(bytes) = entry.get(74..76) {
+                self.video_sample_depth = u16::from_be_bytes([bytes[0], bytes[1]]);
+            }
+            let children = entry.get(78..).unwrap_or_default();
+            for (code, (from, to)) in iter_boxes(children) {
+                if matches!(&code, b"pasp" | b"clap" | b"fiel" | b"gama" | b"st3d" | b"sv3d") {
+                    self.spherical_boxes.extend_from_slice(&box_wrap(&code, &children[from..to]));
+                }
+            }
+            return Ok(());
+        }
+        Err("Missing movie picture".into())
     }
 
     /// Declare an audio track. Every track must be declared before the first
@@ -1476,6 +1531,12 @@ impl Mp4Writer {
             self.audio_duration_ms()
         };
         let first_audio_id: u32 = if has_video { 2 } else { 1 };
+        let picture_ms = movie_dur_ms;
+        let movie_dur_ms = if self.video.independent_timing {
+            movie_dur_ms.max(self.audio_duration_ms())
+        } else {
+            movie_dur_ms
+        };
         let active_subs = self.subtitles.iter().filter(|s| !s.sizes.is_empty()).count();
         let next_track_id = first_audio_id + (order.len() + active_subs) as u32;
 
@@ -1496,7 +1557,7 @@ impl Mp4Writer {
         let moov_pos = begin_box_into(&mut out, b"moov")?;
         out.extend_from_slice(&mvhd)?;
         if has_video {
-            self.write_video_trak_into(&mut out, movie_dur_ms, video_offset, use_co64)?;
+            self.write_video_trak_into(&mut out, picture_ms, video_offset, use_co64)?;
         }
         for (idx, &track) in order.iter().enumerate() {
             let track_id = first_audio_id + idx as u32;
@@ -1550,17 +1611,22 @@ impl Mp4Writer {
         let earliest = offsets.iter().copied().min().unwrap_or(0);
         let origin = earliest.min(0);
         let delta = self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
-        let ctts_pos = begin_full_box_into(out, b"ctts", 0, 0)?;
+        let exact = self.video.independent_timing;
+        let ctts_pos = begin_full_box_into(out, b"ctts", u8::from(exact), 0)?;
         let count_pos = out.len();
         out.extend_from_slice(&0u32.to_be_bytes())?;
         let mut run_count = 0u32;
         let mut cur_ticks: Option<u32> = None;
         let mut cur_len = 0u32;
         for &offset in offsets {
-            let ticks = offset.abs_diff(origin)
-                .checked_mul(delta)
-                .and_then(|ticks| ticks.checked_add(delay))
-                .ok_or("The picture composition offset exceeds the MP4 time field")?;
+            let ticks = if exact {
+                offset as u32
+            } else {
+                offset.abs_diff(origin)
+                    .checked_mul(delta)
+                    .and_then(|ticks| ticks.checked_add(delay))
+                    .ok_or("The picture composition offset exceeds the MP4 time field")?
+            };
             match cur_ticks {
                 Some(prev) if prev == ticks => cur_len += 1,
                 Some(prev) => {
@@ -1588,6 +1654,9 @@ impl Mp4Writer {
     // Delaying presentation instead of decode keeps the last sample's
     // entire interval on the media clock, even for a sub-frame start.
     fn video_delay_ticks(&self) -> Option<u32> {
+        if self.video.independent_timing {
+            return None; // Keep any empty edit separate from signed offsets.
+        }
         let (scale, delta) = self.picture_rate.unwrap_or((self.fps.checked_mul(1000)?, VIDEO_SAMPLE_DELTA));
         let delay = u64::from(self.video.delay_ms) * u64::from(scale);
         if delay % 1000 != 0 { return None; }
@@ -1625,9 +1694,13 @@ impl Mp4Writer {
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
         tkhd_body.extend_from_slice(&0u16.to_be_bytes());
-        tkhd_body.extend_from_slice(&identity_matrix());
-        tkhd_body.extend_from_slice(&(self.width << 16).to_be_bytes());
-        tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
+        if let Some(layout) = &self.picture_layout {
+            tkhd_body.extend_from_slice(layout);
+        } else {
+            tkhd_body.extend_from_slice(&identity_matrix());
+            tkhd_body.extend_from_slice(&(self.width << 16).to_be_bytes());
+            tkhd_body.extend_from_slice(&(self.height << 16).to_be_bytes());
+        }
         let tkhd = full_box(b"tkhd", 0, 0x000003, &tkhd_body);
 
         let wide_duration = media_dur > u64::from(u32::MAX);
@@ -1787,7 +1860,7 @@ impl Mp4Writer {
         let audio_play_ms = ((u128::from(play_ticks) * 1000 + u128::from(sr) / 2)
             / u128::from(sr))
         .max(1) as u64;
-        let track_dur_ms = if state.lead_ms > 0 {
+        let track_dur_ms = if state.lead_ms > 0 || self.video.independent_timing {
             state
                 .lead_ms
                 .saturating_add(audio_play_ms)

@@ -16,6 +16,18 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "audio_tempo_stretch" => {
+            for key in ["source", "output"] {
+                props[key]["minLength"] = json!(1);
+            }
+            for key in ["tempo", "window_ms", "transient_ms"] {
+                props[key]["exclusiveMinimum"] = json!(0);
+            }
+            props["search_ms"]["minimum"] = json!(0);
+            props["transient_threshold"]["minimum"] = json!(1);
+            props["sinc_lobes"]["minimum"] = json!(1);
+            props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -492,8 +504,9 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "audio_tempo_stretch") {
         schema["required"] = json!(["source", "output"]);
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");
