@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:cd403bdd1b9d26d180570cc7a0728bbe5bc8f37a87d75d8708ce16fcdab12db4",
+  "content_digest": "sha256:64b0c4a94ef29e24c82a488d975eaab36f3b74ff55b0af87a51044d299ff0ee4",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -262,6 +262,45 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "kaleidoscope": {
+      "label": "Kaleidoscope",
+      "fields": [
+        "source:path",
+        "output:path",
+        "segments:uint",
+        "center_x:float",
+        "center_y:float",
+        "rotation:float",
+        "source_rotation:float",
+        "zoom:float",
+        "blend:float",
+        "edge_mode:choice:mirror|clamp|wrap|transparent|color",
+        "edge_color:text",
+        "sampling:choice:bicubic|bilinear|lanczos",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|rotation.float|zoom.float|easing.text",
+        "workers:uint",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "tilt_shift": {
+      "label": "Tilt-shift miniature",
+      "fields": [
+        "source:path",
+        "output:path",
+        "position:float",
+        "angle:float",
+        "focus_width:float",
+        "transition_width:float",
+        "max_blur:float",
+        "saturation:float",
+        "contrast:float",
+        "preview_focus:bool",
+        "preview_frame:uint",
+        "keyframes:list:time_seconds.float|position.float|angle.float|focus_width.float|transition_width.float|max_blur.float|saturation.float|contrast.float|easing.text",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
