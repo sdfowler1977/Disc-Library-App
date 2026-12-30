@@ -77,7 +77,14 @@ fn clause(text: &str) -> R<Clause> {
 
 impl Query {
     pub(super) fn parse(input: &str) -> R<Self> {
-        let text = input.to_lowercase();
+        let text = format!(
+            " {} ",
+            input
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        );
         let mut steps = Vec::new();
         let mut alternatives = Vec::new();
         let mut quoted = false;
@@ -110,6 +117,7 @@ impl Query {
     pub(super) fn search(
         &self,
         path: &str,
+        duration: u64,
         events: &[Event],
         opts: &Options,
         cancel: &AtomicBool,
@@ -119,7 +127,10 @@ impl Query {
         for (i, event) in events.iter().enumerate() {
             check(cancel)?;
             let terms = words(&event.text);
-            if event.end > opts.start && (opts.end == 0 || event.start < opts.end) {
+            if opts.accepts(event)
+                && event.end > opts.start
+                && (opts.end == 0 || event.start < opts.end)
+            {
                 for word in &terms {
                     let indices = postings.entry(word.clone()).or_default();
                     if indices.last() != Some(&i) {
@@ -192,6 +203,7 @@ impl Query {
                 }
                 let mut hit = Hit {
                     path: path.to_owned(),
+                    duration,
                     start: event.start,
                     end: event.end,
                     score,

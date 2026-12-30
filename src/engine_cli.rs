@@ -8572,7 +8572,9 @@ fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Valu
         recursive: flag("recursive")?,
         interval: uint("interval_ms")?,
         threshold: fraction("scene_threshold")?,
+        visual_confidence: fraction("visual_confidence")?,
         ocr_confidence: fraction("ocr_confidence")?,
+        ocr_language: x["ocr_language"].as_str().ok_or("Expected a text language")?.to_owned(),
         speech_confidence: fraction("speech_confidence")?,
         language_confidence: fraction("language_confidence")?,
         pause: uint("pause_ms")?,
@@ -8587,6 +8589,10 @@ fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Valu
         vocabulary: operation_path(x, "vocabulary")?,
     };
     let action = x["action"].as_str().unwrap_or("search");
+    if opts.ocr && crate::subtitle_image_recognition::language::profile(&opts.ocr_language).is_none() {
+        return Err(format!("Unsupported text language. Choose one of {}",
+            crate::subtitle_image_recognition::language::tags().join(", ")));
+    }
     let source = operation_path(x, "source")?;
     if action == "jump" {
         let at = uint("timestamp_ms")?;
@@ -8612,7 +8618,7 @@ fn moment_operation(x: &Value, cancel: &std::sync::atomic::AtomicBool) -> R<Valu
             "start_ms":e.start,"end_ms":e.end,"channel":e.channel,
             "evidence":e.origin,"text":e.text,"confidence":e.confidence
         })).collect();
-        json!({"source":hit.path, "start_ms":hit.start, "end_ms":hit.end,
+        json!({"source":hit.path, "duration_ms":hit.duration, "start_ms":hit.start, "end_ms":hit.end,
             "score":hit.score, "events":steps,
             "jump":{"action":"jump","source":hit.path,"timestamp_ms":hit.start}})
     }).collect();

@@ -1887,6 +1887,9 @@ impl App {
             }
             None => crate::preview_viewport::Picture::empty(),
         };
+        if let Some(waveform) = self.moment_waveform(&path) {
+            picture = waveform;
+        }
         let dir = crate::queue::home();
         let mut start_ms = start.unwrap_or_default();
         if picture.duration_ms == 0 {
@@ -1944,17 +1947,21 @@ impl App {
         self.page = Page::Preview;
         let stats = std::sync::Arc::new(media::PreviewAudio::default());
         self.preview_audio = stats.clone();
-        let audio_path = path.clone();
-        thread::spawn(move || {
-            if let Err(e) = media::preview_audio(&audio_path, &stats) {
-                eprintln!("Preview audio: {e}");
-            }
-        });
+        let waveform = self.moment_waveform(&path);
+        if waveform.is_none() {
+            let audio_path = path.clone();
+            let stats = stats.clone();
+            thread::spawn(move || {
+                if let Err(e) = media::preview_audio(&audio_path, &stats) {
+                    eprintln!("Preview audio: {e}");
+                }
+            });
+        }
         thread::spawn(move || {
             let mut prev = start_ms as i64;
             let mut last = Instant::now();
-            let mut asked = false;
-            let result = playback_frames(&path, start_ms, |p, size, ms| {
+            let mut asked = waveform.is_some();
+            let present = |p: Vec<u32>, size: (u32,u32), ms: i64| {
                 let target = Duration::from_millis((ms - prev).clamp(0, 150) as u64);
                 thread::sleep(target.saturating_sub(last.elapsed()));
                 prev = ms;
@@ -1978,7 +1985,11 @@ impl App {
                 let ok = tx.send(Ok((p, size, ms))).is_ok();
                 last = Instant::now();
                 ok
-            });
+            };
+            let result = match waveform {
+                Some(picture) => moment_audio_frames(&path, start_ms, picture, &stats, present),
+                None => playback_frames(&path, start_ms, present),
+            };
             if let Err(e) = result {
                 let _ = tx.send(Err(e));
             }

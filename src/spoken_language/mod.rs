@@ -249,10 +249,15 @@ pub fn speech_timeline(
     channels: usize,
     rate: u32,
     config: AnalysisConfig,
-) -> (SpokenLanguageReport, Vec<SpeechFrame>) {
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(SpokenLanguageReport, Vec<SpeechFrame>, usize), String> {
     let workers = resolve_workers(config.workers, config.resource_mode);
     let samples = dsp::resample(&dsp::to_mono(samples, channels), rate, dsp::ANALYSIS_RATE);
-    let set = features::extract_parallel(&samples, dsp::ANALYSIS_RATE, workers);
+    let set = features::extract_with_cancel(&samples, dsp::ANALYSIS_RATE, workers, Some(cancel));
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Speech analysis cancelled".into());
+    }
+    let active = workers.min(set.frames.len());
     let analysis = voice::analyze(&set);
     let windows = read_windows(&analysis, &set, samples.len(), config, workers);
     let report = build_report(&analysis, &windows, config);
@@ -268,7 +273,7 @@ pub fn speech_timeline(
         }
         SpeechFrame { start_ms: f.time_ms, speech: class.is_speech(), spectrum }
     }).collect();
-    (report, frames)
+    Ok((report, frames, active))
 }
 
 fn analyze_mono(mono: &[f64], sample_rate: u32, config: AnalysisConfig) -> SpokenLanguageReport {

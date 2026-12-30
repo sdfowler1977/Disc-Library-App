@@ -17684,7 +17684,7 @@ impl App {
                 if self.operation.kind == "archive_moment_search" && self.operation.action == "jump" {
                     if let Some(v) = self.operation.last_response.as_ref() {
                         if let (Some(path),Some(at)) = (v["source"].as_str(),v["timestamp_ms"].as_u64()) {
-                            if v["frame"].is_number() {
+                            if v["frame"].is_number() || v["sample"].is_number() {
                                 self.operation.preview = Some(PathBuf::from(path));
                                 self.operation.previewing = true;
                                 self.preview_for(Some(at));
@@ -18315,7 +18315,7 @@ impl App {
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
             ("archive_moment_search", "search") => "Search a folder, one file or the current index. Try visual:blue sky then ocr:EXIT then speech:welcome.",
-            ("archive_moment_search", "jump") => "Open the source at a position in milliseconds. Audio files show the decoded sample position.",
+            ("archive_moment_search", "jump") => "Open the video or audio waveform at a position in milliseconds.",
             ("archive_moment_search", _) => "Index a folder, a single file or the local catalog. Each index folder keeps its own selection.",
             ("watch_state", "library") => "Play a catalog item or change its watched status. Refresh the catalog in Library to find new files.",
             ("watch_state", "update") => "Enter a position in milliseconds. Leave the threshold blank to use Settings.",

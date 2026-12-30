@@ -88,6 +88,16 @@ pub fn extract(samples: &[f64], rate: u32) -> FrameSet {
 /// Extract per-frame features across `workers` CPU threads with deterministic
 /// time-ordered frame assembly.
 pub fn extract_parallel(samples: &[f64], rate: u32, workers: usize) -> FrameSet {
+    extract_with_cancel(samples, rate, workers, None)
+}
+
+pub(super) fn extract_with_cancel(
+    samples: &[f64],
+    rate: u32,
+    workers: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> FrameSet {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
     let rate = rate.max(1);
     let frame_len = ((dsp::FRAME_MS as f64 * f64::from(rate)) / 1000.0).round() as usize;
     let hop = ((dsp::HOP_MS as f64 * f64::from(rate)) / 1000.0).round() as usize;
@@ -112,9 +122,12 @@ pub fn extract_parallel(samples: &[f64], rate: u32, workers: usize) -> FrameSet 
     }
 
     let worker_count = workers.max(1).min(total);
-    if worker_count == 1 || total < 64 {
+    if worker_count == 1 || (cancel.is_none() && total < 64) {
         let mut frames = Vec::with_capacity(total);
         for index in 0..total {
+            if cancelled() {
+                break;
+            }
             let start = index * hop;
             let frame = &samples[start..start + frame_len];
             frames.push(measure(
@@ -135,21 +148,22 @@ pub fn extract_parallel(samples: &[f64], rate: u32, workers: usize) -> FrameSet 
         return FrameSet { frames };
     }
 
-    let chunk_size = total.div_ceil(worker_count);
+    let chunk_size = total / worker_count;
+    let remainder = total % worker_count;
     let chunks: Vec<Vec<FrameFeatures>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for worker in 0..worker_count {
-            let start_idx = worker * chunk_size;
-            if start_idx >= total {
-                break;
-            }
-            let end_idx = (start_idx + chunk_size).min(total);
+            let start_idx = worker * chunk_size + worker.min(remainder);
+            let end_idx = start_idx + chunk_size + usize::from(worker < remainder);
             let window_ref = &window;
             let pitch_window_ref = &pitch_window;
             let filters_ref = &filters;
             handles.push(scope.spawn(move || {
                 let mut local = Vec::with_capacity(end_idx - start_idx);
                 for index in start_idx..end_idx {
+                    if cancelled() {
+                        break;
+                    }
                     let start = index * hop;
                     let frame = &samples[start..start + frame_len];
                     local.push(measure(

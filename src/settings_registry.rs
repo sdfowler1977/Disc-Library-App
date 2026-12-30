@@ -10744,6 +10744,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     for (key, label, default) in [
         ("archive_moment_search.scene_threshold", "Scene change threshold", 0.25),
         ("archive_moment_search.ocr_confidence", "Minimum character confidence", 0.84),
+        ("archive_moment_search.visual_confidence", "Minimum picture example similarity", 0.90),
         ("archive_moment_search.speech_confidence", "Minimum spoken example similarity", 0.92),
         ("archive_moment_search.language_confidence", "Minimum speech language confidence", crate::spoken_language::default_minimum_confidence()),
     ] {
@@ -10765,12 +10766,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
     for (key,label) in [
         ("archive_moment_search.extensions", "File extensions, blank for library preferences"),
-        ("archive_moment_search.vocabulary", "Folder of named WAV speech examples"),
+        ("archive_moment_search.vocabulary", "Folder of named picture and WAV examples"),
         ("archive_moment_search.directory", "Moment index folder, blank for the catalog folder"),
     ] {
         entries.push(descriptor(key,label,ValueType::Text,Unit::None,
             SettingValue::Text(String::new()),Rule::Text,BOTH_MODES,1));
     }
+    entries.push(descriptor("archive_moment_search.ocr_language","On-screen text language",
+        ValueType::Text,Unit::None,SettingValue::Text("eng".into()),Rule::Text,BOTH_MODES,1));
     entries.push(descriptor("archive_moment_search.order","Moment result order",
         ValueType::Text, Unit::Choice, SettingValue::Text("relevance".into()),
         Rule::Choice(&["relevance","earliest","latest","source","duration"]), BOTH_MODES, 1));

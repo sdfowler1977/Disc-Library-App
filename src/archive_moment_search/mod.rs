@@ -16,7 +16,7 @@ use disc_library::media_pipeline::{
     compute::{parallel_map_workers, ComputeTopology},
     types::MemoryPolicy,
 };
-pub use media::{audio_only, jump};
+pub use media::{audio_only, audio_track, jump};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -32,7 +32,9 @@ pub struct Options {
     pub captions: bool,
     pub interval: u64,
     pub threshold: f64,
+    pub visual_confidence: f64,
     pub ocr_confidence: f64,
+    pub ocr_language: String,
     pub language_confidence: f64,
     pub speech_confidence: f64,
     pub pause: u64,
@@ -90,6 +92,8 @@ impl Event {
 #[derive(Debug, PartialEq)]
 struct Document {
     stamp: String,
+    analysis: String,
+    captions: bool,
     duration: u64,
     events: Vec<Event>,
 }
@@ -97,6 +101,7 @@ struct Document {
 #[derive(Debug, PartialEq)]
 pub struct Hit {
     pub path: String,
+    pub duration: u64,
     pub start: u64,
     pub end: u64,
     pub score: f64,
@@ -115,7 +120,7 @@ pub struct Report {
 }
 
 fn check(cancel: &AtomicBool) -> R<()> {
-    if cancel.load(Ordering::Acquire) {
+    if cancel.load(Ordering::Acquire) || disc_os_ffi::fs::shutdown_requested() {
         Err("Moment search cancelled".into())
     } else {
         Ok(())
@@ -229,17 +234,92 @@ fn stamp(path: &Path) -> R<String> {
     Ok(key)
 }
 
-fn input_key(path: &Path, opts: &Options, analysis: &str) -> R<(String, Vec<PathBuf>)> {
-    let sidecars = if opts.speech && opts.captions {
+fn input_key(path: &Path, captions: bool) -> R<(String, Vec<PathBuf>)> {
+    let sidecars = if captions {
         speech::sidecars(path)
     } else {
         vec![]
     };
-    let mut key = format!("{analysis} {}", stamp(path)?);
+    let mut key = stamp(path)?;
     for p in &sidecars {
         key.push_str(&stamp(p)?);
     }
     Ok((key, sidecars))
+}
+
+impl Options {
+    fn accepts(&self, event: &Event) -> bool {
+        match event.channel.as_str() {
+            "visual" => self.visual,
+            "ocr" => self.ocr,
+            "speech" => {
+                self.speech
+                    && (self.captions || !matches!(event.origin.as_str(), "sidecar" | "embedded"))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn example_files(opts: &Options, cancel: &AtomicBool) -> R<Vec<PathBuf>> {
+    let Some(dir) = opts
+        .vocabulary
+        .as_ref()
+        .filter(|_| opts.speech || opts.visual)
+    else {
+        return Ok(vec![]);
+    };
+    let files = walk(
+        dir,
+        false,
+        |p| {
+            let ext = extension(p);
+            opts.speech && ext == "wav"
+                || opts.visual
+                    && matches!(
+                        ext.as_str(),
+                        "png"
+                            | "pam"
+                            | "ppm"
+                            | "pgm"
+                            | "pbm"
+                            | "pfm"
+                            | "bmp"
+                            | "jpg"
+                            | "jpeg"
+                            | "tif"
+                            | "tiff"
+                            | "tga"
+                            | "qoi"
+                            | "gif"
+                            | "dpx"
+                            | "webp"
+                    )
+        },
+        cancel,
+    )?;
+    if files.is_empty() {
+        return Err("No still images or WAV examples for the selected channels".into());
+    }
+    Ok(files)
+}
+
+fn analysis_key(opts: &Options, examples: &[PathBuf]) -> R<String> {
+    Ok(format!(
+        "{:?} {:?} {:?}",
+        (opts.visual, opts.ocr, opts.speech, opts.captions),
+        (
+            &opts.ocr_language,
+            opts.interval,
+            opts.threshold,
+            opts.visual_confidence,
+            opts.ocr_confidence,
+            opts.speech_confidence,
+            opts.language_confidence,
+            opts.pause
+        ),
+        examples.iter().map(|p| stamp(p)).collect::<R<Vec<_>>>()?
+    ))
 }
 
 struct Schedule {
@@ -309,8 +389,18 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
     };
     let schedule = Schedule::new(opts.workers);
     let index = req.directory.join(cache::FILE);
-    let _lock = cache::writer(&req.directory)?;
-    let mut old = cache::load(&index, cancel)?;
+    // Readers can use a stable, atomically published snapshot even during a
+    // long refresh. Only a writer needs access to the lock file.
+    let reader = query.is_some() && req.root.is_none() && req.source.is_none() && index.is_file();
+    let _lock = if reader {
+        None
+    } else {
+        Some(cache::writer(&req.directory)?)
+    };
+    let mut old = cache::load(&index, req.action == "reindex", cancel)?;
+    if reader && old.is_empty() {
+        return Err("The selected moment index is no longer available".into());
+    }
     let selected = paths(req, config, &old, cancel)?;
     if selected.is_empty() {
         return Err(
@@ -318,46 +408,50 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
                 .into(),
         );
     }
-    let examples = if let Some(dir) = opts.vocabulary.as_ref().filter(|_| opts.speech) {
-        let files = walk(dir, false, |p| extension(p) == "wav", cancel)?;
-        if files.is_empty() {
-            return Err("The vocabulary folder has no WAV speech examples".into());
-        }
-        files
+    // With no new selection, search the stored observations. In particular,
+    // filtering a channel must not rewrite the index or require the user to
+    // supply their speech examples again. Validate the underlying media.
+    let snapshot = query.is_some() && !old.is_empty() && req.root.is_none() && req.source.is_none();
+    let (examples, analysis) = if snapshot {
+        (Vec::new(), String::new())
     } else {
-        vec![]
+        let files = example_files(opts, cancel)?;
+        let key = analysis_key(opts, &files)?;
+        (files, key)
     };
-    let analysis = format!(
-        "{:?} {:?} {:?}",
-        (opts.visual, opts.ocr, opts.speech, opts.captions),
-        (
-            opts.interval,
-            opts.threshold,
-            opts.ocr_confidence,
-            opts.speech_confidence,
-            opts.language_confidence,
-            opts.pause
-        ),
-        examples.iter().map(|p| stamp(p)).collect::<R<Vec<_>>>()?
-    );
     let keys = schedule.map(&selected, |path| {
         check(cancel)?;
-        input_key(Path::new(path), opts, &analysis)
+        let captions = if snapshot {
+            old[path].captions
+        } else {
+            opts.speech && opts.captions
+        };
+        let key = input_key(Path::new(path), captions)?;
+        if snapshot && old[path].stamp != key.0 {
+            return Err(format!(
+                "Media or transcripts changed. Refresh the selection containing {path}"
+            ));
+        }
+        Ok(key)
     })?;
     let mut library = cache::Library::new();
     let mut pending = Vec::new();
     for (source, (key, captions)) in selected.iter().zip(keys) {
-        if let Some(doc) = old
-            .remove(source)
-            .filter(|doc| req.action != "reindex" && key == doc.stamp)
-        {
+        if let Some(doc) = old.remove(source).filter(|doc| {
+            snapshot || req.action != "reindex" && key == doc.stamp && analysis == doc.analysis
+        }) {
             library.insert(source.clone(), doc);
         } else {
             pending.push((source, key, captions));
         }
     }
     if !pending.is_empty() {
-        let vocabulary = speech::examples(&examples, schedule.workers, cancel)?;
+        let (audio, images): (Vec<_>, Vec<_>) = examples
+            .iter()
+            .cloned()
+            .partition(|p| extension(p) == "wav");
+        let vocabulary = speech::examples(&audio, schedule.workers, cancel)?;
+        let scenes = schedule.map(&images, |p| vision::example(p, cancel))?;
         let process =
             |(source, key, sidecars): &(&String, String, Vec<PathBuf>)| -> R<(String, Document)> {
                 check(cancel)?;
@@ -368,11 +462,13 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
                     &schedule,
                     pending.len() == 1,
                     &vocabulary,
+                    &scenes,
                     sidecars,
                     cancel,
                 )
                 .map_err(|e| format!("{source}: {e}"))?;
                 doc.stamp = key.clone();
+                doc.analysis = analysis.clone();
                 Ok(((*source).clone(), doc))
             };
         if pending.len() == 1 {
@@ -383,7 +479,11 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
         }
     }
     let mut counts = [0; 3];
-    for e in library.values().flat_map(|d| &d.events) {
+    for e in library
+        .values()
+        .flat_map(|d| &d.events)
+        .filter(|e| opts.accepts(e))
+    {
         counts[match e.channel.as_str() {
             "visual" => 0,
             "ocr" => 1,
@@ -393,7 +493,8 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
     let mut hits = Vec::new();
     if let Some(query) = query {
         for list in schedule.map(&selected, |path| {
-            query.search(path, &library[path].events, opts, cancel)
+            let document = &library[path];
+            query.search(path, document.duration, &document.events, opts, cancel)
         })? {
             hits.extend(list);
         }
@@ -421,12 +522,15 @@ pub fn run(req: &Request, config: &Config, cancel: &AtomicBool) -> R<Report> {
         })
         .collect();
     check(cancel)?;
-    // Filtering an existing snapshot by extension must not evict other titles.
-    let subset = req.action == "search" && req.root.is_none() && req.source.is_none();
+    // A search of one file or subfolder must not evict other indexed titles.
+    let subset = req.action == "search";
     if !pending.is_empty() || !old.is_empty() && !subset {
+        if analysis_key(opts, &example_files(opts, cancel)?)? != analysis {
+            return Err("Examples changed during indexing".into());
+        }
         for (path, doc) in &library {
             check(cancel)?;
-            if input_key(Path::new(path), opts, &analysis)?.0 != doc.stamp {
+            if input_key(Path::new(path), doc.captions)?.0 != doc.stamp {
                 return Err(format!("Source changed while indexing {path}"));
             }
         }
@@ -451,7 +555,13 @@ pub fn field_for_action(action: &str, key: &str) -> bool {
     match action {
         "jump" => matches!(
             key,
-            "action" | "source" | "timestamp_ms" | "visual" | "ocr" | "ocr_confidence"
+            "action"
+                | "source"
+                | "timestamp_ms"
+                | "visual"
+                | "ocr"
+                | "ocr_confidence"
+                | "ocr_language"
         ),
         "index" | "reindex" => !matches!(
             key,

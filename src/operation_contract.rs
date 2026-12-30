@@ -17,7 +17,7 @@ fn properties(name: &str, props: &mut Value) {
     let text = json!({"type":"string"});
     match name {
         "archive_moment_search" => {
-            for key in ["scene_threshold", "ocr_confidence", "speech_confidence", "language_confidence"] {
+            for key in ["scene_threshold", "ocr_confidence", "speech_confidence", "language_confidence", "visual_confidence"] {
                 props[key] = json!({"type":"number","minimum":0,"maximum":1});
             }
             props["query"]["description"] = json!("Match words or quoted phrases. Use visual:, ocr: or speech:, | for alternatives and then for ordered steps in one source.");

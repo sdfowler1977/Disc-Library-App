@@ -9,6 +9,14 @@ use disc_library::media_pipeline::{
 use disc_library::motion_graphics::{FontBook, GlyphCoverage};
 use std::path::Path;
 
+pub fn cpu_settings(home: &Path) {
+    std::fs::write(
+        home.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\nnormal\noff\nadv.accelerator=cpu\n",
+    )
+    .unwrap();
+}
+
 pub fn movie(path: &Path) {
     let (width, height) = (160, 80);
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);

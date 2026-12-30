@@ -166,7 +166,7 @@ pub(super) fn examples(paths: &[PathBuf], workers: usize, cancel: &AtomicBool) -
         .map(|p| {
             check(cancel)?;
             let track = crate::audio_mastering::read_wave(p)?;
-            let (_, mut frames) = speech_timeline(
+            let (_, mut frames, _) = speech_timeline(
                 &track.samples,
                 track.channels,
                 track.sample_rate,
@@ -174,7 +174,8 @@ pub(super) fn examples(paths: &[PathBuf], workers: usize, cancel: &AtomicBool) -
                     workers,
                     ..Default::default()
                 },
-            );
+                cancel,
+            )?;
             let a = frames
                 .iter()
                 .position(|f| f.speech)
@@ -245,8 +246,7 @@ fn locate(
         std::mem::swap(&mut row, &mut prior);
         let path = prior[n];
         let score = (1. - f64::from(path.cost) / path.length as f64).clamp(0., 1.);
-        let len = i - path.start + 1;
-        if !frame.speech || score < confidence || len * 2 < n || len > n * 2 {
+        if !frame.speech || score < confidence {
             continue;
         }
         let hit = Event::new(
@@ -275,7 +275,7 @@ pub(super) fn analyze(
     workers: usize,
     events: &mut Vec<Event>,
     cancel: &AtomicBool,
-) -> R<()> {
+) -> R<usize> {
     check(cancel)?;
     if track.channels == 0 || track.sample_rate == 0 || track.frames() == 0 {
         return Err("Empty audio track".into());
@@ -285,8 +285,13 @@ pub(super) fn analyze(
         minimum_confidence: opts.language_confidence,
         ..Default::default()
     };
-    let (report, frames) =
-        speech_timeline(&track.samples, track.channels, track.sample_rate, config);
+    let (report, frames, active) = speech_timeline(
+        &track.samples,
+        track.channels,
+        track.sample_rate,
+        config,
+        cancel,
+    )?;
     check(cancel)?;
     let mut spans: Vec<(u64, u64)> = Vec::new();
     for f in frames.iter().filter(|f| f.speech) {
@@ -322,5 +327,5 @@ pub(super) fn analyze(
     for example in examples {
         events.extend(locate(example, &frames, opts.speech_confidence, cancel)?);
     }
-    Ok(())
+    Ok(active)
 }

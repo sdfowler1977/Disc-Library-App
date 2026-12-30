@@ -380,7 +380,7 @@ fn read_frame(
     let lines = layout::segment(&mask, options.space_gap);
     let mut read_lines = Vec::new();
     for line in &lines {
-        if let Some(read) = read_line(line, templates, profile, options) {
+        if let Some(read) = read_line(line, templates, profile, options.review_threshold) {
             read_lines.push(read);
         }
     }
@@ -400,6 +400,28 @@ fn read_frame(
     })
 }
 
+/// Read text already isolated from a video frame. No subtitle container or
+/// output file is needed. Share the template sets across frame workers.
+pub(crate) fn picture_lines(
+    mask: &layout::Mask,
+    profile: &language::Profile,
+    threshold: f32,
+) -> Vec<ReadLine> {
+    use std::sync::OnceLock;
+    static LATIN: OnceLock<Vec<font::Template>> = OnceLock::new();
+    static CYRILLIC: OnceLock<Vec<font::Template>> = OnceLock::new();
+    let set = match profile.script {
+        font::Script::Latin => &LATIN,
+        font::Script::Cyrillic => &CYRILLIC,
+    };
+    let templates = set.get_or_init(|| font::templates_for(profile.script));
+    layout::segment(mask, 0)
+        .iter()
+        .filter_map(|line| read_line(line, templates, profile, threshold))
+        .filter(|line| line.confidence >= threshold)
+        .collect()
+}
+
 /// Minimum average glyph match score required for a recognized line to be
 /// treated as real subtitle text rather than solid-block or random noise.
 const MIN_TEXT_SCORE: f32 = 0.34;
@@ -409,7 +431,7 @@ fn read_line(
     line: &layout::Line,
     templates: &[font::Template],
     profile: &language::Profile,
-    options: &Options,
+    review_threshold: f32,
 ) -> Option<ReadLine> {
     let (cap_height, x_height, baseline) = layout::line_metrics(line);
     let mut words = Vec::new();
@@ -421,7 +443,7 @@ fn read_line(
             baseline,
             templates,
             profile,
-            options,
+            review_threshold,
         ) {
             words.push(read);
         }
@@ -470,7 +492,7 @@ fn read_line(
                 baseline,
                 templates,
                 profile,
-                options,
+                review_threshold,
             ) {
                 reread.push(read);
             }
@@ -509,7 +531,7 @@ fn read_word(
     baseline: usize,
     templates: &[font::Template],
     profile: &language::Profile,
-    options: &Options,
+    review_threshold: f32,
 ) -> Option<ReadWord> {
     let mut letters: Vec<Letter> = Vec::new();
     for glyph in &word.glyphs {
@@ -539,7 +561,7 @@ fn read_word(
     resolve_ambiguous_letters(&mut letters, profile);
     let text: String = letters.iter().map(|letter| letter.ch).collect();
     let confidence = letters.iter().map(|letter| letter.score).sum::<f32>() / letters.len() as f32;
-    let (text, confidence, repaired) = repair(&text, confidence, &letters, profile, options);
+    let (text, confidence, repaired) = repair(&text, confidence, &letters, profile, review_threshold);
     Some(ReadWord {
         text,
         confidence,
@@ -647,9 +669,9 @@ fn repair(
     confidence: f32,
     letters: &[Letter],
     profile: &language::Profile,
-    options: &Options,
+    review_threshold: f32,
 ) -> (String, f32, bool) {
-    if confidence >= options.review_threshold || letters.is_empty() {
+    if confidence >= review_threshold || letters.is_empty() {
         return (text.to_string(), confidence, false);
     }
     let is_trim_punct = |ch: char| {

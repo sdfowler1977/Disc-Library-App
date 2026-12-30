@@ -47,6 +47,79 @@ pub(super) struct Sample {
     grid: Grid,
     centre: Option<(f64, f64)>,
     text: Vec<(String, f64)>,
+    matches: Vec<(String, f64)>,
+}
+
+pub(super) struct Example {
+    name: String,
+    grid: Grid,
+}
+
+/// Normalize example pictures to the same spatial colour cells as the
+/// source frames. The name labels an example, never the media being indexed.
+pub(super) fn example(path: &std::path::Path, cancel: &AtomicBool) -> R<Example> {
+    use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+    check(cancel)?;
+    let image = read_source_frame(path, &FrameSelector::default(), 0)?;
+    let (w, h) = (image.width as usize, image.height as usize);
+    if w == 0 || h == 0 || image.rgb.len() != w * h * 3 {
+        return Err("Invalid example picture".into());
+    }
+    let mut cells = [[0u64; 4]; GRID * GRID];
+    for (y, row) in image.rgb.chunks_exact(w * 3).enumerate() {
+        check(cancel)?;
+        for (x, pixel) in row.chunks_exact(3).enumerate() {
+            accumulate(&mut cells[(y * GRID / h) * GRID + x * GRID / w], pixel);
+        }
+    }
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("Invalid example picture name")?
+        .replace('_', " ");
+    Ok(Example {
+        name,
+        grid: average(cells, &image.rgb, w, h),
+    })
+}
+
+fn accumulate(cell: &mut [u64; 4], pixel: &[u8]) {
+    for k in 0..3 {
+        cell[k] += u64::from(pixel[k]);
+    }
+    cell[3] += 1;
+}
+
+fn average(cells: [[u64; 4]; GRID * GRID], rgb: &[u8], w: usize, h: usize) -> Grid {
+    std::array::from_fn(|i| {
+        let p = cells[i];
+        if p[3] == 0 {
+            let x = (i % GRID) * w / GRID;
+            let y = (i / GRID) * h / GRID;
+            std::array::from_fn(|k| rgb[(y * w + x) * 3 + k])
+        } else {
+            std::array::from_fn(|k| (p[k] / p[3]) as u8)
+        }
+    })
+}
+
+impl Sample {
+    pub(super) fn compare(&mut self, examples: &[Example], threshold: f64) {
+        for example in examples {
+            let squared: u64 = self
+                .grid
+                .iter()
+                .flatten()
+                .zip(example.grid.iter().flatten())
+                .map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2))
+                .sum();
+            let rms = (squared as f64 / (GRID * GRID * 3) as f64).sqrt();
+            let score = 1. - rms / 255.;
+            if score >= threshold {
+                self.matches.push((example.name.clone(), score));
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -112,19 +185,15 @@ pub(super) fn sample(
             let c = color(p);
             counts[0][c] += 1;
             counts[1 + usize::from(y >= h / 2)][c] += 1;
-            let cell = &mut cells[(y * GRID / h) * GRID + x * GRID / w];
-            for k in 0..3 {
-                cell[k] += u64::from(p[k]);
-            }
-            cell[3] += 1;
+            accumulate(&mut cells[(y * GRID / h) * GRID + x * GRID / w], p);
         }
     }
     let text = if opts.ocr {
-        read_text(&luma, w, h, opts.ocr_confidence, cancel)?
+        read_text(&luma, w, h, opts, cancel)?
     } else {
         vec![]
     };
-    let grid = cells.map(|p| std::array::from_fn(|k| (p[k] / p[3].max(1)) as u8));
+    let grid = average(cells, rgb, w, h);
     let mut tags = vec!["scene"];
     let size = w * h;
     let dominant = counts[0]
@@ -226,6 +295,7 @@ pub(super) fn sample(
         desc: tags.join(" "),
         centre,
         text,
+        matches: Vec::new(),
     })
 }
 
@@ -233,7 +303,7 @@ pub(super) fn sample(
 pub(super) struct Timeline {
     last: Option<Sample>,
     visual: Vec<Event>,
-    ocr: Vec<Event>,
+    readings: Vec<Event>,
     pending: Vec<usize>,
 }
 
@@ -292,24 +362,34 @@ impl Timeline {
         }
         let old = std::mem::take(&mut self.pending);
         for &i in &old {
-            self.ocr[i].end = s.at;
+            self.readings[i].end = s.at;
         }
-        for (line, confidence) in &s.text {
-            let index = if let Some(&i) = old.iter().find(|&&i| self.ocr[i].text == *line) {
-                self.ocr[i].confidence = self.ocr[i].confidence.max(*confidence);
-                i
-            } else {
-                self.ocr.push(Event::new(
-                    s.at,
-                    s.at,
-                    "ocr",
-                    "pixels",
-                    line.clone(),
-                    *confidence,
-                ));
-                self.ocr.len() - 1
-            };
-            self.pending.push(index);
+        for (channel, origin, (line, confidence)) in s
+            .text
+            .iter()
+            .map(|e| ("ocr", "pixels", e))
+            .chain(s.matches.iter().map(|e| ("visual", "picture match", e)))
+        {
+            let index =
+                if let Some(&i) = old.iter().chain(&self.pending).find(|&&i| {
+                    self.readings[i].channel == channel && self.readings[i].text == *line
+                }) {
+                    self.readings[i].confidence = self.readings[i].confidence.max(*confidence);
+                    i
+                } else {
+                    self.readings.push(Event::new(
+                        s.at,
+                        s.at,
+                        channel,
+                        origin,
+                        line.clone(),
+                        *confidence,
+                    ));
+                    self.readings.len() - 1
+                };
+            if !self.pending.contains(&index) {
+                self.pending.push(index);
+            }
         }
         self.last = Some(s);
     }
@@ -318,12 +398,12 @@ impl Timeline {
             last.end = duration;
         }
         for i in self.pending {
-            self.ocr[i].end = duration;
+            self.readings[i].end = duration;
         }
         events.extend(
             self.visual
                 .into_iter()
-                .chain(self.ocr)
+                .chain(self.readings)
                 .filter(|e| e.end > e.start),
         );
     }
@@ -346,30 +426,38 @@ fn templates() -> &'static [Letter] {
             let slate = (0..35)
                 .map(|i| u8::from(columns[i % 5] & (1 << (i / 5)) != 0))
                 .collect::<Vec<_>>();
-            let mut add = |pixels: &[u8]| {
+            let mut add = |pixels: &[u8], stride| {
                 let mut b = Bounds {
-                    left: 5,
+                    left: stride,
                     right: 0,
-                    top: 7,
+                    top: pixels.len() / stride,
                     bottom: 0,
                 };
                 for (i, &v) in pixels.iter().enumerate() {
                     if v != 0 {
-                        b.extend(i % 5, i / 5);
+                        b.extend(i % stride, i / stride);
                     }
                 }
                 if b.left <= b.right {
                     letters.push(Letter {
                         ch,
-                        bits: normalized(pixels, 5, b, 1),
+                        bits: normalized(pixels, stride, b, 1),
                         aspect: b.width() as f64 / b.height() as f64,
                     });
                 }
             };
-            add(&slate);
+            let (rows, _) = disc_library::ui_font::glyph_6x9(ch);
+            let face = (0..54)
+                .map(|i| u8::from(rows[i / 6] & (1 << (5 - i % 6)) != 0))
+                .collect::<Vec<_>>();
+            add(&face, 6);
+            add(&slate, 5);
             if let Some(glyph) = book.font("default").and_then(|font| font.glyphs.get(&ch)) {
                 if let GlyphCoverage::Bitmap { data, .. } = &glyph.coverage {
-                    add(&data.iter().map(|&x| u8::from(x > 0.)).collect::<Vec<_>>());
+                    add(
+                        &data.iter().map(|&x| u8::from(x > 0.)).collect::<Vec<_>>(),
+                        5,
+                    );
                 }
             }
         }
@@ -417,13 +505,16 @@ fn read_text(
     luma: &[u8],
     w: usize,
     h: usize,
-    min_score: f64,
+    opts: &Options,
     cancel: &AtomicBool,
 ) -> R<Vec<(String, f64)>> {
     let mut out = Vec::new();
     let Some(split) = threshold(luma) else {
         return Ok(out);
     };
+    use crate::subtitle_image_recognition::{language, layout, picture_lines};
+    let profile = language::profile(&opts.ocr_language).ok_or("Unknown text language")?;
+    let min_score = opts.ocr_confidence;
     for light in [true, false] {
         let mut mask: Vec<u8> = luma
             .iter()
@@ -474,12 +565,11 @@ fn read_text(
                 })
                 .max_by(|a, b| a.0.total_cmp(&b.0))
                 .unwrap();
-            if score >= min_score {
-                chars.push((b, ch, score));
-            }
+            chars.push((b, ch, score));
         }
         chars.sort_by_key(|(b, _, _)| (b.top, b.left));
         while let Some((first, _, _)) = chars.first().copied() {
+            check(cancel)?;
             let mut line = Vec::new();
             chars.retain(|entry| {
                 let b = entry.0;
@@ -493,6 +583,33 @@ fn read_text(
                 }
             });
             line.sort_by_key(|e| e.0.left);
+            // Proportional fonts and descenders need the line's baseline,
+            // stroke width, gaps and character context. Reuse the subtitle
+            // reader on just this band, preserving the original polarity.
+            if line.len() > 1
+                && (line.iter().any(|e| e.2 < min_score)
+                    || profile.script == crate::subtitle_image_recognition::font::Script::Cyrillic)
+            {
+                let x0 = line[0].0.left;
+                let x1 = line.iter().map(|e| e.0.right).max().unwrap() + 1;
+                let y0 = first.top;
+                let y1 = line.iter().map(|e| e.0.bottom).max().unwrap() + 1;
+                let ink: Vec<_> = (y0..y1)
+                    .flat_map(|y| {
+                        mask[y * w + x0..y * w + x1]
+                            .iter()
+                            .map(|&v| u8::from(v != 0))
+                    })
+                    .collect();
+                let coverage = ink.iter().map(|v| f32::from(*v)).collect();
+                let band = layout::mask_from_ink(coverage, ink, x1 - x0, y1 - y0);
+                let lines = picture_lines(&band, &profile, min_score as f32);
+                if !lines.is_empty() {
+                    out.extend(lines.into_iter().map(|l| (l.text, f64::from(l.confidence))));
+                    continue;
+                }
+            }
+            line.retain(|e| e.2 >= min_score);
             let mut text = String::new();
             let mut confidence = 0.;
             let mut last = None;
@@ -504,7 +621,7 @@ fn read_text(
                 confidence += score;
                 last = Some(b.right + 1);
             }
-            if line.len() > 1 || confidence >= 0.99 {
+            if !line.is_empty() {
                 out.push((text, confidence / line.len() as f64));
             }
         }

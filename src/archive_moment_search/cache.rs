@@ -3,7 +3,7 @@ use super::{check, Document, Event, R};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -33,12 +33,26 @@ impl Reader<'_> {
     }
 }
 
-pub(super) fn load(path: &Path, cancel: &AtomicBool) -> R<Library> {
+pub(super) fn load(path: &Path, rebuild: bool, cancel: &AtomicBool) -> R<Library> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Library::new()),
         Err(e) => return Err(e.to_string()),
         Ok(meta) if !meta.is_file() => return Err("The moment index must be a regular file".into()),
         _ => {}
+    }
+    // A rebuild can recover a truncated record without ever replacing
+    // someone else's file or an index from an incompatible format.
+    if rebuild {
+        let mut header = [0u8; MAGIC.len()];
+        let mut format = [0u8; 8];
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        file.read_exact(&mut header)
+            .and_then(|_| file.read_exact(&mut format))
+            .map_err(|e| format!("Unreadable moment index header: {e}"))?;
+        if header != MAGIC || u64::from_le_bytes(format) != FORMAT {
+            return Err("The destination is not a compatible moment index".into());
+        }
+        return Ok(Library::new());
     }
     let bytes = disc_library::preview_media_io::reserve_file_within_budget(path, 0)?;
     let mut r = Reader(
@@ -55,9 +69,16 @@ pub(super) fn load(path: &Path, cancel: &AtomicBool) -> R<Library> {
         check(cancel)?;
         let source = r.string()?;
         let stamp = r.string()?;
+        let analysis = r.string()?;
+        let captions = match r.num()? {
+            0 => false,
+            1 => true,
+            _ => return Err("Invalid transcript flag".into()),
+        };
         let duration = r.num()?;
         let mut events = Vec::new();
         for _ in 0..r.num()? {
+            check(cancel)?;
             let event = Event::new(
                 r.num()?,
                 r.num()?,
@@ -82,6 +103,8 @@ pub(super) fn load(path: &Path, cancel: &AtomicBool) -> R<Library> {
                     source,
                     Document {
                         stamp,
+                        analysis,
+                        captions,
                         duration,
                         events,
                     },
@@ -91,8 +114,8 @@ pub(super) fn load(path: &Path, cancel: &AtomicBool) -> R<Library> {
             return Err("Invalid moment index entry".into());
         }
     }
-    if !r.0.is_empty() {
-        return Err("Trailing data in moment index".into());
+    if !r.0.is_empty() || library.is_empty() {
+        return Err("Empty index or trailing moment data".into());
     }
     Ok(library)
 }
@@ -109,6 +132,8 @@ fn encode(library: &Library, out: &mut impl Write, cancel: &AtomicBool) -> io::R
     for (path, doc) in library {
         string(out, path)?;
         string(out, &doc.stamp)?;
+        string(out, &doc.analysis)?;
+        out.write_all(&u64::from(doc.captions).to_le_bytes())?;
         out.write_all(&doc.duration.to_le_bytes())?;
         out.write_all(&(doc.events.len() as u64).to_le_bytes())?;
         for e in &doc.events {

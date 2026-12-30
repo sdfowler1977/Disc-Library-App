@@ -11,7 +11,9 @@ fn options() -> Options {
         extensions: vec![],
         interval: 0,
         threshold: 0.25,
+        visual_confidence: 0.90,
         ocr_confidence: 0.84,
+        ocr_language: "eng".into(),
         speech_confidence: 0.92,
         language_confidence: 0.5,
         pause: 250,
@@ -29,7 +31,13 @@ fn options() -> Options {
 fn search(query: &str, events: &[Event], opts: &Options) -> Vec<Hit> {
     query::Query::parse(query)
         .unwrap()
-        .search("film", events, opts, &AtomicBool::new(false))
+        .search(
+            "film",
+            events.iter().map(|e| e.end).max().unwrap_or(0),
+            events,
+            opts,
+            &AtomicBool::new(false),
+        )
         .unwrap()
 }
 
@@ -82,6 +90,9 @@ fn overlapping_time_range_clips_both_ends_and_preserves_literal_phrases() {
         "",
         "-> red",
         "red ->",
+        "red then",
+        "then red",
+        "red followed by",
         "red | | sky",
         "ocr:",
         "thing:red",
@@ -164,6 +175,8 @@ fn cancelled_publication_and_invalid_sources_leave_prior_index_intact() {
         "source".into(),
         Document {
             stamp: "prior".into(),
+            analysis: "settings".into(),
+            captions: true,
             duration: 30,
             events: vec![],
         },
@@ -188,8 +201,13 @@ fn cancelled_publication_and_invalid_sources_leave_prior_index_intact() {
     drop(lock);
     assert_eq!(
         library,
-        cache::load(&index, &AtomicBool::new(false)).unwrap()
+        cache::load(&index, false, &AtomicBool::new(false)).unwrap()
     );
     fs::write(&index, &before[..before.len() - 1]).unwrap();
-    assert!(cache::load(&index, &AtomicBool::new(false)).is_err());
+    assert!(cache::load(&index, false, &AtomicBool::new(false)).is_err());
+    assert!(cache::load(&index, true, &AtomicBool::new(false))
+        .unwrap()
+        .is_empty());
+    fs::write(&index, b"Unrelated file occupying the intended destination").unwrap();
+    assert!(cache::load(&index, true, &AtomicBool::new(false)).is_err());
 }

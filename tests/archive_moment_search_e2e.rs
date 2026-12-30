@@ -26,6 +26,7 @@ impl Home {
                     .as_nanos()
             ));
         fs::create_dir_all(dir.join("media")).unwrap();
+        media::cpu_settings(&dir);
         Self(dir)
     }
     fn file(&self, name: &str) -> PathBuf {
@@ -155,6 +156,7 @@ fn cli_movie_pixels_embedded_dialogue_seek_and_atomic_failure() {
         r#"{"query":"hello ->"}"#.into(),
         r#"{"query":"hello","order":"random"}"#.into(),
         r#"{"query":"hello","workers":-1}"#.into(),
+        r#"{"query":"hello","ocr_language":"unknown"}"#.into(),
         r#"{"query":"hello","start_ms":300,"end_ms":300}"#.into(),
         r#"{"query":"hello","workers":1,"workers":4}"#.into(),
         r#"{"query":"hello","visual":false,"speech":false,"ocr":false}"#.into(),
@@ -164,10 +166,26 @@ fn cli_movie_pixels_embedded_dialogue_seek_and_atomic_failure() {
         assert_eq!(snapshot, fs::read(&index).unwrap());
     }
     assert_eq!(original, fs::read(&source).unwrap());
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(index.with_extension("lock"))
+        .unwrap();
+    writer.try_lock().unwrap();
+    home.refused(&format!(
+        r#"{{"action":"reindex","source":{}}}"#,
+        quote(&source)
+    ));
     assert_eq!(
         num(&home.cli("search", r#"{"query":"ocr:exit"}"#), "total"),
         1
     );
+    drop(writer);
+    assert_eq!(snapshot, fs::read(&index).unwrap());
+    fs::write(&index, &snapshot[..snapshot.len() - 1]).unwrap();
+    home.refused(r#"{"query":"red"}"#);
+    assert_eq!(num(&home.cli("reindex", &request), "analyzed"), 1);
+    assert_eq!(snapshot, fs::read(&index).unwrap());
 }
 
 #[test]
@@ -233,8 +251,10 @@ fn cli_scope_incremental_refresh_order_and_catalog() {
         .command()
         .args([
             "--library-catalog",
-            "scan",
-            &format!(r#"{{"root":{},"digest":false}}"#, quote(&folder)),
+            &format!(
+                r#"{{"action":"scan","root":{},"digest":false}}"#,
+                quote(&folder)
+            ),
         ])
         .output()
         .unwrap();
@@ -264,11 +284,6 @@ impl Server {
             .local_addr()
             .unwrap()
             .port();
-        fs::write(
-            home.0.join("settings"),
-            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
-        )
-        .unwrap();
         let child = home
             .command()
             .args(["--serve", &port.to_string()])
@@ -287,8 +302,7 @@ impl Server {
             .to_owned();
         server
     }
-    fn rpc(&self, method: &str, params: &str) -> Json {
-        let body = format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params},"id":8}}"#);
+    fn post(&self, body: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", self.1)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
@@ -296,7 +310,11 @@ impl Server {
         write!(stream,"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",self.1,self.2,body.len()).unwrap();
         let mut data = String::new();
         stream.read_to_string(&mut data).unwrap();
-        let parsed = parse_json(data.split_once("\r\n\r\n").unwrap().1).unwrap();
+        data.split_once("\r\n\r\n").unwrap().1.to_owned()
+    }
+    fn rpc(&self, method: &str, params: &str) -> Json {
+        let body = format!(r#"{{"jsonrpc":"2.0","method":"{method}","params":{params},"id":8}}"#);
+        let parsed = parse_json(&self.post(&body)).unwrap();
         field(&parsed, "result").clone()
     }
     fn call(&self, body: &str) -> Json {
@@ -305,6 +323,53 @@ impl Server {
             &format!(r#"{{"name":"archive_moment_search","arguments":{body}}}"#),
         )
     }
+}
+
+#[test]
+fn served_cancel_during_refresh_preserves_the_last_published_index() {
+    let home = Home::new("cancel");
+    let source = home.file("original.mov");
+    media::movie(&source);
+    let prior = home.cli("index", &format!(r#"{{"source":{}}}"#, quote(&source)));
+    let bytes = fs::read(value(&prior, "index")).unwrap();
+    let destination = home.0.join("selection");
+    fs::create_dir(&destination).unwrap();
+    let snapshot = destination.join("moments.index");
+    fs::write(&snapshot, &bytes).unwrap();
+    for n in 0..8 {
+        fs::copy(&source, home.file(&format!("clip-{n}.mov"))).unwrap();
+    }
+    let server = Server::start(&home);
+    let body = format!(
+        r#"{{"action":"reindex","directory":{},"root":{},"workers":1}}"#,
+        quote(&destination),
+        quote(&home.file(""))
+    );
+    std::thread::scope(|scope| {
+        let task = scope.spawn(|| server.call(&body));
+        // Wait for this request to actually enter the writer before signalling.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !destination.join("moments.lock").exists() {
+            assert!(!task.is_finished() && std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(server
+            .post(
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":8}}"#
+            )
+            .is_empty());
+        let reply = task.join().unwrap();
+        assert_eq!(field(&reply, "isError"), &Json::Bool(true), "{reply:?}");
+        assert!(value(&list(field(&reply, "content"))[0], "text")
+            .to_lowercase()
+            .contains("cancel"));
+    });
+    assert_eq!(bytes, fs::read(&snapshot).unwrap());
+    let next = server.call(&format!(
+        r#"{{"directory":{},"query":"ocr:exit"}}"#,
+        quote(&destination)
+    ));
+    assert_eq!(num(field(&next, "structuredContent"), "total"), 1);
 }
 
 #[test]
@@ -362,4 +427,155 @@ fn served_rpc_returns_the_same_moments_and_recovers_after_a_scoped_error() {
         r#"{"name":"memory_budget","arguments":{"action":"status"}}"#,
     );
     assert_eq!(field(&other, "isError"), &Json::Bool(false));
+}
+
+fn wave(path: &Path, rate: u32, channels: usize, samples: &[f32]) {
+    let size = samples.len() as u32 * 2;
+    let mut data = Vec::from(b"RIFF");
+    data.extend((size + 36).to_le_bytes());
+    data.extend(b"WAVEfmt ");
+    data.extend(16u32.to_le_bytes());
+    data.extend(1u16.to_le_bytes());
+    data.extend((channels as u16).to_le_bytes());
+    data.extend(rate.to_le_bytes());
+    data.extend((rate * channels as u32 * 2).to_le_bytes());
+    data.extend((channels as u16 * 2).to_le_bytes());
+    data.extend(16u16.to_le_bytes());
+    data.extend(b"data");
+    data.extend(size.to_le_bytes());
+    for sample in samples {
+        data.extend(((sample.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
+    }
+    fs::write(path, data).unwrap();
+}
+
+#[test]
+fn cli_uncaptioned_voice_spoken_examples_snapshot_and_settings() {
+    let home = Home::new("voice");
+    let vocabulary = home.0.join("phrases");
+    fs::create_dir(&vocabulary).unwrap();
+    let track = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(include_bytes!(
+        "fixtures/spoken_language/english_speech.mp3"
+    ))
+    .unwrap();
+    let rate = track.sample_rate;
+    let channels = track.channels;
+    let second = rate as usize * channels;
+    let phrase = &track.samples[second..3 * second];
+    wave(
+        &vocabulary.join("field_recording.wav"),
+        rate,
+        channels,
+        phrase,
+    );
+    let source = home.file("interview.wav");
+    let mut samples = vec![0.; second];
+    samples.extend(phrase.iter().map(|s| s * 0.8));
+    samples.resize(4 * second, 0.);
+    wave(&source, rate, channels, &samples);
+    fs::write(home.0.join("studio.json"),
+        r#"{"overrides":{"archive_moment_search.order":"latest","archive_moment_search.workers":3}}"#).unwrap();
+    let report = home.cli(
+        "index",
+        &format!(
+            r#"{{"source":{},"captions":false,"vocabulary":{},"speech_confidence":0.9}}"#,
+            quote(&source),
+            quote(&vocabulary)
+        ),
+    );
+    assert_eq!(num(&report, "workers"), 3);
+    let snapshot = PathBuf::from(value(&report, "index"));
+    let original = fs::read(&snapshot).unwrap();
+    let result = home.cli(
+        "search",
+        r#"{"query":"speech:field recording","workers":2}"#,
+    );
+    assert_eq!(num(&result, "workers"), 2);
+    assert_eq!(value(&result, "order"), "latest");
+    assert_eq!(num(&result, "reused"), 1, "{result:?}");
+    assert_eq!(num(&result, "total"), 1, "{result:?}");
+    let hit = &list(field(&result, "results"))[0];
+    assert!((900..2500).contains(&num(hit, "start_ms")), "{hit:?}");
+    assert!(num(hit, "end_ms") <= 3100);
+    assert_eq!(
+        value(&list(field(hit, "events"))[0], "evidence"),
+        "acoustic match"
+    );
+    let jump = home.cli("", &canonical_json(field(hit, "jump")));
+    assert_eq!(
+        num(&jump, "sample"),
+        num(hit, "start_ms") * i64::from(rate) / 1000
+    );
+    let voice = home.cli("", r#"{"query":"speech:voice","order":"earliest"}"#);
+    assert_eq!(value(&voice, "order"), "earliest");
+    assert!(num(&voice, "total") > 0);
+    assert_eq!(
+        num(
+            &home.cli("", r#"{"query":"speech:voice","end_ms":700}"#),
+            "total"
+        ),
+        0
+    );
+    assert_eq!(
+        num(
+            &home.cli("", r#"{"query":"speech:field","speech":false}"#),
+            "total"
+        ),
+        0
+    );
+    assert_eq!(original, fs::read(&snapshot).unwrap());
+}
+
+#[test]
+fn named_picture_examples_refresh_and_search_does_not_evict_other_titles() {
+    let home = Home::new("examples");
+    let folder = home.0.join("examples");
+    fs::create_dir(&folder).unwrap();
+    let picture = folder.join("station_platform.ppm");
+    let write_color = |pixel: [u8; 3]| {
+        let mut data = b"P6\n60 36\n255\n".to_vec();
+        data.extend(pixel.repeat(60 * 36));
+        fs::write(&picture, data).unwrap();
+    };
+    write_color([255, 0, 0]);
+    let first = home.file("one.mov");
+    media::movie(&first);
+    fs::copy(&first, home.file("two.mov")).unwrap();
+    let request = format!(
+        r#"{{"root":{},"vocabulary":{},"visual_confidence":0.9,"speech":false}}"#,
+        quote(&home.file("")),
+        quote(&folder)
+    );
+    let index = home.cli("index", &request);
+    assert_eq!(num(&index, "analyzed"), 2);
+    let find = || home.cli("", r#"{"query":"visual:station platform then ocr:exit"}"#);
+    let hits = find();
+    assert_eq!(num(&hits, "total"), 2, "{hits:?}");
+    let event = &list(field(&list(field(&hits, "results"))[0], "events"))[0];
+    assert_eq!(value(event, "evidence"), "picture match");
+    assert_eq!(num(event, "start_ms"), 0);
+    assert_eq!(num(event, "end_ms"), 500);
+    write_color([0, 0, 255]);
+    assert_eq!(num(&home.cli("index", &request), "analyzed"), 2);
+    assert_eq!(num(&find(), "total"), 0);
+    let scoped = home.cli(
+        "search",
+        &format!(r#"{{"source":{},"query":"red"}}"#, quote(&first)),
+    );
+    assert_eq!(num(&scoped, "sources"), 1);
+    assert_eq!(num(&home.cli("", r#"{"query":"red"}"#), "sources"), 2);
+    let file = PathBuf::from(value(&index, "index"));
+    let bytes = fs::read(&file).unwrap();
+    fs::write(
+        first.with_extension("srt"),
+        "1\n00:00:00,000 --> 00:00:00,300\nHere\n",
+    )
+    .unwrap();
+    home.refused(r#"{"query":"red"}"#);
+    assert_eq!(bytes, fs::read(file).unwrap());
+    let updated = home.cli(
+        "search",
+        &format!(r#"{{"source":{},"query":"speech:here"}}"#, quote(&first)),
+    );
+    assert_eq!(num(&updated, "total"), 1);
 }

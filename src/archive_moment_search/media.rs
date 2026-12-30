@@ -55,6 +55,14 @@ fn millis(track: &Soundtrack) -> u64 {
     (track.frames() as u128 * 1000).div_ceil(u128::from(track.sample_rate.max(1))) as u64
 }
 
+pub fn audio_track(path: &Path, at: u64) -> R<Soundtrack> {
+    audio(path)?
+        .into_iter()
+        .filter(|t| t.sample_rate != 0 && t.channels != 0 && at < millis(t))
+        .max_by_key(millis)
+        .ok_or("Timestamp outside audio duration".into())
+}
+
 struct Frame {
     at: u64,
     rgb: Vec<u8>,
@@ -63,6 +71,7 @@ struct Frame {
 
 struct Pictures<'a> {
     options: &'a Options,
+    scenes: &'a [vision::Example],
     schedule: &'a Schedule,
     cancel: &'a AtomicBool,
     workers: usize,
@@ -72,8 +81,11 @@ struct Pictures<'a> {
 
 impl Pictures<'_> {
     fn flush(&mut self, w: usize, h: usize) -> R<()> {
-        let process =
-            |frame: &Frame| vision::sample(&frame.rgb, w, h, frame.at, self.options, self.cancel);
+        let process = |frame: &Frame| {
+            let mut s = vision::sample(&frame.rgb, w, h, frame.at, self.options, self.cancel)?;
+            s.compare(self.scenes, self.options.visual_confidence);
+            Ok(s)
+        };
         if self.pending.len() == 1 {
             self.timeline.push(process(&self.pending[0])?, self.options);
         } else if !self.pending.is_empty() {
@@ -209,6 +221,7 @@ pub(super) fn analyze(
     schedule: &Schedule,
     single: bool,
     examples: &[speech::Example],
+    scenes: &[vision::Example],
     sidecars: &[PathBuf],
     cancel: &AtomicBool,
 ) -> R<Document> {
@@ -220,6 +233,7 @@ pub(super) fn analyze(
     if !only_audio {
         let mut pictures = Pictures {
             options: opts,
+            scenes,
             schedule,
             cancel,
             workers,
@@ -271,7 +285,10 @@ pub(super) fn analyze(
                 bytes,
                 memory_budget::effective_config().mode.is_yolo(),
             )?;
-            speech::analyze(&track, examples, opts, workers, &mut events, cancel)?;
+            let active = speech::analyze(&track, examples, opts, workers, &mut events, cancel)?;
+            schedule
+                .peak
+                .fetch_max(active, std::sync::atomic::Ordering::Relaxed);
         }
     }
     if duration == 0 {
@@ -291,6 +308,8 @@ pub(super) fn analyze(
     });
     Ok(Document {
         stamp: String::new(),
+        analysis: String::new(),
+        captions: opts.speech && opts.captions,
         duration,
         events,
     })
@@ -314,11 +333,7 @@ pub fn jump(path: &Path, at: u64, opts: &Options, cancel: &AtomicBool) -> R<Loca
     check(cancel)?;
     let source = super::file_path(path)?;
     if audio_only(path) {
-        let tracks = audio(path)?;
-        let track = tracks
-            .iter()
-            .find(|t| at < millis(t))
-            .ok_or("Timestamp outside audio duration")?;
+        let track = audio_track(path, at)?;
         let index = (at as u128 * u128::from(track.sample_rate) / 1000) as usize;
         let pcm = track
             .samples
@@ -328,7 +343,7 @@ pub fn jump(path: &Path, at: u64, opts: &Options, cancel: &AtomicBool) -> R<Loca
         return Ok(Location {
             path: source,
             time: at,
-            duration: millis(track),
+            duration: millis(&track),
             frame: None,
             width: 0,
             height: 0,
