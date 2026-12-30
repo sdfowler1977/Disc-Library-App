@@ -203,7 +203,14 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
         let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
         return Ok(summary.to_string());
     }
-    if matches!(name, "tiff_sequence_export" | "tga_sequence_export" | "live_highlight_clips" | "combing_detection") {
+    if matches!(
+        name,
+        "tiff_sequence_export"
+            | "tga_sequence_export"
+            | "live_highlight_clips"
+            | "combing_detection"
+            | "bloom_effect"
+    ) {
         disc_os_ffi::fs::install_shutdown_handler();
     }
     let run = || crate::engine_cli::operation(name, &input);
