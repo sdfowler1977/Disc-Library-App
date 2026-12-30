@@ -712,6 +712,14 @@ mod media_version_grouping_gui {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
         app.cfg.dest = root.display().to_string();
+        app.edit = app.cfg.clone();
+        app.action("lib:open").unwrap();
+        assert!(app.lib.waiting.is_some());
+        assert!(!app.locked("lib:versions"));
+        app.action("lib:library").unwrap();
+        app.draw(&mut canvas);
+        caption_fits(&app, "lib:versions", "Media versions");
+        capture(&mut canvas, "version-library.png");
         app.action("lib:versions").unwrap();
         wait(&mut app, &mut canvas);
         assert_eq!(app.operation.kind, crate::media_version_grouping::NAME);
