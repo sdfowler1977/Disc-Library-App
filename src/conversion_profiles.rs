@@ -452,13 +452,10 @@ struct Request {
 /// and active R16 memory budget mode (YOLO lifts the default to all usable
 /// CPU cores, while Standard/Performance honor the bounded multicore baseline).
 pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize) -> usize {
-    if item_count <= 1 {
-        return 1;
+    if let Some(count) = requested.filter(|&count| count > 0) {
+        return count;
     }
     let _ = crate::engine_cli::sync_memory_budget_settings();
-    if let Some(w) = requested.filter(|&w| w > 0) {
-        return w.min(item_count).max(1);
-    }
     let extra = crate::queue::Config::load().extra;
     if crate::overrides::resolve_sequential(&extra).value {
         return 1;
@@ -468,24 +465,24 @@ pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize)
         resolved.source,
         crate::overrides::OverrideSource::Cli(_) | crate::overrides::OverrideSource::Env(_)
     ) {
-        return (resolved.value as usize).max(1).min(item_count);
+        return resolved.value as usize;
     }
     if let Ok(reg) = crate::engine_cli::runtime_settings() {
         if let Ok(n) = reg.get_int("compute.parallel_encodes") {
             if n > 0 {
-                return (n as usize).min(item_count).max(1);
+                return n as usize;
             }
         }
     }
     if resolved.source == crate::overrides::OverrideSource::Gui {
-        return (resolved.value as usize).max(1).min(item_count);
+        return resolved.value as usize;
     }
     let policy = crate::memory_budget::shared_system_policy();
     policy
         .runtime_limits()
         .parallel_encodes
         .max(1)
-        .min(item_count)
+        .min(item_count.max(1))
 }
 
 pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
@@ -564,7 +561,9 @@ pub(crate) fn convert_request(value: &Value, mut progress: impl FnMut(f32, Strin
                 .as_deref()
                 .ok_or("Specify a source file or folder")?;
             if !src.exists() {
-                return Err(format!("Source does not exist: {}", src.display()));
+                let error = Err(format!("Source does not exist: {}", src.display()));
+                if action == "apply" { disc_library::job_notifications::conversion(src, &error); }
+                return error;
             }
             if action == "export"
                 && (req.reference.is_some()
@@ -669,8 +668,14 @@ fn batch(
         let mut item_progress = vec![0.0f32; total];
         let mut cancel_err: Option<String> = None;
 
-        std::thread::scope(|scope| {
-            let (tx, rx) = mpsc::sync_channel::<BatchMsg>(worker_count);
+        std::thread::scope(|scope| -> R<()> {
+            // Honor the exact worker count, including idle workers. Reserve
+            // fallibly before starting any writes. Only workers with files
+            // need a pending progress message.
+            let mut workers = Vec::new();
+            workers.try_reserve_exact(worker_count)
+                .map_err(|e| format!("Could not allocate conversion workers: {e}"))?;
+            let (tx, rx) = mpsc::sync_channel::<BatchMsg>(worker_count.min(total));
             for _ in 0..worker_count {
                 let tx = tx.clone();
                 let sources_ref = sources;
@@ -709,10 +714,13 @@ fn batch(
                         let _ = tx.send(BatchMsg::Done(idx, res));
                     }
                 });
-                if let Err(error) = worker {
-                    cancelled.store(true, Ordering::Release);
-                    cancel_err = Some(format!("Start conversion worker: {error}"));
-                    break;
+                match worker {
+                    Ok(worker) => workers.push(worker),
+                    Err(error) => {
+                        cancelled.store(true, Ordering::Release);
+                        cancel_err = Some(format!("Could not start conversion worker: {error}"));
+                        break;
+                    }
                 }
             }
             drop(tx);
@@ -736,7 +744,13 @@ fn batch(
                     }
                 }
             }
-        });
+            for worker in workers {
+                if worker.join().is_err() && cancel_err.is_none() {
+                    cancel_err = Some("Conversion worker stopped unexpectedly".into());
+                }
+            }
+            Ok(())
+        })?;
 
         if let Some(e) = cancel_err {
             return Err(e);
@@ -749,7 +763,7 @@ fn batch(
         }
     }
     Ok(
-        json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"worker_budget":req.workers.filter(|&n| n > 0).unwrap_or(worker_count),"outputs":results,"errors":errors}),
+        json!({"converted":results.len(),"failed":errors.len(),"workers":worker_count,"outputs":results,"errors":errors}),
     )
 }
 
@@ -1037,9 +1051,10 @@ mod tests {
         std::env::remove_var("DISC_PARALLEL_ENCODES");
         let data = crate::overrides::TestDataDir::new("batch-workers");
 
-        // Explicit per-request worker count wins (clamped only by item count).
+        // Explicit per-request worker count wins (even when some workers will be idle).
         assert_eq!(resolve_batch_workers(Some(5), 8), 5);
-        assert_eq!(resolve_batch_workers(Some(5), 3), 3);
+        assert_eq!(resolve_batch_workers(Some(5), 3), 5);
+        assert_eq!(resolve_batch_workers(Some(2), 1), 2);
 
         // Standard mode default scales proportionally with host CPU cores.
         fs::write(
@@ -1061,6 +1076,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolve_batch_workers(None, 8), 4);
+        assert_eq!(resolve_batch_workers(None, 1), 4);
+        std::env::set_var("DISC_PARALLEL_ENCODES", "7");
+        assert_eq!(resolve_batch_workers(None, 2), 7);
+        std::env::remove_var("DISC_PARALLEL_ENCODES");
 
         // YOLO mode lifts auto batch concurrency to host CPU cores.
         fs::write(

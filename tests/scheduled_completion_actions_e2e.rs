@@ -160,12 +160,11 @@ fn queue_converts_only_published_media_preserving_timing_audio_and_chapters() {
         .to_string(),
     ]);
     assert_eq!(result["converted"], 2, "{result}");
-    assert_eq!(result["workers"], 2);
-    assert_eq!(result["worker_budget"], 273);
+    assert_eq!(result["workers"], 273);
     let after = &result["completion_result"];
     assert_eq!(after["state"], "completed");
     assert_eq!(after["power"], "none");
-    assert_eq!(after["conversion"]["worker_budget"], 273);
+    assert_eq!(after["conversion"]["workers"], 273);
     assert_eq!(after["conversion"]["converted"], 2);
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
     for file in ["news.mov", "show.mov"] {
@@ -187,6 +186,18 @@ fn partial_queue_invalid_input_and_preferences_never_start_actions_or_replace_ou
     fs::write(source.join("invalid.mp4"), b"invalid media").unwrap();
     let output = d.0.join("edits");
     let folder = d.0.join("copies");
+    let allocation = d.fail(&[
+        FLAG,
+        "convert",
+        &json!({"source":source,"output":output,"workers":usize::MAX,
+            "next_profile":"edit","next_folder":folder})
+        .to_string(),
+    ]);
+    assert!(
+        allocation.contains("allocate conversion workers"),
+        "{allocation}"
+    );
+    assert!(!output.exists() && !folder.exists());
     let r = d.request(json!({"action":"convert","source":source,"output":output,
         "next_profile":"edit","next_folder":folder,"stop_outputs":true}));
     assert_eq!(

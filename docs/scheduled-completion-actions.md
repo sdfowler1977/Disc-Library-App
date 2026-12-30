@@ -32,7 +32,7 @@ The RPC method and tool are both `scheduled_completion_actions`. Send the same f
 
 The same object accepts `"eject_drive":"/media/Disc"` or an explicit power selection such as `"power":"sleep","confirm_power":true,"confirmation_seconds":120`. The timer begins after all requested writes and device actions finish. A power cancellation applies only to that occurrence. The recording remains playable if a subsequent action fails. Inspect `failed`, `errors`, `completion_result` and, for recording batches, `completion_failures`.
 
-The settings entry accepts only `profile`, `workers` and `confirmation_seconds`. For example, use `--settings-set 'scheduled_completion_actions={"workers":0,"confirmation_seconds":90}'`. Explicit job fields take precedence. Automatic worker selection follows the current resource mode, including all usable cores in YOLO mode. Positive worker budgets are retained as requested. A queue starts workers only for available files.
+The settings entry accepts only `profile`, `workers` and `confirmation_seconds`. For example, use `--settings-set 'scheduled_completion_actions={"workers":0,"confirmation_seconds":90}'`. Explicit job fields take precedence. Automatic worker selection follows the current resource mode, including all usable cores in YOLO mode. A positive worker count starts exactly that many conversion workers, even when some are idle.
 
 ## Research references
 
