@@ -90,6 +90,7 @@ impl PauseAction {
 pub struct PauseController {
     state: PauseState,
     last_transition: Instant,
+    stopped_at: Option<Instant>,
     recorded_before_pause: Duration,
     paused_total: Duration,
     pause_count: u64,
@@ -126,6 +127,7 @@ impl PauseController {
         Self {
             state: PauseState::Recording,
             last_transition: now,
+            stopped_at: None,
             recorded_before_pause: Duration::ZERO,
             paused_total: Duration::ZERO,
             pause_count: 0,
@@ -137,6 +139,7 @@ impl PauseController {
     /// Exclude source discovery and the armed wait from the media timeline.
     /// Preserve the pause state and any observers attached during setup.
     pub fn begin_recording(&mut self, now: Instant) {
+        self.stopped_at = None;
         self.last_transition = now;
         self.recorded_before_pause = Duration::ZERO;
         self.paused_total = Duration::ZERO;
@@ -177,8 +180,13 @@ impl PauseController {
         Ok(self.status_at(now))
     }
 
+    /// Finish the media clock before draining encoders and publishing output.
+    pub fn finish_recording(&mut self, now: Instant) {
+        self.stopped_at.get_or_insert(now);
+    }
+
     pub fn status(&self) -> PauseStatus {
-        self.status_at(Instant::now())
+        self.status_at(self.stopped_at.unwrap_or_else(Instant::now))
     }
 
     fn status_at(&self, now: Instant) -> PauseStatus {
@@ -385,6 +393,17 @@ pub fn active_controller() -> Result<Arc<Mutex<PauseController>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_drain_does_not_extend_the_recorded_timeline() {
+        let start = Instant::now();
+        let mut clock = PauseController::started_at(start);
+        clock.finish_recording(start + Duration::from_secs(1));
+        clock.finish_recording(start + Duration::from_secs(20));
+        assert_eq!(clock.recorded_duration(), Duration::from_secs(1));
+        clock.begin_recording(start + Duration::from_secs(30));
+        assert_eq!(clock.recorded_duration(), Duration::ZERO);
+    }
 
     #[test]
     fn pause_and_resume_account_for_the_paused_span() {

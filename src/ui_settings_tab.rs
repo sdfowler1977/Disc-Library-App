@@ -1483,14 +1483,32 @@ impl App {
             let peer_setting = view.key == "autopilot" && !is_json_tab;
             let label = if peer_setting { "Autopilot peer access" } else { view.label };
             c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
+            let origin_text = if self.scene_options().is_some()
+                && view.origin == crate::settings_registry::Origin::BuiltInDefault
+            {
+                "Global"
+            } else {
+                view.origin.label()
+            };
+            let sub_text = match view.notice {
+                Some(notice) => format!("{}  ·  {}  ·  {}", view.key, origin_text, notice),
+                None => format!("{}  ·  {}", view.key, origin_text),
+            };
+            let sub_col = if view.notice.is_some()
+                && view.origin == crate::settings_registry::Origin::BuiltInDefault
+            {
+                AMBER
+            } else {
+                origin_col
+            };
             c.txt(
                 ix + 8,
                 ry + 17,
                 label_w,
-                &format!("{}  ·  {}", view.key, if self.scene_options().is_some() && view.origin == crate::settings_registry::Origin::BuiltInDefault { "Global" } else { view.origin.label() }),
+                &sub_text,
                 10,
                 false,
-                origin_col,
+                sub_col,
             );
 
             let ctrl_x = ix + iw - 324;
@@ -1542,6 +1560,10 @@ impl App {
                             if on { "Enabled" } else { "Disabled" },
                             if on { 2 } else { 0 },
                         );
+                        if view.notice.is_some() {
+                            let badge = if on { "FLV multitrack" } else { "FLV single-track" };
+                            c.txt(ctrl_x + 118, ry + 9, 132, badge, 10, true, AMBER);
+                        }
                     }
                     crate::settings_registry::Rule::Choice(_) if view.key == "memory_budget.mode" => {
                         let cur_mode = view.value.as_text().unwrap_or("standard");
@@ -1693,6 +1715,8 @@ impl App {
                     | crate::settings_registry::Rule::SourceFiltersJson
                     | crate::settings_registry::Rule::SourceBalanceSyncJson
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::ScrollSourcesJson
+                    | crate::settings_registry::Rule::ScrollBoundsJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
                     | crate::settings_registry::Rule::SgiNamePattern

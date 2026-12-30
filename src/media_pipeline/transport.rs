@@ -505,7 +505,7 @@ pub fn table_packet(
     Ok(result)
 }
 
-fn parse_pes_timestamp(data: &[u8], marker: u8) -> Option<u64> {
+pub(crate) fn parse_pes_timestamp(data: &[u8], marker: u8) -> Option<u64> {
     if data.len() < 5
         || (data[0] >> 4) != marker
         || (data[0] & 1) == 0
