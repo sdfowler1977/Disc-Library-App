@@ -3653,6 +3653,8 @@ mod planner {
     use crate::disc::R;
     use std::{fs, path::PathBuf};
 
+    include!("../src/audio_loudness.rs");
+
     #[cfg(windows)]
     pub fn classify(_prompt: &str) -> Result<serde_json::Value, String> {
         Err("planner unavailable in standalone e2e test".into())
@@ -5912,4 +5914,68 @@ fn pipeline_e2e_wires_real_ad_breaks_tracker_into_studio_recorder() {
     assert_eq!(gate, Some(true));
     assert!(tracker.in_ad_break());
     assert!(tracker.ads_skipped_frames() >= 1);
+}
+
+#[test]
+fn pipeline_e2e_planner_exposes_live_loudness_normalizer_and_readings() {
+    let settings = planner::LiveLoudnessSettings {
+        target_lufs: -23.0,
+        ceiling_dbtp: -1.0,
+        response_ms: 200.0,
+        bypass: false,
+    };
+    let rate = 48_000u32;
+    let channels = 2usize;
+    let mut normalizer = planner::LiveLoudnessNormalizer::new(settings.clone(), channels, rate);
+
+    // Feed multiple 400 ms momentary blocks of a quiet 1 kHz stereo sine (~-36 LUFS)
+    // and confirm the normalizer lifts loudness toward -23 LUFS while staying under -1 dBTP.
+    let block_frames = (rate as usize * 400) / 1000;
+    let mut reading = planner::LiveLoudnessReading::default();
+    let mut phase = 0usize;
+    for _ in 0..8 {
+        let mut buf = Vec::with_capacity(block_frames * channels);
+        for _ in 0..block_frames {
+            let s = (2.0 * std::f64::consts::PI * 1000.0 * (phase as f64) / (rate as f64)).sin()
+                * (32768.0 * 0.02);
+            buf.push(s);
+            buf.push(s);
+            phase += 1;
+        }
+        reading = normalizer.process(&mut buf, channels, rate);
+    }
+    let input_lufs = reading.input_lufs.expect("input LUFS reading populated");
+    let output_lufs = reading.output_lufs.expect("output LUFS reading populated");
+    let output_peak = reading
+        .output_peak_dbtp
+        .expect("output true-peak reading populated");
+    assert!(!reading.bypass);
+    assert!(
+        output_lufs > input_lufs + 5.0,
+        "quiet tone must be lifted toward target: in={input_lufs:.2} out={output_lufs:.2}"
+    );
+    assert!(
+        (output_lufs - (-23.0)).abs() <= 2.5,
+        "output LUFS must converge near target -23.0: got {output_lufs:.2}"
+    );
+    assert!(
+        output_peak <= -0.9,
+        "output true peak must respect -1.0 dBTP ceiling: got {output_peak:.2}"
+    );
+
+    // Bypass passes samples through unmodified while preserving live meter readings.
+    let mut bypass_settings = settings;
+    bypass_settings.bypass = true;
+    normalizer.set_settings(bypass_settings);
+    let mut dry = Vec::with_capacity(block_frames * channels);
+    for i in 0..block_frames {
+        let s = (2.0 * std::f64::consts::PI * 1000.0 * (i as f64) / (rate as f64)).sin()
+            * (32768.0 * 0.02);
+        dry.push(s);
+        dry.push(s);
+    }
+    let original = dry.clone();
+    let bypass_reading = normalizer.process(&mut dry, channels, rate);
+    assert!(bypass_reading.bypass);
+    assert_eq!(dry, original, "bypass must preserve samples verbatim");
 }
