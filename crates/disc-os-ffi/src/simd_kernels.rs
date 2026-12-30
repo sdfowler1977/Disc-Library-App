@@ -5512,13 +5512,37 @@ pub fn oil_paint_vector_backend(allow_simd: bool) -> &'static str {
     }
 }
 
+/// The Rec. 709 luma weight of red, counted in units of one ten-thousandth.
+///
+/// The luma weights are whole numbers so every product and every partial sum
+/// of the measurement is an exact value in the single precision the host, the
+/// vector kernels and the accelerators share. An exact measurement is what
+/// lets an accelerator reproduce the host measurement bit for bit.
+pub const OIL_PAINT_LUMA_WEIGHT_RED: f32 = 2126.0;
+/// The Rec. 709 luma weight of green, counted in units of one ten-thousandth.
+pub const OIL_PAINT_LUMA_WEIGHT_GREEN: f32 = 7152.0;
+/// The Rec. 709 luma weight of blue, counted in units of one ten-thousandth.
+pub const OIL_PAINT_LUMA_WEIGHT_BLUE: f32 = 722.0;
+/// The number of units the luma weights are counted in.
+pub const OIL_PAINT_LUMA_WEIGHT_UNITS: f32 = 10_000.0;
+
+/// The Rec. 709 luma of a colour, in the range zero to one.
+///
+/// The weights are whole numbers in units of one ten-thousandth, so the
+/// weighted sum is exact in single precision and every backend measures the
+/// same luma for the same colour.
+#[inline]
+pub fn oil_paint_luma(colour: [u32; 3], scale: f32) -> f32 {
+    (OIL_PAINT_LUMA_WEIGHT_RED * colour[0] as f32
+        + OIL_PAINT_LUMA_WEIGHT_GREEN * colour[1] as f32
+        + OIL_PAINT_LUMA_WEIGHT_BLUE * colour[2] as f32)
+        / (OIL_PAINT_LUMA_WEIGHT_UNITS * scale)
+}
+
 #[inline]
 fn oil_paint_luma_scalar_slice(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
     for (dst, colour) in out.iter_mut().zip(rgb.iter()) {
-        *dst = (0.2126f32 * colour[0] as f32
-            + 0.7152f32 * colour[1] as f32
-            + 0.0722f32 * colour[2] as f32)
-            / scale;
+        *dst = oil_paint_luma(*colour, scale);
     }
 }
 
@@ -5531,10 +5555,10 @@ unsafe fn oil_paint_luma_row_avx512f(rgb: &[[u32; 3]], scale: f32, out: &mut [f3
     use std::arch::x86_64::*;
 
     let n = rgb.len().min(out.len());
-    let kr = _mm512_set1_ps(0.2126);
-    let kg = _mm512_set1_ps(0.7152);
-    let kb = _mm512_set1_ps(0.0722);
-    let vscale = _mm512_set1_ps(scale);
+    let kr = _mm512_set1_ps(OIL_PAINT_LUMA_WEIGHT_RED);
+    let kg = _mm512_set1_ps(OIL_PAINT_LUMA_WEIGHT_GREEN);
+    let kb = _mm512_set1_ps(OIL_PAINT_LUMA_WEIGHT_BLUE);
+    let vscale = _mm512_set1_ps(OIL_PAINT_LUMA_WEIGHT_UNITS * scale);
     let chunks = n / 16;
     let mut r_lane = [0.0f32; 16];
     let mut g_lane = [0.0f32; 16];
@@ -5572,10 +5596,10 @@ unsafe fn oil_paint_luma_row_avx2(rgb: &[[u32; 3]], scale: f32, out: &mut [f32])
     use std::arch::x86_64::*;
 
     let n = rgb.len().min(out.len());
-    let kr = _mm256_set1_ps(0.2126);
-    let kg = _mm256_set1_ps(0.7152);
-    let kb = _mm256_set1_ps(0.0722);
-    let vscale = _mm256_set1_ps(scale);
+    let kr = _mm256_set1_ps(OIL_PAINT_LUMA_WEIGHT_RED);
+    let kg = _mm256_set1_ps(OIL_PAINT_LUMA_WEIGHT_GREEN);
+    let kb = _mm256_set1_ps(OIL_PAINT_LUMA_WEIGHT_BLUE);
+    let vscale = _mm256_set1_ps(OIL_PAINT_LUMA_WEIGHT_UNITS * scale);
     let chunks = n / 8;
     let mut r_lane = [0.0f32; 8];
     let mut g_lane = [0.0f32; 8];
@@ -5613,10 +5637,10 @@ unsafe fn oil_paint_luma_row_sse42(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]
     use std::arch::x86_64::*;
 
     let n = rgb.len().min(out.len());
-    let kr = _mm_set1_ps(0.2126);
-    let kg = _mm_set1_ps(0.7152);
-    let kb = _mm_set1_ps(0.0722);
-    let vscale = _mm_set1_ps(scale);
+    let kr = _mm_set1_ps(OIL_PAINT_LUMA_WEIGHT_RED);
+    let kg = _mm_set1_ps(OIL_PAINT_LUMA_WEIGHT_GREEN);
+    let kb = _mm_set1_ps(OIL_PAINT_LUMA_WEIGHT_BLUE);
+    let vscale = _mm_set1_ps(OIL_PAINT_LUMA_WEIGHT_UNITS * scale);
     let chunks = n / 4;
     let mut r_lane = [0.0f32; 4];
     let mut g_lane = [0.0f32; 4];
@@ -5653,10 +5677,10 @@ unsafe fn oil_paint_luma_row_sve(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) 
     let mut r_tile = [0.0f32; TILE];
     let mut g_tile = [0.0f32; TILE];
     let mut b_tile = [0.0f32; TILE];
-    let kr_bits = 0.2126f32.to_bits();
-    let kg_bits = 0.7152f32.to_bits();
-    let kb_bits = 0.0722f32.to_bits();
-    let scale_bits = scale.to_bits();
+    let kr_bits = OIL_PAINT_LUMA_WEIGHT_RED.to_bits();
+    let kg_bits = OIL_PAINT_LUMA_WEIGHT_GREEN.to_bits();
+    let kb_bits = OIL_PAINT_LUMA_WEIGHT_BLUE.to_bits();
+    let scale_bits = (OIL_PAINT_LUMA_WEIGHT_UNITS * scale).to_bits();
     let mut offset = 0usize;
     while offset < n {
         let len = (n - offset).min(TILE);
@@ -5744,10 +5768,10 @@ unsafe fn oil_paint_luma_row_sve2(rgb: &[[u32; 3]], scale: f32, out: &mut [f32])
         remaining = inout(reg) rgb.len() => _,
         rgb = inout(reg) rgb.as_ptr() => _,
         out = inout(reg) out.as_mut_ptr() => _,
-        kr = in(reg) 0.2126f32.to_bits(),
-        kg = in(reg) 0.7152f32.to_bits(),
-        kb = in(reg) 0.0722f32.to_bits(),
-        scale = in(reg) scale.to_bits(),
+        kr = in(reg) OIL_PAINT_LUMA_WEIGHT_RED.to_bits(),
+        kg = in(reg) OIL_PAINT_LUMA_WEIGHT_GREEN.to_bits(),
+        kb = in(reg) OIL_PAINT_LUMA_WEIGHT_BLUE.to_bits(),
+        scale = in(reg) (OIL_PAINT_LUMA_WEIGHT_UNITS * scale).to_bits(),
         out("z0") _, out("z1") _, out("z2") _, out("z3") _,
         out("z4") _, out("z5") _, out("z6") _, out("p0") _,
         options(nostack),
@@ -5756,7 +5780,11 @@ unsafe fn oil_paint_luma_row_sve2(rgb: &[[u32; 3]], scale: f32, out: &mut [f32])
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn oil_paint_luma_row_sme<const SME2: bool>(rgb: &[[u32; 3]], scale: f32, out: &mut [f32]) {
-    let weights = [0.2126f32, 0.7152, 0.0722];
+    let weights = [
+        OIL_PAINT_LUMA_WEIGHT_RED,
+        OIL_PAINT_LUMA_WEIGHT_GREEN,
+        OIL_PAINT_LUMA_WEIGHT_BLUE,
+    ];
     // SAFETY: The caller verified streaming FP32 outer products and private
     // ZA availability on this thread. No Rust calls or exits occur between
     // SMSTART and SMSTOP. Mode changes clobber all vector/predicate state,
@@ -5810,7 +5838,7 @@ unsafe fn oil_paint_luma_row_sme<const SME2: bool>(rgb: &[[u32; 3]], scale: f32,
         inout("x0") rgb.as_ptr() => _,
         inout("x1") out.as_mut_ptr() => _,
         inout("x2") rgb.len() => _,
-        in("w3") scale.to_bits(),
+        in("w3") (OIL_PAINT_LUMA_WEIGHT_UNITS * scale).to_bits(),
         in("x4") weights.as_ptr(),
         clobber_abi("C"),
         options(nostack),
@@ -5823,10 +5851,10 @@ unsafe fn oil_paint_luma_row_neon(rgb: &[[u32; 3]], scale: f32, out: &mut [f32])
     use std::arch::aarch64::*;
 
     let n = rgb.len().min(out.len());
-    let kr = vdupq_n_f32(0.2126);
-    let kg = vdupq_n_f32(0.7152);
-    let kb = vdupq_n_f32(0.0722);
-    let vscale = vdupq_n_f32(scale);
+    let kr = vdupq_n_f32(OIL_PAINT_LUMA_WEIGHT_RED);
+    let kg = vdupq_n_f32(OIL_PAINT_LUMA_WEIGHT_GREEN);
+    let kb = vdupq_n_f32(OIL_PAINT_LUMA_WEIGHT_BLUE);
+    let vscale = vdupq_n_f32(OIL_PAINT_LUMA_WEIGHT_UNITS * scale);
     let chunks = n / 4;
     let mut r_lane = [0.0f32; 4];
     let mut g_lane = [0.0f32; 4];

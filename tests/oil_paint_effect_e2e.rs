@@ -861,6 +861,39 @@ fn a_long_stroke_preserves_both_edge_weights_on_cli_and_served_rpc() {
 }
 
 #[test]
+fn the_largest_brush_and_stroke_finish_and_write_a_picture() {
+    let home = ScratchDir::new("huge-brush");
+    let source = home.join("edge.ppm");
+    let (width, height) = (72usize, 54usize);
+    write_ppm(&source, width, height, &vertical_edge(width, height));
+    let output = home.join("painted.ppm");
+
+    // The brush and the stroke take the whole `u32` range, and the request
+    // asks for more layers than the schedule needs to reach its one pixel
+    // floor. The layers must shrink all the way down instead of repeating
+    // themselves, and the work must stay bounded.
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "brush_size": 4_294_967_295u64,
+            "stroke_length": 4_294_967_295u64,
+            "brush_layers": 64,
+            "workers": 2,
+        }),
+    );
+
+    let report = &result["oil_paint"];
+    assert_eq!(report["brush_size"], json!(4_294_967_295u64));
+    assert_eq!(report["stroke_length"], json!(4_294_967_295u64));
+    assert!(output.is_file(), "the painted still was not written");
+    let (out_width, out_height, painted) = read_ppm(&output);
+    assert_eq!((out_width, out_height), (width, height));
+    assert_eq!(painted.len(), width * height);
+}
+
+#[test]
 fn a_painted_photo_is_written_as_a_photo_the_engine_reads_back() {
     let home = ScratchDir::new("photo");
     let source = home.join("edge.ppm");

@@ -1565,4 +1565,31 @@ mod tests {
             "contract must refuse negative max_cached_frames"
         );
     }
+
+    #[test]
+    fn no_item_declares_the_same_attribute_twice() {
+        // A repeated attribute says nothing the first one did not say, and
+        // the compiler warns that it will become a hard error.
+        let source = include_str!("operation_contract.rs");
+        let product = source.split("#[cfg(test)]").next().unwrap();
+        let mut block: Vec<&str> = Vec::new();
+        for (number, line) in product.lines().enumerate() {
+            let line = line.trim();
+            if line.starts_with('#') && line.ends_with(']') {
+                block.push(line);
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
+            for (index, attribute) in block.iter().enumerate() {
+                assert!(
+                    !block[index + 1..].contains(attribute),
+                    "line {} repeats the attribute {attribute}",
+                    number + 1
+                );
+            }
+            block.clear();
+        }
+    }
 }

@@ -330,7 +330,11 @@ impl Settings {
         let base_brush = f64::from(self.brush_size);
         let base_stroke = f64::from(self.stroke_length);
         for index in 0..self.brush_layers {
-            let factor = 0.5_f64.powi(index.min(30) as i32);
+            // The scale halves with every layer, so even a brush that spans the
+            // whole `u32` range keeps shrinking until it reaches the 1-pixel
+            // floor instead of repeating the layer a clamped exponent held it
+            // at.
+            let factor = 0.5_f64.powi(i32::try_from(index).unwrap_or(i32::MAX));
             let brush_size = (base_brush * factor).max(1.0);
             let stroke_length = (base_stroke * factor).max(1.0);
             let spacing = (self.spacing * brush_size).max(1.0);
@@ -1624,11 +1628,11 @@ fn blur_vertical(
     }
 }
 
-/// The luma of a colour, in the range zero to one.
-fn luma_of(colour: [u32; 3], scale: f32) -> f32 {
-    (0.2126 * colour[0] as f32 + 0.7152 * colour[1] as f32 + 0.0722 * colour[2] as f32) / scale
-}
-
+/// Check that the accelerator reproduced the deterministic luma measurement.
+///
+/// The measurement has to match the reference exactly. The painting turns the
+/// luma into brush decisions, so a measurement that is merely close would
+/// paint a different picture than the host measurement does.
 fn validate_luma_readback<P: Picture + ?Sized>(picture: &P, output: &[f32], plane: usize) -> R<()> {
     if output.len() != plane {
         return Err(format!(
@@ -1638,10 +1642,8 @@ fn validate_luma_readback<P: Picture + ?Sized>(picture: &P, output: &[f32], plan
     }
     let scale = picture.scale() as f32;
     for (index, &value) in output.iter().enumerate() {
-        let reference = luma_of(picture.colour(index), scale);
-        // Device input is normalised before the convolution. Allow the existing
-        // rounding tolerance, but require a finite match at every pixel.
-        if !value.is_finite() || !reference.is_finite() || (value - reference).abs() > 1e-4 {
+        let reference = disc_os_ffi::simd_kernels::oil_paint_luma(picture.colour(index), scale);
+        if !value.is_finite() || !reference.is_finite() || value.to_bits() != reference.to_bits() {
             return Err(format!(
                 "the accelerator luma differs from the reference at pixel {index}"
             ));
@@ -1808,19 +1810,21 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
         return Err("no verified compatible accelerator is within the memory budget".into());
     };
     let mut input = PaintBuffer::<f32>::allocate(input_len, policy, "accelerator luma input")?;
-    let scale = picture.scale() as f32;
     for index in 0..plane {
         let colour = picture.colour(index);
-        input.data[index] = colour[0] as f32 / scale;
-        input.data[plane + index] = colour[1] as f32 / scale;
-        input.data[2 * plane + index] = colour[2] as f32 / scale;
+        input.data[index] = colour[0] as f32;
+        input.data[plane + index] = colour[1] as f32;
+        input.data[2 * plane + index] = colour[2] as f32;
     }
     // A one by one kernel with only the centre tap filled, which measures
-    // the Rec. 709 luma of the picture exactly.
+    // the Rec. 709 luma of the picture. The weights are whole numbers in
+    // units of one ten-thousandth, so the device measures the weighted
+    // colour sum exactly and the host divides it by the weight units and
+    // the picture scale, the same division the host kernels make.
     let mut weights = [0.0f32; 27];
-    weights[4] = 0.2126;
-    weights[9 + 4] = 0.7152;
-    weights[18 + 4] = 0.0722;
+    weights[4] = disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_RED;
+    weights[9 + 4] = disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_GREEN;
+    weights[18 + 4] = disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_BLUE;
     let id = format!("{}:{}", device.backend, device.id);
     struct RestoreDevice(Option<String>);
     impl Drop for RestoreDevice {
@@ -1829,7 +1833,7 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
         }
     }
     let _restore = RestoreDevice(disc_os_ffi::compute::JOB_DEVICE.replace(Some(id.clone())));
-    let output = disc_os_ffi::compute::convolve(
+    let mut output = disc_os_ffi::compute::convolve(
         device.backend == "npu",
         &input.data,
         width,
@@ -1839,6 +1843,13 @@ fn try_accelerator_luma<P: Picture + ?Sized>(
         &weights,
     )?;
     drop(input);
+    // The device measures the weighted colour sum, so the host divides it by
+    // the weight units and the picture scale. That is the same division the
+    // host kernels make, so the device measures the same luma as the host.
+    let divisor = disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_UNITS * picture.scale() as f32;
+    for value in output.iter_mut() {
+        *value /= divisor;
+    }
     validate_luma_readback(picture, &output, output_len)?;
     let out_bytes = (output_len * std::mem::size_of::<f32>()) as u64;
     let lease = reserve_dispatch(policy, out_bytes, None)
@@ -3344,7 +3355,7 @@ mod tests {
         };
         let size = width * height;
         let mut output: Vec<_> = (0..size)
-            .map(|index| luma_of(picture.colour(index), 255.0))
+            .map(|index| disc_os_ffi::simd_kernels::oil_paint_luma(picture.colour(index), 255.0))
             .collect();
         let validate = |values: &[f32]| validate_luma_readback(&picture, values, size);
         validate(&output).unwrap();
@@ -3365,6 +3376,173 @@ mod tests {
             output[size - 1] = invalid;
             assert!(validate(&output).is_err());
         }
+    }
+
+    /// A picture whose colours use every luma weight.
+    fn varied(width: usize, height: usize) -> Vec<u8> {
+        let mut rgba = vec![0u8; width * height * 4];
+        for index in 0..width * height {
+            let offset = index * 4;
+            rgba[offset] = (index * 37 % 256) as u8;
+            rgba[offset + 1] = (index * 91 % 256) as u8;
+            rgba[offset + 2] = (index * 53 % 256) as u8;
+            rgba[offset + 3] = 255;
+        }
+        rgba
+    }
+
+    /// The luma an accelerator measures, in the form the accelerator path
+    /// asks for: the device accumulates the weighted colour sum with fused
+    /// multiply-add and the host divides it by the weight units and the
+    /// picture scale.
+    fn accelerator_luma(colour: [u32; 3], scale: f32) -> f32 {
+        let mut sum = 0.0f32;
+        for (weight, channel) in [
+            (
+                disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_RED,
+                colour[0],
+            ),
+            (
+                disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_GREEN,
+                colour[1],
+            ),
+            (
+                disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_BLUE,
+                colour[2],
+            ),
+        ] {
+            sum = weight.mul_add(channel as f32, sum);
+        }
+        sum / (disc_os_ffi::simd_kernels::OIL_PAINT_LUMA_WEIGHT_UNITS * scale)
+    }
+
+    #[test]
+    fn an_accelerator_measurement_reproduces_the_host_measurement_bit_for_bit() {
+        let (width, height) = (32, 24);
+        let mut data = varied(width, height);
+        let picture = Bytes8 {
+            data: &mut data,
+            width,
+            height,
+        };
+        let size = width * height;
+        let settings = settings_for(1);
+        let budget = policy();
+        let plan = band_plan(height, 1, &budget).unwrap();
+        let exec = BandExecution::new(&settings, 1, &budget);
+        let (scalar_plane, _) = cpu_luma_plane(
+            &picture,
+            width,
+            height,
+            &budget,
+            &exec,
+            &plan,
+            false,
+            &AtomicU8::new(0),
+        )
+        .unwrap();
+        let (vector_plane, _) = cpu_luma_plane(
+            &picture,
+            width,
+            height,
+            &budget,
+            &exec,
+            &plan,
+            true,
+            &AtomicU8::new(0),
+        )
+        .unwrap();
+        let device: Vec<f32> = (0..size)
+            .map(|index| accelerator_luma(picture.colour(index), 255.0))
+            .collect();
+        validate_luma_readback(&picture, &device, size)
+            .expect("the accelerator measurement must be accepted");
+        for index in 0..size {
+            let reference = disc_os_ffi::simd_kernels::oil_paint_luma(picture.colour(index), 255.0);
+            assert_eq!(
+                device[index].to_bits(),
+                reference.to_bits(),
+                "the accelerator measurement differs from the reference at pixel {index}"
+            );
+            assert_eq!(
+                scalar_plane.data[index].to_bits(),
+                reference.to_bits(),
+                "the scalar measurement differs from the reference at pixel {index}"
+            );
+            assert_eq!(
+                vector_plane.data[index].to_bits(),
+                reference.to_bits(),
+                "the vector measurement differs from the reference at pixel {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_measurement_inside_the_old_rounding_tolerance_is_still_refused() {
+        let (width, height) = (32, 24);
+        let mut data = varied(width, height);
+        let picture = Bytes8 {
+            data: &mut data,
+            width,
+            height,
+        };
+        let size = width * height;
+        let mut output: Vec<f32> = (0..size)
+            .map(|index| disc_os_ffi::simd_kernels::oil_paint_luma(picture.colour(index), 255.0))
+            .collect();
+        let reference = output[0];
+        output[0] = reference + 1e-5;
+        assert!(
+            (output[0] - reference).abs() < 1e-4,
+            "the change must stay inside the tolerance the old check accepted"
+        );
+        assert!(
+            validate_luma_readback(&picture, &output, size).is_err(),
+            "a measurement that is merely close must not be accepted"
+        );
+    }
+
+    #[test]
+    fn large_brushes_shrink_to_the_one_pixel_floor_without_repeating_a_layer() {
+        let settings = Settings {
+            brush_size: u32::MAX,
+            stroke_length: u32::MAX,
+            brush_layers: 64,
+            ..Settings::default()
+        };
+        let layers = settings.layer_schedule();
+        assert!(
+            !layers.is_empty(),
+            "a large brush still lays its underpainting layers"
+        );
+        assert_eq!(
+            layers[0].brush_size,
+            f64::from(u32::MAX),
+            "the first layer must use the whole brush the caller asked for"
+        );
+        for pair in layers.windows(2) {
+            assert!(
+                pair[1].brush_size < pair[0].brush_size,
+                "layer {} repeats the brush of layer {}",
+                pair[1].index,
+                pair[0].index
+            );
+            assert!(
+                pair[1].stroke_length < pair[0].stroke_length,
+                "layer {} repeats the stroke of layer {}",
+                pair[1].index,
+                pair[0].index
+            );
+        }
+        let last = layers.last().unwrap();
+        assert_eq!(
+            last.brush_size, 1.0,
+            "the schedule must reach the one pixel floor"
+        );
+        assert_eq!(
+            last.stroke_length, 1.0,
+            "the schedule must reach the one pixel floor"
+        );
     }
 
     #[test]
