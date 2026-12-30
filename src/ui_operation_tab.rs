@@ -25667,6 +25667,12 @@ mod operation_tests {
         app.action("op:kind:oil_paint_effect").unwrap();
         let mut canvas = Canvas::new(1200, 750);
         app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:1"));
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:2"));
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:field:jpeg_quality"));
         assert!(app.hits.iter().any(|hit| hit.action == "op:choice:jpeg_subsampling:422"));
         app.action("op:choice:accelerator:simd").unwrap();
@@ -25675,6 +25681,7 @@ mod operation_tests {
         app.action("op:choice:jpeg_subsampling:422").unwrap();
         app.action("op:field:accelerator_min_edge").unwrap();
         app.input("32");
+        app.action("op:fields:0").unwrap();
         app.action("op:field:brush_layers").unwrap();
         app.input("4");
         app.action("op:field:palette_colors").unwrap();
