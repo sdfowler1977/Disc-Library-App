@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3a49adbb2b741eb87618b90634533d7eedeed44681535fee4e051cbed626a2b5",
+  "content_digest": "sha256:fa1dfddafc4ca32d3fd13ad26f7d371909cd0164ea8564290779b2714cc2619f",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3198,15 +3198,36 @@
         "genre:text",
         "collection:text",
         "person:text",
+        "artist:text",
+        "album_artist:text",
+        "album:text",
+        "composer:text",
+        "track_number:uint",
+        "disc_number:uint",
+        "min_bitrate_bps:uint",
+        "max_bitrate_bps:uint",
+        "has_chapters:bool",
+        "has_cover_art:bool",
         "min_duration_seconds:uint",
         "max_duration_seconds:uint",
         "has_duplicate:bool",
+        "refresh:text",
+        "fields:text",
         "sort:text",
         "limit:uint",
         "offset:uint",
         "saved:text",
         "name:text",
         "digest:bool",
+        "workers:uint"
+      ]
+    },
+    "media_metadata": {
+      "label": "Media metadata extraction",
+      "fields": [
+        "path:path",
+        "root:path",
+        "fields:text",
         "workers:uint"
       ]
     },

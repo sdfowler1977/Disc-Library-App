@@ -529,6 +529,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"
+                | "media_metadata"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
