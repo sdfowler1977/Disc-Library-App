@@ -2295,6 +2295,10 @@ fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &fb)
 }
 
+fn soundtrack_audio_description(spec: &AudioTrackSpec, avg_bps: u32, header: &[u8]) -> Vec<u8> {
+    Mp4Writer::audio_sample_description(spec, header, avg_bps)
+}
+
 fn build_ftyp(brand: Mp4Brand) -> Vec<u8> {
     let mut body = Vec::with_capacity(24);
     match brand {

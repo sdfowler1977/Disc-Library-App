@@ -809,20 +809,17 @@ impl ConversionSchedule {
         work()
     }
 
-    pub fn observed_workers(&self) -> usize {
-        self.participants.load(Ordering::Relaxed)
-    }
-
-    /// Jobs with a specified pool size can surface an allocation or OS
-    /// thread failure before consuming input instead of running serially.
-    pub(crate) fn prepare_workers(&self) -> Result<(), String> {
-        if self.workers > 1 && self.pool
-            .get_or_init(|| ConversionPool::start(self.workers - 1))
-            .is_none()
-        {
-            return Err(format!("Cannot start {} conversion workers", self.workers));
+    /// An explicit worker request must be satisfiable before starting a render.
+    /// Automatic jobs can still use the dispatcher's ordinary CPU fallback.
+    pub fn prepare_workers(&self) -> Result<(), String> {
+        if self.workers > 1 && self.pool.get_or_init(|| ConversionPool::start(self.workers - 1)).is_none() {
+            return Err(format!("Could not start the requested pool of {} workers", self.workers));
         }
         Ok(())
+    }
+
+    pub fn observed_workers(&self) -> usize {
+        self.participants.load(Ordering::Relaxed)
     }
 
     pub fn observed_transfer(&self) -> usize {

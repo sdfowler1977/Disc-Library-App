@@ -210,6 +210,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             | "live_highlight_clips"
             | "combing_detection"
             | "bloom_effect"
+            | "audio_vibrato"
     ) {
         disc_os_ffi::fs::install_shutdown_handler();
     }

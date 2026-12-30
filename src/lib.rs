@@ -69,6 +69,7 @@ pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod audio_ducking;
 pub mod audio_tremolo;
+pub mod audio_vibrato;
 pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
