@@ -7484,6 +7484,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audio_track_splitter"
             | "music_video_rip"
             | "audio_ducking"
+            | "audio_stereo_widening"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -8014,6 +8015,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_stereo_widening" {
+        crate::stereo_media::validate_defaults(&values)?;
+    }
     if name == "surround_upmix" {
         crate::surround_upmix::validate_defaults(&values)?;
     }
@@ -8501,6 +8505,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "audio_stereo_widening" => {
+            let x = operation_input(name, input, false)?;
+            crate::stereo_media::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8668,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn stereo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9063,6 +9075,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         && !matches!(
             name,
             "library_export" | "library_search" | "live_voice_chain"
+                | "audio_stereo_widening"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10395,6 +10408,9 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
         }
+        "audio_stereo_widening" => crate::stereo_media::operation(
+            &x, &std::sync::atomic::AtomicBool::new(false),
+        ),
         "surround_upmix" => {
             sync_memory_budget_settings()?;
             crate::surround_upmix::operation(&x)

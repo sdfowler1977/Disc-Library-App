@@ -2703,6 +2703,29 @@ fn scan_avi_headers_streaming(
     Ok((streams, movie))
 }
 
+/// Physical PCM packet locations for edits that keep all AVI indexes intact.
+pub(crate) fn avi_audio_spans(
+    file: &mut File,
+    index: usize,
+) -> Result<(Vec<u8>, usize, bool, Vec<(u64, usize)>), String> {
+    let mut budget = ParseBudget::system();
+    let (streams, movie) = scan_avi_headers_streaming(file, &mut budget)?;
+    let audio = streams.iter().enumerate().filter(|(_, s)| s.kind == *b"auds");
+    let count = audio.clone().count();
+    let (id, track) = audio.into_iter().nth(index)
+        .ok_or_else(|| format!("AVI audio track {index} does not exist"))?;
+    let mut spans = Vec::new();
+    avi_movie(file, movie.ok_or("Missing AVI movie")?, |_, tag, span| {
+        if &tag[2..] == b"wb" && std::str::from_utf8(&tag[..2]).ok()
+            .and_then(|n| n.parse::<usize>().ok()) == Some(id)
+        {
+            budget.push(&mut spans, (span.start, span.len()?))?;
+        }
+        Ok(())
+    })?;
+    Ok((track.format.clone(), count, streams.iter().any(|s| s.kind == *b"vids"), spans))
+}
+
 fn read_avi_audio_track_inner(
     path: &Path,
     audio_track_index: usize,

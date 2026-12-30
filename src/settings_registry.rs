@@ -6811,6 +6811,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_stereo_widening",
+        "Stereo widening of an audio file or video soundtrack. Render, preview in stereo or check in mono. Width and low/mid/high multipliers use 1 for unity and 0 for mono. Bass centering uses Hz (0 off), mix ranges from 0 dry to 1 wet. Track numbers start at 0 in file order. Output extension selects the format. Workers 0 uses all available cores.",
+        r#"{"width":1.25,"low_width":1.0,"mid_width":1.0,"high_width":1.0,"low_crossover_hz":250,"high_crossover_hz":2500,"bass_mono_hz":0,"mix":1.0,"meter_window_ms":400,"workers":0,"resource_mode":"auto"}"#,
+    ),
+    (
         "audio_reverb",
         "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
         r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,

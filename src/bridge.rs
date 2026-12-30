@@ -10365,6 +10365,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "audio_stereo_widening" {
+                entry["inputSchema"] = crate::stereo_media::schema();
             } else if name == "audio_reverb" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -12030,6 +12032,10 @@ impl App for Desktop {
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if k == "audio_stereo_widening" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::stereo_media::operation(&merged, cancel);
         }
         if k == "tiff_sequence_export" {
             crate::engine_cli::sync_memory_budget_settings()?;

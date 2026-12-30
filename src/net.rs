@@ -524,6 +524,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "audio_stereo_widening"
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"

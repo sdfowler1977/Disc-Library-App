@@ -5143,6 +5143,30 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn stereo_readout(response: &OperationValue) -> Vec<String> {
+    let correlation = |phase: &str, key: &str| response[phase][key].as_f64()
+        .map_or_else(|| "undefined".into(), |v| format!("{v:+.3}"));
+    let retained = response["after"]["mono_energy_fraction"].as_f64()
+        .map_or_else(|| "Silent".into(), |v| format!("{:.1}% energy in mono", v * 100.0));
+    let mut lines = vec![
+        format!("L/R correlation   {}   →   {}      ·      {retained}",
+            correlation("before", "correlation"), correlation("after", "correlation")),
+        format!("Lowest correlation {}   ·   {} of {} windows below zero   ·   {} frames protected",
+            correlation("after", "minimum_correlation"), response["after"]["negative_windows"],
+            response["after"]["windows"], response["protected_frames"]),
+        format!("Track {}   ·   {} Hz   ·   {} frames   ·   {} workers", response["track"],
+            response["sample_rate"], response["frames"], response["workers"]),
+    ];
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Saved {output}"));
+    } else if let Some(backend) = response["monitor"]["backend"].as_str() {
+        let mix = if response["monitor"]["mono"] == true { "Mono" } else { "Stereo" };
+        let device = if response["monitor"]["hardware_active"] == true { "Playback" } else { "Meter only" };
+        lines.insert(0, format!("{mix} preview   ·   {device}   ·   {backend}"));
+    }
+    lines
+}
+
 /// The lines the room acoustics panel shows after a run.
 fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -10815,6 +10839,9 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_stereo_widening" {
+            return Some((stereo_readout(resp), "Mono compatibility"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11222,6 +11249,7 @@ fn operation_result_lines(
                 | "speech_boost"
                 | "loudness_normalizer"
                 | "audio_reverb"
+                | "audio_stereo_widening"
                 | "surround_upmix"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -11800,11 +11828,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    stereo_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.stereo_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11936,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            stereo_cancel: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11945,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "audio_stereo_widening" {
+            fields.retain(|field| match field.split(':').next() {
+                Some("output" | "overwrite" | "bitrate_kbps") => self.action == "render",
+                Some("hardware") => self.action != "render",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13082,6 +13123,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_stereo_widening" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -13120,7 +13163,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_stereo_widening") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -13163,6 +13206,7 @@ impl OperationPanel {
                 | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
+                | "audio_stereo_widening"
                 | "cd_rip"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
@@ -14643,6 +14687,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-stereo" {
+            if let Some(cancel) = &self.operation.stereo_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15151,6 +15202,11 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "audio_stereo_widening" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.bitrate.clear();
+                crate::engine_cli::stereo_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -15166,6 +15222,9 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "audio_stereo_widening" {
+                self.operation.bool_defaults.insert("hardware".into(), true);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16304,6 +16363,11 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "audio_stereo_widening" && self.operation.action != value {
+                self.operation.fields.remove("overwrite");
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -16632,7 +16696,8 @@ impl App {
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let stereo = self.operation.kind == "audio_stereo_widening" && field == "output";
+            let folder = color_report || timecode_report || movie || stereo || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16706,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if stereo {
+                "Choose an output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16716,13 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if stereo {
+                    let src = std::path::Path::new(&self.operation.source);
+                    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("wav");
+                    path.push(format!("{stem}-stereo.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16801,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_stereo_widening") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16810,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "audio_stereo_widening" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.stereo_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|x| crate::stereo_media::operation(&x, &cancel));
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17066,18 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "audio_stereo_widening" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" => "Choose folder or enter path".into(),
+                "track" => "First audio track (0)".into(),
+                "bitrate_kbps" => "Automatic".into(),
+                "workers" if default == 0 => "All available cores".into(),
+                "bass_mono_hz" if default == 0 => "Off (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17175,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_stereo_widening")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17439,6 +17531,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.stereo_cancel = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
@@ -18334,6 +18427,9 @@ impl App {
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
                 ("audio_ducking", "duck") => "Duck",
+                ("audio_stereo_widening", "render") => "Render",
+                ("audio_stereo_widening", "preview") => "Stereo preview",
+                ("audio_stereo_widening", "mono") => "Mono check",
                 ("audio_ducking", "route") => "Route",
                 ("library_export", "scan") => "Scan",
                 ("library_export", "read") => "Read",
@@ -18668,7 +18764,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "audio_stereo_widening" {
+                    let caption = if key == "hardware" { "Play on device" } else { "Replace output" };
+                    format!("{caption}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18758,6 +18857,7 @@ impl App {
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_stereo_widening", "resource_mode") => "Resource mode".into(),
                         ("surround_upmix", "layout") => "Target layout".into(),
                         ("surround_upmix", "mode") => "Upmix mode".into(),
                         ("surround_upmix", "center_extract") => "Centre extraction".into(),
@@ -19091,7 +19191,18 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "audio_stereo_widening" {
+                    match key {
+                        "source" => "Source", "output" => "Output file", "track" => "Audio track (from 0)",
+                        "width" => "Width (1 = original)", "mix" => "Wet mix (0 to 1)",
+                        "bass_mono_hz" => "Center bass below (Hz)",
+                        "low_width" => "Low band width", "mid_width" => "Mid band width",
+                        "high_width" => "High band width", "low_crossover_hz" => "Low crossover (Hz)",
+                        "high_crossover_hz" => "High crossover (Hz)", "meter_window_ms" => "Meter window (ms)",
+                        "workers" => "CPU workers (0 = auto)", "bitrate_kbps" => "Lossy output (kbps)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19447,6 +19558,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "audio_stereo_widening" {
+                if self.operation.action == "render" { "Save mix" } else { "Run preview" }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,7 +19577,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.stereo_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-stereo", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -19582,6 +19697,17 @@ impl App {
                 win_label,
                 if self.remote_window.is_some() { 2 } else { 0 },
             );
+        }
+        if self.operation.kind == "audio_stereo_widening" && self.operation.steps.is_empty() {
+            if let Some(corr) = self.operation.last_response.as_ref().and_then(|r| r["after"]["correlation"].as_f64()) {
+                let left = x + 388;
+                let y = submit_y + 26;
+                c.txt(left, submit_y + 1, 280, &format!("L/R correlation    {corr:+.3}"), 14, true, WHITE);
+                c.panel(left, y, 126, 6, 2, AMBER, AMBER);
+                c.panel(left + 130, y, 126, 6, 2, GREEN, GREEN);
+                let indicator = left + ((1.0 + corr) * 128.0).round() as i32;
+                c.panel(indicator - 2, y - 4, 5, 14, 2, WHITE, WHITE);
+            }
         }
         let probe = serde_json::json!([{"operation":self.operation.kind}]);
         if crate::planner::media_steps(&probe).is_ok() {
@@ -30938,6 +31064,95 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_stereo_widening_panel_renders_previews_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stereo-panel");
+        let source = data.path.join("test.flac");
+        let out = data.path.join("stereo.wav");
+        let track = disc_library::audio_codecs::PcmTrack::new(48_000, 2,
+            (0..48000).flat_map(|i| {
+                let t = i as f32 * std::f32::consts::TAU / 48000.;
+                let mid = (440. * t).sin() * 0.2;
+                let side = (1200. * t).sin() * 0.1;
+                [mid + side, mid - side]
+            }).collect());
+        fs::write(&source, disc_library::audio_codecs::flac::encode_flac(&track).unwrap()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_stereo_widening").unwrap();
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_STEREO_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        let mut hits = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            hits.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for key in ["source","output","track","width","mix","bass_mono_hz","low_width",
+            "mid_width","high_width","low_crossover_hz","high_crossover_hz","meter_window_ms",
+            "workers","bitrate_kbps"] {
+            assert!(hits.contains(&format!("op:field:{key}")), "{key}");
+        }
+        for action in ["op:action:render","op:action:preview","op:action:mono",
+            "op:toggle:overwrite","op:choice:resource_mode:standard","op:execute"] {
+            assert!(hits.contains(action), "{action}");
+        }
+        app.action("op:fields:0").unwrap();
+        for (key,value) in [("source", source.to_str().unwrap()), ("output", out.to_str().unwrap()),
+            ("width","1.4"), ("low_width","0.8"), ("mix","0.75"), ("bass_mono_hz","90")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:fields:1").unwrap();
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"stereo-settings.png");
+        app.action("op:fields:0").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let result = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(result["workers"], 3);
+        assert_eq!(result["settings"]["mix"], 0.75);
+        assert!(result["after"]["correlation"].as_f64().unwrap() < result["before"]["correlation"].as_f64().unwrap());
+        assert!(stereo_readout(result)[0].contains("energy in mono"));
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"stereo-result.png");
+        let original = fs::read(&out).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.stereo_cancel.is_some());
+        app.action("op:cancel-stereo").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}",app.operation.result);
+        assert_eq!(fs::read(&out).unwrap(), original);
+        app.action("op:action:mono").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action=="op:toggle:hardware"));
+        app.action("op:toggle:hardware").unwrap();
+        let request = app.operation.payload().unwrap();
+        assert!(!request.contains("output"), "{request}");
+        assert!(request.contains("\"hardware\":false"), "{request}");
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("missing.wav"),"{}", app.operation.result);
+        app.operation.source = source.display().to_string();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["monitor"]["mono"], true);
+        assert_eq!(result["monitor"]["samples_written"], 48000);
+        assert_eq!(fs::read(&out).unwrap(), original);
     }
 
     #[test]

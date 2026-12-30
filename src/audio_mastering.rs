@@ -2147,7 +2147,7 @@ fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {
 }
 
 /// Read the format chunk of a wave file.
-fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
+pub(crate) fn parse_format(body: &[u8]) -> R<(u16, usize, u32, u16, Option<u32>)> {
     if body.len() < 16 {
         return Err("The format chunk is too short".into());
     }
