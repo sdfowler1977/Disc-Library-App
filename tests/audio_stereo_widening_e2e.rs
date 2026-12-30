@@ -596,3 +596,42 @@ fn pcm_matroska_keeps_every_non_audio_byte_and_the_start_offset() {
     assert_eq!(count, 10);
     assert_eq!(original, got);
 }
+
+#[test]
+fn aac_output_has_no_extra_block_of_delay_or_truncated_tail() {
+    let f = Files::new();
+    let src = f.file("clip.mp4");
+    let dst = f.file("selected.mp4");
+    movie(&src);
+    f.run(json!({"source":src,"output":dst,"track":1,"width":1.4,"bitrate_kbps":192}));
+    let tracks = mp4::read_tracks(&dst).unwrap();
+    let sound = &tracks[2];
+    assert_eq!(sound.duration_ticks, 10001);
+    assert_eq!(
+        sound.start_delay_ticks,
+        mp4::read_tracks(&src).unwrap()[2].start_delay_ticks
+    );
+    assert_eq!(sound.codec, "mp4a");
+    let pcm = disc_library::media_pipeline::aac_lc::decode_audio_with_rate(
+        &packets(&dst, sound),
+        2,
+        RATE,
+    )
+    .unwrap();
+    let reference = tones(10001);
+    for range in [512..2048, 8192..10001] {
+        let mut cross = 0.;
+        let mut energy = 0.;
+        for i in range {
+            let original = reference.samples[2 * i] + reference.samples[2 * i + 1];
+            let received = pcm[2 * i] + pcm[2 * i + 1];
+            energy += original * original;
+            cross += original * received;
+        }
+        assert!(
+            cross / energy > 0.75,
+            "misaligned AAC signal, gain {}",
+            cross / energy
+        );
+    }
+}

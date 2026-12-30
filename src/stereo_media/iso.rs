@@ -297,14 +297,27 @@ impl Movie {
                 return Err("Use lossless audio for this channel count or sample rate".into());
             }
             let mut enc = AacPcmStream::new(AacEncoder::new(rate, channels as u16, bitrate));
+            // The overlap transform delays the signal by one access unit.
+            // Keep the existing edit list and packet clock by discarding
+            // that priming unit and draining the final overlap, including
+            // for short and exactly block-aligned tracks.
+            let mut priming = true;
+            let mut encode =
+                |packets: Vec<crate::media_pipeline::aac::EncodedAudioFrame>| -> R<()> {
+                    for packet in packets {
+                        if priming {
+                            priming = false;
+                        } else {
+                            emit(packet.data, 1024)?;
+                        }
+                    }
+                    Ok(())
+                };
             for block in sound.samples.chunks(channels * 4096) {
-                for p in enc.push_f32(block) {
-                    emit(p.data, 1024)?;
-                }
+                encode(enc.push_f32(block))?;
             }
-            for p in enc.finish() {
-                emit(p.data, 1024)?;
-            }
+            encode(enc.finish())?;
+            encode(enc.push(&vec![0; 1024 * channels]))?;
             AudioTrackSpec::aac(
                 &t.name,
                 t.language,

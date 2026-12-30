@@ -2715,13 +2715,34 @@ pub(crate) fn avi_audio_spans(
     let (id, track) = audio.into_iter().nth(index)
         .ok_or_else(|| format!("AVI audio track {index} does not exist"))?;
     let mut spans = Vec::new();
-    avi_movie(file, movie.ok_or("Missing AVI movie")?, |_, tag, span| {
-        if &tag[2..] == b"wb" && std::str::from_utf8(&tag[..2]).ok()
-            .and_then(|n| n.parse::<usize>().ok()) == Some(id)
-        {
-            budget.push(&mut spans, (span.start, span.len()?))?;
+    movie.ok_or("Missing AVI movie")?;
+    // OpenDML recordings may continue in any number of RIFF/AVIX
+    // segments. Keep the original packet offsets and index entries.
+    let end = file.metadata().map_err(|e| e.to_string())?.len();
+    avi_chunks(file, MediaSpan { start: 0, end }, |file, tag, part| {
+        if tag != b"RIFF" {
+            return Ok(());
         }
-        Ok(())
+        let (kind, body) = avi_list(file, part)?;
+        if !matches!(&kind, b"AVI " | b"AVIX") {
+            return Ok(());
+        }
+        avi_chunks(file, body, |file, tag, span| {
+            if tag == b"LIST" {
+                let (kind, movie) = avi_list(file, span)?;
+                if &kind == b"movi" {
+                    avi_movie(file, movie, |_, tag, packet| {
+                        if &tag[2..] == b"wb" && std::str::from_utf8(&tag[..2]).ok()
+                            .and_then(|n| n.parse::<usize>().ok()) == Some(id)
+                        {
+                            budget.push(&mut spans, (packet.start, packet.len()?))?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            Ok(())
+        })
     })?;
     Ok((track.format.clone(), count, streams.iter().any(|s| s.kind == *b"vids"), spans))
 }
