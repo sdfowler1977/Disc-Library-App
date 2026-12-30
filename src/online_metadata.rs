@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -142,6 +142,7 @@ const FETCH_FIELDS: &[&str] = &[
     "kind",
     "id",
     "season",
+    "episode",
     "timeout_ms",
 ];
 
@@ -205,11 +206,6 @@ const DEFAULT_AUTO_SCORE: u32 = 90;
 const DEFAULT_AUTO_MARGIN: u32 = 5;
 /// How many candidates a search returns unless the caller asks for fewer.
 const DEFAULT_LIMIT: usize = 20;
-/// How many bytes one response may hold.
-const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// How many bytes one artwork download may hold.
-const MAX_ARTWORK_BYTES: usize = 32 * 1024 * 1024;
-
 /// The fields each action reads. A field an action does not read is left out
 /// of the request, so a saved preference for one action never rides into
 /// another.
@@ -232,7 +228,9 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
 fn field_kind(name: &str) -> &'static str {
     match name {
         "enabled" | "artwork" | "overwrite" | "dry_run" | "xml_indent" => "bool",
-        "year" | "season" | "episode" | "limit" | "timeout_ms" | "auto_score" | "auto_margin" => "int",
+        "year" | "season" | "episode" | "limit" | "timeout_ms" | "auto_score" | "auto_margin" => {
+            "int"
+        }
         _ => "text",
     }
 }
@@ -307,6 +305,23 @@ struct ParsedUrl {
     host: String,
     port: u16,
     path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Origin {
+    https: bool,
+    host: String,
+    port: u16,
+}
+
+impl ParsedUrl {
+    fn origin(&self) -> Origin {
+        Origin {
+            https: self.https,
+            host: self.host.to_ascii_lowercase(),
+            port: self.port,
+        }
+    }
 }
 
 fn parse_url(url: &str) -> R<ParsedUrl> {
@@ -405,6 +420,7 @@ fn percent_encode(value: &str) -> String {
 }
 
 /// One HTTP response: the status, the headers and the body.
+#[derive(Debug)]
 struct HttpResponse {
     status: u16,
     headers: Vec<(String, String)>,
@@ -426,34 +442,56 @@ fn http_get(
     url: &str,
     headers: &[(String, String)],
     timeout: Duration,
-    max_bytes: usize,
+    allowed_private_origins: &[Origin],
 ) -> R<HttpResponse> {
     let parsed = parse_url(url)?;
     let host = parsed.host.trim_start_matches('[').trim_end_matches(']');
-    let addr = format!("{host}:{}", parsed.port);
-    let mut socket_addrs = addr
+    let addr = if host.contains(':') {
+        format!("[{host}]:{}", parsed.port)
+    } else {
+        format!("{host}:{}", parsed.port)
+    };
+    let socket_addrs = addr
         .to_socket_addrs()
         .map_err(|e| format!("Resolve {host}: {}", e))?;
-    let socket = socket_addrs
-        .next()
-        .ok_or_else(|| format!("No address resolved for {host}"))?;
-    let stream = TcpStream::connect_timeout(&socket, timeout)
-        .map_err(|e| format!("Connect {host}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let socket_addrs = socket_addrs.collect::<Vec<_>>();
+    if socket_addrs.is_empty() {
+        return Err(format!("No address resolved for {host}"));
+    }
+    let private_origin_allowed = allowed_private_origins.contains(&parsed.origin());
+    if !private_origin_allowed
+        && socket_addrs
+            .iter()
+            .any(|address| !is_public_ip(address.ip()))
+    {
+        return Err(
+            "Refusing an artwork or metadata request to a private or non-public network address"
+                .into(),
+        );
+    }
+    let socket = socket_addrs[0];
+    let stream = if timeout.is_zero() {
+        TcpStream::connect(socket)
+    } else {
+        TcpStream::connect_timeout(&socket, timeout)
+    }
+    .map_err(|e| format!("Connect {host}: {e}"))?;
+    if !timeout.is_zero() {
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
     let mut conn = if parsed.https {
         Conn::Tls(disc_os_ffi::tls_http::TlsStream::from_tcp(host, stream)?)
     } else {
         Conn::Plain(stream)
     };
 
-    let host_header = if (parsed.https && parsed.port == 443)
-        || (!parsed.https && parsed.port == 80)
-    {
-        parsed.host.clone()
-    } else {
-        format!("{}:{}", parsed.host, parsed.port)
-    };
+    let host_header =
+        if (parsed.https && parsed.port == 443) || (!parsed.https && parsed.port == 80) {
+            parsed.host.clone()
+        } else {
+            format!("{}:{}", parsed.host, parsed.port)
+        };
     let mut request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: DiscLibrary\r\nAccept: */*\r\nConnection: close\r\n",
         parsed.path, host_header
@@ -472,9 +510,6 @@ fn http_get(
     let header_end = loop {
         if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos;
-        }
-        if raw.len() > 64 * 1024 {
-            return Err(format!("The reply from {host} carried an oversized header"));
         }
         let read = conn
             .read(&mut chunk)
@@ -500,42 +535,58 @@ fn http_get(
         }
     }
 
-    let chunked = headers
-        .iter()
-        .any(|(name, value)| name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked"));
-    let length = headers
-        .iter()
-        .find(|(name, _)| name == "content-length")
-        .and_then(|(_, value)| value.parse::<usize>().ok());
+    let chunked = headers.iter().any(|(name, value)| {
+        name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked")
+    });
+    let mut length = None;
+    for (_, value) in headers.iter().filter(|(name, _)| name == "content-length") {
+        let parsed_length = value
+            .parse::<usize>()
+            .map_err(|_| format!("The reply from {host} carried an invalid content length"))?;
+        if length.is_some_and(|previous| previous != parsed_length) {
+            return Err(format!(
+                "The reply from {host} carried conflicting content lengths"
+            ));
+        }
+        length = Some(parsed_length);
+    }
+    if chunked {
+        length = None;
+    }
 
     let mut body = raw[header_end + 4..].to_vec();
     let mut buffer = [0u8; 16 * 1024];
-    while body.len() < max_bytes {
-        if let Some(target) = length {
-            if body.len() >= target {
-                body.truncate(target);
-                break;
-            }
+    if let Some(target) = length {
+        body.truncate(target.min(body.len()));
+    }
+    while length.map_or(true, |target| body.len() < target) {
+        if length.is_some_and(|target| body.len() >= target) {
+            break;
         }
         match conn.read(&mut buffer) {
             Ok(0) => break,
-            Ok(read) => {
-                let take = read.min(max_bytes - body.len());
-                body.extend_from_slice(&buffer[..take]);
-            }
+            Ok(read) => body.extend_from_slice(&buffer[..read]),
             Err(e)
                 if matches!(
                     e.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                break;
+                return Err(format!(
+                    "The reply from {host} timed out before the response was complete"
+                ));
             }
             Err(e) => return Err(format!("Read the reply from {host}: {e}")),
         }
     }
     if let Some(target) = length {
-        body.truncate(target.min(body.len()));
+        if body.len() < target {
+            return Err(format!(
+                "The reply from {host} ended after {} of {target} declared bytes",
+                body.len()
+            ));
+        }
+        body.truncate(target);
     }
     if chunked {
         body = decode_chunked(&body)?;
@@ -545,6 +596,53 @@ fn http_get(
         headers,
         body,
     })
+}
+
+/// Return whether an address is globally routable rather than local,
+/// reserved, shared, or intended for documentation and protocol assignment.
+fn is_public_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let [a, b, c, _] = address.octets();
+            !address.is_private()
+                && !address.is_loopback()
+                && !address.is_link_local()
+                && !address.is_unspecified()
+                && !(a == 0
+                    || (a == 100 && (64..=127).contains(&b))
+                    || (a == 192 && b == 0 && c == 0)
+                    || (a == 192 && b == 0 && c == 2)
+                    || (a == 198 && (b == 18 || b == 19))
+                    || (a == 198 && b == 51 && c == 100)
+                    || (a == 203 && b == 0 && c == 113)
+                    || a >= 224)
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(mapped));
+            }
+            let segments = address.segments();
+            let global_unicast = segments[0] & 0xe000 == 0x2000;
+            let unique_local = segments[0] & 0xfe00 == 0xfc00;
+            let link_local = segments[0] & 0xffc0 == 0xfe80;
+            let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            let special_assignment = segments[0] == 0x2001 && segments[1] <= 0x01ff;
+            let six_to_four = segments[0] == 0x2002;
+            let nat64 = segments[0] == 0x0064 && segments[1] == 0xff9b;
+            let documentation_3fff = segments[0] == 0x3fff && segments[1] & 0xfff0 == 0;
+            global_unicast
+                && !unique_local
+                && !link_local
+                && !address.is_unspecified()
+                && !address.is_loopback()
+                && !address.is_multicast()
+                && !documentation
+                && !special_assignment
+                && !six_to_four
+                && !nat64
+                && !documentation_3fff
+        }
+    }
 }
 
 /// Decode a chunked transfer body.
@@ -610,6 +708,31 @@ impl Service {
         }
     }
 
+    /// The private origins a user explicitly configured for this operation.
+    /// A service may use an on-device or local endpoint, but a response cannot
+    /// redirect artwork fetches to a different private origin.
+    fn allowed_private_origins(&self) -> Vec<Origin> {
+        self.origins([&self.endpoint, &self.image_base, &self.fanart_base])
+    }
+
+    /// The private image origins a user explicitly configured for artwork.
+    fn artwork_private_origins(&self) -> Vec<Origin> {
+        self.origins([&self.image_base, &self.fanart_base])
+    }
+
+    fn origins<const N: usize>(&self, configured_origins: [&String; N]) -> Vec<Origin> {
+        let mut origins = Vec::new();
+        for configured in configured_origins {
+            if let Ok(parsed) = parse_url(configured) {
+                let origin = parsed.origin();
+                if !origins.contains(&origin) {
+                    origins.push(origin);
+                }
+            }
+        }
+        origins
+    }
+
     /// Build the address of one service resource.
     fn url(&self, path: &str, query: &[(String, String)]) -> String {
         let mut url = format!("{}{}", self.endpoint.trim_end_matches('/'), path);
@@ -651,11 +774,12 @@ impl Service {
     /// error names the host and the reason, never the address.
     fn get_json(&self, path: &str, query: &[(String, String)]) -> R<Value> {
         let url = self.url(path, query);
+        let allowed_private_origins = self.allowed_private_origins();
         let response = http_get(
             &url,
             &self.headers(),
             self.timeout,
-            MAX_RESPONSE_BYTES,
+            &allowed_private_origins,
         )
         .map_err(|e| format!("The metadata service at {}: {e}", self.host()))?;
         if response.status == 401 || response.status == 403 {
@@ -775,13 +899,18 @@ fn answer_image(value: &Value, url_names: &[&str], path_names: &[&str]) -> Optio
 fn parse_candidate(value: &Value, kind: &str, service: &Service) -> Option<Candidate> {
     let id = answer_id(value)?;
     let title = answer_text(value, &["title", "name"])?;
-    let original_title = answer_text(value, &["original_title", "original_name"]).unwrap_or_default();
+    let original_title =
+        answer_text(value, &["original_title", "original_name"]).unwrap_or_default();
     let year = answer_year(value, &["release_date", "first_air_date", "air_date"]);
     let overview = answer_text(value, &["overview"]).unwrap_or_default();
     let poster = answer_image(value, &["poster_url"], &["poster_path"])
         .and_then(|path| service.image_url(&path, &service.image_base));
-    let fanart = answer_image(value, &["backdrop_url", "fanart_url"], &["backdrop_path", "fanart_path"])
-        .and_then(|path| service.image_url(&path, service.fanart_base()));
+    let fanart = answer_image(
+        value,
+        &["backdrop_url", "fanart_url"],
+        &["backdrop_path", "fanart_path"],
+    )
+    .and_then(|path| service.image_url(&path, service.fanart_base()));
     Some(Candidate {
         id,
         kind: kind.to_owned(),
@@ -803,15 +932,23 @@ fn search_path(kind: &str) -> &'static str {
     }
 }
 
-/// The detail resource of one media kind.
-fn detail_path(kind: &str, id: &str) -> R<String> {
+/// The detail resource of one media kind or selected episode.
+fn detail_path(kind: &str, id: &str, season: Option<u32>, episode: Option<u32>) -> R<String> {
     let id = id.trim();
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
         return Err("The chosen title identifier is not valid".into());
     }
+    if kind == "episode" {
+        let season = season.ok_or("The selected episode has no season number")?;
+        let episode = episode.ok_or("The selected episode has no episode number")?;
+        return Ok(format!("/3/tv/{id}/season/{season}/episode/{episode}"));
+    }
     Ok(match kind {
-        "tvshow" | "episode" => format!("/3/tv/{id}"),
+        "tvshow" => format!("/3/tv/{id}"),
         _ => format!("/3/movie/{id}"),
     })
 }
@@ -931,35 +1068,66 @@ fn normalize_title(value: &str) -> String {
             }
         })
         .collect();
+    let tokens: Vec<&str> = lowered.split_whitespace().collect();
+    let year_positions: Vec<usize> = tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(index, word)| is_year_token(word).then_some(index))
+        .collect();
+    let has_title_word = tokens
+        .iter()
+        .any(|word| !RELEASE_WORDS.contains(word) && !is_year_token(word));
+    let release_year = match year_positions.as_slice() {
+        [] => None,
+        [year] if has_title_word => Some(*year),
+        [_, .., last] => Some(*last),
+        [_] => None,
+    };
     let mut words: Vec<String> = Vec::new();
-    for word in lowered.split_whitespace() {
+    for (index, word) in tokens.into_iter().enumerate() {
         if RELEASE_WORDS.contains(&word) {
             continue;
         }
-        if word.len() == 4 && word.chars().all(|c| c.is_ascii_digit()) {
-            let year: u32 = word.parse().unwrap_or(0);
-            if (1900..=2200).contains(&year) {
-                continue;
-            }
+        if release_year == Some(index) {
+            continue;
         }
         words.push(word.to_owned());
     }
     words.join(" ")
 }
 
+fn is_year_token(word: &str) -> bool {
+    word.len() == 4
+        && word.chars().all(|character| character.is_ascii_digit())
+        && word
+            .parse::<u32>()
+            .is_ok_and(|year| (1900..=2200).contains(&year))
+}
+
 /// The year a local name carries, when it carries one.
 fn year_in_name(name: &str) -> Option<u32> {
-    for word in name.split(|c: char| !c.is_ascii_digit()) {
-        if word.len() != 4 {
-            continue;
+    let tokens: Vec<String> = name
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let years: Vec<u32> = tokens
+        .iter()
+        .filter(|word| is_year_token(word))
+        .filter_map(|word| word.parse::<u32>().ok())
+        .collect();
+    match years.as_slice() {
+        [] => None,
+        [year]
+            if tokens
+                .iter()
+                .any(|word| !RELEASE_WORDS.contains(&word.as_str()) && !is_year_token(word)) =>
+        {
+            Some(*year)
         }
-        if let Ok(year) = word.parse::<u32>() {
-            if (1900..=2200).contains(&year) {
-                return Some(year);
-            }
-        }
+        [_, .., year] => Some(*year),
+        [_] => None,
     }
-    None
 }
 
 /// How closely two titles agree.
@@ -1005,11 +1173,7 @@ fn year_score(left: Option<u32>, right: Option<u32>) -> f64 {
 }
 
 /// Score every candidate against the wanted title and year.
-fn score_candidates(
-    candidates: &mut [Candidate],
-    title: &str,
-    year: Option<u32>,
-) {
+fn score_candidates(candidates: &mut [Candidate], title: &str, year: Option<u32>) {
     for candidate in candidates.iter_mut() {
         let mut title_part = title_score(title, &candidate.title);
         if title_part < 1.0 {
@@ -1194,10 +1358,7 @@ fn answer_studio(value: &Value) -> Option<String> {
     }
     for key in ["production_companies", "networks", "production_companies"] {
         if let Some(items) = value.get(key).and_then(Value::as_array) {
-            if let Some(name) = items
-                .first()
-                .and_then(|item| answer_text(item, &["name"]))
-            {
+            if let Some(name) = items.first().and_then(|item| answer_text(item, &["name"])) {
                 return Some(name);
             }
         }
@@ -1260,9 +1421,12 @@ fn metadata_from_answer(
     let year = answer_year(value, &["release_date", "first_air_date", "air_date"]);
     let poster = answer_image(value, &["poster_url"], &["poster_path"])
         .and_then(|path| service.image_url(&path, &service.image_base));
-    let fanart =
-        answer_image(value, &["backdrop_url", "fanart_url"], &["backdrop_path", "fanart_path"])
-            .and_then(|path| service.image_url(&path, service.fanart_base()));
+    let fanart = answer_image(
+        value,
+        &["backdrop_url", "fanart_url"],
+        &["backdrop_path", "fanart_path"],
+    )
+    .and_then(|path| service.image_url(&path, service.fanart_base()));
     Ok(TitleMetadata {
         kind: kind.to_owned(),
         id,
@@ -1293,12 +1457,19 @@ fn fetch_metadata(
     kind: &str,
     id: &str,
     season: Option<u32>,
+    episode: Option<u32>,
 ) -> R<TitleMetadata> {
-    let path = detail_path(kind, id)?;
-    let answer = service.get_json(&path, &[])?;
     if kind == "episode" {
-        return episode_metadata(service, &answer, id, season);
+        let season = season.ok_or("The selected episode has no season number")?;
+        let episode = episode.ok_or("The selected episode has no episode number")?;
+        let path = detail_path(kind, id, Some(season), Some(episode))?;
+        let answer = service.get_json(&path, &[])?;
+        let show_path = detail_path("tvshow", id, None, None)?;
+        let show = service.get_json(&show_path, &[])?;
+        return episode_metadata(service, &answer, &show, id, season, episode);
     }
+    let path = detail_path(kind, id, season, episode)?;
+    let answer = service.get_json(&path, &[])?;
     let mut metadata = metadata_from_answer(&answer, kind, id.to_owned(), service)?;
     if kind == "tvshow" {
         if let Some(season) = season {
@@ -1312,17 +1483,13 @@ fn fetch_metadata(
 fn episode_metadata(
     service: &Service,
     answer: &Value,
+    show_answer: &Value,
     id: &str,
-    season: Option<u32>,
+    season: u32,
+    episode: u32,
 ) -> R<TitleMetadata> {
-    let show = answer_text(answer, &["name", "title"]).unwrap_or_default();
-    let season_number = season
-        .or_else(|| answer.get("season_number").and_then(Value::as_u64).map(|n| n as u32))
-        .unwrap_or(0);
-    let episode = answer
-        .get("episode_number")
-        .and_then(Value::as_u64)
-        .map(|n| n as u32);
+    let show = answer_text(show_answer, &["name", "title"])
+        .ok_or("The metadata service returned a show without a name")?;
     let title = answer_text(answer, &["name", "title"])
         .ok_or("The metadata service returned an episode without a name")?;
     let poster = answer_image(answer, &["still_url"], &["still_path"])
@@ -1343,8 +1510,8 @@ fn episode_metadata(
         premiered: answer_text(answer, &["air_date"]),
         mpaa: None,
         showtitle: Some(show),
-        season: Some(season_number),
-        episode,
+        season: Some(season),
+        episode: Some(episode),
         poster,
         fanart: None,
     })
@@ -1395,7 +1562,11 @@ fn destination_for(source: &Path, output: Option<&Path>, stem: &str) -> R<Destin
             }
         }
     };
-    let artwork_prefix = if folder { String::new() } else { format!("{stem}-") };
+    let artwork_prefix = if folder {
+        String::new()
+    } else {
+        format!("{stem}-")
+    };
     Ok(Destination {
         directory,
         stem,
@@ -1427,8 +1598,9 @@ fn write_artwork(
     policy: &str,
     overwrite: bool,
     dry_run: bool,
-) -> R<Option<String>> {
-    let response = http_get(url, &[], service.timeout, MAX_ARTWORK_BYTES)
+) -> R<Option<(String, bool)>> {
+    let allowed_private_origins = service.artwork_private_origins();
+    let response = http_get(url, &[], service.timeout, &allowed_private_origins)
         .map_err(|e| format!("The artwork at {}: {e}", service.host()))?;
     if !(200..300).contains(&response.status) {
         return Err(format!(
@@ -1438,21 +1610,22 @@ fn write_artwork(
         ));
     }
     if response.body.is_empty() {
-        return Err(format!("The artwork at {} carried no image", service.host()));
+        return Err(format!(
+            "The artwork at {} carried no image",
+            service.host()
+        ));
     }
     let extension = image_extension(&response);
     let name = format!("{}{role}.{extension}", destination.artwork_prefix);
     let path = destination.directory.join(&name);
-    if dry_run {
-        return Ok(Some(name));
-    }
-    fs::create_dir_all(&destination.directory)
-        .map_err(|e| format!("Create {}: {e}", destination.directory.display()))?;
-    let (target, resolution) =
-        crate::library_export::resolve_destination(&path, policy, claimed)?;
+    let (target, resolution) = crate::library_export::resolve_destination(&path, policy, claimed)?;
+    let target_name = target
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or(name);
     if resolution == "skip" {
         // The artwork that is already there is left alone and keeps its name.
-        return Ok(Some(name));
+        return Ok(Some((target_name, true)));
     }
     if resolution == "overwrite" && !overwrite {
         return Err(format!(
@@ -1460,12 +1633,13 @@ fn write_artwork(
             target.display()
         ));
     }
+    if dry_run {
+        return Ok(Some((target_name, false)));
+    }
+    fs::create_dir_all(&destination.directory)
+        .map_err(|e| format!("Create {}: {e}", destination.directory.display()))?;
     crate::library_export::write_file(&target, &response.body, overwrite)?;
-    let written = target
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or(name);
-    Ok(Some(written))
+    Ok(Some((target_name, false)))
 }
 
 /// The file extension an artwork body takes.
@@ -1527,9 +1701,13 @@ fn write_metadata(
                 overwrite,
                 dry_run,
             ) {
-                Ok(Some(name)) => {
+                Ok(Some((name, was_skipped))) => {
                     art_names.insert("poster".to_string(), name.clone());
-                    written.push(name);
+                    if was_skipped {
+                        skipped.push(name);
+                    } else {
+                        written.push(name);
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => return Err(e),
@@ -1546,9 +1724,13 @@ fn write_metadata(
                 overwrite,
                 dry_run,
             ) {
-                Ok(Some(name)) => {
+                Ok(Some((name, was_skipped))) => {
                     art_names.insert("fanart".to_string(), name.clone());
-                    written.push(name);
+                    if was_skipped {
+                        skipped.push(name);
+                    } else {
+                        written.push(name);
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => return Err(e),
@@ -1560,22 +1742,22 @@ fn write_metadata(
     let xml = crate::library_export::write_xml(&document, xml_indent, true);
     let name = format!("{}.nfo", destination.stem);
     let path = destination.directory.join(&name);
-    if dry_run {
-        skipped.push(path.display().to_string());
+    let (target_path, resolution) =
+        crate::library_export::resolve_destination(&path, policy, &mut claimed)?;
+    if resolution == "skip" {
+        skipped.push(target_path.display().to_string());
     } else {
-        fs::create_dir_all(&destination.directory)
-            .map_err(|e| format!("Create {}: {e}", destination.directory.display()))?;
-        let (target_path, resolution) =
-            crate::library_export::resolve_destination(&path, policy, &mut claimed)?;
-        if resolution == "skip" {
-            skipped.push(target_path.display().to_string());
+        if resolution == "overwrite" && !overwrite {
+            return Err(format!(
+                "{} already exists; allow the overwrite to replace it",
+                target_path.display()
+            ));
+        }
+        if dry_run {
+            written.push(target_path.display().to_string());
         } else {
-            if resolution == "overwrite" && !overwrite {
-                return Err(format!(
-                    "{} already exists; allow the overwrite to replace it",
-                    target_path.display()
-                ));
-            }
+            fs::create_dir_all(&destination.directory)
+                .map_err(|e| format!("Create {}: {e}", destination.directory.display()))?;
             crate::library_export::write_file(&target_path, xml.as_bytes(), overwrite)?;
             written.push(target_path.display().to_string());
         }
@@ -1627,9 +1809,7 @@ fn rename_target(wanted: &Path, policy: &str, overwrite: bool) -> R<(PathBuf, &'
                 if !candidate.exists() {
                     return Ok((candidate, "rename"));
                 }
-                counter = counter
-                    .checked_add(1)
-                    .ok_or("Exhausted the name counter")?;
+                counter = counter.checked_add(1).ok_or("Exhausted the name counter")?;
             }
         }
     }
@@ -1715,7 +1895,7 @@ fn rename_media(
 
 /// Read the service settings out of a request.
 fn service_from(fields: &Map<String, Value>) -> Service {
-    let timeout_ms = int_field(fields, "timeout_ms").unwrap_or(15_000).clamp(500, 120_000);
+    let timeout_ms = int_field(fields, "timeout_ms").unwrap_or(15_000);
     Service {
         endpoint: text_field(fields, "endpoint").unwrap_or_default(),
         credential: text_field(fields, "credential").unwrap_or_default(),
@@ -1917,7 +2097,7 @@ fn fetch(fields: &Map<String, Value>) -> R<Value> {
     }
     let id = text_field(fields, "id").ok_or("The request names no title to fetch")?;
     let season = int_field(fields, "season");
-    let metadata = fetch_metadata(&service, &kind, &id, season)?;
+    let metadata = fetch_metadata(&service, &kind, &id, season, int_field(fields, "episode"))?;
     Ok(json!({
         "action": "fetch",
         "metadata": metadata.to_json(),
@@ -1936,7 +2116,8 @@ fn metadata_for(fields: &Map<String, Value>) -> R<TitleMetadata> {
         require_enabled(fields)?;
         require_endpoint(&service)?;
         let season = int_field(fields, "season");
-        return fetch_metadata(&service, &kind, &id, season);
+        let episode = int_field(fields, "episode");
+        return fetch_metadata(&service, &kind, &id, season, episode);
     }
     let title = text_field(fields, "title")
         .or_else(|| text_field(fields, "query"))
@@ -1975,13 +2156,8 @@ fn matched_metadata(
     require_enabled(fields)?;
     require_endpoint(service)?;
     let limit = int_field(fields, "limit").unwrap_or(DEFAULT_LIMIT as u32) as usize;
-    let mut candidates = search_candidates(
-        service,
-        &wanted.kind,
-        &wanted.title,
-        wanted.year,
-        limit,
-    )?;
+    let mut candidates =
+        search_candidates(service, &wanted.kind, &wanted.title, wanted.year, limit)?;
     score_candidates(&mut candidates, &wanted.title, wanted.year);
     candidates.sort_by(|left, right| {
         right
@@ -1990,17 +2166,17 @@ fn matched_metadata(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     match choose_candidate(&candidates, auto_score(fields), auto_margin(fields)) {
-        Some(candidate) => fetch_metadata(service, &wanted.kind, &candidate.id, wanted.season),
+        Some(candidate) => fetch_metadata(
+            service,
+            &wanted.kind,
+            &candidate.id,
+            wanted.season,
+            wanted.episode,
+        ),
         None => {
             let choices = candidates
                 .iter()
-                .map(|candidate| {
-                    format!(
-                        "{} ({:.0}%)",
-                        candidate.title,
-                        candidate.score * 100.0
-                    )
-                })
+                .map(|candidate| format!("{} ({:.0}%)", candidate.title, candidate.score * 100.0))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(format!(
@@ -2093,6 +2269,8 @@ fn rename(fields: &Map<String, Value>) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
 
     /// A title with only the fields the tests need.
     fn title_metadata(title: &str, year: Option<u32>) -> TitleMetadata {
@@ -2134,6 +2312,50 @@ mod tests {
         }
     }
 
+    fn local_response(response: Vec<u8>) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the test listener");
+        let port = listener
+            .local_addr()
+            .expect("read the test listener address")
+            .port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the test request");
+            stream
+                .write_all(&response)
+                .expect("write the test response");
+        });
+        (format!("http://127.0.0.1:{port}/reply"), handle)
+    }
+
+    fn local_response_held_open(response: Vec<u8>, hold: Duration) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind the test listener");
+        let port = listener
+            .local_addr()
+            .expect("read the test listener address")
+            .port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the test request");
+            stream
+                .write_all(&response)
+                .expect("write the test response");
+            std::thread::sleep(hold);
+        });
+        (format!("http://127.0.0.1:{port}/reply"), handle)
+    }
+
+    fn test_service(endpoint: String) -> Service {
+        Service {
+            endpoint: endpoint.clone(),
+            credential: String::new(),
+            credential_parameter: "api_key".to_owned(),
+            credential_mode: "query".to_owned(),
+            image_base: endpoint,
+            fanart_base: String::new(),
+            language: String::new(),
+            timeout: Duration::from_secs(2),
+        }
+    }
+
     #[test]
     fn the_file_name_drops_the_characters_that_cannot_sit_in_one() {
         let metadata = title_metadata("Salt & Stone <Voyage>", Some(1972));
@@ -2149,6 +2371,141 @@ mod tests {
             normalize_title("The Long Voyage 1972 1080p BluRay x264"),
             "the long voyage"
         );
+    }
+
+    #[test]
+    fn a_numeric_title_is_not_discarded_as_a_release_year() {
+        assert_eq!(normalize_title("1917"), "1917");
+        assert_eq!(year_in_name("1917"), None);
+        assert_eq!(title_score("1917", "1917"), 1.0);
+        let fields = json!({"source": "1917.mkv"}).as_object().unwrap().clone();
+        assert_eq!(wanted_title(&fields).unwrap(), ("1917".to_owned(), None));
+        assert_eq!(normalize_title("1917 (2019) 1080p"), "1917");
+        assert_eq!(year_in_name("1917 (2019) 1080p"), Some(2019));
+    }
+
+    #[test]
+    fn private_artwork_destinations_are_refused_before_connecting() {
+        for address in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
+            let address = address.parse::<IpAddr>().expect("parse the address");
+            assert!(!is_public_ip(address), "{address} is not globally routable");
+        }
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+
+        let service = test_service("https://metadata.example/service".to_owned());
+        let url = service
+            .image_url("http://127.0.0.1:9/private.png", &service.image_base)
+            .unwrap();
+        let error = http_get(
+            &url,
+            &[],
+            Duration::from_secs(1),
+            &service.allowed_private_origins(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("private or non-public"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_short_content_length_response_is_not_returned_as_a_complete_body() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 40\r\nConnection: close\r\n\r\nshort".to_vec();
+        let (url, server) = local_response(response);
+        let origin = parse_url(&url).unwrap().origin();
+        let error = http_get(&url, &[], Duration::from_secs(2), &[origin]).unwrap_err();
+        server.join().expect("finish the test service");
+        assert!(
+            error.contains("ended after") || error.contains("Read the reply"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_content_length_response_is_not_returned_as_complete() {
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 40\r\n\r\nshort"
+                .to_vec();
+        let (url, server) = local_response_held_open(response, Duration::from_millis(120));
+        let origin = parse_url(&url).unwrap().origin();
+        let error = http_get(&url, &[], Duration::from_millis(30), &[origin]).unwrap_err();
+        server.join().expect("finish the test service");
+        assert!(error.contains("timed out"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn an_incomplete_artwork_response_never_creates_a_file() {
+        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial".to_vec();
+        let (url, server) = local_response(response);
+        let directory = std::env::temp_dir().join(format!(
+            "online-metadata-incomplete-artwork-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let service = test_service(url.clone());
+        let destination = Destination {
+            directory: directory.clone(),
+            stem: "episode".to_owned(),
+            artwork_prefix: String::new(),
+        };
+        let mut claimed = crate::library_export::Claims::new();
+        let error = write_artwork(
+            &service,
+            &url,
+            &destination,
+            "poster",
+            &mut claimed,
+            "rename",
+            false,
+            false,
+        )
+        .unwrap_err();
+        server.join().expect("finish the test service");
+        assert!(
+            error.contains("ended after") || error.contains("Read the reply"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !directory.exists(),
+            "a partial artwork destination was created"
+        );
+    }
+
+    #[test]
+    fn episode_detail_paths_and_metadata_keep_the_episode_selection() {
+        assert_eq!(
+            detail_path("episode", "201", Some(3), Some(7)).unwrap(),
+            "/3/tv/201/season/3/episode/7"
+        );
+        assert!(detail_path("episode", "201", Some(3), None).is_err());
+        let service = test_service("https://metadata.example".to_owned());
+        let episode = json!({
+            "name": "The Missing Signal",
+            "air_date": "2021-11-09",
+            "season_number": 2,
+            "episode_number": 4,
+            "still_path": "/episode.png"
+        });
+        let show = json!({"name": "Harbour Lights"});
+        let metadata = episode_metadata(&service, &episode, &show, "201", 3, 7).unwrap();
+        assert_eq!(metadata.title, "The Missing Signal");
+        assert_eq!(metadata.showtitle.as_deref(), Some("Harbour Lights"));
+        assert_eq!(metadata.season, Some(3));
+        assert_eq!(metadata.episode, Some(7));
     }
 
     #[test]
@@ -2217,9 +2574,7 @@ mod tests {
     fn an_action_refuses_a_field_it_does_not_read() {
         let answer = operation(&json!({"action": "search", "artwork": true}));
         assert!(answer.is_err());
-        assert!(answer
-            .unwrap_err()
-            .contains("does not read the field"));
+        assert!(answer.unwrap_err().contains("does not read the field"));
     }
 
     #[test]

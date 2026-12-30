@@ -38,6 +38,12 @@ enum Answer {
     Malformed,
     /// The service answers with an error status.
     Broken,
+    /// A title answer names a private artwork address.
+    PrivateArtwork,
+    /// An artwork response ends before its declared body is complete.
+    IncompleteArtwork,
+    /// A search answer contains the numeric film title.
+    NumericTitle,
 }
 
 /// The behaviour of the local test server.
@@ -74,7 +80,10 @@ impl TestService {
     /// Start the service, optionally answering with an ambiguous search.
     fn start_with(ambiguous: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind the local test service");
-        let port = listener.local_addr().expect("the local test service address").port();
+        let port = listener
+            .local_addr()
+            .expect("the local test service address")
+            .port();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let behaviour = Arc::new(Mutex::new(Behaviour {
             answer: Answer::Normal,
@@ -129,7 +138,11 @@ impl Drop for TestService {
 }
 
 /// Answer one request on the local test service.
-fn serve_one(mut stream: TcpStream, requests: &Arc<Mutex<Vec<String>>>, behaviour: &Arc<Mutex<Behaviour>>) {
+fn serve_one(
+    mut stream: TcpStream,
+    requests: &Arc<Mutex<Vec<String>>>,
+    behaviour: &Arc<Mutex<Behaviour>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -165,7 +178,13 @@ fn serve_one(mut stream: TcpStream, requests: &Arc<Mutex<Vec<String>>>, behaviou
             if path.starts_with("/art/") {
                 (200u16, "image/png", png_fixture(4, 4))
             } else if path == "/3/search/movie" || path == "/3/search/tv" {
-                (200u16, "application/json", search_answer(behaviour.ambiguous).into_bytes())
+                (
+                    200u16,
+                    "application/json",
+                    search_answer(behaviour.ambiguous).into_bytes(),
+                )
+            } else if path.starts_with("/3/tv/") && path.contains("/season/") {
+                (200u16, "application/json", episode_answer().into_bytes())
             } else if path.starts_with("/3/movie/") {
                 (200u16, "application/json", movie_answer().into_bytes())
             } else if path.starts_with("/3/tv/") {
@@ -174,11 +193,48 @@ fn serve_one(mut stream: TcpStream, requests: &Arc<Mutex<Vec<String>>>, behaviou
                 (404u16, "text/plain", b"no such resource".to_vec())
             }
         }
+        Answer::PrivateArtwork => {
+            let mut answer: Value = serde_json::from_str(&movie_answer()).unwrap();
+            answer["poster_url"] = json!("http://127.0.0.2:80/private-poster.png");
+            answer.as_object_mut().unwrap().remove("poster_path");
+            (200u16, "application/json", answer.to_string().into_bytes())
+        }
+        Answer::IncompleteArtwork => {
+            if path.starts_with("/art/") {
+                (200u16, "image/png", b"partial-image".to_vec())
+            } else if path.starts_with("/3/movie/") {
+                (200u16, "application/json", movie_answer().into_bytes())
+            } else {
+                (
+                    200u16,
+                    "application/json",
+                    search_answer(behaviour.ambiguous).into_bytes(),
+                )
+            }
+        }
+        Answer::NumericTitle => (
+            200u16,
+            "application/json",
+            json!({
+                "results": [{
+                    "id": 917,
+                    "title": "1917",
+                    "original_title": "1917",
+                    "release_date": "2019-12-25"
+                }]
+            })
+            .to_string()
+            .into_bytes(),
+        ),
     };
     let _ = credential_seen;
     let header = format!(
         "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        if behaviour.answer == Answer::IncompleteArtwork && path.starts_with("/art/") {
+            body.len() + 25
+        } else {
+            body.len()
+        }
     );
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(&body);
@@ -252,6 +308,21 @@ fn show_answer() -> String {
         "genres": [{"id": 3, "name": "Drama"}],
         "networks": [{"name": "Coastal Television"}],
         "vote_average": 7.9
+    })
+    .to_string()
+}
+
+/// The detail answer of one selected episode.
+fn episode_answer() -> String {
+    json!({
+        "id": 404,
+        "name": "The Missing Signal",
+        "air_date": "2021-11-09",
+        "season_number": 3,
+        "episode_number": 7,
+        "overview": "A signal returns after years of silence.",
+        "still_path": "/episode.png",
+        "vote_average": 8.4
     })
     .to_string()
 }
@@ -373,9 +444,36 @@ impl ScratchDir {
     fn media_folder(&self, name: &str) -> PathBuf {
         let folder = self.root.join(name);
         fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("disc.mkv"), b"not a real container").unwrap();
+        fs::write(folder.join("playable-media.wav"), playable_wav_fixture()).unwrap();
         folder
     }
+}
+
+/// A one-second mono PCM wave file that can be played without an external
+/// generator or codec process.
+fn playable_wav_fixture() -> Vec<u8> {
+    let sample_rate = 8_000u32;
+    let channels = 1u16;
+    let bits_per_sample = 16u16;
+    let sample_bytes =
+        sample_rate as usize * usize::from(channels) * usize::from(bits_per_sample / 8);
+    let mut wave = Vec::with_capacity(44 + sample_bytes);
+    wave.extend_from_slice(b"RIFF");
+    wave.extend_from_slice(&(36u32 + sample_bytes as u32).to_le_bytes());
+    wave.extend_from_slice(b"WAVEfmt ");
+    wave.extend_from_slice(&16u32.to_le_bytes());
+    wave.extend_from_slice(&1u16.to_le_bytes());
+    wave.extend_from_slice(&channels.to_le_bytes());
+    wave.extend_from_slice(&sample_rate.to_le_bytes());
+    wave.extend_from_slice(
+        &(sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8)).to_le_bytes(),
+    );
+    wave.extend_from_slice(&(channels * (bits_per_sample / 8)).to_le_bytes());
+    wave.extend_from_slice(&bits_per_sample.to_le_bytes());
+    wave.extend_from_slice(b"data");
+    wave.extend_from_slice(&(sample_bytes as u32).to_le_bytes());
+    wave.resize(44 + sample_bytes, 0);
+    wave
 }
 
 impl Drop for ScratchDir {
@@ -617,7 +715,10 @@ fn the_match_action_chooses_only_when_the_choice_is_unambiguous() {
     });
     let answer = cli_ok(scratch.data(), &request);
     assert_eq!(answer["automatic"], json!(false));
-    assert!(answer["selected"].is_null(), "a choice was made for the user");
+    assert!(
+        answer["selected"].is_null(),
+        "a choice was made for the user"
+    );
     assert_eq!(answer["count"], json!(2));
     assert!(
         answer["reason"]
@@ -626,6 +727,23 @@ fn the_match_action_chooses_only_when_the_choice_is_unambiguous() {
             .contains("needs a choice"),
         "unexpected reason: {answer}"
     );
+}
+
+#[test]
+fn a_numeric_title_matches_a_playable_media_folder() {
+    let service = TestService::start();
+    service.set(Behaviour {
+        answer: Answer::NumericTitle,
+        ambiguous: false,
+    });
+    let scratch = ScratchDir::new("numeric-title");
+    let folder = scratch.media_folder("1917");
+    let mut request = make_request(&service, "match");
+    request["source"] = json!(folder.to_string_lossy());
+    let answer = cli_ok(scratch.data(), &request);
+    assert_eq!(answer["title"], json!("1917"));
+    assert_eq!(answer["selected"]["id"], json!("917"));
+    assert_eq!(answer["selected"]["title"], json!("1917"));
 }
 
 #[test]
@@ -638,7 +756,10 @@ fn the_fetch_action_returns_the_chosen_description() {
     let metadata = &answer["metadata"];
     assert_eq!(metadata["title"], json!("Salt & Stone <Voyage>"));
     assert_eq!(metadata["year"], json!(1972));
-    assert_eq!(metadata["plot"], json!("A ship crosses the ocean & survives."));
+    assert_eq!(
+        metadata["plot"],
+        json!("A ship crosses the ocean & survives.")
+    );
     assert_eq!(metadata["genre"], json!(["Drama", "Adventure"]));
     assert_eq!(metadata["studio"], json!("Harbour Films"));
     assert_eq!(metadata["director"], json!(["Bo Lane"]));
@@ -667,7 +788,10 @@ fn the_write_action_takes_the_title_the_service_offers_when_the_match_is_unambig
     let answer = cli_ok(scratch.data(), &request);
     assert_eq!(answer["metadata"]["title"], json!("Salt & Stone <Voyage>"));
     let nfo = folder.join("The Long Voyage (1972).nfo");
-    assert!(nfo.is_file(), "the sidecar metadata was not written: {nfo:?}");
+    assert!(
+        nfo.is_file(),
+        "the sidecar metadata was not written: {nfo:?}"
+    );
     let text = fs::read_to_string(&nfo).unwrap();
     assert!(
         text.contains("Salt &amp; Stone &lt;Voyage&gt;"),
@@ -677,7 +801,10 @@ fn the_write_action_takes_the_title_the_service_offers_when_the_match_is_unambig
         .requests()
         .iter()
         .any(|line| line.contains("/3/search/movie")));
-    assert!(service.requests().iter().any(|line| line.contains("/3/movie/101")));
+    assert!(service
+        .requests()
+        .iter()
+        .any(|line| line.contains("/3/movie/101")));
 }
 
 #[test]
@@ -747,6 +874,68 @@ fn the_fetch_action_reads_a_television_description() {
 }
 
 #[test]
+fn episode_fetch_write_and_rename_keep_episode_and_show_metadata_distinct() {
+    let service = TestService::start();
+    let scratch = ScratchDir::new("episode");
+    let mut request = make_request(&service, "fetch");
+    request["kind"] = json!("episode");
+    request["id"] = json!("201");
+    request["season"] = json!(3);
+    request["episode"] = json!(7);
+
+    let answer = cli_ok(scratch.data(), &request);
+    assert_eq!(answer["metadata"]["title"], json!("The Missing Signal"));
+    assert_eq!(answer["metadata"]["showtitle"], json!("Harbour Lights"));
+    assert_eq!(answer["metadata"]["season"], json!(3));
+    assert_eq!(answer["metadata"]["episode"], json!(7));
+    let requests = service.requests();
+    assert!(requests
+        .iter()
+        .any(|line| line.contains("/3/tv/201/season/3/episode/7")));
+    assert!(requests.iter().any(|line| line.contains("/3/tv/201")));
+
+    let folder = scratch.media_folder("Harbour Lights S03E07");
+    request["action"] = json!("write");
+    request["source"] = json!(folder.to_string_lossy());
+    request["artwork"] = json!(false);
+    let written = cli_ok(scratch.data(), &request);
+    assert_eq!(written["metadata"]["title"], json!("The Missing Signal"));
+    assert_eq!(written["metadata"]["showtitle"], json!("Harbour Lights"));
+    let sidecars: Vec<PathBuf> = fs::read_dir(&folder)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "nfo"))
+        .collect();
+    assert_eq!(
+        sidecars.len(),
+        1,
+        "unexpected episode sidecars: {sidecars:?}"
+    );
+    let sidecar = fs::read_to_string(&sidecars[0]).unwrap();
+    assert!(
+        sidecar.contains("The Missing Signal"),
+        "missing episode title: {sidecar}"
+    );
+    assert!(
+        sidecar.contains("Harbour Lights"),
+        "missing show title: {sidecar}"
+    );
+
+    request["action"] = json!("rename");
+    request.as_object_mut().unwrap().remove("artwork");
+    let renamed = cli_ok(scratch.data(), &request);
+    assert_eq!(renamed["result"]["renamed"], json!(true));
+    let target = PathBuf::from(renamed["result"]["target"].as_str().unwrap());
+    assert!(target
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .contains("The Missing Signal"));
+    assert!(target.join("playable-media.wav").is_file());
+}
+
+#[test]
 fn the_write_action_saves_the_metadata_and_the_artwork_beside_the_media() {
     let service = TestService::start();
     let scratch = ScratchDir::new("write");
@@ -761,17 +950,29 @@ fn the_write_action_saves_the_metadata_and_the_artwork_beside_the_media() {
     assert_eq!(answer["file_stem"], json!("Salt & Stone Voyage (1972)"));
 
     let nfo = folder.join("The Long Voyage (1972).nfo");
-    assert!(nfo.is_file(), "the sidecar metadata was not written: {nfo:?}");
+    assert!(
+        nfo.is_file(),
+        "the sidecar metadata was not written: {nfo:?}"
+    );
     let text = fs::read_to_string(&nfo).unwrap();
-    assert!(text.starts_with("<?xml"), "the sidecar metadata is not a document: {text}");
-    assert!(text.contains("<movie>"), "unexpected sidecar metadata: {text}");
+    assert!(
+        text.starts_with("<?xml"),
+        "the sidecar metadata is not a document: {text}"
+    );
+    assert!(
+        text.contains("<movie>"),
+        "unexpected sidecar metadata: {text}"
+    );
     // The title carries an ampersand and angle brackets, so the document must
     // escape them.
     assert!(
         text.contains("Salt &amp; Stone &lt;Voyage&gt;"),
         "the sidecar metadata was not escaped: {text}"
     );
-    assert!(text.contains("<year>1972</year>"), "unexpected sidecar metadata: {text}");
+    assert!(
+        text.contains("<year>1972</year>"),
+        "unexpected sidecar metadata: {text}"
+    );
     assert!(
         text.contains("A ship crosses the ocean &amp; survives."),
         "the plot was not escaped: {text}"
@@ -794,7 +995,10 @@ fn the_write_action_saves_the_metadata_and_the_artwork_beside_the_media() {
     let poster = folder.join("poster.png");
     let fanart = folder.join("fanart.png");
     assert!(poster.is_file(), "the poster was not saved: {poster:?}");
-    assert!(fanart.is_file(), "the fan artwork was not saved: {fanart:?}");
+    assert!(
+        fanart.is_file(),
+        "the fan artwork was not saved: {fanart:?}"
+    );
     assert_eq!(fs::read(&poster).unwrap(), png_fixture(4, 4));
     assert!(service
         .requests()
@@ -849,14 +1053,98 @@ fn the_write_action_previews_without_writing_anything() {
     let service = TestService::start();
     let scratch = ScratchDir::new("write-dry-run");
     let folder = scratch.media_folder("The Long Voyage (1972)");
+    fs::write(
+        folder.join("The Long Voyage (1972).nfo"),
+        "existing sidecar",
+    )
+    .unwrap();
+    fs::write(folder.join("poster.png"), "existing poster").unwrap();
+    fs::write(folder.join("fanart.png"), "existing fanart").unwrap();
     let mut request = make_request(&service, "write");
     request["id"] = json!("101");
     request["source"] = json!(folder.to_string_lossy());
     request["dry_run"] = json!(true);
+    request["collision"] = json!("rename");
     let answer = cli_ok(scratch.data(), &request);
     assert_eq!(answer["result"]["dry_run"], json!(true));
-    assert!(!folder.join("The Long Voyage (1972).nfo").exists());
+    let written: Vec<String> = answer["result"]["written"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        written.iter().any(|name| name.ends_with("poster (1).png")),
+        "poster preview omitted its collision name: {written:?}"
+    );
+    assert!(
+        written.iter().any(|name| name.ends_with("fanart (1).png")),
+        "fanart preview omitted its collision name: {written:?}"
+    );
+    assert!(
+        written
+            .iter()
+            .any(|name| name.ends_with("The Long Voyage (1972) (1).nfo")),
+        "NFO preview omitted its collision name: {written:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("The Long Voyage (1972).nfo")).unwrap(),
+        "existing sidecar"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("poster.png")).unwrap(),
+        "existing poster"
+    );
+    assert_eq!(
+        fs::read_to_string(folder.join("fanart.png")).unwrap(),
+        "existing fanart"
+    );
+    assert!(!folder.join("poster (1).png").exists());
+    assert!(!folder.join("fanart (1).png").exists());
+    assert!(!folder.join("The Long Voyage (1972) (1).nfo").exists());
+}
+
+#[test]
+fn artwork_urls_from_the_service_cannot_target_another_private_origin() {
+    let service = TestService::start();
+    service.set(Behaviour {
+        answer: Answer::PrivateArtwork,
+        ambiguous: false,
+    });
+    let scratch = ScratchDir::new("private-artwork");
+    let folder = scratch.media_folder("The Long Voyage (1972)");
+    let mut request = make_request(&service, "write");
+    request["id"] = json!("101");
+    request["source"] = json!(folder.to_string_lossy());
+    let failure = cli_err(scratch.data(), &request);
+    assert!(
+        failure.contains("private or non-public network address"),
+        "unexpected failure: {failure}"
+    );
     assert!(!folder.join("poster.png").exists());
+    assert!(!folder.join("The Long Voyage (1972).nfo").exists());
+}
+
+#[test]
+fn an_incomplete_artwork_response_fails_without_writing_a_partial_image() {
+    let service = TestService::start();
+    service.set(Behaviour {
+        answer: Answer::IncompleteArtwork,
+        ambiguous: false,
+    });
+    let scratch = ScratchDir::new("incomplete-artwork");
+    let folder = scratch.media_folder("The Long Voyage (1972)");
+    let mut request = make_request(&service, "write");
+    request["id"] = json!("101");
+    request["source"] = json!(folder.to_string_lossy());
+    let failure = cli_err(scratch.data(), &request);
+    assert!(
+        failure.contains("ended after") || failure.contains("Read the reply"),
+        "unexpected failure: {failure}"
+    );
+    assert!(!folder.join("poster.png").exists());
+    assert!(!folder.join("The Long Voyage (1972).nfo").exists());
 }
 
 #[test]
@@ -871,7 +1159,7 @@ fn the_rename_action_gives_the_media_the_title_and_the_year() {
     assert_eq!(answer["result"]["renamed"], json!(true));
     let renamed = scratch.root.join("Salt & Stone Voyage (1972)");
     assert!(renamed.is_dir(), "the media was not renamed: {renamed:?}");
-    assert!(renamed.join("disc.mkv").is_file());
+    assert!(renamed.join("playable-media.wav").is_file());
     assert!(!folder.exists());
 }
 
@@ -893,7 +1181,10 @@ fn the_rename_action_avoids_a_name_that_is_already_taken() {
         scratch.root.join("Salt & Stone Voyage (1972) (1)").is_dir(),
         "the collision was not avoided: {answer}"
     );
-    assert!(taken.join("other.mkv").is_file(), "the taken folder was disturbed");
+    assert!(
+        taken.join("other.mkv").is_file(),
+        "the taken folder was disturbed"
+    );
 }
 
 #[test]
@@ -1057,21 +1348,44 @@ fn the_served_rpc_reports_a_scoped_failure() {
         text.contains("refused the credential"),
         "unexpected failure: {text}"
     );
-    assert!(!text.contains(CREDENTIAL), "the failure named the credential: {text}");
+    assert!(
+        !text.contains(CREDENTIAL),
+        "the failure named the credential: {text}"
+    );
+
+    // A local service refusal leaves the bridge ready for an unrelated
+    // product-owned metadata read over real playable audio.
+    let folder = scratch.media_folder("Harbour Lights");
+    let unrelated = harness.call_tool(
+        "media_metadata",
+        json!({"path": folder.join("playable-media.wav")} ),
+    );
+    assert_eq!(
+        unrelated["isError"],
+        false,
+        "{}",
+        rpc_error_text(&unrelated)
+    );
+    assert_eq!(unrelated["structuredContent"]["files_ok"], json!(1));
 }
 
 #[test]
 fn the_widget_declares_the_actions_and_the_fields() {
-    let declaration: Value = serde_json::from_str(
-        &fs::read_to_string(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("design")
-                .join("widgets")
-                .join("widget.disc-library.operations.dzv3"),
-        )
-        .expect("read the operations widget declaration"),
-    )
-    .expect("the operations widget declaration is JSON");
+    let declaration_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("design")
+        .join("widgets")
+        .join("widget.disc-library.operations.dzv3");
+    let declaration_text =
+        fs::read_to_string(declaration_path).expect("read the operations widget declaration");
+    let declaration: Value =
+        serde_json::from_str(&declaration_text).expect("the operations widget declaration is JSON");
+    assert_eq!(
+        declaration["content_digest"],
+        json!(disc_library::capture_studio_widgets::canonical_digest(
+            &declaration_text
+        )),
+        "the operations declaration digest is stale"
+    );
     let control = &declaration["controls"]["online_metadata"];
     assert_eq!(control["label"], json!("Online metadata"));
     let actions: Vec<String> = control["actions"]
@@ -1101,6 +1415,8 @@ fn the_widget_declares_the_actions_and_the_fields() {
         "collision:choice:rename|skip|overwrite|fail",
         "source:path",
         "output:path",
+        "season:uint",
+        "episode:uint",
         "overwrite:bool",
         "dry_run:bool",
         "auto_score:uint",
@@ -1111,6 +1427,12 @@ fn the_widget_declares_the_actions_and_the_fields() {
             "the widget declaration is missing {expected}: {fields:?}"
         );
     }
+    assert!(
+        disc_library::online_metadata::allowed_fields_for_action("fetch")
+            .unwrap()
+            .contains(&"episode"),
+        "the GUI's episode field is not available to fetch"
+    );
     assert_eq!(KINDS.len(), 3);
 }
 

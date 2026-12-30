@@ -1,121 +1,148 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod comparison;
-mod output_audit;
 mod accelerator;
 mod adaptive_stream_export;
-mod animated_gif;
-mod frame_bench;
-mod restore_presets;
-mod upscale_rust;
 mod ai_providers;
-mod unified_pipeline;
-mod guided;
+mod animated_gif;
 mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
+mod audio_sub_widgets;
 mod auto_reframe;
-mod bonus_extras;
-mod speech_boost;
 mod autopilot;
-#[allow(dead_code)] mod batch_queue;
+#[allow(dead_code)]
+mod batch_queue;
 mod beat_analysis;
+mod bonus_extras;
 mod bridge;
+mod caption_burn_in;
 mod capture;
 mod capture_select;
-mod universal_auto_capture;
-mod audio_sub_widgets;
-#[allow(dead_code)] mod capture_widgets;
 mod capture_studio_widgets;
-mod caption_burn_in;
+#[allow(dead_code)]
+mod capture_widgets;
+mod comparison;
+mod frame_bench;
+mod guided;
+mod output_audit;
+mod restore_presets;
+mod speech_boost;
+mod unified_pipeline;
+mod universal_auto_capture;
+mod upscale_rust;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
 mod screen_capture;
 use disc_library::{capture_tray_replay, replay_buffer};
+mod color_scopes;
+mod drive_widgets;
+mod halftone_print;
+mod kaleidoscope;
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
-mod drive_widgets;
-#[allow(dead_code)] mod series_widgets;
-mod color_scopes;
-mod halftone_print;
+mod motion_blur;
+#[allow(dead_code)]
+mod series_widgets;
+mod tilt_shift;
 mod watercolor_effect;
-mod motion_tracking_masks;
-mod loudness_normalizer;
+use disc_library::bloom_effect;
+mod audio_fingerprint;
+mod audio_phaser;
 mod audio_reverb;
-mod surround_upmix;
 mod clip_color_match;
 mod command;
 mod conversion_resources;
+mod loudness_normalizer;
+mod motion_tracking_masks;
+mod surround_upmix;
+mod tremolo_media;
+mod vibrato;
 pub use disc_library::content_match;
-mod crash_safe_mp4;
 mod container_recording;
 mod conversion_profiles;
-mod recording_recovery_prompt;
-mod queue_widgets;
-#[allow(dead_code)] mod restore_widgets;
-#[allow(dead_code)] mod live_voice_widgets;
-#[allow(dead_code)] mod disc_optical;
+mod crash_safe_mp4;
+#[allow(dead_code)]
+mod disc_optical;
 mod drive_health;
+#[allow(dead_code)]
+mod live_voice_widgets;
+mod queue_widgets;
+mod recording_recovery_prompt;
+#[allow(dead_code)]
+mod restore_widgets;
 use disc_library::{legacy_intake, radio_podcast, tape_media, vhs_restore, vhs_tbc};
 mod drive_watcher;
 pub use disc_library::mezzanine_codecs;
 pub use disc_library::overrides;
+#[allow(dead_code)]
+mod aacs;
 mod css;
-#[allow(dead_code)] mod aacs;
 mod dvd_reader;
-#[allow(dead_code)] mod dvd_subtitles;
+#[allow(dead_code)]
+mod dvd_subtitles;
 pub use disc_library::pgs_subtitles;
 pub use disc_library::ui_font;
 mod library;
 mod library_catalog;
 mod library_search;
-pub use disc_library::library_export;
-pub use disc_library::online_metadata;
+mod media_metadata;
 pub use disc_library::intro_credits_markers;
-mod per_app_audio;
-mod game_capture;
-#[allow(dead_code)] mod mp4_mux;
-mod media_pipeline;
-mod moved_media;
-mod scene_chapters;
+pub use disc_library::library_export;
+pub use disc_library::library_playlists;
+pub use disc_library::online_metadata;
 mod ad_breaks;
-#[cfg(test)]
-#[path = "../tests/support/recorded_break.rs"]
-mod recorded_break;
-mod scene_cut;
-mod scene_qc;
-mod smart_crop;
-mod rolling_shutter;
-mod spherical_video;
-mod series;
-mod subtitles_chapters;
-mod subtitle_image_recognition;
-mod series_planner;
-mod timecode_slate;
-#[allow(dead_code)] mod sr_engine;
-#[allow(dead_code)] mod temporal_vsr;
-#[allow(dead_code)] mod vsr_engine;
-#[allow(dead_code)] mod frame_repair;
-#[allow(dead_code)] mod library_widgets;
-#[allow(dead_code)] mod studio_widgets;
+mod codec_widgets;
+mod combing_video;
 #[allow(dead_code)]
 mod delivery_profiles;
-mod codec_widgets;
-mod jpeg2000_widgets;
 mod detail;
 mod detail_reconstruct;
 mod dlna;
 mod engine_cli;
+#[allow(dead_code)]
+mod frame_repair;
+mod game_capture;
+mod jpeg2000_widgets;
+#[allow(dead_code)]
+mod library_widgets;
+mod media_pipeline;
+mod moved_media;
+#[allow(dead_code)]
+mod mp4_mux;
 mod operation_contract;
+mod per_app_audio;
+#[cfg(test)]
+#[path = "../tests/support/recorded_break.rs"]
+mod recorded_break;
+mod rolling_shutter;
+mod scene_chapters;
+mod scene_cut;
+mod scene_qc;
+mod series;
+mod series_planner;
+mod silence_splitting;
+mod smart_crop;
+mod spherical_video;
+#[allow(dead_code)]
+mod sr_engine;
 mod streaming_backend;
 mod studio_remote;
+#[allow(dead_code)]
+mod studio_widgets;
+mod subtitle_image_recognition;
+mod subtitles_chapters;
+#[allow(dead_code)]
+mod temporal_vsr;
+mod timecode_slate;
+#[allow(dead_code)]
+mod vsr_engine;
 use screen_capture::studio::program_camera;
-mod disc;
 mod bdmv_reader;
+mod disc;
 mod disc_identity;
-mod file_intake;
 mod file_convert;
+mod file_intake;
 #[allow(dead_code)]
 mod hevc_av1;
 #[allow(dead_code)]
@@ -125,114 +152,158 @@ mod hdr_gainmap;
 mod hdr_passthrough;
 mod hw_encoder_tuning;
 mod hw_matrix;
+#[cfg(windows)]
+mod media;
+#[cfg(target_os = "linux")]
+#[path = "linux_media.rs"]
+mod media;
 mod reliability;
-#[cfg(windows)] mod media;
-#[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 use disc_library::{native, paint, snapshot_png};
-#[allow(dead_code)] mod catalog_widgets;
-mod net;
-mod network_delivery;
-mod output_projector;
-mod photo_slideshow;
-mod audio_visualization;
-mod radio_subscriptions;
-mod projector_feed;
-mod projector_window;
-#[allow(dead_code)] mod npu_scheduler;
-#[allow(dead_code)] mod accel_kernels;
-mod quality;
-mod recipe_history;
-mod restoration;
-mod video_capture_device;
-mod vhs_calibration;
-mod grain_dither;
-mod footage;
-mod legacy_footage;
+#[allow(dead_code)]
+mod accel_kernels;
 mod alpha_channel;
-mod dpx_sequence;
-mod tiff_sequence;
-mod cineon_sequence;
-mod contact_sheet;
-mod webp;
-mod webp_sequence;
-mod jpeg_sequence;
-mod qoi_sequence;
+mod audio_visualization;
 mod bmp_sequence;
-mod psd_sequence;
-mod farbfeld_sequence;
+mod captions_operation;
+#[allow(dead_code)]
+mod catalog_widgets;
+mod contact_sheet;
 mod dds_bc;
 mod dds_sequence;
-mod sgi_rgb_sequence;
-mod pcx_sequence;
-mod png_sequence;
-mod tga_sequence;
-mod jpegxl;
-mod captions_operation;
-mod midi_control_operation;
+mod dpx_sequence;
 mod edit;
-mod sound;
+mod farbfeld_sequence;
+mod film_log_sequence;
+mod footage;
 mod frame_interpolation;
-mod spectral_audio_editor;
-mod picture;
-mod render;
-mod playback;
+mod grain_dither;
+mod jpeg_sequence;
+mod jpegxl;
+mod legacy_footage;
+mod midi_control_operation;
+mod net;
+mod network_delivery;
+#[allow(dead_code)]
+mod npu_scheduler;
+mod output_projector;
 mod overlay_removal;
+mod pcx_sequence;
+mod photo_slideshow;
+mod picture;
+mod playback;
+mod png_sequence;
+mod projector_feed;
+mod projector_window;
+mod psd_sequence;
+mod qoi_sequence;
+mod quality;
+mod radio_subscriptions;
+mod recipe_history;
+mod render;
+mod restoration;
+mod sgi_rgb_sequence;
+mod sound;
+mod spectral_audio_editor;
+mod tga_sequence;
+mod tiff_sequence;
+mod vhs_calibration;
+mod video_capture_device;
+mod webp;
+mod webp_sequence;
 use disc_library::dvd_remote;
 pub use disc_library::watch_state;
-pub mod dvd_remote_window;
 mod dvd_nav;
-mod planner;
+pub mod dvd_remote_window;
 mod picture_clock;
+mod planner;
 use disc_library::{design_widgets, preview_viewport};
-mod studio_viewport;
 mod queue;
 mod queue_device;
 mod serve_controls;
+mod studio_viewport;
 mod watch_folder_convert_live;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, radiance_hdr, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
-use disc_library::{scaling_widgets, memory_budget};
 use disc_library::jpeg;
-use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
-mod ui;
-#[cfg(test)]
-#[path = "../tests/support/remote_disc.rs"]
-mod remote_disc;
+use disc_library::{
+    audials_autotag, audio_ducking, audio_restoration, audio_track_splitter, broadcast_capture,
+    captions_engine, cd_rip, chroma_key, desktop_audio_loopback, disc_mastering, interchange_atoms,
+    iso_archive, keyframe_motion, live_chapter_markers, media_hub, media_organizer,
+    motion_graphics, music_video_rip, premiere_ingest, proxy_smartrender, radio_recorder,
+    render_queue, scene_collections, studio_audio_mixer, tape_audio, time_remap, video_filters,
+    video_stabilizer, watch_folder_convert, web_page,
+};
+use disc_library::{
+    capture_playbooks, denoise_grain, dispatch_shortcut, hotkey_macros, layout_scaling,
+    radiance_hdr, recording_pause, settings_registry, stream, stream_ingest, transport_rist,
+    transport_srt,
+};
+use disc_library::{
+    hdr_replay_widgets, jpeg2000, monitor_picker, multicam_sync, quality_guard, scene_transitions,
+    simulcast_failover, stream_health, streaming_outputs, studio_mixer_widgets, studio_shell,
+    timeline_edl,
+};
+use disc_library::{memory_budget, scaling_widgets};
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
+#[cfg(test)]
+#[path = "../tests/support/remote_disc.rs"]
+mod remote_disc;
+mod ui;
 fn main() {
-    #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
-    #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
+    disc_os_ffi::fs::ensure_system_env();
+    #[cfg(target_os = "linux")]
+    disc_os_ffi::umask::set_umask(0o077);
+    #[cfg(windows)]
+    disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
     desktop_audio_loopback::hydrate_studio_source_from_dir(&queue::home());
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
         Ok(clean) => clean,
-        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
     a = match engine_cli::configure_and_strip_streaming_limits_cli(&a) {
         Ok(clean) => clean,
-        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
     a = match engine_cli::configure_and_strip_hardware_decode_cli(&a) {
         Ok(clean) => clean,
-        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
     a = match engine_cli::configure_and_strip_window_backend_cli(&a) {
         Ok(clean) => clean,
-        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
-    if a.iter().any(|s| s == "--accel-probe" || s == "--accel-bench" || s == "--accel-decode") {
+    if a.iter()
+        .any(|s| s == "--accel-probe" || s == "--accel-bench" || s == "--accel-decode")
+    {
         match command::cli(&a) {
             Ok(result) => println!("{result}"),
-            Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
         }
         return;
     }
     a = match frame_bench::configure_and_strip(&a) {
         Ok(clean) => clean,
-        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
     };
     if a.get(1).is_some_and(|s| s == "--studio-remote") {
         if let Err(error) = bridge::studio_remote(&a[2..]) {
@@ -246,7 +317,8 @@ fn main() {
         if let Some(p) = cli_port {
             overrides::set_cli_override("serve_port", "--serve", &p.to_string());
         }
-        let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
+        let port =
+            cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
         let served = bridge::headless(port.map(u64::from));
         desktop_audio_loopback::shutdown();
         let recordings = per_app_audio::shutdown();
@@ -308,10 +380,7 @@ fn main() {
         // that handler; every other request, including flag-style search against
         // the shared catalog store, uses the catalog dispatcher.
         let legacy_flags = ["--out", "--name", "--favorites", "--min-bitrate"];
-        let legacy_request = a
-            .iter()
-            .skip(2)
-            .any(|s| legacy_flags.contains(&s.as_str()));
+        let legacy_request = a.iter().skip(2).any(|s| legacy_flags.contains(&s.as_str()));
         let result = if legacy_request {
             disc_library::radio_podcast::cli_radio_catalog(&a)
         } else {
@@ -398,15 +467,24 @@ fn main() {
             "service_registration": caps.shared_mapping_name == disc_os_ffi::vcam_win::VCAM_SERVICE_MAPPING,
             "shared_mapping_name": caps.shared_mapping_name,
         });
-        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json).unwrap_or_default()
+        );
         return;
     }
     #[cfg(windows)]
-    if a.get(1).is_some_and(|s| s == "--vcam-register-machine" || s == "--vcam-unregister-machine") {
+    if a.get(1)
+        .is_some_and(|s| s == "--vcam-register-machine" || s == "--vcam-unregister-machine")
+    {
         let result = if a[1] == "--vcam-register-machine" {
-            std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
-                disc_os_ffi::vcam_com::register_camera_service(&exe.with_file_name("disc_vcam_source.dll"))
-            })
+            std::env::current_exe()
+                .map_err(|e| e.to_string())
+                .and_then(|exe| {
+                    disc_os_ffi::vcam_com::register_camera_service(
+                        &exe.with_file_name("disc_vcam_source.dll"),
+                    )
+                })
         } else {
             disc_os_ffi::vcam_com::unregister_camera_service()
         };
@@ -418,15 +496,12 @@ fn main() {
         return;
     }
     if a.get(1).is_some_and(|s| s == "--vcam-register") {
-        let dll_path = a
-            .get(2)
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("disc_vcam_source.dll")))
-                    .unwrap_or_else(|| std::path::PathBuf::from("disc_vcam_source.dll"))
-            });
+        let dll_path = a.get(2).map(std::path::PathBuf::from).unwrap_or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("disc_vcam_source.dll")))
+                .unwrap_or_else(|| std::path::PathBuf::from("disc_vcam_source.dll"))
+        });
         match disc_os_ffi::vcam_com::register_vcam_com_server(&dll_path) {
             Ok(()) => println!(
                 "Registered {} -> {}",
@@ -467,7 +542,10 @@ fn main() {
             "processing_keys": st.processing_keys,
             "bdplus_tables": st.bdplus_tables,
         });
-        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json).unwrap_or_default()
+        );
         return;
     }
     if a.get(1).is_some_and(|s| s == "--aacs-import") {
@@ -489,7 +567,10 @@ fn main() {
                     "processing_keys": st.processing_keys,
                     "bdplus_tables": st.bdplus_tables,
                 });
-                println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json).unwrap_or_default()
+                );
             }
             Err(e) => {
                 eprintln!("{e}");
@@ -503,14 +584,18 @@ fn main() {
     // shape falls through to command::cli, which routes it to the operation of
     // the same name, exactly as --dvd-nav does.
     if a.get(1).is_some_and(|s| s == "--legacy-intake")
-        && !a.iter().skip(2).take(2).any(|s| s.trim_start().starts_with('{'))
+        && !a
+            .iter()
+            .skip(2)
+            .take(2)
+            .any(|s| s.trim_start().starts_with('{'))
     {
         if let Err(error) = engine_cli::sync_memory_budget_settings() {
             eprintln!("{error}");
             std::process::exit(1);
         }
-        let defaults = engine_cli::operation_input("legacy_intake", "{}", false)
-            .unwrap_or_else(|error| {
+        let defaults =
+            engine_cli::operation_input("legacy_intake", "{}", false).unwrap_or_else(|error| {
                 eprintln!("{error}");
                 std::process::exit(1);
             });
@@ -562,7 +647,9 @@ fn main() {
         println!("{}", output_audit::cli(&a).unwrap_or_default());
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc") {
+    if a.get(1)
+        .is_some_and(|s| s == "--subtitles" || s == "--render" || s == "--chapters" || s == "--cc")
+    {
         match subtitles_chapters::cli(&a) {
             Ok(s) => println!("{s}"),
             Err(e) => {

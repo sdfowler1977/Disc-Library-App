@@ -332,6 +332,13 @@ pub(crate) fn resolve_contained_cue_reference(
     role: &str,
 ) -> Result<PathBuf, String> {
     reject_cue_reference_escape(name, role)?;
+    // The parent of a bare CUE filename is the empty path. Resolve it to
+    // the current directory before comparing the two canonical paths.
+    let base_dir = if base_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base_dir
+    };
     let candidate = base_dir.join(name);
     let sym_meta = fs::symlink_metadata(&candidate).map_err(|e| {
         format!(
