@@ -2222,6 +2222,9 @@ fn validate_strict_operation_fields(
         "tilt_shift" => {
             crate::tilt_shift::validate_request_object(fields)?;
         }
+        "motion_blur" => {
+            crate::motion_blur::validate_request_object(fields)?;
+        }
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
         }
@@ -8680,6 +8683,9 @@ fn operation_defaults_inner(
     if name == "tilt_shift" {
         crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "motion_blur" {
+        crate::motion_blur::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -9307,6 +9313,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "halftone_print"
             | "kaleidoscope"
             | "tilt_shift"
+            | "motion_blur"
             | "watercolor_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
@@ -9599,6 +9606,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "autopilot"
                 | "chroma_key"
                 | "kaleidoscope"
+                | "motion_blur"
         )
     {
         if name == "capture_studio_widgets" {
@@ -9857,6 +9865,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "frame_interpolation" => Some("frame_interpolation."),
+        "motion_blur" => Some("motion_blur."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "subtitle_image_recognition" => Some("subtitle_image_recognition."),
         "dpx_sequence_export" => Some("dpx_sequence_export."),
@@ -10136,7 +10145,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if matches!(name, "premiere_ingest" | "png_sequence")
+                None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
@@ -10841,7 +10850,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "motion_blur" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -11247,6 +11256,14 @@ pub(crate) fn tilt_shift_preview(input: &Value) -> R<crate::tilt_shift::Preview>
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::tilt_shift::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the motion blur
+/// operation panel.
+pub(crate) fn motion_blur_preview(input: &Value) -> R<crate::motion_blur::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::motion_blur::preview(input)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour
