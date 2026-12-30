@@ -1918,6 +1918,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "tilt_shift" => {
+            crate::tilt_shift::validate_request_object(fields)?;
+        }
         "watercolor_effect" => {
             crate::watercolor_effect::validate_request_object(fields)?;
         }
@@ -8343,6 +8346,9 @@ fn operation_defaults_inner(
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "tilt_shift" {
+        crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -8935,6 +8941,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "tilt_shift"
             | "watercolor_effect"
             | "psd_sequence"
             | "farbfeld_sequence"
@@ -10466,7 +10473,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10839,6 +10846,15 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Render a photo or video frame for the live preview of the tilt-shift
+/// miniature operation panel, including optional focus-region overlay and
+/// keyframe evaluation.
+pub(crate) fn tilt_shift_preview(input: &Value) -> R<crate::tilt_shift::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::tilt_shift::preview(input)
 }
 
 /// Paint the first frame of a source for the live preview of the watercolour
