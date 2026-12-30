@@ -49,15 +49,6 @@ const PI: f64 = std::f64::consts::PI;
 /// The slowest modulation the engine reads, in hertz.
 const MIN_RATE_HZ: f64 = 0.01;
 
-/// The fastest modulation the engine reads, in hertz.
-const MAX_RATE_HZ: f64 = 20.0;
-
-/// The strongest comb feedback the engine reads.
-const MAX_FEEDBACK: f64 = 0.95;
-
-/// The longest time a figure takes to arrive at a new value, in milliseconds.
-const MAX_SMOOTHING_MS: f64 = 1_000.0;
-
 /// The number of frames the live preview pushes at a time.
 const MONITOR_CHUNK_FRAMES: usize = 4_096;
 
@@ -254,7 +245,7 @@ impl Comb {
     /// as a comb and the sweep rings the way a flanger does.
     fn process(&mut self, input: f64, delay_frames: f64, feedback: f64) -> f64 {
         let wet = self.read(delay_frames);
-        let pushed = input + feedback * wet;
+        let pushed = input + feedback_coefficient(feedback) * wet;
         self.line[self.write] = pushed;
         self.write = (self.write + 1) % self.line.len();
         wet
@@ -318,6 +309,24 @@ fn smoothing_coefficient(rate: u32, smoothing_ms: f64) -> f64 {
         return 1.0;
     }
     1.0 - (-1.0 / frames).exp()
+}
+
+/// Map the caller's non-negative feedback amount to a stable comb coefficient.
+///
+/// The request has no upper bound: `tanh` makes every finite input usable
+/// while keeping the delayed contribution in the numerically stable feedback
+/// range. The original value remains in the request and its report.
+fn feedback_coefficient(feedback: f64) -> f64 {
+    feedback.tanh()
+}
+
+/// Advance one oscillator by a rate that may be any finite non-negative value.
+///
+/// Reducing the frequency before adding it keeps phase finite even when the
+/// user asks for a rate much larger than the track sample rate.
+fn phase_step(rate_hz: f64, rate: u32) -> f64 {
+    let sample_rate = f64::from(rate);
+    rate_hz.rem_euclid(sample_rate) / sample_rate
 }
 
 /// The longest delay the sweep can reach, in frames.
@@ -421,8 +430,7 @@ fn step_channel(state: &mut ChannelState, params: &FrameParams, rate: u32, input
     if wet.abs() > state.peak_wet {
         state.peak_wet = wet.abs();
     }
-    state.phase += params.rate_hz / f64::from(rate);
-    state.phase -= state.phase.floor();
+    state.phase = (state.phase + phase_step(params.rate_hz, rate)).rem_euclid(1.0);
     (input * (1.0 - params.mix) + wet * params.mix) * params.gain
 }
 
@@ -1318,7 +1326,7 @@ fn config_of(input: &Value) -> R<FlangerConfig> {
         ..FlangerConfig::default()
     };
     if let Some(value) = number_of(input, "rate_hz")? {
-        config.rate_hz = number_in_range(value, "rate_hz", MIN_RATE_HZ, MAX_RATE_HZ)?;
+        config.rate_hz = number_at_least(value, "rate_hz", MIN_RATE_HZ)?;
     }
     if let Some(value) = number_of(input, "depth_ms")? {
         config.depth_ms = number_at_least(value, "depth_ms", 0.0)?;
@@ -1327,7 +1335,7 @@ fn config_of(input: &Value) -> R<FlangerConfig> {
         config.base_delay_ms = number_at_least(value, "base_delay_ms", 0.0)?;
     }
     if let Some(value) = number_of(input, "feedback")? {
-        config.feedback = number_in_range(value, "feedback", 0.0, MAX_FEEDBACK)?;
+        config.feedback = number_at_least(value, "feedback", 0.0)?;
     }
     if let Some(value) = number_of(input, "mix")? {
         config.mix = number_in_range(value, "mix", 0.0, 1.0)?;
@@ -1345,7 +1353,7 @@ fn config_of(input: &Value) -> R<FlangerConfig> {
         config.peak_ceiling_db = number_in_range(value, "peak_ceiling_db", -60.0, 0.0)?;
     }
     if let Some(value) = number_of(input, "smoothing_ms")? {
-        config.smoothing_ms = number_in_range(value, "smoothing_ms", 0.0, MAX_SMOOTHING_MS)?;
+        config.smoothing_ms = number_at_least(value, "smoothing_ms", 0.0)?;
     }
     config.link_channels = flag_of(input, "link_channels", config.link_channels)?;
     Ok(config)
@@ -2197,6 +2205,7 @@ mod tests {
     #[test]
     fn the_feedback_returns_the_delay_into_the_line() {
         let mut comb = Comb::new(64).unwrap();
+        let coefficient = feedback_coefficient(0.5);
         // The line starts empty, so the first two frames return silence.
         assert!((comb.process(1.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
         assert!((comb.process(0.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
@@ -2204,9 +2213,51 @@ mod tests {
         assert!((comb.process(0.0, 2.0, 0.5) - 1.0).abs() < 1e-12);
         // The feedback rides on what the comb pushes, so the ringing arrives
         // one delay later: the fifth frame reads the second sample, which
-        // carries half of the first.
+        // carries the stable coefficient of the first.
         assert!((comb.process(0.0, 2.0, 0.5) - 0.0).abs() < 1e-12);
-        assert!((comb.process(0.0, 2.0, 0.5) - 0.5).abs() < 1e-12);
+        assert!((comb.process(0.0, 2.0, 0.5) - coefficient).abs() < 1e-12);
+    }
+
+    #[test]
+    fn feedback_stays_finite_for_unbounded_finite_requests() {
+        let coefficient = feedback_coefficient(f64::MAX);
+        assert!(coefficient.is_finite());
+        assert!((0.0..=1.0).contains(&coefficient));
+
+        let mut comb = Comb::new(1).unwrap();
+        for _ in 0..10_000 {
+            let wet = comb.process(0.5, 1.0, f64::MAX);
+            assert!(wet.is_finite());
+            assert!(comb.line.iter().all(|sample| sample.is_finite()));
+        }
+    }
+
+    #[test]
+    fn unbounded_rate_and_smoothing_keep_their_runtime_math_finite() {
+        let request = request_of(&json!({
+            "source": "probe.wav",
+            "rate_hz": f64::MAX,
+            "feedback": f64::MAX,
+            "smoothing_ms": f64::MAX,
+        }))
+        .unwrap();
+        assert_eq!(request.config.rate_hz, f64::MAX);
+        assert_eq!(request.config.feedback, f64::MAX);
+        assert_eq!(request.config.smoothing_ms, f64::MAX);
+        assert_eq!(
+            smoothing_coefficient(48_000, request.config.smoothing_ms),
+            0.0
+        );
+
+        let advance = phase_step(request.config.rate_hz, 48_000);
+        assert!(advance.is_finite());
+        assert!((0.0..=1.0).contains(&advance));
+        let mut phase = 0.75;
+        for _ in 0..10_000 {
+            phase = (phase + advance).rem_euclid(1.0);
+            assert!(phase.is_finite());
+            assert!((0.0..1.0).contains(&phase));
+        }
     }
 
     #[test]
@@ -2501,13 +2552,16 @@ mod tests {
     }
 
     #[test]
-    fn the_request_refuses_a_figure_outside_its_range() {
+    fn the_request_refuses_a_figure_below_its_minimum() {
         let input = json!({
             "source": "probe.wav",
-            "rate_hz": 400.0,
+            "rate_hz": 0.0,
         });
         let error = request_error(&input);
-        assert!(error.contains("rate_hz"), "{error}");
+        assert!(
+            error.contains("rate_hz") && error.contains("minimum"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -2569,8 +2623,14 @@ mod tests {
         values.insert("waveform".into(), json!("sine"));
         assert!(validate_defaults(&values).is_ok());
 
+        let mut high = Map::new();
+        high.insert("rate_hz".into(), json!(900.0));
+        high.insert("feedback".into(), json!(4.0));
+        high.insert("smoothing_ms".into(), json!(1_500.0));
+        assert!(validate_defaults(&high).is_ok());
+
         let mut bad = Map::new();
-        bad.insert("rate_hz".into(), json!(900.0));
+        bad.insert("rate_hz".into(), json!(0.0));
         assert!(validate_defaults(&bad).is_err());
 
         let mut unknown = Map::new();

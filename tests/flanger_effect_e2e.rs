@@ -952,7 +952,7 @@ fn the_saved_settings_document_seeds_the_flanger() {
     // A saved document replaces the built-in figures.
     let saved = settings_set(
         &scratch.data(),
-        r#"flanger_effect={"rate_hz":2.0,"waveform":"triangle","mix":0.75}"#,
+        r#"flanger_effect={"rate_hz":24.0,"feedback":4.0,"smoothing_ms":1500.0,"waveform":"triangle","mix":0.75}"#,
     );
     assert_eq!(saved["key"], json!("flanger_effect"));
     let seeded = flanger(
@@ -970,7 +970,9 @@ fn the_saved_settings_document_seeds_the_flanger() {
     let row = settings_get(&scratch.data(), "flanger_effect");
     let document: Value =
         serde_json::from_str(row["value"].as_str().expect("the saved text")).expect("the document");
-    assert_eq!(document["rate_hz"], json!(2.0));
+    assert_eq!(document["rate_hz"], json!(24.0));
+    assert_eq!(document["feedback"], json!(4.0));
+    assert_eq!(document["smoothing_ms"], json!(1_500.0));
     assert_eq!(document["waveform"], json!("triangle"));
 
     // A saved document the operation does not read is refused at write time.
@@ -1234,13 +1236,22 @@ fn the_served_mcp_surface_publishes_the_flanger() {
         "the schema does not cap depth_ms: {}",
         properties["depth_ms"]
     );
+    for field in ["rate_hz", "feedback", "smoothing_ms"] {
+        assert!(
+            properties[field].get("maximum").is_none(),
+            "the schema does not cap {field}: {}",
+            properties[field]
+        );
+    }
 
     let answer = server.call(
         "flanger_effect",
         json!({
             "source": source,
             "output": output,
-            "rate_hz": 1.0,
+            "rate_hz": 24.0,
+            "feedback": 4.0,
+            "smoothing_ms": 1_500.0,
             "mix": 0.75,
             "peak_ceiling_db": -18.0,
         }),
@@ -1314,13 +1325,13 @@ fn the_served_mcp_surface_recovers_after_a_scoped_failure() {
 
     let server = Server::start(&scratch.data());
 
-    // 1. A scoped failure: a figure outside its range.
+    // 1. A scoped failure: feedback is below its supported minimum.
     let failed = server.call(
         "flanger_effect",
         json!({
             "source": source,
             "output": refused_out,
-            "feedback": 4.0,
+            "feedback": -1.0,
         }),
     );
     assert_eq!(

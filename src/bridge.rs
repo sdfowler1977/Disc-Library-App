@@ -10761,7 +10761,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
                 props.insert(
                     "rate_hz".into(),
-                    json!({"type": "number", "minimum": 0.01, "maximum": 20}),
+                    json!({"type": "number", "minimum": 0.01}),
                 );
                 props.insert(
                     "depth_ms".into(),
@@ -10773,7 +10773,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 );
                 props.insert(
                     "feedback".into(),
-                    json!({"type": "number", "minimum": 0, "maximum": 0.95}),
+                    json!({"type": "number", "minimum": 0}),
                 );
                 props.insert("mix".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
                 props.insert(
@@ -10796,7 +10796,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 );
                 props.insert(
                     "smoothing_ms".into(),
-                    json!({"type": "number", "minimum": 0, "maximum": 1000}),
+                    json!({"type": "number", "minimum": 0}),
                 );
                 props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
                 for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {

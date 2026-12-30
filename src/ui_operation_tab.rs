@@ -32815,6 +32815,34 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.action("op:field:peak_ceiling_db").unwrap();
         app.input("-12");
+        let visible_fields = app.operation.visible_fields();
+        for (field, value) in [
+            ("rate_hz", "24"),
+            ("feedback", "4"),
+            ("smoothing_ms", "1500"),
+        ] {
+            let page = visible_fields
+                .iter()
+                .position(|spec| spec.split(':').next() == Some(field))
+                .expect("the flanger control is declared")
+                / 9;
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|hit| hit.action == format!("op:field:{field}")),
+                "{field} is visible on its operation page"
+            );
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+            assert_eq!(app.operation.field(field), value);
+            app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, &format!("flanger-{field}-control"));
+        }
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "flanger-high-parameters");
+        app.action("op:fields:0").unwrap();
         execute(&mut app, &mut canvas);
         let response = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert!(output.is_file());
