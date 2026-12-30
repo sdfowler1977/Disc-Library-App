@@ -900,6 +900,15 @@ impl App {
         Ok(recovered)
     }
     fn library_action(&mut self, k: &str) -> R<()> {
+        if k == "versions" {
+            self.page = Page::Operations;
+            self.operation_action("op:kind:media_version_grouping")?;
+            if !self.operation.running && !self.operation.field("root").is_empty() {
+                self.operation.action = "list";
+                self.operation_action("op:execute")?;
+            }
+            return Ok(());
+        }
         if k == "watch" {
             self.page = Page::Operations;
             return self.operation_action("op:kind:watch_state");
@@ -3755,12 +3764,13 @@ impl App {
             c.txt(
                 x,
                 t + 19,
-                span - 302,
+                span - 444,
                 lib_decl.root_title("Library"),
                 24,
                 true,
                 WHITE,
             );
+            self.btn(c, right - 428, t + 17, 132, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 286, t + 17, 180, 34, "lib:watch", "Continue Watching", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:library-back", "Back", 0);
             let actions = crate::catalog_widgets::library_actions();
@@ -4197,6 +4207,7 @@ impl App {
                 true,
                 WHITE,
             );
+            self.btn(c, right - 238, t + 17, 132, 34, "lib:versions", "Media versions", 0);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:catalog-back", "Back", 0);
             let undo_ready = self
                 .lib

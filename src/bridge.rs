@@ -11690,6 +11690,20 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "integer", "minimum": 1}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == crate::media_version_grouping::NAME {
+                let percent = json!({"type":"number","minimum":0,"maximum":100});
+                entry["inputSchema"]["required"] = json!(["root"]);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input":{"type":["object","string"]},
+                    "action":{"type":"string","enum":crate::media_version_grouping::ACTIONS},
+                    "root":{"type":"string","minLength":1},
+                    "members":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+                    "samples":{"type":"integer","minimum":1},
+                    "similarity_percent":percent, "tagged_percent":percent,
+                    "tolerance_ms":{"type":"integer","minimum":0},
+                    "workers":{"type":"integer","minimum":0}, "recursive":{"type":"boolean"}
+                });
             } else if name == "library_export" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12027,6 +12041,11 @@ impl App for Desktop {
         x: &V,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> R<V> {
+        if k == crate::media_version_grouping::NAME {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::media_version_grouping::operation(&merged, Some(cancel));
+        }
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));

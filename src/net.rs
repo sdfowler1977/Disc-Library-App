@@ -526,6 +526,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_reverb"
                 | "surround_upmix"
                 | "library_export"
+                | "media_version_grouping"
                 | "library_search"
                 | "live_voice_chain"
                 | "iso_archive"

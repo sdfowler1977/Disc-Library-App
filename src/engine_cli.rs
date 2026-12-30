@@ -2754,6 +2754,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "library_export" => {
             crate::library_export::validate_request_fields(fields)?;
         }
+        "media_version_grouping" => crate::media_version_grouping::validate(fields, false)?,
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -7229,6 +7230,7 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --media-version-grouping [scan|list|group|ungroup|prefer|restore] JSON    Library versions by root and members\n\
          --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
@@ -7500,6 +7502,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "media_version_grouping"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -8029,6 +8032,9 @@ fn operation_defaults_inner(
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
     }
+    if name == "media_version_grouping" {
+        crate::media_version_grouping::validate(&values, true)?;
+    }
     if name == "watch_state" && values.keys().any(|k| k != "threshold_percent") {
         return Err("Only threshold_percent can be saved as a watch state operation default".into());
     }
@@ -8501,6 +8507,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "media_version_grouping" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::media_version_grouping::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8662,6 +8673,10 @@ pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
 }
 
+pub(crate) fn version_panel_defaults() -> R<Value> {
+    merged_operation_fields("media_version_grouping", &json!({}), true, true)
+}
+
 pub(crate) fn gui_target_quality(
     input: &str,
     progress: &crate::scene_cut::target_quality::Progress,
@@ -8765,6 +8780,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
+            | "media_version_grouping"
             | "library_search"
             | "captions"
             | "timecode_slate"
@@ -9062,7 +9078,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "media_version_grouping"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -10348,6 +10364,7 @@ fn run_operation_inner(
         }
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
+        "media_version_grouping" => crate::media_version_grouping::operation(&x, None),
         "library_search" => crate::library_search::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
