@@ -231,18 +231,37 @@ fn wrap_display_line(text: &str, max_chars: usize) -> Vec<String> {
     for word in trimmed.split_whitespace() {
         let word_len = word.chars().count();
         let cur_len = current.chars().count();
-        if cur_len > 0 && cur_len + 1 + word_len > max_chars {
-            lines.push(std::mem::take(&mut current));
-        }
-        if word_len > max_chars {
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-            }
+        let split_inline = word_len > max_chars
+            || (lines.is_empty()
+                && current.ends_with(':')
+                && cur_len + 16 <= max_chars
+                && cur_len + 1 + word_len > max_chars
+                && (word.contains('/') || word.contains('\\') || word.contains("://")));
+        if split_inline {
             let chars: Vec<char> = word.chars().collect();
-            for chunk in chars.chunks(max_chars) {
-                lines.push(chunk.iter().collect());
+            let mut offset = 0;
+            if !current.is_empty() {
+                if cur_len + 1 < max_chars {
+                    let take = max_chars - cur_len - 1;
+                    current.push(' ');
+                    current.extend(&chars[..take]);
+                    lines.push(std::mem::take(&mut current));
+                    offset = take;
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                }
+            }
+            for chunk in chars[offset..].chunks(max_chars) {
+                if chunk.len() == max_chars {
+                    lines.push(chunk.iter().collect());
+                } else {
+                    current = chunk.iter().collect();
+                }
             }
         } else {
+            if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+                lines.push(std::mem::take(&mut current));
+            }
             if !current.is_empty() {
                 current.push(' ');
             }
@@ -528,6 +547,20 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
                 &mut lines,
                 format!("Added wishlist rule: {query} [{id}]  ·  Total rules: {total}"),
             );
+        }
+        "wishlist_remove" | "schedule_remove" if response["removed"].is_boolean() => {
+            let item = if action == "wishlist_remove" {
+                "wishlist rule"
+            } else {
+                "radio schedule"
+            };
+            let id = &response["id"];
+            let message = if response["removed"] == true {
+                format!("Removed legacy {item} [{id}]")
+            } else {
+                format!("Legacy {item} [{id}] was not found")
+            };
+            push_wrapped(&mut lines, message);
         }
         "wishlist_remove" => {
             let id = response["removed_id"].as_str().unwrap_or("");
@@ -13182,8 +13215,8 @@ impl OperationPanel {
                     "status" | "schedule_list" | "wishlist_list" | "history" => false,
                     "stations_list" => matches!(key, "query" | "genre" | "country"),
                     "station_add" => matches!(key, "id" | "name" | "url" | "genre" | "country"),
-                    "station_remove" | "schedule_remove" => matches!(key, "id" | "station_id"),
-                    "wishlist_remove" => key == "id",
+                    "station_remove" => matches!(key, "id" | "station_id"),
+                    "wishlist_remove" | "schedule_remove" => matches!(key, "id" | "legacy_store"),
                     "record_multi" => matches!(
                         key,
                         "station_ids"
@@ -13222,7 +13255,7 @@ impl OperationPanel {
                     ),
                     "schedule_run_due" => matches!(key, "now_utc" | "duration_seconds"),
                     "wishlist_add" => matches!(key, "id" | "query" | "artist" | "title"),
-                    _ => true,
+                    _ => key != "legacy_store",
                 }
             });
         } else if self.kind == "podcast_manager" {
@@ -14604,6 +14637,14 @@ impl OperationPanel {
                             .collect(),
                     )
                 }
+                // Dispatch uses the JSON type to select the store. A slug can be all digits.
+                "bool" if self.kind == "radio_recorder" && key == "legacy_store" => continue,
+                "text" if self.kind == "radio_recorder"
+                    && key == "id"
+                    && matches!(self.action, "wishlist_remove" | "schedule_remove")
+                    && self.effective_bool("legacy_store") => OperationValue::from(
+                        raw.parse::<u64>().map_err(|_| "Enter a numeric ID for the legacy store.")?,
+                    ),
                 "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
@@ -17798,6 +17839,9 @@ impl App {
                     self.operation.notification_settings(&defaults, std::env::consts::OS);
                 }
             }
+            if self.operation.kind == "radio_recorder" && self.operation.action != value {
+                self.operation.fields.remove("legacy_store");
+            }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
@@ -20316,7 +20360,7 @@ impl App {
                 ("radio_recorder", "schedule_run_due") => "Run due",
                 ("radio_recorder", "wishlist_list") => "Wishlist",
                 ("radio_recorder", "wishlist_add") => "Add wish",
-                ("radio_recorder", "wishlist_remove") => "Remove wish",
+                ("radio_recorder", "wishlist_remove") => "Del wish",
                 ("radio_recorder", "history") => "History",
                 ("podcast_manager", "list_subscriptions") => "Feeds",
                 ("podcast_manager", "subscribe") => "Subscribe",
@@ -20617,6 +20661,8 @@ impl App {
                     format!("{name}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "radio_recorder" && key == "legacy_store" {
+                    format!("Legacy store   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
                         "downmix" => "Downmix",
@@ -21349,6 +21395,12 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "radio_recorder" && key == "id" {
+                    match self.operation.action {
+                        "schedule_remove" => "Schedule ID",
+                        "wishlist_remove" => "Wishlist ID",
+                        _ => "ID",
+                    }.to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -25035,6 +25087,13 @@ mod operation_tests {
     #[test]
     fn dvd_remote_panel_navigates_the_disc_and_recovers_after_a_refused_jump() {
         let _lock = crate::overrides::test_env_lock();
+        struct UnloadDvdPlayers;
+        impl Drop for UnloadDvdPlayers {
+            fn drop(&mut self) {
+                let _ = crate::dvd_remote::unload_all_players();
+            }
+        }
+        let _unload = UnloadDvdPlayers;
         let data = crate::overrides::TestDataDir::new("disc-remote");
         let disc = crate::remote_disc::disc_fixture(&data.path);
         crate::engine_cli::settings_command(&[
@@ -25792,6 +25851,7 @@ mod operation_tests {
     #[test]
     fn operations_stepping_and_scrubbing_reapply_transform_guides_and_advance_both_compare_sources() {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("ops-step-reapply");
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -34941,16 +35001,22 @@ mod operation_tests {
     fn halftone_preview_charges_samples_and_retains_the_display_buffer() {
         use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("halftone-preview-budget");
         let source = data.path.join("source.ppm");
         let mut ppm = b"P6\n128 128\n255\n".to_vec();
         const PIXELS: u64 = 128 * 128;
         ppm.extend(vec![128; PIXELS as usize * 3]);
         fs::write(&source, ppm).unwrap();
+        let status = crate::memory_budget::shared_status();
+        let baseline = status
+            .resident_system
+            .saturating_add(if status.unified { status.resident_accelerator } else { 0 })
+            .saturating_add(crate::memory_budget::shared_reserved_host_bytes());
         let request = serde_json::json!({"source": source, "workers": 1});
         let preview = crate::engine_cli::halftone_preview(&request).unwrap();
         let mut policy = crate::memory_budget::shared_system_policy();
-        policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        policy.ceiling = Ceiling::Bytes(baseline + 4 * PIXELS);
         assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
         let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
         let frame =
@@ -34959,11 +35025,15 @@ mod operation_tests {
         assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
         let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
         drop(frame);
+        assert!(
+            reserve_dispatch(&policy, 1, None).is_ok(),
+            "dropping the display frame must release its 4*PIXELS lease"
+        );
         {
             // Decoding fits, but the RGB planes and four 16-bit samples per
             // pixel cannot coexist under this ceiling.
             let _limited = enter_local_config(BudgetConfig {
-                ceiling: Ceiling::Bytes(13 * PIXELS),
+                ceiling: Ceiling::Bytes(baseline + 13 * PIXELS),
                 ..BudgetConfig::default()
             });
             let err = crate::engine_cli::halftone_preview(&request).err();
@@ -39088,14 +39158,19 @@ mod operation_tests {
             .expect(&app.operation.result);
         assert_eq!(response["action"], "export");
         assert_eq!(response["frames"], 3);
-        assert_eq!(response["width"], 8);
-        assert_eq!(response["height"], 4);
+        assert_eq!(response["width"], 16);
+        assert_eq!(response["height"], 16);
         assert_eq!(response["bit_depth"], 32);
         assert_eq!(response["row_order"], "bottom_up");
+        let first_bmp = output.join("frame0001.bmp");
         assert!(
-            output.join("frame0001.bmp").is_file(),
+            first_bmp.is_file(),
             "the GUI bitmap sequence export must write the bitmaps"
         );
+        let bmp_bytes = fs::read(&first_bmp).unwrap();
+        assert!(bmp_bytes.len() >= 54 && &bmp_bytes[0..2] == b"BM");
+        assert_eq!(i32::from_le_bytes(bmp_bytes[18..22].try_into().unwrap()), 16);
+        assert_eq!(i32::from_le_bytes(bmp_bytes[22..26].try_into().unwrap()), 16);
 
         let (lines, label) = operation_result_lines("bmp_sequence", Some(response), "")
             .expect("the bitmap sequence details format");
@@ -42502,5 +42577,169 @@ mod operation_tests {
             serde_json::json!("frame_0000000000001.sgi")
         );
         assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
+    }
+
+    #[test]
+    fn wrap_display_line_keeps_label_prefixes_with_long_paths_and_preserves_word_boundaries() {
+        let long_path = format!("/{}/labeled_master.iso", "segment_dir".repeat(11));
+        assert!(long_path.len() > 108);
+        let wrapped_long = wrap_display_line(&format!("Output: {long_path}"), 108);
+        assert!(wrapped_long.len() >= 2, "{wrapped_long:?}");
+        assert!(
+            wrapped_long[0].starts_with("Output: /"),
+            "long path must stay attached to its label prefix: {wrapped_long:?}"
+        );
+        assert!(wrapped_long.iter().all(|l| l.chars().count() <= 108), "{wrapped_long:?}");
+        assert_eq!(wrapped_long.concat(), format!("Output: {long_path}"));
+
+        // Path of 104 chars (<= 108 alone, > 108 with "Output: ") must also keep its prefix.
+        let med_path = format!("/{}/out.iso", "a".repeat(95));
+        assert_eq!(med_path.len(), 104);
+        let wrapped_med = wrap_display_line(&format!("Output: {med_path}"), 108);
+        assert!(
+            wrapped_med[0].starts_with("Output: /"),
+            "104-char path must stay attached to its label prefix: {wrapped_med:?}"
+        );
+        assert!(wrapped_med.iter().all(|l| l.chars().count() <= 108), "{wrapped_med:?}");
+        assert_eq!(wrapped_med.concat(), format!("Output: {med_path}"));
+
+        // Normal prose wraps at word boundaries without splitting words mid-word.
+        let prose = "Note: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi";
+        let wrapped_prose = wrap_display_line(prose, 40);
+        assert!(wrapped_prose.iter().all(|l| l.chars().count() <= 40), "{wrapped_prose:?}");
+        assert_eq!(wrapped_prose.join(" "), prose);
+
+        // Disc mastering formatter keeps "Output: " on long paths with zero raw JSON braces.
+        let resp = serde_json::json!({
+            "action": "master_iso",
+            "verified": true,
+            "filesystem": "iso9660_udf",
+            "volume_label": "LONG_PATH_DISC",
+            "total_bytes": 4096,
+            "total_sectors": 2,
+            "file_count": 1,
+            "directory_count": 0,
+            "session_count": 1,
+            "finalized": true,
+            "output": long_path,
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        });
+        let (lines, tab) = operation_result_lines("disc_mastering", Some(&resp), "").unwrap();
+        assert_eq!(tab, "Details");
+        assert!(lines.iter().any(|l| l.starts_with("Output: ")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('{') && !l.contains('}')), "{lines:?}");
+    }
+
+    #[test]
+    fn radio_recorder_removes_decimal_slugs_from_the_displayed_store() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-removal");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_recorder").unwrap();
+
+        for (kind, key, id) in [("schedule", "schedule", "42"), ("wishlist", "item", "0042")] {
+            app.action(&format!("op:action:{kind}_add")).unwrap();
+            app.operation.id.clear();
+            app.action("op:field:id").unwrap();
+            app.input(id);
+            if kind == "schedule" {
+                for (field, text) in [
+                    ("name", "Morning show"),
+                    ("url", "http://127.0.0.1:9/stream"),
+                    ("start_utc", "2040-01-01T00:00:00Z"),
+                ] {
+                    app.action(&format!("op:field:{field}")).unwrap();
+                    app.input(text);
+                }
+            } else {
+                app.action("op:field:query").unwrap();
+                app.input("Morning show");
+            }
+            execute(&mut app, &mut canvas);
+            let added = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(added[key]["id"], id, "{added}");
+
+            app.action(&format!("op:action:{kind}_remove")).unwrap();
+            execute(&mut app, &mut canvas);
+            let removed = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(removed["removed_id"], id, "{removed}");
+            assert_eq!(removed["count"], 0);
+            app.draw(&mut canvas);
+            assert!(app.hits.iter().any(|hit| hit.action == "op:toggle:legacy_store"));
+            if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(
+                    dir.join(format!("radio-{kind}-removal.png")),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+                ).unwrap();
+            }
+            app.action(&format!("op:action:{kind}_list")).unwrap();
+            execute(&mut app, &mut canvas);
+            let listed = app.operation.last_response.as_ref().expect(&app.operation.result);
+            assert_eq!(listed["count"], 0, "{listed}");
+        }
+    }
+
+    #[test]
+    fn radio_recorder_gui_payload_supports_slug_and_numeric_ids() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-id-payloads");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_recorder").unwrap();
+
+        // station_add always serializes id as a string slug (even when all digits).
+        app.action("op:action:station_add").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("ui-jazz-fm");
+        app.action("op:field:name").unwrap();
+        app.input("Jazz FM");
+        app.action("op:field:url").unwrap();
+        app.input("http://127.0.0.1:9/stream");
+        let slug_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(slug_payload["id"], serde_json::json!("ui-jazz-fm"));
+
+        *app.operation.field_mut("id").unwrap() = "42".into();
+        let numeric_slug: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(numeric_slug["id"], serde_json::json!("42"));
+
+        // The same digits can identify different records in the two stores.
+        for action in ["wishlist_remove", "schedule_remove"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert!(!app.operation.effective_bool("legacy_store"));
+            for slug in ["7", "0042", "wl-jazz"] {
+                *app.operation.field_mut("id").unwrap() = slug.into();
+                let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+                assert_eq!(payload, json!({"action": action, "id": slug}));
+            }
+            app.action("op:toggle:legacy_store").unwrap();
+            assert!(app.operation.payload().is_err());
+            let added = if action == "schedule_remove" {
+                crate::radio_recorder::operation(&json!({
+                    "action": "schedule_add", "stream_url": "http://127.0.0.1:9/stream",
+                    "output_dir": data.path, "enabled": false,
+                })).unwrap()["schedule"].clone()
+            } else {
+                crate::radio_recorder::operation(&json!({
+                    "action": "wishlist_add", "title": "Evening show",
+                })).unwrap()["entry"].clone()
+            };
+            let id = added["id"].as_u64().unwrap();
+            app.operation.id = id.to_string();
+            let num_payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(num_payload, json!({"action": action, "id": id}));
+            let payload = num_payload.to_string();
+            let removed = crate::engine_cli::gui_operation("radio_recorder", &payload).unwrap();
+            assert_eq!(removed["removed"], true);
+            let missing = crate::engine_cli::gui_operation("radio_recorder", &payload).unwrap();
+            assert_eq!(missing["removed"], false);
+            assert!(format_radio_recorder_lines(&missing)[0].contains(&format!("[{id}] was not found")));
+        }
     }
 }
