@@ -1598,6 +1598,17 @@ pub(crate) fn matroska_video_packets(path: &Path) -> Result<MatroskaVideoPackets
 pub(crate) fn matroska_compressed_audio(
     path: &Path,
 ) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
+    let audio = matroska_timed_audio(path)?;
+    if audio.iter().flatten().any(|t| t.audio_delay_ms != 0) {
+        return Err("Matroska audio begins after the first picture; its offset cannot be represented".into());
+    }
+    Ok(audio)
+}
+
+/// For muxers that support both a delayed picture and a delayed soundtrack.
+pub(crate) fn matroska_timed_audio(
+    path: &Path,
+) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system();
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
@@ -1666,6 +1677,7 @@ pub(crate) fn matroska_compressed_audio(
             media_start: u64::try_from(delay / 1_000_000_000)
                 .map_err(|_| "Matroska AAC codec delay exceeds track precision")?,
             video_delay_ms: 0,
+            audio_delay_ms: 0,
         });
     }
     let mut first_time = vec![None; audio.len()];
@@ -1703,15 +1715,13 @@ pub(crate) fn matroska_compressed_audio(
     let video_time = first_video_time.ok_or("Matroska has no picture blocks")?;
     for (track, audio_time) in output.iter_mut().zip(first_time) {
         let audio_time = audio_time.ok_or("Matroska AAC track has no timestamp")?;
-        let delay_ns = video_time - audio_time;
-        if delay_ns < 0 {
-            return Err(
-                "Matroska audio begins after the first picture; its offset cannot be represented"
-                    .into(),
-            );
+        let delay = u64::try_from((video_time.abs_diff(audio_time) + 500_000) / 1_000_000)
+            .map_err(|_| "Matroska track delay exceeds output precision")?;
+        if video_time < audio_time {
+            track.audio_delay_ms = delay;
+        } else {
+            track.video_delay_ms = delay;
         }
-        track.video_delay_ms = u64::try_from(delay_ns.checked_add(500_000).ok_or("Matroska audio delay overflow")? / 1_000_000)
-            .map_err(|_| "Matroska picture delay exceeds output precision")?;
     }
     // Match the preferred-first order used for decoded soundtracks and
     // MP4 passthrough. Sort complete tracks only after all per-track timing
