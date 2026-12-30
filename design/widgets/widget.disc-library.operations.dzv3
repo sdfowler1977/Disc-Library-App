@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f199fbcb36684bae615a8eb22808d135d29a64d53fce4b9ebe2e92544702bc1f",
+  "content_digest": "sha256:2f6ce6e565b2b1feecf98970703bf7856ac35d3220858ca964eb37f2642db807",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3773,6 +3773,12 @@
         "wav_format:choice:auto|wav|rf64",
         "label:text"
       ]
+    },
+    "audio_fingerprint": {
+      "label": "Acoustic fingerprint",
+      "description": "Fingerprint the primary track, a numbered track or all tracks. Match against every reference track.",
+      "actions": ["status", "fingerprint", "scan", "match", "index"],
+      "fields": ["source:path", "sources:text", "audio_track:text", "index_path:path", "threshold_percent:float", "min_match_seconds:float", "analysis_sample_rate:uint", "fft_size:uint", "hop_samples:uint", "max_peaks_per_frame:uint", "max_times_per_hash:uint", "min_freq_hz:float", "max_freq_fraction:float", "relative_floor:float", "frame_dynamic_floor:float", "peak_neighbours:uint", "floor_window_bins:uint", "pair_frame_distances:text", "max_pair_frame_distance:uint", "frequency_bins_per_bucket:uint", "hash_dt_hz:float", "offset_hz:float", "workers:uint", "recursive:bool", "prune:bool", "reindex:bool"]
     },
     "autopilot": {
       "label": "Autopilot",
