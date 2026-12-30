@@ -7335,6 +7335,11 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --broadcast-capture podcast_subscribe '{"feed_url":"https://example.org/podcast.xml"}'
 --broadcast-capture podcast_sync '{"output_dir":"podcasts","max_episodes":5}'
 --broadcast-capture schedule_add '{"name":"Evening Jazz","station_id":"rad-1","schedule_kind":"weekly","weekdays":["mon","fri"],"time_of_day":"20:00","duration_seconds":1800}'
+--video-colorization SOURCE OUTPUT [--reference PATH --reference-frame INDEX] [--references JSON]
+  [--reference-selection blend|nearest|previous] [--reference-strength SHARE] [--propagation SHARE]
+  [--saturation GAIN] [--search-radius PX] [--patch-radius PX] [--tolerance LEVEL] [--scene-threshold SHARE] [--workers N]
+  Leave references empty for automatic color. Use PNG or PPM for images and lossless MOV for video.
+  Reference rows use zero-based source and reference frames, e.g. [{"at":24,"path":"guide.mov","frame":6}].
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
@@ -7348,6 +7353,9 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "video_colorization" {
+        return crate::colorization_operation::arguments(args);
+    }
     if name == "photo_slideshow" {
         return match args {
             [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
@@ -8230,6 +8238,13 @@ fn operation_defaults_inner(
     if name == "watercolor_effect" {
         crate::watercolor_effect::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "video_colorization" {
+        for key in ["reference", "reference_frame", "references"] {
+            if values.contains_key(key) {
+                return Err(format!("Provide {key} with the current colorization job"));
+            }
+        }
+    }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
@@ -8501,6 +8516,12 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "video_colorization" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            let x = operation_input(name, input, false)?;
+            crate::colorization_operation::operation(&x, cancel)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8681,16 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn colorization_panel_fields(input: &Value) -> R<Value> {
+    merged_operation_fields("video_colorization", input, true, true)
+}
+
+pub(crate) fn colorization_preview(input: &Value) -> R<(crate::color_scopes::Frame, crate::color_scopes::Frame)> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    crate::colorization_operation::preview(&colorization_panel_fields(input)?)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9067,6 +9098,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "video_colorization"
                 | "rolling_shutter"
                 | "caption_burn_in"
                 | "clip_color_match"
@@ -10536,6 +10568,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "video_colorization" => {
+            register_scope_codecs();
+            colorization_operation::operation(&x, &std::sync::atomic::AtomicBool::new(false))
         }
         "rolling_shutter" => {
             sync_memory_budget_settings()?;

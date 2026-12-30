@@ -40,7 +40,8 @@ pub(super) fn decode_still_bytes_with_alpha(
         return decode_bmp(path, bytes).map(|frame| Some((frame, "bmp")));
     }
     if looks_like_netpbm(bytes) {
-        return decode_ppm(path, bytes).map(|frame| Some((frame, "ppm")));
+        let format = if bytes[1] == b'5' { "pgm" } else { "ppm" };
+        return decode_ppm(path, bytes).map(|frame| Some((frame, format)));
     }
     Ok(None)
 }
@@ -90,10 +91,11 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
             .map_err(|error| format!("The picture header carries text that is not text: {error}"))
     };
     let magic = token(&mut at)?;
-    if magic != "P6" {
+    let gray = magic == "P5";
+    if !gray && magic != "P6" {
         return Err(format!(
             "The picture at {} carries the magic number {magic}, and Netpbm input requires the \
-             binary sample format P6",
+             binary sample format P5 or P6",
             path.display()
         ));
     }
@@ -111,7 +113,10 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
             path.display()
         ));
     }
-    if peak != EIGHT_BIT_LEVELS - 1 && peak != PEAK as usize {
+    if gray && !(1..=PEAK as usize).contains(&peak) {
+        return Err("PGM peak must be between 1 and 65535".into());
+    }
+    if !gray && peak != EIGHT_BIT_LEVELS - 1 && peak != PEAK as usize {
         return Err(format!(
             "The picture at {} carries a peak of {peak}, and binary P6 input requires a peak of \
              255 or 65535",
@@ -128,9 +133,9 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| format!("The picture at {} overflows host geometry", path.display()))?;
-    let bytes_per_sample = if peak == PEAK as usize { 2usize } else { 1usize };
+    let bytes_per_sample = if peak >= EIGHT_BIT_LEVELS { 2usize } else { 1usize };
     let need_bytes = pixels
-        .checked_mul(3)
+        .checked_mul(if gray { 1 } else { 3 })
         .and_then(|n| n.checked_mul(bytes_per_sample))
         .ok_or_else(|| format!("The picture at {} overflows host byte length", path.display()))?;
     if bytes.len() - at != need_bytes {
@@ -140,6 +145,25 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
             bytes.len() - at,
             need_bytes
         ));
+    }
+    if gray {
+        let mut frame = Frame::new(width, height)?;
+        frame.depth = if peak == 255 { 8 } else { 16 };
+        for (i, pixel) in bytes[at..].chunks_exact(bytes_per_sample).enumerate() {
+            let value = if bytes_per_sample == 2 {
+                u16::from_be_bytes([pixel[0], pixel[1]]) as u64
+            } else {
+                pixel[0] as u64
+            };
+            if value > peak as u64 {
+                return Err("PGM value exceeds the declared peak".into());
+            }
+            let sample = ((value * 65535 + peak as u64 / 2) / peak as u64) as u16;
+            frame.red[i] = sample;
+            frame.green[i] = sample;
+            frame.blue[i] = sample;
+        }
+        return Ok(frame);
     }
     if bytes_per_sample == 2 {
         let _lease = reserve_budget(frame_bytes_for(pixels)?)?;

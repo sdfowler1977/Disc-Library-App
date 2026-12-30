@@ -240,6 +240,25 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"string","minLength":0,"maxLength":7});
             }
         }
+        "video_colorization" => {
+            for key in ["source", "output", "reference"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for key in ["reference_strength", "propagation", "scene_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            props["saturation"] = json!({"type":"number","minimum":0});
+            props["tolerance"] = json!({"type":"number","exclusiveMinimum":0});
+            props["reference_frame"]["description"] = json!("Zero-based presentation index in the colored reference");
+            props["references"] = json!({"type":"array","minItems":1,"items":{
+                "type":"object","required":["at","path"],"additionalProperties":false,
+                "properties":{
+                    "at":{"type":"integer","minimum":0,"description":"Source presentation frame"},
+                    "path":{"type":"string","minLength":1},
+                    "frame":{"type":"integer","minimum":0,"description":"Presentation frame in the reference"}
+                }
+            }});
+        }
         "watercolor_effect" => {
             props["wash_strength"] = json!({"type":"number","minimum":0,"maximum":1});
             props["edge_intensity"] = json!({"type":"number","minimum":0,"maximum":2});
@@ -492,7 +511,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "video_colorization") {
         schema["required"] = json!(["source", "output"]);
     }
     let props = &mut schema["properties"];

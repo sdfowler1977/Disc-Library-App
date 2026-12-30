@@ -239,6 +239,32 @@ fn video_stbl(
     entry[40..42].copy_from_slice(&1u16.to_be_bytes());
     entry[74..76].copy_from_slice(&depth.to_be_bytes());
     entry[76..78].copy_from_slice(&0xffffu16.to_be_bytes());
+    // A new codec description replaces the compressed bitstream's setup,
+    // but the display aperture, pixel aspect and color space still apply.
+    // PNG samples are full-range RGB, even when the input was limited YUV.
+    let descriptions = full(find(old, b"stsd")?)?.get(4..).ok_or("Missing video description")?;
+    if let Some(&(_, start, end)) = children(descriptions)?.first() {
+        if let Some(extensions) = descriptions[start..end].get(78..) {
+            for (tag, begin, finish) in children(extensions)? {
+                let data = &extensions[begin..finish];
+                match &tag {
+                    b"pasp" | b"clap" | b"fiel" | b"gama" | b"mdcv" | b"clli" => {
+                        entry.extend(atom(&tag, data)?);
+                    }
+                    b"colr" if data.len() >= 10 && matches!(&data[..4], b"nclx" | b"nclc") => {
+                        let mut rgb = b"nclx".to_vec();
+                        rgb.extend(&data[4..8]);
+                        rgb.extend([0, 0, 0x80]);
+                        entry.extend(atom(&tag, &rgb)?);
+                    }
+                    b"colr" if data.starts_with(b"rICC") || data.starts_with(b"prof") => {
+                        entry.extend(atom(&tag, data)?);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
     let sample = atom(b"png ", &entry)?;
     let mut sd = vec![0; 8];
     sd[4..8].copy_from_slice(&1u32.to_be_bytes());

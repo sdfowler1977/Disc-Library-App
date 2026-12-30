@@ -10917,6 +10917,22 @@ fn operation_result_lines(
                 return Some((lines, "Screen"));
             }
         }
+        if kind == "video_colorization" {
+            let mut lines = vec![
+                format!("{} color  ·  {} × {}  ·  {} frames  ·  {} bit",
+                    if resp["mode"] == "automatic" { "Automatic" } else { "Reference" },
+                    resp["width"], resp["height"], resp["frames"], resp["bit_depth"]),
+                format!("Saturation {}  ·  Propagation {}  ·  {} scene cuts  ·  {} workers",
+                    resp["saturation"], resp["propagation"], resp["scene_cuts"], resp["workers"]),
+            ];
+            if resp["mode"] == "reference" {
+                lines.push(format!("{} reference frames  ·  {} selection",
+                    resp["reference_frames"].as_array().map_or(0, Vec::len),
+                    resp["reference_selection"].as_str().unwrap_or_default()));
+            }
+            push_wrapped(&mut lines, format!("Saved to {}", resp["output"].as_str().unwrap_or_default()));
+            return Some((lines, "Colorization"));
+        }
         if kind == "watercolor_effect" {
             let lines = format_watercolor_effect_lines(resp);
             if !lines.is_empty() {
@@ -11232,6 +11248,7 @@ fn operation_result_lines(
                 | "premiere_ingest"
                 | "halftone_print"
                 | "watercolor_effect"
+                | "video_colorization"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
@@ -11800,11 +11817,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    colorization_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.colorization_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11925,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            colorization_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13082,6 +13104,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "video_colorization" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -14643,6 +14667,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-colorization" {
+            if let Some(stop) = &self.operation.colorization_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling colorization…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -14937,6 +14968,11 @@ impl App {
                         }
                     }
                 }
+                if self.operation.kind == "video_colorization"
+                    && (!row.contains_key("at") || !row.contains_key("path"))
+                {
+                    return Err("Enter the source frame and choose a colored reference".into());
+                }
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
@@ -15151,6 +15187,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "video_colorization" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::colorization_panel_fields(&serde_json::json!({}))?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -16631,8 +16671,9 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
+            let color_output = self.operation.kind == "video_colorization" && field == "output";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let folder = color_output || color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16682,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if color_output {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16692,12 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if color_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|v| v.to_str()).unwrap_or("Picture");
+                    let ext = if crate::color_scopes::still_source(source).unwrap_or(true) { "png" } else { "mov" };
+                    path.push(format!("{stem}-color.{ext}"));
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16737,7 +16785,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "video_colorization" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.colorization_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &stop));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17039,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "video_colorization" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Grayscale image or video".into(),
+                "output" => "New PNG, PPM or MOV".into(),
+                "reference" => "Optional image or clip".into(),
+                "reference_frame" => "First frame (0)".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17277,7 +17341,8 @@ impl App {
         }
         // At most one decode is active. Discard obsolete replies and coalesce
         // edits into the latest valid request, including changes of source.
-        let request = (self.operation.kind == "color_scopes" && self.operation.action == "grade")
+        let colorization = self.operation.kind == "video_colorization";
+        let request = (colorization || (self.operation.kind == "color_scopes" && self.operation.action == "grade"))
             .then(|| self.operation.payload().ok())
             .flatten()
             .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
@@ -17287,7 +17352,7 @@ impl App {
                 object.remove("output");
                 object.remove("report");
             }
-            let key = value.to_string();
+            let key = format!("{}:{value}", self.operation.kind);
             if key != self.operation.color_preview_pending {
                 self.operation.color_frames = None;
                 self.operation.color_view = false;
@@ -17298,8 +17363,13 @@ impl App {
                 self.operation.color_preview_key = key;
                 let (tx, rx) = mpsc::channel();
                 match thread::Builder::new().spawn(move || {
-                    let result = crate::engine_cli::color_preview(&value).and_then(|(graded, scopes)| {
-                        Ok((color_frame_for_canvas(graded)?, color_frame_for_canvas(scopes)?))
+                    let pair = if colorization {
+                        crate::engine_cli::colorization_preview(&value)
+                    } else {
+                        crate::engine_cli::color_preview(&value)
+                    };
+                    let result = pair.and_then(|(left, right)| {
+                        Ok((color_frame_for_canvas(left)?, color_frame_for_canvas(right)?))
                     });
                     let _ = tx.send(result);
                 }) {
@@ -17440,6 +17510,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.colorization_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17803,12 +17874,17 @@ impl App {
                 return;
             }
         }
-        if self.operation.color_view && self.operation.kind == "color_scopes" {
+        if self.operation.color_view && (colorization || self.operation.kind == "color_scopes") {
             if let Some((graded, scopes)) = &self.operation.color_frames {
-                c.txt(x + 24, 107, width - 200, "Graded picture · post-grade scopes", 22, true, WHITE);
+                let (title, left, right) = if colorization {
+                    ("Video colorization · first frame", "Original", "Colorized")
+                } else {
+                    ("Graded picture · post-grade scopes", "Graded frame", "Scopes")
+                };
+                c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 let half = (width - 72) / 2;
-                c.txt(x + 24, 150, half, "Graded frame", 14, true, SOFT);
-                c.txt(x + 48 + half, 150, half, "Scopes", 14, true, SOFT);
+                c.txt(x + 24, 150, half, left, 14, true, SOFT);
+                c.txt(x + 48 + half, 150, half, right, 14, true, SOFT);
                 draw_color_frame(c, graded, x + 24, 174, half, h - 236);
                 draw_color_frame(c, scopes, x + 48 + half, 174, half, h - 236);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:color-close", "Back", 0);
@@ -17990,6 +18066,9 @@ impl App {
                 let key = format!("cell.{name}");
                 let value = self.operation.field(&key).to_owned();
                 let label = match (self.operation.kind, *name) {
+                    ("video_colorization", "at") => "Source frame".into(),
+                    ("video_colorization", "path") => "Colored image or clip".into(),
+                    ("video_colorization", "frame") => "Reference frame (default 0)".into(),
                     ("photo_slideshow", "path") => "Photo".into(),
                     ("photo_slideshow", "duration_ms") => "Time in milliseconds (optional)".into(),
                     ("time_remap", "bezier_first") => "Bezier first speed".into(),
@@ -18633,6 +18712,8 @@ impl App {
                     "Photos in order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
+                } else if colorization {
+                    "Reference timeline".into()
                 } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
                     "Reel sources".into()
                 } else {
@@ -18837,6 +18918,7 @@ impl App {
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
+                        ("video_colorization", "reference_selection") => "Between references".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -19091,7 +19173,22 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if colorization {
+                    match key {
+                        "source" => "Source", "output" => "Output",
+                        "reference" => "Reference for frame 0",
+                        "reference_frame" => "Frame in reference clip",
+                        "saturation" => "Saturation (1 = original strength)",
+                        "propagation" => "Temporal propagation (0–1)",
+                        "reference_strength" => "Reference strength (0–1)",
+                        "search_radius" => "Motion search radius (px)",
+                        "patch_radius" => "Patch radius (px)",
+                        "tolerance" => "Luma match tolerance",
+                        "scene_threshold" => "Scene cut threshold (0–1)",
+                        "workers" => "CPU workers",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19447,6 +19544,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if colorization {
+                "Save colorized copy"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,14 +19563,17 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.colorization_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-colorization", "Cancel export", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
         } else if self.operation.watch_folder_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
-        } else if self.operation.kind == "color_scopes" && self.operation.action == "grade" {
+        } else if colorization || (self.operation.kind == "color_scopes" && self.operation.action == "grade") {
             let label = if self.operation.color_preview_rx.is_some() { "Updating preview…" }
+                else if colorization && self.operation.color_frames.is_some() { "Before and after" }
                 else if self.operation.color_frames.is_some() { "View grade + scopes" }
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
@@ -19759,7 +19861,7 @@ impl App {
                 self.draw_audio_sessions(c, x, result_y, width, result_bottom);
                 return;
             }
-            if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
+            if (colorization || self.operation.kind == "color_scopes") && !self.operation.color_preview_error.is_empty() {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
             }
             if matches!(self.operation.kind, "halftone_print" | "watercolor_effect")
@@ -19767,14 +19869,14 @@ impl App {
             {
                 c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
             }
-            if self.operation.kind == "color_scopes" && self.operation.action == "grade"
+            if (colorization || (self.operation.kind == "color_scopes" && self.operation.action == "grade"))
                 && self.operation.last_response.is_none() && self.operation.result.is_empty()
             {
                 if let Some((graded, scopes)) = &self.operation.color_frames {
                     let half = (width - 72) / 2;
                     let available = result_bottom - result_y - 22;
-                    c.txt(x + 24, result_y, half, "Graded picture", 14, true, WHITE);
-                    c.txt(x + 48 + half, result_y, half, "Post-grade scopes", 14, true, WHITE);
+                    c.txt(x + 24, result_y, half, if colorization { "Original" } else { "Graded picture" }, 14, true, WHITE);
+                    c.txt(x + 48 + half, result_y, half, if colorization { "Colorized" } else { "Post-grade scopes" }, 14, true, WHITE);
                     draw_color_frame(c, graded, x + 24, result_y + 22, half, available);
                     draw_color_frame(c, scopes, x + 48 + half, result_y + 22, half, available);
                     return;
@@ -31919,6 +32021,113 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn video_colorization_panel_previews_exports_and_recovers_after_cancel() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("colorization-panel");
+        let source = data.path.join("landscape.pgm");
+        let output = data.path.join("result.ppm");
+        let reference = data.path.join("palette.ppm");
+        let mut pgm = b"P5\n320 180\n255\n".to_vec();
+        let mut ppm = b"P6\n320 180\n255\n".to_vec();
+        for y in 0..180i32 {
+            for x in 0..320i32 {
+                let ridge = 94 + (x-162).abs() / 4;
+                let (level, rgb) = if (x-77).pow(2) + (y-46).pow(2) < 21*21 {
+                    (218, [248, 190, 109])
+                } else if y < ridge {
+                    (134 + y as u8 / 3, [70, 155, 221])
+                } else {
+                    (88 + (x as u8 % 7), [63, 120, 47])
+                };
+                pgm.push(level);
+                ppm.extend(rgb);
+            }
+        }
+        fs::write(&source, pgm).unwrap();
+        fs::write(&reference, ppm).unwrap();
+        let saved = serde_json::json!({"saturation":0.15,"workers":2,"reference_selection":"nearest"});
+        fs::write(data.path.join("studio.json"), serde_json::json!({
+            "overrides":{"video_colorization":saved.to_string()}
+        }).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 960);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:video_colorization").unwrap();
+        assert_eq!(app.operation.display_choice("reference_selection"), "nearest");
+        let mut actions = BTreeSet::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            actions.extend(app.hits.iter().map(|h| h.action.clone()));
+        }
+        for key in ["source","output","reference","reference_frame","saturation","propagation",
+            "reference_strength","workers","search_radius","patch_radius","tolerance","scene_threshold"] {
+            assert!(actions.contains(&format!("op:field:{key}")), "{key}");
+        }
+        for key in ["op:choice:reference_selection:blend", "op:choice:reference_selection:nearest",
+            "op:choice:reference_selection:previous", "op:list:references"] {
+            assert!(actions.contains(key), "{key}");
+        }
+        app.action("op:fields:0").unwrap();
+        app.action("op:list:references").unwrap();
+        app.draw(&mut canvas);
+        for (key,value) in [("at","0"),("path",reference.to_str().unwrap()),("frame","0")] {
+            app.action(&format!("op:cell:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:choice:reference_selection:blend").unwrap();
+        for (key,value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap()),
+            ("saturation","1.15"),("propagation","0.8")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        while app.operation.color_frames.is_none() {
+            app.draw(&mut canvas);
+            assert!(Instant::now() < until, "{}", app.operation.color_preview_error);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (before, after) = app.operation.color_frames.as_ref().unwrap();
+        assert_ne!(before.rgba, after.rgba);
+        let pixels = after.rgba.clone();
+        if let Ok(folder) = std::env::var("DISC_COLORIZATION_SCREENSHOTS") {
+            canvas.save_snapshot(&format!("{folder}/colorization.png"), "Video colorization");
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            canvas.save_snapshot(&format!("{folder}/controls.png"), "Colorization controls");
+            app.action("op:fields:0").unwrap();
+        }
+        app.action("op:color-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:color-close"));
+        app.action("op:color-close").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-colorization").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancel"), "{}", app.operation.result);
+        assert!(!output.exists());
+        execute(&mut app, &mut canvas);
+        let reply = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(reply["workers"], 2);
+        assert_eq!(reply["reference_selection"], "blend");
+        assert_eq!(reply["saturation"], 1.15);
+        assert_eq!(reply["mode"], "reference");
+        let bytes = fs::read(&output).unwrap();
+        let raw = bytes.strip_prefix(b"P6\n320 180\n255\n").unwrap();
+        assert_eq!(raw.len(), 320*180*3);
+        for (a, b) in pixels.chunks_exact(4).zip(raw.chunks_exact(3)) {
+            assert_eq!(&a[..3], b);
+        }
+        let (lines, _) = operation_result_lines("video_colorization", Some(reply), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("result.ppm")));
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("already exists"), "{}", app.operation.result);
+        assert_eq!(fs::read(output).unwrap(), bytes);
     }
 
     #[test]

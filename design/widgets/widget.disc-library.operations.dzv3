@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:03f66d0b4b17cd6d536bf9cc9970f92fb90d5ee9a6d5707f554714116b29e51c",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -279,6 +279,26 @@
         "temporal_smooth:float",
         "workers:uint",
         "bitrate_kbps:uint"
+      ]
+    },
+    "video_colorization": {
+      "label": "Video colorization",
+      "description": "Leave references blank for automatic color. Save images as PNG or PPM and video as lossless MOV. Frames start at zero.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "reference:path",
+        "reference_frame:uint",
+        "saturation:float",
+        "propagation:float",
+        "reference_strength:float",
+        "reference_selection:choice:blend|nearest|previous",
+        "references:list:at.uint|path.path|frame.uint",
+        "search_radius:uint",
+        "patch_radius:uint",
+        "tolerance:float",
+        "scene_threshold:float",
+        "workers:uint"
       ]
     },
     "capture_playbooks": {

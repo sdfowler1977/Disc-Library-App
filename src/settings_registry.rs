@@ -6576,6 +6576,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",
     ),
+    (
+        "video_colorization",
+        "Grayscale image and video colorization (source, output, reference, reference_frame, references, reference_selection, reference_strength, propagation, saturation, search_radius, patch_radius, tolerance, scene_threshold, workers)",
+        r#"{"reference_selection":"blend","reference_strength":1.0,"propagation":0.75,"saturation":1.0,"search_radius":12,"patch_radius":2,"tolerance":0.08,"scene_threshold":0.26,"workers":0}"#,
+    ),
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),
     (

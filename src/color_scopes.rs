@@ -3718,7 +3718,7 @@ pub(crate) fn decode_still_luma8(path: &Path, bytes: &[u8]) -> R<(Vec<u8>, usize
 }
 
 /// Share the same content probe between destination validation and decoding.
-fn still_source(path: &Path) -> R<bool> {
+pub(crate) fn still_source(path: &Path) -> R<bool> {
     use std::io::Read;
     let mut head = [0u8; 64];
     let head_len = {
@@ -3896,7 +3896,7 @@ impl Staged {
 // The fixed-code compressor holds a dictionary of 8192 sample positions.
 const PNG_WORKSPACE: u64 = 8192 * std::mem::size_of::<usize>() as u64;
 
-fn stage_picture(path: &Path, frame: &Frame) -> R<(Staged, &'static str)> {
+pub(crate) fn stage_picture(path: &Path, frame: &Frame) -> R<(Staged, &'static str)> {
     let ext = validate_picture_output_path(path)?;
     let _encoding = reserve_budget(
         frame_resident_bytes(frame)

@@ -3412,3 +3412,22 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn video_colorization_defaults_and_user_controls_round_trip() {
+    let mut registry = SettingsRegistry::new();
+    let key = "video_colorization";
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    assert_eq!(defaults["workers"], 0);
+    assert_eq!(defaults["saturation"], 1.0);
+    assert!(defaults["propagation"].as_f64().unwrap() > 0.0);
+    assert!(defaults.get("reference").is_none());
+    let preferences = json!({
+        "propagation":0.4, "saturation":1.3, "reference_selection":"nearest",
+        "reference_strength":0.65, "workers":257, "search_radius":19, "patch_radius":4,
+        "tolerance":0.12, "scene_threshold":0.38
+    });
+    registry.set_user(key, SettingValue::Text(preferences.to_string())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&restored.get_text(key).unwrap()).unwrap(), preferences);
+}

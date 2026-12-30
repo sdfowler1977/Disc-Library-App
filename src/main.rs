@@ -38,6 +38,8 @@ mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
+mod video_colorization;
+mod colorization_operation;
 mod halftone_print;
 mod watercolor_effect;
 mod motion_tracking_masks;
