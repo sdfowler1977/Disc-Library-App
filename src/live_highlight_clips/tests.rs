@@ -24,13 +24,10 @@ fn session(dir: &Path, settings: Settings) -> Session {
         height: 64,
         scale: 1000,
         delta: 100,
-        audio: vec![AudioTrackSpec::pcm(
-            "Stereo",
-            *b"eng",
-            8000,
-            2,
-            mp4::PcmDepth::Bits16,
-        )],
+        audio: vec![SoundFormat {
+            enabled: true,
+            spec: AudioTrackSpec::pcm("Stereo", *b"eng", 8000, 2, mp4::PcmDepth::Bits16),
+        }],
         color: Some((1, 1, 1, false)),
         icc: None,
         hdr: Vec::new(),
@@ -215,6 +212,102 @@ fn defaults_use_available_cores_and_explicit_workers_remain_unclamped() {
         };
         assert_eq!(settings.schedule().unwrap().workers, cores);
         settings.workers = cores + 1;
-        assert_eq!(settings.schedule().unwrap().workers, cores + 1);
+        let schedule = settings.schedule().unwrap();
+        assert_eq!(schedule.workers, cores + 1);
+        Detector::default().measure(
+            &frame(1, 235, 0.0),
+            Some(&frame(0, 16, 0.0)),
+            &settings,
+            1000,
+            &schedule,
+        );
+        assert_eq!(schedule.observed_workers(), cores + 1);
+        settings.workers = usize::MAX;
+        assert!(settings.schedule().is_err());
     }
+}
+
+#[test]
+fn overlapping_rolls_join_even_when_bursts_exceed_the_merge_gap() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "overlap");
+    let mut session = session(
+        &dir,
+        Settings {
+            workers: 2,
+            pre_roll_ms: 200,
+            post_roll_ms: 200,
+            merge_gap_ms: 0,
+            ..Settings::default()
+        },
+    );
+    let cancel = AtomicBool::new(false);
+    for n in 0..14 {
+        let amplitude = if n == 3 || n == 7 { 0.8 } else { 0.0 };
+        session.push(frame(n, 50, amplitude), &cancel).unwrap();
+    }
+    let report = session.finish(&cancel).unwrap();
+    assert_eq!(report.clips.len(), 1);
+    let clip = &report.clips[0];
+    assert_eq!(
+        (clip.events, clip.start, clip.end, clip.frames),
+        (2, 100, 1000, 9)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn variable_durations_and_sample_boundaries_survive_a_second_cut() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "timing");
+    let mut session = session(
+        &dir,
+        Settings {
+            workers: 2,
+            pre_roll_ms: 1000,
+            post_roll_ms: 1000,
+            ..Settings::default()
+        },
+    );
+    session.format.scale = 30000;
+    session.format.delta = 1001;
+    let cancel = AtomicBool::new(false);
+    let durations = [1001_u32, 2002, 1001, 1001, 3003, 2002];
+    let mut at = 0;
+    for (i, duration) in durations.iter().enumerate() {
+        let mut picture = frame(i as u64, if i < 2 { 32 } else { 224 }, 0.0);
+        picture.start = at;
+        at += u64::from(*duration);
+        picture.end = at;
+        let count = rescale(at, 30000, 8000) - rescale(picture.start, 30000, 8000);
+        picture.audio[0] = vec![i as f64 / 16.0; 2 * count as usize];
+        session.push(picture, &cancel).unwrap();
+    }
+    let first = session.finish(&cancel).unwrap();
+    let second = process(
+        &first.clips[0].path,
+        &dir,
+        Settings {
+            prefix: "Cut".into(),
+            pre_roll_ms: 60,
+            post_roll_ms: 50,
+            audio_weight: 0.0,
+            workers: 2,
+            ..Settings::default()
+        },
+        &cancel,
+    )
+    .unwrap();
+    let clip = &second.clips[0];
+    assert_eq!((clip.start, clip.end), (1001, 8008));
+    let tracks = mp4::read_tracks(&clip.path).unwrap();
+    assert_eq!(tracks[0].sample_durations, durations[1..5]);
+    let samples = tracks[1]
+        .read_pcm_samples(&mut File::open(&clip.path).unwrap())
+        .unwrap();
+    assert_eq!(
+        samples.len() as u64,
+        (rescale(8008, 30000, 8000) - rescale(1001, 30000, 8000)) * 2
+    );
+    assert_eq!(samples[0], 1.0 / 16.0);
+    assert_eq!(*samples.last().unwrap(), 4.0 / 16.0);
+    fs::remove_dir_all(dir).unwrap();
 }

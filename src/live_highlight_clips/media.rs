@@ -169,8 +169,9 @@ impl Writer {
             writer.set_color_icc(icc.clone());
         }
         writer.set_hdr_boxes(format.hdr.clone());
-        for spec in &format.audio {
-            writer.add_audio(spec.clone());
+        for sound in &format.audio {
+            let track = writer.add_audio(sound.spec.clone());
+            writer.set_audio_default(track, sound.enabled);
         }
         let clip = Clip {
             path,
@@ -224,7 +225,8 @@ impl Writer {
         )?;
         for (i, samples) in p.audio.iter().enumerate() {
             self.writer.write_pcm_samples_f64(i, samples)?;
-            self.clip.audio_frames[i] += samples.len() as u64 / u64::from(format.audio[i].channels);
+            self.clip.audio_frames[i] +=
+                samples.len() as u64 / u64::from(format.audio[i].spec.channels);
         }
         self.clip.frames += 1;
         self.clip.end = p.end;
@@ -269,8 +271,9 @@ impl Writer {
             || audio.len() != format.audio.len()
             || audio.iter().enumerate().any(|(i, t)| {
                 t.duration_ticks != self.clip.audio_frames[i]
-                    || t.channels != format.audio[i].channels
-                    || t.sample_rate != format.audio[i].sample_rate
+                    || t.channels != format.audio[i].spec.channels
+                    || t.sample_rate != format.audio[i].spec.sample_rate
+                    || t.enabled != format.audio[i].enabled
             })
         {
             return Err("Highlight playback tracks differ from the selected interval".into());
@@ -309,7 +312,7 @@ fn delay(track: &Mp4Track, rate: u32) -> i128 {
 }
 
 impl<'a> Sound<'a> {
-    fn new(t: &'a Mp4Track, video: &Mp4Track) -> R<(Self, AudioTrackSpec)> {
+    fn new(t: &'a Mp4Track, video: &Mp4Track) -> R<(Self, SoundFormat)> {
         let (rate, channels) = (t.sample_rate, t.channels as usize);
         if channels == 0 || rate == 0 || t.timescale == 0 {
             return Err("Invalid highlight audio clock or channels".into());
@@ -351,7 +354,10 @@ impl<'a> Sound<'a> {
                 data: Vec::new(),
                 delay,
             },
-            spec,
+            SoundFormat {
+                spec,
+                enabled: t.enabled,
+            },
         ))
     }
 
@@ -455,6 +461,12 @@ pub fn process(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
         .into_iter()
         .unzip::<_, _, Vec<_>, Vec<_>>();
     let clock = video.presentation_timeline()?;
+    let mut chapters = mp4::read_chapters(source)?;
+    // The chapter list stores starts only. Its final entry runs to the
+    // end of the movie and can also cover the beginning of a later clip.
+    if let Some(last) = chapters.last_mut() {
+        last.end_ms = rescale(clock.duration_ticks, video.timescale, 1000);
+    }
     let format = Format {
         width: video.width as usize,
         height: video.height as usize,
@@ -464,7 +476,7 @@ pub fn process(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
         color: video.color_nclx,
         icc: video.color_icc.clone(),
         hdr: video.hdr_boxes.clone(),
-        chapters: mp4::read_chapters(source)?,
+        chapters,
     };
     let yolo = settings.yolo;
     let schedule = settings.schedule()?;

@@ -727,9 +727,11 @@ struct ConversionPool {
 
 impl ConversionPool {
     fn start(workers: usize) -> Option<Self> {
+        let mut threads = Vec::new();
+        threads.try_reserve_exact(workers).ok()?;
         let mut group = Self {
             pool: ThreadPool::empty(workers),
-            threads: Vec::with_capacity(workers),
+            threads,
         };
         for lane in 1..=workers {
             let pool = group.pool.clone();
@@ -809,6 +811,18 @@ impl ConversionSchedule {
 
     pub fn observed_workers(&self) -> usize {
         self.participants.load(Ordering::Relaxed)
+    }
+
+    /// Jobs with a specified pool size can surface an allocation or OS
+    /// thread failure before consuming input instead of running serially.
+    pub(crate) fn prepare_workers(&self) -> Result<(), String> {
+        if self.workers > 1 && self.pool
+            .get_or_init(|| ConversionPool::start(self.workers - 1))
+            .is_none()
+        {
+            return Err(format!("Cannot start {} conversion workers", self.workers));
+        }
+        Ok(())
     }
 
     pub fn observed_transfer(&self) -> usize {

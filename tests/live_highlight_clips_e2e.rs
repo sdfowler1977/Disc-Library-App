@@ -86,6 +86,8 @@ impl Scratch {
             1,
             PcmDepth::Bits24,
         ));
+        writer.set_audio_default(main, false);
+        writer.set_audio_default(other, true);
         let chroma = vec![128; 48 * 32];
         for n in 0..24 {
             let pixels = (0..96 * 64)
@@ -159,6 +161,7 @@ fn live_highlight_clips_cli_preserves_timeline_sound_and_crop() {
     assert_eq!(video.sample_durations, vec![100; 8]);
     assert_eq!(video.color_nclx, Some((1, 1, 1, false)));
     let mut file = File::open(&path).unwrap();
+    assert!(!tracks[1].enabled && tracks[2].enabled);
     let pcm = tracks[1].read_pcm_samples(&mut file).unwrap();
     assert_eq!(pcm.len(), 38400 * 2);
     assert_eq!(&pcm[19200..19202], &[0.75, -0.75]);
@@ -173,6 +176,8 @@ fn live_highlight_clips_cli_preserves_timeline_sound_and_crop() {
         decode(&dir.file("clips/Highlight-1600.mov")),
         [20, 20, 200, 200, 200]
     );
+    let later = mp4::read_chapters(&dir.file("clips/Highlight-1600.mov")).unwrap();
+    assert_eq!((later[0].start_ms, later[0].label.as_str()), (0, "Point"));
     let result=dir.cli(&["--live-highlight-clips",r#"{"source":"input.mov","output":"clips","prefix":"Vertical","focus_x":1.0,"visual_weight":0,"yolo":true}"#],true);
     assert!(result.contains(r#""workers":1"#), "{result}");
     let portrait = dir.file("clips/Vertical-200.mov");

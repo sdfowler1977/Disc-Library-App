@@ -96,17 +96,15 @@ impl Settings {
         } else {
             self.workers
         };
-        // Check addressability before the pool allocates its thread handles.
-        Vec::<std::thread::JoinHandle<()>>::new()
-            .try_reserve_exact(count)
-            .map_err(|e| format!("Cannot allocate {count} highlight workers: {e}"))?;
-        Ok(ConversionSchedule::new(
+        let schedule = ConversionSchedule::new(
             count,
             self.budget()
                 .to_policy(memory_budget::measure_system())
                 .runtime_limits()
                 .io_chunk_bytes,
-        ))
+        );
+        schedule.prepare_workers()?;
+        Ok(schedule)
     }
 
     fn budget(&self) -> memory_budget::BudgetConfig {
@@ -151,11 +149,16 @@ struct Format {
     height: usize,
     scale: u32,
     delta: u32,
-    audio: Vec<AudioTrackSpec>,
+    audio: Vec<SoundFormat>,
     color: Option<(u16, u16, u16, bool)>,
     icc: Option<Vec<u8>>,
     hdr: Vec<([u8; 4], Vec<u8>)>,
     chapters: Vec<MarkerSpan>,
+}
+
+struct SoundFormat {
+    spec: AudioTrackSpec,
+    enabled: bool,
 }
 
 struct Picture {
@@ -224,7 +227,7 @@ impl Detector {
         // the RMS reduction in every worker configuration. Include chroma so
         // a change between equally bright colours can still trigger a clip.
         let motion = previous.map_or(0.0, |prev| {
-            let count = schedule.workers.min(picture.y.len());
+            let count = schedule.workers;
             let sums = schedule.ordered(count, |lane| {
                 let mut sum = 0u64;
                 for (a, b) in [

@@ -372,7 +372,10 @@ fn run(
                     height,
                     scale: 1000,
                     delta,
-                    audio: vec![spec],
+                    audio: vec![SoundFormat {
+                        spec,
+                        enabled: true,
+                    }],
                     color: Some((1, 1, 1, false)),
                     icc: None,
                     hdr: Vec::new(),
