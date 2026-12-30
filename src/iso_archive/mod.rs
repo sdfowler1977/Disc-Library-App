@@ -132,7 +132,13 @@ pub fn operation_with_progress(
             detail: format!("{stage}: {done}/{total}"),
         });
     };
-    run(input, &mut report)
+    let outcome = run(input, &mut report);
+    if matches!(input["action"].as_str(), Some("dump" | "extract" | "verify"))
+        || (input.is_object() && input.get("action").is_none())
+    {
+        disc_library::job_notifications::disc(input, &outcome);
+    }
+    outcome
 }
 
 /// Run the archive on a request and report the progress of the run.
