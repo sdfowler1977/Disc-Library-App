@@ -1721,10 +1721,26 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "bloom_effect",
         "watercolor_effect",
         "halftone_print",
+        "library_playlists",
     ] {
         assert!(
             controls.get(name).is_some(),
             "the merged widget declaration lost the {name} control"
+        );
+    }
+    let playlist_fields: Vec<&str> = controls["library_playlists"]["fields"]
+        .as_array()
+        .expect("the library playlist control fields")
+        .iter()
+        .map(|field| field.as_str().expect("a field name"))
+        .collect();
+    for field in [
+        "mode:choice:sequential|shuffle|repeat_one|repeat_all",
+        "items:list:path.path",
+    ] {
+        assert!(
+            playlist_fields.contains(&field),
+            "the library playlist control lost the {field} field: {playlist_fields:?}"
         );
     }
     let posterize_fields: Vec<&str> = controls["posterize_effect"]["fields"]
@@ -1809,6 +1825,20 @@ fn the_merged_surface_keeps_both_sides_wired() {
             );
         }
     }
+    let playlists = &server.tool("library_playlists")["inputSchema"]["properties"];
+    let playlist_actions = playlists["action"]["enum"]
+        .as_array()
+        .expect("the library playlist action enum");
+    for action in ["status", "play", "set_mode"] {
+        assert!(
+            playlist_actions.iter().any(|a| a == action),
+            "the served catalog lost the library playlist {action} action"
+        );
+    }
+    assert!(
+        playlists.get("items").is_some(),
+        "the served catalog lost the library playlist items control"
+    );
 
     // Every merged operations row must validate and be described by the
     // shipped binary; a row dropped or broken on either side fails here.
@@ -1824,7 +1854,14 @@ fn the_merged_surface_keeps_both_sides_wired() {
     let rows: Value =
         serde_json::from_slice(&described.stdout).expect("--settings-describe returns JSON");
     let rows = rows.as_array().expect("an array of setting rows");
-    for key in ["posterize_effect", "kaleidoscope", "tilt_shift", "motion_blur"] {
+    for key in [
+        "posterize_effect",
+        "kaleidoscope",
+        "tilt_shift",
+        "motion_blur",
+        "bloom_effect",
+        "library_playlists",
+    ] {
         assert!(
             rows.iter()
                 .any(|row| row["key"].as_str() == Some(key)),
