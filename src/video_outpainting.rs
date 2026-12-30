@@ -276,6 +276,25 @@ impl Edge {
         let mut strip = buffer(size * self.extra, [0; 4])?;
         let context = opt.patch_size.div_ceil(4).min((self.extent / 2).max(1));
         let reach = opt.patch_size.min((self.extent - context).max(1));
+        // A translated donor would introduce a sawtooth on a colour ramp.
+        // Test the original samples once per scan line, independently for
+        // each channel. Do not infer a new slope from already clipped output.
+        let mut ramps = buffer(size, [None; 4])?;
+        let support = self.extent.min(opt.patch_size.max(4));
+        if support >= 4 {
+            for (t, channels) in ramps.iter_mut().enumerate() {
+                check(stop)?;
+                let at = |d: usize| input[self.at(start + t, -(d as isize))];
+                let (last, previous) = (at(1), at(2));
+                for c in 0..4 {
+                    let base = i64::from(last[c]);
+                    let step = base - i64::from(previous[c]);
+                    if (3..=support).all(|d| i64::from(at(d)[c]) == base - (d - 1) as i64 * step) {
+                        channels[c] = Some((base, step));
+                    }
+                }
+            }
+        }
         let mut depth = 0;
         while depth < self.extra {
             check(stop)?;
@@ -312,6 +331,9 @@ impl Edge {
                 };
                 let mut cost = 0u128;
                 for j in 1..=context {
+                    if j % 64 == 0 {
+                        check(stop)?;
+                    }
                     let d = (distance + j).min(self.extent);
                     for t in 0..size {
                         let donor = input[self.at(offset + t, -(d as isize))];
@@ -331,6 +353,9 @@ impl Edge {
             }
             let (_, offset, distance) = best;
             for t in 0..size {
+                if t % 64 == 0 {
+                    check(stop)?;
+                }
                 let last = known(t, 1);
                 let previous = known(t, 2.min(self.extent));
                 let third = known(t, 3.min(self.extent));
@@ -356,11 +381,18 @@ impl Edge {
                         (shifted + (prediction - shifted) * confidence).round() as u16
                     });
                     let blend = opt.blend * smooth(1.0 - j as f64 / (opt.feather.max(1) as f64));
-                    upcoming[j * size + t] = if opt.feather == 0 {
+                    let mut sample = if opt.feather == 0 {
                         donor
                     } else {
                         mix(donor, corrected, blend)
                     };
+                    for (c, ramp) in ramps[t].iter().enumerate() {
+                        if let Some((base, step)) = ramp {
+                            let prediction = base + (depth + j + 1) as i64 * step;
+                            sample[c] = prediction.clamp(0, i64::from(u16::MAX)) as u16;
+                        }
+                    }
+                    upcoming[j * size + t] = sample;
                 }
             }
             depth += run;
@@ -545,7 +577,7 @@ impl Match<'_> {
             return best;
         }
         let (rx, ry) = self.limits();
-        let mut step = (p.min(self.opt.search_radius) / 2).max(1) as isize;
+        let mut step = (p.min(rx.max(ry) as usize) / 2).max(1) as isize;
         loop {
             let center = best;
             for dy in [-step, 0, step] {
@@ -986,6 +1018,53 @@ mod tests {
         opt.protect_source = true;
         opt.blend = 0.0;
         assert_ne!(single, run(&opt));
+    }
+
+    #[test]
+    fn smooth_gradients_continue_through_multiple_patches_and_corners() {
+        let opt = Settings {
+            width: Some(53),
+            height: Some(42),
+            workers: 3,
+            patch_size: 6,
+            ..Settings::default()
+        };
+        let c = opt.canvas(14, 13).unwrap();
+        let ramp = |x: usize, y: usize| {
+            [
+                (x * 251 + y * 397) as u16,
+                (49152 - x * 709) as u16,
+                (y * 1025) as u16,
+                65535,
+            ]
+        };
+        let input: Vec<_> = (0..14 * 13)
+            .map(|i| ramp(i % 14 + c.left, i / 14 + c.top))
+            .collect();
+        let (pixels, _) = opt.render(14, 13, &[&input], 0, None, &|| false).unwrap();
+        for (i, &pixel) in pixels.iter().enumerate() {
+            assert_eq!(pixel, ramp(i % c.width, i / c.width));
+        }
+    }
+
+    #[test]
+    fn large_search_and_patch_sizes_use_the_available_motion_support() {
+        let opt = Settings {
+            width: Some(26),
+            workers: 1,
+            patch_size: usize::MAX,
+            search_radius: usize::MAX,
+            ..Settings::default()
+        };
+        let current = panorama(3);
+        let mut neighbour = panorama(4);
+        for p in &mut neighbour {
+            p[0] ^= 1;
+        }
+        let (_, stats) = opt
+            .render(24, 12, &[&current, &neighbour], 0, None, &|| false)
+            .unwrap();
+        assert_eq!(stats.revealed_pixels, 12);
     }
 
     #[test]

@@ -39,6 +39,34 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn video_outpainting_settings_round_trip_without_export_paths_or_consent() {
+    let key = "video_outpainting";
+    let mut registry = SettingsRegistry::new();
+    let defaults: Value = serde_json::from_str(&registry.get_text(key).unwrap()).unwrap();
+    let options = disc_library::video_outpainting::Settings::default();
+    assert_eq!(defaults["workers"], options.workers);
+    assert_eq!(defaults["protect_source"], options.protect_source);
+    assert_eq!(defaults["blend"], options.blend);
+    assert_eq!(defaults["feather"], options.feather);
+    assert_eq!(defaults["patch_size"], options.patch_size);
+    assert_eq!(defaults["candidates"], options.candidates);
+    assert_eq!(defaults["temporal_radius"], options.temporal_radius);
+    assert_eq!(defaults["temporal_strength"], options.temporal_strength);
+    assert_eq!(defaults["search_radius"], options.search_radius);
+    assert_eq!(defaults["scene_cut_threshold"], options.scene_cut_threshold);
+    assert_eq!(defaults["horizontal"], "both");
+    assert_eq!(defaults["vertical"], "both");
+    for field in ["source", "output", "overwrite"] {
+        assert!(defaults.get(field).is_none());
+    }
+    let saved = json!({"width":2451, "height":1750, "workers":129, "horizontal":"left",
+                       "protect_source":false, "temporal_strength":0.375});
+    registry.set_user(key, SettingValue::Text(saved.to_string())).unwrap();
+    let restored = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&restored.get_text(key).unwrap()).unwrap(), saved);
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 
