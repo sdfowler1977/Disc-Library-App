@@ -55,6 +55,17 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+
+// Packet sinks encode synchronously on the studio worker. Attribute the
+// conversion time inside nested output wrappers to the current video step.
+thread_local! {
+    static VIDEO_ENCODE_TIME: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+fn add_video_encode_time(duration: std::time::Duration) {
+    VIDEO_ENCODE_TIME.with(|elapsed| elapsed.set(elapsed.get() + duration));
+}
 #[path = "studio/program_camera.rs"]
 pub mod program_camera;
 #[path = "studio/guidance.rs"]
@@ -97,6 +108,13 @@ pub struct StudioStepResult {
     pub video_kind: PacketKind,
     pub audio_scheduled: bool,
     pub packets_sent: usize,
+    /// Milliseconds the picture pipeline (scene render, transitions,
+    /// filters, scaling and the overlay composite) took for this step.
+    pub render_ms: f64,
+    /// Milliseconds the codec conversion of the picture took for this step.
+    pub encoder_ms: f64,
+    /// Milliseconds the sink packet writes took for this step.
+    pub write_ms: f64,
 }
 
 /// Active program transition blending an outgoing scene into the active scene.
@@ -568,6 +586,7 @@ impl StudioSession {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
         }
+        let render_started = std::time::Instant::now();
         let active_idx = self.scenes.active;
         let policy = crate::private_data_redaction::live()?;
         if policy.enabled && self.previous_protection.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
@@ -638,10 +657,12 @@ impl StudioSession {
         }
         self.prev_processed_frame = Some(canvas.clone());
 
+        let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
         let kind = self.packetizer.next_video(pts_ms)?;
         // The picture bytes come from the ring. The buffer is handed to the
         // packet and taken back once the sinks have written it, so a step
-        // does not allocate a fresh full size buffer every time.
+        // does not allocate a fresh full size buffer every time. The output
+        // sinks perform the actual codec conversion after packet assembly.
         let mut lease = self
             .pictures
             .lease_free(RING_WAIT)
@@ -661,6 +682,8 @@ impl StudioSession {
                 lease.take_bytes().ok_or("The picture buffer is gone")?
             },
         };
+        VIDEO_ENCODE_TIME.with(|time| time.set(std::time::Duration::ZERO));
+        let write_started = std::time::Instant::now();
         let mut sent = 0;
         let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
@@ -670,6 +693,10 @@ impl StudioSession {
                 Err(_) => {}
             }
         }
+        let dispatch = write_started.elapsed();
+        let conversion = VIDEO_ENCODE_TIME.with(|time| time.take());
+        let encoder_ms = conversion.as_secs_f64() * 1000.0;
+        let write_ms = dispatch.saturating_sub(conversion).as_secs_f64() * 1000.0;
         // The picture buffer goes back into the ring once the sinks have
         // written the packet, even if a sink failed, so the ring never leaks
         // buffers.
@@ -697,6 +724,9 @@ impl StudioSession {
             video_kind: kind,
             audio_scheduled,
             packets_sent: sent,
+            render_ms,
+            encoder_ms,
+            write_ms,
         })
     }
 

@@ -2,7 +2,7 @@
 //! real recordings across Basic and Professional modes, all selectable
 //! containers (standard MP4, crash-safe Hybrid MP4 with mid-recording kill
 //! survivability, MKV, MOV, MPEG-TS, FLV, fMP4), real HEVC/FLAC/PCM/AC-3/AAC
-//! codecs, ffprobe/ffmpeg oracle checks, mode labels, --serve global mode
+//! codecs, container and payload checks, mode labels, --serve global mode
 //! switching, solo audio gating, transitions, idle meters, and relocated binary.
 
 #[path = "../src/media_pipeline/mpeg2.rs"]
@@ -146,7 +146,7 @@ impl Server {
         Self { child, addr, key }
     }
 
-    fn call(&self, name: &str, arguments: Value) -> Value {
+    fn call_raw(&self, name: &str, arguments: Value) -> Value {
         let body = json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -171,7 +171,11 @@ impl Server {
         let envelope: Value =
             serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
         assert!(envelope.get("error").is_none(), "{envelope}");
-        let result = &envelope["result"];
+        envelope["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call_raw(name, arguments);
         assert_eq!(result["isError"], false, "{name}: {result}");
         result["structuredContent"].clone()
     }
@@ -220,89 +224,8 @@ fn write_stereo_wav(path: &Path, seconds: u32, freq_l: f64, freq_r: f64) {
     fs::write(path, wav).unwrap();
 }
 
-fn ffprobe_json(path: &Path) -> Value {
-    let out = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_format",
-            "-show_streams",
-            "-of",
-            "json",
-        ])
-        .arg(path)
-        .output()
-        .expect("ffprobe must be installed in test environment");
-    assert!(
-        out.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
-fn assert_ffmpeg_decodes_cleanly(path: &Path) {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-f", "null", "-"])
-        .output()
-        .expect("ffmpeg must be installed in test environment");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success() && stderr.trim().is_empty(),
-        "ffmpeg decode reported errors on {}: status={} stderr={stderr}",
-        path.display(),
-        out.status
-    );
-}
-
-#[cfg(target_os = "linux")]
-struct XvfbSession {
-    child: Child,
-    display: String,
-}
-
-#[cfg(target_os = "linux")]
-impl XvfbSession {
-    fn start(screen_spec: &str) -> Self {
-        let mut child = Command::new("Xvfb")
-            .args(["-displayfd", "1", "-noreset", "-screen", "0", screen_spec, "-nolisten", "tcp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("Xvfb must be installed in test environment");
-        let mut line = String::new();
-        let read = BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap_or(0);
-        let num = line.trim();
-        if read == 0 || num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
-            let mut err_buf = String::new();
-            if let Some(mut se) = child.stderr.take() {
-                let _ = se.read_to_string(&mut err_buf);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "Xvfb failed to report a ready display (stdout={line:?}, stderr={err_buf})"
-            );
-        }
-        Self {
-            child,
-            display: format!(":{num}"),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for XvfbSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+#[path = "support/media_oracle.rs"]
+mod media_oracle;
 
 fn is_etxtbsy(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
@@ -372,14 +295,9 @@ fn capture_window(work: &Work, cmd: &mut Command) -> std::process::Output {
 
 fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> String {
     let bin = env!("CARGO_BIN_EXE_disc-library");
-    #[cfg(target_os = "linux")]
-    let xvfb = XvfbSession::start("640x360x24");
     let mut cmd = Command::new(bin);
     cmd.env("DISC_LIBRARY_DATA", &work.0);
     cmd.env("CUDA_VISIBLE_DEVICES", "");
-    #[cfg(target_os = "linux")]
-    cmd.env("DISPLAY", &xvfb.display);
-    cmd.env_remove("XAUTHORITY");
     cmd.args(extra_args);
     cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
     #[cfg(windows)]
@@ -403,8 +321,10 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         let dir = Path::new(start["output_directory"].as_str().unwrap());
         let files: Vec<_> = fs::read_dir(dir).unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "mp4")
-                && p.file_stem().unwrap().to_string_lossy().starts_with(title))
+            .filter(|p| {
+                p.extension().is_some_and(|ext| ext == "mp4")
+                    && p.file_stem().unwrap().to_string_lossy().starts_with(title)
+            })
             .collect();
         assert_eq!(files.len(), 1, "expected one live {title} recording in {dir:?}");
         files.into_iter().next().unwrap()
@@ -424,7 +344,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         !basic_bytes.windows(4).any(|w| w == b"moof"),
         "Basic Mode standard MP4 must not contain moof fragments"
     );
-    let probe_basic = ffprobe_json(&saved_basic);
+    let probe_basic = media_oracle::describe(&saved_basic);
     let fmt_basic = probe_basic["format"]["format_name"].as_str().unwrap();
     assert!(fmt_basic.contains("mp4"), "unexpected basic format: {fmt_basic}");
     assert_eq!(probe_basic["streams"][0]["codec_name"], "h264");
@@ -433,8 +353,11 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         .unwrap()
         .parse()
         .unwrap();
-    assert!(dur_basic > 0.2, "basic recording duration too short: {dur_basic}");
-    assert_ffmpeg_decodes_cleanly(&saved_basic);
+    assert!(
+        dur_basic > 0.2,
+        "basic recording duration too short: {dur_basic}"
+    );
+    media_oracle::verify(&saved_basic);
 
     // 2. Professional Mode default -> Hybrid MP4 (fragmented during recording, standard MP4 on stop).
     let pro_work = Work::new("pro-hybrid");
@@ -482,11 +405,17 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         !final_bytes.windows(4).any(|w| w == b"moof"),
         "Hybrid MP4 must finalize to a standard indexed MP4 with no moof fragments on clean stop"
     );
-    let probe_hybrid = ffprobe_json(&final_path);
+    let probe_hybrid = media_oracle::describe(&final_path);
     let streams = probe_hybrid["streams"].as_array().unwrap();
-    assert!(streams.iter().any(|s| s["codec_name"] == "h264"), "{probe_hybrid}");
-    assert!(streams.iter().any(|s| s["codec_name"] == "aac"), "{probe_hybrid}");
-    assert_ffmpeg_decodes_cleanly(&final_path);
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "h264"),
+        "{probe_hybrid}"
+    );
+    assert!(
+        streams.iter().any(|s| s["codec_name"] == "aac"),
+        "{probe_hybrid}"
+    );
+    media_oracle::verify(&final_path);
     drop(server);
 
     // 3. Kill mid-recording: partial Hybrid MP4 must remain playable up to the last flushed fragment!
@@ -519,7 +448,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
 
     let killed_bytes = fs::read(&killed_file).unwrap();
     assert!(killed_bytes.windows(4).any(|w| w == b"moof"));
-    let probe_killed = ffprobe_json(&killed_file);
+    let probe_killed = media_oracle::describe(&killed_file);
     let k_streams = probe_killed["streams"].as_array().unwrap();
     assert!(
         k_streams.iter().any(|s| s["codec_name"] == "h264"),
@@ -529,7 +458,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
         k_streams.iter().any(|s| s["codec_name"] == "aac"),
         "killed Hybrid MP4 missing playable AAC stream: {probe_killed}"
     );
-    assert_ffmpeg_decodes_cleanly(&killed_file);
+    media_oracle::verify(&killed_file);
 }
 
 #[test]
@@ -552,6 +481,10 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
         work.set_setting("output.video_encoder", v_enc);
         work.set_setting("output.audio_encoder", a_enc);
         work.set_setting("audio.bit_depth", &bit_depth.to_string());
+        // This scene supplies its own stereo program. Keep unrelated host
+        // microphone and desktop sounds out of the encoded reference mix.
+        work.set_setting("audio.desktop_device_1", "Disabled");
+        work.set_setting("audio.mic_device_1", "Disabled");
         work.set_setting("output.keyframe_interval_sec", "1");
 
         let media_src = work.media_fixture_with_sound("src", 110, 330.0, 550.0);
@@ -568,6 +501,10 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             let st = server.call("studio_status", json!({}));
             if st["capture"]["frames"].as_u64().unwrap_or(0) >= 12 {
                 break;
+            }
+            if st["capture"]["state"] == "finished" {
+                let summary = server.call("capture_stop", json!({}));
+                panic!("{container} recording ended before twelve frames: {summary}");
             }
             assert!(Instant::now() < deadline, "timeout waiting for frames in {container}: {st}");
             std::thread::sleep(Duration::from_millis(60));
@@ -607,7 +544,7 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             _ => unreachable!(),
         }
 
-        let probe = ffprobe_json(&out_path);
+        let probe = media_oracle::describe(&out_path);
         let fmt_name = probe["format"]["format_name"].as_str().unwrap();
         assert!(
             fmt_name.contains(expected_fmt),
@@ -622,7 +559,7 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             streams.iter().any(|s| s["codec_name"] == expected_a),
             "container {container}: expected audio codec {expected_a}, got {streams:?}"
         );
-        assert_ffmpeg_decodes_cleanly(&out_path);
+        media_oracle::verify(&out_path);
     }
 
     // Also verify CLI --capture-container writes real MKV, MOV, TS, and Hybrid MP4!
@@ -651,9 +588,9 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             }
             _ => unreachable!(),
         }
-        let probe = ffprobe_json(&out_path);
+        let probe = media_oracle::describe(&out_path);
         assert_eq!(probe["streams"][0]["codec_name"], "h264");
-        assert_ffmpeg_decodes_cleanly(&out_path);
+        media_oracle::verify(&out_path);
     }
 }
 
@@ -723,27 +660,17 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
 }
 
 fn decode_stereo_pcm_rms(path: &Path) -> (f64, f64) {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-vn", "-ac", "2", "-f", "f32le", "-"])
-        .output()
-        .expect("ffmpeg decode stereo f32le");
+    let samples = media_oracle::decoded(path).audio.remove(0);
+    let pcm: Vec<_> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert!(
-        out.status.success(),
-        "ffmpeg pcm decode failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        out.stdout.len() >= 8 * 1024,
+        pcm.len() >= 8 * 1024,
         "decoded PCM unexpectedly short ({} bytes)",
-        out.stdout.len()
+        pcm.len()
     );
     let mut sum_l = 0.0_f64;
     let mut sum_r = 0.0_f64;
     let mut count = 0usize;
-    for frame in out.stdout.chunks_exact(8) {
+    for frame in pcm.chunks_exact(8) {
         let l = f32::from_le_bytes(frame[0..4].try_into().unwrap()) as f64;
         let r = f32::from_le_bytes(frame[4..8].try_into().unwrap()) as f64;
         sum_l += l * l;
@@ -865,23 +792,21 @@ fn scene_transition_renders_real_intermediate_blended_frames_in_recorded_video()
     std::thread::sleep(Duration::from_millis(1150));
     let stopped = server.call("capture_stop", json!({}));
     let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
-    assert_ffmpeg_decodes_cleanly(&out_path);
+    media_oracle::verify(&out_path);
 
-    let raw = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&out_path)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-        .output()
-        .expect("ffmpeg rawvideo rgb24");
-    assert!(raw.status.success());
+    let raw: Vec<_> = media_oracle::decoded(&out_path)
+        .video
+        .iter()
+        .flat_map(media_oracle::rgb)
+        .collect();
     let frame_bytes = 96 * 64 * 3;
-    assert!(raw.stdout.len() >= frame_bytes * 10);
+    assert!(raw.len() >= frame_bytes * 10);
 
     let mut blue_frames = 0usize;
     let mut blended_frames = 0usize;
     let mut red_frames = 0usize;
     let mut means = Vec::new();
-    for frame in raw.stdout.chunks_exact(frame_bytes) {
+    for frame in raw.chunks_exact(frame_bytes) {
         let mut r_sum = 0u64;
         let mut b_sum = 0u64;
         let px_count = (96 * 64) as u64;
@@ -980,7 +905,7 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
     }
     let stopped = server.call("capture_stop", json!({}));
     let main_out = PathBuf::from(stopped["output"].as_str().unwrap());
-    let probe = ffprobe_json(&main_out);
+    let probe = media_oracle::describe(&main_out);
     let streams = probe["streams"].as_array().unwrap();
     let v_stream = streams.iter().find(|s| s["codec_type"] == "video").unwrap();
     let a_stream = streams.iter().find(|s| s["codec_type"] == "audio").unwrap();
@@ -1010,7 +935,7 @@ fn operational_settings_change_real_output_idle_meters_are_zero_and_mixer_is_unc
             .expect("proxy_output deliverable"),
     );
     assert!(proxy_path.is_file());
-    assert_ffmpeg_decodes_cleanly(&proxy_path);
+    media_oracle::verify(&proxy_path);
 }
 
 #[test]
@@ -1116,13 +1041,9 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
 
     // 2c. Relocated GUI --snapshot succeeds without design/ on disk,
     //     and renders real distinct Preview (Amber) and Program (Blue) monitor pictures.
-    #[cfg(target_os = "linux")]
-    let xvfb = XvfbSession::start("1600x1000x24");
     for screen in ["settings", "studio", "capture"] {
         let png = snap_dir.join(format!("{screen}.png"));
         let mut snap_cmd = Command::new(&reloc_bin);
-        #[cfg(target_os = "linux")]
-        snap_cmd.env("DISPLAY", &xvfb.display);
         snap_cmd
             .current_dir(&run_cwd)
             .env("DISC_LIBRARY_DATA", &data_dir)
@@ -1148,22 +1069,14 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     }
 
     let studio_png = snap_dir.join("studio.png");
-    let probe_png = ffprobe_json(&studio_png);
-    let png_w = probe_png["streams"][0]["width"].as_u64().unwrap() as usize;
-    let png_h = probe_png["streams"][0]["height"].as_u64().unwrap() as usize;
-    let raw_png = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(&studio_png)
-        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-        .output()
-        .unwrap();
-    assert!(raw_png.status.success() && raw_png.stdout.len() == png_w * png_h * 3);
+    let (png_w, png_h, raw_png) = media_oracle::png(&studio_png);
+    assert_eq!(raw_png.len(), png_w * png_h * 3);
     // Sample Preview monitor center (~18% x, ~25% y) and Program monitor center (~53% x, ~25% y).
     let sample_rgb = |nx: f64, ny: f64| -> [u8; 3] {
         let px = ((png_w as f64 * nx) as usize).min(png_w - 1);
         let py = ((png_h as f64 * ny) as usize).min(png_h - 1);
         let off = (py * png_w + px) * 3;
-        [raw_png.stdout[off], raw_png.stdout[off + 1], raw_png.stdout[off + 2]]
+        [raw_png[off], raw_png[off + 1], raw_png[off + 2]]
     };
     let pvw_px = sample_rgb(0.18, 0.25);
     let pgm_px = sample_rgb(0.53, 0.25);
@@ -1185,7 +1098,7 @@ fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
         let receipt = run_cli_screen_capture(&work, &target, extra);
         assert!(target.is_file(), "{timing} capture missing: {receipt}");
 
-        let probe = ffprobe_json(&target);
+        let probe = media_oracle::describe(&target);
         let dur: f64 = probe["format"]["duration"]
             .as_str()
             .unwrap()
@@ -1213,7 +1126,7 @@ fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
                 "CFR 1s capture at 30fps must emit held frames to cover wall time, got {nb_frames} frames (dur={dur}s)"
             );
         }
-        assert_ffmpeg_decodes_cleanly(&target);
+        media_oracle::verify(&target);
     }
 }
 
@@ -1305,4 +1218,884 @@ fn nle_all_discrete_exports_twelve_and_eighty_distinct_channels_end_to_end() {
         }
         assert!(saw_xml && saw_edl && saw_aaf);
     }
+}
+
+#[derive(Debug)]
+struct VerifiedFlvReport {
+    has_video_flag: bool,
+    has_audio_flag: bool,
+    has_on_metadata: bool,
+    metadata_duration_sec: Option<f64>,
+    metadata_width: Option<f64>,
+    metadata_height: Option<f64>,
+    metadata_audio_codec_id: Option<f64>,
+    metadata_audio_sample_rate: Option<f64>,
+    metadata_stereo: Option<bool>,
+    metadata_has_audio_track_map: bool,
+    avc_sequence_headers: usize,
+    video_width: usize,
+    video_height: usize,
+    video_keyframes: usize,
+    video_frames_decoded: usize,
+    video_mean_luma: f64,
+    aac_sequence_headers: usize,
+    aac_raw_frames: usize,
+    aac_sample_rate: Option<u32>,
+    aac_channels: Option<u16>,
+    audio_header_bytes: Vec<u8>,
+    enhanced_audio_tags: usize,
+    audio_param_changes: usize,
+    audio_rms_per_channel: Vec<f64>,
+    total_media_tags: usize,
+}
+
+fn amf0_read_u16(buf: &[u8], pos: &mut usize) -> Option<u16> {
+    let bytes = buf.get(*pos..*pos + 2)?;
+    *pos += 2;
+    Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+}
+
+fn amf0_read_string<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let len = usize::from(amf0_read_u16(buf, pos)?);
+    let slice = buf.get(*pos..*pos + len)?;
+    *pos += len;
+    std::str::from_utf8(slice).ok()
+}
+
+fn amf0_skip_value(buf: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 8 || *pos >= buf.len() {
+        return None;
+    }
+    let marker = buf[*pos];
+    *pos += 1;
+    match marker {
+        0x00 => {
+            *pos = pos.checked_add(8)?;
+            (*pos <= buf.len()).then_some(())
+        }
+        0x01 => {
+            *pos = pos.checked_add(1)?;
+            (*pos <= buf.len()).then_some(())
+        }
+        0x02 => {
+            let len = usize::from(amf0_read_u16(buf, pos)?);
+            *pos = pos.checked_add(len)?;
+            (*pos <= buf.len()).then_some(())
+        }
+        0x03 => {
+            loop {
+                if buf.get(*pos..*pos + 3) == Some(&[0x00, 0x00, 0x09]) {
+                    *pos += 3;
+                    return Some(());
+                }
+                let _key = amf0_read_string(buf, pos)?;
+                amf0_skip_value(buf, pos, depth + 1)?;
+            }
+        }
+        0x05 | 0x06 => Some(()),
+        0x08 => {
+            *pos = pos.checked_add(4)?;
+            if *pos > buf.len() {
+                return None;
+            }
+            loop {
+                if buf.get(*pos..*pos + 3) == Some(&[0x00, 0x00, 0x09]) {
+                    *pos += 3;
+                    return Some(());
+                }
+                let _key = amf0_read_string(buf, pos)?;
+                amf0_skip_value(buf, pos, depth + 1)?;
+            }
+        }
+        0x0A => {
+            let raw = buf.get(*pos..*pos + 4)?;
+            *pos += 4;
+            let count = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+            for _ in 0..count {
+                amf0_skip_value(buf, pos, depth + 1)?;
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn parse_flv_on_metadata(payload: &[u8], report: &mut VerifiedFlvReport) {
+    let mut pos = 0usize;
+    if payload.get(pos) != Some(&0x02) {
+        return;
+    }
+    pos += 1;
+    let Some(name) = amf0_read_string(payload, &mut pos) else {
+        return;
+    };
+    if name != "onMetaData" {
+        return;
+    }
+    report.has_on_metadata = true;
+    let Some(&marker) = payload.get(pos) else {
+        return;
+    };
+    pos += 1;
+    match marker {
+        0x08 => {
+            if pos + 4 > payload.len() {
+                return;
+            }
+            pos += 4; // ECMA array count hint
+        }
+        0x03 => {}
+        _ => return,
+    }
+    while pos + 3 <= payload.len() {
+        if payload.get(pos..pos + 3) == Some(&[0x00, 0x00, 0x09]) {
+            break;
+        }
+        let Some(key) = amf0_read_string(payload, &mut pos) else {
+            break;
+        };
+        if key == "audioTrackIdInfoMap" {
+            report.metadata_has_audio_track_map = true;
+        }
+        let Some(&val_marker) = payload.get(pos) else {
+            break;
+        };
+        match (key, val_marker) {
+            ("duration", 0x00) if pos + 9 <= payload.len() => {
+                let raw: [u8; 8] = payload[pos + 1..pos + 9].try_into().unwrap();
+                report.metadata_duration_sec = Some(f64::from_be_bytes(raw));
+                pos += 9;
+            }
+            ("width", 0x00) if pos + 9 <= payload.len() => {
+                let raw: [u8; 8] = payload[pos + 1..pos + 9].try_into().unwrap();
+                report.metadata_width = Some(f64::from_be_bytes(raw));
+                pos += 9;
+            }
+            ("height", 0x00) if pos + 9 <= payload.len() => {
+                let raw: [u8; 8] = payload[pos + 1..pos + 9].try_into().unwrap();
+                report.metadata_height = Some(f64::from_be_bytes(raw));
+                pos += 9;
+            }
+            ("audiocodecid", 0x00) if pos + 9 <= payload.len() => {
+                let raw: [u8; 8] = payload[pos + 1..pos + 9].try_into().unwrap();
+                report.metadata_audio_codec_id = Some(f64::from_be_bytes(raw));
+                pos += 9;
+            }
+            ("audiosamplerate", 0x00) if pos + 9 <= payload.len() => {
+                let raw: [u8; 8] = payload[pos + 1..pos + 9].try_into().unwrap();
+                report.metadata_audio_sample_rate = Some(f64::from_be_bytes(raw));
+                pos += 9;
+            }
+            ("stereo", 0x01) if pos + 2 <= payload.len() => {
+                report.metadata_stereo = Some(payload[pos + 1] != 0);
+                pos += 2;
+            }
+            _ => {
+                if amf0_skip_value(payload, &mut pos, 0).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn verify_flv_h264_aac_in_house(work: &Work, path: &Path) -> VerifiedFlvReport {
+    use disc_library::media_pipeline::{
+        aac_lc::{validate_aac_lc_config, AacLcStreamDecoder},
+        h264::{verify_avcc_sample_clean_with_len_size, BaselineH264Decoder},
+        legacy::probe_flv,
+        source::VIDEO_H264,
+    };
+
+    // Cross-check with Disc Library's built-in CLI output audit and FLV prober.
+    let audit_out = work
+        .command()
+        .args(["--output-audit", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        audit_out.status.success(),
+        "--output-audit failed on {}: {}",
+        path.display(),
+        String::from_utf8_lossy(&audit_out.stderr)
+    );
+    let audit_json: Value = serde_json::from_slice(&audit_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid --output-audit JSON on {}: {e}; stdout={}",
+            path.display(),
+            String::from_utf8_lossy(&audit_out.stdout)
+        )
+    });
+    assert_eq!(
+        audit_json["container"], "flv",
+        "expected FLV container from --output-audit: {audit_json}"
+    );
+    assert_eq!(
+        audit_json["clean"], true,
+        "FLV output audit reported findings: {audit_json}"
+    );
+
+    let probed = probe_flv(path)
+        .unwrap_or_else(|e| panic!("in-house probe_flv failed on {}: {e}", path.display()));
+    assert_eq!(
+        probed.video, VIDEO_H264,
+        "probe_flv must identify H.264 video in {}",
+        path.display()
+    );
+    assert!(
+        probed.size.0 > 0 && probed.size.1 > 0,
+        "probe_flv must report valid dimensions for {}: {:?}",
+        path.display(),
+        probed.size
+    );
+
+    let bytes = fs::read(path).unwrap();
+    assert!(
+        bytes.len() >= 13 && &bytes[0..4] == b"FLV\x01",
+        "invalid FLV header in {}",
+        path.display()
+    );
+    let flags = bytes[4];
+    assert_eq!(
+        flags & !0x05,
+        0,
+        "FLV header has invalid reserved flag bits 0x{flags:02X}"
+    );
+    let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    assert!(
+        data_offset >= 9 && data_offset + 4 <= bytes.len(),
+        "FLV data_offset out of bounds: {data_offset}"
+    );
+    let leading_prev_size = u32::from_be_bytes([
+        bytes[data_offset],
+        bytes[data_offset + 1],
+        bytes[data_offset + 2],
+        bytes[data_offset + 3],
+    ]);
+    assert_eq!(leading_prev_size, 0, "FLV PreviousTagSize0 must be 0");
+
+    let mut report = VerifiedFlvReport {
+        has_video_flag: (flags & 0x01) != 0,
+        has_audio_flag: (flags & 0x04) != 0,
+        has_on_metadata: false,
+        metadata_duration_sec: None,
+        metadata_width: None,
+        metadata_height: None,
+        metadata_audio_codec_id: None,
+        metadata_audio_sample_rate: None,
+        metadata_stereo: None,
+        metadata_has_audio_track_map: false,
+        avc_sequence_headers: 0,
+        video_width: 0,
+        video_height: 0,
+        video_keyframes: 0,
+        video_frames_decoded: 0,
+        video_mean_luma: 0.0,
+        aac_sequence_headers: 0,
+        aac_raw_frames: 0,
+        aac_sample_rate: None,
+        aac_channels: None,
+        audio_header_bytes: Vec::new(),
+        enhanced_audio_tags: 0,
+        audio_param_changes: 0,
+        audio_rms_per_channel: Vec::new(),
+        total_media_tags: 0,
+    };
+
+    let mut pos = data_offset + 4;
+    let mut nal_length_size = 4usize;
+    let mut h264_dec: Option<BaselineH264Decoder> = None;
+    let mut aac_dec: Option<AacLcStreamDecoder> = None;
+    let mut decoded_pcm: Vec<f32> = Vec::new();
+    let mut first_audio_hdr: Option<u8> = None;
+    let mut luma_sum = 0.0f64;
+    let mut last_video_ts: Option<u32> = None;
+    let mut last_audio_ts: Option<u32> = None;
+
+    while pos < bytes.len() {
+        assert!(
+            pos + 11 <= bytes.len(),
+            "truncated FLV tag header at offset {pos} in {}",
+            path.display()
+        );
+        let tag_type = bytes[pos];
+        let data_size = ((bytes[pos + 1] as usize) << 16)
+            | ((bytes[pos + 2] as usize) << 8)
+            | (bytes[pos + 3] as usize);
+        let ts_ms = ((bytes[pos + 7] as u32) << 24)
+            | ((bytes[pos + 4] as u32) << 16)
+            | ((bytes[pos + 5] as u32) << 8)
+            | (bytes[pos + 6] as u32);
+        assert_eq!(
+            &bytes[pos + 8..pos + 11],
+            &[0, 0, 0],
+            "FLV tag StreamID must be 0 at offset {pos}"
+        );
+        let payload_start = pos + 11;
+        let payload_end = payload_start + data_size;
+        assert!(
+            payload_end + 4 <= bytes.len(),
+            "truncated FLV tag payload at offset {pos} in {}",
+            path.display()
+        );
+        let prev_size = u32::from_be_bytes([
+            bytes[payload_end],
+            bytes[payload_end + 1],
+            bytes[payload_end + 2],
+            bytes[payload_end + 3],
+        ]) as usize;
+        assert_eq!(
+            prev_size,
+            11 + data_size,
+            "FLV PreviousTagSize mismatch at offset {pos}"
+        );
+        let payload = &bytes[payload_start..payload_end];
+
+        match tag_type {
+            0x12 => {
+                parse_flv_on_metadata(payload, &mut report);
+            }
+            0x09 => {
+                assert!(
+                    payload.len() >= 5,
+                    "truncated FLV video tag payload ({} bytes) at offset {pos}",
+                    payload.len()
+                );
+                let first = payload[0];
+                let is_ex = (first & 0x80) != 0;
+                let frame_type = (first >> 4) & 0x07;
+                let codec_id = first & 0x0F;
+                assert!(
+                    !is_ex && codec_id == 7,
+                    "expected standard FLV AVC video tag (codec_id=7), got 0x{first:02X}"
+                );
+                let avc_pkt_type = payload[1];
+                match avc_pkt_type {
+                    0 => {
+                        let avcc = &payload[5..];
+                        assert!(
+                            avcc.len() >= 7 && avcc[0] == 1,
+                            "invalid AVCDecoderConfigurationRecord in {}",
+                            path.display()
+                        );
+                        nal_length_size = usize::from(avcc[4] & 0x03) + 1;
+                        let dec = BaselineH264Decoder::from_avcc(avcc).unwrap_or_else(|e| {
+                            panic!("in-house H.264 avcC parse failed on {}: {e}", path.display())
+                        });
+                        h264_dec = Some(dec);
+                        report.avc_sequence_headers += 1;
+                    }
+                    1 => {
+                        assert!(
+                            frame_type == 1 || frame_type == 2,
+                            "unexpected AVC frame_type {frame_type}"
+                        );
+                        if report.video_frames_decoded == 0 {
+                            assert_eq!(
+                                frame_type, 1,
+                                "first coded FLV video frame must be an IDR keyframe"
+                            );
+                        }
+                        if frame_type == 1 {
+                            report.video_keyframes += 1;
+                        }
+                        if let Some(prev) = last_video_ts {
+                            assert!(
+                                ts_ms >= prev,
+                                "non-monotonic FLV video timestamp: {ts_ms} < {prev}"
+                            );
+                        }
+                        last_video_ts = Some(ts_ms);
+                        let sample = &payload[5..];
+                        assert!(!sample.is_empty(), "empty FLV AVC NALU payload");
+                        verify_avcc_sample_clean_with_len_size(sample, nal_length_size)
+                            .unwrap_or_else(|e| {
+                                panic!("AVCC sample failed cleanliness check: {e}")
+                            });
+                        let dec = h264_dec
+                            .as_mut()
+                            .expect("AVC sequence header must precede video frames");
+                        let frame = dec.decode_avcc_sample(sample).unwrap_or_else(|e| {
+                            panic!(
+                                "in-house H.264 decode failed on frame {} of {}: {e}",
+                                report.video_frames_decoded,
+                                path.display()
+                            )
+                        });
+                        assert!(frame.width > 0 && frame.height > 0);
+                        if report.video_width == 0 {
+                            report.video_width = frame.width;
+                            report.video_height = frame.height;
+                        } else {
+                            assert_eq!(
+                                (frame.width, frame.height),
+                                (report.video_width, report.video_height),
+                                "decoded H.264 frame dimensions changed mid-stream"
+                            );
+                        }
+                        let mean_y = frame.y.iter().map(|&v| f64::from(v)).sum::<f64>()
+                            / frame.y.len().max(1) as f64;
+                        luma_sum += mean_y;
+                        report.video_frames_decoded += 1;
+                        report.total_media_tags += 1;
+                    }
+                    2 => {}
+                    other => panic!("unexpected FLV AVC packet type {other}"),
+                }
+            }
+            0x08 => {
+                assert!(!payload.is_empty(), "empty FLV audio tag at offset {pos}");
+                let hdr = payload[0];
+                if !report.audio_header_bytes.contains(&hdr) {
+                    report.audio_header_bytes.push(hdr);
+                }
+                let sound_format = hdr >> 4;
+                if sound_format == 9 {
+                    report.enhanced_audio_tags += 1;
+                }
+                // Standard FLV demuxers emit PARAM_CHANGE side data whenever audio tag
+                // header parameters (SoundFormat/SoundRate/SoundSize/SoundType) change
+                // mid-stream — such as when Enhanced FLV 0x95 tags interleave with 0xAF.
+                if let Some(first_hdr) = first_audio_hdr {
+                    if hdr != first_hdr {
+                        report.audio_param_changes += 1;
+                    }
+                } else {
+                    first_audio_hdr = Some(hdr);
+                }
+                match sound_format {
+                    10 => {
+                        assert!(payload.len() >= 2, "truncated FLV AAC tag");
+                        match payload[1] {
+                            0 => {
+                                let (sr, ch) = validate_aac_lc_config(&payload[2..])
+                                    .unwrap_or_else(|e| {
+                                        panic!("invalid FLV AAC-LC AudioSpecificConfig: {e}")
+                                    });
+                                if let (Some(prev_sr), Some(prev_ch)) =
+                                    (report.aac_sample_rate, report.aac_channels)
+                                {
+                                    if (prev_sr, prev_ch) != (sr, ch) {
+                                        report.audio_param_changes += 1;
+                                    }
+                                }
+                                assert_eq!(
+                                    report.aac_raw_frames, 0,
+                                    "mid-stream AAC sequence header triggers parameter change"
+                                );
+                                report.aac_sample_rate = Some(sr);
+                                report.aac_channels = Some(ch);
+                                report.aac_sequence_headers += 1;
+                                aac_dec = Some(
+                                    AacLcStreamDecoder::new(usize::from(ch), sr).unwrap_or_else(
+                                        |e| panic!("in-house AAC-LC decoder init failed: {e}"),
+                                    ),
+                                );
+                            }
+                            1 => {
+                                assert!(payload.len() > 2, "empty FLV AAC raw frame");
+                                if let Some(prev) = last_audio_ts {
+                                    assert!(
+                                        ts_ms >= prev,
+                                        "non-monotonic FLV audio timestamp: {ts_ms} < {prev}"
+                                    );
+                                }
+                                last_audio_ts = Some(ts_ms);
+                                let dec = aac_dec
+                                    .as_mut()
+                                    .expect("AAC sequence header must precede raw AAC frames");
+                                dec.decode_frame(&payload[2..], &mut decoded_pcm)
+                                    .unwrap_or_else(|e| {
+                                        panic!(
+                                            "in-house AAC-LC decode failed on frame {} of {}: {e}",
+                                            report.aac_raw_frames,
+                                            path.display()
+                                        )
+                                    });
+                                report.aac_raw_frames += 1;
+                                report.total_media_tags += 1;
+                            }
+                            other => panic!("unexpected FLV AAC packet type {other}"),
+                        }
+                    }
+                    3 => {
+                        // Linear PCM little-endian (if emitted by a capture path).
+                        let pcm_bytes = &payload[1..];
+                        assert!(
+                            !pcm_bytes.is_empty() && pcm_bytes.len() % 2 == 0,
+                            "invalid FLV PCM audio tag payload length {}",
+                            pcm_bytes.len()
+                        );
+                        for chunk in pcm_bytes.chunks_exact(2) {
+                            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                            decoded_pcm.push(f32::from(s) / 32768.0);
+                        }
+                        report.total_media_tags += 1;
+                    }
+                    other => {
+                        panic!(
+                            "unexpected FLV audio SoundFormat {other} (header 0x{hdr:02X}) in {}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            other => panic!("unexpected FLV tag type 0x{other:02X} at offset {pos}"),
+        }
+
+        pos = payload_end + 4;
+    }
+
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "FLV parser did not consume exact file length"
+    );
+    assert_eq!(
+        (probed.size.0 as usize, probed.size.1 as usize),
+        (report.video_width, report.video_height),
+        "probe_flv dimensions must match decoded H.264 frame dimensions"
+    );
+    if report.video_frames_decoded > 0 {
+        report.video_mean_luma = luma_sum / report.video_frames_decoded as f64;
+    }
+    if !decoded_pcm.is_empty() {
+        assert!(
+            decoded_pcm.iter().all(|s| s.is_finite()),
+            "decoded FLV audio contains non-finite samples"
+        );
+        let ch = usize::from(report.aac_channels.unwrap_or_else(|| {
+            if first_audio_hdr.is_some_and(|h| (h & 0x01) != 0) {
+                2
+            } else {
+                1
+            }
+        }));
+        let frames = decoded_pcm.len() / ch;
+        assert!(frames > 0, "decoded FLV audio has zero sample frames");
+        let mut sums = vec![0.0f64; ch];
+        for frame in decoded_pcm.chunks_exact(ch) {
+            for (c, &s) in frame.iter().enumerate() {
+                sums[c] += f64::from(s) * f64::from(s);
+            }
+        }
+        report.audio_rms_per_channel = sums
+            .into_iter()
+            .map(|sq| (sq / frames as f64).sqrt())
+            .collect();
+    }
+
+    report
+}
+
+fn run_cli_screen_capture_product_only(
+    work: &Work,
+    out_path: &Path,
+    extra_args: &[&str],
+) -> String {
+    let bin = env!("CARGO_BIN_EXE_disc-library");
+    // Exercise the real CLI `--capture-test` path using only the product's own
+    // native OS display capture (no Xvfb or any other third-party program).
+    // Bound the grab to a small region via `capture.region` so software H.264
+    // encoding stays fast and deterministic across desktop resolutions.
+    work.set_setting("capture.region", "0,0,320,240");
+    let mut cmd = Command::new(bin);
+    cmd.env("DISC_LIBRARY_DATA", &work.0);
+    cmd.env("CUDA_VISIBLE_DEVICES", "");
+    cmd.args(extra_args);
+    cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
+    #[cfg(windows)]
+    let out = capture_window(work, &mut cmd);
+    #[cfg(not(windows))]
+    let out = output_retrying_etxtbsy(&mut cmd);
+    assert!(
+        out.status.success(),
+        "CLI product-only screen capture failed (args={extra_args:?}): stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn run_product_output_audit(work: &Work, path: &Path) -> Value {
+    let out = work
+        .command()
+        .args(["--output-audit", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "--output-audit failed on {}: stdout={} stderr={}",
+        path.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn flv_aac_recording_emits_no_param_change_and_isolates_scoped_failures() {
+    let work = Work::new("flv-aac-no-param-change");
+    // 0. Truthful settings contract before and after selecting FLV:
+    //    default MP4 advertises speech_boost.enabled=true with no FLV notice;
+    //    switching output.container=flv advertises speech_boost.enabled=false
+    //    (built-in default) with an explicit FLV single-track compatibility notice.
+    let mp4_boost = work.get_setting("speech_boost.enabled");
+    assert_eq!(mp4_boost["value"], json!(true), "{mp4_boost}");
+    assert_eq!(mp4_boost["default"], json!(true), "{mp4_boost}");
+    assert!(
+        mp4_boost.get("notice").is_none(),
+        "non-FLV container should not carry FLV single-track notice: {mp4_boost}"
+    );
+
+    work.set_setting("capture.mode", "professional");
+    work.set_setting("output.container", "flv");
+    work.set_setting("output.video_encoder", "h264");
+    work.set_setting("output.audio_encoder", "aac");
+    work.set_setting("audio.bit_depth", "16");
+    work.set_setting("output.keyframe_interval_sec", "1");
+
+    let flv_boost = work.get_setting("speech_boost.enabled");
+    assert_eq!(flv_boost["value"], json!(false), "{flv_boost}");
+    assert_eq!(flv_boost["default"], json!(false), "{flv_boost}");
+    assert_eq!(flv_boost["origin"], json!("built-in default"), "{flv_boost}");
+    assert!(
+        flv_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "FLV default speech_boost.enabled must include truthful FLV notice: {flv_boost}"
+    );
+
+    let media_src = work.media_fixture_with_sound("flv_src", 115, 440.0, 660.0);
+    let server = Server::start(&work);
+
+    // Served RPC settings_get and studio_status must match the CLI contract truthfully.
+    let rpc_boost = server.call("settings_get", json!({"key": "speech_boost.enabled"}));
+    assert_eq!(rpc_boost["value"], json!(false), "{rpc_boost}");
+    assert_eq!(rpc_boost["default"], json!(false), "{rpc_boost}");
+    assert!(
+        rpc_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "served settings_get must include FLV notice: {rpc_boost}"
+    );
+    let status_before = server.call("studio_status", json!({}));
+    assert_eq!(
+        status_before["capture_settings"]["speech_boost_track_enabled"],
+        json!(false),
+        "{status_before}"
+    );
+    assert!(
+        status_before["capture_settings"]["speech_boost_notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "studio_status must include FLV speech_boost notice: {status_before}"
+    );
+
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("scene_new", json!({"name": "FlvScene", "width": 96, "height": 64}));
+    server.call(
+        "source_switch",
+        json!({"kind": "media", "id": media_src, "scene": "FlvScene"}),
+    );
+
+    // 1. Scoped failure: invalid codec selection and missing-scene capture_start must fail
+    //    cleanly via served RPC without wedging or degrading the server or unrelated workflows.
+    let refused_codec = server.call_raw("encode_profile", json!({"codec": "vp8", "preference": "software"}));
+    assert_eq!(
+        refused_codec["isError"], true,
+        "unsupported studio encode_profile codec must fail cleanly via served RPC: {refused_codec}"
+    );
+    let refused_start = server.call_raw("capture_start", json!({"name": "refused_missing", "scene": "NoSuchScene"}));
+    assert_eq!(
+        refused_start["isError"], true,
+        "capture_start on a nonexistent scene must fail cleanly via served RPC: {refused_start}"
+    );
+    let unrelated_status = server.call("studio_status", json!({}));
+    assert_eq!(
+        unrelated_status["workspace"]["container"],
+        json!("flv"),
+        "scoped failures must leave studio_status healthy: {unrelated_status}"
+    );
+
+    // 2. Ordinary FLV H.264 + AAC recording immediately after the scoped failures must succeed.
+    server.call("encode_profile", json!({"codec": "h264", "preference": "software"}));
+    server.call("capture_start", json!({"name": "clean_flv_aac", "scene": "FlvScene"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 14 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for FLV frames: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped = server.call("capture_stop", json!({}));
+    let out_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    assert!(out_path.is_file(), "missing FLV output: {stopped}");
+
+    let rpc_audit = run_product_output_audit(&work, &out_path);
+    assert_eq!(rpc_audit["container"], json!("flv"), "{rpc_audit}");
+    assert_eq!(rpc_audit["clean"], json!(true), "{rpc_audit}");
+
+    // Verify FLV container, H.264 video, AAC-LC audio, and zero PARAM_CHANGE transitions in-house.
+    let flv = verify_flv_h264_aac_in_house(&work, &out_path);
+    assert!(
+        flv.has_video_flag && flv.has_audio_flag,
+        "expected both video and audio flags in FLV header: {flv:?}"
+    );
+    assert!(
+        flv.has_on_metadata,
+        "expected AMF0 onMetaData script tag in FLV: {flv:?}"
+    );
+    assert!(
+        flv.metadata_duration_sec.is_some_and(|d| d > 0.0),
+        "expected positive FLV metadata duration: {flv:?}"
+    );
+    assert_eq!(flv.metadata_width, Some(96.0));
+    assert_eq!(flv.metadata_height, Some(64.0));
+    assert_eq!(flv.metadata_audio_codec_id, Some(10.0));
+    assert_eq!(flv.metadata_audio_sample_rate, Some(48_000.0));
+    assert_eq!(flv.metadata_stereo, Some(true));
+    assert!(
+        !flv.metadata_has_audio_track_map,
+        "default FLV AAC recording must not advertise Enhanced FLV audioTrackIdInfoMap: {flv:?}"
+    );
+    assert_eq!(flv.avc_sequence_headers, 1);
+    assert_eq!((flv.video_width, flv.video_height), (96, 64));
+    assert!(
+        flv.video_keyframes >= 1 && flv.video_frames_decoded >= 14,
+        "expected >=14 decoded H.264 frames with at least one keyframe: {flv:?}"
+    );
+    assert!(
+        (60.0..=180.0).contains(&flv.video_mean_luma),
+        "decoded FLV H.264 luma should reflect the 115-luma scene, got {:.2}",
+        flv.video_mean_luma
+    );
+    assert_eq!(
+        flv.enhanced_audio_tags, 0,
+        "default FLV AAC recording must emit zero Enhanced FLV audio tags (0x95): {flv:?}"
+    );
+    assert_eq!(
+        flv.audio_param_changes, 0,
+        "FLV AAC stream must have zero audio header/config transitions (no PARAM_CHANGE): {flv:?}"
+    );
+    assert_eq!(
+        flv.audio_header_bytes,
+        vec![0xAF],
+        "every FLV AAC audio tag must carry legacy 0xAF header: {flv:?}"
+    );
+    assert_eq!(flv.aac_sequence_headers, 1);
+    assert!(
+        flv.aac_raw_frames >= 10,
+        "expected >=10 decoded AAC-LC audio frames: {flv:?}"
+    );
+    assert_eq!(flv.aac_sample_rate, Some(48_000));
+    assert_eq!(flv.aac_channels, Some(2));
+    assert_eq!(flv.audio_rms_per_channel.len(), 2);
+    let (rms_l, rms_r) = (flv.audio_rms_per_channel[0], flv.audio_rms_per_channel[1]);
+    assert!(
+        rms_l > 0.05 && rms_r > 0.05,
+        "decoded FLV AAC stereo audio must be real non-silent sound: L={rms_l}, R={rms_r}"
+    );
+    assert!(flv.total_media_tags >= 24);
+
+    // 2b. Explicit speech_boost.enabled=true over served RPC updates settings_get and
+    //     studio_status truthfully and enables Enhanced FLV multitrack recording when asked.
+    let set_boost = server.call(
+        "settings_set",
+        json!({"key": "speech_boost.enabled", "value": true}),
+    );
+    assert_eq!(set_boost["value"], json!(true), "{set_boost}");
+    assert!(
+        set_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("multitrack")),
+        "explicit FLV speech_boost override must report multitrack notice: {set_boost}"
+    );
+    let rpc_boost_on = server.call("settings_get", json!({"key": "speech_boost.enabled"}));
+    assert_eq!(rpc_boost_on["value"], json!(true), "{rpc_boost_on}");
+    assert_eq!(rpc_boost_on["default"], json!(false), "{rpc_boost_on}");
+    let status_on = server.call("studio_status", json!({}));
+    assert_eq!(
+        status_on["capture_settings"]["speech_boost_track_enabled"],
+        json!(true),
+        "{status_on}"
+    );
+    server.call("capture_start", json!({"name": "explicit_multitrack_flv", "scene": "FlvScene"}));
+    let deadline_multi = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st = server.call("studio_status", json!({}));
+        if st["capture"]["frames"].as_u64().unwrap_or(0) >= 8 {
+            break;
+        }
+        assert!(Instant::now() < deadline_multi, "timeout waiting for multitrack FLV frames: {st}");
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let stopped_multi = server.call("capture_stop", json!({}));
+    let multi_path = PathBuf::from(stopped_multi["output"].as_str().unwrap());
+    let multi_bytes = fs::read(&multi_path).unwrap();
+    assert!(
+        multi_bytes.windows(12).any(|w| w == b"Speech Boost"),
+        "explicit speech_boost.enabled=true on FLV must include the derived Speech Boost track"
+    );
+    drop(server);
+
+    // 3. Verify CLI `--capture-container flv` (both settings inspection and real
+    //    `--capture-test` capture) using ONLY product-owned capabilities — zero Xvfb,
+    //    zero ffmpeg, zero ffprobe.
+    let cli_work = Work::new("cli-flv-regression");
+    let cli_boost_out = cli_work
+        .command()
+        .args(["--capture-container", "flv", "--settings-get", "speech_boost.enabled"])
+        .output()
+        .unwrap();
+    assert!(
+        cli_boost_out.status.success(),
+        "--capture-container flv --settings-get failed: {}",
+        String::from_utf8_lossy(&cli_boost_out.stderr)
+    );
+    let cli_boost: Value = serde_json::from_slice(&cli_boost_out.stdout).unwrap();
+    assert_eq!(cli_boost["value"], json!(false), "{cli_boost}");
+    assert_eq!(cli_boost["default"], json!(false), "{cli_boost}");
+    assert!(
+        cli_boost["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("FLV")),
+        "CLI --capture-container flv must report FLV speech_boost notice: {cli_boost}"
+    );
+
+    let cli_target = cli_work.file("cli_flv.flv");
+    let receipt = run_cli_screen_capture_product_only(
+        &cli_work,
+        &cli_target,
+        &["--capture-container", "flv"],
+    );
+    assert!(cli_target.is_file(), "CLI FLV capture missing: {receipt}");
+    let cli_audit = run_product_output_audit(&cli_work, &cli_target);
+    assert_eq!(cli_audit["container"], json!("flv"), "{cli_audit}");
+    assert_eq!(cli_audit["clean"], json!(true), "{cli_audit}");
+    let cli_flv = verify_flv_h264_aac_in_house(&cli_work, &cli_target);
+    assert!(cli_flv.has_video_flag, "CLI FLV must declare video: {cli_flv:?}");
+    assert!(
+        cli_flv.has_on_metadata && cli_flv.metadata_duration_sec.is_some_and(|d| d > 0.0),
+        "CLI FLV must carry valid positive duration metadata: {cli_flv:?}"
+    );
+    assert!(
+        !cli_flv.metadata_has_audio_track_map,
+        "CLI FLV must not advertise Enhanced FLV multitrack map by default: {cli_flv:?}"
+    );
+    assert_eq!(cli_flv.avc_sequence_headers, 1);
+    assert!(
+        cli_flv.video_width > 0 && cli_flv.video_height > 0 && cli_flv.video_frames_decoded >= 1,
+        "CLI FLV must decode H.264 video frames cleanly in-house: {cli_flv:?}"
+    );
+    assert_eq!(
+        cli_flv.enhanced_audio_tags, 0,
+        "CLI FLV must emit zero Enhanced FLV audio tags: {cli_flv:?}"
+    );
+    assert_eq!(
+        cli_flv.audio_param_changes, 0,
+        "CLI FLV must emit zero audio parameter changes: {cli_flv:?}"
+    );
 }
