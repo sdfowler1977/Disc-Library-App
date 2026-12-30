@@ -1094,6 +1094,55 @@ fn a_real_still_is_reduced_to_the_published_ladder() {
     assert_eq!(steps, vec![0, 85, 170, 170, 255]);
 }
 
+/// The audit probed a still with a range that belongs to clips and found
+/// the still reduced in full: a still carries no timeline, so the range
+/// never gates it. Pin that behavior so a future change cannot quietly
+/// skip the still when a range is present.
+#[test]
+fn a_still_is_reduced_whole_even_with_a_clip_range() {
+    let home = ScratchDir::new("still-range");
+    let source = home.join("picture.ppm");
+    let rows = vec![
+        vec![[0u8, 0, 0]; 8],
+        vec![[64, 64, 64]; 8],
+        vec![[128, 128, 128]; 8],
+        vec![[192, 192, 192]; 8],
+        vec![[255, 255, 255]; 8],
+    ];
+    let (width, height) = write_ppm_rows(&source, &rows);
+    let output = home.join("ladder.ppm");
+
+    let result = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": output,
+            "levels": 4,
+            "dither": "none",
+            "start_seconds": 1.0,
+            "end_seconds": 2.0,
+        }),
+    );
+
+    let measured = &result["posterize"];
+    assert_eq!(measured["frames"], json!(1));
+    assert_eq!(measured["active_frames"], json!(1));
+    assert_eq!(measured["pixels"], json!(width as u64 * height as u64));
+    assert!(
+        measured["changed_pixels"].as_u64().expect("changed pixels") > 0,
+        "the still must be reduced even though a clip range is present"
+    );
+
+    // The picture lands on the ladder exactly as an ungated still does.
+    let (_, _, written) = read_ppm(&output);
+    let mut flat = Vec::new();
+    for row in &rows {
+        flat.extend_from_slice(row);
+    }
+    let expected = reference_picture(&flat, width as usize, 4, "none", 1.0);
+    assert_eq!(written, expected, "the range must not gate a still");
+}
+
 /// The ordered dither spreads a flat tone over two neighbouring rungs, and
 /// lands on the same rungs the effect publishes.
 #[test]
@@ -1723,6 +1772,10 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "halftone_print",
         "library_playlists",
         "audio_vibrato",
+        "teletext_subtitles",
+        "capture_performance",
+        "audio_stereo_widening",
+        "generation_loss_detection",
     ] {
         assert!(
             controls.get(name).is_some(),
@@ -1780,6 +1833,69 @@ fn the_merged_surface_keeps_both_sides_wired() {
             "the posterize control lost the {field} field: {posterize_fields:?}"
         );
     }
+    // The master side of the merge contributes its own operations; every
+    // one of them must keep its widget controls alongside the posterize
+    // controls this lane adds.
+    let merged_fields: [(&str, &[&str]); 4] = [
+        (
+            "teletext_subtitles",
+            &[
+                "source:path",
+                "output:path",
+                "page:uint",
+                "format:choice:srt|vtt|ttml",
+                "boxes:choice:auto|boxed|all",
+                "final_hold_ms:uint",
+            ],
+        ),
+        (
+            "capture_performance",
+            &[
+                "cpu_warn_percent:float",
+                "cpu_critical_percent:float",
+                "memory_warn_percent:float",
+                "window_frames:uint",
+                "ring_capacity:uint",
+            ],
+        ),
+        (
+            "audio_stereo_widening",
+            &[
+                "width:float",
+                "low_width:float",
+                "mid_width:float",
+                "high_width:float",
+                "bass_mono_hz:float",
+                "mix:float",
+            ],
+        ),
+        (
+            "generation_loss_detection",
+            &[
+                "source:path",
+                "output:path",
+                "frame_start:uint",
+                "frame_count:uint",
+                "sensitivity:float",
+                "cut_threshold:float",
+                "min_repetitions:uint",
+            ],
+        ),
+    ];
+    for (name, fields) in merged_fields {
+        let declared: Vec<&str> = controls[name]["fields"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the {name} control fields"))
+            .iter()
+            .map(|field| field.as_str().expect("a field name"))
+            .collect();
+        for field in fields {
+            assert!(
+                declared.contains(field),
+                "the {name} control lost the {field} field: {declared:?}"
+            );
+        }
+    }
 
     let home = ScratchDir::new("wiring");
     let server = ServeHarness::start(&home.join("data"));
@@ -1799,7 +1915,7 @@ fn the_merged_surface_keeps_both_sides_wired() {
             "the served catalog lost the posterize {field} control"
         );
     }
-    let master_side: [(&str, &[&str]); 5] = [
+    let master_side: [(&str, &[&str]); 9] = [
         (
             "kaleidoscope",
             &["segments", "center_x", "rotation", "zoom", "blend", "sampling"],
@@ -1841,6 +1957,19 @@ fn the_merged_surface_keeps_both_sides_wired() {
                 "mix",
                 "square_smoothing",
             ],
+        ),
+        (
+            "teletext_subtitles",
+            &["page", "pid", "output_pid", "final_hold_ms"],
+        ),
+        ("capture_performance", &["action", "thresholds"]),
+        (
+            "audio_stereo_widening",
+            &["width", "mix", "bass_mono_hz"],
+        ),
+        (
+            "generation_loss_detection",
+            &["sensitivity", "cut_threshold", "min_repetitions"],
         ),
     ];
     for (name, fields) in master_side {
@@ -1889,6 +2018,10 @@ fn the_merged_surface_keeps_both_sides_wired() {
         "bloom_effect",
         "library_playlists",
         "audio_vibrato",
+        "teletext_subtitles",
+        "capture_performance",
+        "audio_stereo_widening",
+        "generation_loss_detection",
     ] {
         assert!(
             rows.iter()

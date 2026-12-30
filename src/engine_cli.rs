@@ -7597,6 +7597,83 @@ mod tests {
         );
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    /// The operations audit found the first-frame preview ignoring the time
+    /// range: a clip whose range starts after its first frame previewed a
+    /// reduced frame while the clip run left that frame untouched. The
+    /// preview entry the operations panel drives must show exactly what the
+    /// run writes, and a still - which carries no timeline - must stay
+    /// reduced in full.
+    #[test]
+    fn the_posterize_preview_honors_the_clip_range() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = scratch("posterize-preview-range");
+        let still = dir.join("still.ppm");
+        let mut data = b"P6\n64 16\n255\n".to_vec();
+        for y in 0..16u8 {
+            for x in 0..64u8 {
+                data.extend_from_slice(&[x * 4, y * 16, 128]);
+            }
+        }
+        std::fs::write(&still, data).unwrap();
+        let clip = dir.join("clip.mp4");
+        let footage = crate::footage::Clip {
+            width: 64,
+            height: 16,
+            fps: (25, 1),
+            audio: Vec::new(),
+            frames: (0..4)
+                .map(|t| {
+                    (0..64 * 16 * 3)
+                        .map(|i| ((i / 3 + t * 29) % 256) as u8)
+                        .collect()
+                })
+                .collect(),
+        };
+        crate::footage::write(&clip, &footage, 500).unwrap();
+
+        // A clip whose range starts after its first frame previews that
+        // frame exactly as the clip run leaves it: untouched.
+        let preview = posterize_preview(&json!({
+            "source": clip,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 0.08
+        }))
+        .expect("the preview reads the clip");
+        assert_eq!(
+            preview.before, preview.after,
+            "a clip starting after the first frame previews it unchanged"
+        );
+
+        // The same clip with the range covering the first frame previews
+        // the reduction the run applies.
+        let preview = posterize_preview(&json!({
+            "source": clip,
+            "levels": 2,
+            "dither": "none"
+        }))
+        .expect("the preview reads the clip");
+        assert_ne!(
+            preview.before, preview.after,
+            "a clip whose range covers the first frame previews the reduction"
+        );
+
+        // A still carries no timeline: it is reduced in full even when a
+        // range that belongs to clips is present.
+        let preview = posterize_preview(&json!({
+            "source": still,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 1.0
+        }))
+        .expect("the preview reads the still");
+        assert_ne!(
+            preview.before, preview.after,
+            "a still is reduced in full regardless of any range"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 pub fn help() -> String {

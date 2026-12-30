@@ -13433,6 +13433,19 @@ impl OperationPanel {
         if self.kind == "silence_splitting" && self.action == "analyze" {
             fields.retain(|f| !matches!(*f, "output:path" | "overwrite:bool"));
         }
+        if self.kind == "posterize_effect"
+            && crate::color_scopes::is_still_source(std::path::Path::new(&self.source))
+        {
+            // The time range names frames on a clip timeline. A still
+            // source carries none, so the range fields belong to timed
+            // clips only; a still is always reduced in full.
+            fields.retain(|f| {
+                !matches!(
+                    f.split(':').next().unwrap_or_default(),
+                    "start_seconds" | "end_seconds"
+                )
+            });
+        }
         if self.kind == "job_notifications" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
                 "confirm_clear" => self.action == "clear",
@@ -43993,5 +44006,131 @@ mod operation_tests {
             assert_eq!(missing["removed"], false);
             assert!(format_radio_recorder_lines(&missing)[0].contains(&format!("[{id}] was not found")));
         }
+    }
+
+    /// The operations audit found the posterize panel previewing the first
+    /// frame of a clip its time range had not reached, while the clip run
+    /// leaves that frame untouched. The panel preview must show exactly
+    /// what the run writes, and the time range fields belong to timed
+    /// clips only: a still carries no timeline to scope.
+    #[test]
+    fn the_posterize_preview_and_time_range_follow_the_source_type() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-panel-range");
+        // A still whose gradient a two-level ladder cannot leave whole.
+        let still = data.path.join("still.ppm");
+        let mut ppm = b"P6\n64 16\n255\n".to_vec();
+        for y in 0..16u8 {
+            for x in 0..64u8 {
+                ppm.extend_from_slice(&[x * 4, y * 16, 128]);
+            }
+        }
+        fs::write(&still, ppm).unwrap();
+        // A short clip whose frames vary, so any preview change is the
+        // effect and not the source.
+        let clip = data.path.join("clip.mp4");
+        let footage = crate::footage::Clip {
+            width: 64,
+            height: 16,
+            fps: (25, 1),
+            audio: Vec::new(),
+            frames: (0..4)
+                .map(|t| {
+                    (0..64 * 16 * 3)
+                        .map(|i| ((i / 3 + t * 29) % 256) as u8)
+                        .collect()
+                })
+                .collect(),
+        };
+        crate::footage::write(&clip, &footage, 500).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let wait_preview = |app: &mut App, canvas: &mut Canvas| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while app.operation.posterize_frames.is_none()
+                && app.operation.posterize_preview_error.is_empty()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "the posterize preview never completed: {}",
+                    app.operation.posterize_preview_error
+                );
+                thread::sleep(Duration::from_millis(5));
+                app.draw(canvas);
+            }
+            assert!(
+                app.operation.posterize_preview_error.is_empty(),
+                "{}",
+                app.operation.posterize_preview_error
+            );
+        };
+        let has_range = |app: &App| {
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("start_seconds") || f.starts_with("end_seconds"))
+        };
+
+        app.action("operations_page").unwrap();
+        app.action("op:kind:posterize_effect").unwrap();
+        app.draw(&mut canvas);
+
+        // The still carries no timeline: the range fields stay hidden and
+        // the request carries no range, yet the still is reduced in full.
+        app.action("op:field:source").unwrap();
+        app.input(still.to_str().unwrap());
+        app.draw(&mut canvas);
+        assert!(
+            !has_range(&app),
+            "a still source must not offer the clip time range"
+        );
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(payload.get("start_seconds").is_none(), "{payload}");
+        wait_preview(&mut app, &mut canvas);
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(
+            frames.before.rgba, frames.after.rgba,
+            "the still is reduced in full even though it carries no timeline"
+        );
+
+        // The clip carries a timeline: the range fields appear, and a range
+        // starting after the first frame previews that frame exactly as the
+        // clip run leaves it - untouched.
+        app.action("op:field:source").unwrap();
+        for _ in 0..still.to_str().unwrap().chars().count() {
+            app.input("\u{8}");
+        }
+        app.input(clip.to_str().unwrap());
+        app.draw(&mut canvas);
+        assert!(has_range(&app), "a timed clip must offer the time range");
+        app.action("op:field:start_seconds").unwrap();
+        app.input("0.08");
+        app.draw(&mut canvas);
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["start_seconds"], json!(0.08), "{payload}");
+        wait_preview(&mut app, &mut canvas);
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_eq!(
+            frames.before.rgba, frames.after.rgba,
+            "a clip starting after the first frame previews it unchanged"
+        );
+
+        // With the range covering the first frame, the preview reduces it
+        // exactly as the clip run does.
+        app.action("op:field:start_seconds").unwrap();
+        for _ in 0..4 {
+            app.input("\u{8}");
+        }
+        app.input("0");
+        app.draw(&mut canvas);
+        wait_preview(&mut app, &mut canvas);
+        let frames = app.operation.posterize_frames.as_ref().unwrap();
+        assert_ne!(
+            frames.before.rgba, frames.after.rgba,
+            "a clip whose range covers the first frame previews the reduction"
+        );
     }
 }

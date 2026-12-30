@@ -3717,6 +3717,20 @@ pub(crate) fn decode_still_luma8(path: &Path, bytes: &[u8]) -> R<(Vec<u8>, usize
     Ok((luma, frame.width, frame.height))
 }
 
+/// A source path names a still picture when it carries a picture extension
+/// or no extension at all; anything else names a timed clip. The picture
+/// operations and the live preview dispatch on this, so every surface reads
+/// it the same way.
+pub(crate) fn is_still_source(path: &Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        None => true,
+        Some(ext) => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ppm" | "png" | "bmp" | "jpg" | "jpeg"
+        ),
+    }
+}
+
 /// Share the same content probe between destination validation and decoding.
 fn still_source(path: &Path) -> R<bool> {
     use std::io::Read;

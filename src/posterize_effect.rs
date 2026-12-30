@@ -1230,15 +1230,21 @@ pub fn preview(request: &Value) -> R<Preview> {
         before.extend_from_slice(&[red[index], green[index], blue[index], alpha]);
     }
     let mut after = before.clone();
-    let frame_settings = settings.at(0);
-    posterize_bytes(
-        &mut after,
-        width,
-        height,
-        frame_settings,
-        effective_workers(settings.workers, &policy),
-        &policy,
-    )?;
+    // The preview shows the first frame of the source. A clip whose range
+    // starts after that frame leaves the frame untouched when it runs, so
+    // the preview leaves it untouched as well. A still carries no timeline,
+    // so the effect is always applied to it.
+    if crate::color_scopes::is_still_source(std::path::Path::new(source)) || settings.active_at(0) {
+        let frame_settings = settings.at(0);
+        posterize_bytes(
+            &mut after,
+            width,
+            height,
+            frame_settings,
+            effective_workers(settings.workers, &policy),
+            &policy,
+        )?;
+    }
     Ok(Preview {
         width,
         height,
@@ -1621,5 +1627,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A gradient picture whose tones a two-level ladder cannot leave whole.
+    fn gradient_still(path: &std::path::Path) {
+        let mut data = b"P6\n64 16\n255\n".to_vec();
+        for y in 0..16u8 {
+            for x in 0..64u8 {
+                data.extend_from_slice(&[x * 4, y * 16, 128]);
+            }
+        }
+        std::fs::write(path, data).unwrap();
+    }
+
+    /// A still carries no timeline, so the first-frame preview reduces it in
+    /// full even when a time range that belongs to clips is present. The
+    /// clip half of this fix - a range that starts after the first frame
+    /// leaves that frame untouched - is pinned in the engine command line
+    /// tests, where a real encoded clip can be built and decoded.
+    #[test]
+    fn the_preview_reduces_a_still_in_full_even_with_a_range() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("posterize-preview-still");
+        let still = data.path.join("still.ppm");
+        gradient_still(&still);
+        let preview = preview(&json!({
+            "source": still,
+            "levels": 2,
+            "dither": "none",
+            "start_seconds": 1.0,
+            "end_seconds": 2.0
+        }))
+        .expect("the preview reads the still");
+        assert_ne!(
+            preview.before, preview.after,
+            "a still is reduced in full regardless of any range"
+        );
     }
 }

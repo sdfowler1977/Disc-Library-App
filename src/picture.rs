@@ -2,6 +2,8 @@
 use serde_json::{json, Value};
 use std::{fs, io::Write, path::Path};
 
+use crate::color_scopes::is_still_source;
+
 type R<T> = Result<T, String>;
 fn field<'a>(x: &'a Value, key: &str) -> R<&'a str> {
     x.get(key)
@@ -856,16 +858,6 @@ fn write_samples16_as_ppm_streaming(
     writer.flush().map_err(|e| e.to_string())?;
     cleanup.disarm();
     Ok(())
-}
-
-fn is_still_source(path: &Path) -> bool {
-    match path.extension().and_then(|e| e.to_str()) {
-        None => true,
-        Some(ext) => matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "ppm" | "png" | "bmp" | "jpg" | "jpeg"
-        ),
-    }
 }
 
 fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
