@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bae2e10ff2ff53cbe3d5505983362455ac0f4ded48513a6d839ee17512cf40b1",
+  "content_digest": "sha256:cee9416a767cbf25166da9d5e01ed164c14c6e09f0c640a72c248826be49e0b4",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -582,7 +582,17 @@
         "bit_depth:choice:8|10|12|16",
         "endianness:choice:big|little",
         "descriptor:choice:auto|luma|rgb|rgba|abgr",
-        "transfer:choice:linear|bt709",
+        "version:choice:v1|v2",
+        "sample_format:choice:integer|bit1|float16|float32|float64",
+        "transfer:choice:inherit|linear|bt709|pq|hlg",
+        "colorimetric:choice:inherit|bt709|bt2020",
+        "hdr_metadata:choice:preserve|replace",
+        "mastering_primaries:text",
+        "mastering_white_point:text",
+        "mastering_min_luminance:float",
+        "mastering_luminance:float",
+        "max_content_light_level:uint",
+        "max_frame_average_light_level:uint",
         "name_template:text",
         "name_start:int",
         "resource_mode:choice:auto|standard|performance|yolo",
@@ -3181,7 +3191,8 @@
         "bitrate_kbps:uint",
         "max_concurrent:uint",
         "poll_interval_ms:uint",
-        "id:uint",
+        "id:text",
+        "legacy_store:bool",
         "start_epoch_secs:uint",
         "now_epoch_secs:uint",
         "repeat:choice:once|daily|weekly",
@@ -3340,6 +3351,26 @@
         "split_format:choice:pcm16|float32",
         "write_bpm_tag:bool",
         "workers:uint"
+      ]
+    },
+    "silence_splitting": {
+      "label": "Silence splitting",
+      "actions": [
+        "analyze",
+        "split",
+        "trim",
+        "chapters"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold_db:float",
+        "min_silence_ms:uint",
+        "keep_silence_ms:uint",
+        "min_segment_ms:uint",
+        "audio_track:uint",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "scene_cut": {

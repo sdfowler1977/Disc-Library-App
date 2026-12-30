@@ -7008,6 +7008,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"sensitivity":0.6,"motion_threshold":0.0,"artifacts":"both","min_pixels":8,"min_duration_ms":0,"tracking_radius":4,"region_x":0,"region_y":0,"region_width":0,"region_height":0,"outline_width":2,"workers":0}"#,
     ),
     (
+        "silence_splitting",
+        "Silence splitting for audio and video. Analyze source, split to an output folder, trim to a file, or export chapters to XML or JSON. Audio tracks start at 1. Workers 0 selects all available cores.",
+        r#"{"threshold_db":-48.0,"min_silence_ms":500,"keep_silence_ms":100,"min_segment_ms":1000,"audio_track":1,"workers":0}"#,
+    ),
+    (
         "ad_breaks",
         "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
         "{}",
@@ -7138,7 +7143,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "dpx_sequence_export",
-        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, version, sample_format, transfer, colorimetric, hdr_metadata, mastering_primaries, mastering_white_point, mastering_min_luminance, mastering_luminance, max_content_light_level, max_frame_average_light_level, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
         "{}",
     ),
     (
@@ -8575,10 +8580,58 @@ static STUDIO_SPECS_6: &[DescriptorSpec] = &[
         BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
-        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
-        DefaultSpec::Text("bt709"),
-        Rule::Choice(&["linear", "bt709"]),
+        "dpx_sequence_export.version", "DPX header revision", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("v2"),
+        Rule::Choice(&["v1", "v2"]),
         BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.sample_format", "DPX sample format family", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("integer"),
+        Rule::Choice(&["integer", "bit1", "float16", "float32", "float64"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("inherit"),
+        Rule::Choice(&["inherit", "linear", "bt709", "pq", "hlg"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.colorimetric", "DPX colorimetric specification", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("inherit"),
+        Rule::Choice(&["inherit", "bt709", "bt2020"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.hdr_metadata", "How DPX export handles the source HDR metadata", ValueType::Text, Unit::Choice,
+        DefaultSpec::Text("preserve"),
+        Rule::Choice(&["preserve", "replace"]),
+        BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_primaries", "DPX mastering display chromaticity coordinates (six comma-separated numbers)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_white_point", "DPX mastering white point (x,y)", ValueType::Text, Unit::None,
+        DefaultSpec::Text(""), Rule::Text, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_min_luminance", "DPX mastering display minimum luminance in nits (-1 = leave unset)", ValueType::Float, Unit::Nits,
+        DefaultSpec::Float(-1.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.mastering_luminance", "DPX mastering display peak luminance in nits (0 = leave unset)", ValueType::Float, Unit::Nits,
+        DefaultSpec::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.max_content_light_level", "DPX maximum content light level in nits (0 = leave unset)", ValueType::Int, Unit::Nits,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ),
+    DescriptorSpec::new(
+        "dpx_sequence_export.max_frame_average_light_level", "DPX maximum frame average light level in nits (0 = leave unset)", ValueType::Int, Unit::Nits,
+        DefaultSpec::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ),
     DescriptorSpec::new(
         "dpx_sequence_export.first", "First DPX frame index", ValueType::Int, Unit::None,
@@ -10253,6 +10306,16 @@ static STUDIO_SPECS_13: &[DescriptorSpec] = &[
         BOTH_MODES,
         1,
     ),
+    DescriptorSpec::new(
+        "silence_splitting.threshold_db", "Silence ceiling (dBFS)",
+        ValueType::Float, Unit::Decibels, DefaultSpec::Float(-48.0),
+        Rule::BoundedFloat { min: f64::MIN, max: 0.0 }, BOTH_MODES, 1,
+    ),
+    DescriptorSpec::new("silence_splitting.min_silence_ms", "Minimum silence", ValueType::Int, Unit::Milliseconds, DefaultSpec::Int(500), Rule::Positive, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.keep_silence_ms", "Silence kept on each side", ValueType::Int, Unit::Milliseconds, DefaultSpec::Int(100), Rule::NonNegativeU64, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.min_segment_ms", "Minimum segment length", ValueType::Int, Unit::Milliseconds, DefaultSpec::Int(1000), Rule::NonNegativeU64, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.audio_track", "Detection audio track (first is 1)", ValueType::Int, Unit::Count, DefaultSpec::Int(1), Rule::Positive, BOTH_MODES, 1),
+    DescriptorSpec::new("silence_splitting.workers", "Silence analysis workers (0 uses all cores)", ValueType::Int, Unit::Count, DefaultSpec::Int(0), Rule::NonNegativeU64, BOTH_MODES, 1),
 // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
         DescriptorSpec::new(

@@ -93,6 +93,7 @@ mod ad_breaks;
 #[path = "../tests/support/recorded_break.rs"]
 mod recorded_break;
 mod scene_cut;
+mod silence_splitting;
 mod scene_qc;
 mod combing_video;
 mod smart_crop;
