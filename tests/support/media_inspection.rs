@@ -253,8 +253,7 @@ fn fragments(bytes: &[u8]) -> AvPackets {
                 while es[i] & 128 != 0 {
                     i += 1;
                 }
-                p.audio.entry(id).or_default().asc =
-                    es[i + 1..i + 1 + es[i] as usize].to_vec();
+                p.audio.entry(id).or_default().asc = es[i + 1..i + 1 + es[i] as usize].to_vec();
             }
             _ => panic!("unsupported fragment entry {name:?}"),
         }
@@ -316,8 +315,12 @@ fn fragments(bytes: &[u8]) -> AvPackets {
                     field(1024, 0);
                     field(2048, 0);
                     assert!(n > 0);
-                    (if video { &mut p.video } else { &mut p.audio.get_mut(&id).unwrap().frames })
-                        .push(bytes[off..off + n].to_vec());
+                    (if video {
+                        &mut p.video
+                    } else {
+                        &mut p.audio.get_mut(&id).unwrap().frames
+                    })
+                    .push(bytes[off..off + n].to_vec());
                     off += n;
                 }
                 assert_eq!(i, run.len());
