@@ -185,37 +185,100 @@ fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
-    if let Ok(output) = Command::new("id").arg("-u").output() {
-        if output.status.success() {
-            let uid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let dir = PathBuf::from(format!("/run/user/{uid}"));
-            if dir.is_dir() {
-                return dir;
-            }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn getuid() -> u32;
         }
+        // SAFETY: getuid takes no parameters and cannot fail.
+        let uid = unsafe { getuid() };
+        PathBuf::from(format!("/run/user/{uid}"))
     }
-    PathBuf::from("/run/user/0")
+    #[cfg(not(unix))]
+    std::env::temp_dir()
 }
 
-/// The real `pw-cat` player, when this machine ships one.
-fn pw_cat_path() -> Option<PathBuf> {
-    let output = Command::new("which").arg("pw-cat").output().ok()?;
-    if output.status.success() {
-        let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-/// True only when the shipped binary can actually reach an audio session
-/// and a real player is available to put audio through it.
 fn live_audio_available(scratch: &Scratch) -> bool {
-    pw_cat_path().is_some()
+    cfg!(target_os = "linux")
         && scratch
-            .try_operation(json!({"action": "list_sessions"}))
+            .try_operation(json!({"action":"list_sessions"}))
             .is_ok_and(|value| value["status"] == json!("ok"))
+}
+
+fn deliver_signal(pid: u32, signal: i32) {
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let pid = i32::try_from(pid).unwrap();
+        assert!(pid > 0);
+        // SAFETY: the caller owns this child for the duration of the call.
+        assert_eq!(unsafe { kill(pid, signal) }, 0, "signal delivery to {pid}");
+    }
+    #[cfg(not(unix))]
+    panic!("unsupported signal {signal} for {pid}");
+}
+
+fn player_command(tone: &Path) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "playback_pcm", "--nocapture"])
+        .env("PLAYBACK_WAVE", tone)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    cmd
+}
+
+#[test]
+fn playback_pcm() {
+    // Run the PCM reader on its own fixture in an ordinary test invocation.
+    // The parent passes a WAV pathname to a child instance for live playback.
+    let scratch = Scratch::new();
+    let input = std::env::var_os("PLAYBACK_WAVE").map(PathBuf::from);
+    let path = input.clone().unwrap_or_else(|| {
+        let path = scratch.root.join("playback.wav");
+        write_tone(&path, 440., 0.25);
+        path
+    });
+    let data = fs::read(&path).unwrap();
+    let wav = parse_wav(&data);
+    assert_eq!(wav.bits_per_sample, 16);
+    let samples: Vec<_> = data[44..]
+        .chunks_exact(2)
+        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    assert!(samples.iter().any(|&s| s != 0));
+    #[cfg(target_os = "linux")]
+    if input.is_some() {
+        if let Some(pid_file) = std::env::var_os("PLAYBACK_PID_FILE") {
+            let mut child = player_command(&path)
+                .env_remove("PLAYBACK_PID_FILE")
+                .spawn()
+                .unwrap();
+            fs::write(pid_file, child.id().to_string()).unwrap();
+            child.wait().unwrap();
+        } else {
+            let duration = Duration::from_secs_f64(
+                samples.len() as f64 / wav.channels as f64 / wav.sample_rate as f64,
+            );
+            let mic = std::env::var("PLAYBACK_INPUT_NAME").ok();
+            let map = if wav.channels == 6 {
+                "FL,FR,FC,LFE,SL,SR"
+            } else {
+                ""
+            };
+            let _player = disc_os_ffi::pipewire_audio::Playback::start(
+                samples,
+                wav.sample_rate,
+                wav.channels,
+                map,
+                None,
+                mic.as_deref(),
+            )
+            .unwrap();
+            std::thread::sleep(duration);
+        }
+    }
 }
 
 /// The error a machine without an audio session must report, whichever
@@ -230,9 +293,7 @@ fn assert_honest_error(stderr: &str) {
     );
 }
 
-/// When live player synthesis (`pw-cat`) is unavailable on this host, verify
-/// that `list_sessions` either returns a valid session listing (e.g. Windows
-/// WASAPI without `pw-cat`) or fails with an honest unavailable-session error.
+/// Without a live session, verify the platform response and error scope.
 fn verify_without_live_player(scratch: &Scratch) {
     #[cfg(target_os = "linux")]
     {
@@ -335,36 +396,18 @@ struct ChildGuard {
 
 impl ChildGuard {
     fn spawn(tone: &Path) -> Self {
-        let pw_cat = pw_cat_path().expect("pw-cat is on this machine");
-        let child = Command::new(pw_cat)
-            .arg("-p")
-            .arg(tone)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the tone child starts");
+        let child = player_command(tone).spawn().expect("start PCM playback");
         let pid = child.id();
         Self { child, pid }
     }
 
     fn spawn_with_format(tone: &Path, rate: u32, channels: u16, channel_map: &str) -> Self {
-        let pw_cat = pw_cat_path().expect("pw-cat is on this machine");
-        let child = Command::new(pw_cat)
-            .arg("-p")
-            .arg("--target=0")
-            .arg("--rate")
-            .arg(rate.to_string())
-            .arg("--channels")
-            .arg(channels.to_string())
-            .arg("--channel-map")
-            .arg(channel_map)
-            .arg(tone)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+        let wav = parse_wav(&fs::read(tone).unwrap());
+        assert_eq!((wav.sample_rate, wav.channels), (rate, channels));
+        assert_eq!(channel_map, "surround-51");
+        let child = player_command(tone)
             .spawn()
-            .expect("the formatted tone child starts");
+            .expect("start multichannel PCM");
         let pid = child.id();
         Self { child, pid }
     }
@@ -1095,12 +1138,7 @@ fn an_interrupt_finalizes_the_recording_early() {
 
     // Let the recording run, then interrupt it well before its full length.
     std::thread::sleep(Duration::from_millis(2500));
-    let delivered = Command::new("kill")
-        .arg("-INT")
-        .arg(recorder.id().to_string())
-        .status()
-        .expect("kill delivers the interrupt");
-    assert!(delivered.success(), "the interrupt signal was delivered");
+    deliver_signal(recorder.id(), 2);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let _status = loop {
@@ -1184,12 +1222,7 @@ fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
         let mut recorder = command.spawn().expect("the CLI recorder starts");
 
         std::thread::sleep(Duration::from_millis(1800));
-        let delivered = Command::new("kill")
-            .arg(flag)
-            .arg(recorder.id().to_string())
-            .status()
-            .expect("kill delivers the signal");
-        assert!(delivered.success(), "kill {flag} succeeded");
+        deliver_signal(recorder.id(), signo);
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let status = loop {
@@ -1233,12 +1266,7 @@ fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
         assert_eq!(started["status"], json!("recording"));
 
         std::thread::sleep(Duration::from_millis(1500));
-        let delivered = Command::new("kill")
-            .arg(flag)
-            .arg(server.child.id().to_string())
-            .status()
-            .expect("kill delivers the signal to server");
-        assert!(delivered.success(), "kill {flag} to server succeeded");
+        deliver_signal(server.child.id(), signo);
 
         let deadline = Instant::now() + Duration::from_secs(10);
         let srv_status = loop {
@@ -1297,12 +1325,7 @@ fn an_interrupt_ends_an_active_recording_without_a_request() {
 
     // Interrupt the served process itself; the recording's watcher ends it.
     std::thread::sleep(Duration::from_millis(1500));
-    let delivered = Command::new("kill")
-        .arg("-INT")
-        .arg(server.child.id().to_string())
-        .status()
-        .expect("kill delivers the interrupt");
-    assert!(delivered.success(), "the interrupt signal was delivered");
+    deliver_signal(server.child.id(), 2);
 
     // The watcher finalizes the recording: the file lands on disk before the
     // prior shutdown handler is restored and the signal is re-raised.
@@ -1836,24 +1859,13 @@ fn include_tree_captures_a_child_processes_audio() {
         return;
     }
 
-    let pw_cat = pw_cat_path().expect("pw-cat is on this machine");
     let tone = scratch.root.join("tone-440.wav");
     write_tone(&tone, 440.0, 12.0);
     let pid_file = scratch.root.join("player.pid");
-    // The shell plays nothing itself; the tone player is its child.
-    let mut shell = Command::new("sh")
-        .arg("-c")
-        .arg(format!(
-            "{} -p {} & echo $! > {}; wait",
-            pw_cat.display(),
-            tone.display(),
-            pid_file.display()
-        ))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let mut shell = player_command(&tone)
+        .env("PLAYBACK_PID_FILE", &pid_file)
         .spawn()
-        .expect("the shell child starts");
+        .unwrap();
     let shell_pid = shell.id();
     let deadline = Instant::now() + Duration::from_secs(30);
     let player_pid = loop {
@@ -1928,7 +1940,7 @@ fn include_tree_captures_a_child_processes_audio() {
     );
 
     // Best effort: the player also ends on its own when its tone does.
-    let _ = Command::new("kill").arg(player_pid.to_string()).output();
+    deliver_signal(player_pid, 15);
     let _ = shell.kill();
     let _ = shell.wait();
 }

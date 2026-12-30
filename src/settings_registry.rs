@@ -6895,6 +6895,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "kaleidoscope",
+        "Kaleidoscope polar-mirror effect for photos and video (source, output, segments, center_x, center_y, rotation, source_rotation, zoom, blend, edge_mode, edge_color, sampling, keyframes, workers, bitrate_kbps)",
+        "{}",
+    ),
+    (
         "tilt_shift",
         "Tilt-shift miniature effect for photos and video (source, output, position, angle, focus_width, transition_width, max_blur, saturation, contrast, preview_focus, preview_frame, keyframes, workers, bitrate_kbps)",
         "{}",

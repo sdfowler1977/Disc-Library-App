@@ -1,19 +1,16 @@
 //! End-to-end smoke test for the Wayland client FFI against a live compositor.
 //!
-//! Spawns the `wld` test compositor, connects through `disc_os_ffi::
+//! Connects to the current desktop using `disc_os_ffi::
 //! wayland_client`, binds every advertised global, creates an xdg toplevel with
 //! an shm buffer, and asserts the compositor's asynchronous events (ping,
 //! xdg/toplevel configure, fractional scale, output, keymap) all reach the
 //! hand-written listener tables. Run with:
 //!
-//!   cd crates/disc-os-ffi && cargo run --example wayland_smoke -- <path-to-wld>
-//!
-//! Skips cleanly when the compositor binary is not provided.
+//!   cargo run --example wayland_smoke
 #![cfg(target_os = "linux")]
 use disc_os_ffi::wayland_client as wl;
 use std::ffi::{c_char, c_void};
-use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+
 use std::time::Duration;
 
 #[derive(Default)]
@@ -184,36 +181,7 @@ fn bind(data: wl::P, iface: *const wl::WlInterface, version: u32, name: u32) -> 
 }
 
 fn main() {
-    let wld = match std::env::args().nth(1) {
-        Some(p) => p,
-        None => {
-            eprintln!("usage: wayland_smoke <path-to-wld>");
-            std::process::exit(0);
-        }
-    };
-    if !std::path::Path::new(&wld).exists() {
-        eprintln!("wld binary not found at {wld}; skipping");
-        std::process::exit(0);
-    }
 
-    let mut child = Command::new(&wld)
-        .arg("--seconds")
-        .arg("8")
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn wld");
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line).expect("read wld banner");
-    let socket = line
-        .split("socket=")
-        .nth(1)
-        .and_then(|s| s.split_whitespace().next())
-        .expect("parse socket")
-        .to_string();
-    std::env::set_var("WAYLAND_DISPLAY", &socket);
-    eprintln!("wld socket={socket}");
 
     // 1. Probe.
     let probe = wl::probe();
@@ -459,11 +427,7 @@ fn main() {
     }
     wl::flush(display);
     wl::dispatch_pending(display);
-    eprintln!(
-        "wld status: {:?} error: {}",
-        child.try_wait().ok().flatten(),
-        wl::display_error(display)
-    );
+    assert_eq!(wl::display_error(display),0,"display protocol error");
 
     // 10. Assertions.
     eprintln!(
@@ -529,7 +493,7 @@ fn main() {
     wl::destroy_proxy(compositor);
     wl::destroy_proxy(registry);
     wl::disconnect(display);
-    let _ = child.wait();
+
 
     println!("wayland_smoke: all assertions passed");
 }
