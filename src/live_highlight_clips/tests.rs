@@ -1,13 +1,17 @@
+use super::media::MkvSound;
 use super::*;
 use crate::audio_codecs::flac;
 use crate::media_pipeline::{
-    analysis,
+    MediaTags, analysis,
+    compute::ComputeTopology,
+    h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder},
     hevc::HevcPrecisionIntraEncoder,
-    mezzanine::{Ffv1Encoder, ProResEncoder, ProResProfile},
+    mezzanine::{self, Ffv1Encoder, ProResEncoder, ProResProfile},
     mkv::{self, MkvTrackKind, MkvTrackSpec, MkvWriter},
     mp4::{self, Mp4Writer},
     profile::Colour,
-    video_track, MediaTags,
+    types::MemoryPolicy,
+    video_track,
 };
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 use std::fs::{self, File};
@@ -23,9 +27,11 @@ fn frame(n: u64, level: u8, amplitude: f64) -> Picture {
             u: vec![128; 48 * 32],
             v: vec![128; 48 * 32],
         },
-        audio: vec![(0..1600)
-            .map(|i| if i % 2 == 0 { amplitude } else { -amplitude })
-            .collect()],
+        audio: vec![
+            (0..1600)
+                .map(|i| if i % 2 == 0 { amplitude } else { -amplitude })
+                .collect(),
+        ],
         _lease: BudgetLease::empty(),
     }
 }
@@ -409,7 +415,7 @@ fn configurable_output_encoding_supports_crf_aac_mp4_hevc_alac_and_av1_ac3_mkv()
             workers: 2,
             container: Container::Mkv,
             video_codec: VideoCodec::Av1,
-            rate_control: RateControl::Crf,
+            rate_control: RateControl::Cqp,
             quality: 22.0,
             audio_codec: AudioFormat::Ac3,
             audio_bitrate_kbps: 192,
@@ -434,39 +440,132 @@ fn configurable_output_encoding_supports_crf_aac_mp4_hevc_alac_and_av1_ac3_mkv()
     assert_eq!(demux.tracks[1].sample_rate, 32000);
 
     // Validation catches incompatible combinations
-    assert!(Settings {
-        video_codec: VideoCodec::ProRes,
-        container: Container::Mp4,
-        ..Settings::default()
+    assert!(
+        Settings {
+            video_codec: VideoCodec::ProRes,
+            container: Container::Mp4,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Settings {
+            video_codec: VideoCodec::H264,
+            output_depth: OutputDepth::Bits10,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Settings {
+            rate_control: RateControl::Vbr,
+            video_bitrate_kbps: 0,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Settings {
+            keyframe_interval: 0,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        Settings {
+            quality: 60.0,
+            ..Settings::default()
+        }
+        .validate()
+        .is_err()
+    );
+
+    for mode in [RateControl::Crf, RateControl::Vbr, RateControl::Cbr] {
+        let error = Settings {
+            video_codec: VideoCodec::Av1,
+            rate_control: mode,
+            ..Settings::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            error.contains("AV1") && error.contains("cqp"),
+            "{mode:?}: {error}"
+        );
     }
-    .validate()
-    .is_err());
-    assert!(Settings {
-        video_codec: VideoCodec::H264,
-        output_depth: OutputDepth::Bits10,
-        ..Settings::default()
+    assert!(
+        Settings {
+            video_codec: VideoCodec::Av1,
+            rate_control: RateControl::Cqp,
+            max_bitrate_kbps: 1200,
+            ..Settings::default()
+        }
+        .validate()
+        .unwrap_err()
+        .contains("max_bitrate_kbps")
+    );
+
+    for codec in [VideoCodec::ProRes, VideoCodec::Dnxhr] {
+        for mode in [
+            RateControl::Lossless,
+            RateControl::Crf,
+            RateControl::Vbr,
+            RateControl::Cbr,
+        ] {
+            let error = Settings {
+                video_codec: codec,
+                rate_control: mode,
+                ..Settings::default()
+            }
+            .validate()
+            .unwrap_err();
+            assert!(
+                error.contains("ProRes and DNxHR") && error.contains("cqp"),
+                "{codec:?} {mode:?}: {error}"
+            );
+        }
+        assert!(
+            Settings {
+                video_codec: codec,
+                rate_control: RateControl::Cqp,
+                ..Settings::default()
+            }
+            .validate()
+            .is_ok()
+        );
     }
-    .validate()
-    .is_err());
-    assert!(Settings {
-        rate_control: RateControl::Vbr,
-        video_bitrate_kbps: 0,
-        ..Settings::default()
+
+    for mode in [
+        RateControl::Crf,
+        RateControl::Cqp,
+        RateControl::Vbr,
+        RateControl::Cbr,
+    ] {
+        let error = Settings {
+            video_codec: VideoCodec::Ffv1,
+            rate_control: mode,
+            ..Settings::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            error.contains("FFV1") && error.contains("lossless"),
+            "{mode:?}: {error}"
+        );
     }
-    .validate()
-    .is_err());
-    assert!(Settings {
-        keyframe_interval: 0,
-        ..Settings::default()
-    }
-    .validate()
-    .is_err());
-    assert!(Settings {
-        quality: 60.0,
-        ..Settings::default()
-    }
-    .validate()
-    .is_err());
+    assert!(
+        Settings {
+            video_codec: VideoCodec::Ffv1,
+            rate_control: RateControl::Lossless,
+            ..Settings::default()
+        }
+        .validate()
+        .is_ok()
+    );
 
     fs::remove_dir_all(dir).unwrap();
 }
@@ -492,9 +591,15 @@ fn ten_bit_hevc_prores_422_and_mkv_ffv1_flac_inputs_preserve_precision() {
         crate::media_pipeline::h264::RateControlMode::Lossless,
     )
     .unwrap();
-    let mut writer =
-        Mp4Writer::create_exclusive(&hevc10_src, w as u32, h as u32, fps, &MediaTags::default(), &[])
-            .unwrap();
+    let mut writer = Mp4Writer::create_exclusive(
+        &hevc10_src,
+        w as u32,
+        h as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
     writer.set_video_codec(*b"hvc1", *b"hvcC", hevc_enc.hvcc());
     writer.set_color_info(1, 1, 1, false);
     writer.set_picture_rate(1000, 100).unwrap();
@@ -598,6 +703,7 @@ fn ten_bit_hevc_prores_422_and_mkv_ffv1_flac_inputs_preserve_precision() {
             merge_gap_ms: 0,
             workers: 2,
             video_codec: VideoCodec::ProRes,
+            rate_control: RateControl::Cqp,
             ..Settings::default()
         },
         &cancel,
@@ -698,5 +804,299 @@ fn ten_bit_hevc_prores_422_and_mkv_ffv1_flac_inputs_preserve_precision() {
     assert_eq!(out_tracks[0].codec, "FFV1");
     assert_eq!(out_tracks[1].codec, "alac");
 
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matroska_audio_windows_keep_timestamps_gaps_and_default_selection() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-audio-clock");
+    let source = dir.join("audio.mkv");
+    let specs = vec![
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "A_PCM/INT/LIT".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "Secondary".into(),
+            default_track: false,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 8000,
+                channels: 1,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_PCM/INT/LIT".into(),
+            codec_private: Vec::new(),
+            language: *b"fra",
+            name: "Primary".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 8000,
+                channels: 1,
+            },
+        },
+    ];
+    let mut writer = MkvWriter::create(&source, "", &specs).unwrap();
+    let pcm = |value: i16| {
+        (0..80)
+            .flat_map(|_| value.to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    for (pts, value) in [(100, 8192), (110, 16384), (130, 24576)] {
+        writer
+            .write_block_with_duration(1, pts, Some(10), true, &pcm(value))
+            .unwrap();
+    }
+    writer
+        .write_block_with_duration(2, 100, Some(10), true, &pcm(4096))
+        .unwrap();
+    writer.finish(Some(140)).unwrap();
+
+    let index = mkv::index_mkv_media(&source).unwrap();
+    let secondary = index
+        .tracks
+        .iter()
+        .find(|track| track.track_number == 1)
+        .unwrap();
+    let primary = index
+        .tracks
+        .iter()
+        .find(|track| track.track_number == 2)
+        .unwrap();
+    let secondary_blocks = index
+        .blocks
+        .iter()
+        .filter(|block| block.track_number == 1)
+        .cloned()
+        .collect();
+    let primary_blocks = index
+        .blocks
+        .iter()
+        .filter(|block| block.track_number == 2)
+        .cloned()
+        .collect();
+    let (mut secondary_sound, secondary_format) =
+        MkvSound::from_track(secondary, secondary_blocks).unwrap();
+    let (_, primary_format) = MkvSound::from_track(primary, primary_blocks).unwrap();
+    assert!(!secondary_format.enabled);
+    assert!(primary_format.enabled);
+
+    let mut file = File::open(&source).unwrap();
+    let samples = secondary_sound.slice(&mut file, 100, 140).unwrap();
+    assert_eq!(samples.len(), 320);
+    for (offset, expected) in [(0, 0.25), (80, 0.5), (160, 0.0), (240, 0.75)] {
+        assert!(
+            (samples[offset] - expected).abs() < 0.000_001,
+            "sample at frame {offset} was {} instead of {expected}",
+            samples[offset]
+        );
+    }
+
+    let output = dir.join("defaults");
+    fs::create_dir_all(&output).unwrap();
+    let settings = Settings {
+        container: Container::Mkv,
+        video_codec: VideoCodec::Ffv1,
+        audio_codec: AudioFormat::Pcm,
+        audio_weight: 0.0,
+        visual_weight: 1.0,
+        sensitivity: 1.0,
+        pre_roll_ms: 1000,
+        post_roll_ms: 1000,
+        merge_gap_ms: 0,
+        workers: 1,
+        ..Settings::default()
+    };
+    let mut session = Session::new(
+        settings.clone(),
+        &output,
+        Format {
+            width: 96,
+            height: 64,
+            bit_depth: 8,
+            chroma: YuvChromaFormat::Yuv420,
+            scale: 1000,
+            delta: 100,
+            audio: vec![secondary_format, primary_format],
+            color: None,
+            icc: None,
+            hdr: Vec::new(),
+            chapters: Vec::new(),
+        },
+        settings.schedule().unwrap(),
+        false,
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    for n in 0..8 {
+        session
+            .push(
+                Picture {
+                    start: n * 100,
+                    end: (n + 1) * 100,
+                    planes: Planes::U8 {
+                        y: vec![if n < 4 { 24 } else { 232 }; 96 * 64],
+                        u: vec![128; 48 * 32],
+                        v: vec![128; 48 * 32],
+                    },
+                    audio: vec![vec![0.0; 800], vec![0.0; 800]],
+                    _lease: BudgetLease::empty(),
+                },
+                &cancel,
+            )
+            .unwrap();
+    }
+    let report = session.finish(&cancel).unwrap();
+    assert_eq!(report.clips.len(), 1);
+    let output_media = mkv::read_mkv_media(&report.clips[0].path).unwrap();
+    assert_eq!(output_media.tracks.len(), 3);
+    assert!(!output_media.tracks[1].default_track);
+    assert!(output_media.tracks[2].default_track);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn matroska_pcm_residency_tracks_the_current_window_not_recording_duration() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-audio-window");
+    let source = dir.join("long-audio.mkv");
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "A_PCM/INT/LIT".into(),
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "Audio".into(),
+        default_track: true,
+        kind: MkvTrackKind::Audio {
+            sample_rate: 8000,
+            channels: 1,
+        },
+    };
+    let mut writer = MkvWriter::create(&source, "", &[track]).unwrap();
+    let packet = (0..80)
+        .flat_map(|_| 4096i16.to_le_bytes())
+        .collect::<Vec<_>>();
+    let block_count = 2048u64;
+    for index in 0..block_count {
+        writer
+            .write_block_with_duration(1, index * 10, Some(10), true, &packet)
+            .unwrap();
+    }
+    writer.finish(Some(block_count * 10)).unwrap();
+
+    let index = mkv::index_mkv_media(&source).unwrap();
+    assert_eq!(index.blocks.len() as u64, block_count);
+    let (mut sound, _) = MkvSound::from_track(&index.tracks[0], index.blocks).unwrap();
+    let mut file = File::open(&source).unwrap();
+    let mut largest_resident_window = 0usize;
+    for block in 0..block_count {
+        let start = block * 10;
+        assert_eq!(sound.slice(&mut file, start, start + 10).unwrap().len(), 80);
+        let resident = sound
+            .chunks
+            .iter()
+            .map(|chunk| chunk.samples.len())
+            .sum::<usize>();
+        largest_resident_window = largest_resident_window.max(resident);
+    }
+    assert_eq!(largest_resident_window, 80);
+    assert!(sound.chunks.len() <= 1);
+    drop(file);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reordered_matroska_video_uses_decode_order_and_emits_presentation_order() {
+    let dir = crate::media_pipeline::scratch_dir("highlights", "mkv-picture-order");
+    let source = dir.join("reordered.mkv");
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig {
+        b_frames: 1,
+        ..H264EncoderConfig::new(64, 48, 10, 4000)
+    });
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_MPEG4/ISO/AVC".into(),
+        codec_private: encoder.avcc_record(),
+        language: *b"und",
+        name: "Picture".into(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: 64,
+            height: 48,
+            default_duration_ns: 100_000_000,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut writer = MkvWriter::create(&source, "", &[track.clone()]).unwrap();
+    let mut coded = Vec::new();
+    for index in 0..8u8 {
+        coded.extend(encoder.encode_picture(
+            &topology,
+            &[32 + index * 23; 64 * 48],
+            &[92 + index * 5; 32 * 24],
+            &[160 - index * 4; 32 * 24],
+            u64::from(index) * 100_000,
+            index == 0,
+        ));
+    }
+    coded.extend(encoder.flush_pictures(&topology));
+    let mut decoder = BaselineH264Decoder::from_avcc(&track.codec_private).unwrap();
+    let mut expected = Vec::new();
+    let mut reordered_packets = 0;
+    for (frame, _) in coded {
+        if frame.composition_offset_frames < 0 {
+            reordered_packets += 1;
+        }
+        writer
+            .write_block(1, frame.pts_us / 1000, frame.keyframe, &frame.avcc_sample)
+            .unwrap();
+        let picture = decoder.decode_avcc_sample(&frame.avcc_sample).unwrap();
+        expected.push((frame.pts_us, picture.y));
+    }
+    writer.finish(Some(800)).unwrap();
+    assert!(reordered_packets > 0, "fixture contains B pictures");
+    expected.sort_by_key(|(pts, _)| *pts);
+
+    let output = dir.join("clips");
+    fs::create_dir_all(&output).unwrap();
+    let report = process(
+        &source,
+        &output,
+        Settings {
+            prefix: "Decoded".into(),
+            pre_roll_ms: 1000,
+            post_roll_ms: 1000,
+            merge_gap_ms: 0,
+            sensitivity: 1.0,
+            audio_weight: 0.0,
+            visual_weight: 1.0,
+            workers: 1,
+            video_codec: VideoCodec::Ffv1,
+            ..Settings::default()
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(report.clips.len(), 1);
+    assert_eq!(report.clips[0].frames, expected.len() as u64);
+    let output_tracks = mp4::read_tracks(&report.clips[0].path).unwrap();
+    assert_eq!(output_tracks[0].codec, "FFV1");
+    let mut output_file = File::open(&report.clips[0].path).unwrap();
+    for (index, (pts, expected_y)) in expected.iter().enumerate() {
+        let sample = mp4::read_sample(&mut output_file, &output_tracks[0], index).unwrap();
+        let decoded = mezzanine::decode_ffv1_frame(
+            &output_tracks[0].avcc_record,
+            output_tracks[0].width as usize,
+            output_tracks[0].height as usize,
+            &sample,
+        )
+        .unwrap();
+        let disc_os_ffi::video_decode::Planes::Eight { y, .. } = decoded.planes else {
+            panic!("the 8-bit FFV1 output retains its source precision");
+        };
+        assert_eq!(&y, expected_y, "display-order picture at {pts} µs");
+    }
     fs::remove_dir_all(dir).unwrap();
 }

@@ -7,6 +7,7 @@ use crate::audio_codecs::{
     flac, mpeg_audio,
 };
 use crate::media_pipeline::{
+    MediaTags,
     aac::{AacEncoder, AacPcmStream},
     aac_lc::AacLcStreamDecoder,
     ac3::{Ac3StreamDecoder, Ac3StreamEncoder},
@@ -18,7 +19,7 @@ use crate::media_pipeline::{
         BaselineH264Decoder, DecodedYuvFrame, H264EncoderConfig, RateControlMode, RealH264Encoder,
         YuvChromaFormat,
     },
-    hevc::{dec::HvccStreamDecoder, HevcPrecisionIntraEncoder},
+    hevc::{HevcPrecisionIntraEncoder, dec::HvccStreamDecoder},
     mezzanine::{self, DnxhrEncoder, DnxhrProfile, Ffv1Encoder, ProResEncoder, ProResProfile},
     mkv::{self, MkvTrackKind, MkvTrackSpec, MkvWriter},
     mp2::Mp2Decoder,
@@ -30,7 +31,6 @@ use crate::media_pipeline::{
     types::MemoryPolicy,
     video_track, vp8,
     vp9::Vp9Decoder,
-    MediaTags,
 };
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 use std::borrow::Cow;
@@ -354,8 +354,22 @@ fn cropped_u16(
             }
         }
     };
-    let u_out = convert_chroma_u16(&u_raw, format.chroma, target_chroma, crop.w, crop.h, target_depth);
-    let v_out = convert_chroma_u16(&v_raw, format.chroma, target_chroma, crop.w, crop.h, target_depth);
+    let u_out = convert_chroma_u16(
+        &u_raw,
+        format.chroma,
+        target_chroma,
+        crop.w,
+        crop.h,
+        target_depth,
+    );
+    let v_out = convert_chroma_u16(
+        &v_raw,
+        format.chroma,
+        target_chroma,
+        crop.w,
+        crop.h,
+        target_depth,
+    );
     (y_raw, u_out, v_out)
 }
 
@@ -373,36 +387,25 @@ fn rate_control_mode(settings: &Settings) -> RateControlMode {
     }
 }
 
-fn av1_base_q_idx(settings: &Settings, width: usize, height: usize, fps: f64) -> u8 {
+fn av1_base_q_idx(settings: &Settings) -> R<u8> {
     match settings.rate_control {
-        RateControl::Lossless => 0,
-        RateControl::Crf | RateControl::Cqp => {
-            (settings.quality * 5.0).round().clamp(0.0, 255.0) as u8
-        }
-        RateControl::Vbr | RateControl::Cbr => {
-            let bpp = (f64::from(settings.video_bitrate_kbps) * 1000.0)
-                / (width as f64 * height as f64 * fps.max(1.0));
-            // Higher bits-per-pixel yields a lower quantizer index.
-            let q = if bpp >= 2.0 {
-                24.0
-            } else if bpp <= 0.02 {
-                220.0
-            } else {
-                (140.0 - 52.0 * bpp.log2()).clamp(8.0, 235.0)
-            };
-            q.round() as u8
-        }
+        RateControl::Lossless => Ok(0),
+        RateControl::Cqp => Ok((settings.quality * 5.0).round().clamp(0.0, 255.0) as u8),
+        RateControl::Crf | RateControl::Vbr | RateControl::Cbr => Err(
+            "AV1 output currently supports lossless and cqp rate control; its encoder has no crf, vbr or cbr controller".into(),
+        ),
     }
 }
 
-fn mezzanine_qscale(settings: &Settings, default_qscale: u8, max_qscale: u8) -> u8 {
+fn mezzanine_qscale(settings: &Settings, max_qscale: u8) -> R<u8> {
     match settings.rate_control {
-        RateControl::Lossless => 1,
-        RateControl::Crf | RateControl::Cqp => {
+        RateControl::Cqp => {
             let mapped = 1.0 + (settings.quality / 51.0) * f64::from(max_qscale.saturating_sub(1));
-            (mapped.round() as u8).clamp(1, max_qscale)
+            Ok((mapped.round() as u8).clamp(1, max_qscale))
         }
-        RateControl::Vbr | RateControl::Cbr => default_qscale.clamp(1, max_qscale),
+        RateControl::Lossless | RateControl::Crf | RateControl::Vbr | RateControl::Cbr => Err(
+            "ProRes and DNxHR output support cqp only; their encoders do not provide lossless, crf, vbr or cbr control".into(),
+        ),
     }
 }
 
@@ -510,7 +513,8 @@ impl VideoEncoder {
                 keyframe_interval,
                 frame_idx,
             } => {
-                let force_key = *keyframe_interval <= 1 || (*frame_idx % u64::from(*keyframe_interval)) == 0;
+                let force_key =
+                    *keyframe_interval <= 1 || (*frame_idx % u64::from(*keyframe_interval)) == 0;
                 *frame_idx += 1;
                 let (y, u, v) = cropped_u8_420(crop, format, p);
                 let (encoded, _) =
@@ -546,13 +550,15 @@ impl VideoEncoder {
                 keyframe_interval,
                 frame_idx,
             } => {
-                let force_key = *keyframe_interval <= 1 || (*frame_idx % u64::from(*keyframe_interval)) == 0;
+                let force_key =
+                    *keyframe_interval <= 1 || (*frame_idx % u64::from(*keyframe_interval)) == 0;
                 *frame_idx += 1;
                 if *bit_depth == 8 {
                     let (y, u, v) = cropped_u8_420(crop, format, p);
                     encoder.encode_yuv420p_8bit(&y, &u, &v, force_key)
                 } else {
-                    let (y, u, v) = cropped_u16(crop, format, p, *bit_depth, YuvChromaFormat::Yuv420);
+                    let (y, u, v) =
+                        cropped_u16(crop, format, p, *bit_depth, YuvChromaFormat::Yuv420);
                     encoder.encode_yuv420p_u16(&y, &u, &v, force_key)
                 }
             }
@@ -577,7 +583,8 @@ impl VideoEncoder {
                     let sample = encoder.encode_yuv444p_10bit(&y, &u, &v)?;
                     Ok((sample, true))
                 } else {
-                    let (y, u, v) = cropped_u16(crop, format, p, *bit_depth, YuvChromaFormat::Yuv422);
+                    let (y, u, v) =
+                        cropped_u16(crop, format, p, *bit_depth, YuvChromaFormat::Yuv422);
                     let sample = encoder.encode_yuv422p_u16(&y, &u, &v)?;
                     Ok((sample, true))
                 }
@@ -588,7 +595,8 @@ impl VideoEncoder {
                     let sample = encoder.encode_yuv420p_8bit(&y, &u, &v)?;
                     Ok((sample, true))
                 } else {
-                    let (y, u, v) = cropped_u16(crop, format, p, *bit_depth, YuvChromaFormat::Yuv420);
+                    let (y, u, v) =
+                        cropped_u16(crop, format, p, *bit_depth, YuvChromaFormat::Yuv420);
                     let sample = encoder.encode_yuv420p_u16(&y, &u, &v)?;
                     Ok((sample, true))
                 }
@@ -610,9 +618,9 @@ fn resample_interleaved_f32(
     if src_frames == 0 {
         return Vec::new();
     }
-    let dst_frames =
-        ((src_frames as u128 * u128::from(dst_rate) + u128::from(src_rate / 2)) / u128::from(src_rate))
-            .max(1) as usize;
+    let dst_frames = ((src_frames as u128 * u128::from(dst_rate) + u128::from(src_rate / 2))
+        / u128::from(src_rate))
+    .max(1) as usize;
     let mut out = Vec::with_capacity(dst_frames * channels);
     let ratio = f64::from(src_rate) / f64::from(dst_rate);
     for i in 0..dst_frames {
@@ -808,7 +816,7 @@ impl Writer {
                     )
                 }
                 VideoCodec::Av1 => {
-                    let q = av1_base_q_idx(settings, width, height, fps_f64);
+                    let q = av1_base_q_idx(settings)?;
                     let encoder = Av1SoftwareEncoder::new(width, height, out_depth, q, 1, 1)?;
                     let av1c = encoder.av1c_record().to_vec();
                     let work = (width * height * 8) as u64;
@@ -834,7 +842,7 @@ impl Writer {
                         ProResProfile::Hq422
                     };
                     let mut encoder = ProResEncoder::new(width, height, profile)?;
-                    encoder.qscale = mezzanine_qscale(settings, profile.default_qscale(), 64);
+                    encoder.qscale = mezzanine_qscale(settings, 64)?;
                     if let Some((prim, transfer, matrix, _)) = format.color {
                         encoder.color_primaries = prim.min(255) as u8;
                         encoder.transfer_characteristics = transfer.min(255) as u8;
@@ -863,7 +871,7 @@ impl Writer {
                         DnxhrProfile::Hq
                     };
                     let mut encoder = DnxhrEncoder::new(width, height, profile)?;
-                    encoder.qscale = mezzanine_qscale(settings, profile.default_qscale(), 64);
+                    encoder.qscale = mezzanine_qscale(settings, 64)?;
                     let work = (width * height * 8) as u64;
                     (
                         VideoEncoder::Dnxhr {
@@ -896,8 +904,11 @@ impl Writer {
                 }
             };
 
-        let workspace =
-            BudgetLease::reserve("live_highlight_clips:encoder", workspace_bytes, settings.yolo)?;
+        let workspace = BudgetLease::reserve(
+            "live_highlight_clips:encoder",
+            workspace_bytes,
+            settings.yolo,
+        )?;
 
         let mut audio_encoders = Vec::with_capacity(format.audio.len());
         let mut mp4_audio_specs = Vec::with_capacity(format.audio.len());
@@ -907,7 +918,10 @@ impl Writer {
             let src_rate = sound.spec.sample_rate;
             let ch = sound.spec.channels;
             match settings.audio_codec {
-                AudioFormat::Pcm | AudioFormat::Pcm16 | AudioFormat::Pcm24 | AudioFormat::PcmF32 => {
+                AudioFormat::Pcm
+                | AudioFormat::Pcm16
+                | AudioFormat::Pcm24
+                | AudioFormat::PcmF32 => {
                     let mut depth = match settings.audio_codec {
                         AudioFormat::Pcm => source_pcm_depth(&sound.spec),
                         AudioFormat::Pcm16 => PcmDepth::Bits16,
@@ -1347,18 +1361,18 @@ impl Writer {
             ContainerOut::Mkv { writer, .. } => {
                 let total_ms = end_ms.saturating_sub(start_ms).max(1);
                 writer.finish_with_chapters(Some(total_ms), &chapters)?;
-                let demux = mkv::read_mkv_media(&self.stage.0)?;
-                let video = demux
+                let index = mkv::index_mkv_media(&self.stage.0)?;
+                let video = index
                     .tracks
                     .iter()
                     .find(|t| t.track_type == 1)
                     .ok_or("Missing clip picture track")?;
-                let video_blocks = demux
+                let video_blocks = index
                     .blocks
                     .iter()
                     .filter(|b| b.track_number == video.track_number)
                     .count() as u64;
-                let audio: Vec<_> = demux.tracks.iter().filter(|t| t.track_type == 2).collect();
+                let audio: Vec<_> = index.tracks.iter().filter(|t| t.track_type == 2).collect();
                 if video.width as usize != self.clip.width
                     || video.height as usize != self.clip.height
                     || video_blocks != self.clip.frames
@@ -1366,6 +1380,7 @@ impl Writer {
                     || audio.iter().enumerate().any(|(i, t)| {
                         t.channels != self.audio_encoders[i].channels()
                             || t.sample_rate != self.audio_encoders[i].sample_rate()
+                            || t.default_track != format.audio[i].enabled
                     })
                 {
                     return Err(
@@ -1384,11 +1399,16 @@ impl Writer {
 
 enum Decoder {
     Pcm(PcmFormat),
-    RawPcm { depth: PcmDepth, little_endian: bool },
+    RawPcm {
+        depth: PcmDepth,
+        little_endian: bool,
+    },
     Aac(Box<AacLcStreamDecoder>),
     Ac3(Box<Ac3StreamDecoder>),
     Alac(AlacStreamDecoder),
-    Flac { header: Vec<u8> },
+    Flac {
+        header: Vec<u8>,
+    },
     Opus(Box<OpusMultistreamDecoder>),
     Mp2(Box<Mp2Decoder>),
     Mp3,
@@ -1694,7 +1714,9 @@ fn decode_audio_packet(
     Ok(())
 }
 
-fn decoded_frame_to_planes(frame: DecodedYuvFrame) -> R<(usize, usize, u8, YuvChromaFormat, Planes)> {
+fn decoded_frame_to_planes(
+    frame: DecodedYuvFrame,
+) -> R<(usize, usize, u8, YuvChromaFormat, Planes)> {
     let depth = frame.bit_depth();
     let chroma = frame.chroma_format;
     if depth > 8 {
@@ -1739,8 +1761,11 @@ fn decoded_frame_to_planes(frame: DecodedYuvFrame) -> R<(usize, usize, u8, YuvCh
 }
 
 fn vp9_frame_to_decoded(frame: crate::media_pipeline::vp9::Vp9Frame) -> DecodedYuvFrame {
-    let chroma =
-        YuvChromaFormat::from_subsampling(false, frame.subsampling_x != 0, frame.subsampling_y != 0);
+    let chroma = YuvChromaFormat::from_subsampling(
+        false,
+        frame.subsampling_x != 0,
+        frame.subsampling_y != 0,
+    );
     if frame.bit_depth > 8 {
         let shift = frame.bit_depth - 8;
         let round = 1u32 << (shift - 1);
@@ -1932,7 +1957,9 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 hdr: video.hdr_boxes.clone(),
                 chapters: pending_chapters.take().unwrap_or_default(),
             };
-            let s = pending_settings.take().ok_or("Highlight settings already consumed")?;
+            let s = pending_settings
+                .take()
+                .ok_or("Highlight settings already consumed")?;
             session = Some(Session::new(s, output, format, schedule.clone(), false)?);
         }
         let active = session.as_mut().unwrap();
@@ -1944,7 +1971,9 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 active.format.chroma,
             )
         {
-            return Err("Highlight input changed picture dimensions, bit depth or chroma format".into());
+            return Err(
+                "Highlight input changed picture dimensions, bit depth or chroma format".into(),
+            );
         }
         let count = sound
             .iter()
@@ -1976,15 +2005,24 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
         Ok(true)
     };
     schedule.run(|| match video.codec.as_str() {
-        "avc1" | "avc3" => {
-            analysis::stream_ordered_avc_frames_from_software(&mut pictures, video, 0, &mut on_frame)
-        }
-        "hev1" | "hvc1" => {
-            video_track::stream_ordered_hevc_frames_from_software(&mut pictures, video, 0, &mut on_frame)
-        }
-        "av01" => {
-            video_track::stream_ordered_av1_frames_from_software(&mut pictures, video, 0, &mut on_frame)
-        }
+        "avc1" | "avc3" => analysis::stream_ordered_avc_frames_from_software(
+            &mut pictures,
+            video,
+            0,
+            &mut on_frame,
+        ),
+        "hev1" | "hvc1" => video_track::stream_ordered_hevc_frames_from_software(
+            &mut pictures,
+            video,
+            0,
+            &mut on_frame,
+        ),
+        "av01" => video_track::stream_ordered_av1_frames_from_software(
+            &mut pictures,
+            video,
+            0,
+            &mut on_frame,
+        ),
         "vp09" => {
             let mut dec = Vp9Decoder::new();
             for index in 0..video.sizes.len() {
@@ -2125,20 +2163,34 @@ fn process_mp4(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
     session.finish(cancel)
 }
 
-struct MkvSound {
+pub(super) struct MkvAudioChunk {
+    start_sample: u64,
+    pub(super) samples: Vec<f64>,
+}
+
+/// One Matroska audio decoder and a rolling sample window. Only packets needed
+/// by the current video interval remain resident, so RAM does not grow with
+/// recording duration.
+pub(super) struct MkvSound {
     sample_rate: u32,
     channels: u16,
-    samples: Vec<f64>,
+    decoder: Decoder,
+    blocks: Vec<mkv::MkvBlockSpan>,
+    next_block: usize,
+    pub(super) chunks: std::collections::VecDeque<MkvAudioChunk>,
 }
 
 impl MkvSound {
-    fn from_track(track: &mkv::MkvDemuxTrack, blocks: &[&mkv::MkvBlock]) -> R<(Self, SoundFormat)> {
+    pub(super) fn from_track(
+        track: &mkv::MkvDemuxTrack,
+        blocks: Vec<mkv::MkvBlockSpan>,
+    ) -> R<(Self, SoundFormat)> {
         let rate = track.sample_rate;
         let ch = track.channels as usize;
         if rate == 0 || ch == 0 {
             return Err("Invalid Matroska audio clock or channels".into());
         }
-        let (mut decoder, depth) = match track.codec_id.as_str() {
+        let (decoder, depth) = match track.codec_id.as_str() {
             "A_PCM/INT/LIT" => {
                 let d = if track.bit_depth == 24 {
                     PcmDepth::Bits24
@@ -2207,14 +2259,12 @@ impl MkvSound {
             ),
             "A_MPEG/L2" => (Decoder::Mp2(Box::new(Mp2Decoder::new())), PcmDepth::Float32),
             "A_MPEG/L3" => (Decoder::Mp3, PcmDepth::Float32),
-            other => return Err(format!("Unsupported highlight Matroska audio codec {other}")),
-        };
-        let mut samples = Vec::new();
-        for block in blocks {
-            if !block.data.is_empty() {
-                decode_audio_packet(&mut decoder, &block.data, ch, rate, &mut samples)?;
+            other => {
+                return Err(format!(
+                    "Unsupported highlight Matroska audio codec {other}"
+                ));
             }
-        }
+        };
         let spec = AudioTrackSpec::pcm(
             track.name.clone(),
             track.language,
@@ -2226,16 +2276,19 @@ impl MkvSound {
             Self {
                 sample_rate: rate,
                 channels: track.channels,
-                samples,
+                decoder,
+                blocks,
+                next_block: 0,
+                chunks: std::collections::VecDeque::new(),
             },
             SoundFormat {
                 spec,
-                enabled: true,
+                enabled: track.default_track,
             },
         ))
     }
 
-    fn slice(&self, start_ms: u64, end_ms: u64) -> R<Vec<f64>> {
+    pub(super) fn slice(&mut self, file: &mut File, start_ms: u64, end_ms: u64) -> R<Vec<f64>> {
         let ch = usize::from(self.channels);
         let from = rescale(start_ms, 1000, self.sample_rate);
         let until = rescale(end_ms, 1000, self.sample_rate);
@@ -2243,97 +2296,518 @@ impl MkvSound {
             .ok()
             .and_then(|n| n.checked_mul(ch))
             .ok_or("Audio size overflow")?;
+        while self.next_block < self.blocks.len() && self.blocks[self.next_block].pts_ms < end_ms {
+            let block = self.blocks[self.next_block].clone();
+            let block_start = rescale(block.pts_ms, 1000, self.sample_rate);
+            let mut frames = Vec::new();
+            mkv::read_mkv_block_span_frames(file, &block, &mut frames)?;
+            let mut frame_offset = 0u64;
+            for encoded in frames {
+                if encoded.is_empty() {
+                    continue;
+                }
+                let mut samples = Vec::new();
+                decode_audio_packet(
+                    &mut self.decoder,
+                    &encoded,
+                    ch,
+                    self.sample_rate,
+                    &mut samples,
+                )?;
+                if !samples.is_empty() {
+                    let sample_count = samples.len() / ch;
+                    let chunk_start = block_start.saturating_add(frame_offset);
+                    if chunk_start.saturating_add(sample_count as u64) > from {
+                        self.chunks.push_back(MkvAudioChunk {
+                            start_sample: chunk_start,
+                            samples,
+                        });
+                    }
+                    frame_offset = frame_offset.saturating_add(sample_count as u64);
+                }
+            }
+            self.next_block += 1;
+        }
         let mut out = vec![0.0f64; count];
-        let start_idx = (from as usize).saturating_mul(ch);
-        if start_idx < self.samples.len() {
-            let avail = (self.samples.len() - start_idx).min(count);
-            out[..avail].copy_from_slice(&self.samples[start_idx..start_idx + avail]);
+        for chunk in &self.chunks {
+            let chunk_frames = (chunk.samples.len() / ch) as u64;
+            let chunk_end = chunk.start_sample.saturating_add(chunk_frames);
+            let copy_start = from.max(chunk.start_sample);
+            let copy_end = until.min(chunk_end);
+            if copy_end <= copy_start {
+                continue;
+            }
+            let src_frame = usize::try_from(copy_start - chunk.start_sample)
+                .map_err(|_| "Audio chunk offset exceeds addressable memory")?;
+            let dst_frame = usize::try_from(copy_start - from)
+                .map_err(|_| "Audio window offset exceeds addressable memory")?;
+            let frames = usize::try_from(copy_end - copy_start)
+                .map_err(|_| "Audio window length exceeds addressable memory")?;
+            let sample_count = frames.checked_mul(ch).ok_or("Audio size overflow")?;
+            let src = src_frame.checked_mul(ch).ok_or("Audio size overflow")?;
+            let dst = dst_frame.checked_mul(ch).ok_or("Audio size overflow")?;
+            out[dst..dst + sample_count].copy_from_slice(&chunk.samples[src..src + sample_count]);
+        }
+        while self.chunks.front().is_some_and(|chunk| {
+            chunk
+                .start_sample
+                .saturating_add((chunk.samples.len() / ch) as u64)
+                <= from
+        }) {
+            self.chunks.pop_front();
         }
         Ok(out)
     }
 }
 
+fn queue_mkv_frame(
+    pending: &mut Option<(u64, Option<u64>, DecodedYuvFrame)>,
+    pts_ms: u64,
+    duration_ms: Option<u64>,
+    frame: DecodedYuvFrame,
+    default_delta_ms: u64,
+    on_frame: &mut impl FnMut(u64, u64, DecodedYuvFrame) -> R<()>,
+) -> R<()> {
+    if let Some((start, duration, previous)) = pending.take() {
+        let end = duration
+            .filter(|&duration| duration > 0)
+            .map_or_else(
+                || {
+                    if pts_ms > start {
+                        pts_ms
+                    } else {
+                        start.saturating_add(default_delta_ms)
+                    }
+                },
+                |duration| start.saturating_add(duration),
+            )
+            .max(start.saturating_add(1));
+        on_frame(start, end, previous)?;
+    }
+    *pending = Some((pts_ms, duration_ms, frame));
+    Ok(())
+}
+
+fn hevc_frame_to_decoded(
+    frame: crate::media_pipeline::hevc::dec::DecodedHevcFrame,
+) -> DecodedYuvFrame {
+    if frame.bit_depth_luma >= 10 {
+        if let (Some(y), Some(u), Some(v)) = (frame.y16, frame.u16, frame.v16) {
+            let chroma = if u.is_empty() {
+                YuvChromaFormat::Monochrome400
+            } else if u.len() == frame.width * frame.height {
+                YuvChromaFormat::Yuv444
+            } else if u.len() == frame.width.div_ceil(2) * frame.height {
+                YuvChromaFormat::Yuv422
+            } else {
+                YuvChromaFormat::Yuv420
+            };
+            return u16_planes_to_decoded(
+                frame.width,
+                frame.height,
+                frame.bit_depth_luma,
+                chroma,
+                y,
+                u,
+                v,
+            );
+        }
+    }
+    DecodedYuvFrame::from_8bit_420(
+        frame.width,
+        frame.height,
+        frame.y,
+        frame.u,
+        frame.v,
+        crate::media_pipeline::h264::H264FieldOrder::Progressive,
+    )
+}
+
+fn remember_mkv_pts(
+    pending: &mut std::collections::BTreeMap<(u64, u64), Option<u64>>,
+    sequence: &mut u64,
+    pts_ms: u64,
+    duration_ms: Option<u64>,
+) -> R<()> {
+    pending.insert((pts_ms, *sequence), duration_ms);
+    *sequence = sequence
+        .checked_add(1)
+        .ok_or("Matroska picture sequence exceeds addressable timestamps")?;
+    Ok(())
+}
+
+fn deliver_ordered_mkv_frame(
+    pending: &mut std::collections::BTreeMap<(u64, u64), Option<u64>>,
+    decoded: &mut u64,
+    on_frame: &mut impl FnMut(u64, Option<u64>, DecodedYuvFrame) -> R<()>,
+    frame: DecodedYuvFrame,
+) -> R<()> {
+    let (key, duration) = pending
+        .pop_first()
+        .ok_or("Matroska decoder returned an untimed picture")?;
+    on_frame(key.0, duration, frame)?;
+    *decoded = decoded.saturating_add(1);
+    Ok(())
+}
+
+fn mkv_frame_timing(
+    block: &mkv::MkvBlockSpan,
+    frame_index: u64,
+    frame_count: u64,
+    default_delta_ms: u64,
+) -> (u64, Option<u64>) {
+    let default_delta_ms = default_delta_ms.max(1);
+    let explicit_duration = block.duration_ms.filter(|&duration| duration > 0);
+    let (step_ms, duration_ms) = match (explicit_duration, frame_count) {
+        (Some(duration), 1) => (default_delta_ms, Some(duration)),
+        (Some(duration), count) if count > 1 && duration >= count => {
+            let step = duration / count;
+            let frame_duration = if frame_index + 1 == count {
+                duration.saturating_sub(step.saturating_mul(count - 1))
+            } else {
+                step
+            };
+            (step, Some(frame_duration))
+        }
+        _ => (default_delta_ms, None),
+    };
+    (
+        block
+            .pts_ms
+            .saturating_add(frame_index.saturating_mul(step_ms)),
+        duration_ms,
+    )
+}
+
+fn emit_lowest_mkv_frame(
+    pending: &mut Vec<(u64, u64, Option<u64>, DecodedYuvFrame)>,
+    on_frame: &mut impl FnMut(u64, Option<u64>, DecodedYuvFrame) -> R<()>,
+) -> R<()> {
+    let lowest = pending
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (pts_ms, sequence, _, _))| (*pts_ms, *sequence))
+        .map(|(index, _)| index)
+        .ok_or("Matroska reorder window is empty")?;
+    let (pts_ms, _, duration_ms, frame) = pending.swap_remove(lowest);
+    on_frame(pts_ms, duration_ms, frame)
+}
+
+fn decode_mkv_video(
+    file: &mut File,
+    video: &mkv::MkvDemuxTrack,
+    blocks: &[mkv::MkvBlockSpan],
+    default_delta_ms: u64,
+    cancel: &AtomicBool,
+    mut on_frame: impl FnMut(u64, Option<u64>, DecodedYuvFrame) -> R<()>,
+) -> R<u64> {
+    use std::collections::BTreeMap;
+
+    let mut payloads = Vec::new();
+    let mut pending_pts = BTreeMap::<(u64, u64), Option<u64>>::new();
+    let mut sequence = 0u64;
+    let mut decoded = 0u64;
+    match video.codec_id.as_str() {
+        "V_MPEG4/ISO/AVC" => {
+            let mut decoder = BaselineH264Decoder::from_avcc(&video.codec_private)?;
+            const REORDER_WINDOW: usize = 32;
+            let mut pending = Vec::with_capacity(REORDER_WINDOW + 1);
+            let mut sequence = 0u64;
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                let frame_count =
+                    u64::try_from(payloads.len()).map_err(|_| "Matroska lace count overflow")?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let (pts_ms, duration_ms) =
+                        mkv_frame_timing(block, index, frame_count, default_delta_ms);
+                    let (frame, _, _) = decoder.decode_avcc_sample_with_poc(packet)?;
+                    pending.push((pts_ms, sequence, duration_ms, frame));
+                    sequence = sequence
+                        .checked_add(1)
+                        .ok_or("Matroska picture sequence exceeds addressable timestamps")?;
+                    if pending.len() > REORDER_WINDOW {
+                        emit_lowest_mkv_frame(&mut pending, &mut on_frame)?;
+                        decoded = decoded.saturating_add(1);
+                    }
+                }
+            }
+            pending.sort_by_key(|(pts_ms, sequence, _, _)| (*pts_ms, *sequence));
+            for (pts_ms, _, duration_ms, frame) in pending {
+                on_frame(pts_ms, duration_ms, frame)?;
+                decoded = decoded.saturating_add(1);
+            }
+        }
+        "V_MPEGH/ISO/HEVC" => {
+            let mut decoder = HvccStreamDecoder::from_hvcc(&video.codec_private)?;
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                let count =
+                    u64::try_from(payloads.len()).map_err(|_| "Matroska lace count overflow")?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let (pts_ms, duration) =
+                        mkv_frame_timing(block, index, count, default_delta_ms);
+                    remember_mkv_pts(&mut pending_pts, &mut sequence, pts_ms, duration)?;
+                    for decoded_frame in decoder.push_sample(packet)? {
+                        deliver_ordered_mkv_frame(
+                            &mut pending_pts,
+                            &mut decoded,
+                            &mut on_frame,
+                            hevc_frame_to_decoded(decoded_frame),
+                        )?;
+                    }
+                }
+            }
+            for decoded_frame in decoder.flush() {
+                deliver_ordered_mkv_frame(
+                    &mut pending_pts,
+                    &mut decoded,
+                    &mut on_frame,
+                    hevc_frame_to_decoded(decoded_frame),
+                )?;
+            }
+            if !pending_pts.is_empty() {
+                return Err(format!(
+                    "HEVC decoder returned {decoded} pictures for {} timed samples",
+                    sequence
+                ));
+            }
+        }
+        "V_AV1" => {
+            let mut decoder = if video.codec_private.is_empty() {
+                Av1SoftwareDecoder::new()
+            } else {
+                Av1SoftwareDecoder::from_av1c(&video.codec_private)?
+            };
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let count = u64::try_from(payloads.len())
+                        .map_err(|_| "Matroska lace count overflow")?;
+                    let (pts_ms, duration) =
+                        mkv_frame_timing(block, index, count, default_delta_ms);
+                    if let Some(frame) = decoder.decode_obu_sample(packet)? {
+                        on_frame(pts_ms, duration, frame)?;
+                        decoded = decoded.saturating_add(1);
+                    }
+                }
+            }
+        }
+        "V_VP9" => {
+            let mut decoder = Vp9Decoder::new();
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let count = u64::try_from(payloads.len())
+                        .map_err(|_| "Matroska lace count overflow")?;
+                    let (pts_ms, duration) =
+                        mkv_frame_timing(block, index, count, default_delta_ms);
+                    on_frame(
+                        pts_ms,
+                        duration,
+                        vp9_frame_to_decoded(decoder.decode_packet(packet)?),
+                    )?;
+                    decoded = decoded.saturating_add(1);
+                }
+            }
+        }
+        "V_VP8" => {
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let count = u64::try_from(payloads.len())
+                        .map_err(|_| "Matroska lace count overflow")?;
+                    let (pts_ms, duration) =
+                        mkv_frame_timing(block, index, count, default_delta_ms);
+                    let (width, height, y, u, v) = vp8::decode_vp8_keyframe(packet)?;
+                    on_frame(
+                        pts_ms,
+                        duration,
+                        DecodedYuvFrame::from_8bit_420(
+                            width,
+                            height,
+                            y,
+                            u,
+                            v,
+                            crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                        ),
+                    )?;
+                    decoded = decoded.saturating_add(1);
+                }
+            }
+        }
+        "V_FFV1" => {
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let count = u64::try_from(payloads.len())
+                        .map_err(|_| "Matroska lace count overflow")?;
+                    let (pts_ms, duration) =
+                        mkv_frame_timing(block, index, count, default_delta_ms);
+                    let planar = mezzanine::decode_ffv1_frame(
+                        &video.codec_private,
+                        video.width as usize,
+                        video.height as usize,
+                        packet,
+                    )?;
+                    on_frame(pts_ms, duration, planar_frame_to_decoded(planar))?;
+                    decoded = decoded.saturating_add(1);
+                }
+            }
+        }
+        "V_MPEG2" | "V_MPEG1" => {
+            let mut decoder = mpeg2::Mpeg2Reader::new();
+            for block in blocks {
+                check_cancel(cancel)?;
+                mkv::read_mkv_block_span_frames(file, block, &mut payloads)?;
+                for (index, packet) in payloads.iter().enumerate() {
+                    let index = u64::try_from(index).map_err(|_| "Matroska lace index overflow")?;
+                    let count = u64::try_from(payloads.len())
+                        .map_err(|_| "Matroska lace count overflow")?;
+                    let (pts_ms, duration) =
+                        mkv_frame_timing(block, index, count, default_delta_ms);
+                    remember_mkv_pts(&mut pending_pts, &mut sequence, pts_ms, duration)?;
+                    decoder.push(packet);
+                    for frame in decoder.next_pictures()? {
+                        deliver_ordered_mkv_frame(
+                            &mut pending_pts,
+                            &mut decoded,
+                            &mut on_frame,
+                            DecodedYuvFrame::from_8bit_420(
+                                frame.width,
+                                frame.height,
+                                frame.y,
+                                frame.cb,
+                                frame.cr,
+                                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                            ),
+                        )?;
+                    }
+                }
+            }
+            decoder.finish();
+            loop {
+                let frames = decoder.next_pictures()?;
+                if frames.is_empty() {
+                    break;
+                }
+                for frame in frames {
+                    deliver_ordered_mkv_frame(
+                        &mut pending_pts,
+                        &mut decoded,
+                        &mut on_frame,
+                        DecodedYuvFrame::from_8bit_420(
+                            frame.width,
+                            frame.height,
+                            frame.y,
+                            frame.cb,
+                            frame.cr,
+                            crate::media_pipeline::h264::H264FieldOrder::Progressive,
+                        ),
+                    )?;
+                }
+            }
+            if !pending_pts.is_empty() {
+                return Err(format!(
+                    "MPEG decoder returned {decoded} pictures for {} timed samples",
+                    sequence
+                ));
+            }
+        }
+        codec => {
+            return Err(format!(
+                "Unsupported highlight Matroska video codec {codec}"
+            ));
+        }
+    }
+    Ok(decoded)
+}
+
 fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &AtomicBool) -> R<Report> {
-    let demux = mkv::read_mkv_media(source)?;
-    let video = demux
-        .tracks
+    let index = mkv::index_mkv_media(source)?;
+    let tracks = index.tracks;
+    let video = tracks
         .iter()
-        .find(|t| t.track_type == 1)
+        .find(|track| track.track_type == 1)
+        .cloned()
         .ok_or("Recording has no picture track")?;
-    let mut video_blocks: Vec<&mkv::MkvBlock> = demux
-        .blocks
+    let audio_tracks = tracks
         .iter()
-        .filter(|b| b.track_number == video.track_number)
-        .collect();
+        .filter(|track| track.track_type == 2)
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut audio_indices = std::collections::HashMap::new();
+    for (index, track) in audio_tracks.iter().enumerate() {
+        audio_indices.insert(track.track_number, index);
+    }
+    let mut video_blocks = Vec::new();
+    let mut audio_blocks = vec![Vec::new(); audio_tracks.len()];
+    for block in index.blocks {
+        if block.track_number == video.track_number {
+            video_blocks.push(block);
+        } else if let Some(&audio_index) = audio_indices.get(&block.track_number) {
+            audio_blocks[audio_index].push(block);
+        }
+    }
     if video_blocks.is_empty() {
         return Err("Recording has no timed pictures".into());
     }
-    video_blocks.sort_by_key(|b| b.pts_ms);
-
+    let mut ordered_pts = video_blocks
+        .iter()
+        .map(|block| block.pts_ms)
+        .collect::<Vec<_>>();
+    ordered_pts.sort_unstable();
+    let inferred_delta = ordered_pts
+        .windows(2)
+        .map(|pair| pair[1].saturating_sub(pair[0]))
+        .find(|&delta| delta > 0)
+        .unwrap_or(33);
     let default_delta_ms = if video.default_duration_ns > 0 {
         (video.default_duration_ns / 1_000_000).max(1)
-    } else if video_blocks.len() >= 2 {
-        video_blocks[1]
-            .pts_ms
-            .saturating_sub(video_blocks[0].pts_ms)
-            .max(1)
     } else {
-        33
+        inferred_delta
     };
 
-    let mut stamps = Vec::with_capacity(video_blocks.len());
-    for (idx, block) in video_blocks.iter().enumerate() {
-        let start = block.pts_ms;
-        let end = if let Some(dur) = block.duration_ms.filter(|&d| d > 0) {
-            start.saturating_add(dur)
-        } else if let Some(next) = video_blocks.get(idx + 1) {
-            if next.pts_ms > start {
-                next.pts_ms
-            } else {
-                start.saturating_add(default_delta_ms)
-            }
-        } else {
-            start.saturating_add(default_delta_ms)
-        };
-        stamps.push((start, end.max(start + 1)));
+    let mut mkv_sounds = Vec::with_capacity(audio_tracks.len());
+    let mut audio_formats = Vec::with_capacity(audio_tracks.len());
+    for (track, blocks) in audio_tracks.iter().zip(audio_blocks) {
+        let (sound, format) = MkvSound::from_track(track, blocks)?;
+        mkv_sounds.push(sound);
+        audio_formats.push(format);
     }
 
-    let mut mkv_sounds = Vec::new();
-    let mut audio_formats = Vec::new();
-    for track in demux.tracks.iter().filter(|t| t.track_type == 2) {
-        let mut a_blocks: Vec<&mkv::MkvBlock> = demux
-            .blocks
-            .iter()
-            .filter(|b| b.track_number == track.track_number)
-            .collect();
-        a_blocks.sort_by_key(|b| b.pts_ms);
-        let (snd, fmt) = MkvSound::from_track(track, &a_blocks)?;
-        mkv_sounds.push(snd);
-        audio_formats.push(fmt);
-    }
-
-    let mut chapters = demux.chapters;
+    let mut chapters = index.chapters;
     if let Some(last) = chapters.last_mut() {
         if last.end_ms == 0 {
-            last.end_ms = stamps.last().map_or(demux.duration_ms, |&(_, e)| e);
+            last.end_ms = index.duration_ms;
         }
     }
-
-    let yolo = settings.yolo;
     let schedule = settings.schedule()?;
     let mut session: Option<Session> = None;
     let mut pending_audio = Some(audio_formats);
     let mut pending_chapters = Some(chapters);
     let mut pending_settings = Some(settings);
+    let mut audio_file = File::open(source).map_err(|error| error.to_string())?;
+    let mut video_file = File::open(source).map_err(|error| error.to_string())?;
 
-    let mut on_frame = |index: usize, frame: DecodedYuvFrame| -> R<bool> {
+    let mut on_timed_frame = |start: u64, end: u64, frame: DecodedYuvFrame| -> R<()> {
         check_cancel(cancel)?;
-        let &(start, end) = stamps.get(index).ok_or("Missing picture timestamp")?;
-        let (fw, fh, bit_depth, chroma, planes) = decoded_frame_to_planes(frame)?;
+        let (width, height, bit_depth, chroma, planes) = decoded_frame_to_planes(frame)?;
         if session.is_none() {
             let format = Format {
-                width: fw,
-                height: fh,
+                width,
+                height,
                 bit_depth,
                 chroma,
                 scale: 1000,
@@ -2344,11 +2818,19 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 hdr: Vec::new(),
                 chapters: pending_chapters.take().unwrap_or_default(),
             };
-            let s = pending_settings.take().ok_or("Highlight settings already consumed")?;
-            session = Some(Session::new(s, output, format, schedule.clone(), false)?);
+            let settings = pending_settings
+                .take()
+                .ok_or("Highlight settings already consumed")?;
+            session = Some(Session::new(
+                settings,
+                output,
+                format,
+                schedule.clone(),
+                false,
+            )?);
         }
         let active = session.as_mut().unwrap();
-        if (fw, fh, bit_depth, chroma)
+        if (width, height, bit_depth, chroma)
             != (
                 active.format.width,
                 active.format.height,
@@ -2356,23 +2838,32 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 active.format.chroma,
             )
         {
-            return Err("Highlight input changed picture dimensions, bit depth or chroma format".into());
+            return Err(
+                "Highlight input changed picture dimensions, bit depth or chroma format".into(),
+            );
         }
         let count = mkv_sounds
             .iter()
-            .try_fold(0usize, |n, s| {
-                let frames = rescale(end, 1000, s.sample_rate) - rescale(start, 1000, s.sample_rate);
+            .try_fold(0usize, |count, sound| {
+                let frames = rescale(end, 1000, sound.sample_rate).saturating_sub(rescale(
+                    start,
+                    1000,
+                    sound.sample_rate,
+                ));
                 usize::try_from(frames)
                     .ok()?
-                    .checked_mul(usize::from(s.channels))?
-                    .checked_add(n)
+                    .checked_mul(usize::from(sound.channels))?
+                    .checked_add(count)
             })
             .ok_or("Highlight audio size overflow")?;
-        let plane_bytes = Planes::byte_len(fw, fh, bit_depth, chroma);
-        let lease = Picture::reserve(plane_bytes, count, yolo)?;
+        let lease = Picture::reserve(
+            Planes::byte_len(width, height, bit_depth, chroma),
+            count,
+            active.settings.yolo,
+        )?;
         let audio = mkv_sounds
-            .iter()
-            .map(|s| s.slice(start, end))
+            .iter_mut()
+            .map(|sound| sound.slice(&mut audio_file, start, end))
             .collect::<R<_>>()?;
         active.push(
             Picture {
@@ -2383,195 +2874,50 @@ fn process_mkv(source: &Path, output: &Path, settings: Settings, cancel: &Atomic
                 _lease: lease,
             },
             cancel,
-        )?;
-        Ok(true)
+        )
     };
 
-    schedule.run(|| match video.codec_id.as_str() {
-        "V_MPEG4/ISO/AVC" => {
-            let mut dec = BaselineH264Decoder::from_avcc(&video.codec_private)?;
-            for (index, block) in video_blocks.iter().enumerate() {
-                let frame = dec.decode_avcc_sample(&block.data)?;
-                if !on_frame(index, frame)? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        "V_MPEGH/ISO/HEVC" => {
-            let mut dec = HvccStreamDecoder::from_hvcc(&video.codec_private)?;
-            let mut idx = 0usize;
-            for block in &video_blocks {
-                for frame in dec.push_sample(&block.data)? {
-                    let yuv = if frame.bit_depth_luma >= 10 {
-                        if let (Some(y16), Some(u16p), Some(v16p)) = (frame.y16, frame.u16, frame.v16) {
-                            let chroma = if u16p.is_empty() {
-                                YuvChromaFormat::Monochrome400
-                            } else if u16p.len() == frame.width * frame.height {
-                                YuvChromaFormat::Yuv444
-                            } else if u16p.len() == frame.width.div_ceil(2) * frame.height {
-                                YuvChromaFormat::Yuv422
-                            } else {
-                                YuvChromaFormat::Yuv420
-                            };
-                            u16_planes_to_decoded(
-                                frame.width,
-                                frame.height,
-                                frame.bit_depth_luma,
-                                chroma,
-                                y16,
-                                u16p,
-                                v16p,
-                            )
-                        } else {
-                            DecodedYuvFrame::from_8bit_420(
-                                frame.width,
-                                frame.height,
-                                frame.y,
-                                frame.u,
-                                frame.v,
-                                crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                            )
-                        }
-                    } else {
-                        DecodedYuvFrame::from_8bit_420(
-                            frame.width,
-                            frame.height,
-                            frame.y,
-                            frame.u,
-                            frame.v,
-                            crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                        )
-                    };
-                    if !on_frame(idx, yuv)? {
-                        return Ok(());
-                    }
-                    idx += 1;
-                }
-            }
-            for frame in dec.flush() {
-                let yuv = if frame.bit_depth_luma >= 10 {
-                    if let (Some(y16), Some(u16p), Some(v16p)) = (frame.y16, frame.u16, frame.v16) {
-                        u16_planes_to_decoded(
-                            frame.width,
-                            frame.height,
-                            frame.bit_depth_luma,
-                            YuvChromaFormat::Yuv420,
-                            y16,
-                            u16p,
-                            v16p,
-                        )
-                    } else {
-                        DecodedYuvFrame::from_8bit_420(
-                            frame.width,
-                            frame.height,
-                            frame.y,
-                            frame.u,
-                            frame.v,
-                            crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                        )
-                    }
-                } else {
-                    DecodedYuvFrame::from_8bit_420(
-                        frame.width,
-                        frame.height,
-                        frame.y,
-                        frame.u,
-                        frame.v,
-                        crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                    )
-                };
-                if !on_frame(idx, yuv)? {
-                    break;
-                }
-                idx += 1;
-            }
-            Ok(())
-        }
-        "V_AV1" => {
-            let mut dec = if video.codec_private.is_empty() {
-                Av1SoftwareDecoder::new()
-            } else {
-                Av1SoftwareDecoder::from_av1c(&video.codec_private)?
-            };
-            let mut idx = 0usize;
-            for block in &video_blocks {
-                if let Some(frame) = dec.decode_obu_sample(&block.data)? {
-                    if !on_frame(idx, frame)? {
-                        break;
-                    }
-                    idx += 1;
-                }
-            }
-            Ok(())
-        }
-        "V_VP9" => {
-            let mut dec = Vp9Decoder::new();
-            for (index, block) in video_blocks.iter().enumerate() {
-                let frame = dec.decode_packet(&block.data)?;
-                if !on_frame(index, vp9_frame_to_decoded(frame))? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        "V_VP8" => {
-            for (index, block) in video_blocks.iter().enumerate() {
-                let (w, h, y, u, v) = vp8::decode_vp8_keyframe(&block.data)?;
-                let frame = DecodedYuvFrame::from_8bit_420(
-                    w,
-                    h,
-                    y,
-                    u,
-                    v,
-                    crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                );
-                if !on_frame(index, frame)? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        "V_FFV1" => {
-            for (index, block) in video_blocks.iter().enumerate() {
-                let planar = mezzanine::decode_ffv1_frame(
-                    &video.codec_private,
-                    video.width as usize,
-                    video.height as usize,
-                    &block.data,
-                )?;
-                if !on_frame(index, planar_frame_to_decoded(planar))? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        "V_MPEG2" | "V_MPEG1" => {
-            let mut es = Vec::new();
-            for block in &video_blocks {
-                es.extend_from_slice(&block.data);
-            }
-            let frames = mpeg2::decode_mpeg2(&es)?;
-            for (index, f) in frames.into_iter().enumerate() {
-                let frame = DecodedYuvFrame::from_8bit_420(
-                    f.width,
-                    f.height,
-                    f.y,
-                    f.cb,
-                    f.cr,
-                    crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                );
-                if !on_frame(index, frame)? {
-                    break;
-                }
-            }
-            Ok(())
-        }
-        codec => Err(format!("Unsupported highlight Matroska video codec {codec}")),
+    let mut pending_frame = None;
+    let mut queue_frame = |pts_ms, duration_ms, frame| {
+        queue_mkv_frame(
+            &mut pending_frame,
+            pts_ms,
+            duration_ms,
+            frame,
+            default_delta_ms,
+            &mut on_timed_frame,
+        )
+    };
+    let decoded = schedule.run(|| {
+        decode_mkv_video(
+            &mut video_file,
+            &video,
+            &video_blocks,
+            default_delta_ms,
+            cancel,
+            &mut queue_frame,
+        )
     })?;
+    drop(queue_frame);
+    if let Some((start, duration, frame)) = pending_frame.take() {
+        let end = duration
+            .filter(|&duration| duration > 0)
+            .map_or_else(
+                || start.saturating_add(default_delta_ms),
+                |duration| start.saturating_add(duration),
+            )
+            .max(start.saturating_add(1));
+        on_timed_frame(start, end, frame)?;
+    }
+    if decoded == 0 {
+        return Err("Recording produced no decoded pictures".into());
+    }
     let session = session.ok_or("Recording produced no decoded pictures")?;
-    if session.report.frames != video_blocks.len() as u64 {
-        return Err("Incomplete recording picture track".into());
+    if session.report.frames != decoded {
+        return Err(format!(
+            "Incomplete recording picture track: processed {} of {decoded} decoded pictures",
+            session.report.frames
+        ));
     }
     session.finish(cancel)
 }

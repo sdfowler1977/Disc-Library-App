@@ -1,12 +1,11 @@
 //! Public CLI and served operations against playable pictures and sound.
 //! Only the product executable runs. Decode every output picture in process.
 use disc_library::media_pipeline::{
-    analysis,
+    MarkerSpan, MediaTags, analysis,
     compute::ComputeTopology,
     h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
     mp4::{self, AudioTrackSpec, Mp4Writer, PcmDepth},
     types::{MarkerKind, MemoryPolicy},
-    MarkerSpan, MediaTags,
 };
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -494,8 +493,14 @@ fn live_highlight_clips_cli_and_rpc_configurable_encoding_and_high_bit_depth_inp
         ],
         true,
     );
-    assert!(lossless_out.contains(r#""video_codec":"h264""#), "{lossless_out}");
-    assert!(lossless_out.contains(r#""rate_control":"lossless""#), "{lossless_out}");
+    assert!(
+        lossless_out.contains(r#""video_codec":"h264""#),
+        "{lossless_out}"
+    );
+    assert!(
+        lossless_out.contains(r#""rate_control":"lossless""#),
+        "{lossless_out}"
+    );
     let base_bytes = fs::metadata(dir.file("clips/Base-200.mov")).unwrap().len();
 
     let compact_out = dir.cli(
@@ -531,7 +536,7 @@ fn live_highlight_clips_cli_and_rpc_configurable_encoding_and_high_bit_depth_inp
         &[
             "--live-highlight-clips",
             "process",
-            r#"{"source":"input.mov","output":"clips","prefix":"Av1","pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":300,"container":"mkv","video_codec":"av1","rate_control":"crf","quality":24,"audio_codec":"alac","workers":2}"#,
+            r#"{"source":"input.mov","output":"clips","prefix":"Av1","pre_roll_ms":100,"post_roll_ms":100,"merge_gap_ms":300,"container":"mkv","video_codec":"av1","rate_control":"cqp","quality":24,"audio_codec":"alac","workers":2}"#,
         ],
         true,
     );
@@ -557,9 +562,15 @@ fn live_highlight_clips_cli_and_rpc_configurable_encoding_and_high_bit_depth_inp
         RateControlMode::Lossless,
     )
     .unwrap();
-    let mut w10 =
-        Mp4Writer::create_exclusive(&hevc10_src, w as u32, h as u32, fps, &MediaTags::default(), &[])
-            .unwrap();
+    let mut w10 = Mp4Writer::create_exclusive(
+        &hevc10_src,
+        w as u32,
+        h as u32,
+        fps,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
     w10.set_video_codec(*b"hvc1", *b"hvcC", hevc_enc.hvcc());
     w10.set_color_info(1, 1, 1, false);
     w10.set_picture_rate(1000, 100).unwrap();
@@ -647,6 +658,23 @@ fn live_highlight_clips_cli_and_rpc_configurable_encoding_and_high_bit_depth_inp
         false,
     );
     assert!(bad.contains("mov"), "{bad}");
+    for (args, expected) in [
+        (
+            r#"{"action":"process","source":"input_prores.mov","output":"clips","prefix":"BadAv1Vbr","video_codec":"av1","rate_control":"vbr","video_bitrate_kbps":1200}"#,
+            "AV1 output currently supports lossless and cqp",
+        ),
+        (
+            r#"{"action":"process","source":"input_prores.mov","output":"clips","prefix":"BadProResLossless","video_codec":"prores","rate_control":"lossless"}"#,
+            "ProRes and DNxHR output support cqp only",
+        ),
+        (
+            r#"{"action":"process","source":"input_prores.mov","output":"clips","prefix":"BadFfv1Crf","video_codec":"ffv1","rate_control":"crf"}"#,
+            "FFV1 output is mathematically lossless",
+        ),
+    ] {
+        let error = server.call("live_highlight_clips", args, false);
+        assert!(error.contains(expected), "{error}");
+    }
     // Unrelated status & valid ProRes->H.264 MP4 + MKV input still succeed
     server.call("studio_status", "{}", true);
     let pr_rpc = server.highlights(

@@ -5,14 +5,14 @@ mod live;
 mod media;
 
 use crate::media_pipeline::{
-    compute::ConversionSchedule, h264::YuvChromaFormat, mp4::AudioTrackSpec, MarkerSpan,
+    MarkerSpan, compute::ConversionSchedule, h264::YuvChromaFormat, mp4::AudioTrackSpec,
 };
 use crate::memory_budget::{self, BudgetLease};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub use live::{cancel, start, status, stop, Canvas, Feed, Program, Status};
+pub use live::{Canvas, Feed, Program, Status, cancel, start, status, stop};
 pub use media::process;
 
 type R<T> = Result<T, String>;
@@ -183,7 +183,9 @@ impl AudioFormat {
             "alac" => Ok(Self::Alac),
             "aac" | "aac_lc" => Ok(Self::Aac),
             "ac3" | "ac-3" => Ok(Self::Ac3),
-            _ => Err("Choose pcm, pcm_16, pcm_24, pcm_f32, alac, aac or ac3 for audio_codec".into()),
+            _ => {
+                Err("Choose pcm, pcm_16, pcm_24, pcm_f32, alac, aac or ac3 for audio_codec".into())
+            }
         }
     }
 }
@@ -284,7 +286,7 @@ impl Settings {
         {
             return Err("video_bitrate_kbps must be positive for vbr or cbr rate control".into());
         }
-        if self.rate_control == RateControl::Vbr
+        if matches!(self.rate_control, RateControl::Vbr | RateControl::Cbr)
             && self.max_bitrate_kbps > 0
             && self.max_bitrate_kbps < self.video_bitrate_kbps
         {
@@ -310,10 +312,34 @@ impl Settings {
             }
             (VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1, _) => {}
         }
-        if self.video_codec == VideoCodec::Ffv1
-            && matches!(self.rate_control, RateControl::Vbr | RateControl::Cbr)
+        match self.video_codec {
+            VideoCodec::Av1
+                if matches!(
+                    self.rate_control,
+                    RateControl::Crf | RateControl::Vbr | RateControl::Cbr
+                ) =>
+            {
+                return Err(
+                    "AV1 output currently supports lossless and cqp rate control; its encoder has no crf, vbr or cbr controller".into(),
+                );
+            }
+            VideoCodec::ProRes | VideoCodec::Dnxhr if self.rate_control != RateControl::Cqp => {
+                return Err(
+                    "ProRes and DNxHR output support cqp only; their encoders do not provide lossless, crf, vbr or cbr control".into(),
+                );
+            }
+            VideoCodec::Ffv1 if self.rate_control != RateControl::Lossless => {
+                return Err(
+                    "FFV1 output is mathematically lossless and requires lossless rate control"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        if self.max_bitrate_kbps > 0
+            && !matches!(self.video_codec, VideoCodec::H264 | VideoCodec::Hevc)
         {
-            return Err("FFV1 is mathematically lossless and does not support vbr or cbr".into());
+            return Err("max_bitrate_kbps requires the H.264 or HEVC bitrate controller".into());
         }
         match (self.video_codec, self.output_depth) {
             (VideoCodec::H264, OutputDepth::Bits10 | OutputDepth::Bits12) => {
@@ -324,10 +350,7 @@ impl Settings {
             (VideoCodec::ProRes, OutputDepth::Bits8 | OutputDepth::Bits12) => {
                 return Err("ProRes output uses 10-bit precision".into());
             }
-            (
-                VideoCodec::Av1 | VideoCodec::Dnxhr | VideoCodec::Ffv1,
-                OutputDepth::Bits12,
-            ) => {
+            (VideoCodec::Av1 | VideoCodec::Dnxhr | VideoCodec::Ffv1, OutputDepth::Bits12) => {
                 return Err(
                     "12-bit output is supported by hevc; choose source, 8 or 10 for this codec"
                         .into(),
@@ -343,26 +366,24 @@ impl Settings {
             OutputDepth::Bits8 => 8,
             OutputDepth::Bits10 => 10,
             OutputDepth::Bits12 => 12,
-            OutputDepth::Source => match self.video_codec {
-                VideoCodec::H264 => 8,
-                VideoCodec::Hevc => {
-                    if source_depth >= 12 {
-                        12
-                    } else if source_depth >= 10 {
-                        10
-                    } else {
-                        8
+            OutputDepth::Source => {
+                match self.video_codec {
+                    VideoCodec::H264 => 8,
+                    VideoCodec::Hevc => {
+                        if source_depth >= 12 {
+                            12
+                        } else if source_depth >= 10 {
+                            10
+                        } else {
+                            8
+                        }
                     }
-                }
-                VideoCodec::Av1 | VideoCodec::Dnxhr | VideoCodec::Ffv1 => {
-                    if source_depth >= 10 {
-                        10
-                    } else {
-                        8
+                    VideoCodec::Av1 | VideoCodec::Dnxhr | VideoCodec::Ffv1 => {
+                        if source_depth >= 10 { 10 } else { 8 }
                     }
+                    VideoCodec::ProRes => 10,
                 }
-                VideoCodec::ProRes => 10,
-            },
+            }
         }
     }
 

@@ -12,12 +12,16 @@ Clipping begins with the next picture, so start it early to build up pre-roll.
 the pending event. Both leave the parent recording or stream running. An
 ordinary recorder stop drains its attached clipper automatically.
 
-Output encoding is fully configurable at runtime. By default each saved MOV
+Output encoding is configurable at runtime. By default each saved MOV
 contains independently decodable lossless H.264 pictures and uncompressed PCM
-sound for bit-exact cuts, and callers can select MP4 or Matroska containers,
-H.264, HEVC, AV1, ProRes, DNxHR, or FFV1 video, lossless, CRF, CQP, VBR, or
-CBR rate control, GOP keyframe intervals, 8/10/12-bit output precision, and
-PCM, ALAC, AAC-LC, or AC-3 audio. A file name combines the prefix with the
+sound for bit-exact cuts. H.264 and HEVC expose lossless, CRF, CQP, VBR, and
+CBR controls, including the configured peak bitrate. AV1 exposes lossless and
+CQP controls. ProRes and DNxHR expose CQP controls; neither codec has a
+mathematically lossless mode or a bitrate controller. FFV1 is mathematically
+lossless. Unsupported codec and rate-control combinations fail before a clip
+is written. Callers can select MP4 or Matroska containers, H.264, HEVC, AV1,
+ProRes, DNxHR, or FFV1 video, GOP keyframe intervals, 8/10/12-bit output
+precision, and PCM, ALAC, AAC-LC, or AC-3 audio. A file name combines the prefix with the
 first selected presentation tick and container extension. Use a new prefix or
 folder for another pass. Publication requires a folder that supports hard
 links. Existing files are never replaced. Failure or cancellation of a file
@@ -68,10 +72,10 @@ disc-library --studio studio.peer live_highlight_clips '{"action":"stop"}'
 | `workers`, `yolo` | Zero workers selects all available CPU cores. A positive number specifies the pool size. YOLO uses the uncapped resource policy. |
 | `container` | Output container: `mov` (default), `mp4`, or `mkv`. |
 | `video_codec` | Output video codec: `h264` (default), `hevc`, `av1`, `prores`, `dnxhr`, or `ffv1`. |
-| `rate_control` | Video rate control: `lossless` (default), `crf`, `cqp`, `vbr`, or `cbr`. |
-| `quality` | Quality target (`0`–`51`, default `18.0`) used by `crf` and `cqp` (and mezzanine quantization scale). |
+| `rate_control` | Video rate control: `lossless` (default), `crf`, `cqp`, `vbr`, or `cbr`, subject to the selected codec's supported controls above. |
+| `quality` | Quality target (`0`–`51`, default `18.0`) used by H.264/HEVC `crf` and `cqp`, AV1 `cqp`, and ProRes/DNxHR `cqp`. |
 | `video_bitrate_kbps` | Target video bitrate in kbps (default `8000`) for `vbr` and `cbr`. |
-| `max_bitrate_kbps` | Optional peak video bitrate ceiling in kbps (`0` disables the cap). |
+| `max_bitrate_kbps` | Optional peak video bitrate ceiling in kbps (`0` disables the cap); available with H.264 and HEVC rate control. |
 | `keyframe_interval` | Maximum frames between independent keyframes (default `1` for all-intra cuts). |
 | `output_depth` | Output bit depth: `source` (default, preserves input bit depth when the chosen codec supports it), `8`, `10`, or `12`. |
 | `audio_codec` | Output audio codec: `pcm` (default, preserves source PCM depth), `pcm_16`, `pcm_24`, `pcm_f32`, `alac`, `aac`, or `ac3`. |
