@@ -587,7 +587,11 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             return Err(format!("spherical_video: unknown action {other:?}"));
         }
     };
-    pipeline::render(&options, shape)
+    let outcome = pipeline::render(&options, shape);
+    if options.action == "convert" {
+        disc_library::job_notifications::conversion(Path::new(&options.source_path), &outcome);
+    }
+    outcome
 }
 
 fn inspect(options: &Options) -> Result<Value, String> {
