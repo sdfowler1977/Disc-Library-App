@@ -2221,7 +2221,16 @@ pub(crate) fn read_matroska_audio_track(
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
-fn read_matroska_audio_track_inner(
+pub(crate) fn read_matroska_audio_track_with_peak(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+    sort_english_first: bool,
+) -> Result<(Soundtrack, bool, u64, u64), String> {
+    read_matroska_audio_track_inner(path, track_index, budget_bytes, sort_english_first, None)
+}
+
+pub(crate) fn read_matroska_audio_track_inner(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,

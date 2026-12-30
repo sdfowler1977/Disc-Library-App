@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:f4729344131a660871a05e82e5143e3d820bad88062a5f0cd9a76cc67436abb5",
+  "content_digest": "sha256:916600028338f5d5c88375706a8d3f9c7c04726c3b1ab10f9dc990fcd84b1a63",
   "controls": {
     "cursor_follow_capture": {
       "label": "Cursor follow capture",
@@ -1749,6 +1749,26 @@
         "workers:uint",
         "resource_mode:choice:auto|standard|performance|yolo",
         "buffer_frames:uint",
+        "overwrite:bool"
+      ]
+    },
+    "audio_phaser": {
+      "label": "Audio phaser",
+      "description": "Sweep the sound of an audio or video file. Leave Track blank for all soundtracks.",
+      "fields": [
+        "source:path",
+        "output:path",
+        "stages:uint",
+        "rate_hz:float",
+        "depth:float",
+        "center_hz:float",
+        "feedback:float",
+        "stereo_phase_deg:float",
+        "mix:float",
+        "track:uint",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool"
       ]
     },
