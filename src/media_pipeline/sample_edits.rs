@@ -220,12 +220,12 @@ fn verify_hevc_sample_clean_with_len_size(sample: &[u8], nal_length_size: usize)
         let nal_type = (nal[0] >> 1) & 0x3F;
         if nal_type == 39 || nal_type == 40 {
             let Some(messages) = parse_hevc_sei_messages(nal) else {
-                return Err("Malformed HEVC SEI NAL unit in a production sample".into());
+                return Err("Malformed HEVC supplemental enhancement information NAL unit in a production sample".into());
             };
             for (ptype, _) in messages {
                 if ptype == 5 {
                     return Err(
-                        "Forbidden unregistered user data SEI in a production HEVC sample".into(),
+                        "Forbidden unregistered user data in supplemental HEVC messages".into(),
                     );
                 }
             }

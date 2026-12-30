@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:fcedfb884bb3510984b5bb777c4453ab7a73c39070be06e01c4d0fd9ae30e7cf",
+  "content_digest": "sha256:4e6ae42d8dc518238db7d83fe6ce2ff11e3d4eda2cebb72bf98cc25a5d4a6641",
   "controls": {
     "multi_copy_video_fusion": {
       "label": "Multi-copy video fusion",
@@ -289,6 +289,26 @@
         "black_generation:float",
         "workers:uint",
         "accelerator:choice:auto|gpu|npu|simd|cpu",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "kaleidoscope": {
+      "label": "Kaleidoscope",
+      "fields": [
+        "source:path",
+        "output:path",
+        "segments:uint",
+        "center_x:float",
+        "center_y:float",
+        "rotation:float",
+        "source_rotation:float",
+        "zoom:float",
+        "blend:float",
+        "edge_mode:choice:mirror|clamp|wrap|transparent|color",
+        "edge_color:text",
+        "sampling:choice:bicubic|bilinear|lanczos",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|rotation.float|zoom.float|easing.text",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
