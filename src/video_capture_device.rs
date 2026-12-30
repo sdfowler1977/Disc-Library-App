@@ -1623,7 +1623,11 @@ fn configure(input: &Value) -> R<Value> {
     let mut pairs = vec![
         (
             "video_capture_device.device".to_owned(),
-            SettingValue::Text(selection.device.path.clone()),
+            SettingValue::Text(if selection.device.path.is_empty() {
+                selection.device.name.clone()
+            } else {
+                selection.device.path.clone()
+            }),
         ),
         (
             "video_capture_device.width".to_owned(),

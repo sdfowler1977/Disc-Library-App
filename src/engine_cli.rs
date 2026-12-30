@@ -1918,6 +1918,9 @@ fn validate_strict_operation_fields(
         "halftone_print" => {
             crate::halftone_print::validate_request_object(fields)?;
         }
+        "kaleidoscope" => {
+            crate::kaleidoscope::validate_request_object(fields)?;
+        }
         "tilt_shift" => {
             crate::tilt_shift::validate_request_object(fields)?;
         }
@@ -7322,6 +7325,8 @@ pub fn help() -> String {
     }
     lines.push_str(r#"
 --ad-breaks auto     '{"source":"recording.mp4"}'
+--combing-detection analyze '{"source":"capture.mov","sensitivity":0.7,"min_duration_ms":40,"report":"fields.json"}'
+--combing-detection preview '{"source":"capture.mov","output":"review.mp4","region_x":20,"region_y":10,"region_width":600,"region_height":400,"workers":0}'
 --ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
 --ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
 --ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
@@ -7595,6 +7600,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "scene_cut"
+            | "combing_detection"
             | "target_quality_encoding"
             | "beat_analysis"
             | "disc_mastering"
@@ -8337,6 +8343,9 @@ fn operation_defaults_inner(
     if name == "scene_cut" {
         crate::scene_cut::validate_defaults(&values)?;
     }
+    if name == "combing_detection" {
+        crate::combing_video::validate_defaults(&values)?;
+    }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
     }
@@ -8351,6 +8360,9 @@ fn operation_defaults_inner(
     }
     if name == "halftone_print" {
         crate::halftone_print::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "kaleidoscope" {
+        crate::kaleidoscope::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "tilt_shift" {
         crate::tilt_shift::validate_defaults(&Value::Object(values.clone()))?;
@@ -8653,6 +8665,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::colorization_operation::operation(&x, cancel)
         }
+        "combing_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::combing_video::operation(&x, cancel, None)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8831,6 +8848,16 @@ pub(crate) fn colorization_preview(input: &Value) -> R<(crate::color_scopes::Fra
     crate::colorization_operation::preview(&colorization_panel_fields(input)?)
 }
 
+pub(crate) fn combing_panel_defaults() -> R<Value> {
+    merged_operation_fields("combing_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_combing_detection(input: &str, progress: &crate::combing_video::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("combing_detection", input, true)?;
+    crate::combing_video::operation(&fields, &progress.cancel, Some(progress))
+}
+
 pub(crate) fn gui_target_quality(
     input: &str,
     progress: &crate::scene_cut::target_quality::Progress,
@@ -8969,6 +8996,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "bmp_sequence"
             | "audio_fingerprint"
             | "halftone_print"
+            | "kaleidoscope"
             | "tilt_shift"
             | "watercolor_effect"
             | "psd_sequence"
@@ -9241,6 +9269,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "color_scopes"
                 | "video_colorization"
                 | "rolling_shutter"
+                | "combing_detection"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9260,6 +9289,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
+                | "kaleidoscope"
         )
     {
         if name == "capture_studio_widgets" {
@@ -9562,6 +9592,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "scene_cut" => Some("scene_cut."),
+        "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
@@ -10501,7 +10532,7 @@ fn run_operation_inner(
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
-        | "chroma_key" | "halftone_print" | "tilt_shift" | "watercolor_effect" => {
+        | "chroma_key" | "halftone_print" | "kaleidoscope" | "tilt_shift" | "watercolor_effect" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
@@ -10510,7 +10541,7 @@ fn run_operation_inner(
         "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
-        "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "cineon_sequence_export" => crate::film_log_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
         "watch_state" if x["action"] == "library" => {
             let catalog = library_catalog::Catalog::open(&library_catalog_config().catalog_dir)?;
@@ -10551,6 +10582,7 @@ fn run_operation_inner(
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
+        "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
@@ -10842,7 +10874,7 @@ fn run_operation_inner(
 }
 
 #[path = "scope_movie.rs"]
-mod scope_movie;
+pub(crate) mod scope_movie;
 pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
@@ -10874,6 +10906,15 @@ pub(crate) fn halftone_preview(input: &Value) -> R<crate::halftone_print::Previe
     sync_memory_budget_settings()?;
     register_scope_codecs();
     crate::halftone_print::preview(input)
+}
+
+/// Render the first frame of a source for the live preview of the kaleidoscope
+/// operation panel.
+pub(crate) fn kaleidoscope_preview(input: &Value) -> R<crate::kaleidoscope::Preview> {
+    sync_memory_budget_settings()?;
+    register_scope_codecs();
+    let request = merged_operation_fields("kaleidoscope", input, true, true)?;
+    crate::kaleidoscope::preview(&request)
 }
 
 /// Render a photo or video frame for the live preview of the tilt-shift
