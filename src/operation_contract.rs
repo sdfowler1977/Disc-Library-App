@@ -825,6 +825,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("tiff_sequence_export", properties_tiff_sequence_export),
     ("adaptive_stream_export", properties_adaptive_stream_export),
     ("copy_repair", properties_copy_repair),
+    ("verified_copy_repair", properties_copy_repair),
 ];
 
 fn properties(name: &str, props: &mut Value) {

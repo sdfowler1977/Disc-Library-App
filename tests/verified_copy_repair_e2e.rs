@@ -587,7 +587,7 @@ fn a_truncated_copy_leaves_the_uncovered_tail_unrecoverable() {
         unrecoverable.iter().all(|region| region["reason"]
             .as_str()
             .unwrap()
-            .contains("no verified copy covers")),
+            .contains("no matching copy covers")),
         "the reason names the honest cause"
     );
 
@@ -739,7 +739,10 @@ fn the_served_surface_publishes_the_operation_and_repairs_over_rpc() {
     assert_eq!(properties["workers"]["type"], json!("integer"));
     assert_eq!(properties["workers"]["minimum"], json!(0));
     assert_eq!(properties["block_size"]["minimum"], json!(512));
-    assert_eq!(properties["block_size"]["maximum"], json!(67108864));
+    assert!(
+        properties["block_size"].get("maximum").is_none(),
+        "the operation does not publish an artificial block-size ceiling"
+    );
     assert_eq!(properties["min_match_percent"]["minimum"], json!(1));
     assert_eq!(properties["min_match_percent"]["maximum"], json!(100));
 

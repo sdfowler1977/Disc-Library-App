@@ -7551,6 +7551,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
     ),
+    (
+        "copy_repair",
+        "Repair a damaged media file or disc folder from verified duplicate copies (source, copies, output, action, workers, block_size, min_match_percent, overwrite, resource_mode)",
+        "{}",
+    ),
+    (
+        "verified_copy_repair",
+        "Verified copy repair compatibility operation (source, copies, output, action, workers, block_size, min_match_percent, overwrite, resource_mode)",
+        "{}",
+    ),
 ];
 
 /// Key, description, unit, default, inclusive lower bound, and optional

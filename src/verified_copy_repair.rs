@@ -1323,8 +1323,11 @@ fn verify_media(path: &Path, bytes: &[u8]) -> Value {
 /// The operation entry point: parse one request, run the repair, and answer
 /// with the full report.
 pub fn operation(request: &Value) -> R<Value> {
-    let options = Options::parse(request)?;
-    run(&options)
+    let mut answer = crate::copy_repair::operation(request)?;
+    if let Some(fields) = answer.as_object_mut() {
+        fields.insert("operation".into(), json!(OPERATION));
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]

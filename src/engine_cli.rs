@@ -9560,6 +9560,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "psd_sequence" => Some("psd_sequence."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
         "copy_repair" => Some("copy_repair."),
+        "verified_copy_repair" => Some("copy_repair."),
         "dds_sequence" => Some("dds_sequence."),
         "sgi_rgb_sequence" => Some("sgi_rgb_sequence."),
         "pcx_sequence" => Some("pcx_sequence."),
