@@ -10737,6 +10737,19 @@ fn viewport_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+// Source and output often share the same long directory prefix. Keep
+// filenames visible when the field is at rest, without changing the path.
+fn phaser_path_label(value: &str, width: i32) -> String {
+    let visible = (width.saturating_sub(8) / 11).max(2) as usize;
+    let count = value.chars().count();
+    if count <= visible {
+        value.to_owned()
+    } else {
+        let tail = value.chars().skip(count - visible + 1).collect::<String>();
+        format!("…{tail}")
+    }
+}
+
 fn audio_session_pid(session: &OperationValue) -> Option<u32> {
     u32::try_from(session["pid"].as_u64()?).ok().filter(|pid| *pid > 0)
 }
@@ -11508,6 +11521,22 @@ fn operation_result_lines(
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
         }
+        if kind == "audio_phaser" {
+            let mut lines = vec![
+                format!("Audio phaser  ·  {} stages  ·  {} Hz center", resp["stages"], resp["center_hz"]),
+                format!("Sweep {} Hz  ·  Depth {}  ·  Stereo {}°", resp["rate_hz"], resp["depth"], resp["stereo_phase_deg"]),
+                format!("Feedback {}  ·  Wet {:.1}%", resp["feedback"], resp["mix"].as_f64().unwrap_or_default() * 100.0),
+            ];
+            for track in resp["tracks"].as_array().into_iter().flatten() {
+                let frames = track["frames"].as_u64().map(|n| format!("  ·  {n} frames")).unwrap_or_default();
+                lines.push(format!("Track {}  ·  {} ch  ·  {} Hz{frames}  ·  {}",
+                    track["track"], track["channels"], track["sample_rate"],
+                    if track["processed"] == true { "Phased" } else { "Dry" }));
+            }
+            lines.push(format!("CPU workers used  {}", resp["workers_used"]));
+            push_wrapped(&mut lines, resp["output"].as_str().unwrap_or_default().to_owned());
+            return Some((lines, "Page"));
+        }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
             if !lines.is_empty() {
@@ -11937,6 +11966,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_phaser"
                 | "audio_reverb"
                 | "audio_tremolo"
                 | "surround_upmix"
@@ -12532,6 +12562,7 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    phaser_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -12542,6 +12573,9 @@ impl Drop for OperationPanel {
     fn drop(&mut self) {
         if let Some(progress) = &self.combing {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.phaser_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -12657,6 +12691,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            phaser_stop: None,
             quality: None,
             combing: None,
             tremolo_stop: None,
@@ -13894,6 +13929,8 @@ impl OperationPanel {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_tremolo" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_phaser" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else {
             raw
         }
@@ -13932,7 +13969,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo") && editing == "output")
+        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser") && editing == "output")
             || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
@@ -15533,6 +15570,13 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-phaser" {
+            if let Some(stop) = &self.operation.phaser_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling audio phaser…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16070,6 +16114,10 @@ impl App {
                 self.operation.bitrate.clear();
                 self.operation.output.clear();
                 crate::engine_cli::tremolo_panel_defaults()?
+            } else if value == "audio_phaser" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::phaser_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -17587,7 +17635,8 @@ impl App {
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection") && field == "output";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
             let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
-            let folder = color_report || timecode_report || analysis_report || movie || tremolo || matches!(
+            let phaser_output = self.operation.kind == "audio_phaser" && field == "output";
+            let folder = color_report || timecode_report || analysis_report || movie || phaser_output || tremolo || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -17596,7 +17645,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if tremolo {
+            let title = if phaser_output {
+                "Choose the output folder".into()
+            } else if tremolo {
                 "Choose the output folder".into()
             } else if movie {
                 "Choose the movie folder".into()
@@ -17606,7 +17657,14 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "combing_detection" && (movie || analysis_report) {
+                if phaser_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
+                    let ext = disc_library::audio_codecs::AudioFormat::from_path(source)
+                        .map_or("wav", |format| format.extension());
+                    path.push(format!("{stem}-phaser.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "combing_detection" && (movie || analysis_report) {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     let ext = if movie { "mp4" } else { "json" };
@@ -17703,7 +17761,7 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "combing_detection") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -17712,7 +17770,16 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "combing_detection" {
+            if name == "audio_phaser" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.phaser_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&stop, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "combing_detection" {
                 let progress = std::sync::Arc::new(crate::combing_video::Progress::default());
                 self.operation.combing = Some(progress.clone());
                 thread::spawn(move || {
@@ -17975,7 +18042,16 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "audio_tremolo" {
+        let hint = if self.operation.kind == "audio_phaser" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose audio or video".into(),
+                "output" => "New file path".into(),
+                "track" => "All audio tracks".into(),
+                "workers" | "bitrate_kbps" if default == 0 => "Automatic".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "audio_tremolo" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose audio or video".into(),
@@ -18101,7 +18177,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_tremolo" | "combing_detection")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_phaser" | "audio_tremolo" | "combing_detection")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -18118,6 +18194,8 @@ impl App {
         } else {
             value
         };
+        let path_label = (self.operation.kind == "audio_phaser" && path_field && !active)
+            .then(|| phaser_path_label(&value, entry_width));
         self.btn(
             c,
             x,
@@ -18139,7 +18217,7 @@ impl App {
                 std::path::Path::new(&value).file_name()
                     .and_then(|name| name.to_str()).unwrap_or(&value)
             } else {
-                &value
+                path_label.as_deref().unwrap_or(&value)
             },
             if active { 2 } else { 0 },
         );
@@ -18599,6 +18677,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.phaser_stop = None;
                 self.operation.quality = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -19918,7 +19997,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "audio_tremolo" {
+                let label = if self.operation.kind == "audio_phaser" && key == "overwrite" {
+                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_tremolo" {
                     format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "combing_detection" && key == "overwrite" {
                     format!("Replace existing files   ·   {}", if enabled { "On" } else { "Off" })
@@ -20035,7 +20116,7 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_reverb" | "audio_phaser", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -20380,7 +20461,23 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "audio_tremolo" {
+                let label = if self.operation.kind == "audio_phaser" {
+                    match key {
+                        "source" => "Source recording",
+                        "output" => "Output file",
+                        "stages" => "All-pass stages",
+                        "rate_hz" => "Modulation rate (Hz)",
+                        "depth" => "Sweep depth (0 to 1)",
+                        "center_hz" => "Center frequency (Hz)",
+                        "feedback" => "Feedback (-1 < gain < 1)",
+                        "stereo_phase_deg" => "Stereo phase offset (degrees)",
+                        "mix" => "Mix (0 dry to 1 wet)",
+                        "track" => "Audio track (from zero)",
+                        "workers" => "CPU workers (0 for auto)",
+                        "bitrate_kbps" => "Lossy audio bitrate (kbps)",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "audio_tremolo" {
                     match key {
                         "source" => "Source audio or video", "output" => "Output file",
                         "rate_hz" => "Rate (Hz)", "depth" => "Depth (0–1)",
@@ -20701,7 +20798,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo");
+                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo" | "audio_phaser");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -20805,6 +20902,8 @@ impl App {
                     "stop" => "Stop recording",
                     _ => "Refresh status",
                 }
+            } else if self.operation.kind == "audio_phaser" {
+                "Apply phaser"
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
@@ -20828,7 +20927,9 @@ impl App {
             },
             1,
         );
-        if self.operation.combing.is_some() {
+        if self.operation.phaser_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-phaser", "Cancel", 0);
+        } else if self.operation.combing.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
         } else if self.operation.tremolo_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-tremolo", "Cancel render", 0);
@@ -32970,6 +33071,85 @@ mod operation_tests {
         app.action("op:toggle:overwrite").unwrap();
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+    }
+
+    #[test]
+    fn audio_phaser_panel_edits_saved_settings_renders_and_cancels() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("phaser-panel");
+        let source = data.path.join("guitar.wav");
+        let output = data.path.join("sweep.wav");
+        assert!(phaser_path_label(&source.display().to_string(), 180).ends_with("guitar.wav"));
+        assert!(phaser_path_label(&output.display().to_string(), 180).ends_with("sweep.wav"));
+        let samples = (0..24000).map(|i| (i as f32 * 0.1).sin() * 0.25).collect();
+        let track = crate::audio_mastering::Soundtrack::new(48000, 1, samples);
+        crate::audio_mastering::write_wave(&source, &track, crate::audio_mastering::WaveFormat::Float32).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("settings_page").unwrap();
+        app.action(r#"cfg:set:audio_phaser:{"mix":0.1,"stages":6,"workers":1}"#).unwrap();
+        assert!(app.action(r#"cfg:set:audio_phaser:{"feedback":1}"#).is_err());
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_phaser").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["mix"], 0.1);
+        assert_eq!(app.operation.remap_defaults["stages"], 6);
+        for action in ["op:pick:source", "op:pick:output", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+        }
+        audio_panel_snapshot(&mut canvas, "phaser");
+        for (field, value) in [
+            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+            ("stages", "8"), ("rate_hz", "0.6"), ("depth", "0.95"), ("center_hz", "840"),
+            ("feedback", "-0.3"), ("stereo_phase_deg", "120"), ("mix", "0.75"),
+        ] {
+            let action = format!("op:field:{field}");
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:field:workers", "op:field:track", "op:field:bitrate_kbps", "op:toggle:overwrite",
+            "op:choice:resource_mode:standard", "op:execute"] {
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:field:track").unwrap();
+        app.input("0");
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "phaser-output");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["mix"], 0.75);
+        assert_eq!(response["stages"], 8);
+        assert_eq!(response["workers"], 3);
+        assert_eq!(response["feedback"], -0.3);
+        assert_eq!(response["tracks"][0]["processed"], true);
+        let phased = crate::audio_mastering::read_wave(&output).unwrap();
+        assert_eq!(phased.frames(), track.frames());
+        assert_ne!(phased.samples, track.samples);
+        let original = fs::read(&output).unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "phaser-result");
+        app.operation.fields.insert("stages".into(), "4096".into());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:cancel-phaser"));
+        app.action("op:cancel-phaser").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), original);
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("source"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(output).unwrap(), original);
     }
 
     #[test]
