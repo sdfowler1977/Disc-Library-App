@@ -1808,6 +1808,7 @@ pub(crate) fn read_matroska_audio_tracks_in_order(
             idx,
             Some(budget.remaining() as u64),
             false,
+            None,
         )?;
         budget.claim_items::<f32>(track.samples.capacity())?;
         out.push((track, is_default));
@@ -1989,7 +1990,11 @@ fn validate_mkv_audio_track(track: &MkvTrack) -> Result<(), String> {
     }
 }
 
-fn decode_mkv_audio_samples(track: &MkvTrack, samples: Vec<Vec<u8>>) -> Result<Soundtrack, String> {
+fn decode_mkv_audio_samples(
+    track: &MkvTrack,
+    samples: Vec<Vec<u8>>,
+    lengths: Option<&mut Vec<usize>>,
+) -> Result<Soundtrack, String> {
     if track.channels == 0 || track.rate == 0 {
         return Err("Invalid Matroska audio format".into());
     }
@@ -2018,25 +2023,27 @@ fn decode_mkv_audio_samples(track: &MkvTrack, samples: Vec<Vec<u8>>) -> Result<S
             }
         }
         "A_FLAC" => {
-            let decoded = disc_library::audio_codecs::flac::decode_flac_packets(
+            let decoded = disc_library::audio_codecs::flac::decode_flac_packets_with_lengths(
                 &track.private,
                 &samples,
+                lengths,
             )?;
             Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
         }
         "A_OPUS" => {
-            let decoded = disc_library::audio_codecs::opus::decode_opus_packets(
+            let decoded = disc_library::audio_codecs::opus::decode_opus_packets_with_lengths(
                 &track.private,
                 &samples,
                 None,
+                lengths,
             )?;
             Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
         }
         "A_VORBIS" => {
             let [id_pkt, cmt_pkt, setup_pkt] =
                 crate::media_pipeline::mkv::unlace_vorbis_headers(&track.private)?;
-            let decoded = disc_library::audio_codecs::ogg::decode_vorbis_packets(
-                &id_pkt, &cmt_pkt, &setup_pkt, &samples, None,
+            let decoded = disc_library::audio_codecs::ogg::decode_vorbis_packets_with_lengths(
+                &id_pkt, &cmt_pkt, &setup_pkt, &samples, None, lengths,
             )?;
             Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
         }
@@ -2211,7 +2218,7 @@ pub(crate) fn read_matroska_audio_track(
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
     let (sound, _, bytes_read, decode_peak_bytes) =
-        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true, None)?;
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
@@ -2220,6 +2227,7 @@ pub(crate) fn read_matroska_audio_track_inner(
     track_index: usize,
     budget_bytes: Option<u64>,
     sort_english_first: bool,
+    mut packet_frames: Option<&mut Vec<usize>>,
 ) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
@@ -2302,7 +2310,11 @@ pub(crate) fn read_matroska_audio_track_inner(
                 packet_budget.claim_items::<f32>(end.max(pcm.capacity()))?;
                 let data = span.read(file, &packet_budget)?;
                 pcm.try_reserve_exact(count).map_err(|_| "Matroska AAC allocation failed")?;
+                let before = pcm.len();
                 dec.decode_frame(&data, pcm)?;
+                if let Some(lengths) = packet_frames.as_deref_mut() {
+                    lengths.push((pcm.len() - before) / track.channels);
+                }
                 (limit - packet_budget.remaining() + len) as u64
             }
             MkvStreamDecode::Alac { dec, pcm } => {
@@ -2310,7 +2322,12 @@ pub(crate) fn read_matroska_audio_track_inner(
                 let mut packet_budget = ParseBudget::new(limit);
                 packet_budget.claim_items::<f32>(pcm.capacity())?;
                 let data = span.read(file, &packet_budget)?;
-                dec.decode_packet_with_limit(&data, pcm, budget_bytes)? as u64
+                let before = pcm.len();
+                let live = dec.decode_packet_with_limit(&data, pcm, budget_bytes)?;
+                if let Some(lengths) = packet_frames.as_deref_mut() {
+                    lengths.push((pcm.len() - before) / dec.channels());
+                }
+                live as u64
             }
             MkvStreamDecode::Pcm { pcm } => {
                 pcm_span(file, span, track.depth, pcm, limit, |chunk, output| {
@@ -2322,6 +2339,22 @@ pub(crate) fn read_matroska_audio_track_inner(
                 let start = bytes.len();
                 bytes.resize(start + len, 0);
                 span.reader(file)?.read_exact(&mut bytes[start..]).map_err(|e| e.to_string())?;
+                if let Some(lengths) = packet_frames.as_deref_mut() {
+                    let mut data = &bytes[start..];
+                    let frames = if track.codec == "A_AC3" {
+                        let mut samples = 0;
+                        while !data.is_empty() {
+                            let info = crate::media_pipeline::ac3::parse_frame_header(data)
+                                .ok_or("Invalid AC-3 packet")?;
+                            data = data.get(info.frame_bytes..).ok_or("Truncated AC-3 packet")?;
+                            samples += 1536;
+                        }
+                        samples
+                    } else {
+                        disc_library::audio_codecs::mpeg_audio::packet_frames(data)?
+                    };
+                    lengths.push(frames);
+                }
                 buffered_bytes = bytes.capacity() as u64;
                 buffered_bytes
             }
@@ -2410,7 +2443,7 @@ pub(crate) fn read_matroska_audio_track_inner(
                     ));
                 }
             }
-            let s = decode_mkv_audio_samples(track, samples)?;
+            let s = decode_mkv_audio_samples(track, samples, packet_frames)?;
             let pcm_bytes =
                 (s.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
             decode_peak_bytes = decode_peak_bytes.max(buffered_bytes.saturating_add(pcm_bytes));

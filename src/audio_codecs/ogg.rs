@@ -2177,10 +2177,30 @@ pub fn decode_vorbis_packets(
     audio_packets: &[Vec<u8>],
     granule_limit: Option<u64>,
 ) -> Result<PcmTrack, String> {
+    decode_vorbis_packets_with_lengths(
+        id_pkt, comment_pkt, setup_pkt, audio_packets, granule_limit, None,
+    )
+}
+
+/// Keep the output length of each overlap, including zero for codec preroll.
+pub fn decode_vorbis_packets_with_lengths(
+    id_pkt: &[u8],
+    comment_pkt: &[u8],
+    setup_pkt: &[u8],
+    audio_packets: &[Vec<u8>],
+    granule_limit: Option<u64>,
+    mut lengths: Option<&mut Vec<usize>>,
+) -> Result<PcmTrack, String> {
     let mut dec = VorbisDecoder::from_headers(id_pkt, comment_pkt, setup_pkt)?;
     let mut samples = Vec::new();
     for pkt in audio_packets {
+        let before = samples.len() / dec.channels;
         dec.decode_packet(pkt, &mut samples)?;
+        if let Some(out) = lengths.as_deref_mut() {
+            let end = samples.len() / dec.channels;
+            let limit = granule_limit.filter(|&v| v > 0).unwrap_or(end as u64);
+            out.push(end.min(limit as usize).saturating_sub(before));
+        }
     }
     if let Some(limit) = granule_limit {
         if limit > 0 {

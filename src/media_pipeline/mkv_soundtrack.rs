@@ -8,17 +8,7 @@ pub struct Track {
     pub rate: u32,
     pub channels: usize,
     pub private: Vec<u8>,
-    pub packets: Vec<(Vec<u8>, u32)>,
-}
-
-#[derive(Default)]
-struct Cursor {
-    first_tick: Option<i128>,
-    last_block: usize,
-    blocks: usize,
-    laced: bool,
-    frames: u64,
-    packet: usize,
+    pub packets: Vec<Option<Vec<u8>>>,
 }
 
 fn elements(data: &[u8]) -> R<Vec<(u32, &[u8])>> {
@@ -67,8 +57,8 @@ fn tracks(data: &[u8], edits: &BTreeMap<u64, Track>) -> R<Vec<u8>> {
         let mut next = Vec::new();
         for (key, body) in fields {
             match key {
-                // Old codec description, preroll, content encodings and packet cadence.
-                0xbf | 0x86 | 0x63a2 | 0xe1 | 0x56bb | 0x6d80 | 0x23e383 | 0x258688 => (),
+                // Replace codec information but keep the original packet duration.
+                0xbf | 0x86 | 0x63a2 | 0xe1 | 0x56bb | 0x6d80 | 0x258688 => (),
                 _ => next.extend(elem_bytes(key, body)),
             }
         }
@@ -155,16 +145,42 @@ fn block(id: u32, payload: &[u8]) -> R<Option<(u64, i16, bool)>> {
     )))
 }
 
-// When the packet cadence is unchanged, retain the source time of every
-// block, including deliberate gaps and sub-millisecond clock rounding.
-fn timed_block(id: u32, payload: &[u8], packet: &[u8]) -> R<Vec<u8>> {
+// Preserve each source block's clock, duration and discard padding. Replacement
+// packets may differ in byte length, so rebuild the lace instead of copying its
+// length fields or inferring a new timeline from a nominal sample rate.
+fn timed_block(id: u32, payload: &[u8], track: &Track, cursor: &mut usize) -> R<Vec<u8>> {
     let body = block_body(id, payload)?.ok_or("Missing audio block")?;
     let (_, at, _) = read_vint_raw(body, 0).ok_or("Missing track number")?;
-    let mut data = body
-        .get(..at + 3)
-        .ok_or("Missing audio timestamp")?
-        .to_vec();
-    data.extend(packet);
+    let (_, _, flags, old) = parse_block_frames(body).ok_or("Invalid soundtrack lacing")?;
+    let end = cursor
+        .checked_add(old.len())
+        .ok_or("Audio packet count overflow")?;
+    let packets: Vec<_> = track
+        .packets
+        .get(*cursor..end)
+        .ok_or("Decoded audio does not cover the source packets")?
+        .iter()
+        .flatten()
+        .collect();
+    *cursor = end;
+    if packets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut data = body[..at + 2].to_vec();
+    if packets.len() == 1 {
+        data.push(flags & !6);
+    } else {
+        // Xiph lacing supports unequal compressed lengths, including multiples of 255.
+        data.push((flags & !6) | 2);
+        data.push((packets.len() - 1) as u8);
+        for packet in &packets[..packets.len() - 1] {
+            data.extend(std::iter::repeat_n(255, packet.len() / 255));
+            data.push((packet.len() % 255) as u8);
+        }
+    }
+    for packet in packets {
+        data.extend(packet);
+    }
     if id == 0xa3 {
         return Ok(elem_bytes(id, &data));
     }
@@ -204,12 +220,9 @@ pub fn replace(
         return Err("Invalid Matroska timestamp scale".into());
     }
     let parts = elements(segment)?;
-    let mut cursors: BTreeMap<u64, Cursor> =
-        edits.keys().map(|&k| (k, Cursor::default())).collect();
+    let mut cursors: BTreeMap<u64, usize> = edits.keys().map(|&k| (k, 0)).collect();
     let mut video = Vec::new();
-    let mut position = 0;
     for &(id, data) in &parts {
-        check()?;
         if id == 0x1654ae6b {
             video.extend(
                 parse_mkv_track_entries(data)
@@ -217,19 +230,6 @@ pub fn replace(
                     .filter(|t| t.track_type == 1)
                     .map(|t| t.track_number),
             );
-        } else if id == 0x1f43b675 {
-            for (key, payload) in elements(data)? {
-                position += 1;
-                if let Some((number, _, _)) = block(key, payload)? {
-                    if let Some(cursor) = cursors.get_mut(&number) {
-                        cursor.last_block = position;
-                        cursor.blocks += 1;
-                        let body = block_body(key, payload)?.ok_or("Missing audio block")?;
-                        let (_, at, _) = read_vint_raw(body, 0).ok_or("Missing track number")?;
-                        cursor.laced |= body[at + 2] & 6 != 0;
-                    }
-                }
-            }
         }
     }
     let mut output = BufWriter::new(file);
@@ -241,7 +241,6 @@ pub fn replace(
         .map_err(|e| e.to_string())?;
     let start = output.stream_position().map_err(|e| e.to_string())?;
     let mut cues = Vec::new();
-    position = 0;
     for (id, data) in parts {
         check()?;
         let body = match id {
@@ -256,43 +255,13 @@ pub fn replace(
                     .ok_or("Missing cluster clock")?;
                 let mut cluster = Vec::new();
                 for (key, payload) in fields {
-                    position += 1;
                     if matches!(key, 0xbf | 0xa7 | 0xab) {
                         continue;
                     }
                     if let Some((number, relative, sync)) = block(key, payload)? {
                         let tick = i128::from(base) + i128::from(relative);
                         if let Some(cursor) = cursors.get_mut(&number) {
-                            let track = &edits[&number];
-                            if !cursor.laced && cursor.blocks == track.packets.len() {
-                                cluster.extend(timed_block(
-                                    key,
-                                    payload,
-                                    &track.packets[cursor.packet].0,
-                                )?);
-                                cursor.packet += 1;
-                                continue;
-                            }
-                            let first = *cursor.first_tick.get_or_insert(tick);
-                            while let Some((packet, count)) = track.packets.get(cursor.packet) {
-                                let time = first
-                                    + i128::from(cursor.frames) * 1_000_000_000
-                                        / (i128::from(track.rate) * i128::from(scale));
-                                if time > tick && position != cursor.last_block {
-                                    break;
-                                }
-                                let rel = i16::try_from(time - i128::from(base)).map_err(|_| {
-                                    "Soundtrack discontinuity exceeds cluster range"
-                                })?;
-                                let mut simple = Vec::new();
-                                write_vint_track_num(&mut simple, number);
-                                simple.extend(rel.to_be_bytes());
-                                simple.push(0x80);
-                                simple.extend(packet);
-                                cluster.extend(elem_bytes(0xa3, &simple));
-                                cursor.frames += u64::from(*count);
-                                cursor.packet += 1;
-                            }
+                            cluster.extend(timed_block(key, payload, &edits[&number], cursor)?);
                             continue;
                         }
                         if sync && video.contains(&number) && tick >= 0 {
@@ -335,7 +304,7 @@ pub fn replace(
             .map_err(|e| e.to_string())?;
     }
     for (number, cursor) in cursors {
-        if cursor.packet != edits[&number].packets.len() {
+        if cursor != edits[&number].packets.len() {
             return Err("Incomplete Matroska soundtrack".into());
         }
     }
@@ -352,4 +321,43 @@ pub fn replace(
         .write_all(&(size | 1 << 56).to_be_bytes())
         .and_then(|_| output.flush())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_bass_enhancement_rebuilds_laces_and_keeps_group_clock_and_padding() {
+        // One fixed lace with two equally sized original packets.
+        let mut group = elem_bytes(0xa1, &[0x82, 0xff, 0xf1, 4, 1, 1, 2, 3, 4]);
+        group.extend(elem_uint(0x9b, 40));
+        group.extend(elem_bytes(0x75a2, &[0, 0, 12]));
+        let track = Track {
+            rate: 48_000,
+            channels: 2,
+            private: vec![],
+            packets: vec![Some(vec![61; 510]), Some(vec![8; 7])],
+        };
+        let mut at = 0;
+        let mut entry = elem_uint(0xd7, 2);
+        entry.extend(elem_uint(0x23e383, 20_000_000));
+        entry.extend(elem_uint(0x56aa, 6_500_000));
+        let edits = BTreeMap::from([(2, track)]);
+        let header = tracks(&elem_bytes(0xae, &entry), &edits).unwrap();
+        let fields = elements(elements(&header).unwrap()[0].1).unwrap();
+        for (tag, body) in elements(&entry).unwrap() {
+            assert!(fields.contains(&(tag, body)));
+        }
+        let encoded = timed_block(0xa0, &group, &edits[&2], &mut at).unwrap();
+        assert_eq!(at, 2);
+        let (kind, body) = elements(&encoded).unwrap()[0];
+        assert_eq!(kind, 0xa0);
+        let entries = elements(body).unwrap();
+        assert_eq!(entries[1..], elements(&group).unwrap()[1..]);
+        let (number, relative, flags, packets) = parse_block_frames(entries[0].1).unwrap();
+        assert_eq!((number, relative, flags), (2, -15, 2));
+        assert_eq!(packets, [&[61; 510][..], &[8; 7][..]]);
+        assert!(timed_block(0xa0, &group, &edits[&2], &mut at).is_err());
+    }
 }

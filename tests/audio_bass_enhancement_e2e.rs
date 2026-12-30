@@ -633,6 +633,165 @@ fn matroska_picture_and_delayed_lossless_audio() {
 }
 
 #[test]
+fn matroska_codec_changes_keep_variable_packet_boundaries_and_gaps() {
+    use disc_library::media_pipeline::aac::AacEncoder;
+    let case = Case::new("packets");
+    let video = pictures();
+    let original = stereo();
+    let encoder = AacEncoder::new(RATE, 2, 192);
+    let aac = encoder.encode_pcm_f32(&original.samples, 0);
+    let sizes = [960, 1920, 1440, 480].repeat(10);
+    let (private, flac) = flac::encode_flac_packets_with_lengths(&original, &sizes).unwrap();
+    assert!(flac.iter().all(|(data, _)| data[1] == 0xf9));
+    let timed = |codec: &str, header: Vec<u8>, packets: Vec<(Vec<u8>, u32)>| {
+        let mut clock = 0u64;
+        MkvAudioTrack {
+            codec_id: codec.into(),
+            codec_private: header,
+            channels: 2,
+            sample_rate: RATE,
+            bit_depth: 24,
+            language: *b"eng",
+            name: codec.into(),
+            default_track: codec == "A_AAC",
+            codec_delay_ns: 0,
+            packets: packets
+                .into_iter()
+                .map(|(data, frames)| {
+                    let start = clock / 48;
+                    clock += u64::from(frames);
+                    MkvPacket {
+                        timestamp_ms: 75 + start + if start >= 500 { 130 } else { 0 },
+                        duration_ms: clock / 48 - start,
+                        keyframe: true,
+                        data,
+                    }
+                })
+                .collect(),
+        }
+    };
+    let (cookie, alac) = alac::encode_alac_packets(&original).unwrap();
+    let alac_sizes: Vec<_> = alac.iter().map(|p| p.1 as usize).collect();
+    let tracks = [
+        timed(
+            "A_AAC",
+            encoder.audio_specific_config().to_vec(),
+            aac.iter().map(|pkt| (pkt.data.clone(), 1024)).collect(),
+        ),
+        timed("A_FLAC", private, flac),
+        timed("A_ALAC", cookie, alac),
+    ];
+    let source = case.0.join("packets.mkv");
+    mkv::write_mkv(&source, Some(&video), &tracks).unwrap();
+    let result = case.render(&[
+        FLAG,
+        "packets.mkv",
+        "result.mkv",
+        "--gain-db",
+        "6.020599913279624",
+        "--harmonics",
+        "0",
+        "--workers",
+        "2",
+    ]);
+    assert_eq!(result["audio_tracks"], 3);
+    let before = mkv::read_mkv_media(&source).unwrap();
+    let after = mkv::read_mkv_media(&case.0.join("result.mkv")).unwrap();
+    assert_eq!(before.duration_ms, after.duration_ms);
+    assert_eq!(before.blocks.len(), after.blocks.len());
+    for (original, rendered) in before.blocks.iter().zip(&after.blocks) {
+        assert_eq!(
+            (original.track_number, original.pts_ms, original.duration_ms),
+            (rendered.track_number, rendered.pts_ms, rendered.duration_ms)
+        );
+        if original.track_number == 1 {
+            assert_eq!(original.data, rendered.data);
+        }
+    }
+    for (track, expected) in after.tracks.iter().filter(|t| t.track_type == 2).zip([
+        vec![1024usize; aac.len()],
+        sizes,
+        alac_sizes,
+    ]) {
+        assert_eq!(track.codec_id, "A_FLAC");
+        let packets: Vec<_> = after
+            .blocks
+            .iter()
+            .filter(|b| b.track_number == track.track_number)
+            .map(|b| b.data.clone())
+            .collect();
+        let mut counts = Vec::new();
+        let decoded = flac::decode_flac_packets_with_lengths(
+            &track.codec_private,
+            &packets,
+            Some(&mut counts),
+        )
+        .unwrap();
+        assert_eq!(counts, expected);
+        assert_eq!(decoded.frames(), counts.iter().sum::<usize>());
+        if track.name == "A_FLAC" || track.name == "A_ALAC" {
+            measure(&decoded.samples, 0, 48., 0.24);
+            measure(&decoded.samples, 1, 720., 0.16);
+        }
+    }
+}
+
+#[test]
+fn matroska_codec_preroll_and_packet_lengths_follow_the_decoder() {
+    use disc_library::audio_codecs::{mpeg_audio, ogg, opus};
+    let mut source = stereo();
+    source.samples.truncate(2 * 5200);
+    let (head, data, _) = opus::encode_opus_packets(&source, 128).unwrap();
+    let skip = u16::from_le_bytes([head[10], head[11]]) as usize;
+    let mut lengths = Vec::new();
+    let timed =
+        opus::decode_opus_packets_with_lengths(&head, &data, None, Some(&mut lengths)).unwrap();
+    let playback = opus::decode_opus_packets(&head, &data, None).unwrap();
+    assert_eq!(lengths, vec![960; data.len()]);
+    assert_eq!(timed.frames(), playback.frames() + skip);
+    assert_eq!(&timed.samples[skip * 2..], &playback.samples);
+    assert!(timed.samples[..skip * 2].iter().all(|&v| v == 0.0));
+
+    let (headers, raw) = ogg::encode_vorbis_packets(&source, 192).unwrap();
+    let data: Vec<_> = raw.into_iter().map(|p| p.0).collect();
+    lengths.clear();
+    let decoded = ogg::decode_vorbis_packets_with_lengths(
+        &headers[0],
+        &headers[1],
+        &headers[2],
+        &data,
+        Some(5200),
+        Some(&mut lengths),
+    )
+    .unwrap();
+    assert_eq!(lengths.len(), data.len());
+    assert_eq!(lengths[0], 0);
+    assert_eq!(lengths.iter().sum::<usize>(), decoded.frames());
+    assert_eq!(decoded.frames(), 5200);
+    for stream in [
+        mpeg_audio::encode_mp2(&source, 192).unwrap(),
+        mpeg_audio::encode_mp3(&source, 192).unwrap(),
+    ] {
+        let decoded = mpeg_audio::decode_mpeg_audio(&stream).unwrap();
+        assert_eq!(
+            mpeg_audio::packet_frames(&stream).unwrap(),
+            decoded.frames()
+        );
+        assert!(mpeg_audio::packet_frames(&stream[..stream.len() - 1]).is_err());
+    }
+
+    assert!(flac::encode_flac_packets_with_lengths(&source, &[2, 5198]).is_err());
+    assert!(flac::encode_flac_packets_with_lengths(&source, &[2048]).is_err());
+    let (header, packets) = flac::encode_flac_packets_with_lengths(&source, &[5198, 2]).unwrap();
+    let decoded = flac::decode_flac_packets(
+        &header,
+        &packets.into_iter().map(|(p, _)| p).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert_eq!(decoded.frames(), source.frames());
+}
+
+#[test]
 fn matroska_float_precision_and_discontinuous_packet_times() {
     let case = Case::new("float");
     let video = pictures();

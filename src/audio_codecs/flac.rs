@@ -589,7 +589,8 @@ fn block_size_code(block_size: usize) -> (u8, Option<u16>, u8) {
 fn encode_frame(
     channel_blocks: &[Vec<i64>],
     sample_rate: u32,
-    frame_index: u64,
+    number: u64,
+    variable: bool,
     bps: u8,
 ) -> Vec<u8> {
     let channels = channel_blocks.len();
@@ -646,13 +647,13 @@ fn encode_frame(
     let mut bw = BitWriter::new();
     bw.write_bits(0x3FFE, 14); // sync
     bw.write_bits(0, 1); // reserved
-    bw.write_bits(0, 1); // fixed blocksize strategy
+    bw.write_bits(u64::from(variable), 1);
     bw.write_bits(u64::from(bs_code), 4);
     bw.write_bits(u64::from(sr_code), 4);
     bw.write_bits(u64::from(chan_assign), 4);
     bw.write_bits(u64::from(bps_code), 3);
     bw.write_bits(0, 1); // reserved
-    bw.write_utf8_number(frame_index);
+    bw.write_utf8_number(number);
     if let Some(ext) = bs_ext {
         bw.write_bits(u64::from(ext), bs_ext_bits);
     }
@@ -724,6 +725,35 @@ fn build_vorbis_comment(language: [u8; 3], name: &str) -> Vec<u8> {
 /// Encode a `PcmTrack` into `(fLaC + STREAMINFO header, Vec<(raw_flac_frame, frame_samples)>)`
 /// suitable for both native `.flac` files and Matroska `A_FLAC` / Ogg FLAC containers.
 pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u32)>), String> {
+    encode_flac_blocks(track, None)
+}
+
+/// Preserve externally timed packet boundaries. With variable blocking each
+/// FLAC header carries the absolute sample number instead of the frame index.
+pub fn encode_flac_packets_with_lengths(
+    track: &PcmTrack,
+    lengths: &[usize],
+) -> Result<(Vec<u8>, Vec<(Vec<u8>, u32)>), String> {
+    let mut offsets = Vec::with_capacity(lengths.len() + 1);
+    let mut offset = 0usize;
+    offsets.push(offset);
+    for (index, &frames) in lengths.iter().enumerate() {
+        if frames == 0 || frames > u16::MAX as usize || (frames < 16 && index + 1 < lengths.len()) {
+            return Err("Invalid FLAC block length".into());
+        }
+        offset = offset.checked_add(frames).ok_or("FLAC length overflow")?;
+        offsets.push(offset);
+    }
+    if offset != track.frames() || offset as u64 > 0xF_FFFF_FFFF {
+        return Err("FLAC packet lengths do not match the audio".into());
+    }
+    encode_flac_blocks(track, Some(&offsets))
+}
+
+fn encode_flac_blocks(
+    track: &PcmTrack,
+    offsets: Option<&[usize]>,
+) -> Result<(Vec<u8>, Vec<(Vec<u8>, u32)>), String> {
     if track.frames() == 0 || track.channels == 0 {
         return Err("FLAC track has no audio frames".into());
     }
@@ -745,15 +775,31 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
 
     // Quantize to 24-bit signed PCM and compute exact RFC 1321 MD5
     let mut md5 = Md5::new();
-    let mut packets = Vec::with_capacity(total_frames.div_ceil(DEFAULT_BLOCK_SIZE));
+    let blocks = offsets.map_or_else(
+        || total_frames.div_ceil(DEFAULT_BLOCK_SIZE),
+        |v| v.len() - 1,
+    );
+    let variable = offsets.is_some_and(|v| {
+        v.windows(2).enumerate().any(|(i, pair)| {
+            let n = pair[1] - pair[0];
+            n > v[1] || (i + 1 < blocks && n != v[1])
+        })
+    });
+    let mut packets = Vec::with_capacity(blocks);
     let mut min_frame = u32::MAX;
     let mut max_frame = 0u32;
     let mut min_block = u16::MAX;
     let mut max_block = 0u16;
     let schedule = crate::media_pipeline::compute::ConversionSchedule::current();
     let encode = |frame_index: usize| {
-        let pos = frame_index * DEFAULT_BLOCK_SIZE;
-        let count = (total_frames - pos).min(DEFAULT_BLOCK_SIZE);
+        let (pos, count) = if let Some(v) = offsets {
+            let pos = v[frame_index];
+            (pos, v[frame_index + 1] - pos)
+        } else {
+            let pos = frame_index * DEFAULT_BLOCK_SIZE;
+            (pos, (total_frames - pos).min(DEFAULT_BLOCK_SIZE))
+        };
+        let number = if variable { pos } else { frame_index };
         let mut ch_blocks = vec![Vec::with_capacity(count); channels];
         let mut raw = Vec::with_capacity(3 * channels * count);
         for i in 0..count {
@@ -765,13 +811,12 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
             }
         }
         (
-            encode_frame(&ch_blocks, track.sample_rate, frame_index as u64, bps),
+            encode_frame(&ch_blocks, track.sample_rate, number as u64, variable, bps),
             count,
             raw,
         )
     };
     let width = schedule.as_ref().map_or(1, |s| s.workers);
-    let blocks = total_frames.div_ceil(DEFAULT_BLOCK_SIZE);
     for base in (0..blocks).step_by(width) {
         let frames = match &schedule {
             Some(s) => s.ordered(width.min(blocks - base), |i| encode(base + i)),
@@ -789,6 +834,11 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
     }
     let digest = md5.finalize();
 
+    if offsets.is_some() {
+        // STREAMINFO excludes a short final block from the fixed block size.
+        max_block = max_block.max(16);
+        min_block = if variable { min_block.max(16) } else { max_block };
+    }
     let streaminfo = build_streaminfo(
         track.sample_rate,
         channels,
@@ -1557,6 +1607,15 @@ pub fn decode_flac(bytes: &[u8]) -> Result<PcmTrack, String> {
 /// Decode standalone FLAC frames given a `fLaC` + `STREAMINFO` (or raw 34-byte
 /// `STREAMINFO`) codec-private block, as stored in Matroska `A_FLAC` or Ogg FLAC.
 pub fn decode_flac_packets(header: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrack, String> {
+    decode_flac_packets_with_lengths(header, packets, None)
+}
+
+/// Optionally record the number of decoded audio frames for each timed packet.
+pub fn decode_flac_packets_with_lengths(
+    header: &[u8],
+    packets: &[Vec<u8>],
+    mut lengths: Option<&mut Vec<usize>>,
+) -> Result<PcmTrack, String> {
     let mut language = *b"und";
     let mut name = "Sound".to_owned();
     let info = if header.len() >= 42 && &header[..4] == b"fLaC" {
@@ -1591,11 +1650,16 @@ pub fn decode_flac_packets(header: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrac
     };
     let mut samples = Vec::new();
     for packet in packets {
-        if packet.is_empty() {
-            continue;
+        let before = samples.len() / info.channels;
+        if !packet.is_empty() {
+            let (_, ch_data, bps) = decode_one_frame(packet, 0, info)?;
+            push_decoded_block(&mut samples, &ch_data, bps);
         }
-        let (_, ch_data, bps) = decode_one_frame(packet, 0, info)?;
-        push_decoded_block(&mut samples, &ch_data, bps);
+        if let Some(out) = lengths.as_deref_mut() {
+            let end = samples.len() / info.channels;
+            let limit = if info.total_samples == 0 { end } else { info.total_samples as usize };
+            out.push(end.min(limit).saturating_sub(before));
+        }
     }
     if samples.is_empty() {
         return Err("FLAC track decoded zero frames".into());

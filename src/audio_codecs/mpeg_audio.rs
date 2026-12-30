@@ -449,6 +449,21 @@ fn parse_header(bytes: &[u8], offset: usize) -> Option<FrameHeader> {
     })
 }
 
+/// Count the decoded samples per channel in a complete timed audio packet.
+pub fn packet_frames(bytes: &[u8]) -> Result<usize, String> {
+    let mut pos = skip_id3v2(bytes);
+    let mut frames = 0usize;
+    while pos < bytes.len() {
+        let h = parse_header(bytes, pos).ok_or("Invalid MPEG audio packet")?;
+        if h.frame_bytes > bytes.len() - pos {
+            return Err("Truncated MPEG audio packet".into());
+        }
+        frames += if h.layer == 3 && h.mpeg_version != 1 { 576 } else { 1152 };
+        pos += h.frame_bytes;
+    }
+    Ok(frames)
+}
+
 fn skip_id3v2(bytes: &[u8]) -> usize {
     if bytes.len() >= 10 && &bytes[..3] == b"ID3" {
         let size = ((usize::from(bytes[6] & 0x7F)) << 21)

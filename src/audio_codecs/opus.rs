@@ -3997,6 +3997,17 @@ pub fn decode_opus_packets(
     packets: &[Vec<u8>],
     granule_limit: Option<u64>,
 ) -> Result<PcmTrack, String> {
+    decode_opus_packets_with_lengths(head_bytes, packets, granule_limit, None)
+}
+
+/// When a container retains its own codec delay, preserve the full packet
+/// clock. The priming interval carries silence instead of decoder startup noise.
+pub fn decode_opus_packets_with_lengths(
+    head_bytes: &[u8],
+    packets: &[Vec<u8>],
+    granule_limit: Option<u64>,
+    mut lengths: Option<&mut Vec<usize>>,
+) -> Result<PcmTrack, String> {
     let head = parse_opus_head(head_bytes)?;
     let mut decoders: Vec<CeltStreamDecoder> = (0..head.streams)
         .map(|s| CeltStreamDecoder::new(if s < head.coupled { 2 } else { 1 }))
@@ -4028,6 +4039,12 @@ pub fn decode_opus_packets(
 
         // Assemble multi-channel interleaved frame according to OpusHead channel mapping
         let base = pcm48.len();
+        if let Some(out) = lengths.as_deref_mut() {
+            let before = base / head.channels;
+            let end = before + pkt_frames;
+            let limit = granule_limit.filter(|&v| v > 0).unwrap_or(end as u64);
+            out.push(end.min(limit as usize).saturating_sub(before));
+        }
         pcm48.resize(base + pkt_frames * head.channels, 0.0);
         for f in 0..pkt_frames {
             for out_c in 0..head.channels {
@@ -4064,7 +4081,11 @@ pub fn decode_opus_packets(
     }
     let skip_samples = head.pre_skip.saturating_mul(head.channels);
     if skip_samples < pcm48.len() {
-        pcm48.drain(..skip_samples);
+        if lengths.is_some() {
+            pcm48[..skip_samples].fill(0.0);
+        } else {
+            pcm48.drain(..skip_samples);
+        }
     }
     if pcm48.is_empty() {
         return Err("Opus stream decoded zero audio frames".into());

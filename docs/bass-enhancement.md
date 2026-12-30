@@ -41,3 +41,5 @@ Keep movies in the same container family. Finalized MP4 and MOV retain picture, 
 ## Research references
 
 The [Audials One audio effects guide](https://audials.com/how-to/en/add-audio-effects-to-your-music-with-audials/) describes Bass Enhancer as a low-frequency boost, includes preview before saving and warns that excessive boost can distort. The five controls and processing method here are an independent design. The missing-fundamental rationale and distortion tradeoff are discussed in [Perceptual Quality Improvement and Assessment for Virtual Bass Systems](https://aes.org/publications/elibrary-page/?id=18050).
+
+The [Matroska element specification](https://www.matroska.org/technical/elements.html) defines the playback clock, codec delay and discard padding. To keep gaps and packet timing when changing codecs, the renderer preserves each block's timestamps and matches the number of decoded frames in each packet. [RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html#section-9.1) describes how to number the samples when FLAC packet lengths vary.

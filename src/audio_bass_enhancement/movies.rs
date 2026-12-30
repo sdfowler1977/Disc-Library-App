@@ -178,17 +178,31 @@ impl Render<'_> {
                 self.matroska_pcm(index, track, &mut bytes)?;
                 continue;
             }
+            let mut lengths = Vec::new();
             let (mut sound, _, _, _) = crate::legacy_footage::read_matroska_audio_track_inner(
                 source,
                 index,
                 Some(self.job.schedule.memory_bytes),
                 false,
+                (!self.preview).then_some(&mut lengths),
             )?;
             self.resident = self.resident.max(sound.samples.len() as u64 * 24);
             self.sound(index, &mut sound)?;
             if !self.preview {
                 let pcm = pcm(sound);
-                let (private, packets) = flac::encode_flac_packets(&pcm)?;
+                // The source clock is attached to blocks of one or more
+                // packets. Keep every boundary, even when the codec changes.
+                let sizes: Vec<_> = lengths.iter().copied().filter(|&n| n > 0).collect();
+                let (private, encoded) = flac::encode_flac_packets_with_lengths(&pcm, &sizes)?;
+                let mut encoded = encoded.into_iter();
+                let mut packets = Vec::with_capacity(lengths.len());
+                for n in lengths {
+                    packets.push(if n == 0 {
+                        None // preroll that produced no PCM
+                    } else {
+                        Some(encoded.next().ok_or("Missing lossless packet")?.0)
+                    });
+                }
                 replacement.insert(
                     track.track_number,
                     mkv::soundtrack::Track {
