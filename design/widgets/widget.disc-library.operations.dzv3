@@ -4,8 +4,30 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:576546ce745048a2ee9c625ef96078cbe7cb6486f056d2a6e257d767f3afe302",
+  "content_digest": "sha256:45807fa569daf0f1e6d313a238bb62419eeae6d4e16a61350395a338c8c40099",
   "controls": {
+    "combing_detection": {
+      "label": "Combing detection",
+      "actions": ["analyze", "preview"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "sensitivity:float",
+        "min_duration_ms:uint",
+        "artifacts:choice:both|combing|blended_fields",
+        "region_x:uint",
+        "region_y:uint",
+        "region_width:uint",
+        "region_height:uint",
+        "motion_threshold:float",
+        "min_pixels:uint",
+        "tracking_radius:uint",
+        "outline_width:uint",
+        "workers:uint",
+        "overwrite:bool"
+      ]
+    },
     "rolling_shutter": {
       "label": "Rolling shutter",
       "actions": [
@@ -1670,6 +1692,28 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_tremolo": {
+      "label": "Tremolo and stereo pan",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:tremolo|auto_pan",
+        "waveform:choice:sine|triangle|smoothed_square",
+        "rate_hz:float",
+        "depth:float",
+        "phase_deg:float",
+        "stereo_offset_deg:float",
+        "mix:float",
+        "square_smoothing:float",
+        "track:uint",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "buffer_frames:uint",
+        "overwrite:bool"
       ]
     },
     "audio_reverb": {

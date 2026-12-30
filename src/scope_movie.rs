@@ -251,25 +251,32 @@ fn video_stbl(
     if let Some((tag, data)) = &format.config {
         entry.extend(atom(tag, data)?);
     }
-    if let Some(color) = format.color {
+    // Preserve source display and colour metadata for non-PNG codecs or when
+    // explicit color metadata is supplied. A PNG grade supplies its own colour info.
+    if format.codec != *b"png " || format.color.is_some() {
         let sd = find(old, b"stsd")?;
         let samples = sd.get(8..).ok_or("Missing visual sample entry")?;
         let (_, start, end) = *children(samples)?.first().ok_or("Empty visual sample entry")?;
         let extensions = samples.get(start + 78..end).ok_or("Short visual sample entry")?;
         let mut has_color = false;
         for (tag, a, b) in children(extensions)? {
-            if matches!(&tag, b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"st3d" | b"sv3d") {
+            if matches!(
+                &tag,
+                b"pasp" | b"clap" | b"fiel" | b"colr" | b"mdcv" | b"clli" | b"gama" | b"st3d" | b"sv3d"
+            ) {
                 has_color |= &tag == b"colr";
                 entry.extend(atom(&tag, &extensions[a..b])?);
             }
         }
         if !has_color {
-            let mut data = b"nclx".to_vec();
-            data.extend(color.primaries.to_be_bytes());
-            data.extend(color.transfer_characteristics.to_be_bytes());
-            data.extend(color.matrix_coefficients.to_be_bytes());
-            data.push(if color.full_range { 128 } else { 0 });
-            entry.extend(atom(b"colr", &data)?);
+            if let Some(color) = format.color {
+                let mut data = b"nclx".to_vec();
+                data.extend(color.primaries.to_be_bytes());
+                data.extend(color.transfer_characteristics.to_be_bytes());
+                data.extend(color.matrix_coefficients.to_be_bytes());
+                data.push(if color.full_range { 128 } else { 0 });
+                entry.extend(atom(b"colr", &data)?);
+            }
         }
     }
     let sample = atom(&format.codec, &entry)?;
@@ -512,7 +519,7 @@ pub(super) fn render(
             let p = grade(picture)?;
             let dim = png_size(&p)?;
             if dimensions.replace(dim).is_some_and(|old| old != dim) {
-                return Err("movie frame dimensions changed".into());
+                return Err("Movie frame dimensions changed".into());
             }
             write(&p)
         })?;
@@ -531,6 +538,28 @@ pub(crate) fn render_intra(
     quicktime: bool,
     cancelled: &dyn Fn() -> bool,
     encode: impl FnOnce(&mut File, usize, &mut dyn FnMut(&[u8]) -> R<()>) -> R<IntraFormat>,
+) -> R<usize> {
+    rewrite_iso(source, out, quicktime, cancelled, |input, out, count| {
+        let mut sizes = Vec::with_capacity(count);
+        let format = encode(input, count, &mut |sample| {
+            if sample.is_empty() {
+                return Err("Empty movie picture".into());
+            }
+            sizes.push(u32::try_from(sample.len()).map_err(|_| "Movie sample exceeds 4 GiB")?);
+            out.write_all(sample).map_err(|e| e.to_string())
+        })?;
+        Ok((format, sizes))
+    })
+}
+
+/// Feed newly encoded pictures in display order. Keep edit lists, track
+/// clocks, chapters and the original audio samples, even with VFR or B frames.
+pub(crate) fn rewrite_iso(
+    source: &Path,
+    out: &mut File,
+    quicktime: bool,
+    cancelled: &dyn Fn() -> bool,
+    encode: impl FnOnce(&mut File, &mut File, usize) -> R<(IntraFormat, Vec<u32>)>,
 ) -> R<usize> {
     let mut input = File::open(source).map_err(|e| e.to_string())?;
     let len = input.metadata().map_err(|e| e.to_string())?.len();
@@ -582,36 +611,41 @@ pub(crate) fn render_intra(
         if &handler[8..12] == b"vide" {
             video_count += 1;
             (durations, first_pts) = presentation_durations(stbl)?
-        } else if matches!(&handler[8..12], b"soun" | b"text" | b"sbtl" | b"subt" | b"clcp" | b"tmcd") {
+        } else if matches!(
+            &handler[8..12],
+            b"soun" | b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp" | b"tmcd"
+        ) {
             chunks.extend(audio_chunks(stbl, &media)?);
         } else {
             return Err("movie contains an unsupported auxiliary track".into());
         }
     }
     if video_count != 1 {
-        return Err("movie grade requires exactly one video track".into());
+        return Err("Movie export requires exactly one video track".into());
     }
-    let ftyp_box = atom(b"ftyp", if quicktime { b"qt  \0\0\0\0qt  " } else { b"isom\0\0\x02\0isomiso6mp41" })?;
+    let ftyp_box = atom(
+        b"ftyp",
+        if quicktime {
+            b"qt  \0\0\0\0qt  "
+        } else {
+            b"isom\0\0\x02\0isomiso6mp41"
+        },
+    )?;
     out.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     out.set_len(0).map_err(|e| e.to_string())?;
     out.write_all(&ftyp_box).map_err(|e| e.to_string())?;
     let video_header = out.stream_position().map_err(|e| e.to_string())?;
     out.write_all(&[0; 16]).map_err(|e| e.to_string())?;
     let video_offset = video_header + 16;
-    let mut sizes = Vec::with_capacity(durations.len());
-    let format = encode(&mut input, durations.len(), &mut |sample| {
-        if sample.is_empty() { return Err("Empty movie picture".into()); }
-        sizes.push(u32::try_from(sample.len()).map_err(|_| "Movie sample exceeds 4 GiB")?);
-        out.write_all(sample).map_err(|e| e.to_string())
-    })?;
-    if sizes.len() != durations.len() {
-        return Err("Picture count changed during movie export".into());
+    let (format, sizes) = encode(&mut input, out, durations.len())?;
+    if sizes.len() != durations.len() || sizes.contains(&0) {
+        return Err("Encoded samples do not match the video timeline".into());
     }
     chunks.sort_unstable_by_key(|c| c.0);
     let mut mapping = HashMap::new();
     for (old, bytes) in chunks {
         if cancelled() {
-            return Err("Movie grade cancelled".into());
+            return Err("Movie export cancelled".into());
         }
         if mapping.contains_key(&old) {
             continue;
@@ -645,8 +679,16 @@ pub(crate) fn render_intra(
             let is_video = &handler[8..12] == b"vide";
             body.extend(atom(
                 b"trak",
-                &transform_trak(tr, is_video, &sizes, &durations, first_pts,
-                                video_offset, &mapping, &format)?,
+                &transform_trak(
+                    tr,
+                    is_video,
+                    &sizes,
+                    &durations,
+                    first_pts,
+                    video_offset,
+                    &mapping,
+                    &format,
+                )?,
             )?)
         } else {
             body.extend(playback_atom(&tag, &moov[s..e])?)
@@ -845,7 +887,7 @@ fn matroska_clock(track: &crate::legacy_footage::MatroskaVideoPackets) -> R<(u32
     Ok(((1_000_000_000 / tick_ns) as u32, durations))
 }
 
-fn write_sound(
+pub(crate) fn write_sound(
     writer: &mut Mp4Writer,
     audio: &[crate::audio_mastering::Soundtrack],
     cancelled: &dyn Fn() -> bool,
