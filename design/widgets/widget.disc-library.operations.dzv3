@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8cb00d352ec8f96f4149f1a8de1d98be5530cc9867b42b9b78375b8c6b380b73",
+  "content_digest": "sha256:69f4dbf0bd4d713182b1248eada6154717e689bd8f36883731303725fdce82d7",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -969,6 +969,40 @@
         "yolo:bool",
         "codec:choice:lossless|h264",
         "bitrate_kbps:uint"
+      ]
+    },
+    "library_playlists": {
+      "label": "Library playlists",
+      "actions": [
+        "status",
+        "create",
+        "rename",
+        "delete",
+        "duplicate",
+        "move_playlist",
+        "add_item",
+        "remove_item",
+        "move_item",
+        "import",
+        "export",
+        "play",
+        "next",
+        "previous",
+        "stop",
+        "set_mode"
+      ],
+      "fields": [
+        "name:text",
+        "new_name:text",
+        "path:text",
+        "items:list:path.path",
+        "index:uint",
+        "from:uint",
+        "to:uint",
+        "file:path",
+        "output:path",
+        "mode:choice:sequential|shuffle|repeat_one|repeat_all",
+        "seed:uint"
       ]
     },
     "farbfeld_sequence": {
