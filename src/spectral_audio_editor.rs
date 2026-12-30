@@ -620,7 +620,7 @@ impl Twiddles {
         }
     }
 
-    fn isa(&self) -> FftIsa {
+    pub(crate) fn isa(&self) -> FftIsa {
         self.isa
     }
 

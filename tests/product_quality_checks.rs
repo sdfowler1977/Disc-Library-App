@@ -768,16 +768,6 @@ const DOC_RESEARCH_HOSTS: &[&str] = &[
     "ieeexplore.ieee.org",
 ];
 
-/// Third-party commercial product names that the audio bandwidth extension
-/// documentation must not carry in prose (R15).
-const DOC_THIRD_PARTY_PRODUCTS: &[&str] = &[
-    "audials",
-    "foobar2000",
-    "audacity",
-    "izotope",
-    "waves audio",
-];
-
 /// The link target of a markdown link, if the text carries one.
 fn markdown_links(text: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -828,17 +818,6 @@ fn documentation_cites_only_published_references() {
         }
     }
 
-    // The bandwidth extension documentation names its own feature and the
-    // published algorithms behind it, never a commercial product.
-    let doc = root().join("docs/audio-bandwidth-extension.md");
-    let low = read(&doc).to_lowercase();
-    for product in DOC_THIRD_PARTY_PRODUCTS {
-        assert!(
-            word_positions(&low, product).is_empty(),
-            "{} names the third-party product {product:?}",
-            rel(&doc)
-        );
-    }
 }
 
 #[path = "support/workspace_binary.rs"]

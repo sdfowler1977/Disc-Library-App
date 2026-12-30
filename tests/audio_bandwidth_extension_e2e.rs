@@ -2,7 +2,7 @@
 #[path = "support/movie_rpc.rs"]
 mod movie_rpc;
 use disc_library::{
-    audio_codecs::{alac, flac, PcmTrack},
+    audio_codecs::{alac, flac, mpeg_audio, PcmTrack},
     media_pipeline::{
         compute::ComputeTopology,
         h264::{BaselineH264Decoder, RealH264Encoder},
@@ -134,6 +134,9 @@ fn cli_extends_above_source_nyquist_and_all_controls_have_effect() {
         data
     };
     let full = render(1., 7500, 3);
+    let compute = session.render(json!({"source": source, "action":"analyze", "workers":2}));
+    assert_eq!(compute["compute"]["backend"], "multicore_cpu");
+    assert!(compute["compute"]["fft_isa"].as_str().is_some());
     let energy = level(&full, 0, 9000.);
     assert!(energy > 0.04, "{energy}");
     assert!(level(&full, 0, 6000.) < 0.00001);
@@ -141,6 +144,26 @@ fn cli_extends_above_source_nyquist_and_all_controls_have_effect() {
     assert!((level(&render(0.5, 7500, 2), 0, 9000.) - energy / 2.).abs() < 0.00002);
     assert!(level(&render(0., 7500, 2), 0, 9000.) < 0.00001);
     assert!(level(&render(1., 10000, 2), 0, 9000.) < 0.00001);
+}
+
+#[test]
+fn lossy_mp3_delivery_uses_the_requested_bitrate_and_decodes() {
+    let session = Session::new("lossy-delivery");
+    let source = session.source();
+    let output = session.0.join("extended.mp3");
+    let receipt = session.render(json!({
+        "source": source,
+        "output": output,
+        "sample_rate": 48000,
+        "strength": 0.6,
+        "bitrate_kbps": 128,
+        "workers": 2
+    }));
+    assert_eq!(receipt["bitrate_kbps"], 128, "{receipt}");
+    assert_eq!(receipt["tracks"][0]["output_sample_rate"], 48000);
+    let decoded = mpeg_audio::decode_mpeg_audio(&fs::read(output).unwrap()).unwrap();
+    assert_eq!((decoded.sample_rate, decoded.channels), (48000, 2));
+    assert!(decoded.frames() >= 48000, "decoded {} frames", decoded.frames());
 }
 
 #[test]
@@ -197,6 +220,7 @@ fn scoped_failures_and_overwrite_leave_the_previous_file_untouched() {
         json!({"source":source,"output":output,"overwrite":true,"strength":-0.1}),
         json!({"source":source,"output":output,"overwrite":true,"worker":3}),
         json!({"source":source,"output":output,"overwrite":true,"sample_rate":u32::MAX}),
+        json!({"source":source,"output":output,"overwrite":true,"bitrate_kbps":96}),
     ] {
         assert!(session.cli(&[FLAG, &args.to_string()]).is_err(), "{args}");
         assert_eq!(fs::read(&output).unwrap(), b"previous");
@@ -282,6 +306,7 @@ fn served_movie_preserves_picture_timing_tracks_and_scoped_rpc_failure() {
         .unwrap()["inputSchema"];
     for field in [
         "sample_rate",
+        "bitrate_kbps",
         "strength",
         "crossover_hz",
         "threshold_db",

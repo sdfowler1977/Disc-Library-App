@@ -2,7 +2,7 @@
 
 Open **Operations → Audio bandwidth extension**. Start with **Analyze** to see the highest significant frequency on each track. Use **Preview** to compare the same passage with and without the additional harmonics. The preview file contains the original passage at the selected output rate followed by the reconstructed passage. Choose **Render** to process the complete recording or all soundtracks of a movie.
 
-Reconstruction estimates missing partials from the recorded sound. It cannot recover the exact information lost in an earlier encode. Use a lower strength if sibilants become too bright. A crossover of zero follows the measured edge separately for each soundtrack. To protect a wider band, enter a higher frequency below half the destination rate. Silence, constant signals and spectra with no room above the crossover require no added harmonics.
+Reconstruction estimates missing partials and extends a measured aperiodic spectral texture from the recorded sound. It cannot recover the exact information lost in an earlier encode. Use a lower strength if sibilants become too bright. A crossover of zero follows the measured edge for partials and uses the octave below that edge to estimate aperiodic texture. To protect a wider band, enter a higher frequency below half the destination rate. Silence, constant signals and spectra with no room above the crossover require no added signal.
 
 ## Command line
 
@@ -34,6 +34,7 @@ Each field below can be set on the operation or saved as a default. An explicit 
 | `fft_size` | 2048 | Window length in samples, a power of two of at least 8. Larger windows resolve closer tones |
 | `sinc_radius` | 32 | Resampling filter radius in samples, at least 2. Larger values sharpen the transition band |
 | `harmonic_decay` | 1.5 | Positive exponent on harmonic order. Larger values reduce higher overtones |
+| `bitrate_kbps` | 0 | Bitrate for MP3, MP2, AAC, AC-3, Ogg Vorbis, Opus, M4A and MP4 audio. Zero keeps the format default |
 | `preview_start_s` | 0 | Nonnegative start time within the chosen audio track |
 | `preview_duration_s` | 5 | Positive length of each half in seconds, shortened at the track end |
 | `preview_track` | 0 | Track index in source audio order, starting at zero |
@@ -44,9 +45,9 @@ Each field below can be set on the operation or saved as a default. An explicit 
 
 - Analysis combines peak powers from overlapping Hann windows across all channels. A three-bin estimator locates spectral peaks between FFT bins. Opposite-polarity channels cannot cancel each other in this measurement.
 - A centered Blackman-windowed sinc filter converts the original samples on a rational clock. Downsampling widens the filter support to suppress aliasing. The frame count is rounded once per track.
-- The processor multiplies each measured partial's frequency and center phase by integer orders, attenuates occupied bands and leaves out orders at or beyond Nyquist. It combines the new band with a quarter-window hop in a fixed order, preserving the original signal on its own path.
+- The processor multiplies each measured partial's frequency and center phase by integer orders, attenuates occupied bands and leaves out orders at or beyond Nyquist. Separately, it maps the measured aperiodic spectrum above the edge and weights that path by measured spectral flatness. It combines both additions with a quarter-window hop in a fixed order, preserving the original signal on its own path.
 - The result reports `detected_bandwidth_hz`, `crossover_hz`, track order, rate, frame counts and channel count. Renders also give the root mean square of the added signal (`added_rms`) and the linked gain used to prevent clipping on integer export. `comparison_split_frame` locates the second half of a preview.
-- Use WAV for floating-point samples, including double-precision WAV sources. FLAC, AIFF, AIFC and ALAC-family exports use the product's integer codecs. Use MP4 or MOV with ALAC, or MKV with FLAC, for video. Keep the source container family for track-specific edit lists, ancillary streams and original picture clocks. Cross-container export uses the destination's available timing resolution. Legacy sources provided as decoded pictures are encoded as AVC. Inputs must be decodable by the built-in media readers. A complete render needs memory for the decoded tracks, output buffers and verification.
+- Use WAV for floating-point samples, including double-precision WAV sources. FLAC, AIFF, AIFC and ALAC-family exports use the product's integer codecs. Use MP4 or MOV with ALAC, or MKV with FLAC, for lossless video output. A positive `bitrate_kbps` selects the requested rate for MP3, MP2, AAC, AC-3, Ogg, Opus and compatible M4A/MP4 audio output; MP4 movie output rebuilds the movie from decoded soundtracks and the supported picture track. Keep the source container family for track-specific edit lists, ancillary streams and original picture clocks when retaining the default lossless audio path. Cross-container export uses the destination's available timing resolution. Legacy sources provided as decoded pictures are encoded as AVC. Inputs must be decodable by the built-in media readers. A complete render needs memory for the decoded tracks, output buffers and verification.
 
 ## Research references
 

@@ -178,3 +178,60 @@ fn detection_threshold_and_harmonic_decay_control_the_added_band() {
     assert!(strength > 0.01);
     assert!((strength / amplitude(&softer, 8000., 48000) - 4.).abs() < 0.01);
 }
+
+#[test]
+fn aperiodic_texture_is_reconstructed_deterministically_without_tonal_leakage() {
+    let noise = Soundtrack::new(
+        16000,
+        1,
+        (0..16000)
+            .scan(0x9e37_79b9_7f4a_7c15u64, |state, _| {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                Some(((*state >> 40) as i32 - (1 << 23)) as f32 / (1 << 24) as f32)
+            })
+            .collect(),
+    );
+    let mut config = options();
+    config.sample_rate = 48000;
+    config.strength = 0.75;
+    let render = |workers| {
+        let schedule = ConversionSchedule::new(workers, 65536);
+        let stop = AtomicBool::new(false);
+        let engine = Spectrum::new(&config, &schedule, &stop);
+        let edge = engine.edge(&noise).unwrap();
+        assert!(edge > 7000.0, "measured noise edge was {edge}");
+        let dry = engine.resample(&noise).unwrap();
+        let high = engine.extend(&dry, 1, edge, edge).unwrap();
+        let rms = (high.iter().map(|value| value * value).sum::<f64>() / high.len() as f64).sqrt();
+        assert!(rms > 0.02, "aperiodic output RMS was {rms}");
+        high
+    };
+    let single = render(1);
+    assert_eq!(render(4), single);
+
+    let tone = Soundtrack::new(
+        16000,
+        1,
+        (0..16000)
+            .map(|frame| (0.25 * (TAU * 2000.0 * frame as f64 / 16000.0).sin()) as f32)
+            .collect(),
+    );
+    let stop = AtomicBool::new(false);
+    let schedule = ConversionSchedule::new(2, 65536);
+    let engine = Spectrum::new(&config, &schedule, &stop);
+    let edge = engine.edge(&tone).unwrap();
+    let dry = engine.resample(&tone).unwrap();
+    let high = engine.extend(&dry, 1, edge, edge).unwrap();
+    let start = high.len() / 4;
+    let end = high.len() - start;
+    let (mut in_phase, mut quadrature) = (0.0, 0.0);
+    for (frame, sample) in high[start..end].iter().enumerate() {
+        let angle = TAU * 9000.0 * frame as f64 / config.sample_rate as f64;
+        in_phase += sample * angle.sin();
+        quadrature += sample * angle.cos();
+    }
+    let leakage = 2.0 * in_phase.hypot(quadrature) / (end - start) as f64;
+    assert!(leakage < 0.0001, "tonal leakage was {leakage}");
+}

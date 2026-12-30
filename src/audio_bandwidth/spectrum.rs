@@ -56,6 +56,10 @@ impl<'a> Spectrum<'a> {
         }
     }
 
+    pub(super) fn execution_isa(&self) -> &'static str {
+        self.fft.isa().label()
+    }
+
     /// Reduce per-channel powers, never a mono sum. A phase-inverted stereo
     /// pair and a brief high-frequency passage both contribute to the edge.
     pub(super) fn edge(&self, track: &Soundtrack) -> R<f64> {
@@ -243,6 +247,45 @@ impl<'a> Spectrum<'a> {
         let magnitude = |i: usize| (re[i] * re[i] + im[i] * im[i]).sqrt();
         let floor = (1..=half).map(magnitude).fold(0.0, f64::max)
             * 10f64.powf(self.options.threshold_db / 20.0);
+
+        // Extend the measured aperiodic texture independently of the
+        // sinusoidal path below. With automatic crossover, the source texture
+        // comes from the octave below the measured edge; with an explicit
+        // crossover, it comes from that protected boundary to the edge.
+        // Repeated spectral-envelope bands keep noise-like energy broadband,
+        // while spectral flatness suppresses tonal leakage from this path.
+        let edge_bin = edge.ceil().min((half - 1) as f64) as usize;
+        let texture_low = if cross < edge { cross } else { edge * 0.5 };
+        let source_start = (texture_low.ceil() as usize).max(1);
+        let target_start = edge_bin.saturating_add(1);
+        if edge_bin >= source_start && target_start < half {
+            let source_count = edge_bin - source_start + 1;
+            let mut source_sum = 0.0;
+            let mut source_log_sum = 0.0;
+            let mut source_max = 0.0f64;
+            for bin in source_start..=edge_bin {
+                let value = magnitude(bin);
+                source_sum += value;
+                source_log_sum += value.max(f64::MIN_POSITIVE).ln();
+                source_max = source_max.max(value);
+            }
+            let source_mean = source_sum / source_count as f64;
+            if source_mean > 0.0 {
+                let flatness = (source_log_sum / source_count as f64).exp() / source_mean;
+                let texture_gain = flatness.clamp(0.0, 1.0).sqrt();
+                let texture_floor = source_max * 10f64.powf(self.options.threshold_db / 20.0);
+                if texture_gain > 0.0 {
+                    for target in target_start..half {
+                        let source = source_start + (target - target_start) % source_count;
+                        if magnitude(source) >= texture_floor {
+                            high_re[target] = re[source] * texture_gain;
+                            high_im[target] = im[source] * texture_gain;
+                        }
+                    }
+                }
+            }
+        }
+
         for k in 1..half {
             let (left, peak, right) = (magnitude(k - 1), magnitude(k), magnitude(k + 1));
             if peak < floor || peak <= left || peak < right {

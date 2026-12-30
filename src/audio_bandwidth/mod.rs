@@ -29,6 +29,7 @@ struct Options {
     fft_size: usize,
     sinc_radius: usize,
     harmonic_decay: f64,
+    bitrate_kbps: u32,
     preview_track: usize,
     preview_start_s: f64,
     preview_duration_s: f64,
@@ -136,6 +137,7 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             path(input, "output")?,
             input["overwrite"].as_bool().unwrap_or(false),
             preview,
+            options.bitrate_kbps,
         )?),
         _ => return Err(format!("Unknown audio bandwidth action {action}")),
     };
@@ -188,7 +190,7 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             flags = vec![true];
         }
         if let Some(out) = &target {
-            out.validate(&program, options.sample_rate, video)?;
+            out.validate(source, &program, options.sample_rate, video)?;
             let mut cost = estimate;
             for track in &program.audio {
                 let frames =
@@ -239,7 +241,9 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             "strength":options.strength, "video_size":video_size, "workers":job.schedule.workers,
             "workers_used":job.schedule.observed_workers(), "resource_mode":job.profile.mode.key(),
             "fft_size":options.fft_size, "threshold_db":options.threshold_db,
-            "harmonic_decay":options.harmonic_decay, "sinc_radius":options.sinc_radius
+            "harmonic_decay":options.harmonic_decay, "sinc_radius":options.sinc_radius,
+            "bitrate_kbps":options.bitrate_kbps,
+            "compute":{"backend":"multicore_cpu","fft_isa":engine.execution_isa()}
         });
         if let Some(out) = target {
             receipt["video_preserved"] = json!(video);

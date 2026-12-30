@@ -704,6 +704,30 @@ pub(crate) fn write_movie_tracks(
     bitrate_kbps: u32,
     audio_offsets_ms: &[u64],
 ) -> Result<(), String> {
+    write_movie_tracks_with_video_delay(
+        path,
+        brand,
+        prefer_alac,
+        video,
+        tracks,
+        default_flags,
+        bitrate_kbps,
+        audio_offsets_ms,
+        0,
+    )
+}
+
+pub(crate) fn write_movie_tracks_with_video_delay(
+    path: &Path,
+    brand: Mp4Brand,
+    prefer_alac: bool,
+    video: Option<&CompressedVideo>,
+    tracks: &[Soundtrack],
+    default_flags: Option<&[bool]>,
+    bitrate_kbps: u32,
+    audio_offsets_ms: &[u64],
+    video_delay_ms: u64,
+) -> Result<(), String> {
     let (w, h, fps_int) = match video {
         Some(v) => {
             let f = (f64::from(v.fps.0.max(1)) / f64::from(v.fps.1.max(1)))
@@ -720,6 +744,9 @@ pub(crate) fn write_movie_tracks(
         writer.set_video_codec(v.sample_fourcc, v.config_fourcc, v.config_record.clone());
         let avg_delta = v.durations.first().copied().unwrap_or(1000).max(1);
         writer.set_picture_rate(v.timescale.max(1), avg_delta)?;
+        if video_delay_ms != 0 {
+            writer.set_video_delay_ms(video_delay_ms)?;
+        }
         for (i, sample) in v.samples.iter().enumerate() {
             let kf = v.keyframes.get(i).copied().unwrap_or(i == 0);
             let cto = v.composition_offsets.get(i).copied().unwrap_or(0);

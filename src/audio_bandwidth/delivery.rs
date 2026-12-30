@@ -16,6 +16,7 @@ use std::{
 pub(super) struct Target<'a> {
     pub path: &'a Path,
     pub format: AudioFormat,
+    bitrate_kbps: u32,
     overwrite: bool,
 }
 
@@ -112,7 +113,13 @@ impl Drop for Stage {
 }
 
 impl<'a> Target<'a> {
-    pub fn new(source: &Path, path: &'a Path, overwrite: bool, preview: bool) -> R<Self> {
+    pub fn new(
+        source: &Path,
+        path: &'a Path,
+        overwrite: bool,
+        preview: bool,
+        bitrate_kbps: u32,
+    ) -> R<Self> {
         let format = AudioFormat::resolve_output(path, None)?;
         if preview && format != AudioFormat::Wav {
             return Err("Choose a WAV output for the original and extended preview".into());
@@ -128,15 +135,19 @@ impl<'a> Target<'a> {
                 | AudioFormat::Mp4
                 | AudioFormat::Mov
                 | AudioFormat::Mkv
+                | AudioFormat::Mp3
+                | AudioFormat::Mp2
+                | AudioFormat::Aac
+                | AudioFormat::Ac3
+                | AudioFormat::Ogg
+                | AudioFormat::Opus
         ) {
-            return Err(
-                "Choose a lossless destination (WAV, FLAC, AIFF, ALAC, M4A, MP4, MOV or MKV)"
-                    .into(),
-            );
+            return Err("Choose a supported audio or media destination".into());
         }
         let target = Self {
             path,
             format,
+            bitrate_kbps,
             overwrite,
         };
         target.check_path(source)?;
@@ -163,12 +174,47 @@ impl<'a> Target<'a> {
         Ok(())
     }
 
-    pub fn validate(&self, program: &MediaProgram, rate: u32, video: bool) -> R<()> {
+    pub fn validate(&self, source: &Path, program: &MediaProgram, rate: u32, video: bool) -> R<()> {
         if video && !self.format.supports_video() {
             return Err("Use MP4, MOV or MKV to retain the picture".into());
         }
         if program.audio.len() > 1 && !self.format.supports_multi_track() {
             return Err("Choose a multi-track output to retain every soundtrack".into());
+        }
+        if self.bitrate_kbps != 0 && !self.format.uses_lossy_bitrate() {
+            return Err(format!(
+                "Output format '{}' does not accept bitrate_kbps",
+                self.format.extension()
+            ));
+        }
+        for track in &program.audio {
+            self.format
+                .validate_bitrate_kbps(self.bitrate_kbps, Some(track.channels), false)?;
+            if self.bitrate_kbps != 0
+                && matches!(self.format, AudioFormat::M4a | AudioFormat::Mp4)
+                && !matches!(track.channels, 1 | 2 | 3 | 4 | 5 | 6 | 8)
+            {
+                return Err(format!(
+                    "Output format '{}' encodes {}-channel audio as lossless ALAC and cannot apply bitrate_kbps {}",
+                    self.format.extension(),
+                    track.channels,
+                    self.bitrate_kbps
+                ));
+            }
+        }
+        if video
+            && self.bitrate_kbps != 0
+            && self.format == AudioFormat::Mp4
+            && soundtrack::is_movie(source)?
+        {
+            let tracks = mp4::read_tracks(source)?;
+            if tracks.iter().filter(|track| track.is_video()).count() != 1
+                || program.video_compressed.is_none()
+            {
+                return Err(
+                    "Lossy MP4 audio output requires one supported source picture track".into(),
+                );
+            }
         }
         // Reject unrepresentable clocks before allocating resampled planes.
         match self.format {
@@ -245,7 +291,11 @@ impl<'a> Target<'a> {
                     AudioFormat::Mov => Mp4Brand::QuickTime,
                     _ => Mp4Brand::M4a,
                 };
-                if soundtrack::is_movie(source)? {
+                let movie_source = soundtrack::is_movie(source)?;
+                let reencode_audio = movie_source
+                    && self.bitrate_kbps != 0
+                    && matches!(self.format, AudioFormat::M4a | AudioFormat::Mp4);
+                if movie_source && !reencode_audio {
                     let tracks: Vec<_> = program
                         .audio
                         .iter()
@@ -262,8 +312,21 @@ impl<'a> Target<'a> {
                         .as_ref()
                         .map(audio_io::encode_decoded_video)
                         .transpose()?;
+                    let picture = program.video_compressed.clone();
                     let mut offsets = Vec::new();
-                    if matroska(source)? {
+                    let mut video_delay_ms = 0;
+                    if movie_source {
+                        let tracks = mp4::read_tracks(source)?;
+                        offsets.extend(
+                            tracks
+                                .iter()
+                                .filter(|track| track.is_audio())
+                                .map(|track| track.start_delay_ms),
+                        );
+                        if let Some(track) = tracks.iter().find(|track| track.is_video()) {
+                            video_delay_ms = track.start_delay_ms;
+                        }
+                    } else if matroska(source)? {
                         let index = mkv::index_mkv_media(source)?;
                         for track in index.tracks.iter().filter(|t| t.track_type == 2) {
                             let start = index
@@ -275,25 +338,37 @@ impl<'a> Target<'a> {
                             offsets.push(start);
                         }
                     }
-                    audio_io::write_movie_tracks(
+                    audio_io::write_movie_tracks_with_video_delay(
                         path,
                         brand,
-                        true,
-                        program.video_compressed.as_ref().or(encoded.as_ref()),
+                        !self.format.uses_lossy_bitrate() || self.bitrate_kbps == 0,
+                        picture.as_ref().or(encoded.as_ref()),
                         &program.audio,
                         Some(flags),
-                        0,
+                        if self.format.uses_lossy_bitrate() {
+                            self.bitrate_kbps
+                        } else {
+                            0
+                        },
                         &offsets,
+                        video_delay_ms,
                     )?;
                 }
                 audio_io::verify_output_file(path, self.format, video, program.audio.len())?;
             }
             _ => {
-                audio_io::write_media_preserving_order(path, program, flags, None, 0)?;
+                audio_io::write_media_preserving_order(
+                    path,
+                    program,
+                    flags,
+                    None,
+                    self.bitrate_kbps,
+                )?;
+                audio_io::verify_output_file(path, self.format, video, program.audio.len())?;
             }
         }
         check(stop)?;
-        verify(source, path, program, flags)?;
+        verify(source, path, program, flags, self.format)?;
         let file = File::open(path).map_err(|e| e.to_string())?;
         file.sync_all()
             .map_err(|e| format!("Cannot flush output: {e}"))?;
@@ -310,12 +385,53 @@ impl<'a> Target<'a> {
     }
 }
 
-fn verify(source: &Path, path: &Path, expected: &MediaProgram, flags: &[bool]) -> R<()> {
+fn verify(
+    source: &Path,
+    path: &Path,
+    expected: &MediaProgram,
+    flags: &[bool],
+    format: AudioFormat,
+) -> R<()> {
     let (actual, defaults) = audio_io::read_media_container_order(path)?;
     if expected.audio.len() != actual.audio.len() || defaults != flags {
         return Err("Staged media changed the soundtrack count or default track".into());
     }
     for (i, (a, b)) in actual.audio.iter().zip(&expected.audio).enumerate() {
+        if format.uses_lossy_bitrate() {
+            if a.channels != b.channels || a.sample_rate == 0 || a.samples.is_empty() {
+                return Err(format!(
+                    "Output track {i} failed the decoded audio integrity check"
+                ));
+            }
+            let expected_duration = b.frames() as f64 / f64::from(b.sample_rate);
+            let actual_duration = a.frames() as f64 / f64::from(a.sample_rate);
+            let frame_samples = match format {
+                AudioFormat::Mp3 | AudioFormat::Mp2 => 1152,
+                AudioFormat::Aac | AudioFormat::M4a | AudioFormat::Mp4 => 1024,
+                AudioFormat::Ac3 => 1536,
+                AudioFormat::Opus => 960,
+                AudioFormat::Ogg => 1024,
+                AudioFormat::Wav
+                | AudioFormat::Aiff
+                | AudioFormat::Aifc
+                | AudioFormat::Flac
+                | AudioFormat::Alac
+                | AudioFormat::Mkv
+                | AudioFormat::Mov => 0,
+            };
+            let duration_tolerance = f64::from(frame_samples) / f64::from(a.sample_rate);
+            if (actual_duration - expected_duration).abs() > duration_tolerance {
+                return Err(format!(
+                    "Output track {i} changed duration beyond one codec frame"
+                ));
+            }
+            if a.samples.iter().any(|sample| !sample.is_finite()) {
+                return Err(format!(
+                    "Output track {i} contains a nonfinite decoded sample"
+                ));
+            }
+            continue;
+        }
         if (a.sample_rate, a.channels, a.frames()) != (b.sample_rate, b.channels, b.frames()) {
             return Err(format!(
                 "Output track {i} changed the requested rate, channel count or frame count"
