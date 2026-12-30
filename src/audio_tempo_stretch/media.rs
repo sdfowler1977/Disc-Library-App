@@ -1,12 +1,16 @@
 //! Audio and picture clocks for tempo changes. Compressed pictures are
 //! remuxed in decode order. Rounding absolute boundaries avoids frame drift.
 use super::{check_cancel, R};
-use crate::audio_io::{self, CompressedVideo, MediaProgram};
+use crate::audio_io::{self, CompressedVideo, DecodedVideo, MediaProgram};
 use crate::audio_mastering::{channel_mask, decode_wave_precise, Soundtrack};
 use crate::conversion_resources;
 use crate::media_pipeline::{
+    color,
+    compute::ComputeTopology,
+    h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+    mkv::{self, MkvPacket, MkvTimeline, MkvTrackKind, MkvTrackSpec},
     mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Track, Mp4Writer, PcmDepth, SubtitleTrackSpec},
-    types::MediaTags,
+    types::{MediaTags, MemoryPolicy},
 };
 use disc_library::audio_codecs::AudioFormat;
 use serde_json::{json, Value};
@@ -19,6 +23,7 @@ pub(super) struct Program {
     pub media: MediaProgram,
     pub defaults: Vec<bool>,
     iso: Vec<Mp4Track>,
+    matroska: Option<mkv::MkvStreamIndex>,
 }
 
 fn scale(ticks: u64, tempo: f64) -> R<u64> {
@@ -41,15 +46,21 @@ impl Program {
                 media: MediaProgram::audio_only(vec![sound]),
                 defaults: vec![true],
                 iso: vec![],
+                matroska: None,
             });
         }
         if !matches!(
             &head[4..8],
             b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
         ) {
-            let (media, defaults) = audio_io::read_media_container_order(source)?;
-            if head[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
-                let info = crate::media_pipeline::mkv::read_mkv_metadata(source)?;
+            let matroska = head[..4] == [0x1A, 0x45, 0xDF, 0xA3];
+            let (media, defaults) = if matroska {
+                audio_io::read_matroska_program(source, false, true)?
+            } else {
+                audio_io::read_media_container_order(source)?
+            };
+            let index = matroska.then(|| mkv::index_mkv_media(source)).transpose()?;
+            if let Some(info) = &index {
                 if info.tracks.iter().filter(|t| t.track_type == 1).count()
                     != usize::from(media.has_video())
                 {
@@ -60,6 +71,7 @@ impl Program {
                 media,
                 defaults,
                 iso: vec![],
+                matroska: index,
             });
         }
         let iso = mp4::read_tracks(source)?;
@@ -98,6 +110,7 @@ impl Program {
             media,
             defaults,
             iso,
+            matroska: None,
         })
     }
 
@@ -121,26 +134,38 @@ impl Program {
             self.media.video_decoded = None;
         }
         if let Some(decoded) = self.media.video_decoded.take() {
-            let mut encoded = audio_io::encode_decoded_video(&decoded)?;
-            // The encoder's rate estimate is integral. Keep the source
-            // rational clock for actual presentation, including 1001 rates.
-            encoded.fps = decoded.fps;
-            encoded.timescale = decoded.fps.0;
-            encoded.durations.fill(decoded.fps.1);
-            self.media.video_compressed = Some(encoded);
+            self.media.video_compressed = Some(encode_picture(decoded, cancel)?);
         }
         let mut video = Value::Null;
         let mut offsets = Vec::new();
+        let mut lead_ms = 0;
         if let Some(v) = self.media.video_compressed.as_mut() {
             if format == AudioFormat::Mkv && v.mkv_codec_id.is_empty() {
                 return Err("Choose MOV to preserve this picture format".into());
             }
             let original = self.iso.iter().find(|t| t.is_video());
+            if let Some(spec) = original.filter(|t| t.edit_delay_ticks != 0) {
+                lead_ms = scale(spec.start_delay_ms, video_tempo)?;
+            } else if let Some(stamps) = &mut v.pts_ms {
+                // Split off the empty edit before calculating signed offsets.
+                let first = stamps.iter().copied().min().unwrap_or(0);
+                lead_ms = scale(first, video_tempo)?;
+                for stamp in stamps {
+                    *stamp -= first;
+                }
+            }
             offsets = picture_clock(v, original, video_tempo, format == AudioFormat::Mkv)?;
+            if let Some(stamps) = &mut v.pts_ms {
+                for stamp in stamps {
+                    *stamp = stamp
+                        .checked_add(lead_ms)
+                        .ok_or("Video timestamp overflow")?;
+                }
+            }
             let ticks: u64 = v.durations.iter().map(|&x| u64::from(x)).sum();
             video = json!({
                 "frames":v.samples.len(), "width":v.width, "height":v.height,
-                "timescale":v.timescale, "duration_ticks":ticks,
+                "timescale":v.timescale, "duration_ticks":ticks, "start_delay_ms":lead_ms,
                 "duration_seconds":ticks as f64 / f64::from(v.timescale),
             });
         }
@@ -152,17 +177,26 @@ impl Program {
                 }
                 write_wave(path, &self.media.audio[0], cancel)?;
             }
-            AudioFormat::Mp4 | AudioFormat::Mov | AudioFormat::M4a | AudioFormat::Alac => {
-                self.write_movie(
-                    source,
-                    path,
-                    format,
-                    bitrate,
-                    tempo,
-                    video_tempo,
-                    &offsets,
-                    cancel,
-                )?;
+            AudioFormat::Mp4
+            | AudioFormat::Mov
+            | AudioFormat::M4a
+            | AudioFormat::Alac
+            | AudioFormat::Mkv => {
+                let clock = if has_video { video_tempo } else { tempo };
+                let timing = self.timeline(source, format, tempo, clock, cancel)?;
+                if format == AudioFormat::Mkv {
+                    audio_io::write_matroska(
+                        path,
+                        self.media.video_compressed.as_ref(),
+                        &self.media.audio,
+                        Some(&self.defaults),
+                        Some(&timing),
+                    )?;
+                } else {
+                    self.write_movie(
+                        source, path, format, bitrate, &timing, lead_ms, &offsets, cancel,
+                    )?;
+                }
             }
             _ => {
                 audio_io::write_media_preserving_order(
@@ -180,38 +214,162 @@ impl Program {
         Ok(video)
     }
 
+    // A track delay belongs to the presentation clock, outside the samples
+    // passed to the stretcher. Chapters and captions follow the picture.
+    fn timeline(
+        &self,
+        source: &Path,
+        format: AudioFormat,
+        tempo: f64,
+        clock: f64,
+        cancel: Option<&AtomicBool>,
+    ) -> R<MkvTimeline> {
+        let mut timing = MkvTimeline::default();
+        let mkv_output = format == AudioFormat::Mkv;
+        let picture = self.media.has_video();
+        if let Some(index) = &self.matroska {
+            timing.chapters = index.chapters.clone();
+            for track in &index.tracks {
+                let mut blocks = index
+                    .blocks
+                    .iter()
+                    .filter(|b| b.track_number == track.track_number);
+                if track.track_type == 1 {
+                    timing.color_nclx = track.color_nclx;
+                } else if track.track_type == 2 {
+                    let first = blocks.next().ok_or("Missing Matroska audio packets")?;
+                    timing.audio_lead_ms.push(scale(first.pts_ms, tempo)?);
+                } else if track.track_type == 17 && picture {
+                    if !mkv_output && track.codec_id != "S_TEXT/UTF8" {
+                        return Err("Choose MKV to retain this subtitle format".into());
+                    }
+                    let mut file = File::open(source).map_err(|e| e.to_string())?;
+                    let mut packets = Vec::new();
+                    let mut cues = blocks.peekable();
+                    while let Some(block) = cues.next() {
+                        check_cancel(cancel)?;
+                        let mut data = Vec::new();
+                        mkv::read_mkv_block_span(&mut file, block, &mut data)?;
+                        let start = scale(block.pts_ms, clock)?;
+                        let end = match block.duration_ms {
+                            Some(n) => block.pts_ms.saturating_add(n),
+                            None => cues.peek().map_or(index.duration_ms, |b| b.pts_ms),
+                        };
+                        if !mkv_output {
+                            let len = u16::try_from(data.len())
+                                .map_err(|_| "Caption exceeds timed text size")?;
+                            data.splice(0..0, len.to_be_bytes());
+                        }
+                        packets.push(MkvPacket {
+                            timestamp_ms: start,
+                            duration_ms: scale(end, clock)?.saturating_sub(start).max(1),
+                            keyframe: block.keyframe,
+                            data,
+                        });
+                    }
+                    timing.subtitles.push((
+                        MkvTrackSpec {
+                            track_number: track.track_number,
+                            codec_id: track.codec_id.clone(),
+                            codec_private: track.codec_private.clone(),
+                            language: track.language,
+                            name: track.name.clone(),
+                            default_track: track.default_track,
+                            kind: MkvTrackKind::Subtitle,
+                        },
+                        packets,
+                    ));
+                }
+            }
+        } else if !self.iso.is_empty() {
+            timing.chapters = mp4::read_chapters(source)?;
+            for track in &self.iso {
+                if track.is_audio() {
+                    timing
+                        .audio_lead_ms
+                        .push(scale(track.start_delay_ms, tempo)?);
+                } else if track.is_video() {
+                    timing.color_nclx = track.color_nclx;
+                } else if picture && track.codec == "tx3g" {
+                    let mut file = File::open(source).map_err(|e| e.to_string())?;
+                    let mut ticks = 0u64;
+                    let ms = |n: u64| scale(n, f64::from(track.timescale) * clock / 1000.0);
+                    let lead = scale(track.start_delay_ms, clock)?;
+                    let mut packets = Vec::new();
+                    for (i, &duration) in track.sample_durations.iter().enumerate() {
+                        check_cancel(cancel)?;
+                        let start = ms(ticks)?;
+                        ticks += u64::from(duration);
+                        let mut data = mp4::read_sample(&mut file, track, i)?;
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if mkv_output {
+                            let prefix = data.get(..2).ok_or("Incomplete timed text")?;
+                            let length = usize::from(u16::from_be_bytes([prefix[0], prefix[1]]));
+                            if length == 0 {
+                                continue;
+                            }
+                            data = data
+                                .get(2..2 + length)
+                                .ok_or("Truncated timed text")?
+                                .to_vec();
+                            std::str::from_utf8(&data)
+                                .map_err(|_| "Choose MOV to retain this text encoding")?;
+                        }
+                        packets.push(MkvPacket {
+                            timestamp_ms: lead
+                                .checked_add(start)
+                                .ok_or("Caption timestamp overflow")?,
+                            duration_ms: ms(ticks)? - start,
+                            keyframe: true,
+                            data,
+                        });
+                    }
+                    timing.subtitles.push((
+                        MkvTrackSpec {
+                            track_number: 0,
+                            codec_id: "S_TEXT/UTF8".into(),
+                            codec_private: Vec::new(),
+                            language: track.language,
+                            name: track.name.clone(),
+                            default_track: track.enabled,
+                            kind: MkvTrackKind::Subtitle,
+                        },
+                        packets,
+                    ));
+                }
+            }
+        }
+        for chapter in &mut timing.chapters {
+            chapter.start_ms = scale(chapter.start_ms, clock)?;
+            chapter.end_ms = scale(chapter.end_ms, clock)?;
+        }
+        Ok(timing)
+    }
+
     fn write_movie(
         &self,
         source: &Path,
         path: &Path,
         format: AudioFormat,
         bitrate: u32,
-        tempo: f64,
-        picture_tempo: f64,
+        timing: &MkvTimeline,
+        lead_ms: u64,
         offsets: &[i32],
         cancel: Option<&AtomicBool>,
     ) -> R<()> {
         let video = self.media.video_compressed.as_ref();
         let (width, height) = video.map_or((0, 0), |v| (v.width, v.height));
-        let mut chapters = Vec::new();
         let mut tags = MediaTags::default();
         if !self.iso.is_empty() {
-            chapters = mp4::read_chapters(source)?;
-            let clock = if video.is_some() {
-                picture_tempo
-            } else {
-                tempo
-            };
-            for chapter in &mut chapters {
-                chapter.start_ms = scale(chapter.start_ms, clock)?;
-                chapter.end_ms = scale(chapter.end_ms, clock)?;
-            }
             let metadata = mp4::read_mp4_metadata(source)?;
             tags.title = metadata.title.unwrap_or_default();
             tags.genre = metadata.genre;
             tags.year = metadata.year.and_then(|y| u32::try_from(y).ok());
         }
-        let mut writer = Mp4Writer::create_exclusive(path, width, height, 1, &tags, &chapters)?;
+        let mut writer =
+            Mp4Writer::create_exclusive(path, width, height, 1, &tags, &timing.chapters)?;
         writer.set_yolo(crate::memory_budget::effective_config().mode.is_yolo())?;
         writer.set_independent_timing()?;
         writer.set_brand(match format {
@@ -220,16 +378,17 @@ impl Program {
             _ => Mp4Brand::M4a,
         });
         if let Some(v) = video {
+            if v.sample_fourcc == [0; 4] {
+                return Err("Choose MKV to preserve this picture codec".into());
+            }
             if let Some(spec) = self.iso.iter().find(|t| t.is_video()) {
                 writer.set_hdr_boxes(spec.hdr_boxes.clone());
-                if let Some((p, t, m, full)) = spec.color_nclx {
-                    writer.set_color_info(p, t, m, full);
-                }
                 writer.copy_picture_layout(source)?;
-                if spec.edit_delay_ticks != 0 {
-                    writer.set_video_delay_ms(scale(spec.start_delay_ms, picture_tempo)?)?;
-                }
             }
+            if let Some((p, t, m, full)) = timing.color_nclx {
+                writer.set_color_info(p, t, m, full);
+            }
+            writer.set_video_delay_ms(lead_ms)?;
             writer.set_picture_rate(v.timescale, v.durations[0])?;
             writer.set_video_codec(v.sample_fourcc, v.config_fourcc, v.config_record.clone());
             for (i, data) in v.samples.iter().enumerate() {
@@ -237,28 +396,22 @@ impl Program {
                 writer.write_video_sample_at(data, v.keyframes[i], offsets[i])?;
             }
             writer.set_video_durations(&v.durations)?;
-            for sub in self.iso.iter().filter(|s| s.codec == "tx3g") {
+            for (sub, packets) in &timing.subtitles {
                 let id = writer.add_text_subtitle(SubtitleTrackSpec {
                     name: sub.name.clone(),
                     language_iso639_2: sub.language,
-                    width: sub.width,
-                    height: sub.height,
+                    width,
+                    height,
                     palette_yuv: [0; 64],
-                    enabled: sub.enabled,
+                    enabled: sub.default_track,
                 });
-                let mut file = File::open(source).map_err(|e| e.to_string())?;
-                let mut ticks = 0u64;
-                let ms = |n: u64| scale(n, f64::from(sub.timescale) * picture_tempo / 1000.0);
-                for (i, &duration) in sub.sample_durations.iter().enumerate() {
+                for packet in packets {
                     check_cancel(cancel)?;
-                    let start = ms(ticks)?;
-                    ticks += u64::from(duration);
-                    let sample = mp4::read_sample(&mut file, sub, i)?;
                     writer.write_subtitle_sample(
                         id,
-                        scale(sub.start_delay_ms, picture_tempo)? + start,
-                        ms(ticks)? - start,
-                        &sample,
+                        packet.timestamp_ms,
+                        packet.duration_ms,
+                        &packet.data,
                     )?;
                 }
             }
@@ -296,12 +449,52 @@ impl Program {
                 true,
             )?;
         }
-        for (i, spec) in self.iso.iter().filter(|t| t.is_audio()).enumerate() {
-            writer.set_audio_lead_ms(i, scale(spec.start_delay_ms, tempo)?);
+        for (i, &delay) in timing.audio_lead_ms.iter().enumerate() {
+            writer.set_audio_lead_ms(i, delay);
         }
         check_cancel(cancel)?;
         writer.finish()
     }
+}
+
+// Legacy readers supply only decoded pictures. Keep the original rational
+// clock (including 1001 rates) and encode the converted planes losslessly.
+fn encode_picture(vid: DecodedVideo, cancel: Option<&AtomicBool>) -> R<CompressedVideo> {
+    let (num, den) = vid.fps;
+    if num == 0 || den == 0 {
+        return Err("Invalid source picture rate".into());
+    }
+    let mut config = H264EncoderConfig::new(vid.width, vid.height, num.div_ceil(den), 0);
+    config.set_frame_rate(num, den);
+    config.rate_control = RateControlMode::Lossless;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut samples = Vec::with_capacity(vid.frames.len());
+    let mut keyframes = Vec::with_capacity(vid.frames.len());
+    for (i, rgb) in vid.frames.into_iter().enumerate() {
+        check_cancel(cancel)?;
+        let (y, u, v) = color::rgb24_to_yuv420p(&rgb, vid.width, vid.height)?;
+        let pts = u64::try_from(i as u128 * 1_000_000 * u128::from(den) / u128::from(num))
+            .map_err(|_| "Picture timestamp overflow")?;
+        let (frame, _) = encoder.try_encode_yuv420p(&topology, &y, &u, &v, pts, i == 0)?;
+        samples.push(frame.avcc_sample);
+        keyframes.push(frame.keyframe);
+    }
+    Ok(CompressedVideo {
+        sample_fourcc: *b"avc1",
+        config_fourcc: *b"avcC",
+        mkv_codec_id: "V_MPEG4/ISO/AVC".into(),
+        config_record: encoder.avcc_record(),
+        width: vid.width as u32,
+        height: vid.height as u32,
+        timescale: num,
+        fps: vid.fps,
+        durations: vec![den; samples.len()],
+        composition_offsets: vec![0; samples.len()],
+        samples,
+        keyframes,
+        pts_ms: None,
+    })
 }
 
 fn picture_clock(
@@ -438,4 +631,37 @@ fn write_wave(path: &Path, track: &Soundtrack, cancel: Option<&AtomicBool>) -> R
         conversion_resources::write(&mut writer, &bytes)?;
     }
     writer.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::h264::BaselineH264Decoder;
+
+    #[test]
+    fn decoded_picture_rate_keeps_the_fraction_and_absolute_rounding() {
+        let input = DecodedVideo {
+            width: 32,
+            height: 24,
+            fps: (30000, 1001),
+            frames: (0..9).map(|i| vec![i * 18; 32 * 24 * 3]).collect(),
+        };
+        let mut video = encode_picture(input, None).unwrap();
+        assert_eq!(video.timescale, 30000);
+        assert_eq!(video.durations, vec![1001; 9]);
+        let mut decoder = BaselineH264Decoder::from_avcc(&video.config_record).unwrap();
+        for packet in &video.samples {
+            decoder.decode_avcc_sample(packet).unwrap();
+        }
+        let ratio = 1.234567;
+        let offsets = picture_clock(&mut video, None, ratio, false).unwrap();
+        assert_eq!(offsets, vec![0; 9]);
+        let mut ticks = 0u64;
+        for (i, d) in video.durations.iter().enumerate() {
+            ticks += u64::from(*d);
+            let expected =
+                ((i + 1) as f64 * 1001.0 * f64::from(video.timescale) / (30000.0 * ratio)).round();
+            assert_eq!(ticks, expected as u64);
+        }
+    }
 }

@@ -109,6 +109,9 @@ impl Work {
                 PcmDepth::Float32,
             ));
             writer.set_audio_default(index, index == 1);
+            if index == 1 {
+                writer.set_audio_lead_ms(index, 100);
+            }
             let pcm: Vec<_> = (0..RATE)
                 .flat_map(|n| {
                     (0..channels).map(move |c| {
@@ -124,6 +127,17 @@ impl Work {
                 .collect();
             writer.write_pcm_samples(index, &pcm).unwrap();
         }
+        let sub = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+            name: "Captions".into(),
+            language_iso639_2: *b"ita",
+            width: 64,
+            height: 48,
+            palette_yuv: [0; 64],
+            enabled: false,
+        });
+        writer
+            .write_subtitle_sample(sub, 100, 300, b"\0\x04Time")
+            .unwrap();
         for n in 0..10 {
             let y: Vec<_> = (0..64 * 48)
                 .map(|i| (16 + (i + n * 7) % 200) as u8)
@@ -268,6 +282,7 @@ fn movie_soundtracks_keep_order_layout_default_language_picture_and_clocks() {
             assert_eq!(t.channels, if i == 0 { 1 } else { 6 });
             assert_eq!(t.language, if i == 0 { *b"ita" } else { *b"eng" });
             assert_eq!(t.enabled, i == 1);
+            assert_eq!(t.start_delay_ms, if i == 1 { 125 } else { 0 });
             assert_eq!(t.name, if i == 0 { "Commentary" } else { "Main" });
             let pcm = if t.codec == "alac" {
                 let packets = (0..t.sizes.len())
@@ -404,4 +419,196 @@ fn served_rpc_schema_success_missing_source_and_same_server_recovery() {
         std::thread::available_parallelism().unwrap().get()
     );
     assert_eq!(wave_pcm(&output).len(), 32000);
+}
+
+#[test]
+fn matroska_picture_packets_and_both_soundtracks_survive_retiming() {
+    use disc_library::media_pipeline::mkv;
+    let w = Work::new();
+    let original = w.movie();
+    let source = w.file("rehearsal.mkv");
+    w.apply(json!({"source":original,"output":source,"workers":2}));
+    let output = w.file("practice.mkv");
+    let report = w.apply(json!({"source":source,"output":output,"tempo":1.25,"workers":2}));
+    assert_eq!(report["audio_tracks"], 2);
+    for tr in report["tracks"].as_array().unwrap() {
+        assert_eq!(tr["output_frames"], 19200);
+    }
+    let before = mkv::extract_mkv_video(&source).unwrap().unwrap();
+    let after = mkv::extract_mkv_video(&output).unwrap().unwrap();
+    let index = mkv::index_mkv_media(&output).unwrap();
+    assert_eq!(index.chapters[0].start_ms, 320);
+    let subtitle = index.tracks.iter().find(|t| t.track_type == 17).unwrap();
+    assert_eq!(subtitle.language, *b"ita");
+    let cue = index
+        .blocks
+        .iter()
+        .find(|b| b.track_number == subtitle.track_number)
+        .unwrap();
+    assert_eq!((cue.pts_ms, cue.duration_ms), (80, Some(240)));
+    assert_eq!((after.width, after.height), (64, 48));
+    assert_eq!(after.packets.len(), 10);
+    let mut decoder = BaselineH264Decoder::from_avcc(&after.codec_private).unwrap();
+    for (a, b) in before.packets.iter().zip(&after.packets) {
+        assert_eq!(b.data, a.data);
+        assert_eq!(b.timestamp_ms, a.timestamp_ms * 4 / 5);
+        decoder.decode_avcc_sample(&b.data).unwrap();
+    }
+    let back = w.file("back.mov");
+    let tracks = w.apply(json!({"source":output,"output":back,"workers":2}));
+    assert_eq!(tracks["tracks"][0]["channels"], 1);
+    assert_eq!(tracks["tracks"][1]["channels"], 6);
+    assert_eq!(tracks["tracks"][1]["default"], true);
+    let retained = mp4::read_tracks(&back).unwrap();
+    assert_eq!(
+        retained.iter().find(|t| t.is_video()).unwrap().color_nclx,
+        Some((1, 1, 1, true))
+    );
+    assert_eq!(
+        retained
+            .iter()
+            .filter(|t| t.is_audio())
+            .nth(1)
+            .unwrap()
+            .start_delay_ms,
+        80
+    );
+    assert_eq!(mp4::read_chapters(&back).unwrap()[0].start_ms, 320);
+    let text = retained.iter().find(|t| t.is_subtitle()).unwrap();
+    assert_eq!(text.sample_durations, [80, 240]);
+    assert_eq!(
+        mp4::read_sample(&mut fs::File::open(&back).unwrap(), text, 1).unwrap(),
+        b"\0\x04Time"
+    );
+    let audio = mp4::read_tracks(&back)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.is_audio())
+        .unwrap();
+    check_pitch(
+        &audio
+            .read_pcm_samples(&mut fs::File::open(&back).unwrap())
+            .unwrap(),
+        330.0,
+    );
+}
+
+#[test]
+fn aac_overlap_and_tail_do_not_extend_the_playback_clock() {
+    let w = Work::new();
+    let source = w.wave();
+    let encoded = w.file("speed.m4a");
+    let output = w.file("decoded.wav");
+    w.apply(json!({"source":source,"output":encoded,"tempo":1.25,"workers":2,"bitrate_kbps":96}));
+    let tracks = mp4::read_tracks(&encoded).unwrap();
+    assert_eq!(tracks[0].codec, "mp4a");
+    assert_eq!(tracks[0].media_start, 1024);
+    assert_eq!(tracks[0].duration_ticks - tracks[0].media_start, 19200);
+    w.apply(json!({"source":encoded,"output":output,"workers":2}));
+    let pcm = wave_pcm(&output);
+    assert_eq!(pcm.len(), 19200);
+    check_pitch(&pcm, 440.0);
+}
+
+#[test]
+fn extended_wave_preserves_speaker_mask_and_low_pcm_bits() {
+    let w = Work::new();
+    let source = w.file("speaker.wav");
+    let output = w.file("copy.wav");
+    let mut data = b"RIFF".to_vec();
+    let mask = 0x60fu32;
+    let samples: Vec<i32> = (0..4096)
+        .flat_map(|i| {
+            let value = (tone(i, 440.0) * i32::MAX as f64) as i32;
+            [value, -value, 0, 0, value + 1, value - 1]
+        })
+        .collect();
+    let bytes = 4 * samples.len() as u32;
+    data.extend((60 + bytes).to_le_bytes());
+    data.extend(b"WAVEfmt \x28\0\0\0\xfe\xff\x06\0");
+    data.extend(RATE.to_le_bytes());
+    data.extend((RATE * 24).to_le_bytes());
+    data.extend([24, 0, 32, 0, 22, 0, 32, 0]);
+    data.extend(mask.to_le_bytes());
+    data.extend([1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+    data.extend(b"data");
+    data.extend(bytes.to_le_bytes());
+    data.extend(samples.iter().flat_map(|x| x.to_le_bytes()));
+    fs::write(&source, data).unwrap();
+    let requested = std::thread::available_parallelism().unwrap().get() + 1;
+    let report = w
+        .apply(json!({"source":source,"output":output,"workers":requested,"resource_mode":"yolo"}));
+    assert_eq!(report["workers"], requested);
+    assert_eq!(report["workers_used"], requested);
+    let copy = fs::read(&output).unwrap();
+    assert_eq!(&copy[40..44], &mask.to_le_bytes());
+    assert_eq!(&copy[34..36], &[64, 0]);
+    assert_eq!(copy.len(), 68 + samples.len() * 8);
+    for (value, exact) in samples.iter().zip(copy[68..].chunks_exact(8)) {
+        assert_eq!(
+            f64::from_le_bytes(exact.try_into().unwrap()),
+            f64::from(*value) / 2147483648.0
+        );
+    }
+}
+
+#[test]
+fn timed_text_signed_picture_offsets_and_track_delays_scale_together() {
+    let w = Work::new();
+    let source = w.file("timing.mov");
+    let output = w.file("double.mov");
+    let mut writer = Mp4Writer::create(&source, 32, 24, 10, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_independent_timing().unwrap();
+    writer.set_video_delay_ms(60).unwrap();
+    writer.set_picture_rate(1000, 100).unwrap();
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    writer.set_video_sample_depth(64);
+    let track = writer.add_audio(AudioTrackSpec::pcm(
+        "Voice",
+        *b"spa",
+        RATE,
+        1,
+        PcmDepth::Float64,
+    ));
+    writer.set_audio_lead_ms(track, 120);
+    let sound: Vec<_> = (0..RATE / 2).map(|n| tone(n, 314.0)).collect();
+    writer.write_pcm_samples_f64(track, &sound).unwrap();
+    let subtitle = writer.add_text_subtitle(mp4::SubtitleTrackSpec {
+        name: "Captions".into(),
+        language_iso639_2: *b"spa",
+        width: 32,
+        height: 24,
+        palette_yuv: [0; 64],
+        enabled: true,
+    });
+    writer
+        .write_subtitle_sample(subtitle, 100, 300, b"\0\x04Time")
+        .unwrap();
+    for (index, shift) in [0, 100, -100, 0, 0].into_iter().enumerate() {
+        let mut rgb = Vec::new();
+        for _ in 0..32 * 24 {
+            for c in [u16::MAX, 9000 + index as u16, 124, 65000] {
+                rgb.extend(c.to_be_bytes());
+            }
+        }
+        writer.write_video_sample_at(&rgb, true, shift).unwrap();
+    }
+    writer.finish().unwrap();
+    w.apply(json!({"source":source,"output":output,"tempo":2.0,"workers":2}));
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.start_delay_ms, 30);
+    assert_eq!(video.timescale, 2000);
+    assert_eq!(video.composition_offsets, [0, 100, -100, 0, 0]);
+    assert_eq!(video.codec, "b64a");
+    let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(audio.start_delay_ms, 60);
+    assert_eq!(audio.codec, "fl64");
+    let mut file = fs::File::open(&output).unwrap();
+    assert_eq!(audio.read_pcm_samples_f64(&mut file).unwrap().len(), 6000);
+    let text = tracks.iter().find(|t| t.is_subtitle()).unwrap();
+    assert_eq!(text.language, *b"spa");
+    assert_eq!(text.sample_durations, [50, 150]);
+    assert_eq!(mp4::read_sample(&mut file, text, 1).unwrap(), b"\0\x04Time");
 }

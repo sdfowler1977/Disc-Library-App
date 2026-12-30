@@ -10896,17 +10896,19 @@ fn operation_result_lines(
             }
         }
         if kind == "audio_tempo_stretch" {
+            let plural = |value: &OperationValue| if *value == 1 { "" } else { "s" };
             let mut lines = vec![format!(
-                "{}× speed   ·   {}   ·   {} workers",
+                "{}× speed   ·   {}   ·   {} worker{}",
                 resp["tempo"],
                 if resp["preserve_pitch"] == true { "Pitch preserved" } else { "Pitch follows speed" },
-                resp["workers_used"],
+                resp["workers_used"], plural(&resp["workers_used"]),
             )];
             for (index, track) in resp["tracks"].as_array().into_iter().flatten().enumerate() {
                 push_wrapped(&mut lines, format!(
-                    "Track {}   ·   {} channels at {} Hz   ·   {:.3} s   ·   {} protected attacks",
-                    index + 1, track["channels"], track["sample_rate"],
+                    "Track {}   ·   {} channel{} at {} Hz   ·   {:.3} s   ·   {} protected attack{}",
+                    index + 1, track["channels"], plural(&track["channels"]), track["sample_rate"],
                     track["duration_seconds"].as_f64().unwrap_or_default(), track["protected_attacks"],
+                    plural(&track["protected_attacks"]),
                 ));
             }
             let picture = &resp["video"];
@@ -17250,6 +17252,14 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
+        // Keep the two filenames distinguishable even in a long shared directory.
+        // Focusing a path still exposes the entire editable value.
+        let value = if self.operation.kind == "audio_tempo_stretch" && path_field && !active {
+            std::path::Path::new(&value).file_name().and_then(|name| name.to_str())
+                .map(str::to_owned).unwrap_or(value)
+        } else {
+            value
+        };
         let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_tempo_stretch")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
@@ -18705,11 +18715,11 @@ impl App {
         let action_rows = actions.len().div_ceil(action_cols) as i32;
         if self.operation.kind == "audio_tempo_stretch" {
             let hint = if self.operation.field_page == 0 {
-                "1× keeps the original speed. 2× halves the duration. Choose an audio extension to extract sound."
+                "2× halves the duration. Choose an audio extension to extract sound."
             } else {
-                "The attack threshold is an energy ratio. Filter lobes control resampling when pitch follows speed."
+                "Higher thresholds protect fewer attacks. Filter lobes affect resampling."
             };
-            c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
+            c.txt(x + 24, 237, width - 346, hint, 14, false, SOFT);
         }
         if self.operation.kind == "time_remap" {
             c.txt(x + 24, 233, width - 48,
@@ -19028,6 +19038,23 @@ impl App {
                 };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                if self.operation.kind == "audio_tempo_stretch" && key == "resource_mode" {
+                    let current = self.operation.field(key);
+                    let active = if current.is_empty() {
+                        self.operation.remap_defaults[key].as_str().unwrap_or("auto")
+                    } else {
+                        current
+                    };
+                    let modes = [
+                        ("op:choice:resource_mode:auto", "Auto", active == "auto"),
+                        ("op:choice:resource_mode:standard", "Standard", active == "standard"),
+                        ("op:choice:resource_mode:performance", "Performance", active == "performance"),
+                        ("op:choice:resource_mode:yolo", "YOLO", active == "yolo"),
+                    ];
+                    self.seg_row(c, fx, fy + 22, col, 35, &modes[..2]);
+                    self.seg_row(c, fx, fy + 61, col, 35, &modes[2..]);
+                    continue;
+                }
                 if self.operation.kind == "per_app_audio" && key == "mode" {
                     let mode = self.operation.field(key);
                     self.seg_row(c, fx, fy + 22, col, 35, &[
@@ -19542,8 +19569,8 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
-            if quality {
+            let numbered = matches!(self.operation.kind, "target_quality_encoding" | "audio_tempo_stretch");
+            if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
                     13, false, SOFT);
@@ -19562,7 +19589,7 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Back" } else { "Fields ‹" },
+                if numbered { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -19576,11 +19603,16 @@ impl App {
                 } else {
                     ""
                 },
-                if quality { "Next" } else { "Fields ›" },
+                if numbered { "Next" } else { "Fields ›" },
                 0,
             );
         }
         let mut submit_y = top + ((visible + 2) / 3) as i32 * 70 + 10;
+        if self.operation.kind == "audio_tempo_stretch" {
+            // The resource group occupies two rows. Keep the action bar in
+            // the same place on both pages, clear of all four mode buttons.
+            submit_y = top + 3 * 70 + 10;
+        }
         if self.operation.kind == "dvd_remote" && self.operation.action == "press" {
             let step = (width - 40) / 8;
             for (i, button) in crate::dvd_remote::BUTTONS.iter().enumerate() {
@@ -36692,6 +36724,10 @@ mod operation_tests {
         for page in 0..2 {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
+            let steps = app.hits.iter().find(|hit| hit.action == "op:steps-open").unwrap();
+            for hit in app.hits.iter().filter(|h| h.action.starts_with("op:choice:resource_mode:")) {
+                assert!(hit.y + hit.h <= steps.y, "Resource mode overlaps the action bar");
+            }
             reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
         }
         for spec in widget_list("audio_tempo_stretch", "fields") {
@@ -36712,7 +36748,13 @@ mod operation_tests {
             assert_eq!(fields[key], false);
             app.action(&format!("op:toggle:{key}")).unwrap();
         }
-        app.action("op:choice:resource_mode:performance").unwrap();
+        for mode in ["auto", "standard", "yolo", "performance"] {
+            let key = format!("op:choice:resource_mode:{mode}");
+            assert!(reached.contains(&key), "Missing {key}");
+            app.action(&key).unwrap();
+            let fields: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(fields["resource_mode"], mode);
+        }
         for (key, value) in [
             ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
             ("tempo", "1.25"), ("workers", "3"), ("window_ms", "32"),

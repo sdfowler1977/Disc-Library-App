@@ -256,7 +256,7 @@ pub(crate) fn read_iso_program(
             |t| t.name.as_str(),
         );
     }
-    let defaults: Vec<bool> = if sound_tracks.iter().any(|t| t.enabled)
+    let defaults: Vec<bool> = if remux || sound_tracks.iter().any(|t| t.enabled)
         && sound_tracks.iter().any(|t| !t.enabled)
     {
         sound_tracks.iter().map(|t| t.enabled).collect()
@@ -349,10 +349,20 @@ pub(crate) fn decode_movie_audio(
                         (f64::from(v) / 8_388_608.0) as f32
                     })
                     .collect(),
-                "in32" => raw
-                    .chunks_exact(4)
-                    .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-                    .collect(),
+                "in32" => {
+                    let exact: Vec<_> = raw.chunks_exact(4).map(|c| {
+                        let bytes = c.try_into().unwrap();
+                        let value = if track.pcm_little_endian {
+                            i32::from_le_bytes(bytes)
+                        } else {
+                            i32::from_be_bytes(bytes)
+                        };
+                        f64::from(value) / 2_147_483_648.0
+                    }).collect();
+                    let narrowed = exact.iter().map(|&v| v as f32).collect();
+                    f64_samples = Some(exact);
+                    narrowed
+                }
                 "fl64" => {
                     let exact: Vec<f64> = raw
                         .chunks_exact(8)
@@ -381,9 +391,9 @@ pub(crate) fn decode_movie_audio(
                     .collect(),
             };
             let mut sound = Soundtrack::new(rate, ch, pcm);
-            if track.codec == "fl64" {
-                sound.source_pcm_float = true;
-                sound.source_pcm_bits = Some(64);
+            if matches!(track.codec.as_str(), "fl64" | "in32") {
+                sound.source_pcm_float = track.codec == "fl64";
+                sound.source_pcm_bits = Some(if sound.source_pcm_float { 64 } else { 32 });
                 sound.source_f64_samples = f64_samples;
             } else if track.codec == "fl32" {
                 sound.source_pcm_float = true;
@@ -414,12 +424,26 @@ fn read_mkv_inner(
     path: &Path,
     reorder_english_first: bool,
 ) -> Result<(MediaProgram, Vec<bool>), String> {
-    let mkv_vid = mkv::extract_mkv_video(path)?;
+    read_matroska_program(path, reorder_english_first, false)
+}
+
+pub(crate) fn read_matroska_program(
+    path: &Path,
+    reorder_english_first: bool,
+    remux: bool,
+) -> Result<(MediaProgram, Vec<bool>), String> {
+    let mkv_vid = if remux {
+        mkv::extract_mkv_video_any(path)?
+    } else {
+        mkv::extract_mkv_video(path)?
+    };
     let video_compressed = mkv_vid.map(|v| {
-        let (sample_fourcc, config_fourcc) = if v.codec_id == "V_MPEGH/ISO/HEVC" {
-            (*b"hvc1", *b"hvcC")
-        } else {
-            (*b"avc1", *b"avcC")
+        let (sample_fourcc, config_fourcc) = match v.codec_id.as_str() {
+            "V_MPEGH/ISO/HEVC" => (*b"hvc1", *b"hvcC"),
+            "V_MPEG4/ISO/AVC" => (*b"avc1", *b"avcC"),
+            "V_AV1" if !v.codec_private.is_empty() => (*b"av01", *b"av1C"),
+            "V_MJPEG" => (*b"jpeg", [0; 4]),
+            _ => ([0; 4], [0; 4]), // passthrough in Matroska only
         };
         let samples: Vec<Vec<u8>> = v.packets.iter().map(|p| p.data.clone()).collect();
         let durations: Vec<u32> = v
@@ -830,11 +854,12 @@ pub(crate) fn write_iso_audio(
     Ok(())
 }
 
-fn write_matroska(
+pub(crate) fn write_matroska(
     path: &Path,
     video: Option<&CompressedVideo>,
     tracks: &[Soundtrack],
     default_flags: Option<&[bool]>,
+    timing: Option<&mkv::MkvTimeline>,
 ) -> Result<(), String> {
     let mkv_video = video.map(|v| {
         let mut ts_ticks = 0u64;
@@ -913,7 +938,12 @@ fn write_matroska(
         });
     }
 
-    mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
+    if timing.is_some() {
+        let bytes = mkv::encode_mkv_timeline(mkv_video.as_ref(), &mkv_audio, timing)?;
+        write_new_bytes(path, &bytes)
+    } else {
+        mkv::write_mkv(path, mkv_video.as_ref(), &mkv_audio)
+    }
 }
 
 /// Verified receipt returned after writing and re-probing an output media file on disk.
@@ -1390,7 +1420,7 @@ fn write_media_inner(
             default_flags,
             bitrate_kbps,
         ),
-        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags),
+        AudioFormat::Mkv => write_matroska(path, encoded_video.as_ref(), &tracks, default_flags, None),
     };
 
     if let Err(err) = write_res {

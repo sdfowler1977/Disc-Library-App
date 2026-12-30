@@ -3458,3 +3458,39 @@ fn audio_sync_offset_settings_honor_active_memory_budget_without_fixed_cap() {
         "overflowing per-source sync_offset_ms must be refused even in YOLO mode"
     );
 }
+
+#[test]
+fn audio_tempo_stretch_defaults_bounds_and_worker_precision() {
+    let (_, _, document) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "audio_tempo_stretch")
+        .unwrap();
+    let defaults: Value = serde_json::from_str(document).unwrap();
+    let mut fields = serde_json::Map::new();
+    for descriptor in built_in_descriptors().iter() {
+        if let Some(key) = descriptor.key.strip_prefix("audio_tempo_stretch.") {
+            fields.insert(key.to_owned(), descriptor.default.to_json());
+        }
+    }
+    assert_eq!(defaults, Value::Object(fields));
+    assert_eq!(defaults["tempo"], 1.0);
+    for key in ["preserve_pitch", "preserve_transients", "match_video"] {
+        assert_eq!(defaults[key], true);
+    }
+    let mut registry = SettingsRegistry::new();
+    for (key, invalid) in [
+        ("tempo", SettingValue::Float(0.0)),
+        ("window_ms", SettingValue::Float(-0.1)),
+        ("search_ms", SettingValue::Float(-1.0)),
+        ("transient_ms", SettingValue::Float(0.0)),
+        ("transient_threshold", SettingValue::Float(0.95)),
+        ("workers", SettingValue::Int(-1)),
+        ("sinc_lobes", SettingValue::Int(0)),
+        ("resource_mode", SettingValue::Text("random".into())),
+    ] {
+        assert!(registry.set_user(&format!("audio_tempo_stretch.{key}"), invalid).is_err(), "{key}");
+    }
+    let count = i64::from(u32::MAX) + 1;
+    registry.set_user("audio_tempo_stretch.workers", SettingValue::Int(count.into())).unwrap();
+    assert_eq!(registry.get_int("audio_tempo_stretch.workers").unwrap(), count);
+}

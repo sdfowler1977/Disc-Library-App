@@ -236,3 +236,30 @@ pub(crate) fn operation(request: &Value, cancel: Option<&AtomicBool>) -> R<Value
         }))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_at_publication_and_a_competing_writer_leave_the_file_alone() {
+        let dir = std::env::temp_dir().join(format!("tempo-publish-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let output = dir.join("recording.wav");
+        let stage = Stage::new(&output).unwrap();
+        fs::write(&stage.0, b"replacement").unwrap();
+        fs::write(&output, b"competing writer").unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(stage
+            .publish(&output, true, Some(&cancel))
+            .unwrap_err()
+            .contains("cancelled"));
+        assert_eq!(fs::read(&output).unwrap(), b"competing writer");
+        assert!(stage.publish(&output, false, None).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"competing writer");
+        drop(stage);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(output).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}

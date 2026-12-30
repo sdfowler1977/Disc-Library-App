@@ -598,38 +598,8 @@ impl MkvWriter {
         chapters: &[super::types::MarkerSpan],
     ) -> R<()> {
         self.flush_cluster()?;
-        let chapter_list: Vec<&super::types::MarkerSpan> = chapters
-            .iter()
-            .filter(|c| c.kind == super::types::MarkerKind::Chapter)
-            .collect();
-        if !chapter_list.is_empty() {
-            let mut edition_body = Vec::new();
-            edition_body.extend_from_slice(&elem_uint(0x45BC, 1)); // EditionUID
-            edition_body.extend_from_slice(&elem_uint(0x45DB, 1)); // EditionFlagDefault
-            for (idx, ch) in chapter_list.iter().enumerate() {
-                let mut atom = Vec::new();
-                atom.extend_from_slice(&elem_uint(0x73C4, (idx + 1) as u64)); // ChapterUID
-                atom.extend_from_slice(&elem_uint(0x91, ch.start_ms.saturating_mul(1_000_000))); // ChapterTimeStart (ns)
-                if ch.end_ms > ch.start_ms {
-                    atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000))); // ChapterTimeEnd (ns)
-                }
-                let mut disp = Vec::new();
-                let name = if ch.label.trim().is_empty() {
-                    format!("Chapter {}", idx + 1)
-                } else {
-                    ch.label.clone()
-                };
-                disp.extend_from_slice(&elem_str(0x85, &name)); // ChapString
-                disp.extend_from_slice(&elem_str(0x437C, "und")); // ChapLanguage
-                atom.extend_from_slice(&elem_bytes(0x80, &disp)); // ChapterDisplay
-                edition_body.extend_from_slice(&elem_bytes(0xB6, &atom)); // ChapterAtom
-            }
-            let edition = elem_bytes(0x45B9, &edition_body); // EditionEntry
-            let chapters_elem = elem_bytes(0x1043_A770, &edition); // Chapters
-            self.writer
-                .write_all(&chapters_elem)
-                .map_err(|e| format!("Write MKV Chapters: {e}"))?;
-        }
+        self.writer.write_all(&chapter_elements(chapters))
+            .map_err(|e| format!("Write MKV Chapters: {e}"))?;
         self.writer
             .flush()
             .map_err(|e| format!("Flush MKV writer: {e}"))?;
@@ -655,6 +625,40 @@ impl MkvWriter {
             .map_err(|e| format!("Patch MKV Duration: {e}"))?;
         file.flush().map_err(|e| format!("Flush MKV patch: {e}"))?;
         Ok(())
+    }
+}
+
+fn chapter_elements(chapters: &[super::types::MarkerSpan]) -> Vec<u8> {
+    let chapter_list: Vec<&super::types::MarkerSpan> = chapters
+        .iter()
+        .filter(|c| c.kind == super::types::MarkerKind::Chapter)
+        .collect();
+    if !chapter_list.is_empty() {
+        let mut edition_body = Vec::new();
+        edition_body.extend_from_slice(&elem_uint(0x45BC, 1)); // EditionUID
+        edition_body.extend_from_slice(&elem_uint(0x45DB, 1)); // EditionFlagDefault
+        for (idx, ch) in chapter_list.iter().enumerate() {
+            let mut atom = Vec::new();
+            atom.extend_from_slice(&elem_uint(0x73C4, (idx + 1) as u64)); // ChapterUID
+            atom.extend_from_slice(&elem_uint(0x91, ch.start_ms.saturating_mul(1_000_000))); // ChapterTimeStart (ns)
+            if ch.end_ms > ch.start_ms {
+                atom.extend_from_slice(&elem_uint(0x92, ch.end_ms.saturating_mul(1_000_000))); // ChapterTimeEnd (ns)
+            }
+            let mut disp = Vec::new();
+            let name = if ch.label.trim().is_empty() {
+                format!("Chapter {}", idx + 1)
+            } else {
+                ch.label.clone()
+            };
+            disp.extend_from_slice(&elem_str(0x85, &name)); // ChapString
+            disp.extend_from_slice(&elem_str(0x437C, "und")); // ChapLanguage
+            atom.extend_from_slice(&elem_bytes(0x80, &disp)); // ChapterDisplay
+            edition_body.extend_from_slice(&elem_bytes(0xB6, &atom)); // ChapterAtom
+        }
+        let edition = elem_bytes(0x45B9, &edition_body); // EditionEntry
+        elem_bytes(0x1043_A770, &edition)
+    } else {
+        Vec::new()
     }
 }
 
@@ -1421,6 +1425,8 @@ pub fn remux_mp4_to_mkv(
 pub struct MkvDemuxTrack {
     pub track_number: u64,
     pub track_type: u64, // 1=video, 2=audio, 17=subtitle
+    pub default_track: bool,
+    pub color_nclx: Option<(u16, u16, u16, bool)>,
     pub codec_id: String,
     pub codec_private: Vec<u8>,
     pub language: [u8; 3],
@@ -1543,6 +1549,8 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
             let mut tr = MkvDemuxTrack {
                 track_number: 0,
                 track_type: 0,
+                default_track: true,
+                color_nclx: None,
                 codec_id: String::new(),
                 codec_private: Vec::new(),
                 language: *b"und",
@@ -1566,6 +1574,7 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                 match eid {
                     0xD7 => tr.track_number = read_ebml_uint_slice(body),
                     0x83 => tr.track_type = read_ebml_uint_slice(body),
+                    0x88 => tr.default_track = read_ebml_uint_slice(body) != 0,
                     0x86 => tr.codec_id = String::from_utf8_lossy(body).into_owned(),
                     0x63A2 => tr.codec_private = body.to_vec(),
                     0x22B59C if body.len() >= 3 => {
@@ -1585,6 +1594,21 @@ fn parse_mkv_track_entries(tracks_payload: &[u8]) -> Vec<MkvDemuxTrack> {
                             match vid {
                                 0xB0 => tr.width = read_ebml_uint_slice(&body[vd..ve]) as u32,
                                 0xBA => tr.height = read_ebml_uint_slice(&body[vd..ve]) as u32,
+                                0x55B0 => {
+                                    let (mut p, mut t, mut m) = (2, 2, 2);
+                                    let mut range = None;
+                                    walk_ebml(&body[vd..ve], |id, value| {
+                                        let Ok(code) = u16::try_from(read_ebml_uint_slice(value)) else { return };
+                                        match id {
+                                            0x55BB => p = code,
+                                            0x55BA => t = code,
+                                            0x55B1 => m = code,
+                                            0x55B9 if matches!(code, 1 | 2) => range = Some(code == 2),
+                                            _ => {}
+                                        }
+                                    });
+                                    tr.color_nclx = range.map(|full| (p, t, m, full));
+                                }
                                 _ => {}
                             }
                             vp = ve;
@@ -3359,6 +3383,8 @@ pub fn read_transport_subtitles(path: &Path) -> R<Vec<(MkvDemuxTrack, Vec<MkvBlo
             MkvDemuxTrack {
                 track_number,
                 track_type: 17,
+                default_track: false,
+                color_nclx: None,
                 codec_id: "S_HDMV/PGS".into(),
                 codec_private: Vec::new(),
                 language,
@@ -3815,6 +3841,23 @@ pub fn encode_mkv_bytes(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
 ) -> Result<Vec<u8>, String> {
+    encode_mkv_timeline(video, audio, None)
+}
+
+/// Tracks on an explicit presentation clock, including any leading gap.
+#[derive(Default)]
+pub struct MkvTimeline {
+    pub chapters: Vec<super::types::MarkerSpan>,
+    pub subtitles: Vec<(MkvTrackSpec, Vec<MkvPacket>)>,
+    pub audio_lead_ms: Vec<u64>,
+    pub color_nclx: Option<(u16, u16, u16, bool)>,
+}
+
+pub fn encode_mkv_timeline(
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+    timing: Option<&MkvTimeline>,
+) -> Result<Vec<u8>, String> {
     if video.is_none() && audio.is_empty() {
         return Err("Cannot write Matroska with no video or audio tracks".into());
     }
@@ -3844,7 +3887,12 @@ pub fn encode_mkv_bytes(
             origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
         }
     }
-    let origin_ms = origin_ms.unwrap_or(0);
+    let origin_ms = if timing.is_some() { 0 } else { origin_ms.unwrap_or(0) };
+    let audio_time = |index: usize, stamp: u64| -> Result<u64, String> {
+        let lead = timing.and_then(|t| t.audio_lead_ms.get(index)).copied().unwrap_or(0);
+        stamp.saturating_sub(origin_ms).checked_add(lead)
+            .ok_or_else(|| "Matroska audio timestamp overflow".into())
+    };
 
     let mut total_dur_ms = 0u64;
     if let Some(v) = video {
@@ -3860,9 +3908,9 @@ pub fn encode_mkv_bytes(
             total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
     }
-    for a in audio {
+    for (track, a) in audio.iter().enumerate() {
         for (idx, pkt) in a.packets.iter().enumerate() {
-            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let rebased_ts = audio_time(track, pkt.timestamp_ms)?;
             let pkt_dur = if pkt.duration_ms > 0 {
                 pkt.duration_ms
             } else if let Some(next) = a.packets.get(idx + 1) {
@@ -3908,6 +3956,13 @@ pub fn encode_mkv_bytes(
         let mut vid = Vec::new();
         vid.extend_from_slice(&elem_uint(0xB0, u64::from(v.width.max(1)))); // PixelWidth
         vid.extend_from_slice(&elem_uint(0xBA, u64::from(v.height.max(1)))); // PixelHeight
+        if let Some((p, t, m, full)) = timing.and_then(|t| t.color_nclx) {
+            let mut color = elem_uint(0x55B1, u64::from(m));
+            color.extend_from_slice(&elem_uint(0x55B9, if full { 2 } else { 1 }));
+            color.extend_from_slice(&elem_uint(0x55BA, u64::from(t)));
+            color.extend_from_slice(&elem_uint(0x55BB, u64::from(p)));
+            vid.extend_from_slice(&elem(0x55B0, &color));
+        }
         te.extend_from_slice(&elem(0xE0, &vid));
         tracks_body.extend_from_slice(&elem(0xAE, &te));
         Some(num)
@@ -3947,6 +4002,24 @@ pub fn encode_mkv_bytes(
         }
         te.extend_from_slice(&elem(0xE1, &aud));
         tracks_body.extend_from_slice(&elem(0xAE, &te));
+    }
+    let mut subtitle_num = next_track_num;
+    let subtitles = timing.map_or(&[][..], |t| t.subtitles.as_slice());
+    for (spec, _) in subtitles {
+        let mut te = elem_uint(0xD7, next_track_num);
+        te.extend_from_slice(&elem_uint(0x73C5, next_track_num));
+        te.extend_from_slice(&elem_uint(0x83, 17));
+        te.extend_from_slice(&elem_uint(0x88, u64::from(spec.default_track)));
+        te.extend_from_slice(&elem(0x22B5_9C, &spec.language));
+        if !spec.name.is_empty() && !super::metadata::looks_like_provenance(&spec.name) {
+            te.extend_from_slice(&elem(0x536E, spec.name.as_bytes()));
+        }
+        te.extend_from_slice(&elem(0x86, spec.codec_id.as_bytes()));
+        if !spec.codec_private.is_empty() {
+            te.extend_from_slice(&elem(0x63A2, &spec.codec_private));
+        }
+        tracks_body.extend_from_slice(&elem(0xAE, &te));
+        next_track_num += 1;
     }
     let tracks_elem = elem(0x1654_AE6B, &tracks_body);
 
@@ -4023,10 +4096,10 @@ pub fn encode_mkv_bytes(
             dts_ms = dts_ms.saturating_add(pkt_dur);
         }
     }
-    for (a, &anum) in audio.iter().zip(audio_track_nums.iter()) {
+    for (track, (a, &anum)) in audio.iter().zip(audio_track_nums.iter()).enumerate() {
         let mut prev_ms = 0u64;
         for pkt in &a.packets {
-            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let rebased_pts = audio_time(track, pkt.timestamp_ms)?;
             let order_ms = rebased_pts.max(prev_ms);
             prev_ms = order_ms;
             timeline.push(TaggedPacket {
@@ -4041,6 +4114,22 @@ pub fn encode_mkv_bytes(
             });
             seq += 1;
         }
+    }
+    for (_, packets) in subtitles {
+        for pkt in packets {
+            timeline.push(TaggedPacket {
+                track_num: subtitle_num,
+                is_video: false,
+                mux_order_ms: pkt.timestamp_ms,
+                seq,
+                pts_ms: pkt.timestamp_ms,
+                explicit_duration_ms: (pkt.duration_ms > 0).then_some(pkt.duration_ms),
+                keyframe: pkt.keyframe,
+                data: pkt.data.clone(),
+            });
+            seq += 1;
+        }
+        subtitle_num += 1;
     }
     timeline.sort_by_key(|tp| (tp.mux_order_ms, tp.track_num, tp.seq));
 
@@ -4099,6 +4188,9 @@ pub fn encode_mkv_bytes(
         Vec::with_capacity(info_elem.len() + tracks_elem.len() + clusters_bytes.len());
     seg_body.extend_from_slice(&info_elem);
     seg_body.extend_from_slice(&tracks_elem);
+    if let Some(timing) = timing {
+        seg_body.extend_from_slice(&chapter_elements(&timing.chapters));
+    }
     seg_body.extend_from_slice(&clusters_bytes);
     let segment = elem(0x1853_8067, &seg_body);
 
