@@ -4,8 +4,31 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2ca505a7543b21a66d1859e6ae8774a0ae263663eca2a3ae96b0b1f17fc22f52",
+  "content_digest": "sha256:6b3318369a5c2e1526e6b4a1e2257caab6cce6ed7ec5ad1f1c9fd462f8ca6e4b",
   "controls": {
+    "teletext_subtitles": {
+      "label": "Teletext subtitles",
+      "actions": [
+        "inspect",
+        "extract",
+        "embed"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "page:uint",
+        "language:text",
+        "format:choice:srt|vtt|ttml",
+        "pid:uint",
+        "output_pid:uint",
+        "charset:text",
+        "boxes:choice:auto|boxed|all",
+        "timeline:choice:media|pts",
+        "final_hold_ms:uint",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
+      ]
+    },
     "combing_detection": {
       "label": "Combing detection",
       "actions": ["analyze", "preview"],

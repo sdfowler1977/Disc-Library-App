@@ -11831,6 +11831,39 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "teletext_subtitles" {
+            let mut lines = Vec::new();
+            if let Some(path) = resp["output"].as_str() {
+                let file = std::path::Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or(path);
+                lines.push(format!("Saved {file}  ·  {} bytes", resp["bytes"]));
+            }
+            for service in resp["services"].as_array().into_iter().flatten() {
+                let label = if service["clock_error"] == true { " · invalid timing" }
+                    else if service["hearing_impaired"] == true { " · hearing impaired" } else { "" };
+                let selected = service["page"] == resp["page"] && service["pid"] == resp["pid"];
+                let prefix = if selected { "Selected page" } else { "Page" };
+                let noun = if service["cue_count"] == 1 { "cue" } else { "cues" };
+                lines.push(format!("{prefix} {}  ·  {}  ·  PID {}  ·  {} {noun}{label}",
+                    service["page"], service["language"].as_str().unwrap_or("und"),
+                    service["pid"], service["cue_count"]));
+            }
+            if let Some(sample) = resp["sample"]["text"].as_str() {
+                let seconds = |key: &str| resp["sample"][key].as_i64().unwrap_or(0) as f64 / 90000.0;
+                lines.push(format!("First cue  ·  {:.3} s to {:.3} s",
+                    seconds("start_ticks"), seconds("end_ticks")));
+                // Do not draw placeholder boxes for scripts outside the
+                // bitmap font. The report and subtitle retain the full text.
+                if !cfg!(target_os = "linux") || sample.lines().all(|row| row.chars().all(|ch|
+                    disc_library::ui_font::glyph_6x9(ch) != disc_library::ui_font::glyph_6x9('�')
+                )) {
+                    for row in sample.lines() { lines.push(row.to_owned()); }
+                }
+            }
+            if resp["damaged_symbols"] != 0 || resp["discontinuities"] != 0 {
+                lines.push(format!("{} damaged symbols  ·  {} transport gaps", resp["damaged_symbols"], resp["discontinuities"]));
+            }
+            return Some((lines, "Text"));
+        }
         if kind == "audio_track_splitter" {
             let lines = format_audio_track_splitter_lines(resp);
             if !lines.is_empty() {
@@ -12310,6 +12343,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "ab_compare"
                 | "color_scopes"
+                | "teletext_subtitles"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "video_stabilizer"
@@ -12938,6 +12972,7 @@ struct OperationPanel {
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     phaser_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    subtitle_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -12950,6 +12985,9 @@ impl Drop for OperationPanel {
     fn drop(&mut self) {
         if let Some(cancel) = &self.vibrato_cancel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.subtitle_cancel {
+            stop.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -13085,6 +13123,7 @@ impl Default for OperationPanel {
             movie: None,
             phaser_stop: None,
             bloom_cancel: None,
+            subtitle_cancel: None,
             quality: None,
             combing: None,
             tremolo_stop: None,
@@ -13120,6 +13159,16 @@ impl OperationPanel {
 
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "teletext_subtitles" {
+            fields.retain(|spec| match spec.split(':').next() {
+                Some("output") => self.action != "inspect",
+                Some("format") => self.action == "extract",
+                Some("timeline") => self.action != "embed",
+                Some("output_pid") => self.action == "embed",
+                _ => true,
+            });
+            return fields;
+        }
         if self.kind == "combing_detection" && self.action == "analyze" {
             fields.retain(|f| !matches!(*f, "output:path" | "outline_width:uint"));
         }
@@ -14444,6 +14493,7 @@ impl OperationPanel {
                 | "recording_pause"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "teletext_subtitles"
                 | "combing_detection"
                 | "silence_splitting"
                 | "caption_burn_in"
@@ -16036,6 +16086,12 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-subtitles" {
+            if let Some(stop) = &self.operation.subtitle_cancel {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.combing {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -16521,6 +16577,10 @@ impl App {
                 "analyze"
             } else if value == "recording_recovery_prompt" {
                 "list"
+            } else if value == "teletext_subtitles" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                "inspect"
             } else if value == "preview_viewport" || value == "dvd_remote" {
                 "inspect"
             } else if value == "color_scopes" {
@@ -16627,7 +16687,7 @@ impl App {
                 self.operation.bitrate.clear();
                 self.operation.output.clear();
                 crate::engine_cli::vibrato_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video") {
+            } else if matches!(value, "time_remap" | "spherical_video" | "teletext_subtitles") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -18307,7 +18367,16 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "audio_vibrato" {
+            if name == "teletext_subtitles" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.subtitle_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&cancel, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
+                    let _ = tx.send(result);
+                });
+            } else if name == "audio_vibrato" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.vibrato_cancel = Some(cancel.clone());
                 thread::spawn(move || {
@@ -18601,7 +18670,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "audio_vibrato" {
+        let hint = if self.operation.kind == "teletext_subtitles" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose a TS or M2TS recording".into(),
+                "output" if self.operation.action == "embed" => "New .ts recording".into(),
+                "output" => "Subtitle file path".into(),
+                "pid" | "page" | "output_pid" | "workers" if default == 0 => "Automatic (0)".into(),
+                _ if default.is_string() => default.as_str().unwrap().into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "audio_vibrato" {
             let setting = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Audio or video file".into(),
@@ -19334,6 +19413,7 @@ impl App {
                 self.operation.movie = None;
                 self.operation.phaser_stop = None;
                 self.operation.bloom_cancel = None;
+                self.operation.subtitle_cancel = None;
                 self.operation.quality = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
@@ -20216,7 +20296,10 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if self.operation.kind == "dvd_nav" {
+            if self.operation.kind == "teletext_subtitles" {
+                let bw = ((width - 344) / 3).clamp(144, 190);
+                (3, bw, 36, bw + 8, 44)
+            } else if self.operation.kind == "dvd_nav" {
                 let cols = 4usize;
                 let gap = 8;
                 let usable = (width - 48).max(560);
@@ -20336,6 +20419,9 @@ impl App {
                 ("motion_tracking_masks", "save_masks") => "Save masks",
                 ("motion_tracking_masks", "load_masks") => "Load masks",
                 ("motion_tracking_masks", "apply") => "Apply",
+                ("teletext_subtitles", "inspect") => "Subtitle pages",
+                ("teletext_subtitles", "extract") => "Subtitle file",
+                ("teletext_subtitles", "embed") => "Embedded track",
                 ("caption_burn_in", "report") => "Report",
                 ("caption_burn_in", "preview") => "Preview",
                 ("caption_burn_in", "burn") => "Burn",
@@ -20817,6 +20903,10 @@ impl App {
                         ("clip_color_match", "output_depth") => "Output depth (bits)".into(),
                         ("clip_color_match", "consistency") => "Consistency".into(),
                         ("caption_burn_in", "output_depth") => "Output depth (bits)".into(),
+                        ("teletext_subtitles", "format") => "Subtitle format".into(),
+                        ("teletext_subtitles", "boxes") => "Display rows".into(),
+                        ("teletext_subtitles", "timeline") => "Time origin".into(),
+                        ("teletext_subtitles", "resource_mode") => "Resource mode".into(),
                         ("caption_burn_in", "codec") => "Video codec".into(),
                         ("caption_burn_in", "rate_control") => "Rate control".into(),
                         ("library_export", "target") => "Library layout".into(),
@@ -20959,6 +21049,7 @@ impl App {
                 }
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
+                    || self.operation.kind == "teletext_subtitles"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
@@ -21032,7 +21123,14 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "audio_vibrato" {
+                    let choice_label = if self.operation.kind == "teletext_subtitles" {
+                        match *choice {
+                            "auto" => "Auto", "srt" => "SRT", "vtt" => "WebVTT", "ttml" => "TTML",
+                            "media" => "Recording", "pts" => "Original PTS", "boxed" => "Boxed",
+                            "all" => "All", "standard" => "Standard", "performance" => "Performance",
+                            "yolo" => "YOLO", other => other,
+                        }
+                    } else if self.operation.kind == "audio_vibrato" {
                         match *choice {
                             "sine" => "Sine",
                             "triangle" => "Triangle",
@@ -21181,7 +21279,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "combing_detection")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "teletext_subtitles" | "combing_detection")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -21192,7 +21290,21 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "audio_vibrato" {
+                let label = if self.operation.kind == "teletext_subtitles" {
+                    match key {
+                        "source" => "Recording",
+                        "output" if self.operation.action == "embed" => "Transport stream with DVB TTML",
+                        "output" => "Subtitle file",
+                        "page" => "Page (100–899)",
+                        "language" => "Language (ISO 639-2)",
+                        "charset" => "Character set (auto or ISO 639-2)",
+                        "pid" => "Teletext PID",
+                        "output_pid" => "New track PID",
+                        "final_hold_ms" => "Final cue hold (ms)",
+                        "workers" => "CPU workers",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "audio_vibrato" {
                     match key {
                         "source" => "Source", "output" => "Output",
                         "rate_hz" => "Modulation rate (Hz)", "depth_cents" => "Pitch depth (cents)",
@@ -21581,7 +21693,7 @@ impl App {
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
             let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato");
+                "target_quality_encoding" | "audio_fingerprint" | "teletext_subtitles" | "combing_detection" | "audio_tremolo" | "audio_phaser" | "dpx_sequence_export" | "audio_vibrato");
             if numbered {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -21717,7 +21829,9 @@ impl App {
             },
             1,
         );
-        if self.operation.vibrato_cancel.is_some() {
+        if self.operation.subtitle_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-subtitles", "Cancel", 0);
+        } else if self.operation.vibrato_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-vibrato", "Cancel vibrato", 0);
         } else if self.operation.bloom_cancel.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-bloom", "Cancel bloom", 0);
@@ -40913,6 +41027,96 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn teletext_subtitles_gui_pages_export_embedding_and_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("teletext");
+        let source = data.path.join("speech.ts");
+        fs::write(&source, crate::teletext_recording::recording(90000)).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:teletext_subtitles:{"workers":2,"format":"ttml"}"#).unwrap();
+        assert!(app.action(r#"cfg:set:teletext_subtitles:{"page":99}"#).is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "teletext_subtitles").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:teletext_subtitles"));
+        app.action("op:kind:teletext_subtitles").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:action:inspect", "op:action:extract", "op:action:embed", "op:field:source", "op:field:page"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        for (action, label) in [("inspect", "Subtitle pages"), ("extract", "Subtitle file"), ("embed", "Embedded track")] {
+            let button = app.hits.iter().find(|h| h.action == format!("op:action:{action}")).unwrap();
+            assert_eq!(disc_library::ui_font::fit_text(label, button.w - 8, 13, true), label);
+        }
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let inspect = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(inspect["services"].as_array().unwrap().len(), 2);
+        assert_eq!(inspect["workers"], 2);
+        app.action("op:action:extract").unwrap();
+        app.draw(&mut canvas);
+        for key in [
+            "op:choice:format:vtt", "op:field:language", "op:field:pid", "op:field:charset",
+            "op:choice:boxes:boxed", "op:choice:timeline:media", "op:fields:1",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:field:workers", "op:field:final_hold_ms", "op:choice:resource_mode:yolo"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:field:final_hold_ms").unwrap();
+        app.input("1800");
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:choice:format:vtt").unwrap();
+        app.action("op:choice:boxes:boxed").unwrap();
+        app.action("op:choice:timeline:media").unwrap();
+        for (key, value) in [("page", "777"), ("language", "deu"), ("pid", "258"), ("charset", "deu")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:field:output").unwrap();
+        let output = data.path.join("speech.vtt");
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["active_workers"], 3);
+        assert_eq!(result["resource_mode"], "yolo");
+        let (lines, _) = operation_result_lines("teletext_subtitles", Some(result), "").unwrap();
+        assert!(lines[0].starts_with("Saved speech.vtt"));
+        assert!(lines.iter().any(|line| line.ends_with("1 cue · hearing impaired")));
+        assert!(lines.iter().any(|line| line == "Grüße"));
+        let text = fs::read_to_string(&output).expect(&app.operation.result);
+        assert!(text.starts_with("WEBVTT") && text.contains("Grüße"), "{text}");
+        if let Some(path) = std::env::var_os("DISC_TELETEXT_PANEL") {
+            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+        }
+        app.operation.source = data.path.join("missing.ts").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("Cannot open"), "{}", app.operation.result);
+        assert_eq!(fs::read_to_string(&output).unwrap(), text);
+        app.operation.source = source.display().to_string();
+        app.action("op:action:embed").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:output_pid"));
+        app.action("op:field:output_pid").unwrap();
+        app.input("420");
+        app.operation.output = data.path.join("track.ts").display().to_string();
+        execute(&mut app, &mut canvas);
+        let embedded = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(embedded["output_pid"], 420);
+        assert!(fs::metadata(&app.operation.output).unwrap().len() > fs::metadata(source).unwrap().len());
     }
 
     #[test]

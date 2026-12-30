@@ -690,7 +690,15 @@ fn properties_render_queue(_name: &str, props: &mut Value) {
             );
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
-        
+}
+
+#[inline(never)]
+fn properties_teletext_subtitles(_name: &str, props: &mut Value) {
+    props["page"] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":100,"maximum":899}]});
+    for key in ["pid","output_pid"] {
+        props[key] = json!({"type":"integer","anyOf":[{"const":0},{"type":"integer","minimum":32,"maximum":8190}]});
+    }
+    props["final_hold_ms"] = json!({"type":"integer","minimum":1});
 }
 
 #[inline(never)]
@@ -785,6 +793,7 @@ fn properties_adaptive_stream_export(_name: &str, props: &mut Value) {
 }
 
 static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
+    ("teletext_subtitles", properties_teletext_subtitles),
     ("library_playlists", properties_library_playlists),
     ("silence_splitting", properties_silence_splitting),
     ("combing_detection", properties_combing_detection),
