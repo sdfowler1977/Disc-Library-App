@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a8a4d6c22560985cc8b3a4add3e11907ecae3f589d0ffbcfadc40043ac209ec3",
+  "content_digest": "sha256:f35dc0450dc65f48403e51c3943f14ea0150fe8300a6d31e4ad9c43b76b62db4",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1827,6 +1827,29 @@
         "dynamics_ratio:float"
       ]
     },
+    "audio_stereo_widening": {
+      "label": "Stereo widening",
+      "actions": ["render", "preview", "mono"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "track:uint",
+        "width:float",
+        "mix:float",
+        "bass_mono_hz:float",
+        "low_width:float",
+        "mid_width:float",
+        "high_width:float",
+        "low_crossover_hz:float",
+        "high_crossover_hz:float",
+        "meter_window_ms:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "hardware:bool"
+      ]
+    },
     "audio_tremolo": {
       "label": "Tremolo and stereo pan",
       "fields": [
@@ -3344,6 +3367,24 @@
         "guide_colour:text",
         "workers:uint",
         "yolo:bool"
+      ]
+    },
+    "generation_loss_detection": {
+      "label": "Generation loss detection",
+      "actions": [
+        "analyze"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "frame_start:uint",
+        "frame_count:uint",
+        "sensitivity:float",
+        "cut_threshold:float",
+        "min_repetitions:uint",
+        "workers:uint",
+        "yolo:bool",
+        "overwrite:bool"
       ]
     },
     "target_quality_encoding": {

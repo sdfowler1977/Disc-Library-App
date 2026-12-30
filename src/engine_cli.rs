@@ -7977,6 +7977,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audio_track_splitter"
             | "music_video_rip"
             | "audio_ducking"
+            | "audio_stereo_widening"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -8010,6 +8011,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_cut"
             | "combing_detection"
             | "target_quality_encoding"
+            | "generation_loss_detection"
             | "beat_analysis"
             | "disc_mastering"
             | "whep_studio"
@@ -8635,6 +8637,9 @@ fn operation_defaults_inner(
     if name == "audio_reverb" {
         crate::audio_reverb::validate_defaults(&values)?;
     }
+    if name == "audio_stereo_widening" {
+        crate::stereo_media::validate_defaults(&values)?;
+    }
     if name == "audio_tremolo" {
         for field in ["track", "overwrite"] {
             if values.contains_key(field) {
@@ -8867,6 +8872,9 @@ fn operation_defaults_inner(
     }
     if name == "target_quality_encoding" {
         crate::scene_cut::target_quality::validate_defaults(&values)?;
+    }
+    if name == "generation_loss_detection" && values.contains_key("overwrite") {
+        return Err("Supply overwrite only with this analysis".into());
     }
     if name == "beat_analysis" {
         crate::beat_analysis::validate_defaults(&values)?;
@@ -9309,6 +9317,15 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             teletext_operation(&x, cancel)
         }
+        "generation_loss_detection" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::generation_loss_operation::operation(&x, cancel, &Default::default())
+        }
+        "audio_stereo_widening" => {
+            let x = operation_input(name, input, false)?;
+            crate::stereo_media::operation(&x, cancel)
+        }
         "combing_detection" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -9513,6 +9530,22 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn generation_panel_defaults() -> R<Value> {
+    merged_operation_fields("generation_loss_detection", &json!({}), true, true)
+}
+
+pub(crate) fn gui_generation_loss(
+    input: &str,
+    progress: &crate::generation_loss_operation::Progress,
+) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("generation_loss_detection", input, true)?;
+    crate::generation_loss_operation::operation(&fields, &progress.cancel, &progress.frames)
+}
+pub(crate) fn stereo_panel_defaults() -> R<Value> {
+    merged_operation_fields("audio_stereo_widening", &json!({}), true, true)
 }
 
 pub(crate) fn combing_panel_defaults() -> R<Value> {
@@ -10009,6 +10042,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "live_voice_chain"
                 | "audio_vibrato"
                 | "audio_phaser"
+                | "audio_stereo_widening"
                 | "audio_tremolo"
                 | "bloom_effect"
                 | "watch_state"
@@ -10061,6 +10095,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "conversion_profiles"
                 | "scene_cut"
                 | "target_quality_encoding"
+                | "generation_loss_detection"
                 | "beat_analysis"
                 | "radio_recorder"
                 | "podcast_manager"
@@ -10360,6 +10395,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "scene_cut" => Some("scene_cut."),
         "combing_detection" => Some("combing_detection."),
         "target_quality_encoding" => Some("target_quality_encoding."),
+        "generation_loss_detection" => Some("generation_loss_detection."),
         "beat_analysis" => Some("beat_analysis."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -11374,6 +11410,11 @@ fn run_operation_inner(
         "combing_detection" => crate::combing_video::operation(&x, &Default::default(), None),
         "silence_splitting" => crate::silence_splitting::operation(&x, None),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
+        "generation_loss_detection" => crate::generation_loss_operation::operation(
+            &x,
+            &Default::default(),
+            &Default::default(),
+        ),
         "beat_analysis" => crate::beat_analysis::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
@@ -11422,6 +11463,9 @@ fn run_operation_inner(
         "audio_reverb" => {
             sync_memory_budget_settings()?;
             crate::audio_reverb::operation(&x)
+        }
+        "audio_stereo_widening" => {
+            crate::stereo_media::operation(&x, &std::sync::atomic::AtomicBool::new(false))
         }
         "audio_tremolo" => {
             let stop = crate::net::operation_token().unwrap_or_default();
