@@ -303,6 +303,50 @@ fn durable_schedules_handle_recurrence_cancellation_failure_and_exact_recording_
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn changed_disc_refuses_eject_and_preserves_the_finished_recording() {
+    let d = Scratch::new("disc-change");
+    let source = d.0.join("program.mp4");
+    movie(&source);
+    let mount = d.0.join("disc");
+    let index = mount.join("VIDEO_TS/VIDEO_TS.IFO");
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(&index, b"initial disc").unwrap();
+    let run = |request: Value| {
+        let output = d
+            .command()
+            .env("DISC_MOUNTS", &mount)
+            .args([FLAG, &request.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let status = run(json!({"action":"status"}));
+    assert!(status["drives"].as_array().unwrap().contains(&json!(mount)));
+    run(json!({"action":"schedule","source":source,"duration":120,"eject_drive":mount}));
+    fs::write(&index, b"replacement disc").unwrap();
+    let result = run(json!({"action":"run_due"}));
+    assert_eq!(result["failed"], 0, "{result}");
+    assert_eq!(result["completion_failures"], 1);
+    let job = &result["jobs"][0];
+    assert_eq!(job["state"], "completed");
+    assert_eq!(
+        job["completion_result"]["error"],
+        "Disc changed before eject"
+    );
+    assert_eq!(
+        fs::read(job["output"]["path"].as_str().unwrap()).unwrap(),
+        fs::read(source).unwrap()
+    );
+    assert_eq!(run(json!({"action":"run_due"}))["jobs"], json!([]));
+}
+
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
@@ -470,6 +514,40 @@ fn served_rpc_stops_live_capture_only_after_success_and_keeps_unrelated_operatio
         r#"{"action":"status"}"#
     ])["pending"]
         .is_null());
+    // A separate CLI process should find the existing local studio too.
+    server.call("capture_start", json!({"name":"second-session"}));
+    thread::sleep(Duration::from_millis(450));
+    let second = d.cli(&[
+        "--convert",
+        source.to_str().unwrap(),
+        "another.mov",
+        "--profile",
+        "review",
+        "--completion",
+        r#"{"stop_outputs":true}"#,
+    ]);
+    assert_eq!(
+        second["completion_result"]["outputs"]["stopped"], 1,
+        "{second}"
+    );
+    assert_eq!(
+        server.call("studio_status", json!({}))["capture"]["running"],
+        false
+    );
+    check_movie(&d.0.join("another.mov"));
+
+    let nested = server.call(
+        "conversion_profiles",
+        json!({
+            "action":"apply", "profile":"review", "source":source, "output":d.0.join("nested.mov"),
+            "completion":{"next_profile":"review", "next_folder":d.0.join("nested")}
+        }),
+    );
+    assert_eq!(
+        nested["completion_result"]["conversion"]["converted"], 1,
+        "{nested}"
+    );
+    check_movie(&d.0.join("nested/nested.mov"));
 }
 
 #[test]
@@ -501,6 +579,31 @@ fn served_scheduler_completes_without_manual_run_and_power_cancels_across_proces
     );
     let named = &completed["completion_result"]["conversion"]["outputs"][0]["media"];
     check_movie(Path::new(named.as_str().unwrap()));
+    let timed = server.call(
+        "radio_catalog",
+        json!({
+            "action":"schedule","source":source,"duration":120,
+            "completion":{"power":"sleep","confirm_power":true,"confirmation_seconds":86400}
+        }),
+    );
+    let pending = server.wait(|| {
+        let status = server.call(OP, json!({"action":"status"}));
+        status["pending"]
+            .is_object()
+            .then(|| status["pending"].clone())
+    });
+    let cancelled = d.request(json!({"action":"cancel_power","request_id":pending["id"]}));
+    assert_eq!(cancelled["state"], "cancelled");
+    let job = server.wait(|| {
+        let rows = server.call(OP, json!({"action":"jobs","id":timed["job"]["id"]}));
+        let job = &rows["jobs"][0];
+        job.get("completion_result").map(|_| job.clone())
+    });
+    assert_eq!(job["completion_result"]["state"], "cancelled");
+    assert_eq!(
+        fs::read(job["output"]["path"].as_str().unwrap()).unwrap(),
+        fs::read(&source).unwrap()
+    );
     for power in ["sleep", "shutdown"] {
         let output = d.0.join(format!("{power}.mov"));
         let args = json!({"action":"convert","source":source,"output":output,"profile":"review",

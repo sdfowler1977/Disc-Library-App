@@ -8837,6 +8837,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     crate::operation_contract::check(name, request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
+    // Invalid conversion preferences must not prevent viewing or cancelling
+    // a countdown after it has started.
+    if name == "scheduled_completion_actions" && matches!(
+        request["action"].as_str(), None | Some("status" | "cancel_power" | "jobs" | "cancel_recording")
+    ) {
+        return Ok(request.clone());
+    }
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"

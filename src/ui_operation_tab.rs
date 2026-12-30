@@ -10445,9 +10445,6 @@ fn completion_lines(resp: &OperationValue) -> Vec<String> {
                     plan["confirmation_seconds"].as_u64().unwrap_or(60)));
             }
         }
-        if let Some(path) = job["media"].as_str().or_else(|| job["output"]["path"].as_str()) {
-            push_wrapped(&mut lines, format!("Saved  {path}"));
-        }
         if let Some(converted) = job["converted"].as_u64() {
             lines.push(format!("{converted} converted  ·  {} failed  ·  {} workers", job["failed"], job["workers"]));
             for error in job["errors"].as_array().into_iter().flatten() {
@@ -10467,12 +10464,16 @@ fn completion_lines(resp: &OperationValue) -> Vec<String> {
         }
         if let Some(profile) = result["next_profile"].as_str() {
             lines.push(format!("Profile {profile}  ·  {} converted", result["conversion"]["converted"]));
-            for out in result["conversion"]["outputs"].as_array().into_iter().flatten() {
-                if let Some(path) = out["media"].as_str() { push_wrapped(&mut lines, path); }
-            }
         }
         for msg in [&job["error"], &result["reason"], &result["error"]] {
             if let Some(text) = msg.as_str().filter(|s| !s.is_empty()) { push_wrapped(&mut lines, text); }
+        }
+        if let Some(path) = job["media"].as_str().or_else(|| job["output"]["path"].as_str()) {
+            push_wrapped(&mut lines, format!("Saved  {path}"));
+        }
+        for out in job["outputs"].as_array().into_iter().flatten()
+            .chain(result["conversion"]["outputs"].as_array().into_iter().flatten()) {
+            if let Some(path) = out["media"].as_str() { push_wrapped(&mut lines, path); }
         }
     }
     lines
@@ -16388,7 +16389,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "scheduled_completion_actions") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -17492,6 +17493,15 @@ impl App {
             }
         }
     }
+    fn completion_pager(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, key: &str, page: usize, pages: usize) {
+        let back = format!("op:{key}:{}", page.saturating_sub(1));
+        let next = format!("op:{key}:{}", page + 1);
+        let title = if key == "fields" { "Fields" } else { "Page" };
+        self.btn(c, x, y, 36, 34, if page > 0 { &back } else { "" }, "‹", 0);
+        c.center(x + 38, y, width - 76, 34, &format!("{title} {}/{pages}", page + 1), 13, true, SOFT);
+        self.btn(c, x + width - 36, y, 36, 34, if page + 1 < pages { &next } else { "" }, "›", 0);
+    }
+
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
         if let Some(progress) = &self.operation.quality {
             self.operation.result = progress.status();
@@ -18403,6 +18413,13 @@ impl App {
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
             ("ad_breaks", "analyze") => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
             ("ad_breaks", "export") => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
+            ("scheduled_completion_actions", "schedule") => "Choose a recording window. Repeating jobs carry the same completion actions.",
+            ("scheduled_completion_actions", "convert") => "Completion actions run after every file converts successfully.",
+            ("scheduled_completion_actions", "run_due") => "Run scheduled recordings whose start times have arrived.",
+            ("scheduled_completion_actions", "cancel_power") => "Use the current request ID to cancel a pending sleep or shutdown.",
+            ("scheduled_completion_actions", "cancel_recording") => "Enter the recording ID to cancel an active job or stop a repeating schedule.",
+            ("scheduled_completion_actions", "jobs") => "View recording IDs, scheduled times and completion results.",
+            ("scheduled_completion_actions", _) => "Check the power countdown and available discs.",
             ("ad_breaks", _) => "Save chapter markers for the full recording, including any manual markers.",
             ("autopilot", "status") => "Review active plans, pending proposals, verified outputs, and compute topology.",
             ("autopilot", "propose") => "Measure a source and stage a reviewable proposal without writing to the library.",
@@ -18484,7 +18501,7 @@ impl App {
         let actions = widget_list(self.operation.kind, "actions");
         let compact_actions = actions.len() > 9;
         let (action_cols, action_btn_w, action_btn_h, action_col_step, action_row_step) =
-            if self.operation.kind == "dvd_nav" {
+            if matches!(self.operation.kind, "dvd_nav" | "scheduled_completion_actions") {
                 let cols = 4usize;
                 let gap = 8;
                 let usable = (width - 48).max(560);
@@ -19093,6 +19110,15 @@ impl App {
                 };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                if self.operation.kind == "scheduled_completion_actions" && key == "power" {
+                    let power = self.operation.display_choice(key);
+                    self.seg_row(c, fx, fy + 22, col, 35, &[
+                        ("op:choice:power:none", "None", power == "none"),
+                        ("op:choice:power:sleep", "Sleep", power == "sleep"),
+                        ("op:choice:power:shutdown", "Shutdown", power == "shutdown"),
+                    ]);
+                    continue;
+                }
                 if self.operation.kind == "per_app_audio" && key == "mode" {
                     let mode = self.operation.field(key);
                     self.seg_row(c, fx, fy + 22, col, 35, &[
@@ -19344,7 +19370,7 @@ impl App {
             } else {
                 let label = if self.operation.kind == "scheduled_completion_actions" {
                     match key {
-                        "source" if self.operation.action == "schedule" => "Stream URL",
+                        "source" if self.operation.action == "schedule" => "Stream URL or media file",
                         "source" => "Source file or folder",
                         "output" => "Conversion destination",
                         "profile" => "Conversion profile",
@@ -19619,7 +19645,11 @@ impl App {
                 self.operation_field(c, fx, fy, col, key, &label);
             }
         }
-        if fields.len() > 9 {
+        let pager_x = x + 24 + 3 * action_col_step;
+        if self.operation.kind == "scheduled_completion_actions" && fields.len() > 9 {
+            self.completion_pager(c, pager_x, 218 + action_row_step, action_btn_w,
+                "fields", self.operation.field_page, fields.len().div_ceil(9));
+        } else if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
             let quality = self.operation.kind == "target_quality_encoding";
             if quality {
@@ -20260,7 +20290,9 @@ impl App {
                         .operation
                         .job_page
                         .min(lines.len().saturating_sub(1) / per_page);
-                    if lines.len() > per_page {
+                    if lines.len() > per_page && self.operation.kind == "scheduled_completion_actions" {
+                        self.completion_pager(c, pager_x, result_y, action_btn_w, "jobs", page, lines.len().div_ceil(per_page));
+                    } else if lines.len() > per_page {
                         self.btn(
                             c,
                             x + width - 178,
@@ -21490,6 +21522,10 @@ mod operation_tests {
         assert_eq!(app.operation.action, "status");
         app.action("op:action:convert").unwrap();
         app.draw(&mut canvas);
+        let control = |name: &str| app.hits.iter().find(|h| h.action == name).unwrap();
+        let power = control("op:action:cancel_power");
+        let next = control("op:fields:1");
+        assert!(power.w >= 136 && power.x + power.w <= next.x);
         for key in ["op:action:schedule","op:action:run_due","op:action:jobs",
             "op:action:cancel_recording","op:action:cancel_power","op:field:source",
             "op:field:output","op:field:profile","op:field:next_profile","op:field:next_folder",
@@ -21521,11 +21557,15 @@ mod operation_tests {
         assert_eq!(app.operation.display_choice("power"), "none");
         assert!(!app.operation.effective_bool("confirm_power"));
         app.operation.source = source.display().to_string();
+        // Selecting an existing destination folder names the single file
+        // just like the corresponding folder queue.
+        app.operation.output = data.path.display().to_string();
         app.operation.fields.insert("next_profile".into(), "edit".into());
         app.operation.fields.insert("next_folder".into(), copies.display().to_string());
         app.action("op:toggle:stop_outputs").unwrap();
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
+        snapshot(&mut canvas, "completion-options.png");
         for key in ["op:field:eject_drive", "op:field:workers"] {
             assert!(app.hits.iter().any(|h| h.action == key), "{key}");
         }
@@ -21538,6 +21578,32 @@ mod operation_tests {
         assert!(completion_lines(reply).join(" ").contains("Profile edit"));
         app.draw(&mut canvas);
         snapshot(&mut canvas, "completion-queue.png");
+        // The global control must work while the Operations panel is busy.
+        let timed = data.path.join("countdown.mov");
+        app.operation.output = timed.display().to_string();
+        app.operation.fields.remove("next_profile");
+        app.operation.fields.remove("next_folder");
+        app.operation.fields.insert("confirmation_seconds".into(), "86400".into());
+        app.action("op:choice:power:sleep").unwrap();
+        app.action("op:toggle:confirm_power").unwrap();
+        app.action("op:execute").unwrap();
+        let start = Instant::now();
+        while app.power_notice.is_none() {
+            thread::sleep(Duration::from_millis(20));
+            app.poll();
+            app.draw(&mut canvas);
+            assert!(app.operation.running && start.elapsed() < Duration::from_secs(20),
+                "{}", app.operation.result);
+        }
+        let before = fs::read(&timed).unwrap();
+        let cancel = app.hits.iter().find(|h| h.action.starts_with("cancel_power:"))
+            .expect("global cancel button").action.clone();
+        snapshot(&mut canvas, "completion-countdown.png");
+        app.action(&cancel).unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.power_notice.is_none());
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["completion_result"]["state"], "cancelled");
+        assert_eq!(fs::read(&timed).unwrap(), before);
         app.action("op:action:schedule").unwrap();
         app.operation.source = "https://station.example/live".into();
         app.action("op:choice:power:sleep").unwrap();
@@ -21546,8 +21612,31 @@ mod operation_tests {
         let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["action"], "schedule");
         assert!(payload.get("output").is_none());
+        app.action("op:choice:power:none").unwrap();
+        app.operation.source = source.display().to_string();
+        let start = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap().as_secs() + 3600;
+        for (name, value) in [("start", start), ("duration", 120), ("repeat_seconds", 604800),
+            ("timeout_ms", 3000)] {
+            *app.operation.field_mut(name).unwrap() = value.to_string();
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["folder", "title", "repeat_seconds", "timeout_ms"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")), "{key}");
+        }
+        execute(&mut app, &mut canvas);
+        let job = &app.operation.last_response.as_ref().expect(&app.operation.result)["job"];
+        assert_eq!(job["repeat_seconds"], 604800);
+        assert_eq!(job["timeout_ms"], 3000);
+        assert_eq!(job["completion"]["actions"]["power"], "none");
+        let id = job["id"].to_string();
         app.action("op:action:jobs").unwrap();
         assert_eq!(app.operation.payload().unwrap(), r#"{"action":"jobs"}"#);
+        app.action("op:action:cancel_recording").unwrap();
+        app.operation.id = id;
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["job"]["state"], "cancelled");
     }
 
     #[test]

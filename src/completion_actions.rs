@@ -342,6 +342,30 @@ pub(crate) fn operation(input: &Value, cancel: Option<&AtomicBool>) -> R<Value> 
                     if let Some(workers) = plan.get("workers") {
                         args.insert("workers".into(), workers.clone());
                     }
+                    // A folder picker is useful for a single input, too. Use
+                    // the same output naming and collision policy as a queue.
+                    if let (Some(source), Some(folder)) = (
+                        args.get("source")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from),
+                        args.get("output")
+                            .and_then(Value::as_str)
+                            .map(PathBuf::from),
+                    ) {
+                        if source.is_file() && folder.is_dir() {
+                            let name = args
+                                .get("profile")
+                                .and_then(Value::as_str)
+                                .unwrap_or("edit");
+                            let profile = conversion_profiles::load(name)?;
+                            let paths = conversion_profiles::batch_output_paths(
+                                &[source],
+                                &folder,
+                                &profile.container,
+                            );
+                            args.insert("output".into(), json!(paths[0]));
+                        }
+                    }
                     args.insert("action".into(), json!("apply"));
                     args.insert("completion".into(), Value::Object(plan));
                     return convert(&Value::Object(args), &mut |_, _| Ok(()), &stopped);
