@@ -255,7 +255,7 @@ impl<'a> Spectrum<'a> {
         // Repeated spectral-envelope bands keep noise-like energy broadband,
         // while spectral flatness suppresses tonal leakage from this path.
         let edge_bin = edge.ceil().min((half - 1) as f64) as usize;
-        let texture_low = if cross < edge { cross } else { edge * 0.5 };
+        let texture_low = if cross == edge { edge * 0.5 } else { cross };
         let source_start = (texture_low.ceil() as usize).max(1);
         let target_start = edge_bin.saturating_add(1);
         if edge_bin >= source_start && target_start < half {

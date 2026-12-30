@@ -406,7 +406,10 @@ fn verify(
             let expected_duration = b.frames() as f64 / f64::from(b.sample_rate);
             let actual_duration = a.frames() as f64 / f64::from(a.sample_rate);
             let frame_samples = match format {
-                AudioFormat::Mp3 | AudioFormat::Mp2 => 1152,
+                // The in-process MPEG writer flushes its analysis and
+                // synthesis filterbanks with one extra frame before the
+                // final whole-frame padding is applied.
+                AudioFormat::Mp3 | AudioFormat::Mp2 => 2 * 1152,
                 AudioFormat::Aac | AudioFormat::M4a | AudioFormat::Mp4 => 1024,
                 AudioFormat::Ac3 => 1536,
                 AudioFormat::Opus => 960,
@@ -422,7 +425,7 @@ fn verify(
             let duration_tolerance = f64::from(frame_samples) / f64::from(a.sample_rate);
             if (actual_duration - expected_duration).abs() > duration_tolerance {
                 return Err(format!(
-                    "Output track {i} changed duration beyond one codec frame"
+                    "Output track {i} changed duration beyond codec-frame padding"
                 ));
             }
             if a.samples.iter().any(|sample| !sample.is_finite()) {
