@@ -375,6 +375,7 @@ pub trait FrameSource {
 /// that last released picture on screen until a newer timestamp becomes due,
 /// so color backdrops and still layers never disappear under a global delay.
 pub struct DelayedFrameSource {
+    delay_policy: Option<std::sync::Arc<crate::private_data_redaction::Policy>>,
     inner: Box<dyn FrameSource>,
     buffer: RenderDelayBuffer<Frame>,
     // Declared before `last_released_lease` so the held frame frees its heap
@@ -388,6 +389,7 @@ impl DelayedFrameSource {
     /// Wrap a source so its pictures can be held back.
     pub fn new(inner: Box<dyn FrameSource>) -> Self {
         Self {
+            delay_policy: None,
             inner,
             buffer: RenderDelayBuffer::new(RenderDelaySpec::disabled()),
             last_released: None,
@@ -483,6 +485,14 @@ impl FrameSource for DelayedFrameSource {
             self.clear_last_released();
             return self.inner.read_frame_at(pts_ms);
         }
+        // A newly protected desktop window may have moved since capture.
+        // Never replay an older unprotected picture across a policy change.
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && self.delay_policy.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &policy)) {
+            self.buffer.clear();
+            self.clear_last_released();
+        }
+        self.delay_policy = Some(policy);
         self.enforce_last_released_budget();
         // Take the source's newest picture and hold it back until it is due.
         let incoming = self.inner.read_frame()?;
@@ -2687,7 +2697,7 @@ impl FrameSource for ImageFrameSource {
 }
 
 /// 5x7 crisp monochrome bitmap glyph rows (top to bottom, 5 LSB bits, bit 4 = left).
-pub(super) fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(crate) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],

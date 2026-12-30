@@ -5106,6 +5106,13 @@ impl PacketSink for CaptionBurnInPacketSink {
                         let mut burned = packet.clone();
                         guard.burn_into_capture_packet(&mut burned, self.width, self.height)?;
                         drop(guard);
+                        let policy = crate::private_data_redaction::live()?;
+                        if policy.enabled {
+                            let mut frame = CaptureFrame::from_bgra(self.width, self.height,
+                                burned.pts_ms, std::mem::take(&mut burned.bytes))?;
+                            policy.source_text(&mut frame)?;
+                            burned.bytes = frame.bgra;
+                        }
                         return self.inner.write_packet(&burned);
                     }
                     guard.record_unburned_packet(packet.pts_ms);
@@ -5474,6 +5481,8 @@ pub fn burn_active_live_preview_frame(frame: &mut CaptureFrame, pts_ms: u64) -> 
     let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
     let _ =
         guard.burn_into_bgra_counted(frame.width, frame.height, &mut frame.bgra, pts_ms, false)?;
+    drop(guard);
+    crate::private_data_redaction::live()?.source_text(frame)?;
     Ok(())
 }
 

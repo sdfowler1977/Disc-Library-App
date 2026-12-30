@@ -10383,6 +10383,32 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == crate::private_data_redaction::NAME {
+            let mut lines = Vec::new();
+            if let Some(windows) = resp["windows"].as_array() {
+                lines.push(format!("{} visible windows   ·   Enter IDs in Live setup", windows.len()));
+                for window in windows {
+                    lines.push(format!("{}   ·   Display {}   ·   {} × {} at {}, {}   {}",
+                        window["id"], window["monitor"], window["width"], window["height"],
+                        window["x"], window["y"], if window["protected"] == true { "Protected" } else { "" }));
+                }
+            } else if let Some(output) = resp["output"].as_str() {
+                lines.push(format!("{} of {} frames masked   ·   {} × {}   ·   {} audio tracks",
+                    resp["frames_redacted"], resp["frames"], resp["width"], resp["height"], resp["audio_tracks"]));
+                lines.push(format!("Email {}   ·   Phone {}   ·   Card {}   ·   Region {}",
+                    resp["emails"], resp["phones"], resp["cards"], resp["regions"]));
+                lines.push(output.to_owned());
+            } else {
+                lines.push(format!("Live {}   ·   {}   ·   {} protected windows or sources   ·   {} regions",
+                    if resp["enabled"] == true { "on" } else { "off" },
+                    resp["style"].as_str().unwrap_or(""), resp["protected_windows"], resp["regions"]));
+                let state = |key: &str| if resp[key] == true { "on" } else { "off" };
+                lines.push(format!("Email {}   ·   Phone {}   ·   Card {}   ·   {} workers",
+                    state("emails"), state("phones"), state("cards"), resp["workers"]));
+            }
+            lines.push("Check the preview for missed text. Use solid masks for sensitive content.".into());
+            return Some((lines, "Redaction"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11228,6 +11254,7 @@ fn operation_result_lines(
                 | "disc_mastering"
                 | "dlna"
                 | "motion_tracking_masks"
+                | "live_private_data_redaction"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
                 | "halftone_print"
@@ -11800,11 +11827,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    redaction_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.redaction_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11935,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            redaction_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -11912,6 +11944,10 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == crate::private_data_redaction::NAME {
+            fields.retain(|s| crate::private_data_redaction::visible(self.action, s.split(':').next().unwrap()));
+            return fields;
+        }
         if self.kind == "watch_state" {
             fields.retain(|field| match self.action {
                 "continue" | "history" | "library" => false,
@@ -13201,6 +13237,7 @@ impl OperationPanel {
                 | "premiere_ingest"
                 | "broadcast_capture"
                 | "motion_tracking_masks"
+                | "live_private_data_redaction"
                 | "cineon_sequence_export"
                 | "adaptive_stream_export"
                 | "watch_folder_auto_convert"
@@ -13343,6 +13380,14 @@ impl OperationPanel {
                 }
             }
             let raw = match (self.kind, key, self.field(key)) {
+                ("live_private_data_redaction", "protected_windows", raw) => {
+                    values.insert(key.into(), raw.into());
+                    continue;
+                }
+                ("live_private_data_redaction", _, "") if kind == "bool" => {
+                    values.insert(key.to_owned(), self.effective_bool(key).into());
+                    continue;
+                }
                 ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
                 // In-place editing and dry runs must follow the visible switches,
                 // even if settings changed after the panel was opened.
@@ -13763,6 +13808,12 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == crate::private_data_redaction::NAME {
+                if key == "regions" && crate::private_data_redaction::visible(self.action, key) {
+                    values.insert(key.clone(), OperationValue::Array(rows.clone()));
+                }
+                continue;
+            }
             if self.kind == "ad_breaks" {
                 if self.action == "auto" || (key == "cuts" && self.action != "export") { continue; }
                 if self.review_source.as_ref().is_some_and(|s| s != &self.source) {
@@ -14643,6 +14694,12 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-redaction" {
+            if let Some(stop) = &self.operation.redaction_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15129,6 +15186,8 @@ impl App {
                 // recording, cut each one out and write what is known of
                 // it into the file that was produced.
                 "rip"
+            } else if value == crate::private_data_redaction::NAME {
+                "configure"
             } else if value == "motion_tracking_masks" {
                 "track"
             } else if value == "scene_cut" {
@@ -16164,6 +16223,20 @@ impl App {
             if value == "pcx_sequence" { self.operation.fields.insert("action".into(), "export".into()); }
             self.operation.rows.clear();
             self.operation.review_source = None;
+            if value == crate::private_data_redaction::NAME {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                for (key, v) in defaults.as_object().into_iter().flatten() {
+                    if let Some(flag) = v.as_bool() {
+                        self.operation.bool_defaults.insert(key.clone(), flag);
+                    }
+                }
+                self.operation.rows.insert("regions".into(), defaults["regions"].as_array().cloned().unwrap_or_default());
+                let ids = crate::private_data_redaction::selected_ids(&defaults["protected_windows"])?;
+                self.operation.fields.insert("protected_windows".into(), ids.join(", "));
+                self.operation.remap_defaults = defaults;
+            }
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
@@ -16358,7 +16431,7 @@ impl App {
                 }
                 self.operation.last_response = None;
                 self.operation.result.clear();
-            } else if self.operation.kind == "per_app_audio" && self.operation.action != value {
+            } else if matches!(self.operation.kind, "per_app_audio" | "live_private_data_redaction") && self.operation.action != value {
                 self.operation.fields.remove("overwrite");
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -16728,7 +16801,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "live_private_data_redaction") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16810,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == crate::private_data_redaction::NAME && matches!(self.operation.action, "apply" | "preview") {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.redaction_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::operation_cancellable(&name, &payload, &stop));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17064,19 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == crate::private_data_redaction::NAME {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose video".into(),
+                "output" if self.operation.action == "preview" => "New PNG path".into(),
+                "output" => "New MP4 or MOV path".into(),
+                "protected_windows" => "Window or source IDs, comma separated".into(),
+                "frame" => "First frame (0)".into(),
+                "workers" if default == 0 => "All cores (0)".into(),
+                "bitrate_kbps" if default == 0 => "Lossless (0)".into(),
+                _ => default.as_str().map(str::to_owned).unwrap_or_else(|| format!("Default   {default}")),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17440,11 +17531,18 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.redaction_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
+                        if self.operation.kind == crate::private_data_redaction::NAME && v["action"] == "configure" {
+                            if let Ok(settings) = crate::engine_cli::runtime_settings() {
+                                self.studio_settings = settings;
+                            }
+                            self.pro_scene_frame_cache.clear();
+                        }
                         if self.operation.kind == "ad_breaks" && v["action"] == "analyze" {
                             self.operation.review_source = v["source"].as_str().map(str::to_owned);
                             if let Some(cuts) = v["proposed_cuts"].as_array() {
@@ -18343,6 +18441,11 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("live_private_data_redaction", "status") => "Status",
+                ("live_private_data_redaction", "windows") => "Windows",
+                ("live_private_data_redaction", "configure") => "Live setup",
+                ("live_private_data_redaction", "preview") => "Preview",
+                ("live_private_data_redaction", "apply") => "Export",
                 ("motion_tracking_masks", "track") => "Track",
                 ("motion_tracking_masks", "save_masks") => "Save masks",
                 ("motion_tracking_masks", "load_masks") => "Load masks",
@@ -18668,7 +18771,14 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == crate::private_data_redaction::NAME {
+                    let label = match key {
+                        "enabled" => "Live protection", "emails" => "Email addresses",
+                        "phones" => "Phone numbers", "cards" => "Payment cards",
+                        "overwrite" => "Replace existing output", _ => key,
+                    };
+                    format!("{label}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -19080,7 +19190,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "live_private_data_redaction")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19201,16 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == crate::private_data_redaction::NAME {
+                    match key {
+                        "source" => "Source video", "output" => "Output path",
+                        "frame" => "Frame index", "protected_windows" => "Protected windows and sources",
+                        "color" => "Solid color (#RRGGBB)", "strength" => "Block size or blur radius (px)",
+                        "padding" => "Mask padding (px)", "contrast" => "Minimum contrast (1–255)",
+                        "min_height" => "Minimum text height (px)", "tolerance" => "Glyph tolerance (0–1)",
+                        "workers" => "CPU workers", "bitrate_kbps" => "Video bitrate (kb/s)", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19464,7 +19583,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.redaction_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-redaction", "Cancel redaction", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);

@@ -16,6 +16,22 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        crate::private_data_redaction::NAME => {
+            props["protected_windows"] = json!({"anyOf":[
+                {"type":"string","description":"Comma-separated window or studio source IDs"},
+                {"type":"array","items":{"anyOf":[{"type":"integer","minimum":1},{"type":"string","minLength":1}]}}
+            ]});
+            props["regions"] = json!({"type":"array","items":{
+                "type":"object","additionalProperties":false,"required":["x","y","width","height"],
+                "properties":{"x":uint,"y":uint,"width":{"type":"integer","minimum":1},
+                    "height":{"type":"integer","minimum":1},"start_ms":uint,"end_ms":uint}
+            }});
+            props["tolerance"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["contrast"] = json!({"type":"integer","minimum":1,"maximum":255});
+            props["strength"]["minimum"] = json!(2);
+            props["min_height"]["minimum"] = json!(1);
+            props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});

@@ -41,6 +41,7 @@ mod color_scopes;
 mod halftone_print;
 mod watercolor_effect;
 mod motion_tracking_masks;
+mod private_data_redaction;
 mod loudness_normalizer;
 mod audio_reverb;
 mod surround_upmix;

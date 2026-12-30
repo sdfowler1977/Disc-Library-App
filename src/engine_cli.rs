@@ -7328,6 +7328,8 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --iso-archive verify    '{"source":"disc.img","manifest":"archive/disc.manifest.json"}'
 --iso-archive browse    '{"source":"disc.iso"}'
 --iso-archive extract   '{"source":"disc.iso","destination":"files","paths":["/NOTES.TXT"]}'
+--live-private-data-redaction configure '{"enabled":true,"protected_windows":[1234],"style":"solid"}'
+--live-private-data-redaction apply '{"source":"capture.mp4","output":"private.mp4","workers":0}'
 --broadcast-capture radio_discover '{"directory_url":"https://example.org/stations.json","genre":"jazz"}'
 --broadcast-capture radio_record '{"stream_url":"https://example.org/stream","output_dir":"captures","duration_seconds":30,"auto_split":true,"write_tags":true}'
 --broadcast-capture radio_record_parallel '{"station_ids":["rad-1","rad-2"],"output_dir":"captures","duration_seconds":30}'
@@ -7525,6 +7527,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "game_capture"
             | "broadcast_capture"
             | "motion_tracking_masks"
+            | "live_private_data_redaction"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
             | "pcx_sequence"
@@ -7880,7 +7883,7 @@ pub fn save_studio_settings(registry: &crate::settings_registry::SettingsRegistr
     save_studio_settings_unlocked(registry, &dir)
 }
 
-fn save_studio_settings_unlocked(
+pub(crate) fn save_studio_settings_unlocked(
     registry: &crate::settings_registry::SettingsRegistry,
     dir: &Path,
 ) -> R<()> {
@@ -8062,6 +8065,9 @@ fn operation_defaults_inner(
     }
     if name == "motion_tracking_masks" {
         crate::motion_tracking_masks::validate_defaults(&values)?;
+    }
+    if name == crate::private_data_redaction::NAME {
+        crate::private_data_redaction::validate_defaults(&values)?;
     }
     if name == "spectral_audio_editor" {
         crate::spectral_audio_editor::validate_defaults(&values)?;
@@ -8501,6 +8507,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        crate::private_data_redaction::NAME => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::private_data_redaction::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8814,6 +8825,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     }
     crate::operation_contract::check(name, request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
+    if name == crate::private_data_redaction::NAME && !defaults {
+        crate::private_data_redaction::validate_fields(&explicit)?;
+    }
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
@@ -9068,6 +9082,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "live_private_data_redaction"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -10541,6 +10556,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::rolling_shutter::operation(&x)
         }
+        crate::private_data_redaction::NAME => {
+            sync_memory_budget_settings()?;
+            crate::private_data_redaction::operation(&x, None)
+        }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
@@ -11371,7 +11390,7 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     Ok(output.response)
 }
 
-fn lock_studio_settings() -> R<File> {
+pub(crate) fn lock_studio_settings() -> R<File> {
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let lock_path = dir.join("studio.lock");

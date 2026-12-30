@@ -230,6 +230,7 @@ struct Mp4StreamingSource {
     width: u32,
     height: u32,
     frame_count: usize,
+    presentation_ms: Vec<u64>,
     has_audio: bool,
     yolo: bool,
     tracks: crate::media_pipeline::mp4::BudgetedMp4Tracks,
@@ -239,6 +240,7 @@ struct Mp4StreamingSource {
 }
 
 struct BudgetedClipSource {
+    fps: (u32, u32),
     width: u32,
     height: u32,
     frames_i420: Vec<Vec<u8>>,
@@ -553,10 +555,15 @@ impl Mp4StreamingSource {
         order
             .try_reserve_exact(frame_count)
             .map_err(|e| format!("could not allocate presentation index table: {e}"))?;
-        for (_, idx) in timed {
+        let origin = timed.first().map_or(0, |entry| entry.0);
+        let mut presentation_ms = Vec::new();
+        presentation_ms.try_reserve_exact(frame_count).map_err(|e| e.to_string())?;
+        for (tick, idx) in timed {
+            presentation_ms.push(((tick - origin) * 1000 / i128::from(video.timescale.max(1))) as u64);
             order.push(idx);
         }
-        let order_bytes = (order.capacity() * std::mem::size_of::<usize>()) as u64;
+        let order_bytes = (order.capacity() * std::mem::size_of::<usize>()
+            + presentation_ms.capacity() * std::mem::size_of::<u64>()) as u64;
         let order_lease = BudgetLease::reserve("streaming_media:video_order", order_bytes, yolo)?;
 
         // Bounded per-frame decode working set (independent of total clip length).
@@ -694,6 +701,7 @@ impl Mp4StreamingSource {
             width: even_w as u32,
             height: even_h as u32,
             frame_count,
+            presentation_ms,
             has_audio,
             yolo,
             tracks,
@@ -1279,6 +1287,7 @@ impl BudgetedClipSource {
             yolo,
         )?;
         Ok(Self {
+            fps: clip.fps,
             width: even_w as u32,
             height: even_h as u32,
             frames_i420,
@@ -1353,6 +1362,36 @@ impl StreamingMediaSource {
     }
 
     fn frame_i420(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+        let policy = crate::private_data_redaction::live()?;
+        if policy.enabled && policy.targets() {
+            // Detect before output resampling can erase small glyphs. Use the
+            // picture clock, including variable-rate timing and loop restarts.
+            let (w, h, pts_ms) = match &self.inner {
+                MediaSourceImpl::Mp4Streaming(m) =>
+                    (m.width, m.height, m.presentation_ms[sequence as usize % m.frame_count]),
+                MediaSourceImpl::BudgetedClip(c) => {
+                    let i = sequence % c.frames_i420.len() as u64;
+                    (c.width, c.height, i * 1000 * u64::from(c.fps.1) / u64::from(c.fps.0.max(1)))
+                }
+            };
+            let _lease = BudgetLease::reserve("streaming media redaction",
+                u64::from(w) * u64::from(h) * 7, shared_config().mode.is_yolo())?;
+            let src = match &self.inner {
+                MediaSourceImpl::Mp4Streaming(m) => m.frame_i420(sequence, w, h)?,
+                MediaSourceImpl::BudgetedClip(c) => c.frame_i420(sequence, w, h),
+            };
+            let mut frame = StudioBgraFrame::from_bgra(w, h, pts_ms, i420_to_bgra(src.as_slice(), w, h))?;
+            let masked = if policy.frame(&mut frame)? {
+                bgra_to_i420(&frame.bgra, w, h)
+            } else {
+                if (width, height) == (w, h) { return Ok(src); }
+                src.as_slice().to_vec()
+            };
+            let pixels = if (width, height) == (w, h) { masked } else {
+                rescale_i420_bytes(&masked, w as usize, h as usize, width as usize, height as usize)
+            };
+            return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
+        }
         match &self.inner {
             MediaSourceImpl::Mp4Streaming(mp4) => mp4.frame_i420(sequence, width, height),
             MediaSourceImpl::BudgetedClip(clip) => Ok(clip.frame_i420(sequence, width, height)),

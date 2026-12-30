@@ -900,6 +900,7 @@ pub struct LiveCaptureControl {
     pub track_balance: std::collections::BTreeMap<u64, SourceBalanceSyncConfig>,
     pub track_levels: std::collections::BTreeMap<u64, (f32, f32)>,
     pub latest_program_frame: Option<Arc<Frame>>,
+    program_policy: Option<Arc<crate::private_data_redaction::Policy>>,
     pub latest_program_audio: std::collections::VecDeque<LiveProgramAudioFrame>,
     pub latest_monitor_audio: std::collections::VecDeque<LiveProgramAudioFrame>,
     pub latest_metrics: Option<LiveCaptureMetrics>,
@@ -1391,8 +1392,22 @@ impl DisplaySource {
     }
 }
 
+impl LiveCaptureControl {
+    /// A cached program from before protection changed cannot be sent to a
+    /// new subscriber. The producer replaces it on the next studio step.
+    pub(crate) fn protected_program(&self) -> Option<Frame> {
+        let policy = crate::private_data_redaction::live().ok()?;
+        if policy.enabled && !self.program_policy.as_ref().is_some_and(|old| Arc::ptr_eq(old, &policy)) {
+            return None;
+        }
+        self.latest_program_frame.as_deref().cloned()
+    }
+}
+
 impl FrameSource for DisplaySource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
+        let policy = crate::private_data_redaction::live()?;
+        let positions = policy.observe();
         #[cfg(target_os = "linux")]
         let (w, h, mut bgra) = {
             if self.session.is_none() {
@@ -1493,7 +1508,9 @@ impl FrameSource for DisplaySource {
             px[3] = 255;
         }
         let pts = self.pts_ms.load(Ordering::Relaxed);
-        Ok(Some(Frame::from_bgra(w as u32, h as u32, pts, bgra)?))
+        let mut frame = Frame::from_bgra(w as u32, h as u32, pts, bgra)?;
+        policy.desktop(&mut frame, self.rect, self.window, &positions, &policy.observe())?;
+        Ok(Some(frame))
     }
 }
 
@@ -3083,6 +3100,7 @@ fn run(
                     ctrl.camera.publish(picture, fps, revision);
                 }
                 ctrl.latest_program_frame = Some(program.clone());
+                ctrl.program_policy = Some(frame.policy);
                 let mut live_audio_tracks: Vec<Vec<i16>> = Vec::new();
                 if let (Some(app), Some(signals), Some(stream)) = (&applications, &app_frame, &app_stream_override) {
                     // The separate live delivery backend consumes these buses.

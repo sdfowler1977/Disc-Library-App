@@ -3777,6 +3777,37 @@
         "yolo:bool"
       ]
     },
+    "live_private_data_redaction": {
+      "label": "Private data redaction",
+      "actions": [
+        "status",
+        "windows",
+        "configure",
+        "preview",
+        "apply"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "frame:uint",
+        "enabled:bool",
+        "emails:bool",
+        "phones:bool",
+        "cards:bool",
+        "protected_windows:text",
+        "regions:list:x.uint|y.uint|width.uint|height.uint|start_ms.uint|end_ms.uint",
+        "style:choice:solid|pixelate|blur",
+        "color:text",
+        "strength:uint",
+        "padding:uint",
+        "contrast:uint",
+        "min_height:uint",
+        "tolerance:float",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "overwrite:bool"
+      ]
+    },
     "motion_tracking_masks": {
       "label": "Motion tracking masks",
       "actions": [

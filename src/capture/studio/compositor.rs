@@ -23,14 +23,17 @@ pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
     // The canvas is opaque black: it is the finished picture, and a gap
     // between layers is a black gap, never a transparent hole.
     let mut canvas = Frame::solid([0, 0, 0, 255], scene.width, scene.height, pts_ms);
+    let policy = crate::private_data_redaction::live()?;
     for layer in &scene.layers {
-        render_layer(&mut canvas, layer, resolve)?;
+        render_layer(&mut canvas, layer, resolve, &policy)?;
     }
+    policy.frame(&mut canvas)?;
     Ok(canvas)
 }
 
 /// Draw one layer onto the canvas. Returns whether the layer contributed.
-fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool> {
+fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver,
+    policy: &crate::private_data_redaction::Policy) -> R<bool> {
     if !layer.visible {
         return Ok(false);
     }
@@ -45,6 +48,12 @@ fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool>
     }
     if let Some(color) = &layer.color {
         apply_color_correction(&mut frame, color);
+    }
+    policy.layer(&mut frame, &layer.source.id)?;
+    // Inspect original text before downsampling or clipping can split it.
+    if frame.width != layer.transform.width || frame.height != layer.transform.height
+        || layer.transform.x != 0 || layer.transform.y != 0 {
+        policy.source_text(&mut frame)?;
     }
     frame = fit_frame(&frame, (layer.transform.width, layer.transform.height), layer.fit)?;
     blend_over(canvas, &frame, layer.transform.x, layer.transform.y);
