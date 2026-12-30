@@ -44,8 +44,11 @@ const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
     "comment:text",
 ];
 const MENU_FIELDS: [&str; 5] = [
-    "state:choice:selected|activated|plain", "button:uint", "millis:uint",
-    "menu_title:uint", "menu_number:uint",
+    "state:choice:selected|activated|plain",
+    "button:uint",
+    "millis:uint",
+    "menu_title:uint",
+    "menu_number:uint",
 ];
 struct OperationFrame {
     width: usize,
@@ -79,24 +82,42 @@ struct MenuFrame<L = crate::color_scopes::BudgetLease> {
 type PaintFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type KaleidoscopeFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 type TiltShiftFrame = MenuFrame<crate::memory_budget::DispatchLease>;
+type MotionBlurFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
-    let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
+    let count = frame
+        .width
+        .checked_mul(frame.height)
+        .ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
     let lease = crate::color_scopes::reserve_budget(bytes as u64)?;
     let _conversion = crate::color_scopes::reserve_budget((count as u64).saturating_mul(11))?;
     let (red, green, blue) = frame.display_rgb();
-    if red.len() != count || green.len() != count || blue.len() != count
-        || frame.alpha.as_ref().is_some_and(|plane| plane.len() != count)
+    if red.len() != count
+        || green.len() != count
+        || blue.len() != count
+        || frame
+            .alpha
+            .as_ref()
+            .is_some_and(|plane| plane.len() != count)
     {
         return Err("Preview plane geometry mismatch".into());
     }
     let mut rgba = Vec::new();
-    rgba.try_reserve_exact(bytes).map_err(|_| "Insufficient memory for preview")?;
+    rgba.try_reserve_exact(bytes)
+        .map_err(|_| "Insufficient memory for preview")?;
     for i in 0..count {
-        let alpha = frame.alpha.as_ref().map_or(255, |plane| ((u32::from(plane[i]) + 128) / 257) as u8);
+        let alpha = frame
+            .alpha
+            .as_ref()
+            .map_or(255, |plane| ((u32::from(plane[i]) + 128) / 257) as u8);
         rgba.extend_from_slice(&[red[i], green[i], blue[i], alpha]);
     }
-    Ok(MenuFrame { width: frame.width, height: frame.height, rgba, _preview_lease: Some(lease) })
+    Ok(MenuFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+        _preview_lease: Some(lease),
+    })
 }
 fn paint_frame_for_canvas(
     width: usize,
@@ -104,7 +125,9 @@ fn paint_frame_for_canvas(
     rgba: Vec<u8>,
     lease: crate::memory_budget::DispatchLease,
 ) -> Result<PaintFrame, String> {
-    let count = width.checked_mul(height).ok_or("Preview geometry overflow")?;
+    let count = width
+        .checked_mul(height)
+        .ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
     if rgba.len() != bytes {
         return Err("Preview plane geometry mismatch".into());
@@ -152,8 +175,31 @@ fn tilt_shift_frame_for_canvas(
         _preview_lease: Some(preview._lease),
     })
 }
+fn motion_blur_frame_for_canvas(
+    preview: crate::motion_blur::Preview,
+) -> Result<MotionBlurFrame, String> {
+    let count = preview
+        .width
+        .checked_mul(preview.height)
+        .ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    if preview.rgba.len() != bytes {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    Ok(MenuFrame {
+        width: preview.width,
+        height: preview.height,
+        rgba: preview.rgba,
+        _preview_lease: Some(preview._lease),
+    })
+}
 fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
-    draw_color_pixels(c, (frame.width, frame.height, &frame.rgba), (x, y, w, h), [84, 126]);
+    draw_color_pixels(
+        c,
+        (frame.width, frame.height, &frame.rgba),
+        (x, y, w, h),
+        [84, 126],
+    );
 }
 fn draw_color_pixels(
     c: &mut Canvas,
@@ -161,9 +207,10 @@ fn draw_color_pixels(
     (x, y, w, h): (i32, i32, i32, i32),
     backdrop: [u32; 2],
 ) {
-    if width == 0 || height == 0 || w <= 0 || h <= 0 { return; }
-    let scale = (c.px(w) as f64 / width as f64)
-        .min(c.px(h) as f64 / height as f64);
+    if width == 0 || height == 0 || w <= 0 || h <= 0 {
+        return;
+    }
+    let scale = (c.px(w) as f64 / width as f64).min(c.px(h) as f64 / height as f64);
     let dw = (width as f64 * scale).max(1.0) as usize;
     let dh = (height as f64 * scale).max(1.0) as usize;
     let stride = c.w as usize;
@@ -174,12 +221,22 @@ fn draw_color_pixels(
         let sy = row * height / dh;
         for col in 0..dw {
             let src = (sy * width + col * width / dw) * 4;
-            if left + col >= stride { break; }
-            let Some(rgba) = rgba.get(src..src + 4) else { continue; };
-            if let Some(pixel) = pixels.get_mut((top + row).saturating_mul(stride).saturating_add(left + col)) {
+            if left + col >= stride {
+                break;
+            }
+            let Some(rgba) = rgba.get(src..src + 4) else {
+                continue;
+            };
+            if let Some(pixel) = pixels.get_mut(
+                (top + row)
+                    .saturating_mul(stride)
+                    .saturating_add(left + col),
+            ) {
                 let background = backdrop[(row / 12 + col / 12) % 2];
                 let alpha = u32::from(rgba[3]);
-                let blend = |sample: u8| ((u32::from(sample) * alpha + background * (255 - alpha) + 127) / 255) as u8;
+                let blend = |sample: u8| {
+                    ((u32::from(sample) * alpha + background * (255 - alpha) + 127) / 255) as u8
+                };
                 *pixel = u32::from_be_bytes([0, blend(rgba[0]), blend(rgba[1]), blend(rgba[2])]);
             }
         }
@@ -220,18 +277,37 @@ fn wrap_display_line(text: &str, max_chars: usize) -> Vec<String> {
     for word in trimmed.split_whitespace() {
         let word_len = word.chars().count();
         let cur_len = current.chars().count();
-        if cur_len > 0 && cur_len + 1 + word_len > max_chars {
-            lines.push(std::mem::take(&mut current));
-        }
-        if word_len > max_chars {
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-            }
+        let split_inline = word_len > max_chars
+            || (lines.is_empty()
+                && current.ends_with(':')
+                && cur_len + 16 <= max_chars
+                && cur_len + 1 + word_len > max_chars
+                && (word.contains('/') || word.contains('\\') || word.contains("://")));
+        if split_inline {
             let chars: Vec<char> = word.chars().collect();
-            for chunk in chars.chunks(max_chars) {
-                lines.push(chunk.iter().collect());
+            let mut offset = 0;
+            if !current.is_empty() {
+                if cur_len + 1 < max_chars {
+                    let take = max_chars - cur_len - 1;
+                    current.push(' ');
+                    current.extend(&chars[..take]);
+                    lines.push(std::mem::take(&mut current));
+                    offset = take;
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                }
+            }
+            for chunk in chars[offset..].chunks(max_chars) {
+                if chunk.len() == max_chars {
+                    lines.push(chunk.iter().collect());
+                } else {
+                    current = chunk.iter().collect();
+                }
             }
         } else {
+            if cur_len > 0 && cur_len + 1 + word_len > max_chars {
+                lines.push(std::mem::take(&mut current));
+            }
             if !current.is_empty() {
                 current.push(' ');
             }
@@ -291,7 +367,10 @@ fn format_replay_save_lines(response: &OperationValue) -> Vec<String> {
         window_parts.push(format!("retention grown: {}", if g { "yes" } else { "no" }));
     }
     if !window_parts.is_empty() {
-        push_wrapped(&mut lines, format!("Window: {}", window_parts.join("  ·  ")));
+        push_wrapped(
+            &mut lines,
+            format!("Window: {}", window_parts.join("  ·  ")),
+        );
     }
     let mut media_parts = Vec::new();
     if let (Some(w), Some(h)) = (
@@ -311,7 +390,10 @@ fn format_replay_save_lines(response: &OperationValue) -> Vec<String> {
     if !media_parts.is_empty() {
         push_wrapped(&mut lines, media_parts.join("  ·  "));
     }
-    if let Some(enc) = response["audio_encoding"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(enc) = response["audio_encoding"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
         let mut audio_parts = vec![enc.to_ascii_uppercase()];
         if let Some(rate) = response["audio_sample_rate"].as_u64() {
             audio_parts.push(format!("{rate} Hz"));
@@ -344,7 +426,10 @@ fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
         .unwrap_or(&[]);
     let recovered = response["recovered"].as_u64().unwrap_or(0);
     if files.is_empty() {
-        push_wrapped(&mut lines, "Recovery: no hybrid recordings found at target path");
+        push_wrapped(
+            &mut lines,
+            "Recovery: no hybrid recordings found at target path",
+        );
     } else {
         push_wrapped(
             &mut lines,
@@ -412,7 +497,9 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
             let mode = response["resource_mode"].as_str().unwrap_or("standard");
             let sched_active = response["scheduler"]["active"].as_bool().unwrap_or(false);
             let sched_label = if sched_active {
-                let ms = response["scheduler"]["poll_interval_ms"].as_u64().unwrap_or(0);
+                let ms = response["scheduler"]["poll_interval_ms"]
+                    .as_u64()
+                    .unwrap_or(0);
                 format!("active ({}s)", (ms / 1000).max(1))
             } else {
                 "manual/standby".to_owned()
@@ -449,7 +536,11 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
             let genre = st["genre"].as_str().unwrap_or("");
             let url = st["url"].as_str().unwrap_or("");
             let total = response["stations_count"].as_u64().unwrap_or(0);
-            let genre_tag = if genre.is_empty() { String::new() } else { format!(" ({genre})") };
+            let genre_tag = if genre.is_empty() {
+                String::new()
+            } else {
+                format!(" ({genre})")
+            };
             push_wrapped(
                 &mut lines,
                 format!("Saved station: {name} [{id}]{genre_tag}  ·  Total stations: {total}"),
@@ -518,6 +609,20 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
                 format!("Added wishlist rule: {query} [{id}]  ·  Total rules: {total}"),
             );
         }
+        "wishlist_remove" | "schedule_remove" if response["removed"].is_boolean() => {
+            let item = if action == "wishlist_remove" {
+                "wishlist rule"
+            } else {
+                "radio schedule"
+            };
+            let id = &response["id"];
+            let message = if response["removed"] == true {
+                format!("Removed legacy {item} [{id}]")
+            } else {
+                format!("Legacy {item} [{id}] was not found")
+            };
+            push_wrapped(&mut lines, message);
+        }
         "wishlist_remove" => {
             let id = response["removed_id"].as_str().unwrap_or("");
             let total = response["count"].as_u64().unwrap_or(0);
@@ -535,8 +640,15 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
                     let rec = sc["recurrence"].as_str().unwrap_or("once");
                     let next = sc["next_run_utc"].as_str().unwrap_or("");
                     let dur = sc["duration_seconds"].as_u64().unwrap_or(0);
-                    let on = if sc["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" };
-                    push_wrapped(&mut lines, format!("{name} ({rec}, {dur}s, {on}) — next {next}"));
+                    let on = if sc["enabled"].as_bool().unwrap_or(false) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!("{name} ({rec}, {dur}s, {on}) — next {next}"),
+                    );
                 }
             }
         }
@@ -586,7 +698,10 @@ fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         other => {
-            push_wrapped(&mut lines, format!("Radio recorder action completed: {other}"));
+            push_wrapped(
+                &mut lines,
+                format!("Radio recorder action completed: {other}"),
+            );
         }
     }
     lines
@@ -605,7 +720,9 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
             let fmt = response["output_format"].as_str().unwrap_or("source");
             let sched_active = response["scheduler"]["active"].as_bool().unwrap_or(false);
             let sched_label = if sched_active {
-                let ms = response["scheduler"]["poll_interval_ms"].as_u64().unwrap_or(0);
+                let ms = response["scheduler"]["poll_interval_ms"]
+                    .as_u64()
+                    .unwrap_or(0);
                 format!("active ({}s)", (ms / 1000).max(1))
             } else {
                 "manual/standby".to_owned()
@@ -628,7 +745,10 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
                     let title = s["title"].as_str().unwrap_or("");
                     let eps = s["episodes_count"].as_u64().unwrap_or(0);
                     let dl = s["downloaded_count"].as_u64().unwrap_or(0);
-                    push_wrapped(&mut lines, format!("{title} [{id}] — {eps} episodes ({dl} saved)"));
+                    push_wrapped(
+                        &mut lines,
+                        format!("{title} [{id}] — {eps} episodes ({dl} saved)"),
+                    );
                 }
             }
         }
@@ -636,14 +756,19 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
             let id = response["subscription_id"].as_str().unwrap_or("");
             let title = response["title"].as_str().unwrap_or("");
             let eps = response["episodes_count"].as_u64().unwrap_or(0);
-            push_wrapped(&mut lines, format!("Subscribed: {title} [{id}]  ·  Episodes: {eps}"));
+            push_wrapped(
+                &mut lines,
+                format!("Subscribed: {title} [{id}]  ·  Episodes: {eps}"),
+            );
         }
         "unsubscribe" => {
             let id = response["removed_id"].as_str().unwrap_or("");
             let left = response["subscriptions_count"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
-                format!("Unsubscribed [{id}] (downloaded files preserved)  ·  Remaining feeds: {left}"),
+                format!(
+                    "Unsubscribed [{id}] (downloaded files preserved)  ·  Remaining feeds: {left}"
+                ),
             );
         }
         "refresh" => {
@@ -658,7 +783,10 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
             let title = response["title"].as_str().unwrap_or("Podcast");
             let count = response["count"].as_u64().unwrap_or(0);
             let total = response["total"].as_u64().unwrap_or(count);
-            push_wrapped(&mut lines, format!("{title}  ·  Showing {count} of {total} episodes"));
+            push_wrapped(
+                &mut lines,
+                format!("{title}  ·  Showing {count} of {total} episodes"),
+            );
             if let Some(arr) = response["episodes"].as_array() {
                 for (i, ep) in arr.iter().take(10).enumerate() {
                     let etitle = ep["title"].as_str().unwrap_or("Episode");
@@ -678,13 +806,20 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
             let fmt = response["format"].as_str().unwrap_or("");
             push_wrapped(
                 &mut lines,
-                format!("Downloaded: {title} ({fmt}, {}) -> {path}", format_byte_count(bytes)),
+                format!(
+                    "Downloaded: {title} ({fmt}, {}) -> {path}",
+                    format_byte_count(bytes)
+                ),
             );
         }
         "schedule_set" => {
             let title = response["title"].as_str().unwrap_or("Podcast");
             let poll = response["poll_interval_minutes"].as_u64().unwrap_or(60);
-            let auto_dl = if response["auto_download"].as_bool().unwrap_or(false) { "on" } else { "off" };
+            let auto_dl = if response["auto_download"].as_bool().unwrap_or(false) {
+                "on"
+            } else {
+                "off"
+            };
             let next = response["next_refresh_utc"].as_str().unwrap_or("");
             push_wrapped(
                 &mut lines,
@@ -703,7 +838,10 @@ fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
             );
         }
         other => {
-            push_wrapped(&mut lines, format!("Podcast manager action completed: {other}"));
+            push_wrapped(
+                &mut lines,
+                format!("Podcast manager action completed: {other}"),
+            );
         }
     }
     lines
@@ -732,8 +870,15 @@ fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<Stri
             if recordings.is_empty() {
                 push_wrapped(&mut lines, "No unfinished recordings found");
             } else {
-                let noun = if recordings.len() == 1 { "recording" } else { "recordings" };
-                push_wrapped(&mut lines, format!("{} unfinished {noun}", recordings.len()));
+                let noun = if recordings.len() == 1 {
+                    "recording"
+                } else {
+                    "recordings"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("{} unfinished {noun}", recordings.len()),
+                );
             }
             for recording in recordings {
                 let path = recording["path"].as_str().unwrap_or("(recording)");
@@ -775,7 +920,10 @@ fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<Stri
                         };
                         push_wrapped(
                             &mut lines,
-                            format!("Track {}: {kind} {codec}  ·  {samples} sample(s){language_note}", idx + 1),
+                            format!(
+                                "Track {}: {kind} {codec}  ·  {samples} sample(s){language_note}",
+                                idx + 1
+                            ),
                         );
                     }
                 }
@@ -821,7 +969,10 @@ fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<Stri
             let size = response["size_bytes"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
-                format!("File: {path}  ·  Kept exactly as it is  ·  Size: {}", format_byte_count(size)),
+                format!(
+                    "File: {path}  ·  Kept exactly as it is  ·  Size: {}",
+                    format_byte_count(size)
+                ),
             );
         }
         "discard" => {
@@ -832,7 +983,9 @@ fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<Stri
         }
         "restore" => {
             let review = response["path"].as_str().unwrap_or("(review area)");
-            let restored_to = response["restored_to"].as_str().unwrap_or("(original path)");
+            let restored_to = response["restored_to"]
+                .as_str()
+                .unwrap_or("(original path)");
             push_wrapped(
                 &mut lines,
                 format!("Restored {review} back to {restored_to}"),
@@ -909,7 +1062,10 @@ fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
             format_byte_count(headroom),
         );
         if let Some(span) = replay["span_ms"].as_u64() {
-            occ.push_str(&format!("  ·  Span: {:.3} s ({span} ms)", span as f64 / 1000.0));
+            occ.push_str(&format!(
+                "  ·  Span: {:.3} s ({span} ms)",
+                span as f64 / 1000.0
+            ));
         }
         push_wrapped(&mut lines, occ);
     }
@@ -952,7 +1108,10 @@ fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
             if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Path: {path}"));
             }
-            if let Some(display) = response.pointer("/title/display").and_then(OperationValue::as_str) {
+            if let Some(display) = response
+                .pointer("/title/display")
+                .and_then(OperationValue::as_str)
+            {
                 push_wrapped(&mut lines, format!("Title: {display}"));
             }
             if let Some(label) = response["volume_label"].as_str().filter(|s| !s.is_empty()) {
@@ -962,11 +1121,17 @@ fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Identity: {identity}"));
             }
             let total_titles = response["titles"].as_array().map_or(0, Vec::len);
-            let chapters = response["chapters"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let chapters = response["chapters"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let feature = response["feature_title"].as_u64();
             let duration = response["duration_ms"].as_u64().map(format_duration_ms);
             let mut summary = match feature {
-                Some(num) => format!("Feature title: Title {num}  ·  {} chapter(s)", chapters.len()),
+                Some(num) => format!(
+                    "Feature title: Title {num}  ·  {} chapter(s)",
+                    chapters.len()
+                ),
                 None => format!("Chapters: {}", chapters.len()),
             };
             if let Some(dur) = duration {
@@ -978,7 +1143,11 @@ fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
                 let tag_text = tags
                     .iter()
                     .filter_map(|tag| {
-                        Some(format!("{}={}", tag["key"].as_str()?, tag["value"].as_str()?))
+                        Some(format!(
+                            "{}={}",
+                            tag["key"].as_str()?,
+                            tag["value"].as_str()?
+                        ))
                     })
                     .collect::<Vec<_>>()
                     .join("  ·  ");
@@ -1012,7 +1181,10 @@ fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
             let label = response["volume_label"].as_str().unwrap_or("");
             push_wrapped(
                 &mut lines,
-                format!("Volume label: {}", if label.is_empty() { "(none)" } else { label }),
+                format!(
+                    "Volume label: {}",
+                    if label.is_empty() { "(none)" } else { label }
+                ),
             );
             if let Some(fp) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Fingerprint: {fp}"));
@@ -1026,7 +1198,10 @@ fn format_disc_identify_lines(response: &OperationValue) -> Vec<String> {
             if prov.is_empty() {
                 lines.push("Provenance fields: none".to_owned());
             } else {
-                push_wrapped(&mut lines, format!("Provenance fields dropped: {}", prov.join(", ")));
+                push_wrapped(
+                    &mut lines,
+                    format!("Provenance fields dropped: {}", prov.join(", ")),
+                );
             }
         }
         _ => {}
@@ -1045,13 +1220,23 @@ fn format_drive_watch_lines(response: &OperationValue) -> Vec<String> {
     let interval = response["poll_interval_ms"].as_u64().unwrap_or(0);
     let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
     let confirmations = response["confirmations"].as_u64().unwrap_or(0);
-    let auto_eject = if response.pointer("/tray_policy/auto_eject").and_then(OperationValue::as_bool).unwrap_or(false) {
+    let auto_eject = if response
+        .pointer("/tray_policy/auto_eject")
+        .and_then(OperationValue::as_bool)
+        .unwrap_or(false)
+    {
         "on"
     } else {
         "off"
     };
-    let drives = response["drives"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let events = response["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let drives = response["drives"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let events = response["events"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let ledger = response["ledger"].as_u64().unwrap_or(0);
     let queue = response["queue"].as_u64().unwrap_or(0);
     let sequence = response["sequence"].as_u64().unwrap_or(0);
@@ -1135,7 +1320,9 @@ fn format_hw_encoder_tuning_lines(response: &OperationValue) -> Vec<String> {
 
     let width = response["picture"]["width"].as_u64().unwrap_or(0);
     let height = response["picture"]["height"].as_u64().unwrap_or(0);
-    let fps = response["picture"]["frames_per_second"].as_u64().unwrap_or(0);
+    let fps = response["picture"]["frames_per_second"]
+        .as_u64()
+        .unwrap_or(0);
     let quality = response["quality_step"].as_str().unwrap_or("normal");
     let requested_codec = response["codec_request"].as_str().unwrap_or("HEVC");
     push_wrapped(
@@ -1277,7 +1464,9 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     let fmt = response["workload"]["format"].as_str().unwrap_or("fp16");
     let tile_cfg = response["configuration"]["tile"].as_u64().unwrap_or(0);
     let halo_cfg = response["configuration"]["halo"].as_u64().unwrap_or(0);
-    let budget_ms = response["configuration"]["budget_ms"].as_f64().unwrap_or(0.0);
+    let budget_ms = response["configuration"]["budget_ms"]
+        .as_f64()
+        .unwrap_or(0.0);
     push_wrapped(
         &mut lines,
         format!(
@@ -1354,7 +1543,9 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
     }
 
     if accels.is_empty() {
-        lines.push("Devices: CPU multicore baseline active (no discrete accelerator reported)".to_owned());
+        lines.push(
+            "Devices: CPU multicore baseline active (no discrete accelerator reported)".to_owned(),
+        );
     } else {
         for accel in accels {
             let kind = accel["kind"].as_str().unwrap_or("accelerator");
@@ -1368,12 +1559,20 @@ fn format_workload_scheduler_lines(response: &OperationValue) -> Vec<String> {
                 None if accel["device_bytes"].as_u64().unwrap_or(0) > 0 => "dedicated",
                 None => "unknown backing",
             };
-            push_wrapped(&mut lines, format!("Device: {kind} — {name} ({mem}, {backing})"));
+            push_wrapped(
+                &mut lines,
+                format!("Device: {kind} — {name} ({mem}, {backing})"),
+            );
             if let Some(id) = accel["device_id"].as_str() {
-                let headroom = accel["headroom_bytes"].as_u64()
-                    .map(format_bytes_compact).unwrap_or_else(|| "unknown".into());
+                let headroom = accel["headroom_bytes"]
+                    .as_u64()
+                    .map(format_bytes_compact)
+                    .unwrap_or_else(|| "unknown".into());
                 let source = accel["headroom_source"].as_str().unwrap_or("unmeasured");
-                push_wrapped(&mut lines, format!("{id}  ·  Headroom {headroom} ({source})"));
+                push_wrapped(
+                    &mut lines,
+                    format!("{id}  ·  Headroom {headroom} ({source})"),
+                );
             }
         }
     }
@@ -1429,7 +1628,11 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
             .unwrap_or(false);
         let cont = response["continuation_mode"]
             .as_str()
-            .or_else(|| sched.get("continuation_mode").and_then(OperationValue::as_str))
+            .or_else(|| {
+                sched
+                    .get("continuation_mode")
+                    .and_then(OperationValue::as_str)
+            })
             .unwrap_or("one-shot-cli");
         let auto_ran = sched
             .get("auto_executed_count")
@@ -1439,7 +1642,10 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
             "Schedule runner: {} ({cont})  ·  Auto-executed: {auto_ran}",
             if running { "running" } else { "stopped" }
         );
-        if let Some(poll_ms) = sched.get("poll_interval_ms").and_then(OperationValue::as_u64) {
+        if let Some(poll_ms) = sched
+            .get("poll_interval_ms")
+            .and_then(OperationValue::as_u64)
+        {
             line.push_str(&format!("  ·  Poll: {poll_ms} ms"));
         }
         push_wrapped(&mut lines, line);
@@ -1526,8 +1732,14 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     if let Some(fingerprint) = response["fingerprint"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("DTLS fingerprint: {fingerprint}"));
     }
-    let sessions = response["sessions"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let viewers = response["viewers"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let sessions = response["sessions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let viewers = response["viewers"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     if sessions.is_empty() && viewers.is_empty() {
         push_wrapped(&mut lines, "Active streams: none connected".to_owned());
         return lines;
@@ -1563,7 +1775,9 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
         let apkts = viewer["audio_packets"].as_u64().unwrap_or(0);
         push_wrapped(
             &mut lines,
-            format!("WHEP egress viewer: {res}/{vid}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"),
+            format!(
+                "WHEP egress viewer: {res}/{vid}  ·  Video pkts: {vpkts}  ·  Audio pkts: {apkts}"
+            ),
         );
     }
     lines
@@ -1651,10 +1865,7 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
                 } else {
                     "not loaded".to_owned()
                 };
-                push_wrapped(
-                    &mut lines,
-                    format!("Media {source} ({element}): {state}"),
-                );
+                push_wrapped(&mut lines, format!("Media {source} ({element}): {state}"));
             }
             if let Some(audio) = document["audio"].as_object() {
                 let rate = audio["sample_rate"].as_u64().unwrap_or(0);
@@ -1691,10 +1902,7 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
             );
             if let Some(scripts) = response["scripts"].as_u64().filter(|&n| n > 0) {
                 let ran = response["scripts_executed"].as_u64().unwrap_or(0);
-                push_wrapped(
-                    &mut lines,
-                    format!("Scripts executed: {ran}/{scripts}"),
-                );
+                push_wrapped(&mut lines, format!("Scripts executed: {ran}/{scripts}"));
             }
             for err in response["script_errors"]
                 .as_array()
@@ -1720,7 +1928,11 @@ fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
                     format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
                 );
             }
-            for picture in response["pictures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            for picture in response["pictures"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
                 let source = picture["source"].as_str().unwrap_or("picture");
                 let decoded = picture["decoded"].as_bool().unwrap_or(false);
                 let state = if decoded { "drawn" } else { "not drawn" };
@@ -1742,8 +1954,14 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
     let platform = response["platform"].as_str().unwrap_or("host");
-    let devices = response["devices"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let engines = response["engines"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let devices = response["devices"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let engines = response["engines"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     let eligible_count = engines
         .iter()
         .filter(|e| e["eligible"].as_bool().unwrap_or(false))
@@ -1773,9 +1991,7 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
         };
         push_wrapped(
             &mut lines,
-            format!(
-                "Memory budget ({mode}): system ceiling {ceiling} / {total}  ·  {acc_summary}"
-            ),
+            format!("Memory budget ({mode}): system ceiling {ceiling} / {total}  ·  {acc_summary}"),
         );
     }
 
@@ -1796,9 +2012,9 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             ),
         );
         let receipt = &response["receipt"];
-        let count = receipt["total_dispatches"].as_u64().unwrap_or_else(|| {
-            receipt["dispatches"].as_array().map_or(0, Vec::len) as u64
-        });
+        let count = receipt["total_dispatches"]
+            .as_u64()
+            .unwrap_or_else(|| receipt["dispatches"].as_array().map_or(0, Vec::len) as u64);
         let out_bytes = format_bytes_compact(receipt["output"]["bytes"].as_u64().unwrap_or(0));
         let planes = receipt["output"]["planes"].as_u64().unwrap_or(0);
         let det = if receipt["deterministic"].as_bool().unwrap_or(false) {
@@ -1872,7 +2088,10 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             if binding["bound"].as_bool().unwrap_or(false) {
                 let desc = binding["describe"].as_str().unwrap_or("bound");
                 let nodes = binding["nodes"].as_u64().unwrap_or(0);
-                push_wrapped(&mut lines, format!("Binding {eng}: {desc} ({nodes} node(s))"));
+                push_wrapped(
+                    &mut lines,
+                    format!("Binding {eng}: {desc} ({nodes} node(s))"),
+                );
             } else {
                 let err = binding["error"].as_str().unwrap_or("unavailable");
                 push_wrapped(&mut lines, format!("Binding {eng}: unbound — {err}"));
@@ -1890,7 +2109,11 @@ fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
             "not present"
         };
         let vec_bytes = eng["vector_bytes"].as_u64().unwrap_or(0);
-        let vector = if vec_bytes == 0 { "unknown".to_owned() } else { format!("{vec_bytes} B") };
+        let vector = if vec_bytes == 0 {
+            "unknown".to_owned()
+        } else {
+            format!("{vec_bytes} B")
+        };
         let device_bytes = eng["device_bytes"].as_u64().unwrap_or(0);
         let mem_label = if device_bytes > 0 {
             format_bytes_compact(device_bytes)
@@ -1966,7 +2189,9 @@ fn health_ladder_line(destination: &OperationValue) -> String {
     format!(
         "Ladder: rung {} of {}  ·  {} kbps  ·  step {}  ·  {} step-downs, {} step-ups",
         destination["rung"].as_u64().unwrap_or(0) + 1,
-        destination["rungs"].as_array().map_or(0, |rungs| rungs.len() as u64),
+        destination["rungs"]
+            .as_array()
+            .map_or(0, |rungs| rungs.len() as u64),
         destination["kbps"].as_u64().unwrap_or(0),
         step,
         destination["step_downs"].as_u64().unwrap_or(0),
@@ -1994,7 +2219,11 @@ fn health_decision_lines(decision: &OperationValue) -> Vec<String> {
             decision["sequence"].as_u64().unwrap_or(0)
         ),
     );
-    for reason in decision["reasons"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+    for reason in decision["reasons"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    {
         if let Some(reason) = reason.as_str() {
             push_wrapped(&mut lines, format!("  {reason}"));
         }
@@ -2068,10 +2297,16 @@ fn health_status_destination_lines(destination: &OperationValue) -> Vec<String> 
     if let Some(latest) = destination["latest"].as_object() {
         push_wrapped(
             &mut lines,
-            format!("  {}", health_reading_line(&OperationValue::Object(latest.clone()))),
+            format!(
+                "  {}",
+                health_reading_line(&OperationValue::Object(latest.clone()))
+            ),
         );
     }
-    let advisories = destination["advisories"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let advisories = destination["advisories"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     match destination["healthy"].as_bool() {
         Some(true) => push_wrapped(&mut lines, "  Healthy".to_owned()),
         Some(false) => {
@@ -2139,7 +2374,9 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
                 );
             }
             if let Some(decision) = response["decision"].as_object() {
-                lines.extend(health_decision_lines(&OperationValue::Object(decision.clone())));
+                lines.extend(health_decision_lines(&OperationValue::Object(
+                    decision.clone(),
+                )));
             }
             push_wrapped(
                 &mut lines,
@@ -2185,13 +2422,20 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
             if response["decisions"].as_array().map_or(true, Vec::is_empty) {
                 push_wrapped(&mut lines, "No decisions taken".to_owned());
             }
-            for decision in response["decisions"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            for decision in response["decisions"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
                 lines.extend(health_decision_lines(decision));
             }
             push_wrapped(&mut lines, health_ladder_line(response));
         }
         "window" => {
-            let samples = response["samples"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let samples = response["samples"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if samples.is_empty() {
                 push_wrapped(&mut lines, "No readings held".to_owned());
             } else {
@@ -2219,12 +2463,18 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         "protocol" => {
-            let protocols = response["protocols"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let protocols = response["protocols"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if protocols.is_empty() {
                 push_wrapped(&mut lines, "No readings held".to_owned());
             }
             for protocol in protocols {
-                let legs = protocol["destinations"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let legs = protocol["destinations"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 push_wrapped(
                     &mut lines,
                     format!(
@@ -2380,7 +2630,9 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
 /// shows.
 fn format_dds_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
-    let compression = response["compression"].as_str().unwrap_or("uncompressed_rgba");
+    let compression = response["compression"]
+        .as_str()
+        .unwrap_or("uncompressed_rgba");
     let header = response["header"].as_str().unwrap_or("classic");
     let alpha = response["alpha"].as_str().unwrap_or("source");
     if response["action"].as_str() == Some("status") {
@@ -2548,7 +2800,10 @@ fn format_psd_sequence_lines(response: &OperationValue) -> Vec<String> {
     if written > 0 || skipped > 0 {
         push_wrapped(
             &mut lines,
-            format!("{written} file{} written  ·  {skipped} not written", if written == 1 { "" } else { "s" }),
+            format!(
+                "{written} file{} written  ·  {skipped} not written",
+                if written == 1 { "" } else { "s" }
+            ),
         );
     }
     if let Some(names) = response["skipped_files"].as_array() {
@@ -2589,7 +2844,10 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
                 _ => "ff",
             };
             let sample_name = if digits <= 255 {
-                format!("{prefix}{start_number:0width$}.{ext}", width = digits as usize)
+                format!(
+                    "{prefix}{start_number:0width$}.{ext}",
+                    width = digits as usize
+                )
             } else {
                 format!("{prefix}<{digits} digits>.{ext}")
             };
@@ -2657,7 +2915,10 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
         if queue_summary.is_empty() {
             push_wrapped(&mut lines, format!("Resource mode {mode}"));
         } else {
-            push_wrapped(&mut lines, format!("Resource mode {mode}  ·  {queue_summary}"));
+            push_wrapped(
+                &mut lines,
+                format!("Resource mode {mode}  ·  {queue_summary}"),
+            );
         }
     }
     lines
@@ -2702,7 +2963,10 @@ fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
             );
         }
         if let Some(mode) = response["resource_mode"].as_str() {
-            let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+            let budget_label = if response["memory_budget_uncapped"]
+                .as_bool()
+                .unwrap_or(false)
+            {
                 "uncapped".to_owned()
             } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
                 format_byte_count(budget)
@@ -2757,7 +3021,10 @@ fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
     }
     if let Some(mode) = response["resource_mode"].as_str() {
-        let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+        let budget_label = if response["memory_budget_uncapped"]
+            .as_bool()
+            .unwrap_or(false)
+        {
             "uncapped".to_owned()
         } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
             format_byte_count(budget)
@@ -2922,7 +3189,11 @@ fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     if let Some(action) = response["action"].as_str() {
         if matches!(action, "pause" | "resume") {
             let paused_ms = response["paused_ms"].as_u64().unwrap_or(0);
-            let verb = if action == "pause" { "paused" } else { "resumed" };
+            let verb = if action == "pause" {
+                "paused"
+            } else {
+                "resumed"
+            };
             push_wrapped(
                 &mut lines,
                 format!(
@@ -3248,8 +3519,9 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
                 } else if is_episode {
                     let seasons = item["seasons"].as_array().map_or(0, Vec::len);
                     let repeated = item["repeated"].as_array().map_or(0, Vec::len);
-                    let mut detail =
-                        format!("Show: {title}  ·  {file_count} file(s) across {seasons} season(s)");
+                    let mut detail = format!(
+                        "Show: {title}  ·  {file_count} file(s) across {seasons} season(s)"
+                    );
                     if repeated > 0 {
                         detail.push_str(&format!("  ·  {repeated} repeated episode(s)"));
                     }
@@ -3331,7 +3603,9 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
             push_integrity_warnings(&mut lines);
         }
         "report" => {
-            let state_exists = catalog["exists"].as_bool().unwrap_or(entries > 0 || missing_count > 0);
+            let state_exists = catalog["exists"]
+                .as_bool()
+                .unwrap_or(entries > 0 || missing_count > 0);
             if !state_exists && entries == 0 && missing_count == 0 {
                 push_wrapped(
                     &mut lines,
@@ -3387,7 +3661,10 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
             }
             push_integrity_warnings(&mut lines);
-            let jobs = response["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let jobs = response["jobs"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             if jobs.is_empty() {
                 lines.push("No save jobs found in the journal.".to_owned());
             } else {
@@ -3417,7 +3694,11 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
                     &mut lines,
                     format!(
                         "Catalog folder: {catalog_dir}  ·  State: {}",
-                        if state_exists { "saved" } else { "not created yet" }
+                        if state_exists {
+                            "saved"
+                        } else {
+                            "not created yet"
+                        }
                     ),
                 );
             }
@@ -3659,9 +3940,7 @@ fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
                 ));
             }
             if response.get("window").is_some() {
-                lines.extend(format_output_projector_window_lines(
-                    &response["window"],
-                ));
+                lines.extend(format_output_projector_window_lines(&response["window"]));
             }
         }
         "render_frame" => {
@@ -3717,9 +3996,7 @@ fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
                 }
             ));
             if response.get("window").is_some() {
-                lines.extend(format_output_projector_window_lines(
-                    &response["window"],
-                ));
+                lines.extend(format_output_projector_window_lines(&response["window"]));
             }
         }
         "configure" => {
@@ -3830,7 +4107,11 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
                 .filter(|s| !s.is_empty())
                 .map(|p| format!(" pid={p}"))
                 .unwrap_or_default();
-            let def = if dev["is_default"] == true { " [default]" } else { "" };
+            let def = if dev["is_default"] == true {
+                " [default]"
+            } else {
+                ""
+            };
             push_wrapped(
                 &mut lines,
                 if ch == 0 || rate == 0 {
@@ -3865,7 +4146,11 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
         let state = if let Some(error) = response["error"].as_str() {
             push_wrapped(&mut lines, format!("Capture failed: {error}"));
             "failed"
-        } else if running { "running" } else { "stopped" };
+        } else if running {
+            "running"
+        } else {
+            "stopped"
+        };
         push_wrapped(
             &mut lines,
             format!("Session {label}: {state} ({frames} frames, {bytes} bytes)"),
@@ -3933,7 +4218,10 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     response["index_path"].as_str().unwrap_or(""),
                     response["records"].as_u64().unwrap_or(0),
                     if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
-                        format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                        format!(
+                            "  ·  {} skipped",
+                            response["skipped_records"].as_u64().unwrap_or(0)
+                        )
                     } else {
                         String::new()
                     },
@@ -3970,7 +4258,9 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                         .join(",")
                 })
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| crate::audio_fingerprint::DEFAULT_PAIR_FRAME_DISTANCES_TEXT.to_owned());
+                .unwrap_or_else(|| {
+                    crate::audio_fingerprint::DEFAULT_PAIR_FRAME_DISTANCES_TEXT.to_owned()
+                });
             push_wrapped(
                 &mut lines,
                 format!(
@@ -3990,19 +4280,28 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
             );
         }
         "fingerprint" => {
-            push_wrapped(&mut lines, format!("Fingerprinted {}", response["source"].as_str().unwrap_or("")));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Fingerprinted {}",
+                    response["source"].as_str().unwrap_or("")
+                ),
+            );
             for row in response["tracks"].as_array().into_iter().flatten() {
                 let label = track(&row["audio_track"]);
                 if let Some(error) = row["error"].as_str() {
                     push_wrapped(&mut lines, format!("{label}  ·  {error}"));
                 } else {
-                    push_wrapped(&mut lines, format!(
-                        "{label}  ·  {} Hz  ·  {}  ·  {} peak(s)  ·  {} hash(es)",
-                        row["sample_rate"].as_u64().unwrap_or(0),
-                        seconds(row["duration_seconds"].as_f64().unwrap_or(0.0)),
-                        row["peak_count"].as_u64().unwrap_or(0),
-                        row["hash_count"].as_u64().unwrap_or(0),
-                    ));
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{label}  ·  {} Hz  ·  {}  ·  {} peak(s)  ·  {} hash(es)",
+                            row["sample_rate"].as_u64().unwrap_or(0),
+                            seconds(row["duration_seconds"].as_f64().unwrap_or(0.0)),
+                            row["peak_count"].as_u64().unwrap_or(0),
+                            row["hash_count"].as_u64().unwrap_or(0),
+                        ),
+                    );
                 }
             }
         }
@@ -4042,10 +4341,7 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     }
                 }
                 if results.len() > 24 {
-                    push_wrapped(
-                        &mut lines,
-                        format!("  … and {} more", results.len() - 24),
-                    );
+                    push_wrapped(&mut lines, format!("  … and {} more", results.len() - 24));
                 }
             }
         }
@@ -4069,14 +4365,21 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     } else {
                         String::new()
                     },
-                    format!("{:.1}", response["threshold_percent"].as_f64().unwrap_or(0.0)),
+                    format!(
+                        "{:.1}",
+                        response["threshold_percent"].as_f64().unwrap_or(0.0)
+                    ),
                     seconds(response["min_match_seconds"].as_f64().unwrap_or(0.0)),
                 ),
             );
             if let Some(matches) = response["matches"].as_array() {
                 for entry in matches.iter().take(24) {
                     let record = entry["record"].as_str().unwrap_or("");
-                    let verdict = if entry["matched"] == true { "match" } else { "below" };
+                    let verdict = if entry["matched"] == true {
+                        "match"
+                    } else {
+                        "below"
+                    };
                     push_wrapped(
                         &mut lines,
                         format!(
@@ -4090,10 +4393,7 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     );
                 }
                 if matches.len() > 24 {
-                    push_wrapped(
-                        &mut lines,
-                        format!("  … and {} more", matches.len() - 24),
-                    );
+                    push_wrapped(&mut lines, format!("  … and {} more", matches.len() - 24));
                 }
             }
             if let Some(errors) = response["errors"].as_array() {
@@ -4120,7 +4420,10 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     response["index_path"].as_str().unwrap_or(""),
                     response["records"].as_array().map_or(0, |rows| rows.len()),
                     if response["skipped_records"].as_u64().unwrap_or(0) > 0 {
-                        format!("  ·  {} skipped", response["skipped_records"].as_u64().unwrap_or(0))
+                        format!(
+                            "  ·  {} skipped",
+                            response["skipped_records"].as_u64().unwrap_or(0)
+                        )
                     } else {
                         String::new()
                     },
@@ -4156,19 +4459,14 @@ fn format_audio_fingerprint_lines(response: &OperationValue) -> Vec<String> {
                     );
                 }
                 if records.len() > 24 {
-                    push_wrapped(
-                        &mut lines,
-                        format!("  … and {} more", records.len() - 24),
-                    );
+                    push_wrapped(&mut lines, format!("  … and {} more", records.len() - 24));
                 }
             }
         }
         other => {
             push_wrapped(
                 &mut lines,
-                format!(
-                    "Acoustic fingerprint response  ·  action: {other}"
-                ),
+                format!("Acoustic fingerprint response  ·  action: {other}"),
             );
         }
     }
@@ -4243,7 +4541,9 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                     ),
                 );
             } else {
-                let reason = cd_text["reason"].as_str().unwrap_or("the disc carries none");
+                let reason = cd_text["reason"]
+                    .as_str()
+                    .unwrap_or("the disc carries none");
                 push_wrapped(&mut lines, format!("CD-TEXT: none  ·  {reason}"));
             }
             if let Some(tracks) = response["tracks"].as_array() {
@@ -4263,7 +4563,9 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
         "cdtext" => {
             let cd_text = &response["cd_text"];
             if !cd_text["present"].as_bool().unwrap_or(false) {
-                let reason = cd_text["reason"].as_str().unwrap_or("the disc carries none");
+                let reason = cd_text["reason"]
+                    .as_str()
+                    .unwrap_or("the disc carries none");
                 push_wrapped(&mut lines, format!("No CD-TEXT  ·  {reason}"));
                 return lines;
             }
@@ -4285,7 +4587,11 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                         &mut lines,
                         format!(
                             "Pack {kind}  ·  track {track}  ·  {}",
-                            if valid { text.to_owned() } else { format!("{text} (bad checkword)") }
+                            if valid {
+                                text.to_owned()
+                            } else {
+                                format!("{text} (bad checkword)")
+                            }
                         ),
                     );
                 }
@@ -4307,9 +4613,15 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(&mut lines, summary);
             push_wrapped(
                 &mut lines,
-                format!("Library folder: {}", response["output_dir"].as_str().unwrap_or("")),
+                format!(
+                    "Library folder: {}",
+                    response["output_dir"].as_str().unwrap_or("")
+                ),
             );
-            if let Some(sec) = response.get("secure_extraction").and_then(|v| v.as_object()) {
+            if let Some(sec) = response
+                .get("secure_extraction")
+                .and_then(|v| v.as_object())
+            {
                 let requested = sec.get("transfer_frames").and_then(OperationValue::as_u64);
                 let effective = sec
                     .get("effective_transfer_frames")
@@ -4364,7 +4676,10 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
             if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
                 let status = response["track_sheet_status"].as_str().unwrap_or("written");
                 push_wrapped(&mut lines, format!("Track sheet ({status}): {sheet}"));
-            } else if let Some(err) = response["track_sheet_error"].as_str().filter(|s| !s.is_empty()) {
+            } else if let Some(err) = response["track_sheet_error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
                 let status = response["track_sheet_status"].as_str().unwrap_or("failed");
                 push_wrapped(&mut lines, format!("Track sheet ({status}): {err}"));
             }
@@ -4487,7 +4802,10 @@ fn format_audials_autotag_lines(response: &OperationValue) -> Vec<String> {
             } else {
                 ""
             };
-            push_wrapped(&mut lines, format!("Track {idx}: {path}  ·  {dur:.1}s{cover}"));
+            push_wrapped(
+                &mut lines,
+                format!("Track {idx}: {path}  ·  {dur:.1}s{cover}"),
+            );
         }
         return lines;
     }
@@ -4763,10 +5081,7 @@ fn format_beat_analysis_lines(response: &OperationValue) -> Vec<String> {
         let format = response["split_format"].as_str().unwrap_or("pcm16");
         push_wrapped(
             &mut lines,
-            format!(
-                "Split by {mode} as {format}: {} segment(s)",
-                files.len()
-            ),
+            format!("Split by {mode} as {format}: {} segment(s)", files.len()),
         );
         for file in files {
             let index = file["index"].as_u64().unwrap_or(0);
@@ -4783,10 +5098,7 @@ fn format_beat_analysis_lines(response: &OperationValue) -> Vec<String> {
         }
     }
     if let Some(exports) = response["exports"].as_array() {
-        push_wrapped(
-            &mut lines,
-            format!("{} export(s) written", exports.len()),
-        );
+        push_wrapped(&mut lines, format!("{} export(s) written", exports.len()));
         for file in exports {
             push_wrapped(
                 &mut lines,
@@ -4811,7 +5123,10 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
             }
             let summary = format!(
                 "{} clip(s)  ·  {:.1}s of recording",
-                response["segments"].as_array().map(|s| s.len()).unwrap_or(0),
+                response["segments"]
+                    .as_array()
+                    .map(|s| s.len())
+                    .unwrap_or(0),
                 response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
             );
             push_wrapped(&mut lines, summary);
@@ -4823,7 +5138,9 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                     let confidence = 100.0 * segment["confidence"].as_f64().unwrap_or(0.0);
                     push_wrapped(
                         &mut lines,
-                        format!("Clip {index}: {start:.1}s - {end:.1}s  ·  {confidence:.0}% certain"),
+                        format!(
+                            "Clip {index}: {start:.1}s - {end:.1}s  ·  {confidence:.0}% certain"
+                        ),
                     );
                 }
             }
@@ -4831,7 +5148,10 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                 for entry in rejected {
                     let time = entry["time_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
                     let reason = entry["reason"].as_str().unwrap_or("");
-                    push_wrapped(&mut lines, format!("Not a boundary: {time:.1}s  ·  {reason}"));
+                    push_wrapped(
+                        &mut lines,
+                        format!("Not a boundary: {time:.1}s  ·  {reason}"),
+                    );
                 }
             }
         }
@@ -4848,7 +5168,11 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                     &mut lines,
                     format!(
                         "{}  ·  {}  ·  {}",
-                        if artist.is_empty() { "unknown artist" } else { artist },
+                        if artist.is_empty() {
+                            "unknown artist"
+                        } else {
+                            artist
+                        },
                         if title.is_empty() { "untitled" } else { title },
                         if album.is_empty() { "no album" } else { album }
                     ),
@@ -4915,9 +5239,21 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Identified: {input}"));
             }
             for (label, value, source) in [
-                ("Artist", response["artist"].clone(), response["artist_source"].clone()),
-                ("Title", response["title"].clone(), response["title_source"].clone()),
-                ("Album", response["album"].clone(), response["album_source"].clone()),
+                (
+                    "Artist",
+                    response["artist"].clone(),
+                    response["artist_source"].clone(),
+                ),
+                (
+                    "Title",
+                    response["title"].clone(),
+                    response["title_source"].clone(),
+                ),
+                (
+                    "Album",
+                    response["album"].clone(),
+                    response["album_source"].clone(),
+                ),
             ] {
                 let text = value.as_str().unwrap_or("");
                 if text.is_empty() {
@@ -5075,18 +5411,32 @@ fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
     ));
     lines.push(format!(
         "XYB target {}  ·  Minimum {:.4}  ·  Mean {:.4}",
-        response["target_quality"], response["minimum_quality"].as_f64().unwrap_or_default(),
+        response["target_quality"],
+        response["minimum_quality"].as_f64().unwrap_or_default(),
         response["mean_quality"].as_f64().unwrap_or_default()
     ));
     for scene in response["scenes"].as_array().into_iter().flatten() {
         lines.push(format!(
             "Scene {}  ·  {} frames  ·  QP {}  ·  Minimum {:.4}  ·  {} bytes{}",
-            scene["scene"], scene["frames"], scene["qp"],
-            scene["minimum_quality"].as_f64().unwrap_or_default(), scene["video_bytes"],
-            if scene["target_met"] == false { "  ·  Below target" } else { "" }
+            scene["scene"],
+            scene["frames"],
+            scene["qp"],
+            scene["minimum_quality"].as_f64().unwrap_or_default(),
+            scene["video_bytes"],
+            if scene["target_met"] == false {
+                "  ·  Below target"
+            } else {
+                ""
+            }
         ));
     }
-    push_wrapped(&mut lines, format!("Saved to {}", response["output"].as_str().unwrap_or_default()));
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Saved to {}",
+            response["output"].as_str().unwrap_or_default()
+        ),
+    );
     lines
 }
 
@@ -5147,8 +5497,12 @@ fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(&mut lines, format!("Analyzed: {source}"));
     }
     let rate = response["frame_rate"].as_array();
-    let numerator = rate.and_then(|rate| rate.first()).and_then(OperationValue::as_u64);
-    let denominator = rate.and_then(|rate| rate.get(1)).and_then(OperationValue::as_u64);
+    let numerator = rate
+        .and_then(|rate| rate.first())
+        .and_then(OperationValue::as_u64);
+    let denominator = rate
+        .and_then(|rate| rate.get(1))
+        .and_then(OperationValue::as_u64);
     let summary = format!(
         "{} frames  ·  {}x{}  ·  {}/{} fps",
         response["frames"].as_u64().unwrap_or(0),
@@ -5369,7 +5723,10 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
             if response["selection"].is_object() {
                 push_wrapped(
                     &mut lines,
-                    format!("Current selection: {}", spectral_selection_text(&response["selection"])),
+                    format!(
+                        "Current selection: {}",
+                        spectral_selection_text(&response["selection"])
+                    ),
                 );
             }
         }
@@ -5393,7 +5750,10 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
             );
             push_wrapped(
                 &mut lines,
-                format!("Edits on record: {}", response["edits"].as_u64().unwrap_or(0)),
+                format!(
+                    "Edits on record: {}",
+                    response["edits"].as_u64().unwrap_or(0)
+                ),
             );
         }
         "undo" => {
@@ -5511,7 +5871,10 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
                 if session["selection"].is_object() {
                     push_wrapped(
                         &mut lines,
-                        format!("Current selection: {}", spectral_selection_text(&session["selection"])),
+                        format!(
+                            "Current selection: {}",
+                            spectral_selection_text(&session["selection"])
+                        ),
                     );
                 }
                 if let Some(file) = response["session_file"].as_str() {
@@ -5557,9 +5920,18 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
             &mut lines,
             format!(
                 "{} source(s)  ·  {} written  ·  {} failed",
-                summary.get("sources").and_then(OperationValue::as_u64).unwrap_or(0),
-                summary.get("written").and_then(OperationValue::as_u64).unwrap_or(0),
-                summary.get("failed").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary
+                    .get("sources")
+                    .and_then(OperationValue::as_u64)
+                    .unwrap_or(0),
+                summary
+                    .get("written")
+                    .and_then(OperationValue::as_u64)
+                    .unwrap_or(0),
+                summary
+                    .get("failed")
+                    .and_then(OperationValue::as_u64)
+                    .unwrap_or(0),
             ),
         );
     }
@@ -5570,22 +5942,56 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
 }
 fn format_tremolo_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
-    let mode = if response["mode"] == "auto_pan" { "Stereo pan" } else { "Tremolo" };
-    let shape = response["waveform"].as_str().unwrap_or_default().replace('_', " ");
-    push_wrapped(&mut lines, format!("{mode}  ·  {shape} at {} Hz  ·  Depth {}  ·  Wet mix {}",
-        response["rate_hz"], response["depth"], response["mix"]));
-    let workers = response["tracks"].as_array().into_iter().flatten()
-        .filter_map(|t| t["workers_used"].as_u64()).max().unwrap_or(0);
-    push_wrapped(&mut lines, format!("Phase {}°  ·  Right offset {}°  ·  CPU workers used {workers}",
-        response["phase_deg"], response["stereo_offset_deg"]));
+    let mode = if response["mode"] == "auto_pan" {
+        "Stereo pan"
+    } else {
+        "Tremolo"
+    };
+    let shape = response["waveform"]
+        .as_str()
+        .unwrap_or_default()
+        .replace('_', " ");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{mode}  ·  {shape} at {} Hz  ·  Depth {}  ·  Wet mix {}",
+            response["rate_hz"], response["depth"], response["mix"]
+        ),
+    );
+    let workers = response["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["workers_used"].as_u64())
+        .max()
+        .unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Phase {}°  ·  Right offset {}°  ·  CPU workers used {workers}",
+            response["phase_deg"], response["stereo_offset_deg"]
+        ),
+    );
     for track in response["tracks"].as_array().into_iter().flatten() {
         if track["selected"] == false {
-            push_wrapped(&mut lines, format!("Track {}  ·  Unchanged", track["track"]));
+            push_wrapped(
+                &mut lines,
+                format!("Track {}  ·  Unchanged", track["track"]),
+            );
             continue;
         }
-        let unit = if track["channels"] == 1 { "channel" } else { "channels" };
-        push_wrapped(&mut lines, format!("Track {}  ·  {} Hz  ·  {} {unit}  ·  {} frames",
-            track["track"], track["sample_rate"], track["channels"], track["frames"]));
+        let unit = if track["channels"] == 1 {
+            "channel"
+        } else {
+            "channels"
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Track {}  ·  {} Hz  ·  {} {unit}  ·  {} frames",
+                track["track"], track["sample_rate"], track["channels"], track["frames"]
+            ),
+        );
     }
     if response["video_preserved"] == true {
         lines.push("Video retained".to_owned());
@@ -5665,9 +6071,7 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
             let tail = report["tail_seconds"].as_f64().unwrap_or(0.0);
             push_wrapped(
                 &mut lines,
-                format!(
-                    "Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"
-                ),
+                format!("Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"),
             );
         }
     }
@@ -5713,7 +6117,9 @@ fn format_surround_upmix_lines(response: &OperationValue) -> Vec<String> {
             &mut lines,
             format!("Centre dialogue {centre:.1} dBFS  ·  source correlation {correlation:.2}"),
         );
-        let surround = report["measured_surround_correlation"].as_f64().unwrap_or(0.0);
+        let surround = report["measured_surround_correlation"]
+            .as_f64()
+            .unwrap_or(0.0);
         let width = report["surround_width"].as_f64().unwrap_or(0.0);
         let ambience = report["ambience"].as_f64().unwrap_or(0.0);
         push_wrapped(
@@ -5768,7 +6174,9 @@ fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
             };
             push_wrapped(
                 &mut lines,
-                format!("Resource mode: {mode}  ·  {workers} worker(s)  ·  MKV metadata: {mkv_limit}"),
+                format!(
+                    "Resource mode: {mode}  ·  {workers} worker(s)  ·  MKV metadata: {mkv_limit}"
+                ),
             );
             if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, note.to_owned());
@@ -5936,7 +6344,9 @@ const MUSIC_VIDEO_RIP_DETECTION_FIELDS: [&str; 33] = [
 fn music_video_rip_allows(action: &str, key: &str) -> bool {
     match action {
         "status" => false,
-        "detect" => matches!(key, "input" | "workers") || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key),
+        "detect" => {
+            matches!(key, "input" | "workers") || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key)
+        }
         "rip" => {
             matches!(
                 key,
@@ -6121,7 +6531,11 @@ fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
         "restore_default_scale" => {
             let summary = response["summary"]
                 .as_str()
-                .or_else(|| response.pointer("/restored/summary").and_then(OperationValue::as_str))
+                .or_else(|| {
+                    response
+                        .pointer("/restored/summary")
+                        .and_then(OperationValue::as_str)
+                })
                 .unwrap_or("1200x750 at 100%");
             push_wrapped(&mut lines, format!("Default scale restored  ·  {summary}"));
             if let Some(restored) = response.get("restored").filter(|v| v.is_object()) {
@@ -6151,10 +6565,19 @@ fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
                         "Window: {lw}x{lh} logical -> {pw}x{ph} physical  ·  Scale: {scale:.2}  ·  Shrink factor: {shrink:.3}"
                     ),
                 );
-                let state = fitted.pointer("/container/state").and_then(OperationValue::as_str).unwrap_or("fits");
+                let state = fitted
+                    .pointer("/container/state")
+                    .and_then(OperationValue::as_str)
+                    .unwrap_or("fits");
                 if state == "overflow" {
-                    let ox = fitted.pointer("/container/overflow_x").and_then(OperationValue::as_f64).unwrap_or(0.0);
-                    let oy = fitted.pointer("/container/overflow_y").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                    let ox = fitted
+                        .pointer("/container/overflow_x")
+                        .and_then(OperationValue::as_f64)
+                        .unwrap_or(0.0);
+                    let oy = fitted
+                        .pointer("/container/overflow_y")
+                        .and_then(OperationValue::as_f64)
+                        .unwrap_or(0.0);
                     push_wrapped(
                         &mut lines,
                         format!("Fit state: Overflow ({ox:.0} px horizontal, {oy:.0} px vertical)"),
@@ -6163,7 +6586,10 @@ fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
                     lines.push("Fit state: Fits within available screen region".to_owned());
                 }
                 if let Some(ring) = fitted.get("focus_ring").filter(|v| v.is_object()) {
-                    let inside = if fitted["focus_ring_inside_screen"].as_bool().unwrap_or(false) {
+                    let inside = if fitted["focus_ring_inside_screen"]
+                        .as_bool()
+                        .unwrap_or(false)
+                    {
                         "yes"
                     } else {
                         "no"
@@ -6210,9 +6636,21 @@ fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
                 &mut lines,
                 format!("Opening focus: index {opened}  ·  Key outcomes checked: {keys_len}"),
             );
-            let stays = if focus["disabled_stays_in_order"].as_bool().unwrap_or(false) { "yes" } else { "no" };
-            let skipped = if focus["disabled_skipped"].as_bool().unwrap_or(false) { "yes" } else { "no" };
-            let refused = if focus["disabled_focus_refused"].as_bool().unwrap_or(false) { "yes" } else { "no" };
+            let stays = if focus["disabled_stays_in_order"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            };
+            let skipped = if focus["disabled_skipped"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            };
+            let refused = if focus["disabled_focus_refused"].as_bool().unwrap_or(false) {
+                "yes"
+            } else {
+                "no"
+            };
             push_wrapped(
                 &mut lines,
                 format!("Disabled control policy: stays in order ({stays})  ·  skipped ({skipped})  ·  focus refused ({refused})"),
@@ -6245,7 +6683,11 @@ fn format_layout_scaling_lines(response: &OperationValue) -> Vec<String> {
                 ),
             );
             for (idx, entry) in displays.iter().enumerate() {
-                format_layout_scaling_display_lines(&mut lines, &format!("Display {}", idx + 1), entry);
+                format_layout_scaling_display_lines(
+                    &mut lines,
+                    &format!("Display {}", idx + 1),
+                    entry,
+                );
             }
         }
     }
@@ -6474,7 +6916,11 @@ fn format_radiance_hdr_export_lines(response: &OperationValue) -> Vec<String> {
     lines.push(format!(
         "Source   ·   {primaries}   ·   transfer {}   ·   {}   ·   peak {:.0} cd/m²",
         response["transfer"].as_str().unwrap_or("?"),
-        if response["hdr"] == true { "HDR" } else { "SDR" },
+        if response["hdr"] == true {
+            "HDR"
+        } else {
+            "SDR"
+        },
         response["content_peak_nits"].as_f64().unwrap_or(0.0),
     ));
     if response["verified"] == true {
@@ -6606,9 +7052,7 @@ fn format_tga_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     let origin = response["origin"].as_str().unwrap_or("bottom_left");
     let order = response["order"].as_str().unwrap_or("left_right");
     let alpha = response["alpha"].as_str().unwrap_or("keep");
-    lines.push(format!(
-        "Origin {origin} · order {order} · alpha {alpha}"
-    ));
+    lines.push(format!("Origin {origin} · order {order} · alpha {alpha}"));
     if response["yolo"].as_bool().unwrap_or(false) {
         lines.push("Memory and worker budgets lifted".to_owned());
     }
@@ -6642,9 +7086,7 @@ fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String>
     let bit_depth = response["bit_depth"].as_u64().unwrap_or(10);
     if action == "probe" {
         let version = response["version"].as_str().unwrap_or("V4.5");
-        let orientation = response["orientation_name"]
-            .as_str()
-            .unwrap_or("unknown");
+        let orientation = response["orientation_name"].as_str().unwrap_or("unknown");
         let packing = response["packing"].as_u64().unwrap_or(0);
         lines.push(format!(
             "{width} x {height} · {bit_depth}-bit Cineon {version}"
@@ -6701,9 +7143,8 @@ fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
     lines.push(format!(
         "{frames} frames on {sheets} {sheet_word} · {width} x {height} {format}"
     ));
-    let mut details = format!(
-        "{rows} x {columns} grid · {thumb_w} x {thumb_h} thumbnails · {sampling} sampling"
-    );
+    let mut details =
+        format!("{rows} x {columns} grid · {thumb_w} x {thumb_h} thumbnails · {sampling} sampling");
     if let Some(workers) = response["workers"].as_u64() {
         details.push_str(&format!(" · workers {workers}"));
     }
@@ -6798,7 +7239,10 @@ fn format_adaptive_stream_export_lines(response: &OperationValue) -> Vec<String>
         "inspect" => {
             let container = response["container"].as_str().unwrap_or("unknown");
             let duration = response["duration_us"].as_u64().unwrap_or(0);
-            lines.push(format!("Source {container}   ·   {:.2} seconds", duration as f64 / 1_000_000.0));
+            lines.push(format!(
+                "Source {container}   ·   {:.2} seconds",
+                duration as f64 / 1_000_000.0
+            ));
             if let Some(video) = response["video"].as_object() {
                 let width = video["width"].as_u64().unwrap_or(0);
                 let height = video["height"].as_u64().unwrap_or(0);
@@ -6859,7 +7303,8 @@ fn format_adaptive_stream_export_lines(response: &OperationValue) -> Vec<String>
                     .or_else(|| response["workers"].as_u64())
                     .unwrap_or(1);
                 let pref = response["encoder_preference"].as_str().unwrap_or("auto");
-                let mut line = format!("Policy {mode}   ·   {workers} workers   ·   encoder {pref}");
+                let mut line =
+                    format!("Policy {mode}   ·   {workers} workers   ·   encoder {pref}");
                 if response["truncated"].as_bool().unwrap_or(false) {
                     line.push_str("   ·   truncated at max_frames");
                 }
@@ -7299,7 +7744,10 @@ fn format_intake_action(response: &OperationValue) -> Vec<String> {
         } else {
             ':'
         };
-        push_wrapped(&mut lines, format!("Timecode: {h:02}:{m:02}:{s:02}{sep}{f:02}"));
+        push_wrapped(
+            &mut lines,
+            format!("Timecode: {h:02}:{m:02}:{s:02}{sep}{f:02}"),
+        );
     }
     let frames = response["frames"].as_u64().unwrap_or(0);
     let duration = response["duration_ms"].as_u64().unwrap_or(0);
@@ -7316,9 +7764,7 @@ fn format_intake_action(response: &OperationValue) -> Vec<String> {
     if packets > 0 || video_packets > 0 || audio_packets > 0 {
         push_wrapped(
             &mut lines,
-            format!(
-                "Packets: {packets} total  ·  {video_packets} video  ·  {audio_packets} audio"
-            ),
+            format!("Packets: {packets} total  ·  {video_packets} video  ·  {audio_packets} audio"),
         );
     }
     if let Some(output) = response["output"].as_str() {
@@ -7435,7 +7881,9 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     );
     push_wrapped(
         &mut lines,
-        format!("Screen  ·  {cell_size} px cells  ·  {frequency:.3} lines per pixel  ·  {angle:.1}°"),
+        format!(
+            "Screen  ·  {cell_size} px cells  ·  {frequency:.3} lines per pixel  ·  {angle:.1}°"
+        ),
     );
     if angle_step.abs() > f64::EPSILON {
         push_wrapped(
@@ -7469,7 +7917,10 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     }
     let workers = report["workers"].as_u64().unwrap_or(0);
     let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
-    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    push_wrapped(
+        &mut lines,
+        format!("Workers  ·  {workers}  ·  {elapsed} ms"),
+    );
     if let Some(exec) = report.get("execution").filter(|v| v.is_object()) {
         let selected = exec["selected"].as_str().unwrap_or("cpu_scalar");
         let class = exec["device_class"].as_str().unwrap_or("cpu");
@@ -7522,7 +7973,10 @@ fn format_kaleidoscope_lines(response: &OperationValue) -> Vec<String> {
     );
     let kf_count = report["keyframe_count"].as_u64().unwrap_or(0);
     if kf_count > 0 {
-        push_wrapped(&mut lines, format!("Keyframes  ·  {kf_count} active across clip"));
+        push_wrapped(
+            &mut lines,
+            format!("Keyframes  ·  {kf_count} active across clip"),
+        );
     }
     let width = response["width"].as_u64().unwrap_or(0);
     let height = response["height"].as_u64().unwrap_or(0);
@@ -7594,7 +8048,10 @@ fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
     }
     let workers = report["workers"].as_u64().unwrap_or(0);
     let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
-    push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    push_wrapped(
+        &mut lines,
+        format!("Workers  ·  {workers}  ·  {elapsed} ms"),
+    );
     if let Some(bit_depth) = response["bit_depth"].as_u64() {
         let alpha = response["alpha"].as_bool().unwrap_or(false);
         let audio = response["audio_preserved"].as_bool().unwrap_or(false);
@@ -7605,6 +8062,81 @@ fn format_tilt_shift_lines(response: &OperationValue) -> Vec<String> {
                 if alpha { "preserved" } else { "none" },
                 if audio { "preserved" } else { "none" }
             ),
+        );
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
+/// Format a `motion_blur` operation response as human-readable summary lines.
+fn format_motion_blur_lines(response: &OperationValue) -> Vec<String> {
+    let Some(report) = response.get("motion_blur") else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mode = report["mode"].as_str().unwrap_or("directional");
+    let strength = report["strength"].as_f64().unwrap_or(0.0);
+    let angle = report["angle"].as_f64().unwrap_or(0.0);
+    let shutter = report["shutter_angle"].as_f64().unwrap_or(180.0);
+    let blend = report["blend"].as_f64().unwrap_or(1.0);
+    let quality = report["sample_quality"].as_str().unwrap_or("balanced");
+    let samples = report["samples"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Motion blur  ·  {mode}  ·  strength {strength:.1}  ·  shutter {shutter:.1}°"),
+    );
+    let cx = report["center_x"].as_f64().unwrap_or(0.5);
+    let cy = report["center_y"].as_f64().unwrap_or(0.5);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Geometry  ·  angle {angle:.1}°  ·  center ({cx:.2}, {cy:.2})  ·  blend {:.0}%",
+            blend * 100.0
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!("Sampling  ·  {quality} ({samples} taps)"),
+    );
+    if report["temporal"].as_bool().unwrap_or(false) {
+        let applied = if report["temporal_applied"].as_bool().unwrap_or(false) {
+            "active"
+        } else {
+            "single-frame"
+        };
+        let window = report["temporal_window"].as_u64().unwrap_or(1);
+        let decay = report["temporal_decay"].as_f64().unwrap_or(0.5);
+        push_wrapped(
+            &mut lines,
+            format!("Temporal  ·  {applied}  ·  window {window} frames  ·  decay {decay:.2}"),
+        );
+    }
+    let kf = report["keyframes"].as_u64().unwrap_or(0);
+    if kf > 0 {
+        push_wrapped(&mut lines, format!("Keyframes  ·  {kf}"));
+    }
+    let frames = report["frames_processed"].as_u64().unwrap_or(1);
+    let workers = report["workers"].as_u64().unwrap_or(1);
+    let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+    let mode_label = report["memory_mode"].as_str().unwrap_or("standard");
+    push_wrapped(
+        &mut lines,
+        format!("Processed  ·  {frames} frame(s)  ·  {workers} worker(s)  ·  {elapsed} ms ({mode_label})"),
+    );
+    if let Some(cache) = report["max_cached_frames"].as_u64().filter(|&n| n > 0) {
+        push_wrapped(&mut lines, format!("Reader cache  ·  {cache} frame(s)"));
+    }
+    if let Some(bit_depth) = response["bit_depth"].as_u64() {
+        let alpha = if response["alpha"].as_bool().unwrap_or(false) {
+            "with alpha"
+        } else {
+            "opaque"
+        };
+        push_wrapped(
+            &mut lines,
+            format!("Format  ·  {bit_depth}-bit  ·  {alpha}"),
         );
     }
     if let Some(output) = response["output"].as_str() {
@@ -7630,9 +8162,7 @@ fn format_watercolor_effect_lines(response: &OperationValue) -> Vec<String> {
     let smooth = report["temporal_smooth"].as_f64().unwrap_or(0.0);
     push_wrapped(
         &mut lines,
-        format!(
-            "Watercolour painting  ·  wash {wash:.2}  ·  edges {edge:.2}  ·  blend {blend:.2}"
-        ),
+        format!("Watercolour painting  ·  wash {wash:.2}  ·  edges {edge:.2}  ·  blend {blend:.2}"),
     );
     push_wrapped(
         &mut lines,
@@ -7642,10 +8172,7 @@ fn format_watercolor_effect_lines(response: &OperationValue) -> Vec<String> {
         &mut lines,
         format!("Paper  ·  texture {texture:.2}  ·  grain {paper_mean:.3}  ·  {paper_color}"),
     );
-    push_wrapped(
-        &mut lines,
-        format!("Temporal smoothing  ·  {smooth:.2}"),
-    );
+    push_wrapped(&mut lines, format!("Temporal smoothing  ·  {smooth:.2}"));
     let pixels = report["pixels"].as_u64().unwrap_or(0);
     let frames = report["frames"].as_u64().unwrap_or(0);
     let edge_pixels = report["edge_pixels"].as_u64().unwrap_or(0);
@@ -7691,10 +8218,7 @@ fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> 
                 ("Easings", "easings"),
             ] {
                 if let Some(items) = response[key].as_array() {
-                    let names: Vec<_> = items
-                        .iter()
-                        .filter_map(OperationValue::as_str)
-                        .collect();
+                    let names: Vec<_> = items.iter().filter_map(OperationValue::as_str).collect();
                     if !names.is_empty() {
                         push_wrapped(&mut lines, format!("{label}: {}", names.join(", ")));
                     }
@@ -7825,8 +8349,12 @@ fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
         }
         "catalog_genres" => {
             let total = response["total_stations"].as_u64().unwrap_or(0);
-            let genres = response["genres"].as_object().map_or(0, serde_json::Map::len);
-            let countries = response["countries"].as_object().map_or(0, serde_json::Map::len);
+            let genres = response["genres"]
+                .as_object()
+                .map_or(0, serde_json::Map::len);
+            let countries = response["countries"]
+                .as_object()
+                .map_or(0, serde_json::Map::len);
             lines.push(format!(
                 "Station directory: {total} stations across {genres} genres and {countries} countries"
             ));
@@ -7874,7 +8402,9 @@ fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
         "podcast_download" => {
             let show = response["show"].as_str().unwrap_or("Podcast");
             let count = response["episodes_downloaded"].as_u64().unwrap_or(0);
-            lines.push(format!("Podcast download ({show}): {count} episode(s) saved"));
+            lines.push(format!(
+                "Podcast download ({show}): {count} episode(s) saved"
+            ));
         }
         "scheduler_start" | "scheduler_stop" | "scheduler_status" => {
             let sched = &response["scheduler"];
@@ -7947,7 +8477,10 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
             if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
                 let sw = response["scope_width"].as_u64().unwrap_or(0);
                 let sh = response["scope_height"].as_u64().unwrap_or(0);
-                let sfmt = response["scope_format"].as_str().unwrap_or("png").to_ascii_uppercase();
+                let sfmt = response["scope_format"]
+                    .as_str()
+                    .unwrap_or("png")
+                    .to_ascii_uppercase();
                 push_wrapped(
                     &mut lines,
                     format!("Scope image ({sw}x{sh} {sfmt}): {output}"),
@@ -7962,11 +8495,26 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
                             .and_then(|c| c.get("statistics"))
                             .and_then(OperationValue::as_object)
                         {
-                            let low = stats.get("low").and_then(OperationValue::as_u64).unwrap_or(0);
-                            let high = stats.get("high").and_then(OperationValue::as_u64).unwrap_or(0);
-                            let mean = stats.get("mean").and_then(OperationValue::as_f64).unwrap_or(0.0);
-                            let below = stats.get("below").and_then(OperationValue::as_u64).unwrap_or(0);
-                            let above = stats.get("above").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let low = stats
+                                .get("low")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(0);
+                            let high = stats
+                                .get("high")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(0);
+                            let mean = stats
+                                .get("mean")
+                                .and_then(OperationValue::as_f64)
+                                .unwrap_or(0.0);
+                            let below = stats
+                                .get("below")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(0);
+                            let above = stats
+                                .get("above")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(0);
                             parts.push(format!(
                                 "{label} {low}..{high} (mean {mean:.1}, out {below}/{above})"
                             ));
@@ -7981,12 +8529,30 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
                         .get("statistics")
                         .and_then(OperationValue::as_object)
                     {
-                        let low = stats.get("low").and_then(OperationValue::as_u64).unwrap_or(0);
-                        let high = stats.get("high").and_then(OperationValue::as_u64).unwrap_or(0);
-                        let mean = stats.get("mean").and_then(OperationValue::as_f64).unwrap_or(0.0);
-                        let median = stats.get("median").and_then(OperationValue::as_f64).unwrap_or(0.0);
-                        let below = stats.get("below").and_then(OperationValue::as_u64).unwrap_or(0);
-                        let above = stats.get("above").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let low = stats
+                            .get("low")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
+                        let high = stats
+                            .get("high")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
+                        let mean = stats
+                            .get("mean")
+                            .and_then(OperationValue::as_f64)
+                            .unwrap_or(0.0);
+                        let median = stats
+                            .get("median")
+                            .and_then(OperationValue::as_f64)
+                            .unwrap_or(0.0);
+                        let below = stats
+                            .get("below")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
+                        let above = stats
+                            .get("above")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
                         let cols = waveform
                             .get("traces")
                             .and_then(OperationValue::as_array)
@@ -7999,8 +8565,14 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
                         );
                     }
                 }
-                if let Some(vec_scope) = scopes.get("vectorscope").and_then(OperationValue::as_object) {
-                    let cells = vec_scope.get("cells").and_then(OperationValue::as_u64).unwrap_or(0);
+                if let Some(vec_scope) = scopes
+                    .get("vectorscope")
+                    .and_then(OperationValue::as_object)
+                {
+                    let cells = vec_scope
+                        .get("cells")
+                        .and_then(OperationValue::as_u64)
+                        .unwrap_or(0);
                     let stats = vec_scope.get("statistics");
                     let count = stats.and_then(|s| s["count"].as_u64()).unwrap_or(0);
                     let hue = stats.and_then(|s| s["hue"].as_f64()).unwrap_or(0.0);
@@ -8015,7 +8587,10 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
                     );
                 }
                 if let Some(hist) = scopes.get("histogram").and_then(OperationValue::as_object) {
-                    let bins = hist.get("bins").and_then(OperationValue::as_u64).unwrap_or(0);
+                    let bins = hist
+                        .get("bins")
+                        .and_then(OperationValue::as_u64)
+                        .unwrap_or(0);
                     let samples: u64 = hist
                         .get("luma")
                         .and_then(OperationValue::as_array)
@@ -8098,7 +8673,9 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
 /// the cast the samples carry.
 fn clip_color_match_signature_line(signature: &OperationValue) -> String {
     let reading = |value: &OperationValue| {
-        value.as_f64().map_or_else(|| "—".to_owned(), |v| format!("{v:.3}"))
+        value
+            .as_f64()
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.3}"))
     };
     let balance = &signature["white_balance"];
     format!(
@@ -8121,7 +8698,10 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
     let action = response["action"].as_str().unwrap_or("analyze");
     let strength = response["match_strength"].as_f64().unwrap_or(1.0);
     let consistency = response["consistency"].as_str().unwrap_or("sequence");
-    let attributes = response["attributes"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[]);
+    let attributes = response["attributes"]
+        .as_array()
+        .map(|rows| rows.as_slice())
+        .unwrap_or(&[]);
     let names = attributes
         .iter()
         .filter_map(OperationValue::as_str)
@@ -8141,7 +8721,10 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
         }
         push_wrapped(
             &mut lines,
-            format!("  {}", clip_color_match_signature_line(&reference["signature"])),
+            format!(
+                "  {}",
+                clip_color_match_signature_line(&reference["signature"])
+            ),
         );
     }
     // A preview carries the frame it looked at, so the panel shows that
@@ -8151,7 +8734,10 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
         .map(|rows| rows.as_slice())
         .unwrap_or(&[]);
     let shots = if preview.is_empty() {
-        response["shots"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[])
+        response["shots"]
+            .as_array()
+            .map(|rows| rows.as_slice())
+            .unwrap_or(&[])
     } else {
         preview
     };
@@ -8163,11 +8749,17 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
         }
         push_wrapped(
             &mut lines,
-            format!("  Before  {}", clip_color_match_signature_line(&shot["before"])),
+            format!(
+                "  Before  {}",
+                clip_color_match_signature_line(&shot["before"])
+            ),
         );
         push_wrapped(
             &mut lines,
-            format!("  After   {}", clip_color_match_signature_line(&shot["after"])),
+            format!(
+                "  After   {}",
+                clip_color_match_signature_line(&shot["after"])
+            ),
         );
         let exposure = shot["residual"]["exposure"].as_f64().unwrap_or(0.0);
         let contrast = shot["residual"]["contrast"].as_f64().unwrap_or(0.0);
@@ -8180,7 +8772,10 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
             ),
         );
     }
-    let outputs = response["outputs"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[]);
+    let outputs = response["outputs"]
+        .as_array()
+        .map(|rows| rows.as_slice())
+        .unwrap_or(&[]);
     for output in outputs {
         if let Some(path) = output["output"].as_str() {
             push_wrapped(&mut lines, format!("Matched clip: {path}"));
@@ -8190,7 +8785,13 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
                 output["output_format"].as_str(),
             ) {
                 let unit = if frames == 1 { "frame" } else { "frames" };
-                push_wrapped(&mut lines, format!("  {}  ·  {frames} {unit}  ·  {depth}-bit", format.to_uppercase()));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  {}  ·  {frames} {unit}  ·  {depth}-bit",
+                        format.to_uppercase()
+                    ),
+                );
             }
         }
     }
@@ -8303,7 +8904,10 @@ fn encoder_sharing_lines(plan: &OperationValue) -> Vec<String> {
 
 fn saved_note(saved: u64) -> String {
     if saved > 0 {
-        format!("  ·  {saved} encoder{} saved", if saved == 1 { "" } else { "s" })
+        format!(
+            "  ·  {saved} encoder{} saved",
+            if saved == 1 { "" } else { "s" }
+        )
     } else {
         String::new()
     }
@@ -8325,8 +8929,14 @@ fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
         format!("RIST {action}  ·  profile: {profile}  ·  encryption: {enc}"),
     );
     if let Some(cfg) = response["config"].as_object() {
-        let buf = cfg.get("buffer_ms").and_then(OperationValue::as_u64).unwrap_or(200);
-        let mtu = cfg.get("mtu").and_then(OperationValue::as_u64).unwrap_or(1316);
+        let buf = cfg
+            .get("buffer_ms")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(200);
+        let mtu = cfg
+            .get("mtu")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(1316);
         let tunnel = cfg
             .get("tunnel_mode")
             .and_then(OperationValue::as_str)
@@ -8341,7 +8951,11 @@ fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
         );
     }
     if let Some(reachable) = response["reachable"].as_bool() {
-        let status = if reachable { "reachable" } else { "unreachable" };
+        let status = if reachable {
+            "reachable"
+        } else {
+            "unreachable"
+        };
         let responses = response["responses_received"].as_u64().unwrap_or(0);
         let rtt_str = match response["rtt_ms"].as_f64() {
             Some(ms) => format!("{ms:.2} ms"),
@@ -8362,7 +8976,10 @@ fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(bytes) = response["bytes"].as_u64() {
         let pkts = response["packet_count"].as_u64().unwrap_or(0);
-        push_wrapped(&mut lines, format!("Transferred: {bytes} bytes ({pkts} RTP packets)"));
+        push_wrapped(
+            &mut lines,
+            format!("Transferred: {bytes} bytes ({pkts} RTP packets)"),
+        );
     } else if let Some(count) = response["count"].as_u64() {
         push_wrapped(&mut lines, format!("Live media packets: {count}"));
     }
@@ -8391,7 +9008,10 @@ fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
             .get("jitter_ms")
             .and_then(OperationValue::as_f64)
             .unwrap_or(0.0);
-        let qual_display = match stats.get("quality_percent").and_then(OperationValue::as_f64) {
+        let qual_display = match stats
+            .get("quality_percent")
+            .and_then(OperationValue::as_f64)
+        {
             Some(q) => format!("{q:.1}%"),
             None => "unknown".to_string(),
         };
@@ -8486,8 +9106,9 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                         format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
                     ),
                 );
-                if let Some(reason) =
-                    target["failover"]["last_reason"].as_str().filter(|s| !s.is_empty())
+                if let Some(reason) = target["failover"]["last_reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
                 {
                     push_wrapped(&mut lines, format!("Failover reason: {reason}"));
                 }
@@ -8592,9 +9213,7 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                 );
             }
             if let Some(plan) = response["encoder_sharing"].as_object() {
-                lines.extend(encoder_sharing_lines(&OperationValue::Object(
-                    plan.clone(),
-                )));
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(plan.clone())));
             }
         }
         "failover" => {
@@ -8643,9 +9262,7 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                 ),
             );
             if let Some(plan) = response["encoder_sharing"].as_object() {
-                lines.extend(encoder_sharing_lines(&OperationValue::Object(
-                    plan.clone(),
-                )));
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(plan.clone())));
             }
         }
         "fanout" => {
@@ -8701,9 +9318,7 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                 );
             }
             if let Some(plan) = response["encoder_sharing"].as_object() {
-                lines.extend(encoder_sharing_lines(&OperationValue::Object(
-                    plan.clone(),
-                )));
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(plan.clone())));
             }
             let refused = response["refused"]
                 .as_array()
@@ -8889,10 +9504,7 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
             } else if let Some(removed) = response["removed"].as_object() {
                 push_wrapped(
                     &mut lines,
-                    format!(
-                        "Key unbound: {}",
-                        removed["chord"].as_str().unwrap_or("?")
-                    ),
+                    format!("Key unbound: {}", removed["chord"].as_str().unwrap_or("?")),
                 );
             } else if response["triggered"].as_bool().unwrap_or(false) {
                 push_wrapped(
@@ -8999,7 +9611,9 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     if response["defaults"].is_object() {
         let defaults = &response["defaults"];
         let preset = defaults["default_preset"].as_str().unwrap_or("");
-        let resolves = defaults["default_preset_resolves"].as_bool().unwrap_or(false);
+        let resolves = defaults["default_preset_resolves"]
+            .as_bool()
+            .unwrap_or(false);
         let height = defaults["target_height"].as_u64().unwrap_or(0);
         let ai = defaults["ai_refine"].as_bool().unwrap_or(false);
         let containers: Vec<&str> = response["containers"]
@@ -9010,10 +9624,7 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
             .collect();
         lines.push("Restore presets operation".to_owned());
         if let Some(actions) = response["actions"].as_array() {
-            let actions: Vec<&str> = actions
-                .iter()
-                .filter_map(OperationValue::as_str)
-                .collect();
+            let actions: Vec<&str> = actions.iter().filter_map(OperationValue::as_str).collect();
             push_wrapped(&mut lines, format!("Actions: {}", actions.join(", ")));
         }
         push_wrapped(
@@ -9122,7 +9733,10 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
             let width = response["source"]["width"].as_u64().unwrap_or(0);
             let height = response["source"]["height"].as_u64().unwrap_or(0);
             let codec = response["source"]["codec"].as_str().unwrap_or("?");
-            push_wrapped(&mut lines, format!("Source: {path}  ·  {width}x{height} {codec}"));
+            push_wrapped(
+                &mut lines,
+                format!("Source: {path}  ·  {width}x{height} {codec}"),
+            );
         }
         if let Some(path) = response["output"]["path"].as_str() {
             let width = response["output"]["width"].as_u64().unwrap_or(0);
@@ -9130,10 +9744,12 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
             let container = response["output"]["container"].as_str().unwrap_or("?");
             let pictures = response["output"]["pictures"].as_u64().unwrap_or(0);
             let fps = response["output"]["fps"].as_array();
-            let (num, den) = fps.map_or((0, 0), |fps| (
-                fps.first().and_then(OperationValue::as_u64).unwrap_or(0),
-                fps.get(1).and_then(OperationValue::as_u64).unwrap_or(1),
-            ));
+            let (num, den) = fps.map_or((0, 0), |fps| {
+                (
+                    fps.first().and_then(OperationValue::as_u64).unwrap_or(0),
+                    fps.get(1).and_then(OperationValue::as_u64).unwrap_or(1),
+                )
+            });
             let kbps = response["output"]["bitrate_kbps"].as_u64().unwrap_or(0);
             push_wrapped(
                 &mut lines,
@@ -9219,7 +9835,10 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
             let width = response["source"]["width"].as_u64().unwrap_or(0);
             let height = response["source"]["height"].as_u64().unwrap_or(0);
             let codec = response["source"]["codec"].as_str().unwrap_or("?");
-            push_wrapped(&mut lines, format!("Source: {path}  ·  {width}x{height} {codec}"));
+            push_wrapped(
+                &mut lines,
+                format!("Source: {path}  ·  {width}x{height} {codec}"),
+            );
             push_wrapped(&mut lines, format!("Geometry: {sw}x{sh} to {ow}x{oh}"));
         } else {
             lines.push(format!("Plan {id}: {sw}x{sh} -> {ow}x{oh}"));
@@ -9291,7 +9910,10 @@ fn format_timecode_slate_lines(response: &OperationValue) -> Vec<String> {
             if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Output ({format}): {output}"));
             }
-            if let Some(first) = response["first_timecode"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(first) = response["first_timecode"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
                 let last = response["last_timecode"].as_str().unwrap_or("");
                 push_wrapped(&mut lines, format!("Clock: {first} to {last}"));
             } else if let Some(reading) = response["timecode"].as_str().filter(|s| !s.is_empty()) {
@@ -9321,7 +9943,10 @@ fn format_timecode_slate_lines(response: &OperationValue) -> Vec<String> {
             if !enc_parts.is_empty() {
                 push_wrapped(&mut lines, enc_parts.join("  ·  "));
             }
-            if let Some(device) = response["execution_device"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(device) = response["execution_device"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
                 let engine = response["execution_engine"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -9356,7 +9981,9 @@ fn format_timecode_slate_lines(response: &OperationValue) -> Vec<String> {
             let style = response["guide_style"].as_str().unwrap_or("outline");
             push_wrapped(
                 &mut lines,
-                format!("Safe areas  ·  Picture: {width}x{height}{depth_suffix}  ·  Style: {style}"),
+                format!(
+                    "Safe areas  ·  Picture: {width}x{height}{depth_suffix}  ·  Style: {style}"
+                ),
             );
             if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Output ({format}): {output}"));
@@ -9452,7 +10079,10 @@ fn format_render_delay_lines(response: &OperationValue) -> Vec<String> {
                     summary.push_str(&format!("  ·  Budget trimmed: {evicted}"));
                 }
                 push_wrapped(&mut lines, summary);
-                if let Some(err) = report["last_budget_error"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(err) = report["last_budget_error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
                     push_wrapped(&mut lines, format!("{source} budget note: {err}"));
                 }
             }
@@ -9469,6 +10099,106 @@ fn format_render_delay_lines(response: &OperationValue) -> Vec<String> {
             "A capture is running: the delay reaches it on the next frame".to_owned()
         } else {
             "No capture is running: the delay is saved and applies to the next capture".to_owned()
+        },
+    );
+    lines
+}
+
+fn format_source_scroll_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let capture_running = response["capture_running"].as_bool().unwrap_or(false);
+    let default = &response["default"];
+    let speed_x = default["speed_x"].as_f64().unwrap_or(0.0);
+    let speed_y = default["speed_y"].as_f64().unwrap_or(0.0);
+    let edge_mode = default["edge_mode"].as_str().unwrap_or("transparent");
+    let enabled = default["enabled"].as_bool().unwrap_or(false);
+    let paused = default["paused"].as_bool().unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Source scroll  ·  Action: {action}  ·  Default: {} at {speed_x} px/s across, {speed_y} px/s down  ·  Edges: {edge_mode}",
+            if !enabled {
+                "off".to_owned()
+            } else if paused {
+                "paused".to_owned()
+            } else {
+                "on".to_owned()
+            }
+        ),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(scroll) = response.get("scroll") {
+        let speed_x = scroll["speed_x"].as_f64().unwrap_or(0.0);
+        let speed_y = scroll["speed_y"].as_f64().unwrap_or(0.0);
+        let edge_mode = scroll["edge_mode"].as_str().unwrap_or("transparent");
+        let enabled = scroll["enabled"].as_bool().unwrap_or(false);
+        let paused = scroll["paused"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Scroll: {} at {speed_x} px/s across, {speed_y} px/s down  ·  Edges: {edge_mode}",
+                if !enabled {
+                    "off".to_owned()
+                } else if paused {
+                    "paused".to_owned()
+                } else {
+                    "on".to_owned()
+                }
+            ),
+        );
+    }
+    if let Some(applied) = response["applied"].as_bool() {
+        push_wrapped(
+            &mut lines,
+            if applied {
+                "The change reached the running capture".to_owned()
+            } else {
+                "No capture was running to take the change".to_owned()
+            },
+        );
+    }
+    if let Some(removed) = response["removed"].as_bool() {
+        push_wrapped(
+            &mut lines,
+            if removed {
+                "The source's scroll was removed".to_owned()
+            } else {
+                "The source carried no scroll".to_owned()
+            },
+        );
+    }
+    let listed = response["sources"].as_array().map(|a| a.len()).unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Sources with their own scroll: {listed}"),
+    );
+    if let Some(live) = response["capture_sources"].as_array() {
+        if !live.is_empty() {
+            for report in live {
+                let source = report["source"].as_str().unwrap_or("");
+                let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
+                let offset_x = report["offset_x"].as_f64().unwrap_or(0.0);
+                let offset_y = report["offset_y"].as_f64().unwrap_or(0.0);
+                let paused = report["paused"].as_bool().unwrap_or(false);
+                let mut summary = format!(
+                    "{source}: moved {offset_x} px across, {offset_y} px down over {elapsed} ms"
+                );
+                if paused {
+                    summary.push_str("  ·  paused");
+                }
+                push_wrapped(&mut lines, summary);
+            }
+        }
+    }
+    push_wrapped(
+        &mut lines,
+        if capture_running {
+            "A capture is running: the scroll reaches it on the next frame".to_owned()
+        } else {
+            "No capture is running: the scroll is saved and applies to the next capture".to_owned()
         },
     );
     lines
@@ -9504,9 +10234,7 @@ fn format_captions_lines(response: &OperationValue) -> Vec<String> {
         }
         "shift" => {
             let offset = extra["offset_ms"].as_i64().unwrap_or(0);
-            format!(
-                "Shifted captions ({offset:+} ms) · Format: {format} · {cues} {cue_word}"
-            )
+            format!("Shifted captions ({offset:+} ms) · Format: {format} · {cues} {cue_word}")
         }
         "fix_overlaps" => {
             let policy = extra["policy"].as_str().unwrap_or("report");
@@ -9643,9 +10371,7 @@ fn format_caption_burn_in_lines(response: &OperationValue) -> Vec<String> {
         "decode_cea" => {
             let packets = response["packet_count"].as_u64().unwrap_or(0);
             let channel = response["cea_channel"].as_str().unwrap_or("cc1");
-            format!(
-                "Decoded CEA ({channel}) · {packets} packets -> {cues} {cue_word} ({format})"
-            )
+            format!("Decoded CEA ({channel}) · {packets} packets -> {cues} {cue_word} ({format})")
         }
         "live_start" | "live_ingest" | "live_status" => {
             let live = &response["live"];
@@ -9686,10 +10412,16 @@ fn format_caption_burn_in_lines(response: &OperationValue) -> Vec<String> {
     if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Output: {output}"));
     }
-    if let Some(emb) = response["embedded_output"]["output"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(emb) = response["embedded_output"]["output"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
         push_wrapped(&mut lines, format!("Embedded MP4: {emb}"));
     }
-    if let Some(burned) = response["burned_output"]["output"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(burned) = response["burned_output"]["output"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
         push_wrapped(&mut lines, format!("Burned video: {burned}"));
     }
     if let Some(sidecars) = response["sidecars"].as_array().filter(|a| !a.is_empty()) {
@@ -10194,9 +10926,17 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
 fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let recipe = |lines: &mut Vec<String>, plan: &OperationValue| {
-        let Some(format) = plan["output_format"].as_str() else { return };
+        let Some(format) = plan["output_format"].as_str() else {
+            return;
+        };
         let mut parts = vec![format.to_ascii_uppercase()];
-        for key in ["video_codec", "rate_control", "frame_rate", "encoder", "chaptering"] {
+        for key in [
+            "video_codec",
+            "rate_control",
+            "frame_rate",
+            "encoder",
+            "chaptering",
+        ] {
             if let Some(value) = plan[key].as_str().filter(|v| *v != "none" && *v != "audio") {
                 parts.push(match key {
                     "frame_rate" => format!("{value} fps"),
@@ -10205,17 +10945,24 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
                 });
             }
         }
-        for (key, label) in [("crf", "CRF"), ("cqp", "QP"),
-            ("target_bitrate_kbps", "Target kbps"), ("max_bitrate_kbps", "Peak kbps"),
-            ("audio_resync_ms", "Audio offset (ms)"), ("audio_speed_ratio", "Speed")]
-        {
+        for (key, label) in [
+            ("crf", "CRF"),
+            ("cqp", "QP"),
+            ("target_bitrate_kbps", "Target kbps"),
+            ("max_bitrate_kbps", "Peak kbps"),
+            ("audio_resync_ms", "Audio offset (ms)"),
+            ("audio_speed_ratio", "Speed"),
+        ] {
             if plan[key].is_number() {
                 parts.push(format!("{label} {}", plan[key]));
             }
         }
         push_wrapped(lines, parts.join("  ·  "));
     };
-    let peer = match (response["peer_access"].as_bool(), response["peer_ready"].as_bool()) {
+    let peer = match (
+        response["peer_access"].as_bool(),
+        response["peer_ready"].as_bool(),
+    ) {
         (Some(false), _) => "Peer access off",
         (_, Some(true)) => "Peer ready",
         _ => "Peer unavailable",
@@ -10236,9 +10983,7 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
     match response["action"].as_str() {
         Some("status") => {
             let count = response["filed"].as_u64().unwrap_or(0);
-            let pending = response["pending_proposals"]
-                .as_array()
-                .map_or(0, Vec::len);
+            let pending = response["pending_proposals"].as_array().map_or(0, Vec::len);
             let artifacts = response["executed_artifacts"]
                 .as_array()
                 .map_or(0, Vec::len);
@@ -10251,11 +10996,14 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
             if let Some(root) = response["library_root"].as_str() {
                 push_wrapped(&mut lines, format!("Library: {root}"));
             }
-            for item in response["pending_proposals"].as_array().into_iter().flatten() {
-                if let (Some(pid), Some(subject)) = (
-                    item["proposal_id"].as_str(),
-                    item["subject"].as_str(),
-                ) {
+            for item in response["pending_proposals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(pid), Some(subject)) =
+                    (item["proposal_id"].as_str(), item["subject"].as_str())
+                {
                     push_wrapped(&mut lines, format!("Pending: {subject} ({pid})"));
                     recipe(&mut lines, &item["plan"]);
                 }
@@ -10304,8 +11052,15 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
             if let Some(exec) = response.get("execution").filter(|v| v.is_object()) {
                 if let Some(out) = exec["output_path"].as_str() {
                     let bytes = exec["bytes"].as_u64().unwrap_or(0);
-                    let verified = if exec["verified"] == true { "verified" } else { "unverified" };
-                    push_wrapped(&mut lines, format!("Output ({verified}, {bytes} bytes): {out}"));
+                    let verified = if exec["verified"] == true {
+                        "verified"
+                    } else {
+                        "unverified"
+                    };
+                    push_wrapped(
+                        &mut lines,
+                        format!("Output ({verified}, {bytes} bytes): {out}"),
+                    );
                 }
                 if let Some(sha) = exec["sha256"].as_str() {
                     push_wrapped(&mut lines, format!("SHA-256: {sha}"));
@@ -10408,7 +11163,10 @@ fn format_iso_archive_lines(response: &OperationValue) -> Vec<String> {
             if let Some(path) = response["manifest"].as_str().filter(|s| !s.is_empty()) {
                 push_wrapped(&mut lines, format!("Manifest: {path}"));
             }
-            if let Some(sha) = response["expected_sha256"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(sha) = response["expected_sha256"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
                 push_wrapped(&mut lines, format!("Expected SHA-256: {sha}"));
             }
             if let Some(sha) = response["actual_sha256"].as_str().filter(|s| !s.is_empty()) {
@@ -10416,7 +11174,10 @@ fn format_iso_archive_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         "browse" => {
-            let files = response["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let files = response["files"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             push_wrapped(
                 &mut lines,
                 format!(
@@ -10444,7 +11205,10 @@ fn format_iso_archive_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         "extract" => {
-            let files = response["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let files = response["files"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             push_wrapped(
                 &mut lines,
                 format!(
@@ -10609,7 +11373,9 @@ fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
         );
         push_wrapped(
             &mut lines,
-            format!("Error stats: MSE {mse}  ·  RMSE {rmse}  ·  MAE {mae}  ·  Max delta {max_delta}"),
+            format!(
+                "Error stats: MSE {mse}  ·  RMSE {rmse}  ·  MAE {mae}  ·  Max delta {max_delta}"
+            ),
         );
     }
 
@@ -10650,10 +11416,7 @@ fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(&mut lines, format!("Encode: {}", parts.join("  ·  ")));
     }
 
-    if let Some(sidecar) = response["metrics_path"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(sidecar) = response["metrics_path"].as_str().filter(|s| !s.is_empty()) {
         push_wrapped(&mut lines, format!("Metrics sidecar: {sidecar}"));
     }
 
@@ -10664,29 +11427,49 @@ fn viewport_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let area = response.get("viewport").unwrap_or(&response["picture"]);
     let action = response["action"].as_str().unwrap_or_default();
-    lines.push(format!("Preview · {action} · {} × {} px", area["width"], area["height"]));
+    lines.push(format!(
+        "Preview · {action} · {} × {} px",
+        area["width"], area["height"]
+    ));
     if let Some(media) = response.get("media") {
-        let container = media["container"].as_str().unwrap_or_default().to_uppercase();
+        let container = media["container"]
+            .as_str()
+            .unwrap_or_default()
+            .to_uppercase();
         let codec = media["codec"].as_str().unwrap_or_default();
         let depth = media["bit_depth"].as_u64().unwrap_or(8);
         let tc = media["timecode"].as_str().unwrap_or("00:00:00:00");
         let frames = media["frame_count"].as_u64().unwrap_or(1);
         let idx = media["frame_index"].as_u64().unwrap_or(0);
-        lines.push(format!("{container} ({codec}, {depth}-bit) · frame {}/{frames} · {tc}", idx + 1));
+        lines.push(format!(
+            "{container} ({codec}, {depth}-bit) · frame {}/{frames} · {tc}",
+            idx + 1
+        ));
     }
     if let Some(color) = response.get("color") {
         let space = color["space"].as_str().unwrap_or("srgb");
         let transfer = color["transfer"].as_str().unwrap_or("srgb");
         let range = color["range"].as_str().unwrap_or("full");
-        let hdr = if color["hdr"].as_bool().unwrap_or(false) { "HDR" } else { "SDR" };
+        let hdr = if color["hdr"].as_bool().unwrap_or(false) {
+            "HDR"
+        } else {
+            "SDR"
+        };
         let tm = color["tone_map"].as_str().unwrap_or("none");
-        lines.push(format!("Colour · {hdr} {space}/{transfer} ({range}) · tone map {tm}"));
+        lines.push(format!(
+            "Colour · {hdr} {space}/{transfer} ({range}) · tone map {tm}"
+        ));
     }
     if let Some(framing) = response.get("framing") {
         let pan = &framing["pan"];
         let resampler = framing["resampler"].as_str().unwrap_or("lanczos");
-        lines.push(format!("{} · {}% zoom · pan {}, {} px · {resampler}",
-            framing["fit"].as_str().unwrap_or_default(), framing["zoom"], pan["x"], pan["y"]));
+        lines.push(format!(
+            "{} · {}% zoom · pan {}, {} px · {resampler}",
+            framing["fit"].as_str().unwrap_or_default(),
+            framing["zoom"],
+            pan["x"],
+            pan["y"]
+        ));
     }
     if let Some(mae) = response["metrics"]["mae"].as_f64() {
         let psnr = match response["metrics"]["psnr_db"].as_f64() {
@@ -10698,8 +11481,11 @@ fn viewport_lines(response: &OperationValue) -> Vec<String> {
             .as_f64()
             .map(|s| format!(" · SSIM {s:.4}"))
             .unwrap_or_default();
-        lines.push(format!("{} at {} px · MAE {mae:.3} · PSNR {psnr}{ssim}",
-            response["compare_mode"].as_str().unwrap_or_default(), response["split"]["x"]));
+        lines.push(format!(
+            "{} at {} px · MAE {mae:.3} · PSNR {psnr}{ssim}",
+            response["compare_mode"].as_str().unwrap_or_default(),
+            response["split"]["x"]
+        ));
     }
     if let Some(scopes) = response.get("scopes") {
         let wf = &scopes["waveform"]["statistics"];
@@ -10724,36 +11510,72 @@ fn viewport_lines(response: &OperationValue) -> Vec<String> {
     if let Some(path) = response["output"].as_str() {
         push_wrapped(&mut lines, format!("Output · {path}"));
     }
-    if let Some(guides) = response.get("guides").or_else(|| response.get("safe_guides")) {
+    if let Some(guides) = response
+        .get("guides")
+        .or_else(|| response.get("safe_guides"))
+    {
         if guides["title_safe"].is_object() {
             let mut rectangle = |label: &str, rect: &OperationValue| {
-                lines.push(format!("{label} · {} × {} at {}, {}",
-                    rect["width"], rect["height"], rect["x"], rect["y"]));
+                lines.push(format!(
+                    "{label} · {} × {} at {}, {}",
+                    rect["width"], rect["height"], rect["x"], rect["y"]
+                ));
             };
             rectangle("Title safe", &guides["title_safe"]);
             rectangle("Action safe", &guides["action_safe"]);
             if action == "guides" {
                 rectangle("16:9 matte", &guides["mattes"]["sixteen_by_nine"]);
                 rectangle("4:3 matte", &guides["mattes"]["four_by_three"]);
-                lines.push(format!("Thirds · vertical {} and {} · horizontal {} and {}",
-                    guides["thirds"]["vertical"][0], guides["thirds"]["vertical"][1],
-                    guides["thirds"]["horizontal"][0], guides["thirds"]["horizontal"][1]));
-                lines.push(format!("Crosshair · {}, {}", guides["crosshair"]["x"], guides["crosshair"]["y"]));
+                lines.push(format!(
+                    "Thirds · vertical {} and {} · horizontal {} and {}",
+                    guides["thirds"]["vertical"][0],
+                    guides["thirds"]["vertical"][1],
+                    guides["thirds"]["horizontal"][0],
+                    guides["thirds"]["horizontal"][1]
+                ));
+                lines.push(format!(
+                    "Crosshair · {}, {}",
+                    guides["crosshair"]["x"], guides["crosshair"]["y"]
+                ));
             }
         }
     }
     lines
 }
 
-fn audio_session_pid(session: &OperationValue) -> Option<u32> {
-    u32::try_from(session["pid"].as_u64()?).ok().filter(|pid| *pid > 0)
+// Source and output often share the same long directory prefix. Keep
+// filenames visible when the field is at rest, without changing the path.
+fn phaser_path_label(value: &str, width: i32) -> String {
+    let visible = (width.saturating_sub(8) / 11).max(2) as usize;
+    let count = value.chars().count();
+    if count <= visible {
+        value.to_owned()
+    } else {
+        let tail = value.chars().skip(count - visible + 1).collect::<String>();
+        format!("…{tail}")
+    }
 }
 
-fn audio_session_choices(sessions: &[OperationValue]) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+fn audio_session_pid(session: &OperationValue) -> Option<u32> {
+    u32::try_from(session["pid"].as_u64()?)
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+fn audio_session_choices(
+    sessions: &[OperationValue],
+) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
     sessions.iter().enumerate().flat_map(|(index, session)| {
-        let windows = session["windows"].as_array().into_iter().flatten()
-            .enumerate().filter_map(move |(n, window)| {
-                window["window"].as_str().filter(|s| !s.is_empty()).map(|_| (index, Some(n)))
+        let windows = session["windows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(move |(n, window)| {
+                window["window"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|_| (index, Some(n)))
             });
         std::iter::once((index, None)).chain(windows)
     })
@@ -10766,7 +11588,10 @@ fn audio_session_label(session: &OperationValue) -> String {
     let name = session["name"].as_str().unwrap_or("Unknown application");
     let mut line = format!("{pid}  ·  {name}");
     for key in ["window", "executable", "detail"] {
-        if let Some(detail) = session[key].as_str().filter(|s| !s.is_empty() && *s != name) {
+        if let Some(detail) = session[key]
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != name)
+        {
             line.push_str(&format!("  ·  {detail}"));
         }
     }
@@ -10844,8 +11669,11 @@ fn audio_recording_lines(lines: &mut Vec<String>, track: &OperationValue) {
 
 fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
-    let tracks = response["tracks"].as_array().map(Vec::as_slice)
-        .filter(|rows| !rows.is_empty()).unwrap_or_else(|| std::slice::from_ref(response));
+    let tracks = response["tracks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .filter(|rows| !rows.is_empty())
+        .unwrap_or_else(|| std::slice::from_ref(response));
     for track in tracks {
         audio_track_lines(&mut lines, track);
     }
@@ -10855,11 +11683,16 @@ fn format_per_app_audio_lines(response: &OperationValue) -> Vec<String> {
 fn audio_track_lines(lines: &mut Vec<String>, response: &OperationValue) {
     match response["status"].as_str().unwrap_or("") {
         "ok" => {
-            let Some(sessions) = response["sessions"].as_array() else { return };
+            let Some(sessions) = response["sessions"].as_array() else {
+                return;
+            };
             let count = sessions.len();
             push_wrapped(
                 lines,
-                format!("{count} audio-producing process{} reported", if count == 1 { "" } else { "es" }),
+                format!(
+                    "{count} audio-producing process{} reported",
+                    if count == 1 { "" } else { "es" }
+                ),
             );
             for session in sessions {
                 push_wrapped(lines, audio_session_label(session));
@@ -10871,7 +11704,10 @@ fn audio_track_lines(lines: &mut Vec<String>, response: &OperationValue) {
             let frames = response["frames"].as_u64().unwrap_or(0);
             let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
             let bytes = response["bytes"].as_u64().unwrap_or(0);
-            push_wrapped(lines, format!("Recording stopped  ·  {}", audio_track_label(response)));
+            push_wrapped(
+                lines,
+                format!("Recording stopped  ·  {}", audio_track_label(response)),
+            );
             push_wrapped(lines, output);
             push_wrapped(
                 lines,
@@ -10946,8 +11782,11 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     let position = report["position_ms"].as_u64().unwrap_or_default();
     lines.push(format!(
         "{state}  ·  Title {} of {}  ·  Chapter {}  ·  {}.{:03}",
-        report["current_title"], report["title_count"], report["current_chapter"],
-        format_duration_ms(position), position % 1000
+        report["current_title"],
+        report["title_count"],
+        report["current_chapter"],
+        format_duration_ms(position),
+        position % 1000
     ));
     let track = |key: &str| match report[key].as_u64() {
         Some(0) | None => "off".to_owned(),
@@ -10955,7 +11794,9 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     };
     lines.push(format!(
         "Angle {}  ·  Audio {}  ·  Subtitles {}  ·  Repeat delay {} ms",
-        report["current_angle"], track("current_audio"), track("current_subtitle"),
+        report["current_angle"],
+        track("current_audio"),
+        track("current_subtitle"),
         report["repeat_delay_ms"]
     ));
     if pb["media_backed"] == true {
@@ -10966,7 +11807,12 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
         let src_kind = pb["source_kind"].as_str().unwrap_or("directory");
         let audio_info = pb["audio_codec"]
             .as_str()
-            .map(|c| format!("  ·  {c} {} smp", pb["audio_samples_decoded"].as_u64().unwrap_or(0)))
+            .map(|c| {
+                format!(
+                    "  ·  {c} {} smp",
+                    pb["audio_samples_decoded"].as_u64().unwrap_or(0)
+                )
+            })
             .unwrap_or_default();
         lines.push(format!(
             "Engine {codec} {w}×{h} ({frames} frames){audio_info}  ·  {src_kind}"
@@ -10980,14 +11826,27 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
         }
     }
     for title in report["titles"].as_array().into_iter().flatten() {
-        let languages = title["audio_tracks"].as_array().into_iter().flatten()
-            .filter_map(|track| track["language"].as_str()).collect::<Vec<_>>();
-        push_wrapped(&mut lines, format!(
-            "Title {}  ·  {} chapters  ·  {} angles  ·  Audio {}  ·  {} subtitle tracks",
-            title["title"], title["chapters"], title["angles"],
-            if languages.is_empty() { "none".into() } else { languages.join(", ") },
-            title["subtitle_tracks"]
-        ));
+        let languages = title["audio_tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|track| track["language"].as_str())
+            .collect::<Vec<_>>();
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Title {}  ·  {} chapters  ·  {} angles  ·  Audio {}  ·  {} subtitle tracks",
+                title["title"],
+                title["chapters"],
+                title["angles"],
+                if languages.is_empty() {
+                    "none".into()
+                } else {
+                    languages.join(", ")
+                },
+                title["subtitle_tracks"]
+            ),
+        );
     }
     lines
 }
@@ -10997,36 +11856,102 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "silence_splitting" {
+            let mut lines = vec![format!(
+                "{} quiet intervals   ·   {} segments   ·   {} Hz   ·   {} workers",
+                resp["silences"].as_array().map_or(0, Vec::len),
+                resp["segment_count"],
+                resp["sample_rate"],
+                resp["workers"]
+            )];
+            if let Some(path) = resp["output"].as_str() {
+                push_wrapped(&mut lines, format!("Saved to {path}"));
+            } else if resp["segment_count"] == 0 {
+                lines.push("No audible segment meets the minimum length.".into());
+            } else {
+                lines.push("Preview of source times. Choose Split or Chapters to export.".into());
+            }
+            for s in resp["segments"].as_array().into_iter().flatten() {
+                lines.push(format!(
+                    "{}    {} – {} ms    ·    {} ms",
+                    s["index"], s["start_ms"], s["end_ms"], s["duration_ms"]
+                ));
+            }
+            for gap in resp["silences"].as_array().into_iter().flatten() {
+                lines.push(format!(
+                    "Quiet    {} – {} ms",
+                    gap["start_ms"], gap["end_ms"]
+                ));
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "media_metadata" {
             let mut lines = vec![format!(
                 "Read {}   ·   Failed {}   ·   Workers {}",
                 resp["files_ok"], resp["files_failed"], resp["workers"]
             )];
             for file in resp["files"].as_array().into_iter().flatten() {
-                push_wrapped(&mut lines, format!("{}   ·   {} bytes   ·   {}",
-                    file["container"].as_str().unwrap_or_default(), file["size_bytes"],
-                    file["path"].as_str().unwrap_or_default()));
-                for error in file["errors"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}   ·   {} bytes   ·   {}",
+                        file["container"].as_str().unwrap_or_default(),
+                        file["size_bytes"],
+                        file["path"].as_str().unwrap_or_default()
+                    ),
+                );
+                for error in file["errors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(OperationValue::as_str)
+                {
                     push_wrapped(&mut lines, format!("Error: {error}"));
                 }
-                for group in ["descriptive", "technical", "streams", "chapters", "cover_art"] {
+                for group in [
+                    "descriptive",
+                    "technical",
+                    "streams",
+                    "chapters",
+                    "cover_art",
+                ] {
                     let records = &file[group];
-                    let rows = records.as_array().map(Vec::as_slice)
+                    let rows = records
+                        .as_array()
+                        .map(Vec::as_slice)
                         .unwrap_or_else(|| std::slice::from_ref(records));
                     for row in rows {
-                        let details = row.as_object().into_iter().flatten()
+                        let details = row
+                            .as_object()
+                            .into_iter()
+                            .flatten()
                             .filter(|(key, _)| key.as_str() != "data")
                             .map(|(key, value)| {
                                 let text = match value {
                                     OperationValue::String(text) => text.clone(),
-                                    OperationValue::Array(items) => items.iter().filter_map(OperationValue::as_str).collect::<Vec<_>>().join(", "),
-                                    OperationValue::Object(tags) => tags.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
+                                    OperationValue::Array(items) => items
+                                        .iter()
+                                        .filter_map(OperationValue::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
+                                    OperationValue::Object(tags) => tags
+                                        .iter()
+                                        .map(|(k, v)| {
+                                            format!("{k} {}", v.as_str().unwrap_or_default())
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", "),
                                     other => other.to_string(),
                                 };
                                 format!("{} {text}", key.replace('_', " "))
-                            }).collect::<Vec<_>>().join("   ·   ");
+                            })
+                            .collect::<Vec<_>>()
+                            .join("   ·   ");
                         if !details.is_empty() {
-                            push_wrapped(&mut lines, format!("{}   ·   {details}", group.replace('_', " ")));
+                            push_wrapped(
+                                &mut lines,
+                                format!("{}   ·   {details}", group.replace('_', " ")),
+                            );
                         }
                     }
                 }
@@ -11035,41 +11960,77 @@ fn operation_result_lines(
         }
         if kind == "job_notifications" {
             let mut lines = Vec::new();
-            let switch = |key: &str| if resp["settings"][key] == true { "on" } else { "off" };
+            let switch = |key: &str| {
+                if resp["settings"][key] == true {
+                    "on"
+                } else {
+                    "off"
+                }
+            };
             match resp["action"].as_str() {
                 Some("clear") => lines.push(format!("{} notifications cleared", resp["cleared"])),
                 Some("configure") => {
-                    lines.push(format!("Saved   ·   Success {}   ·   Failure {}   ·   Desktop {}   ·   Sound {}",
-                        switch("success"), switch("failure"), switch("desktop"), switch("sound")));
+                    lines.push(format!(
+                        "Saved   ·   Success {}   ·   Failure {}   ·   Desktop {}   ·   Sound {}",
+                        switch("success"),
+                        switch("failure"),
+                        switch("desktop"),
+                        switch("sound")
+                    ));
                     if resp["settings"]["quiet_enabled"] == true {
-                        lines.push(format!("Quiet hours   ·   {} to {} local time",
+                        lines.push(format!(
+                            "Quiet hours   ·   {} to {} local time",
                             resp["settings"]["quiet_start"].as_str().unwrap_or_default(),
-                            resp["settings"]["quiet_end"].as_str().unwrap_or_default()));
+                            resp["settings"]["quiet_end"].as_str().unwrap_or_default()
+                        ));
                     }
                 }
                 _ => {
                     let status = if resp["settings_unavailable"] == true {
                         "Settings unavailable".to_owned()
                     } else {
-                        format!("Desktop {}   ·   Sound {}", switch("desktop"), switch("sound"))
+                        format!(
+                            "Desktop {}   ·   Sound {}",
+                            switch("desktop"),
+                            switch("sound")
+                        )
                     };
-                    lines.push(format!("{} notifications   ·   Newest first   ·   {status}", resp["total"]));
+                    lines.push(format!(
+                        "{} notifications   ·   Newest first   ·   {status}",
+                        resp["total"]
+                    ));
                     if resp["unreadable"].as_u64().unwrap_or(0) > 0 {
-                        lines.push(format!("Warning: {} entries could not be read", resp["unreadable"]));
+                        lines.push(format!(
+                            "Warning: {} entries could not be read",
+                            resp["unreadable"]
+                        ));
                     }
                     for item in resp["entries"].as_array().into_iter().flatten() {
-                        let kind = if item["kind"] == "disc" { "Disc" } else { "Conversion" };
-                        let result = if item["event"] == "success" { "finished" } else { "failed" };
+                        let kind = if item["kind"] == "disc" {
+                            "Disc"
+                        } else {
+                            "Conversion"
+                        };
+                        let result = if item["event"] == "success" {
+                            "finished"
+                        } else {
+                            "failed"
+                        };
                         let delivery = match item["delivery"].as_str() {
                             Some("quiet") => "Quiet hours",
-                            Some("submitted") if item["sound_requested"] == true => "Desktop with sound requested",
+                            Some("submitted") if item["sound_requested"] == true => {
+                                "Desktop with sound requested"
+                            }
                             Some("submitted") => "Desktop",
                             Some("history_only") => "History only",
                             Some("settings_unavailable") => "Settings unavailable",
                             _ => "Desktop unavailable",
                         };
-                        lines.push(format!("{}    ·    {kind} {result}    ·    {delivery}    ·    {}",
-                            item["local_time"].as_str().unwrap_or_default(), item["name"].as_str().unwrap_or_default()));
+                        lines.push(format!(
+                            "{}    ·    {kind} {result}    ·    {delivery}    ·    {}",
+                            item["local_time"].as_str().unwrap_or_default(),
+                            item["name"].as_str().unwrap_or_default()
+                        ));
                     }
                 }
             }
@@ -11079,7 +12040,10 @@ fn operation_result_lines(
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
                 "Breaks found  {}  ·  Cuts applied  {}  ·  Chapters  {}  ·  Retained  {} ms",
-                count("breaks"), count("cuts"), count("markers"), resp["duration_ms"]
+                count("breaks"),
+                count("cuts"),
+                count("markers"),
+                resp["duration_ms"]
             )];
             if let (Some(chunk), Some(audio), Some(peak)) = (
                 resp["effective_stream_chunk_bytes"].as_u64(),
@@ -11094,36 +12058,77 @@ fn operation_result_lines(
                 lines.push("Review the proposed intervals under Export → Cuts. Removing every row keeps the full recording.".into());
             }
             for key in ["output", "sidecar"] {
-                if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines, format!("Saved {path}")); }
+                if let Some(path) = resp[key].as_str() {
+                    push_wrapped(&mut lines, format!("Saved {path}"));
+                }
             }
             for item in resp["breaks"].as_array().into_iter().flatten() {
-                let cues = item["cues"].as_array().into_iter().flatten()
-                    .filter_map(OperationValue::as_str).collect::<Vec<_>>().join(", ");
-                lines.push(format!("Detected {} – {} ms  ·  score {}  ·  {cues}", item["start_ms"], item["end_ms"], item["score"]));
+                let cues = item["cues"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!(
+                    "Detected {} – {} ms  ·  score {}  ·  {cues}",
+                    item["start_ms"], item["end_ms"], item["score"]
+                ));
             }
             for item in resp["cuts"].as_array().into_iter().flatten() {
-                lines.push(format!("Removed {} – {} ms", item["start_ms"], item["end_ms"]));
+                lines.push(format!(
+                    "Removed {} – {} ms",
+                    item["start_ms"], item["end_ms"]
+                ));
             }
             for item in resp["markers"].as_array().into_iter().flatten() {
-                lines.push(format!("{} ms  ·  {}", item["at_ms"], item["label"].as_str().unwrap_or_default()));
+                lines.push(format!(
+                    "{} ms  ·  {}",
+                    item["at_ms"],
+                    item["label"].as_str().unwrap_or_default()
+                ));
             }
             return Some((lines, "Page"));
         }
         if kind == "spherical_video" {
-            let layout = if resp["effective"].is_object() { &resp["effective"] } else { resp };
+            let layout = if resp["effective"].is_object() {
+                &resp["effective"]
+            } else {
+                resp
+            };
             let projection = match resp["action"].as_str() {
                 Some("preview" | "still" | "reframe") => "Rectilinear view".to_owned(),
-                _ => format!("{}    {}", layout["projection"].as_str().unwrap_or_default().replace('_', " "),
-                    layout["stereo"].as_str().unwrap_or_default().replace('_', " ")),
+                _ => format!(
+                    "{}    {}",
+                    layout["projection"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .replace('_', " "),
+                    layout["stereo"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .replace('_', " ")
+                ),
             };
             let mut lines = vec![
-                format!("{} × {} pixels    {} frames    {}/{} fps",resp["width"],resp["height"],resp["frames"],resp["fps_num"],resp["fps_den"]),
+                format!(
+                    "{} × {} pixels    {} frames    {}/{} fps",
+                    resp["width"], resp["height"], resp["frames"], resp["fps_num"], resp["fps_den"]
+                ),
                 projection,
             ];
-            if let Some(count) = resp["audio_tracks"].as_u64() { lines.push(format!("{count} audio tracks")); }
-            if let Some(n) = resp["render_threads"].as_u64() { lines.push(format!("{n} render threads")); }
-            if let Some(rate) = resp["bitrate_kbps"].as_u64() { lines.push(format!("Target {rate} kbps")); }
-            if let Some(file) = resp["output"].as_str() { lines.push(file.to_owned()); }
+            if let Some(count) = resp["audio_tracks"].as_u64() {
+                lines.push(format!("{count} audio tracks"));
+            }
+            if let Some(n) = resp["render_threads"].as_u64() {
+                lines.push(format!("{n} render threads"));
+            }
+            if let Some(rate) = resp["bitrate_kbps"].as_u64() {
+                lines.push(format!("Target {rate} kbps"));
+            }
+            if let Some(file) = resp["output"].as_str() {
+                lines.push(file.to_owned());
+            }
             return Some((lines, "Page"));
         }
         if kind == "autopilot" {
@@ -11138,9 +12143,15 @@ fn operation_result_lines(
         if kind == "time_remap" {
             let mut lines = Vec::new();
             if let Some(frames) = resp["video_frames"].as_u64() {
-                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+                lines.push(format!(
+                    "{frames} video frames   ·   {} × {} pixels",
+                    resp["width"], resp["height"]
+                ));
             }
-            if let Some(frames) = resp["audio_frames"].as_u64().or_else(|| resp["frames"].as_u64()) {
+            if let Some(frames) = resp["audio_frames"]
+                .as_u64()
+                .or_else(|| resp["frames"].as_u64())
+            {
                 let tracks = resp["audio_tracks"].as_u64().unwrap_or_default();
                 let unit = if tracks == 1 { "track" } else { "tracks" };
                 lines.push(format!("{frames} audio frames   ·   {tracks} {unit}"));
@@ -11156,12 +12167,17 @@ fn operation_result_lines(
         if kind == "frame_interpolation" {
             let mut lines = Vec::new();
             if let Some(frames) = resp["video_frames"].as_u64() {
-                lines.push(format!("{frames} video frames   ·   {} × {} pixels", resp["width"], resp["height"]));
+                lines.push(format!(
+                    "{frames} video frames   ·   {} × {} pixels",
+                    resp["width"], resp["height"]
+                ));
             }
             if let Some(detail) = resp["execution"]["frame_interpolation"].as_object() {
                 if let Some(source_frames) = detail["source_frames"].as_u64() {
                     let generated = detail["generated_frames"].as_u64().unwrap_or_default();
-                    lines.push(format!("{source_frames} source frames   ·   {generated} generated"));
+                    lines.push(format!(
+                        "{source_frames} source frames   ·   {generated} generated"
+                    ));
                 }
                 let numerator = detail["target_fps_num"].as_u64().unwrap_or_default();
                 let denominator = detail["target_fps_den"].as_u64().unwrap_or(1).max(1);
@@ -11304,12 +12320,27 @@ fn operation_result_lines(
             return Some((format_remote_lines(resp), "Disc"));
         }
         if kind == "photo_slideshow" {
-            let mut lines = vec![format!("{} {}   ·   {:.2} seconds   ·   {} × {}   ·   {}",
-                resp["images"], if resp["images"] == 1 { "photo" } else { "photos" },
+            let mut lines = vec![format!(
+                "{} {}   ·   {:.2} seconds   ·   {} × {}   ·   {}",
+                resp["images"],
+                if resp["images"] == 1 {
+                    "photo"
+                } else {
+                    "photos"
+                },
                 resp["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.,
-                resp["width"], resp["height"],
-                if resp["audio_tracks"] == 1 { "With soundtrack" } else { "Silent" })];
-            push_wrapped(&mut lines, format!("Saved to {}", resp["output"].as_str().unwrap_or_default()));
+                resp["width"],
+                resp["height"],
+                if resp["audio_tracks"] == 1 {
+                    "With soundtrack"
+                } else {
+                    "Silent"
+                }
+            )];
+            push_wrapped(
+                &mut lines,
+                format!("Saved to {}", resp["output"].as_str().unwrap_or_default()),
+            );
             return Some((lines, "Movie"));
         }
         if kind == "render_queue" && resp["jobs"].is_array() {
@@ -11423,7 +12454,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
-        if kind == "radio_podcast" && matches!(resp["action"].as_str(), Some("status" | "record_station" | "podcast_refresh")) {
+        if kind == "radio_podcast"
+            && matches!(
+                resp["action"].as_str(),
+                Some("status" | "record_station" | "podcast_refresh")
+            )
+        {
             let mut lines = Vec::new();
             let act = resp["action"].as_str().unwrap_or("status");
             match act {
@@ -11515,6 +12551,46 @@ fn operation_result_lines(
         }
         if kind == "audio_tremolo" {
             return Some((format_tremolo_lines(resp), "Page"));
+        }
+        if kind == "audio_phaser" {
+            let mut lines = vec![
+                format!(
+                    "Audio phaser  ·  {} stages  ·  {} Hz center",
+                    resp["stages"], resp["center_hz"]
+                ),
+                format!(
+                    "Sweep {} Hz  ·  Depth {}  ·  Stereo {}°",
+                    resp["rate_hz"], resp["depth"], resp["stereo_phase_deg"]
+                ),
+                format!(
+                    "Feedback {}  ·  Wet {:.1}%",
+                    resp["feedback"],
+                    resp["mix"].as_f64().unwrap_or_default() * 100.0
+                ),
+            ];
+            for track in resp["tracks"].as_array().into_iter().flatten() {
+                let frames = track["frames"]
+                    .as_u64()
+                    .map(|n| format!("  ·  {n} frames"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "Track {}  ·  {} ch  ·  {} Hz{frames}  ·  {}",
+                    track["track"],
+                    track["channels"],
+                    track["sample_rate"],
+                    if track["processed"] == true {
+                        "Phased"
+                    } else {
+                        "Dry"
+                    }
+                ));
+            }
+            lines.push(format!("CPU workers used  {}", resp["workers_used"]));
+            push_wrapped(
+                &mut lines,
+                resp["output"].as_str().unwrap_or_default().to_owned(),
+            );
+            return Some((lines, "Page"));
         }
         if kind == "audio_reverb" {
             let lines = format_audio_reverb_lines(resp);
@@ -11636,6 +12712,38 @@ fn operation_result_lines(
                 return Some((lines, "Tilt-shift"));
             }
         }
+        if kind == "motion_blur" {
+            let lines = format_motion_blur_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Blur"));
+            }
+        }
+        if kind == "bloom_effect" {
+            let report = &resp["bloom_effect"];
+            let mut lines = Vec::new();
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Bloom lighting  ·  {} × {}  ·  {} frame(s)  ·  {} workers",
+                    resp["width"], resp["height"], resp["frames"], report["workers"]
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{} highlight pixels  ·  Radius {} px  ·  Tint {}  ·  Blend {}",
+                    report["highlight_pixels"],
+                    report["radius"],
+                    report["tint"].as_str().unwrap_or_default(),
+                    report["blend"]
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Output  {}", resp["output"].as_str().unwrap_or_default()),
+            );
+            return Some((lines, "Bloom"));
+        }
         if kind == "watercolor_effect" {
             let lines = format_watercolor_effect_lines(resp);
             if !lines.is_empty() {
@@ -11669,23 +12777,36 @@ fn operation_result_lines(
         if kind == "conversion_profiles" {
             let mut lines = vec![];
             for goal in resp["goals"].as_array().into_iter().flatten() {
-                lines.push(format!("{} · {}", goal["id"].as_str()?, goal["label"].as_str()?));
+                lines.push(format!(
+                    "{} · {}",
+                    goal["id"].as_str()?,
+                    goal["label"].as_str()?
+                ));
             }
             for id in resp["saved"].as_array().into_iter().flatten() {
                 lines.push(format!("Saved · {}", id.as_str()?));
             }
             if let Some(profile) = resp.get("profile") {
-                lines.push(format!("{} · {} · {}",profile["codec"].as_str()?,
-                    profile["container"].as_str()?,profile["rate_control"].as_str()?));
+                lines.push(format!(
+                    "{} · {} · {}",
+                    profile["codec"].as_str()?,
+                    profile["container"].as_str()?,
+                    profile["rate_control"].as_str()?
+                ));
             }
             if let Some(count) = resp.get("converted") {
-                lines.push(format!("{count} converted · {} failed",resp["failed"]));
+                lines.push(format!("{count} converted · {} failed", resp["failed"]));
                 for err in resp["errors"].as_array().into_iter().flatten() {
-                    push_wrapped(&mut lines,format!("{} · {}",err["source"].as_str()?,err["error"].as_str()?));
+                    push_wrapped(
+                        &mut lines,
+                        format!("{} · {}", err["source"].as_str()?, err["error"].as_str()?),
+                    );
                 }
             }
-            for key in ["media","xml","manifest"] {
-                if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines,path.to_owned()); }
+            for key in ["media", "xml", "manifest"] {
+                if let Some(path) = resp[key].as_str() {
+                    push_wrapped(&mut lines, path.to_owned());
+                }
             }
             return Some((lines, "Conversion profiles"));
         }
@@ -11751,7 +12872,11 @@ fn operation_result_lines(
         }
         if matches!(
             kind,
-            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+            "audio_loudness"
+                | "audio_mastering"
+                | "audio_route"
+                | "speech_boost"
+                | "live_voice_chain"
         ) {
             let lines = format_audio_operation_lines(kind, resp);
             if !lines.is_empty() {
@@ -11769,12 +12894,29 @@ fn operation_result_lines(
             let mut lines = vec![match resp["action"].as_str()? {
                 "scan" => format!("{} media items", count("count")),
                 "read" => format!("{} metadata documents", count("count")),
-                "export" if resp["dry_run"] == true => format!("Dry run \u{b7} {} planned \u{b7} {} skipped", count("planned"), count("skipped")),
-                "export" | "extract_art" => format!("{} written \u{b7} {} skipped", count("written"), count("skipped")),
-                "embed_art" => format!("Embedded {} \u{b7} {} bytes", resp["format"].as_str()?, count("bytes")),
+                "export" if resp["dry_run"] == true => format!(
+                    "Dry run \u{b7} {} planned \u{b7} {} skipped",
+                    count("planned"),
+                    count("skipped")
+                ),
+                "export" | "extract_art" => format!(
+                    "{} written \u{b7} {} skipped",
+                    count("written"),
+                    count("skipped")
+                ),
+                "embed_art" => format!(
+                    "Embedded {} \u{b7} {} bytes",
+                    resp["format"].as_str()?,
+                    count("bytes")
+                ),
                 _ => return None,
             }];
-            for error in resp["errors"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
+            for error in resp["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(OperationValue::as_str)
+            {
                 push_wrapped(&mut lines, format!("Error: {error}"));
             }
             for field in ["output", "target"] {
@@ -11784,35 +12926,54 @@ fn operation_result_lines(
             }
             for key in ["items", "documents", "plans", "files"] {
                 for row in resp[key].as_array().into_iter().flatten() {
-                    if let (Some(title), Some(kind)) = (row["title"].as_str(), row["kind"].as_str()) {
+                    if let (Some(title), Some(kind)) = (row["title"].as_str(), row["kind"].as_str())
+                    {
                         let mut description = format!("{title} \u{b7} {kind}");
-                        if let (Some(season), Some(episode)) = (row["season"].as_u64(), row["episode"].as_u64()) {
+                        if let (Some(season), Some(episode)) =
+                            (row["season"].as_u64(), row["episode"].as_u64())
+                        {
                             description.push_str(&format!(" \u{b7} S{season:02}E{episode:02}"));
                         }
-                        if let (Some(width), Some(height)) = (row["cover"]["width"].as_u64(), row["cover"]["height"].as_u64()) {
+                        if let (Some(width), Some(height)) = (
+                            row["cover"]["width"].as_u64(),
+                            row["cover"]["height"].as_u64(),
+                        ) {
                             description.push_str(&format!(" \u{b7} cover {width} \u{d7} {height}"));
                         }
                         push_wrapped(&mut lines, description);
                     }
-                    if let Some(path) = row.get("written").or_else(||row.get("path")).and_then(OperationValue::as_str) {
+                    if let Some(path) = row
+                        .get("written")
+                        .or_else(|| row.get("path"))
+                        .and_then(OperationValue::as_str)
+                    {
                         push_wrapped(&mut lines, path.to_owned());
                     }
                     if let Some(nfo) = row["nfo"].as_str() {
                         push_wrapped(&mut lines, format!("NFO \u{b7} {nfo}"));
                     }
                     for art in row["art"].as_array().into_iter().flatten() {
-                        if let (Some(role), Some(path)) = (art["role"].as_str(), art["path"].as_str()) {
+                        if let (Some(role), Some(path)) =
+                            (art["role"].as_str(), art["path"].as_str())
+                        {
                             push_wrapped(&mut lines, format!("{role} \u{b7} {path}"));
                         }
                     }
                     for write in row["writes"].as_array().into_iter().flatten() {
                         if let Some(path) = write["path"].as_str() {
-                            push_wrapped(&mut lines, format!("{} \u{b7} {path}", write["action"].as_str().unwrap_or("")));
+                            push_wrapped(
+                                &mut lines,
+                                format!("{} \u{b7} {path}", write["action"].as_str().unwrap_or("")),
+                            );
                         }
                     }
                     for field in row["document"]["children"].as_array().into_iter().flatten() {
-                        if let (Some(name), Some(text)) = (field["name"].as_str(), field["text"].as_str()) {
-                            if !text.trim().is_empty() { push_wrapped(&mut lines, format!("{name} \u{b7} {text}")); }
+                        if let (Some(name), Some(text)) =
+                            (field["name"].as_str(), field["text"].as_str())
+                        {
+                            if !text.trim().is_empty() {
+                                push_wrapped(&mut lines, format!("{name} \u{b7} {text}"));
+                            }
                         }
                     }
                 }
@@ -11833,6 +12994,12 @@ fn operation_result_lines(
         }
         if kind == "render_delay" {
             let lines = format_render_delay_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "source_scroll" {
+            let lines = format_source_scroll_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -11875,7 +13042,8 @@ fn operation_result_lines(
             return Some((lines, "Readout"));
         }
         if kind == "drive_health" {
-            let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ") {
+            let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ")
+            {
                 ("unavailable", rest)
             } else if let Some(rest) = err.strip_prefix("Drive health unmeasured: ") {
                 ("unmeasured", rest)
@@ -11935,6 +13103,7 @@ fn operation_result_lines(
                 | "video_capture_device"
                 | "animated_gif"
                 | "render_delay"
+                | "source_scroll"
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
@@ -11946,6 +13115,7 @@ fn operation_result_lines(
                 | "audio_route"
                 | "speech_boost"
                 | "loudness_normalizer"
+                | "audio_phaser"
                 | "audio_reverb"
                 | "audio_tremolo"
                 | "surround_upmix"
@@ -11960,6 +13130,8 @@ fn operation_result_lines(
                 | "halftone_print"
                 | "kaleidoscope"
                 | "tilt_shift"
+                | "motion_blur"
+                | "bloom_effect"
                 | "watercolor_effect"
         ) {
             let mut lines = Vec::new();
@@ -12024,7 +13196,10 @@ fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
         }
         if let Some(http_port) = resp["http_port"].as_u64() {
             let http_state = resp["http_status"].as_str().unwrap_or("running");
-            push_wrapped(&mut lines, format!("HTTP media port: {http_port} ({http_state})"));
+            push_wrapped(
+                &mut lines,
+                format!("HTTP media port: {http_port} ({http_state})"),
+            );
         }
         if let Some(ssdp_status) = resp["ssdp_status"].as_str() {
             let port_note = resp["ssdp_port"]
@@ -12114,7 +13289,10 @@ fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
             if let (Some(renderer), Some(command)) =
                 (resp["renderer"].as_str(), resp["command"].as_str())
             {
-                push_wrapped(&mut lines, format!("Renderer: {renderer}  ·  Command: {command}"));
+                push_wrapped(
+                    &mut lines,
+                    format!("Renderer: {renderer}  ·  Command: {command}"),
+                );
             }
         }
         return lines;
@@ -12122,7 +13300,10 @@ fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
     if let Some(objects) = resp["objects"].as_array() {
         let count = resp["count"].as_u64().unwrap_or(objects.len() as u64);
         if let Some(filter) = resp["filter"].as_str() {
-            push_wrapped(&mut lines, format!("Search \"{filter}\": {count} match(es)"));
+            push_wrapped(
+                &mut lines,
+                format!("Search \"{filter}\": {count} match(es)"),
+            );
         } else {
             let oid = resp["object_id"].as_str().unwrap_or("0");
             push_wrapped(&mut lines, format!("Browse {oid}: {count} item(s)"));
@@ -12180,10 +13361,7 @@ fn format_video_capture_device_lines(resp: &OperationValue) -> Vec<String> {
     match status {
         "listed" => {
             let count = resp["device_count"].as_u64().unwrap_or(0);
-            push_wrapped(
-                &mut lines,
-                format!("Capture devices: {count}"),
-            );
+            push_wrapped(&mut lines, format!("Capture devices: {count}"));
             for entry in resp["devices"].as_array().into_iter().flatten() {
                 let formats = entry["formats"].as_array().map_or(0, Vec::len);
                 let controls = entry["controls"].as_array().map_or(0, Vec::len);
@@ -12244,10 +13422,7 @@ fn format_video_capture_device_lines(resp: &OperationValue) -> Vec<String> {
             }
             push_wrapped(&mut lines, head);
             for control in resp["controls"].as_array().into_iter().flatten() {
-                let bounds = match (
-                    control["minimum"].as_i64(),
-                    control["maximum"].as_i64(),
-                ) {
+                let bounds = match (control["minimum"].as_i64(), control["maximum"].as_i64()) {
                     (Some(minimum), Some(maximum)) => {
                         format!(" {minimum}..={maximum}")
                     }
@@ -12357,7 +13532,9 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
         );
     } else if kind == "audio_route" {
         if let Some(out_lufs) = detail["output_lufs"].as_f64() {
-            let lim = detail["output_limiter_reduction_db"].as_f64().unwrap_or(0.0);
+            let lim = detail["output_limiter_reduction_db"]
+                .as_f64()
+                .unwrap_or(0.0);
             push_wrapped(
                 &mut lines,
                 format!("Program loudness: {out_lufs:.2} LUFS  ·  Limiter reduction: {lim:.2} dB"),
@@ -12378,23 +13555,61 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
         if let Some(preset) = detail["voice_preset"].as_str() {
             push_wrapped(&mut lines, format!("Voice preset  ·  {preset}"));
         }
-        for (index, track) in detail["tracks"].as_array().into_iter().flatten().enumerate() {
-            let reading = |field: &str| track[field].as_f64()
-                .map(|value| format!("{value:.1}")).unwrap_or_else(|| "—".into());
-            push_wrapped(&mut lines, format!("Track {}  ·  {} LUFS  ·  {} dBTP", index + 1,
-                reading("short_term_lufs"), reading("true_peak_dbtp")));
-            push_wrapped(&mut lines, format!("Momentary {} LUFS  ·  Delay {} frames",
-                reading("momentary_lufs"), track["latency_samples"]));
+        for (index, track) in detail["tracks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let reading = |field: &str| {
+                track[field]
+                    .as_f64()
+                    .map(|value| format!("{value:.1}"))
+                    .unwrap_or_else(|| "—".into())
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Track {}  ·  {} LUFS  ·  {} dBTP",
+                    index + 1,
+                    reading("short_term_lufs"),
+                    reading("true_peak_dbtp")
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Momentary {} LUFS  ·  Delay {} frames",
+                    reading("momentary_lufs"),
+                    track["latency_samples"]
+                ),
+            );
             if detail["suppression_enabled"] == true {
-                push_wrapped(&mut lines, format!("Room {} dB  ·  reduction {} dB",
-                    reading("noise_floor_db"), reading("noise_reduction_db")));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Room {} dB  ·  reduction {} dB",
+                        reading("noise_floor_db"),
+                        reading("noise_reduction_db")
+                    ),
+                );
             }
             if detail["de_esser_enabled"] == true {
-                push_wrapped(&mut lines, format!("Sibilance reduction {} dB", reading("sibilance_db")));
+                push_wrapped(
+                    &mut lines,
+                    format!("Sibilance reduction {} dB", reading("sibilance_db")),
+                );
             }
             if detail["loudness_enabled"] == true {
-                push_wrapped(&mut lines, format!("Ride {} dB  ·  limiter {} dB  ·  input {} dBTP",
-                    reading("ride_db"), reading("limiter_db"), reading("limiter_peak_dbtp")));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Ride {} dB  ·  limiter {} dB  ·  input {} dBTP",
+                        reading("ride_db"),
+                        reading("limiter_db"),
+                        reading("limiter_peak_dbtp")
+                    ),
+                );
             }
         }
         if let Some(out) = output {
@@ -12413,7 +13628,9 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
         let tp = detail["true_peak_after_dbtp"].as_f64().unwrap_or(0.0);
         push_wrapped(
             &mut lines,
-            format!("Loudness: {before} -> {after}  ·  Gain: {gain:+.2} dB  ·  True peak: {tp:.2} dBTP"),
+            format!(
+                "Loudness: {before} -> {after}  ·  Gain: {gain:+.2} dB  ·  True peak: {tp:.2} dBTP"
+            ),
         );
     }
     lines
@@ -12533,6 +13750,12 @@ struct OperationPanel {
     tilt_shift_preview_key: String,
     tilt_shift_preview_pending: String,
     tilt_shift_preview_error: String,
+    motion_blur_frame: Option<MotionBlurFrame>,
+    motion_blur_view: bool,
+    motion_blur_preview_rx: Option<Receiver<Result<MotionBlurFrame, String>>>,
+    motion_blur_preview_key: String,
+    motion_blur_preview_pending: String,
+    motion_blur_preview_error: String,
     spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
     spectral_open: bool,
     spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
@@ -12543,9 +13766,12 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    phaser_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    bloom_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     combing: Option<std::sync::Arc<crate::combing_video::Progress>>,
     tremolo_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    silence_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
@@ -12555,10 +13781,23 @@ impl Drop for OperationPanel {
             cancel.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.combing {
-            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            progress
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.phaser_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(cancel) = &self.bloom_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(stop) = &self.silence_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(progress) = &self.quality {
-            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            progress
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         if let Some(stop) = &self.tremolo_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
@@ -12598,7 +13837,10 @@ impl Default for OperationPanel {
             voice_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
-            steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
+            steps: crate::planner::pipeline_steps(None)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default(),
             selected_step: 0,
             steps_page: 0,
             list_page: 0,
@@ -12663,6 +13905,12 @@ impl Default for OperationPanel {
             tilt_shift_preview_key: String::new(),
             tilt_shift_preview_pending: String::new(),
             tilt_shift_preview_error: String::new(),
+            motion_blur_frame: None,
+            motion_blur_view: false,
+            motion_blur_preview_rx: None,
+            motion_blur_preview_key: String::new(),
+            motion_blur_preview_pending: String::new(),
+            motion_blur_preview_error: String::new(),
             spectral_view: None,
             spectral_open: false,
             spectral_rx: None,
@@ -12673,9 +13921,12 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            phaser_stop: None,
+            bloom_cancel: None,
             quality: None,
             combing: None,
             tremolo_stop: None,
+            silence_stop: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -12725,14 +13976,31 @@ impl OperationPanel {
                 {
                     false
                 }
-                "start" => !matches!(field.split(':').next(), Some("source" | "output" | "at_ms"
-                    | "codec" | "container" | "bitrate_kbps" | "quality" | "duration_ms" | "workers" | "overwrite" | "yolo")),
+                "start" => !matches!(
+                    field.split(':').next(),
+                    Some(
+                        "source"
+                            | "output"
+                            | "at_ms"
+                            | "codec"
+                            | "container"
+                            | "bitrate_kbps"
+                            | "quality"
+                            | "duration_ms"
+                            | "workers"
+                            | "overwrite"
+                            | "yolo"
+                    )
+                ),
                 _ => true,
             });
             return fields;
         }
         if self.kind == "combing_detection" && self.action == "analyze" {
             fields.retain(|f| !matches!(*f, "output:path" | "outline_width:uint"));
+        }
+        if self.kind == "silence_splitting" && self.action == "analyze" {
+            fields.retain(|f| !matches!(*f, "output:path" | "overwrite:bool"));
         }
         if self.kind == "job_notifications" {
             fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
@@ -12761,7 +14029,12 @@ impl OperationPanel {
             if self.field("controls") != "professional" {
                 fields.truncate(6);
             } else if self.field("motion") != "manual" {
-                fields.retain(|f| !matches!(f.split(':').next(), Some("zoom_start" | "zoom_end" | "pan_x" | "pan_y")));
+                fields.retain(|f| {
+                    !matches!(
+                        f.split(':').next(),
+                        Some("zoom_start" | "zoom_end" | "pan_x" | "pan_y")
+                    )
+                });
             }
         } else if self.kind == "dvd_nav" {
             fields.retain(|field| {
@@ -12775,9 +14048,17 @@ impl OperationPanel {
                     }
                     "subpicture_png" => matches!(key, "packet" | "palette" | "output"),
                     "advance" => matches!(key, "source" | "millis"),
-                    "open_menu" => matches!(key, "source" | "menu_title" | "menu_number" | "button"),
-                    "play" => matches!(key, "source" | "output" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
-                    _ => matches!(key, "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
+                    "open_menu" => {
+                        matches!(key, "source" | "menu_title" | "menu_number" | "button")
+                    }
+                    "play" => matches!(
+                        key,
+                        "source" | "output" | "title" | "chapter" | "angle" | "audio" | "subtitle"
+                    ),
+                    _ => matches!(
+                        key,
+                        "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"
+                    ),
                 }
             });
         } else if self.kind == "legacy_intake" {
@@ -12796,15 +14077,31 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or_default();
                 match self.action {
-                    "press" => matches!(key, "source" | "button" | "repeat_delay_ms"
-                        | "default_audio_language" | "default_subtitle_language" | "auto_skip_warnings"),
-                    "jump" => matches!(key, "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
-                    "keymap" => key == "keymap" || (self.field("keymap") == "apply"
-                        && matches!(key, "alias" | "button")),
+                    "press" => matches!(
+                        key,
+                        "source"
+                            | "button"
+                            | "repeat_delay_ms"
+                            | "default_audio_language"
+                            | "default_subtitle_language"
+                            | "auto_skip_warnings"
+                    ),
+                    "jump" => matches!(
+                        key,
+                        "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"
+                    ),
+                    "keymap" => {
+                        key == "keymap"
+                            || (self.field("keymap") == "apply"
+                                && matches!(key, "alias" | "button"))
+                    }
                     "status" => matches!(key, "source" | "auto_skip_warnings"),
                     "frame" => matches!(key, "source" | "output"),
                     "window" => matches!(key, "source" | "window" | "hidden"),
-                    _ => matches!(key, "source" | "auto_skip_warnings" | "resume_last_position"),
+                    _ => matches!(
+                        key,
+                        "source" | "auto_skip_warnings" | "resume_last_position"
+                    ),
                 }
             });
         } else if self.kind == "clip_color_match" {
@@ -12856,8 +14153,8 @@ impl OperationPanel {
                     "status" | "schedule_list" | "wishlist_list" | "history" => false,
                     "stations_list" => matches!(key, "query" | "genre" | "country"),
                     "station_add" => matches!(key, "id" | "name" | "url" | "genre" | "country"),
-                    "station_remove" | "schedule_remove" => matches!(key, "id" | "station_id"),
-                    "wishlist_remove" => key == "id",
+                    "station_remove" => matches!(key, "id" | "station_id"),
+                    "wishlist_remove" | "schedule_remove" => matches!(key, "id" | "legacy_store"),
                     "record_multi" => matches!(
                         key,
                         "station_ids"
@@ -12881,8 +14178,7 @@ impl OperationPanel {
                     ),
                     "schedule_add" => matches!(
                         key,
-                        "id"
-                            | "name"
+                        "id" | "name"
                             | "station_id"
                             | "url"
                             | "start_utc"
@@ -12896,7 +14192,7 @@ impl OperationPanel {
                     ),
                     "schedule_run_due" => matches!(key, "now_utc" | "duration_seconds"),
                     "wishlist_add" => matches!(key, "id" | "query" | "artist" | "title"),
-                    _ => true,
+                    _ => key != "legacy_store",
                 }
             });
         } else if self.kind == "podcast_manager" {
@@ -12939,9 +14235,12 @@ impl OperationPanel {
                 }
             });
         } else if self.kind == "preview_viewport" {
-            fields.retain(|field| crate::preview_viewport::accepts_field(
-                self.action, field.split(':').next().unwrap_or_default()
-            ));
+            fields.retain(|field| {
+                crate::preview_viewport::accepts_field(
+                    self.action,
+                    field.split(':').next().unwrap_or_default(),
+                )
+            });
         } else if self.kind == "per_app_audio" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -13009,10 +14308,9 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
                     "status" | "drives" => false,
-                    "inspect" | "cdtext" => matches!(
-                        key,
-                        "source" | "album" | "artist" | "genre" | "year"
-                    ),
+                    "inspect" | "cdtext" => {
+                        matches!(key, "source" | "album" | "artist" | "genre" | "year")
+                    }
                     "rip" => matches!(
                         key,
                         "source"
@@ -13233,10 +14531,16 @@ impl OperationPanel {
                             | "overwrite"
                     ),
                     "shift" => {
-                        matches!(key, "source" | "output" | "format" | "timing_offset_ms" | "overwrite")
+                        matches!(
+                            key,
+                            "source" | "output" | "format" | "timing_offset_ms" | "overwrite"
+                        )
                     }
                     "fix_overlaps" => {
-                        matches!(key, "source" | "output" | "format" | "overlap_policy" | "overwrite")
+                        matches!(
+                            key,
+                            "source" | "output" | "format" | "overlap_policy" | "overwrite"
+                        )
                     }
                     "layout" => matches!(
                         key,
@@ -13248,7 +14552,10 @@ impl OperationPanel {
                             | "overwrite"
                     ),
                     "decode_cea" => {
-                        matches!(key, "source" | "output" | "format" | "cea_channel" | "overwrite")
+                        matches!(
+                            key,
+                            "source" | "output" | "format" | "cea_channel" | "overwrite"
+                        )
                     }
                     _ => matches!(key, "source"),
                 }
@@ -13260,6 +14567,17 @@ impl OperationPanel {
             // reads.
             let allowed =
                 disc_library::render_delay_filter::allowed_fields_for_action(&self.action);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                allowed.contains(&key)
+            });
+        } else if self.kind == "source_scroll" {
+            // Each action reads its own fields, and the engine refuses a
+            // field the action does not accept. The panel asks the module
+            // for the set, so it shows and sends exactly what the engine
+            // reads.
+            let allowed =
+                disc_library::source_scroll_filter::allowed_fields_for_action(&self.action);
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 allowed.contains(&key)
@@ -13507,7 +14825,10 @@ impl OperationPanel {
                         matches!(key, "directory" | "profile" | "new_name")
                     }
                     "profiles_export" => {
-                        matches!(key, "directory" | "profile" | "path" | "format" | "overwrite")
+                        matches!(
+                            key,
+                            "directory" | "profile" | "path" | "format" | "overwrite"
+                        )
                     }
                     "profiles_import" => {
                         matches!(key, "directory" | "path" | "name" | "overwrite")
@@ -13525,38 +14846,82 @@ impl OperationPanel {
                     "list_burners" => false,
                     "master_iso" => matches!(
                         key,
-                        "source" | "output" | "volume_label" | "filesystem"
-                            | "verify_after_burn" | "finalize_disc" | "output_dir" | "sources"
+                        "source"
+                            | "output"
+                            | "volume_label"
+                            | "filesystem"
+                            | "verify_after_burn"
+                            | "finalize_disc"
+                            | "output_dir"
+                            | "sources"
                     ),
                     "append_session" => matches!(
                         key,
-                        "image" | "source" | "volume_label" | "verify_after_burn"
-                            | "finalize_disc" | "sources"
+                        "image"
+                            | "source"
+                            | "volume_label"
+                            | "verify_after_burn"
+                            | "finalize_disc"
+                            | "sources"
                     ),
                     "author_dvd" => matches!(
                         key,
-                        "source" | "source_audio" | "output" | "iso_output" | "volume_label"
-                            | "menu_title" | "aspect" | "audio_language" | "include_menu"
-                            | "filesystem" | "verify_after_burn" | "finalize_disc"
-                            | "output_dir" | "chapters"
+                        "source"
+                            | "source_audio"
+                            | "output"
+                            | "iso_output"
+                            | "volume_label"
+                            | "menu_title"
+                            | "aspect"
+                            | "audio_language"
+                            | "include_menu"
+                            | "filesystem"
+                            | "verify_after_burn"
+                            | "finalize_disc"
+                            | "output_dir"
+                            | "chapters"
                     ),
                     "author_bdmv" => matches!(
                         key,
-                        "source" | "source_audio" | "output" | "iso_output" | "volume_label"
-                            | "disc_title" | "audio_language" | "filesystem"
-                            | "verify_after_burn" | "finalize_disc" | "output_dir" | "chapters"
+                        "source"
+                            | "source_audio"
+                            | "output"
+                            | "iso_output"
+                            | "volume_label"
+                            | "disc_title"
+                            | "audio_language"
+                            | "filesystem"
+                            | "verify_after_burn"
+                            | "finalize_disc"
+                            | "output_dir"
+                            | "chapters"
                     ),
                     "author_cdda" => matches!(
                         key,
-                        "source" | "output" | "album_title" | "album_performer"
-                            | "write_cdtext_binary" | "verify_after_burn" | "output_dir" | "tracks"
+                        "source"
+                            | "output"
+                            | "album_title"
+                            | "album_performer"
+                            | "write_cdtext_binary"
+                            | "verify_after_burn"
+                            | "output_dir"
+                            | "tracks"
                     ),
                     "author_mp3_cd" => matches!(
                         key,
-                        "source" | "output" | "iso_output" | "volume_label"
-                            | "album_title" | "album_performer" | "mp3_bitrate_kbps"
-                            | "write_playlist" | "filesystem" | "verify_after_burn"
-                            | "finalize_disc" | "output_dir" | "tracks"
+                        "source"
+                            | "output"
+                            | "iso_output"
+                            | "volume_label"
+                            | "album_title"
+                            | "album_performer"
+                            | "mp3_bitrate_kbps"
+                            | "write_playlist"
+                            | "filesystem"
+                            | "verify_after_burn"
+                            | "finalize_disc"
+                            | "output_dir"
+                            | "tracks"
                     ),
                     "verify" => matches!(key, "path" | "source"),
                     "burn_disc" => matches!(
@@ -13565,8 +14930,12 @@ impl OperationPanel {
                     ),
                     "burn_audio_cd" => matches!(
                         key,
-                        "image" | "source" | "device" | "write_speed"
-                            | "verify_after_burn" | "finalize_disc"
+                        "image"
+                            | "source"
+                            | "device"
+                            | "write_speed"
+                            | "verify_after_burn"
+                            | "finalize_disc"
                     ),
                     _ => true,
                 }
@@ -13580,8 +14949,7 @@ impl OperationPanel {
                     "watch" => key != "id",
                     "scan" => !matches!(
                         key,
-                        "id"
-                            | "duration_ms"
+                        "id" | "duration_ms"
                             | "poll_ms"
                             | "workers"
                             | "backoff_floor_ms"
@@ -13716,11 +15084,20 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or_default();
                 match self.action {
-                    "propose" => !matches!(key, "proposal_id" | "subject" | "execute" | "output" | "audio_sync_reference"),
-                    "plan" => !matches!(key, "proposal_id" | "subject")
-                        && (!matches!(key, "output" | "audio_sync_reference") || self.effective_bool("execute")),
-                    "accept" => !matches!(key, "source" | "peer_access")
-                        && (!matches!(key, "output" | "audio_sync_reference") || self.effective_bool("execute")),
+                    "propose" => !matches!(
+                        key,
+                        "proposal_id" | "subject" | "execute" | "output" | "audio_sync_reference"
+                    ),
+                    "plan" => {
+                        !matches!(key, "proposal_id" | "subject")
+                            && (!matches!(key, "output" | "audio_sync_reference")
+                                || self.effective_bool("execute"))
+                    }
+                    "accept" => {
+                        !matches!(key, "source" | "peer_access")
+                            && (!matches!(key, "output" | "audio_sync_reference")
+                                || self.effective_bool("execute"))
+                    }
                     "execute" => !matches!(key, "proposal_id" | "peer_access" | "execute"),
                     _ => false,
                 }
@@ -13735,7 +15112,9 @@ impl OperationPanel {
             }
         }
         if self.kind == "motion_tracking_masks" {
-            if let Ok(allowed) = crate::motion_tracking_masks::allowed_fields_for_action(self.action) {
+            if let Ok(allowed) =
+                crate::motion_tracking_masks::allowed_fields_for_action(self.action)
+            {
                 fields.retain(|spec| {
                     let key = spec.split(':').next().unwrap_or("");
                     allowed.contains(&key)
@@ -13908,8 +15287,11 @@ impl OperationPanel {
         }
     }
     fn effective_bool(&self, key: &str) -> bool {
-        self.fields.get(key).map(|value| value == "true")
-            .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
+        self.fields
+            .get(key)
+            .map(|value| value == "true")
+            .or_else(|| self.bool_defaults.get(key).copied())
+            .unwrap_or(false)
     }
     fn voice_preset(&mut self, choice: Option<&str>) -> Result<(), String> {
         let mut configured = crate::engine_cli::voice_panel_defaults()?;
@@ -13935,6 +15317,8 @@ impl OperationPanel {
             self.voice_defaults[key].as_str().unwrap_or("")
         } else if raw.is_empty() && self.kind == "audio_tremolo" {
             self.remap_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "audio_phaser" {
+            self.remap_defaults[key].as_str().unwrap_or("auto")
         } else {
             raw
         }
@@ -13973,8 +15357,12 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if (matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "audio_tremolo") && editing == "output")
-            || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report")) {
+        if (matches!(
+            self.kind,
+            "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "audio_phaser"
+        ) && editing == "output")
+            || (self.kind == "combing_detection" && matches!(editing.as_str(), "output" | "report"))
+        {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14033,6 +15421,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "rolling_shutter"
                 | "combing_detection"
+                | "silence_splitting"
                 | "caption_burn_in"
                 | "teleprompter_overlay"
                 | "spherical_video"
@@ -14042,6 +15431,7 @@ impl OperationPanel {
                 | "timecode_slate"
                 | "animated_gif"
                 | "render_delay"
+                | "source_scroll"
                 | "streaming_outputs"
                 | "stream_health"
                 | "conversion_profiles"
@@ -14090,13 +15480,32 @@ impl OperationPanel {
             if self.kind == "render_queue" {
                 match self.action {
                     "watch_status" | "watch_stop" | "list" if key != "action" => continue,
-                    "watch_start" if !matches!(key, "directory" | "presets" | "preset" | "priority" | "settle_ms" | "ignore_suffixes" | "bitrate_kbps" | "height" | "workers" | "poll_ms" | "retries") => continue,
+                    "watch_start"
+                        if !matches!(
+                            key,
+                            "directory"
+                                | "presets"
+                                | "preset"
+                                | "priority"
+                                | "settle_ms"
+                                | "ignore_suffixes"
+                                | "bitrate_kbps"
+                                | "height"
+                                | "workers"
+                                | "poll_ms"
+                                | "retries"
+                        ) =>
+                    {
+                        continue
+                    }
                     _ => {}
                 }
             }
             if self.kind == "whep_studio" {
                 match self.action {
-                    "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
+                    "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => {
+                        continue
+                    }
                     "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
                     "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
                     _ => {}
@@ -14105,100 +15514,120 @@ impl OperationPanel {
             if self.kind == "sdi_input" {
                 match self.action {
                     "probe" | "status" if key != "device" => continue,
-                    "configure" if !matches!(
-                        key,
-                        "device"
-                            | "key_device"
-                            | "input_format"
-                            | "key_fill_mode"
-                            | "audio_channels"
-                            | "timecode_source"
-                            | "timecode_drop_frame"
-                            | "fixture_path"
-                            | "key_fixture_path"
-                            | "workers"
-                            | "yolo"
-                            | "key_fill_max_skew_ms"
-                            | "key_fill_sync_policy"
-                    ) => continue,
-                    "capture_frame" if !matches!(
-                        key,
-                        "device"
-                            | "key_device"
-                            | "input_format"
-                            | "key_fill_mode"
-                            | "audio_channels"
-                            | "timecode_source"
-                            | "timecode_drop_frame"
-                            | "start_timecode"
-                            | "fixture_path"
-                            | "key_fixture_path"
-                            | "backdrop_color"
-                            | "output"
-                            | "audio_output"
-                            | "workers"
-                            | "yolo"
-                            | "key_fill_max_skew_ms"
-                            | "key_fill_sync_policy"
-                    ) => continue,
-                    "record" if !matches!(
-                        key,
-                        "device"
-                            | "key_device"
-                            | "input_format"
-                            | "key_fill_mode"
-                            | "audio_channels"
-                            | "timecode_source"
-                            | "timecode_drop_frame"
-                            | "start_timecode"
-                            | "fixture_path"
-                            | "key_fixture_path"
-                            | "loop_fixture"
-                            | "backdrop_color"
-                            | "output"
-                            | "audio_output"
-                            | "frames"
-                            | "bitrate_kbps"
-                            | "workers"
-                            | "yolo"
-                            | "key_fill_max_skew_ms"
-                            | "key_fill_sync_policy"
-                    ) => continue,
-                    "create_fixture" if !matches!(
-                        key,
-                        "output"
-                            | "key_output"
-                            | "width"
-                            | "height"
-                            | "fps_num"
-                            | "fps_den"
-                            | "frames"
-                            | "pixel_format"
-                            | "include_key"
-                            | "embedded_audio_channels"
-                            | "start_timecode"
-                            | "key_pts_offset_ms"
-                            | "key_pts_drift_ms_per_frame"
-                    ) => continue,
-                    "register_scene" if !matches!(
-                        key,
-                        "scene"
-                            | "layer"
-                            | "source_id"
-                            | "device"
-                            | "key_device"
-                            | "input_format"
-                            | "key_fill_mode"
-                            | "audio_channels"
-                            | "timecode_source"
-                            | "timecode_drop_frame"
-                            | "fixture_path"
-                            | "key_fixture_path"
-                            | "workers"
-                            | "yolo"
-                            | "key_fill_max_skew_ms"
-                            | "key_fill_sync_policy"
-                    ) => continue,
+                    "configure"
+                        if !matches!(
+                            key,
+                            "device"
+                                | "key_device"
+                                | "input_format"
+                                | "key_fill_mode"
+                                | "audio_channels"
+                                | "timecode_source"
+                                | "timecode_drop_frame"
+                                | "fixture_path"
+                                | "key_fixture_path"
+                                | "workers"
+                                | "yolo"
+                                | "key_fill_max_skew_ms"
+                                | "key_fill_sync_policy"
+                        ) =>
+                    {
+                        continue
+                    }
+                    "capture_frame"
+                        if !matches!(
+                            key,
+                            "device"
+                                | "key_device"
+                                | "input_format"
+                                | "key_fill_mode"
+                                | "audio_channels"
+                                | "timecode_source"
+                                | "timecode_drop_frame"
+                                | "start_timecode"
+                                | "fixture_path"
+                                | "key_fixture_path"
+                                | "backdrop_color"
+                                | "output"
+                                | "audio_output"
+                                | "workers"
+                                | "yolo"
+                                | "key_fill_max_skew_ms"
+                                | "key_fill_sync_policy"
+                        ) =>
+                    {
+                        continue
+                    }
+                    "record"
+                        if !matches!(
+                            key,
+                            "device"
+                                | "key_device"
+                                | "input_format"
+                                | "key_fill_mode"
+                                | "audio_channels"
+                                | "timecode_source"
+                                | "timecode_drop_frame"
+                                | "start_timecode"
+                                | "fixture_path"
+                                | "key_fixture_path"
+                                | "loop_fixture"
+                                | "backdrop_color"
+                                | "output"
+                                | "audio_output"
+                                | "frames"
+                                | "bitrate_kbps"
+                                | "workers"
+                                | "yolo"
+                                | "key_fill_max_skew_ms"
+                                | "key_fill_sync_policy"
+                        ) =>
+                    {
+                        continue
+                    }
+                    "create_fixture"
+                        if !matches!(
+                            key,
+                            "output"
+                                | "key_output"
+                                | "width"
+                                | "height"
+                                | "fps_num"
+                                | "fps_den"
+                                | "frames"
+                                | "pixel_format"
+                                | "include_key"
+                                | "embedded_audio_channels"
+                                | "start_timecode"
+                                | "key_pts_offset_ms"
+                                | "key_pts_drift_ms_per_frame"
+                        ) =>
+                    {
+                        continue
+                    }
+                    "register_scene"
+                        if !matches!(
+                            key,
+                            "scene"
+                                | "layer"
+                                | "source_id"
+                                | "device"
+                                | "key_device"
+                                | "input_format"
+                                | "key_fill_mode"
+                                | "audio_channels"
+                                | "timecode_source"
+                                | "timecode_drop_frame"
+                                | "fixture_path"
+                                | "key_fixture_path"
+                                | "workers"
+                                | "yolo"
+                                | "key_fill_max_skew_ms"
+                                | "key_fill_sync_policy"
+                        ) =>
+                    {
+                        continue
+                    }
                     _ => {}
                 }
             }
@@ -14213,10 +15642,13 @@ impl OperationPanel {
                 (_, _, raw) => raw,
             };
             if raw.is_empty() {
-                if self.kind == "audio_fingerprint" && key == "audio_track"
+                if self.kind == "audio_fingerprint"
+                    && key == "audio_track"
                     && self.dynamic_editing == key
                 {
-                    return Err("Enter a track number starting at 1, or choose Primary or All.".into());
+                    return Err(
+                        "Enter a track number starting at 1, or choose Primary or All.".into(),
+                    );
                 }
                 continue;
             }
@@ -14225,7 +15657,8 @@ impl OperationPanel {
                     OperationValue::String(raw.to_owned())
                 }
                 "text" if self.kind == "radio_recorder" && key == "station_ids" => {
-                    let ids: Vec<_> = raw.split([',', ';'])
+                    let ids: Vec<_> = raw
+                        .split([',', ';'])
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| OperationValue::String(s.to_owned()))
@@ -14236,7 +15669,8 @@ impl OperationPanel {
                     OperationValue::Array(ids)
                 }
                 "text" if self.kind == "audio_fingerprint" && key == "audio_track" => {
-                    crate::settings_registry::FingerprintTrack::parse(&OperationValue::from(raw))?.to_json()
+                    crate::settings_registry::FingerprintTrack::parse(&OperationValue::from(raw))?
+                        .to_json()
                 }
                 "text" if self.kind == "audio_fingerprint" && key == "sources" => {
                     let inputs: Vec<_> = raw
@@ -14261,9 +15695,28 @@ impl OperationPanel {
                             .collect(),
                     )
                 }
-                "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
-                    raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
-                ),
+                // Dispatch uses the JSON type to select the store. A slug can be all digits.
+                "bool" if self.kind == "radio_recorder" && key == "legacy_store" => continue,
+                "text"
+                    if self.kind == "radio_recorder"
+                        && key == "id"
+                        && matches!(self.action, "wishlist_remove" | "schedule_remove")
+                        && self.effective_bool("legacy_store") =>
+                {
+                    OperationValue::from(
+                        raw.parse::<u64>()
+                            .map_err(|_| "Enter a numeric ID for the legacy store.")?,
+                    )
+                }
+                "choice"
+                    if matches!(self.kind, "color_scopes" | "clip_color_match")
+                        && key == "output_depth" =>
+                {
+                    OperationValue::from(
+                        raw.parse::<u64>()
+                            .map_err(|_| "output_depth must be 8 or 16")?,
+                    )
+                }
                 "int" => OperationValue::from(
                     raw.parse::<i64>()
                         .map_err(|_| format!("{key} must be an integer"))?,
@@ -14312,7 +15765,11 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if (self.kind == "bmp_sequence" || self.kind == "psd_sequence" || self.kind == "farbfeld_sequence" || self.kind == "sgi_rgb_sequence") && key == "sources"
+                    if (self.kind == "bmp_sequence"
+                        || self.kind == "psd_sequence"
+                        || self.kind == "farbfeld_sequence"
+                        || self.kind == "sgi_rgb_sequence")
+                        && key == "sources"
                     {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
@@ -14434,10 +15891,9 @@ impl OperationPanel {
             if self.kind == "cd_rip" {
                 let keep = match self.action {
                     "status" | "drives" => false,
-                    "inspect" | "cdtext" => matches!(
-                        key,
-                        "source" | "album" | "artist" | "genre" | "year"
-                    ),
+                    "inspect" | "cdtext" => {
+                        matches!(key, "source" | "album" | "artist" | "genre" | "year")
+                    }
                     "rip" => matches!(
                         key,
                         "source"
@@ -14470,12 +15926,14 @@ impl OperationPanel {
                     continue;
                 }
             }
-            if self.kind == "per_app_audio" && key == "match_priority"
+            if self.kind == "per_app_audio"
+                && key == "match_priority"
                 && self.field("window").trim().is_empty()
             {
                 continue;
             }
-            if self.kind == "per_app_audio" && key == "channel_layout"
+            if self.kind == "per_app_audio"
+                && key == "channel_layout"
                 && raw == "source"
                 && (!self.field("channels").trim().is_empty()
                     || !self.field("channel_map").trim().is_empty())
@@ -14563,8 +16021,7 @@ impl OperationPanel {
                         "show" | "delete" => matches!(key, "id" | "preset"),
                         "plan" => matches!(
                             key,
-                            "id"
-                                | "preset"
+                            "id" | "preset"
                                 | "source"
                                 | "target_height"
                                 | "width"
@@ -14575,8 +16032,7 @@ impl OperationPanel {
                         ),
                         "apply" => matches!(
                             key,
-                            "id"
-                                | "preset"
+                            "id" | "preset"
                                 | "source"
                                 | "output"
                                 | "target_height"
@@ -14587,8 +16043,7 @@ impl OperationPanel {
                         ),
                         "preview" => matches!(
                             key,
-                            "id"
-                                | "preset"
+                            "id" | "preset"
                                 | "source"
                                 | "output"
                                 | "target_height"
@@ -14673,8 +16128,14 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "ad_breaks" {
-                if self.action == "auto" || (key == "cuts" && self.action != "export") { continue; }
-                if self.review_source.as_ref().is_some_and(|s| s != &self.source) {
+                if self.action == "auto" || (key == "cuts" && self.action != "export") {
+                    continue;
+                }
+                if self
+                    .review_source
+                    .as_ref()
+                    .is_some_and(|s| s != &self.source)
+                {
                     return Err("The source changed. Analyze it before applying edits.".into());
                 }
                 values.insert(key.clone(), OperationValue::Array(rows.clone()));
@@ -14690,7 +16151,11 @@ impl OperationPanel {
                     continue;
                 }
             }
-            if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "render_queue"
+                && matches!(self.action, "watch_status" | "watch_stop" | "list")
+            {
+                continue;
+            }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
@@ -14715,7 +16180,9 @@ impl OperationPanel {
             {
                 continue;
             }
-            if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
+            if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") {
+                continue;
+            }
             if self.kind == "streaming_outputs" {
                 let keep_rows = match self.action {
                     "fanout" => key == "targets",
@@ -14726,32 +16193,46 @@ impl OperationPanel {
                     continue;
                 }
             }
-            if self.kind == "live_chapter_markers" && (self.action != "embed_chapters" || key != "markers") {
+            if self.kind == "live_chapter_markers"
+                && (self.action != "embed_chapters" || key != "markers")
+            {
                 continue;
             }
-            if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
+            if self.kind == "scene_collections"
+                && (self.action != "relink" || key != "replacements")
+            {
                 continue;
             }
-            if self.kind == "cineon_sequence_export" && self.action != "export" && key == "sources" {
+            if self.kind == "cineon_sequence_export" && self.action != "export" && key == "sources"
+            {
                 continue;
             }
             if !rows.is_empty() {
                 if matches!(
                     self.kind,
-                    "timeline_edl" | "nested_sequences" | "qoi_sequence" | "cineon_sequence_export" | "farbfeld_sequence"
+                    "timeline_edl"
+                        | "nested_sequences"
+                        | "qoi_sequence"
+                        | "cineon_sequence_export"
+                        | "farbfeld_sequence"
                 ) && key == "sources"
                 {
                     let mut map = serde_json::Map::new();
                     for row in rows {
-                        map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
-                            row["path"].as_str().ok_or("Enter reel path")?.into());
+                        map.insert(
+                            row["reel"].as_str().ok_or("Enter reel")?.into(),
+                            row["path"].as_str().ok_or("Enter reel path")?.into(),
+                        );
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else if self.kind == "nested_sequences" && key == "sequences" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(
-                            row["name"].as_str().ok_or("Enter the name of the sequence")?.into(),
+                            row["name"]
+                                .as_str()
+                                .ok_or("Enter the name of the sequence")?
+                                .into(),
                             row["text_file"]
                                 .as_str()
                                 .ok_or("Enter the edit list of the sequence")?
@@ -14827,12 +16308,20 @@ impl OperationPanel {
                         })
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(colours));
-                } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+                } else {
+                    values.insert(key.clone(), OperationValue::Array(rows.clone()));
+                }
             }
         }
         if self.kind == "conversion_profiles" {
             let mut overrides = serde_json::Map::new();
-            for key in ["codec", "container", "rate_control", "multipass", "audio_codec"] {
+            for key in [
+                "codec",
+                "container",
+                "rate_control",
+                "multipass",
+                "audio_codec",
+            ] {
                 if let Some(val) = values.remove(key) {
                     if let Some(s) = val.as_str() {
                         if !s.eq_ignore_ascii_case("auto") && !s.is_empty() {
@@ -14866,8 +16355,14 @@ impl OperationPanel {
             if let Some(val) = values.remove("cfr") {
                 if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
-                    let num = n.trim().parse::<u32>().map_err(|_| "Enter a valid CFR numerator")?;
-                    let den = d.trim().parse::<u32>().map_err(|_| "Enter a valid CFR denominator")?;
+                    let num = n
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid CFR numerator")?;
+                    let den = d
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| "Enter a valid CFR denominator")?;
                     overrides.insert("cfr".into(), serde_json::json!([num, den]));
                 }
             }
@@ -14892,18 +16387,22 @@ impl OperationPanel {
                 for row in rows {
                     let name = row["name"].as_str().ok_or("Enter stem name")?.to_owned();
                     let track = row["track"].as_u64().ok_or("Enter stem track")?;
-                    let channels: Vec<usize> = match row.get("channels").and_then(OperationValue::as_str) {
-                        Some(raw) if !raw.trim().is_empty() => raw
-                            .split(',')
-                            .map(|c| {
-                                c.trim()
-                                    .parse::<usize>()
-                                    .map_err(|_| "Enter comma-separated channel numbers".to_owned())
-                            })
-                            .collect::<Result<Vec<_>, _>>()?,
-                        _ => Vec::new(),
-                    };
-                    let offset_ms = row.get("offset_ms").and_then(OperationValue::as_i64).unwrap_or(0);
+                    let channels: Vec<usize> =
+                        match row.get("channels").and_then(OperationValue::as_str) {
+                            Some(raw) if !raw.trim().is_empty() => raw
+                                .split(',')
+                                .map(|c| {
+                                    c.trim().parse::<usize>().map_err(|_| {
+                                        "Enter comma-separated channel numbers".to_owned()
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, _>>()?,
+                            _ => Vec::new(),
+                        };
+                    let offset_ms = row
+                        .get("offset_ms")
+                        .and_then(OperationValue::as_i64)
+                        .unwrap_or(0);
                     stems.push(serde_json::json!({
                         "name": name,
                         "track": track,
@@ -14956,7 +16455,9 @@ impl OperationPanel {
                 let mut timecode = serde_json::Map::new();
                 timecode.insert("rate".into(), rate);
                 for name in ["hours", "minutes", "seconds", "frames", "drop_frame"] {
-                    if let Some(value) = values.remove(&format!("timecode_{name}")) { timecode.insert(name.into(), value); }
+                    if let Some(value) = values.remove(&format!("timecode_{name}")) {
+                        timecode.insert(name.into(), value);
+                    }
                 }
                 values.insert("timecode".into(), OperationValue::Object(timecode));
             }
@@ -14966,7 +16467,9 @@ impl OperationPanel {
                 let mut grouped: BTreeMap<String, Vec<OperationValue>> = BTreeMap::new();
                 for row in rows {
                     let name = row["name"].as_str().ok_or("Enter macro name")?.to_owned();
-                    let kind = row["operation_kind"].as_str().ok_or("Enter macro operation")?;
+                    let kind = row["operation_kind"]
+                        .as_str()
+                        .ok_or("Enter macro operation")?;
                     let operation = match kind {
                         "record" => serde_json::json!({"kind":"toggle_recording"}),
                         "replay" => serde_json::json!({"kind":"flush_replay_buffer"}),
@@ -14974,18 +16477,31 @@ impl OperationPanel {
                         "stream" => serde_json::json!({"kind":"toggle_streaming"}),
                         "scene" => serde_json::json!({"kind":"switch_scene","scene":row["scene"]}),
                         "macro" => serde_json::json!({"kind":"run_macro","name":row["macro_name"]}),
-                        "chapter_marker" | "add_chapter_marker" => serde_json::json!({"kind":"add_chapter_marker","label":row["scene"].as_str().unwrap_or("")}),
-                        "split" | "split_recording" => serde_json::json!({"kind":"split_recording"}),
+                        "chapter_marker" | "add_chapter_marker" => {
+                            serde_json::json!({"kind":"add_chapter_marker","label":row["scene"].as_str().unwrap_or("")})
+                        }
+                        "split" | "split_recording" => {
+                            serde_json::json!({"kind":"split_recording"})
+                        }
                         _ => return Err("Unknown macro operation".into()),
                     };
                     grouped.entry(name).or_default().push(serde_json::json!({"delay_ms":row["delay_ms"].as_u64().unwrap_or(0),"operation":operation}));
                 }
-                values.insert("macros".into(), OperationValue::Array(grouped.into_iter().map(|(name,steps)| serde_json::json!({"name":name,"steps":steps})).collect()));
+                values.insert(
+                    "macros".into(),
+                    OperationValue::Array(
+                        grouped
+                            .into_iter()
+                            .map(|(name, steps)| serde_json::json!({"name":name,"steps":steps}))
+                            .collect(),
+                    ),
+                );
             }
         }
         if !self.steps.is_empty()
             && (self.kind == "capture_stop"
-                || (self.kind == "render_queue" && matches!(self.action, "render" | "submit" | "watch_start")))
+                || (self.kind == "render_queue"
+                    && matches!(self.action, "render" | "submit" | "watch_start")))
         {
             values.insert("steps".into(), OperationValue::Array(self.steps.clone()));
         }
@@ -15026,13 +16542,19 @@ impl OperationPanel {
                     }
                     Some("mute") => serde_json::json!({"kind":"toggle_source_mute"}),
                     Some("stream") => serde_json::json!({"kind":"toggle_streaming"}),
-                    Some("macro") => serde_json::json!({"kind":"run_macro","name":self.field("name")}),
-                    Some("chapter_marker") => serde_json::json!({"kind":"add_chapter_marker","label":self.field("name")}),
+                    Some("macro") => {
+                        serde_json::json!({"kind":"run_macro","name":self.field("name")})
+                    }
+                    Some("chapter_marker") => {
+                        serde_json::json!({"kind":"add_chapter_marker","label":self.field("name")})
+                    }
                     Some("split") => serde_json::json!({"kind":"split_recording"}),
                     _ => return Err("Unknown shortcut".into()),
                 };
                 values.insert("bindings".into(), serde_json::json!({(stroke): action}));
-                if values.get("profile").is_some() { values.remove("bindings"); }
+                if values.get("profile").is_some() {
+                    values.remove("bindings");
+                }
             }
         }
         if self.kind == "render_queue" && self.action == "watch_start" {
@@ -15067,14 +16589,27 @@ impl OperationPanel {
             // The tag action carries one nested tag object: gather the flat
             // tag fields into it and drop the ones left empty.
             let mut tags = serde_json::Map::new();
-            for name in ["title", "artist", "album_artist", "album", "genre", "comment"] {
+            for name in [
+                "title",
+                "artist",
+                "album_artist",
+                "album",
+                "genre",
+                "comment",
+            ] {
                 if let Some(OperationValue::String(v)) = values.remove(name) {
                     if !v.is_empty() {
                         tags.insert(name.into(), OperationValue::String(v));
                     }
                 }
             }
-            for name in ["track_number", "track_total", "disc_number", "disc_total", "year"] {
+            for name in [
+                "track_number",
+                "track_total",
+                "disc_number",
+                "disc_total",
+                "year",
+            ] {
                 if let Some(value) = values.remove(name) {
                     tags.insert(name.into(), value);
                 }
@@ -15098,6 +16633,44 @@ impl OperationPanel {
                             .collect(),
                     ),
                 );
+            }
+        }
+        if self.kind == "source_scroll" {
+            // Bounds arrive as text from the panel but the engine reads them
+            // as objects: a JSON object with `min` and `max`, or a `min,max`
+            // pair. An axis left empty drops out, so the scroll keeps the
+            // bound it already carries.
+            for name in ["bounds_x", "bounds_y"] {
+                let raw = match values.remove(name) {
+                    Some(OperationValue::String(raw)) => raw.trim().to_owned(),
+                    _ => continue,
+                };
+                if raw.is_empty() {
+                    continue;
+                }
+                let (min, max) = if let Ok(OperationValue::Object(map)) =
+                    serde_json::from_str::<OperationValue>(&raw)
+                {
+                    (
+                        map.get("min").and_then(|v| v.as_f64()),
+                        map.get("max").and_then(|v| v.as_f64()),
+                    )
+                } else {
+                    let mut parts = raw.split(',').map(str::trim);
+                    (
+                        parts.next().and_then(|v| v.parse::<f64>().ok()),
+                        parts.next().and_then(|v| v.parse::<f64>().ok()),
+                    )
+                };
+                let (Some(min), Some(max)) = (min, max) else {
+                    return Err(format!(
+                        "{name} needs a min and a max, as a number pair or a JSON object"
+                    ));
+                };
+                let mut bound = serde_json::Map::new();
+                bound.insert("min".into(), OperationValue::from(min));
+                bound.insert("max".into(), OperationValue::from(max));
+                values.insert(name.into(), OperationValue::Object(bound));
             }
         }
         if self.kind == "frame_interpolation" {
@@ -15226,13 +16799,23 @@ impl App {
 
     fn ab_preview_refresh(&mut self) -> R<()> {
         self.operation.ab_pair = None;
-        let index = self.operation.ab_view.as_ref().map_or(0, |view| view.transport.position.frame as usize);
-        let mut input: OperationValue = serde_json::from_str(&self.operation.payload()?)
-            .map_err(|e| e.to_string())?;
+        let index = self
+            .operation
+            .ab_view
+            .as_ref()
+            .map_or(0, |view| view.transport.position.frame as usize);
+        let mut input: OperationValue =
+            serde_json::from_str(&self.operation.payload()?).map_err(|e| e.to_string())?;
         if let Some(object) = input.as_object_mut() {
-            object.retain(|key,_|matches!(key.as_str(),"source"|"second"));
-            object.insert("alignment".into(), self.operation.field("alignment").to_owned().into());
-            object.insert("reference".into(), self.operation.field("reference").to_owned().into());
+            object.retain(|key, _| matches!(key.as_str(), "source" | "second"));
+            object.insert(
+                "alignment".into(),
+                self.operation.field("alignment").to_owned().into(),
+            );
+            object.insert(
+                "reference".into(),
+                self.operation.field("reference").to_owned().into(),
+            );
             let fps_field = self.operation.field("output_fps").trim();
             if !fps_field.is_empty() {
                 object.insert("output_fps".into(), fps_field.to_owned().into());
@@ -15240,12 +16823,18 @@ impl App {
         }
         match crate::comparison::preview(&input, index) {
             Ok(pair) => {
-                let view = self.operation.ab_view.as_mut().expect("open inspection view");
+                let view = self
+                    .operation
+                    .ab_view
+                    .as_mut()
+                    .expect("open inspection view");
                 view.set_picture(crate::preview_viewport::Picture {
                     size: crate::preview_viewport::Size::new(pair.width as u32, pair.height as u32),
                     pixel_aspect: (1, 1),
-                    duration_ms: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1)
-                        .time_at(pair.frames as u64),
+                    duration_ms: crate::preview_viewport::Cadence::from_parts(
+                        pair.fps.0, pair.fps.1,
+                    )
+                    .time_at(pair.frames as u64),
                     cadence: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1),
                 });
                 view.transport.seek_frame(pair.index as u64);
@@ -15286,11 +16875,45 @@ impl App {
     fn draw_ab_preview(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let x = 54;
         self.btn(c, x, 94, 120, 38, "op:ab:close", "‹ Fields", 0);
-        c.txt(x + 140, 100, w - x - 160, "A/B input inspection", 22, true, WHITE);
-        let reference = if self.operation.field("reference") == "second" { "Second" } else { "First" };
-        let alignment = if self.operation.field("alignment") == "time" { "Time" } else { "Frame" };
-        self.btn(c, x, 140, 184, 36, "op:ab:reference", &format!("Reference: {reference}"), 0);
-        self.btn(c, x + 194, 140, 184, 36, "op:ab:alignment", &format!("Align by: {alignment}"), 0);
+        c.txt(
+            x + 140,
+            100,
+            w - x - 160,
+            "A/B input inspection",
+            22,
+            true,
+            WHITE,
+        );
+        let reference = if self.operation.field("reference") == "second" {
+            "Second"
+        } else {
+            "First"
+        };
+        let alignment = if self.operation.field("alignment") == "time" {
+            "Time"
+        } else {
+            "Frame"
+        };
+        self.btn(
+            c,
+            x,
+            140,
+            184,
+            36,
+            "op:ab:reference",
+            &format!("Reference: {reference}"),
+            0,
+        );
+        self.btn(
+            c,
+            x + 194,
+            140,
+            184,
+            36,
+            "op:ab:alignment",
+            &format!("Align by: {alignment}"),
+            0,
+        );
         if let Some(pair) = &self.operation.ab_pair {
             let (fw, fh) = pair.first_dimensions;
             let (sw, sh) = pair.second_dimensions;
@@ -15304,18 +16927,51 @@ impl App {
                 (false, true) => "Cadence or length mismatch".to_owned(),
                 (false, false) => "Sources aligned".to_owned(),
             };
-            let (a,b)=if reference=="Second" {(pair.second_index,pair.index)}else{(pair.index,pair.second_index)};
-            let units=if pair.frames==1 {"pair"} else {"pairs"};
-            c.txt(x + 390, 148, w - x - 410,
-                &format!("{status} · A frame {} · B frame {} · {} {units}", a + 1, b + 1, pair.frames),
-                14, false, if pair.mismatch { AMBER } else { SOFT });
+            let (a, b) = if reference == "Second" {
+                (pair.second_index, pair.index)
+            } else {
+                (pair.index, pair.second_index)
+            };
+            let units = if pair.frames == 1 { "pair" } else { "pairs" };
+            c.txt(
+                x + 390,
+                148,
+                w - x - 410,
+                &format!(
+                    "{status} · A frame {} · B frame {} · {} {units}",
+                    a + 1,
+                    b + 1,
+                    pair.frames
+                ),
+                14,
+                false,
+                if pair.mismatch { AMBER } else { SOFT },
+            );
         }
         if let Some(view) = self.operation.ab_view.as_mut() {
-            view.viewport.area = crate::preview_viewport::Rect::new(x, 188, (w - x * 2).max(320), (h - 285).max(180));
-            let labels=if reference=="Second" {("B","A")}else{("A","B")};
-            let regions = view.draw_labeled(c,
-                self.operation.ab_pair.as_ref().map(|pair| pair.first.as_slice()),
-                self.operation.ab_pair.as_ref().map(|pair| pair.second.as_slice()),Some(labels));
+            view.viewport.area = crate::preview_viewport::Rect::new(
+                x,
+                188,
+                (w - x * 2).max(320),
+                (h - 285).max(180),
+            );
+            let labels = if reference == "Second" {
+                ("B", "A")
+            } else {
+                ("A", "B")
+            };
+            let regions = view.draw_labeled(
+                c,
+                self.operation
+                    .ab_pair
+                    .as_ref()
+                    .map(|pair| pair.first.as_slice()),
+                self.operation
+                    .ab_pair
+                    .as_ref()
+                    .map(|pair| pair.second.as_slice()),
+                Some(labels),
+            );
             for (control, rect) in regions {
                 let action = match control {
                     crate::preview_viewport::Control::StepBack => "op:ab:back",
@@ -15324,11 +16980,25 @@ impl App {
                     crate::preview_viewport::Control::Split => "op:ab:split",
                     crate::preview_viewport::Control::Compare => "op:ab:compare",
                 };
-                self.hits.push(Hit { x: rect.x, y: rect.y, w: rect.w, h: rect.h, action: action.into() });
+                self.hits.push(Hit {
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    action: action.into(),
+                });
             }
         }
         if !self.operation.result.is_empty() {
-            c.txt(x, h - 36, w - x * 2, &self.operation.result, 13, false, AMBER);
+            c.txt(
+                x,
+                h - 36,
+                w - x * 2,
+                &self.operation.result,
+                13,
+                false,
+                AMBER,
+            );
         }
     }
 
@@ -15346,20 +17016,29 @@ impl App {
     }
 
     fn remote_key(&mut self, key: usize, repeated: bool) -> bool {
-        if self.page != Page::Operations || self.operation.kind != "dvd_remote"
-            || self.operation.action != "press" || !self.operation.editing.is_empty()
-            || !self.operation.dynamic_editing.is_empty() || self.operation.list.is_some()
+        if self.page != Page::Operations
+            || self.operation.kind != "dvd_remote"
+            || self.operation.action != "press"
+            || !self.operation.editing.is_empty()
+            || !self.operation.dynamic_editing.is_empty()
+            || self.operation.list.is_some()
         {
             return false;
         }
         let Some(button) = crate::dvd_remote_window::navigation_button(key) else {
             return false;
         };
-        let delay = self.operation.field("repeat_delay_ms").parse::<u64>()
+        let delay = self
+            .operation
+            .field("repeat_delay_ms")
+            .parse::<u64>()
             .unwrap_or(self.operation.remote_repeat_ms);
-        if self.operation.running || (repeated && self.operation.last_remote_key.is_some_and(
-            |(last, at)| last == key && at.elapsed() < Duration::from_millis(delay)
-        )) {
+        if self.operation.running
+            || (repeated
+                && self.operation.last_remote_key.is_some_and(|(last, at)| {
+                    last == key && at.elapsed() < Duration::from_millis(delay)
+                }))
+        {
             return true;
         }
         self.operation.last_remote_key = Some((key, Instant::now()));
@@ -15395,34 +17074,66 @@ impl App {
         if key == "op:ab:open" {
             self.operation.ab_open = true;
             self.operation.ab_pair = None;
-            let mut view=crate::preview_viewport::PreviewView::new(
+            let mut view = crate::preview_viewport::PreviewView::new(
                 crate::preview_viewport::Rect::new(62, 154, 800, 420),
             );
-            view.comparison.enabled=true;
-            view.comparison.divider=self.operation.field("split_ratio").parse::<f64>().ok().filter(|v|v.is_finite()).unwrap_or(0.5).clamp(0.,1.);
-            self.operation.ab_view=Some(view);
+            view.comparison.enabled = true;
+            view.comparison.divider = self
+                .operation
+                .field("split_ratio")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.5)
+                .clamp(0., 1.);
+            self.operation.ab_view = Some(view);
             return self.ab_preview_refresh();
         }
         if self.operation.ab_open && key.starts_with("op:ab:") {
             if key == "op:ab:reference" || key == "op:ab:alignment" {
-                let field = if key == "op:ab:reference" { "reference" } else { "alignment" };
+                let field = if key == "op:ab:reference" {
+                    "reference"
+                } else {
+                    "alignment"
+                };
                 let next = if field == "reference" {
-                    if self.operation.field(field) == "second" { "first" } else { "second" }
-                } else if self.operation.field(field) == "time" { "frame" } else { "time" };
+                    if self.operation.field(field) == "second" {
+                        "first"
+                    } else {
+                        "second"
+                    }
+                } else if self.operation.field(field) == "time" {
+                    "frame"
+                } else {
+                    "time"
+                };
                 self.operation.fields.insert(field.into(), next.into());
                 return self.ab_preview_refresh();
             }
-            let Some(view) = self.operation.ab_view.as_mut() else { return Ok(()) };
+            let Some(view) = self.operation.ab_view.as_mut() else {
+                return Ok(());
+            };
             match key {
-                "op:ab:back" => { view.transport.step(-1); }
-                "op:ab:forward" => { view.transport.step(1); }
-                "op:ab:scrub" => { view.transport.seek(view.transport.position_at(self.hover.0)); }
+                "op:ab:back" => {
+                    view.transport.step(-1);
+                }
+                "op:ab:forward" => {
+                    view.transport.step(1);
+                }
+                "op:ab:scrub" => {
+                    view.transport
+                        .seek(view.transport.position_at(self.hover.0));
+                }
                 "op:ab:split" => {
                     let rect = view.viewport.area;
                     let ratio = view.comparison.drag_to(self.hover.0, rect);
-                    self.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                    self.operation
+                        .fields
+                        .insert("split_ratio".into(), ratio.to_string());
                 }
-                "op:ab:compare" => { view.comparison.toggle(); }
+                "op:ab:compare" => {
+                    view.comparison.toggle();
+                }
                 _ => return Ok(()),
             }
             if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
@@ -15436,7 +17147,8 @@ impl App {
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
-            self.operation.picture_open = key == "op:menu-view" && self.operation.picture_frame.is_some();
+            self.operation.picture_open =
+                key == "op:menu-view" && self.operation.picture_frame.is_some();
             self.operation.menu_open = key == "op:menu-view" && self.operation.menu_frame.is_some();
             return Ok(());
         }
@@ -15471,7 +17183,8 @@ impl App {
             return Ok(());
         }
         if key == "op:color-close" || key == "op:color-view" {
-            self.operation.color_view = key == "op:color-view" && self.operation.color_frames.is_some();
+            self.operation.color_view =
+                key == "op:color-view" && self.operation.color_frames.is_some();
             return Ok(());
         }
         if key == "op:paint-close" || key == "op:paint-view" {
@@ -15487,6 +17200,11 @@ impl App {
         if key == "op:tilt-shift-close" || key == "op:tilt-shift-view" {
             self.operation.tilt_shift_view =
                 key == "op:tilt-shift-view" && self.operation.tilt_shift_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:motion-blur-close" || key == "op:motion-blur-view" {
+            self.operation.motion_blur_view =
+                key == "op:motion-blur-view" && self.operation.motion_blur_frame.is_some();
             return Ok(());
         }
         if key == "op:spectral-close" || key == "op:spectral-view" {
@@ -15511,14 +17229,18 @@ impl App {
             return Ok(());
         }
         if let Some(ch_text) = key.strip_prefix("op:spectral-ch:") {
-            let ch = ch_text.parse::<usize>().map_err(|_| "Invalid spectrogram channel")?;
+            let ch = ch_text
+                .parse::<usize>()
+                .map_err(|_| "Invalid spectrogram channel")?;
             if let Some(view) = self.operation.spectral_view.as_mut() {
                 if ch < view.channels {
                     view.display_channel = Some(ch);
                     if let Some(sel) = view.selection.as_mut() {
                         sel.channel = Some(ch);
                     }
-                    self.operation.fields.insert("channel".into(), ch.to_string());
+                    self.operation
+                        .fields
+                        .insert("channel".into(), ch.to_string());
                 }
             }
             return Ok(());
@@ -15543,8 +17265,7 @@ impl App {
                     .unwrap_or("analyze");
                 self.operation.action = action_static;
                 self.operation.action_explicit = true;
-                if action_static == "attenuate"
-                    && self.operation.field("gain_db").trim().is_empty()
+                if action_static == "attenuate" && self.operation.field("gain_db").trim().is_empty()
                 {
                     self.operation.fields.insert("gain_db".into(), "-12".into());
                 }
@@ -15564,7 +17285,9 @@ impl App {
         }
         if key == "op:cancel-analysis" {
             if let Some(progress) = &self.operation.combing {
-                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+                progress
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok(());
         }
@@ -15575,18 +17298,43 @@ impl App {
             }
             return Ok(());
         }
+        if key == "op:cancel-phaser" {
+            if let Some(stop) = &self.operation.phaser_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling audio phaser…".into();
+            }
+            return Ok(());
+        }
+        if key == "op:cancel-bloom" {
+            if let Some(cancel) = &self.operation.bloom_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling bloom…".into();
+            }
+            return Ok(());
+        }
+        if key == "op:cancel-silence" {
+            if let Some(stop) = &self.operation.silence_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(cancel) = &self.operation.prompter_cancel {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
                 self.operation.result = "Cancelling render…".into();
             }
             if let Some(progress) = &self.operation.quality {
-                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+                progress
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             return Ok(());
         }
         if key == "op:cancel-movie" {
-            if let Some(movie) = &self.operation.movie { movie.cancel(); }
+            if let Some(movie) = &self.operation.movie {
+                movie.cancel();
+            }
             return Ok(());
         }
         if key == "op:stop-watch-folder" {
@@ -15620,16 +17368,27 @@ impl App {
                 return Err("List desktop audio sources before choosing a device.".into());
             }
             let index = index.parse::<usize>().map_err(|_| "Invalid audio source")?;
-            let device = self.operation.last_response.as_ref()
+            let device = self
+                .operation
+                .last_response
+                .as_ref()
                 .and_then(|response| response["devices"].get(index))
                 .ok_or("Refresh desktop audio sources to choose a device.")?;
-            let id = device["id"].as_str().ok_or("Missing audio device identifier")?.to_owned();
-            let kind = device["kind"].as_str().ok_or("Missing source kind")?.to_owned();
+            let id = device["id"]
+                .as_str()
+                .ok_or("Missing audio device identifier")?
+                .to_owned();
+            let kind = device["kind"]
+                .as_str()
+                .ok_or("Missing source kind")?
+                .to_owned();
             self.operation_action_inner("op:action:select")?;
             self.operation.fields.insert("device".into(), id);
             self.operation.fields.insert("kind".into(), kind);
             self.operation.fields.remove("device_name");
-            self.operation.fields.insert("enabled".into(), "true".into());
+            self.operation
+                .fields
+                .insert("enabled".into(), "true".into());
             return Ok(());
         }
         if let Some(selection) = key.strip_prefix("op:audio-session:") {
@@ -15638,18 +17397,36 @@ impl App {
             }
             let (index, target) = selection.split_once(':').unwrap_or((selection, "pid"));
             let index = index.parse::<usize>().map_err(|_| "Invalid session")?;
-            let session = self.operation.last_response.as_ref()
+            let session = self
+                .operation
+                .last_response
+                .as_ref()
                 .and_then(|response| response["sessions"].get(index))
                 .ok_or("Refresh the sessions list to select a current application.")?;
             let (field, value) = match target {
-                "pid" => ("pid", audio_session_pid(session).ok_or("No PID available")?.to_string()),
-                "executable" => ("executable", session["executable"].as_str()
-                    .filter(|s| !s.is_empty()).ok_or("No executable available")?.to_owned()),
+                "pid" => (
+                    "pid",
+                    audio_session_pid(session)
+                        .ok_or("No PID available")?
+                        .to_string(),
+                ),
+                "executable" => (
+                    "executable",
+                    session["executable"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("No executable available")?
+                        .to_owned(),
+                ),
                 _ => {
-                    let n = target.strip_prefix("window:").and_then(|s| s.parse::<usize>().ok())
+                    let n = target
+                        .strip_prefix("window:")
+                        .and_then(|s| s.parse::<usize>().ok())
                         .ok_or("Invalid window selection")?;
-                    let window = session["windows"][n]["window"].as_str()
-                        .filter(|s| !s.is_empty()).ok_or("No window available")?;
+                    let window = session["windows"][n]["window"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or("No window available")?;
                     ("window", window.to_owned())
                 }
             };
@@ -15661,7 +17438,8 @@ impl App {
             return Ok(());
         }
         if let Some(button) = key.strip_prefix("op:remote:") {
-            if self.operation.kind != "dvd_remote" || self.operation.action != "press"
+            if self.operation.kind != "dvd_remote"
+                || self.operation.action != "press"
                 || !crate::dvd_remote::BUTTONS.contains(&button)
             {
                 return Err("Unknown remote button".into());
@@ -15696,26 +17474,45 @@ impl App {
                 self.operation.result = if self.operation.steps.is_empty() {
                     "Step removed. No steps remaining.".into()
                 } else {
-                    format!("Step removed. Steps remaining  ·  {}", self.operation.steps.len())
+                    format!(
+                        "Step removed. Steps remaining  ·  {}",
+                        self.operation.steps.len()
+                    )
                 };
             }
-            self.operation.selected_step = self.operation.selected_step.min(self.operation.steps.len().saturating_sub(1));
+            self.operation.selected_step = self
+                .operation
+                .selected_step
+                .min(self.operation.steps.len().saturating_sub(1));
             return Ok(());
         }
         if let Some(index) = key.strip_prefix("op:step-select:") {
             let index = index.parse::<usize>().map_err(|_| "Invalid step")?;
-            if index >= self.operation.steps.len() { return Err("Unknown step".into()); }
+            if index >= self.operation.steps.len() {
+                return Err("Unknown step".into());
+            }
             self.operation.selected_step = index;
             return Ok(());
         }
         if matches!(key, "op:step-up" | "op:step-down" | "op:step-remove") {
             let index = self.operation.selected_step;
-            if index >= self.operation.steps.len() { return Err("Choose a step".into()); }
+            if index >= self.operation.steps.len() {
+                return Err("Choose a step".into());
+            }
             let mut steps = self.operation.steps.clone();
             match key {
-                "op:step-up" if index > 0 => { steps.swap(index, index - 1); self.operation.selected_step -= 1; }
-                "op:step-down" if index + 1 < steps.len() => { steps.swap(index, index + 1); self.operation.selected_step += 1; }
-                "op:step-remove" => { steps.remove(index); self.operation.selected_step = index.min(steps.len().saturating_sub(1)); }
+                "op:step-up" if index > 0 => {
+                    steps.swap(index, index - 1);
+                    self.operation.selected_step -= 1;
+                }
+                "op:step-down" if index + 1 < steps.len() => {
+                    steps.swap(index, index + 1);
+                    self.operation.selected_step += 1;
+                }
+                "op:step-remove" => {
+                    steps.remove(index);
+                    self.operation.selected_step = index.min(steps.len().saturating_sub(1));
+                }
                 _ => return Ok(()),
             }
             crate::planner::media_steps(&OperationValue::Array(steps.clone()))?;
@@ -15725,23 +17522,36 @@ impl App {
         if key == "op:step-save" {
             let raw = OperationValue::Array(self.operation.steps.clone()).to_string();
             crate::planner::pipeline_steps(Some(&raw))?;
-            crate::engine_cli::settings_command(&["--settings-set".into(), format!("pipeline.steps={raw}")])?;
+            crate::engine_cli::settings_command(&[
+                "--settings-set".into(),
+                format!("pipeline.steps={raw}"),
+            ])?;
             self.operation.last_response = None;
             self.operation.result = "Media steps saved for future renders and watch jobs".into();
             return Ok(());
         }
-        if key == "op:steps-open" { self.operation.list = Some("__steps".into()); return Ok(()); }
-        if key == "op:steps-close" { self.operation.list = None; return Ok(()); }
+        if key == "op:steps-open" {
+            self.operation.list = Some("__steps".into());
+            return Ok(());
+        }
+        if key == "op:steps-close" {
+            self.operation.list = None;
+            return Ok(());
+        }
         if let Some(page) = key.strip_prefix("op:steps-page:") {
             self.operation.steps_page = page.parse().map_err(|_| "Invalid step page")?;
             return Ok(());
         }
         if let Some(index) = key.strip_prefix("op:recording:") {
             let index = index.parse::<usize>().map_err(|_| "Invalid recording")?;
-            let path = self.operation.last_response.as_ref()
+            let path = self
+                .operation
+                .last_response
+                .as_ref()
                 .filter(|_| self.operation.kind == "recording_recovery_prompt")
                 .and_then(|r| r["recordings"][index]["path"].as_str())
-                .ok_or("Choose an unfinished recording")?.to_owned();
+                .ok_or("Choose an unfinished recording")?
+                .to_owned();
             self.operation.fields.insert("path".into(), path);
             return Ok(());
         }
@@ -15753,7 +17563,12 @@ impl App {
             if self.operation.kind == "ad_breaks" {
                 self.operation.review_row = None;
                 self.operation.job_page = 0;
-                if self.operation.review_source.as_ref().is_some_and(|s| s != &self.operation.source) {
+                if self
+                    .operation
+                    .review_source
+                    .as_ref()
+                    .is_some_and(|s| s != &self.operation.source)
+                {
                     self.operation.rows.clear();
                 }
                 self.operation.review_source = Some(self.operation.source.clone());
@@ -15809,17 +17624,26 @@ impl App {
             return Ok(());
         }
         if let Some(field) = self.operation.list.clone() {
-            if field == "__steps" { return Err("Choose a media step action".into()); }
+            if field == "__steps" {
+                return Err("Choose a media step action".into());
+            }
             if self.operation.kind == "ad_breaks" {
                 if let Some(index) = key.strip_prefix("op:review:") {
                     let index = index.parse::<usize>().map_err(|_| "Invalid interval")?;
                     let rows = self.operation.rows.entry(field.clone()).or_default();
-                    if index >= rows.len() { return Err("Choose an existing row".into()); }
+                    if index >= rows.len() {
+                        return Err("Choose an existing row".into());
+                    }
                     self.operation.review_row = Some(index);
                     let row = &rows[index];
                     for (name, value) in row.as_object().ok_or("Invalid row")? {
-                        self.operation.fields.insert(format!("cell.{name}"),
-                            value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()));
+                        self.operation.fields.insert(
+                            format!("cell.{name}"),
+                            value
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| value.to_string()),
+                        );
                     }
                     return Ok(());
                 }
@@ -15835,7 +17659,9 @@ impl App {
                         "uint" => OperationValue::from(
                             raw.parse::<u64>().map_err(|_| format!("Invalid {name}"))?,
                         ),
-                        "int" => OperationValue::from(raw.parse::<i64>().map_err(|_| format!("Invalid {name}"))?),
+                        "int" => OperationValue::from(
+                            raw.parse::<i64>().map_err(|_| format!("Invalid {name}"))?,
+                        ),
                         "float" => {
                             let number =
                                 raw.parse::<f64>().map_err(|_| format!("Invalid {name}"))?;
@@ -15851,12 +17677,26 @@ impl App {
                 }
                 if matches!(self.operation.kind, "keyframe_motion" | "motion_graphics") {
                     let poses: &[(&str, &[&str])] = if self.operation.kind == "keyframe_motion" {
-                        &[("position", &["position_x", "position_y"]), ("scale", &["scale_x", "scale_y"]), ("crop", &["crop_x", "crop_y", "crop_width", "crop_height"])]
-                    } else { &[("start_position", &["start_x", "start_y"]), ("end_position", &["end_x", "end_y"]) ] };
+                        &[
+                            ("position", &["position_x", "position_y"]),
+                            ("scale", &["scale_x", "scale_y"]),
+                            ("crop", &["crop_x", "crop_y", "crop_width", "crop_height"]),
+                        ]
+                    } else {
+                        &[
+                            ("start_position", &["start_x", "start_y"]),
+                            ("end_position", &["end_x", "end_y"]),
+                        ]
+                    };
                     for (name, fields) in poses {
-                        let values: Vec<_> = fields.iter().filter_map(|field| row.remove(*field)).collect();
+                        let values: Vec<_> = fields
+                            .iter()
+                            .filter_map(|field| row.remove(*field))
+                            .collect();
                         if !values.is_empty() {
-                            if values.len() != fields.len() { return Err(format!("Complete {name} coordinates")); }
+                            if values.len() != fields.len() {
+                                return Err(format!("Complete {name} coordinates"));
+                            }
                             row.insert((*name).into(), OperationValue::Array(values));
                         }
                     }
@@ -15865,16 +17705,43 @@ impl App {
                         let end_position = row.remove("end_position");
                         let start_opacity = row.remove("start_opacity");
                         let end_opacity = row.remove("end_opacity");
-                        if start_position.is_some() || end_position.is_some() || start_opacity.is_some() || end_opacity.is_some() {
-                            let mut first = serde_json::Map::new(); first.insert("frame".into(), 0.into());
+                        if start_position.is_some()
+                            || end_position.is_some()
+                            || start_opacity.is_some()
+                            || end_opacity.is_some()
+                        {
+                            let mut first = serde_json::Map::new();
+                            first.insert("frame".into(), 0.into());
                             let mut last = serde_json::Map::new();
-                            let duration = row.get("end_frame").and_then(OperationValue::as_u64).unwrap_or(1).saturating_sub(row.get("start_frame").and_then(OperationValue::as_u64).unwrap_or(0));
+                            let duration = row
+                                .get("end_frame")
+                                .and_then(OperationValue::as_u64)
+                                .unwrap_or(1)
+                                .saturating_sub(
+                                    row.get("start_frame")
+                                        .and_then(OperationValue::as_u64)
+                                        .unwrap_or(0),
+                                );
                             last.insert("frame".into(), duration.saturating_sub(1).into());
-                            if let Some(v) = start_position { first.insert("position".into(), v); }
-                            if let Some(v) = end_position { last.insert("position".into(), v); }
-                            if let Some(v) = start_opacity { first.insert("opacity".into(), v); }
-                            if let Some(v) = end_opacity { last.insert("opacity".into(), v); }
-                            row.insert("keyframes".into(), OperationValue::Array(vec![OperationValue::Object(first), OperationValue::Object(last)]));
+                            if let Some(v) = start_position {
+                                first.insert("position".into(), v);
+                            }
+                            if let Some(v) = end_position {
+                                last.insert("position".into(), v);
+                            }
+                            if let Some(v) = start_opacity {
+                                first.insert("opacity".into(), v);
+                            }
+                            if let Some(v) = end_opacity {
+                                last.insert("opacity".into(), v);
+                            }
+                            row.insert(
+                                "keyframes".into(),
+                                OperationValue::Array(vec![
+                                    OperationValue::Object(first),
+                                    OperationValue::Object(last),
+                                ]),
+                            );
                         }
                     }
                 }
@@ -15892,9 +17759,12 @@ impl App {
                 }
                 let rows = self.operation.rows.entry(field).or_default();
                 if self.operation.kind == "ad_breaks" {
-                    if row.len() != 2 { return Err("Complete both fields before saving".into()); }
+                    if row.len() != 2 {
+                        return Err("Complete both fields before saving".into());
+                    }
                     if let Some(index) = self.operation.review_row.take() {
-                        *rows.get_mut(index).ok_or("Choose an existing row")? = OperationValue::Object(row);
+                        *rows.get_mut(index).ok_or("Choose an existing row")? =
+                            OperationValue::Object(row);
                     } else {
                         rows.push(OperationValue::Object(row));
                     }
@@ -15905,7 +17775,9 @@ impl App {
                 let rows = self.operation.rows.entry(field).or_default();
                 if self.operation.kind == "ad_breaks" && self.operation.review_row.is_some() {
                     let index = self.operation.review_row.take().unwrap();
-                    if index >= rows.len() { return Err("Choose an existing row".into()); }
+                    if index >= rows.len() {
+                        return Err("Choose an existing row".into());
+                    }
                     rows.remove(index);
                 } else {
                     rows.pop();
@@ -15980,8 +17852,12 @@ impl App {
             } else if value == "ad_breaks" {
                 self.operation.output.clear();
                 let defaults = crate::engine_cli::operation_input("ad_breaks", "{}", true)?;
-                self.operation.break_defaults = defaults.as_object().into_iter().flatten()
-                    .map(|(key, value)| (key.clone(), format!("Default  {value}"))).collect();
+                self.operation.break_defaults = defaults
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, value)| (key.clone(), format!("Default  {value}")))
+                    .collect();
                 "auto"
             } else if value == "transport_rist" {
                 self.operation.role = "caller";
@@ -16051,6 +17927,8 @@ impl App {
                 "report"
             } else if value == "render_delay" {
                 "set"
+            } else if value == "source_scroll" {
+                "set"
             } else if value == "bmp_sequence" {
                 "export"
             } else if value == "psd_sequence" {
@@ -16085,7 +17963,10 @@ impl App {
                 "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
-            } else if matches!(value, "scene_cut" | "combing_detection") {
+            } else if matches!(
+                value,
+                "scene_cut" | "combing_detection" | "silence_splitting"
+            ) {
                 "analyze"
             } else if value == "job_notifications" {
                 "history"
@@ -16116,14 +17997,31 @@ impl App {
                 self.operation.bitrate.clear();
                 self.operation.output.clear();
                 crate::engine_cli::tremolo_panel_defaults()?
-            } else if matches!(value, "time_remap" | "spherical_video" | "teleprompter_overlay") {
+            } else if value == "audio_phaser" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::phaser_panel_defaults()?
+            } else if value == "bloom_effect" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::bloom_panel_defaults()?
+            } else if value == "silence_splitting" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::silence_panel_defaults()?
+            } else if matches!(
+                value,
+                "time_remap" | "spherical_video" | "teleprompter_overlay"
+            ) {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
             };
             self.operation.clip_defaults = if value == "clip_color_match" {
-                let mut defaults = crate::engine_cli::operation_input(value, r#"{"action":"match"}"#, true)?;
-                let lut = crate::engine_cli::operation_input(value, r#"{"action":"export_lut"}"#, true)?;
+                let mut defaults =
+                    crate::engine_cli::operation_input(value, r#"{"action":"match"}"#, true)?;
+                let lut =
+                    crate::engine_cli::operation_input(value, r#"{"action":"export_lut"}"#, true)?;
                 defaults["lut_edge"] = lut["lut_edge"].clone();
                 defaults
             } else {
@@ -16134,20 +18032,26 @@ impl App {
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
-                    self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
             }
             if value == "audio_fingerprint" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("recursive", true), ("prune", false), ("reindex", false)] {
-                    self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), defaults[key].as_bool().unwrap_or(fallback));
                 }
                 self.operation.remap_defaults = defaults;
             }
             if value == "spherical_video" {
                 self.operation.workers.clear();
                 for name in ["write_metadata", "swapped_eyes", "stereo_half_size"] {
-                    let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(name == "write_metadata");
+                    let enabled = self.operation.remap_defaults[name]
+                        .as_bool()
+                        .unwrap_or(name == "write_metadata");
                     self.operation.bool_defaults.insert(name.into(), enabled);
                 }
             }
@@ -16181,8 +18085,12 @@ impl App {
                 self.operation.bool_defaults.insert("lights".into(), true);
             }
             if value == "sdi_input" {
-                self.operation.bool_defaults.insert("include_key".into(), true);
-                self.operation.bool_defaults.insert("loop_fixture".into(), false);
+                self.operation
+                    .bool_defaults
+                    .insert("include_key".into(), true);
+                self.operation
+                    .bool_defaults
+                    .insert("loop_fixture".into(), false);
                 self.operation.bool_defaults.insert("yolo".into(), false);
             }
             if value == "time_remap" {
@@ -16210,31 +18118,35 @@ impl App {
                 let overwrite = settings
                     .get_bool("farbfeld_sequence.overwrite")
                     .unwrap_or(false);
-                let yolo = settings
-                    .get_bool("farbfeld_sequence.yolo")
-                    .unwrap_or(false);
-                self.operation.bool_defaults.insert("overwrite".into(), overwrite);
+                let yolo = settings.get_bool("farbfeld_sequence.yolo").unwrap_or(false);
+                self.operation
+                    .bool_defaults
+                    .insert("overwrite".into(), overwrite);
                 self.operation.bool_defaults.insert("yolo".into(), yolo);
             }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);
                 let finalize = settings.get_bool("burn.finalize_disc").unwrap_or(true);
-                self.operation.bool_defaults.insert("verify_after_burn".into(), verify);
-                self.operation.bool_defaults.insert("finalize_disc".into(), finalize);
-                self.operation.bool_defaults.insert("include_menu".into(), true);
-                self.operation.bool_defaults.insert("write_cdtext_binary".into(), true);
-                self.operation.bool_defaults.insert("write_playlist".into(), true);
+                self.operation
+                    .bool_defaults
+                    .insert("verify_after_burn".into(), verify);
+                self.operation
+                    .bool_defaults
+                    .insert("finalize_disc".into(), finalize);
+                self.operation
+                    .bool_defaults
+                    .insert("include_menu".into(), true);
+                self.operation
+                    .bool_defaults
+                    .insert("write_cdtext_binary".into(), true);
+                self.operation
+                    .bool_defaults
+                    .insert("write_playlist".into(), true);
             }
             if value == "tiff_sequence_export" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
-                for key in [
-                    "predictor",
-                    "planar",
-                    "big_tiff",
-                    "big_endian",
-                    "overwrite",
-                ] {
+                for key in ["predictor", "planar", "big_tiff", "big_endian", "overwrite"] {
                     let saved = format!("tiff_sequence.{key}");
                     let (_, origin) = settings
                         .get_with_origin(&saved)
@@ -16264,7 +18176,9 @@ impl App {
             }
             if value == "autopilot" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
-                self.operation.bool_defaults.insert("peer_access".into(), defaults["peer_access"] == true);
+                self.operation
+                    .bool_defaults
+                    .insert("peer_access".into(), defaults["peer_access"] == true);
             }
             if value == "iso_archive" {
                 // The archive's own saved defaults carry the switches, so the
@@ -16301,16 +18215,21 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 let bools: &[&str] = match value {
-                    "audio_restoration" => &["de_click", "de_hum", "denoise", "de_esser", "leveler"],
+                    "audio_restoration" => {
+                        &["de_click", "de_hum", "denoise", "de_esser", "leveler"]
+                    }
                     "audio_loudness" => &["dialogue", "limit", "downmix"],
                     "audio_mastering" => &["limit", "cleanup", "downmix"],
                     "audio_route" => &["downmix"],
                     _ => &[],
                 };
                 for &key in bools {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
                         self.operation.configured_bools.insert(key.into());
                     }
                     let fallback = key != "downmix";
@@ -16345,11 +18264,15 @@ impl App {
                     let (stem_val, stem_origin) = settings
                         .get_with_origin("audio.stem_format")
                         .map_err(|e| e.to_string())?;
-                    let stem_fmt = if stem_origin != crate::settings_registry::Origin::BuiltInDefault {
-                        stem_val.as_text().unwrap_or("auto").to_owned()
-                    } else {
-                        configured["stem_format"].as_str().unwrap_or("auto").to_owned()
-                    };
+                    let stem_fmt =
+                        if stem_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            stem_val.as_text().unwrap_or("auto").to_owned()
+                        } else {
+                            configured["stem_format"]
+                                .as_str()
+                                .unwrap_or("auto")
+                                .to_owned()
+                        };
                     self.operation.fields.insert("stem_format".into(), stem_fmt);
                 }
             }
@@ -16394,7 +18317,8 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 if origin != crate::settings_registry::Origin::BuiltInDefault
                     && configured.get("hardware").is_some()
                 {
@@ -16409,10 +18333,12 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for key in ["write_tags", "detect_fades"] {
                     let mut effective = configured[key].as_bool().unwrap_or(true);
-                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                    let mut configured_any = origin
+                        != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
@@ -16462,7 +18388,8 @@ impl App {
                     settings.get_with_origin("audio_ducking.max_output_tracks")
                 {
                     if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
-                        if let Some(number) = dotted_val.as_int().and_then(|v| u64::try_from(v).ok())
+                        if let Some(number) =
+                            dotted_val.as_int().and_then(|v| u64::try_from(v).ok())
                         {
                             effective_tracks = number;
                         }
@@ -16483,9 +18410,9 @@ impl App {
                     ("javascript", "web_page.javascript", true),
                 ] {
                     let mut effective = configured[field].as_bool().unwrap_or(default_on);
-                    let mut configured_any =
-                        origin != crate::settings_registry::Origin::BuiltInDefault
-                            && configured.get(field).is_some();
+                    let mut configured_any = origin
+                        != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(field).is_some();
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(dotted_key) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {
@@ -16503,9 +18430,16 @@ impl App {
             if value == "music_video_rip" {
                 // Show the exact same layered defaults the next operation will
                 // consume, without turning untouched fields into overrides.
-                let input = crate::engine_cli::operation_input(value, r#"{"action":"status"}"#, true)?;
-                self.operation.music_defaults = crate::music_video_rip::operation(&input)?["defaults"].take();
-                for key in ["write_tags", "write_cover", "write_lyrics_sidecar", "overwrite"] {
+                let input =
+                    crate::engine_cli::operation_input(value, r#"{"action":"status"}"#, true)?;
+                self.operation.music_defaults =
+                    crate::music_video_rip::operation(&input)?["defaults"].take();
+                for key in [
+                    "write_tags",
+                    "write_cover",
+                    "write_lyrics_sidecar",
+                    "overwrite",
+                ] {
                     if let Some(on) = self.operation.music_defaults[key].as_bool() {
                         self.operation.bool_defaults.insert(key.into(), on);
                     }
@@ -16515,7 +18449,8 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for (key, default_on) in [
                     ("downmix", false),
                     ("overwrite", false),
@@ -16529,17 +18464,17 @@ impl App {
                     {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
             if value == "audio_reverb" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for (key, default_on) in [
                     ("downmix", false),
                     ("overwrite", false),
@@ -16551,17 +18486,17 @@ impl App {
                     {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
             if value == "surround_upmix" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for (key, default_on) in [
                     ("bass_management", true),
                     ("binaural", false),
@@ -16574,10 +18509,9 @@ impl App {
                     {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
             if value == "chroma_key" {
@@ -16586,18 +18520,14 @@ impl App {
                 let configured: OperationValue =
                     serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for (key, default_on) in [("enabled", true), ("invert", false)] {
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
             if value == "watch_folder_auto_convert" {
                 let settings = crate::engine_cli::runtime_settings()?;
-                for (key, default_on) in [
-                    ("move_originals", false),
-                    ("include_subfolders", true),
-                ] {
+                for (key, default_on) in [("move_originals", false), ("include_subfolders", true)] {
                     let dotted_key = format!("watch_folder_auto_convert.{key}");
                     let mut effective = default_on;
                     let mut configured_any = false;
@@ -16630,10 +18560,12 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for key in ["hardware"] {
                     let mut effective = configured[key].as_bool().unwrap_or(true);
-                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                    let mut configured_any = origin
+                        != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("spectral_audio_editor.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
@@ -16654,7 +18586,8 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for (key, default_on) in [
                     ("write_tags", true),
                     ("write_track_sheet", true),
@@ -16664,7 +18597,8 @@ impl App {
                     ("abort_on_unrecoverable", false),
                 ] {
                     let mut effective = configured[key].as_bool().unwrap_or(default_on);
-                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                    let mut configured_any = origin
+                        != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("cd_rip.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
@@ -16685,10 +18619,12 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for key in ["write_tags", "detect_fades", "embed_cover", "match_genre"] {
                     let mut effective = configured[key].as_bool().unwrap_or(true);
-                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                    let mut configured_any = origin
+                        != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("audials_autotag.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
@@ -16709,23 +18645,29 @@ impl App {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for (key, default_on) in [("border", true), ("chroma", true), ("crop_border", false)] {
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in
+                    [("border", true), ("chroma", true), ("crop_border", false)]
+                {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
                     {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
             if value == "legacy_intake" {
                 self.operation.workers.clear();
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
-                for key in ["preserve_timecode", "strict_header_validation", "demux_extract_audio"] {
+                for key in [
+                    "preserve_timecode",
+                    "strict_header_validation",
+                    "demux_extract_audio",
+                ] {
                     if let Some(enabled) = defaults[key].as_bool() {
                         self.operation.bool_defaults.insert(key.into(), enabled);
                     }
@@ -16747,24 +18689,28 @@ impl App {
             if value == "audio_visualization" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 if let Some(enabled) = defaults["show_title"].as_bool() {
-                    self.operation.bool_defaults.insert("show_title".into(), enabled);
+                    self.operation
+                        .bool_defaults
+                        .insert("show_title".into(), enabled);
                 }
             }
             if value == "vhs_restore" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for (key, default_on) in [("chroma_alignment", true), ("clicks", true), ("dc", true)] {
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in
+                    [("chroma_alignment", true), ("clicks", true), ("dc", true)]
+                {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()
                     {
                         self.operation.configured_bools.insert(key.into());
                     }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
                 }
             }
             if value == "auto_reframe" {
@@ -16805,24 +18751,32 @@ impl App {
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue =
                     serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                let built_in = crate::settings_registry::OPERATIONS.iter()
-                    .find(|row| row.0 == value).ok_or("Missing stabilisation settings")?.2;
-                let mut defaults: OperationValue = serde_json::from_str(built_in)
-                    .map_err(|e| e.to_string())?;
-                if let (Some(fields), Some(saved)) = (defaults.as_object_mut(), configured.as_object()) {
+                let built_in = crate::settings_registry::OPERATIONS
+                    .iter()
+                    .find(|row| row.0 == value)
+                    .ok_or("Missing stabilisation settings")?
+                    .2;
+                let mut defaults: OperationValue =
+                    serde_json::from_str(built_in).map_err(|e| e.to_string())?;
+                if let (Some(fields), Some(saved)) =
+                    (defaults.as_object_mut(), configured.as_object())
+                {
                     fields.extend(saved.clone());
                 }
                 // This is an editable per-job default, just like the border
                 // and estimator. Only explicit changes go into the payload.
                 let key = "rolling_shutter";
-                self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(false));
+                self.operation
+                    .bool_defaults
+                    .insert(key.into(), defaults[key].as_bool().unwrap_or(false));
                 self.operation.remap_defaults = defaults;
             }
             if value == "restore_presets" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
-                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 if origin != crate::settings_registry::Origin::BuiltInDefault
                     && configured.get("ask").is_some()
                 {
@@ -16833,7 +18787,9 @@ impl App {
                     .or_else(|| configured["ai_refine"].as_bool())
                     .or_else(|| settings.get_bool("restore_presets.ai_refine").ok())
                     .unwrap_or(false);
-                self.operation.bool_defaults.insert("ask".into(), default_ask);
+                self.operation
+                    .bool_defaults
+                    .insert("ask".into(), default_ask);
             }
             if value == "ab_compare" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -16861,9 +18817,7 @@ impl App {
                 }
                 if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.alignment") {
                     if origin != crate::settings_registry::Origin::BuiltInDefault {
-                        if let Some(a) = saved
-                            .as_text()
-                            .filter(|v| matches!(*v, "frame" | "time"))
+                        if let Some(a) = saved.as_text().filter(|v| matches!(*v, "frame" | "time"))
                         {
                             effective_alignment = a.to_owned();
                         }
@@ -16871,9 +18825,8 @@ impl App {
                 }
                 if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.reference") {
                     if origin != crate::settings_registry::Origin::BuiltInDefault {
-                        if let Some(r) = saved
-                            .as_text()
-                            .filter(|v| matches!(*v, "first" | "second"))
+                        if let Some(r) =
+                            saved.as_text().filter(|v| matches!(*v, "first" | "second"))
                         {
                             effective_reference = r.to_owned();
                         }
@@ -16915,20 +18868,33 @@ impl App {
                 self.operation.source.clear();
                 self.operation.output.clear();
                 self.operation.workers.clear();
-                let configured = crate::engine_cli::operation_input(value, r#"{"action":"export"}"#, true)?;
+                let configured =
+                    crate::engine_cli::operation_input(value, r#"{"action":"export"}"#, true)?;
                 for key in ["dry_run", "embed", "xml_indent"] {
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().ok_or("Invalid library switch")?);
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().ok_or("Invalid library switch")?,
+                    );
                 }
                 if let Some(kinds) = configured.get("kinds") {
                     let selected = if let Some(list) = kinds.as_array() {
-                        list.iter().filter_map(OperationValue::as_str).collect::<Vec<_>>().join(",")
+                        list.iter()
+                            .filter_map(OperationValue::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
                     } else {
                         kinds.as_str().unwrap_or_default().to_owned()
                     };
                     self.operation.fields.insert("kinds".into(), selected);
                 }
                 for key in ["target", "collision"] {
-                    self.operation.fields.insert(key.into(), configured[key].as_str().ok_or("Invalid library choice")?.into());
+                    self.operation.fields.insert(
+                        key.into(),
+                        configured[key]
+                            .as_str()
+                            .ok_or("Invalid library choice")?
+                            .into(),
+                    );
                 }
                 self.operation.library_defaults = configured;
             }
@@ -16940,11 +18906,22 @@ impl App {
                 let fields = &mut self.operation.fields;
                 fields.insert("audio_source".into(), "per_application".into());
                 fields.insert("match_priority".into(), "executable".into());
-                let mode = settings.get_text("capture.per_app_audio_mode").map_err(|e| e.to_string())?;
+                let mode = settings
+                    .get_text("capture.per_app_audio_mode")
+                    .map_err(|e| e.to_string())?;
                 // A saved exclude_tree was PID-only before explicit mix exclusion
                 // existed. Never broaden a saved recording to unrelated programs.
-                fields.insert("mode".into(), if mode == "exclude_tree" { "single_pid".into() } else { mode });
-                let format = settings.get_text("capture.per_app_audio_format").map_err(|e| e.to_string())?;
+                fields.insert(
+                    "mode".into(),
+                    if mode == "exclude_tree" {
+                        "single_pid".into()
+                    } else {
+                        mode
+                    },
+                );
+                let format = settings
+                    .get_text("capture.per_app_audio_format")
+                    .map_err(|e| e.to_string())?;
                 fields.insert("format".into(), format);
                 for (field, setting) in [
                     ("bit_depth", "capture.per_app_audio_bit_depth"),
@@ -16969,9 +18946,12 @@ impl App {
                 if channels > 0 {
                     fields.insert("channels".into(), channels.to_string());
                 }
-                let mute = settings.get_bool("capture.mute_speakers_while_recording")
+                let mute = settings
+                    .get_bool("capture.mute_speakers_while_recording")
                     .map_err(|e| e.to_string())?;
-                self.operation.bool_defaults.insert("mute_speakers".into(), mute);
+                self.operation
+                    .bool_defaults
+                    .insert("mute_speakers".into(), mute);
             }
             if value == "game_capture" {
                 // Clear shared output/height fields so values typed in another
@@ -16993,7 +18973,9 @@ impl App {
                 let poll_ms = settings
                     .get_int("capture.game_capture_poll_ms")
                     .map_err(|e| e.to_string())?;
-                self.operation.fields.insert("poll_ms".into(), poll_ms.to_string());
+                self.operation
+                    .fields
+                    .insert("poll_ms".into(), poll_ms.to_string());
                 for (field, key) in [
                     ("cursor", "capture.game_capture_cursor"),
                     ("fallback", "capture.game_capture_fallback"),
@@ -17003,16 +18985,21 @@ impl App {
                     self.operation.bool_defaults.insert(field.into(), saved);
                 }
             }
-            if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "dvd_nav" {
+                self.operation.fields.insert("title".into(), "1".into());
+            }
             if value == "dvd_remote" {
                 self.operation.last_remote_key = None;
                 self.operation.fields.insert("keymap".into(), "load".into());
                 self.operation.fields.insert("window".into(), "open".into());
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for key in ["auto_skip_warnings", "resume_last_position"] {
-                    self.operation.bool_defaults.insert(key.into(), defaults[key] == true);
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), defaults[key] == true);
                 }
-                self.operation.remote_repeat_ms = defaults["repeat_delay_ms"].as_u64()
+                self.operation.remote_repeat_ms = defaults["repeat_delay_ms"]
+                    .as_u64()
                     .unwrap_or(crate::settings_registry::DVD_REMOTE_REPEAT_DELAY_MS as u64);
             }
             if value == "output_projector" {
@@ -17026,7 +19013,9 @@ impl App {
                 let mode = settings
                     .get_text("output_projector.default_mode")
                     .map_err(|e| e.to_string())?;
-                self.operation.fields.insert("default_mode".into(), mode.clone());
+                self.operation
+                    .fields
+                    .insert("default_mode".into(), mode.clone());
                 // The projector opens with the saved mode, so the panel
                 // shows that mode selected and sends it, rather than
                 // leaving the operator to guess which one will be used.
@@ -17093,17 +19082,29 @@ impl App {
                     ("auto_start", crate::universal_auto_capture::AUTO_START_KEY),
                     ("auto_stop", crate::universal_auto_capture::AUTO_STOP_KEY),
                     ("auto_crop", crate::universal_auto_capture::AUTO_CROP_KEY),
-                    ("auto_upscale", crate::universal_auto_capture::AUTO_UPSCALE_KEY),
+                    (
+                        "auto_upscale",
+                        crate::universal_auto_capture::AUTO_UPSCALE_KEY,
+                    ),
                 ] {
                     let saved = settings.get_bool(dotted).unwrap_or(true);
                     self.operation.bool_defaults.insert(key.into(), saved);
                 }
                 for (key, dotted) in [
-                    ("resource_profile", crate::universal_auto_capture::RESOURCE_PROFILE_KEY),
-                    ("accelerators", crate::universal_auto_capture::ACCELERATORS_KEY),
+                    (
+                        "resource_profile",
+                        crate::universal_auto_capture::RESOURCE_PROFILE_KEY,
+                    ),
+                    (
+                        "accelerators",
+                        crate::universal_auto_capture::ACCELERATORS_KEY,
+                    ),
                     ("codec", crate::universal_auto_capture::CODEC_KEY),
                     ("container", crate::universal_auto_capture::CONTAINER_KEY),
-                    ("rate_control", crate::universal_auto_capture::RATE_CONTROL_KEY),
+                    (
+                        "rate_control",
+                        crate::universal_auto_capture::RATE_CONTROL_KEY,
+                    ),
                 ] {
                     if let Ok(saved) = settings.get_text(dotted) {
                         if !saved.trim().is_empty() {
@@ -17112,28 +19113,60 @@ impl App {
                     }
                 }
                 for (key, dotted) in [
-                    ("content_start_streak", crate::universal_auto_capture::CONTENT_START_STREAK_KEY),
-                    ("content_end_streak", crate::universal_auto_capture::CONTENT_END_STREAK_KEY),
-                    ("stop_after_seconds", crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY),
-                    ("duration_seconds", crate::universal_auto_capture::DURATION_SECONDS_KEY),
-                    ("keyframe_interval_seconds", crate::universal_auto_capture::KEYFRAME_INTERVAL_SECONDS_KEY),
-                    ("audio_bitrate_kbps", crate::universal_auto_capture::AUDIO_BITRATE_KBPS_KEY),
+                    (
+                        "content_start_streak",
+                        crate::universal_auto_capture::CONTENT_START_STREAK_KEY,
+                    ),
+                    (
+                        "content_end_streak",
+                        crate::universal_auto_capture::CONTENT_END_STREAK_KEY,
+                    ),
+                    (
+                        "stop_after_seconds",
+                        crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY,
+                    ),
+                    (
+                        "duration_seconds",
+                        crate::universal_auto_capture::DURATION_SECONDS_KEY,
+                    ),
+                    (
+                        "keyframe_interval_seconds",
+                        crate::universal_auto_capture::KEYFRAME_INTERVAL_SECONDS_KEY,
+                    ),
+                    (
+                        "audio_bitrate_kbps",
+                        crate::universal_auto_capture::AUDIO_BITRATE_KBPS_KEY,
+                    ),
                 ] {
                     if let Ok(saved) = settings.get_int(dotted) {
                         self.operation.fields.insert(key.into(), saved.to_string());
                     }
                 }
                 for (key, dotted) in [
-                    ("motion_threshold", crate::universal_auto_capture::MOTION_THRESHOLD_KEY),
-                    ("silence_threshold_db", crate::universal_auto_capture::SILENCE_THRESHOLD_DB_KEY),
+                    (
+                        "motion_threshold",
+                        crate::universal_auto_capture::MOTION_THRESHOLD_KEY,
+                    ),
+                    (
+                        "silence_threshold_db",
+                        crate::universal_auto_capture::SILENCE_THRESHOLD_DB_KEY,
+                    ),
                 ] {
                     if let Ok(saved) = settings.get_float(dotted) {
                         self.operation.fields.insert(key.into(), saved.to_string());
                     }
                 }
             }
-            if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
-            if value == "pcx_sequence" { self.operation.fields.insert("action".into(), "export".into()); }
+            if value == "layout_scaling" {
+                self.operation
+                    .fields
+                    .insert("action".into(), "profile".into());
+            }
+            if value == "pcx_sequence" {
+                self.operation
+                    .fields
+                    .insert("action".into(), "export".into());
+            }
             self.operation.rows.clear();
             self.operation.review_source = None;
             self.operation.job_page = 0;
@@ -17144,12 +19177,23 @@ impl App {
             self.operation.prompter = None;
             if value == "photo_slideshow" {
                 self.operation.output.clear();
-                let controls = if self.is_professional() { "professional" } else { "auto" };
-                self.operation.fields.insert("controls".into(), controls.into());
+                let controls = if self.is_professional() {
+                    "professional"
+                } else {
+                    "auto"
+                };
+                self.operation
+                    .fields
+                    .insert("controls".into(), controls.into());
                 let options = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, v) in options.as_object().into_iter().flatten() {
-                    let text = v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string());
-                    if let Some(field) = self.operation.field_mut(key) { *field = text; }
+                    let text = v
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| v.to_string());
+                    if let Some(field) = self.operation.field_mut(key) {
+                        *field = text;
+                    }
                 }
             }
             if value == "streaming_outputs" {
@@ -17174,7 +19218,10 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "job_notifications") {
+            if matches!(
+                self.operation.kind,
+                "per_app_audio" | "library_export" | "job_notifications"
+            ) {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -17222,10 +19269,21 @@ impl App {
                     return Err("Unknown media kind".into());
                 }
                 let current = self.operation.field(field);
-                let mut selected: Vec<_> = current.split(',').map(str::trim).filter(|v| !v.is_empty()).collect();
-                if selected.contains(&choice) { selected.retain(|v| *v != choice); }
-                else { selected.push(choice); }
-                let next = if selected.is_empty() { crate::library_export::KINDS.join(",") } else { selected.join(",") };
+                let mut selected: Vec<_> = current
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                if selected.contains(&choice) {
+                    selected.retain(|v| *v != choice);
+                } else {
+                    selected.push(choice);
+                }
+                let next = if selected.is_empty() {
+                    crate::library_export::KINDS.join(",")
+                } else {
+                    selected.join(",")
+                };
                 self.operation.fields.insert(field.into(), next);
                 return Ok(());
             }
@@ -17266,7 +19324,8 @@ impl App {
                 self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
                 return Ok(());
             }
-            if self.operation.kind == "autopilot" && field == "constant_frame_rate"
+            if self.operation.kind == "autopilot"
+                && field == "constant_frame_rate"
                 && self.operation.field(field) == "false"
             {
                 self.operation.fields.remove(field);
@@ -17286,21 +19345,35 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "silence_splitting" && self.operation.action != value {
+                self.operation.output.clear();
+                self.operation.fields.remove("overwrite");
+            }
             if self.operation.kind == "job_notifications" {
                 self.operation.last_response = None;
                 self.operation.result.clear();
                 self.operation.fields.remove("confirm_clear");
                 if value == "configure" {
                     let settings = crate::engine_cli::runtime_settings()?;
-                    let defaults = disc_library::job_notifications::Preferences::resolve(&settings)?;
-                    self.operation.notification_settings(&defaults, std::env::consts::OS);
+                    let defaults =
+                        disc_library::job_notifications::Preferences::resolve(&settings)?;
+                    self.operation
+                        .notification_settings(&defaults, std::env::consts::OS);
                 }
+            }
+            if self.operation.kind == "radio_recorder" && self.operation.action != value {
+                self.operation.fields.remove("legacy_store");
             }
             if self.operation.kind == "ad_breaks" {
                 if (value == "chapters") != (self.operation.action == "chapters") {
                     self.operation.output.clear();
                 }
-                if self.operation.review_source.as_ref().is_some_and(|s| s != &self.operation.source) {
+                if self
+                    .operation
+                    .review_source
+                    .as_ref()
+                    .is_some_and(|s| s != &self.operation.source)
+                {
                     self.operation.rows.clear();
                     self.operation.review_source = None;
                 }
@@ -17332,8 +19405,10 @@ impl App {
                 // reviewed proposal with fields from a previous request.
                 if self.operation.action != value {
                     let last = self.operation.last_response.as_ref();
-                    let id = last.filter(|r| r["status"] == "pending_acceptance")
-                        .and_then(|r| r["proposal_id"].as_str()).map(str::to_owned);
+                    let id = last
+                        .filter(|r| r["status"] == "pending_acceptance")
+                        .and_then(|r| r["proposal_id"].as_str())
+                        .map(str::to_owned);
                     let subject = last.and_then(|r| r["subject"].as_str()).map(str::to_owned);
                     self.operation.fields.clear();
                     self.operation.output.clear();
@@ -17590,7 +19665,8 @@ impl App {
         }
         if let Some(value) = key.strip_prefix("op:field:") {
             self.operation.dynamic_editing.clear();
-            if self.operation.kind == "audio_fingerprint" && value == "audio_track"
+            if self.operation.kind == "audio_fingerprint"
+                && value == "audio_track"
                 && matches!(self.operation.field(value), "primary" | "all")
             {
                 self.operation.fields.remove(value);
@@ -17629,21 +19705,55 @@ impl App {
                 return Err("Unknown path field".into());
             }
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
-            let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
+            let color_report =
+                clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "combing_detection") && field == "output";
+            let movie = matches!(
+                self.operation.kind,
+                "photo_slideshow"
+                    | "video_stabilizer"
+                    | "target_quality_encoding"
+                    | "combing_detection"
+            ) && field == "output";
             let analysis_report = self.operation.kind == "combing_detection" && field == "report";
             let tremolo = self.operation.kind == "audio_tremolo" && field == "output";
-            let folder = color_report || timecode_report || analysis_report || movie || tremolo || matches!(
-                field,
-                "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
-            )
+            let phaser_output = self.operation.kind == "audio_phaser" && field == "output";
+            let silence_output = self.operation.kind == "silence_splitting" && field == "output";
+            let folder = silence_output
+                || color_report
+                || timecode_report
+                || analysis_report
+                || movie
+                || phaser_output
+                || tremolo
+                || matches!(
+                    field,
+                    "directory"
+                        | "folder"
+                        | "source_folder"
+                        | "search_folder"
+                        | "relink_search_folder"
+                        | "root"
+                        | "destination"
+                        | "stems_dir"
+                        | "output_dir"
+                        | "folders"
+                        | "wishlist_dir"
+                )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
-                || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
+                || (self.operation.kind == "library_export"
+                    && self.operation.action != "embed_art"
+                    && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
-                || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if tremolo {
+                || (self.operation.kind == "media_organizer"
+                    && field == "output"
+                    && !self.operation.field("source_folder").is_empty());
+            let title = if silence_output {
+                "Choose the output folder".into()
+            } else if phaser_output {
+                "Choose the output folder".into()
+            } else if tremolo {
                 "Choose the output folder".into()
             } else if movie {
                 "Choose the movie folder".into()
@@ -17653,33 +19763,65 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "combing_detection" && (movie || analysis_report) {
-                    let stem = std::path::Path::new(&self.operation.source).file_stem()
-                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                if silence_output {
+                    path = crate::silence_splitting::suggested_output(
+                        std::path::Path::new(&self.operation.source),
+                        path,
+                        &self.operation.action,
+                    );
+                    self.operation.fields.remove("overwrite");
+                } else if phaser_output {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Audio");
+                    let ext = disc_library::audio_codecs::AudioFormat::from_path(source)
+                        .map_or("wav", |format| format.extension());
+                    path.push(format!("{stem}-phaser.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "combing_detection" && (movie || analysis_report) {
+                    let stem = std::path::Path::new(&self.operation.source)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Video");
                     let ext = if movie { "mp4" } else { "json" };
                     path.push(format!("{stem}-fields.{ext}"));
                     self.operation.fields.remove("overwrite");
                 } else if tremolo {
                     use disc_library::audio_codecs::AudioFormat;
                     let source = std::path::Path::new(&self.operation.source);
-                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
-                    let format = AudioFormat::from_extension(self.operation.display_choice("format"))
-                        .or_else(|| AudioFormat::from_path(source)).unwrap_or(AudioFormat::Wav);
+                    let stem = source
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Audio");
+                    let format =
+                        AudioFormat::from_extension(self.operation.display_choice("format"))
+                            .or_else(|| AudioFormat::from_path(source))
+                            .unwrap_or(AudioFormat::Wav);
                     path.push(format!("{stem}-tremolo.{}", format.extension()));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "target_quality_encoding" && movie {
-                    let stem = std::path::Path::new(&self.operation.source).file_stem()
-                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    let stem = std::path::Path::new(&self.operation.source)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "video_stabilizer" && movie {
-                    let stem = std::path::Path::new(&self.operation.source).file_stem()
-                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    let stem = std::path::Path::new(&self.operation.source)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Video");
                     path.push(format!("{stem}-stabilised.mp4"));
                 } else if movie {
                     let mov = self.operation.field("container") == "mov"
                         || self.operation.field("codec") == "prores";
-                    path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
+                    path.push(if mov {
+                        "Slideshow.mov"
+                    } else {
+                        "Slideshow.mp4"
+                    });
                 }
                 if let Some(target) = self.operation.field_mut(field) {
                     if color_report || timecode_report {
@@ -17751,7 +19893,15 @@ impl App {
                 self.operation.fields.remove("confirm_clear");
                 self.operation.job_page = 0;
             }
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "audio_tremolo" | "combing_detection") {
+            if matches!(
+                name.as_str(),
+                "per_app_audio"
+                    | "target_quality_encoding"
+                    | "audio_phaser"
+                    | "audio_tremolo"
+                    | "combing_detection"
+                    | "silence_splitting"
+            ) {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -17765,14 +19915,37 @@ impl App {
                 self.operation.prompter_cancel = Some(cancel.clone());
                 thread::spawn(move || {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
-                        .and_then(|fields| crate::engine_cli::teleprompter_operation(&fields, Some(&cancel)));
+                        .and_then(|fields| {
+                            crate::engine_cli::teleprompter_operation(&fields, Some(&cancel))
+                        });
+                    let _ = tx.send(result);
+                });
+            } else if name == "silence_splitting" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.silence_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|fields| {
+                            crate::silence_splitting::operation(&fields, Some(&stop))
+                        });
+                    let _ = tx.send(result);
+                });
+            } else if name == "audio_phaser" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.phaser_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::net::with_operation_token(&stop, || {
+                        crate::engine_cli::gui_operation(&name, &payload)
+                    });
                     let _ = tx.send(result);
                 });
             } else if name == "combing_detection" {
                 let progress = std::sync::Arc::new(crate::combing_video::Progress::default());
                 self.operation.combing = Some(progress.clone());
                 thread::spawn(move || {
-                    let _ = tx.send(crate::engine_cli::gui_combing_detection(&payload, &progress));
+                    let _ = tx.send(crate::engine_cli::gui_combing_detection(
+                        &payload, &progress,
+                    ));
                 });
             } else if name == "audio_tremolo" {
                 let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -17784,10 +19957,19 @@ impl App {
                     let _ = tx.send(result);
                 });
             } else if name == "target_quality_encoding" {
-                let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
+                let progress =
+                    std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
                     let _ = tx.send(crate::engine_cli::gui_target_quality(&payload, &progress));
+                });
+            } else if name == "bloom_effect" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.bloom_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| crate::engine_cli::bloom_operation(&input, &cancel));
+                    let _ = tx.send(result);
                 });
             } else if name == "photo_slideshow" {
                 let progress = std::sync::Arc::new(crate::photo_slideshow::Progress::default());
@@ -17861,14 +20043,10 @@ impl App {
                                 let frame_w = frame.width;
                                 let frame_h = frame.height;
                                 let initial_frame = frame.media.frame_index;
-                                let media_a = before
-                                    .as_ref()
-                                    .map(|f| &f.media)
-                                    .unwrap_or(&frame.media);
-                                let media_b = after
-                                    .as_ref()
-                                    .map(|f| &f.media)
-                                    .unwrap_or(&frame.media);
+                                let media_a =
+                                    before.as_ref().map(|f| &f.media).unwrap_or(&frame.media);
+                                let media_b =
+                                    after.as_ref().map(|f| &f.media).unwrap_or(&frame.media);
                                 let base_frame_a = media_a.frame_index;
                                 let base_frame_b = media_b.frame_index;
                                 let frame_count_a = media_a.frame_count.max(1);
@@ -17898,8 +20076,8 @@ impl App {
                                     .saturating_add(
                                         after.as_ref().map_or(0, |f| f.unreserved_resident_bytes()),
                                     );
-                                let rendered_xrgb =
-                                    frame.to_xrgb_with_checkerboard_leased(checkerboard, unreserved)?;
+                                let rendered_xrgb = frame
+                                    .to_xrgb_with_checkerboard_leased(checkerboard, unreserved)?;
                                 drop(frame);
                                 let before_xrgb = before.and_then(|f| {
                                     let other =
@@ -17918,8 +20096,7 @@ impl App {
                                 let rgb_bytes = rendered_xrgb.len().saturating_mul(3);
                                 let rgb_lease =
                                     disc_library::preview_media_io::reserve_preview_memory(
-                                        rgb_bytes,
-                                        0,
+                                        rgb_bytes, 0,
                                     )?;
                                 let mut rgb_composited = Vec::new();
                                 rgb_composited
@@ -18031,13 +20208,43 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "audio_tremolo" {
+        let hint = if self.operation.kind == "silence_splitting" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "output" if self.operation.action == "split" => "Track folder".into(),
+                "output" if self.operation.action == "chapters" => "Chapters.xml or .json".into(),
+                "output" => "WAVE or source movie format".into(),
+                "workers" if default == 0 => "All cores (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "bloom_effect" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Photo or video path".into(),
+                "output" => "PNG, PPM, HDR, MOV, MP4 or MKV".into(),
+                "workers" if default == 0 => "All available CPUs".into(),
+                "tint" => default.as_str().unwrap_or_default().to_owned(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "audio_phaser" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Choose audio or video".into(),
+                "output" => "New file path".into(),
+                "track" => "All audio tracks".into(),
+                "workers" | "bitrate_kbps" if default == 0 => "Automatic".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "audio_tremolo" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose audio or video".into(),
                 "output" => "New file path".into(),
                 "track" => "All tracks".into(),
-                "workers" | "bitrate_kbps" | "buffer_frames" if default == 0 => "Automatic (0)".into(),
+                "workers" | "bitrate_kbps" | "buffer_frames" if default == 0 => {
+                    "Automatic (0)".into()
+                }
                 _ => format!("Default   {default}"),
             }
         } else if self.operation.kind == "combing_detection" {
@@ -18089,8 +20296,12 @@ impl App {
         } else if self.operation.kind == "spherical_video" {
             let saved = &self.operation.remap_defaults[key];
             match key {
-                "height" | "width" | "fps" if saved.as_f64().unwrap_or_default() == 0.0 => "Source".into(),
-                "workers" | "bitrate_kbps" if saved.as_u64().unwrap_or_default() == 0 => "Automatic".into(),
+                "height" | "width" | "fps" if saved.as_f64().unwrap_or_default() == 0.0 => {
+                    "Source".into()
+                }
+                "workers" | "bitrate_kbps" if saved.as_u64().unwrap_or_default() == 0 => {
+                    "Automatic".into()
+                }
                 _ if saved.is_number() => format!("Default   {saved}"),
                 "view_fov" => "90 degrees".into(),
                 _ => "Click to enter".into(),
@@ -18105,25 +20316,26 @@ impl App {
                 _ if default.is_number() => format!("Default   {default}"),
                 _ => "Click to enter".into(),
             }
-        } else if self.operation.kind == "live_voice_chain" && self.operation.voice_defaults[key].is_number() {
+        } else if self.operation.kind == "live_voice_chain"
+            && self.operation.voice_defaults[key].is_number()
+        {
             format!("Default   {}", self.operation.voice_defaults[key])
         } else if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
-                "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
+                "speed"
+                    if defaults["speed_points"].is_array() || defaults["segments"].is_array() =>
+                {
                     "Saved curve".to_owned()
                 }
                 _ if defaults[key].is_number() => format!("Default   {}", defaults[key]),
                 _ if defaults[key].as_str().is_some_and(|s| !s.is_empty()) => {
                     format!("Default   {}", defaults[key].as_str().unwrap_or_default())
                 }
-                "search_radius"
-                | "window_radius"
-                | "bitrate_kbps"
-                | "max_bitrate_kbps"
-                | "audio_bitrate_kbps"
-                | "keyframe_interval"
-                | "target_fps" => "Automatic".to_owned(),
+                "search_radius" | "window_radius" | "bitrate_kbps" | "max_bitrate_kbps"
+                | "audio_bitrate_kbps" | "keyframe_interval" | "target_fps" => {
+                    "Automatic".to_owned()
+                }
                 "audio_sync_max_offset_ms" => "Uncapped (0)".to_owned(),
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
@@ -18132,8 +20344,11 @@ impl App {
             match &self.operation.clip_defaults[key] {
                 OperationValue::Number(value) => format!("Default   {value}"),
                 OperationValue::String(value) => format!("Default   {value}"),
-                OperationValue::Array(names) => names.iter().filter_map(OperationValue::as_str)
-                    .collect::<Vec<_>>().join(", "),
+                OperationValue::Array(names) => names
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 _ => "Click to enter".to_owned(),
             }
         } else if self.operation.kind == "ab_compare" && key == "output_fps" {
@@ -18156,8 +20371,12 @@ impl App {
                 "output" if self.operation.action == "embed_art" => "Blank edits the source".into(),
                 "output" => "Output folder".into(),
                 _ if default.is_number() => format!("Default   {default}"),
-                _ if default.is_string() => format!("Default   {}", default.as_str().unwrap_or_default()),
-                _ if key.ends_with("_template") || key.ends_with("_name") => "Use layout default".into(),
+                _ if default.is_string() => {
+                    format!("Default   {}", default.as_str().unwrap_or_default())
+                }
+                _ if key.ends_with("_template") || key.ends_with("_name") => {
+                    "Use layout default".into()
+                }
                 _ => "Use media metadata".into(),
             }
         } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
@@ -18168,23 +20387,35 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "audio_tremolo" | "combing_detection")
-            || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
+        let browse = path_field
+            && (key != "output"
+                || matches!(
+                    self.operation.kind,
+                    "photo_slideshow"
+                        | "video_stabilizer"
+                        | "target_quality_encoding"
+                        | "audio_phaser"
+                        | "audio_tremolo"
+                        | "combing_detection"
+                        | "silence_splitting"
+                )
+                || (self.operation.kind == "library_export"
+                    && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
-        let entry_width = if browse || rate_presets {
-            w - 76
-        } else {
-            w
-        };
+        let entry_width = if browse || rate_presets { w - 76 } else { w };
         // Paths often share a long parent. Keep the file name and the
         // insertion point visible without shortening the underlying value.
         let value = if self.operation.kind == "audio_tremolo" && path_field {
             let reversed = value.chars().rev().collect::<String>();
             disc_library::ui_font::fit_text(&reversed, entry_width - 12, 13, true)
-                .chars().rev().collect::<String>()
+                .chars()
+                .rev()
+                .collect::<String>()
         } else {
             value
         };
+        let path_label = (self.operation.kind == "audio_phaser" && path_field && !active)
+            .then(|| phaser_path_label(&value, entry_width));
         self.btn(
             c,
             x,
@@ -18203,10 +20434,12 @@ impl App {
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
             } else if self.operation.kind == "combing_detection" && path_field && !active {
-                std::path::Path::new(&value).file_name()
-                    .and_then(|name| name.to_str()).unwrap_or(&value)
+                std::path::Path::new(&value)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&value)
             } else {
-                &value
+                path_label.as_deref().unwrap_or(&value)
             },
             if active { 2 } else { 0 },
         );
@@ -18264,12 +20497,25 @@ impl App {
         }
     }
     fn draw_desktop_sources(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
-        let Some(devices) = self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
-        else { return };
+        let Some(devices) = self
+            .operation
+            .last_response
+            .as_ref()
+            .and_then(|r| r["devices"].as_array())
+        else {
+            return;
+        };
         let count = devices.len();
         let per_page = ((bottom - y - 38) / 38).max(1) as usize;
-        let page = self.operation.job_page.min(count.saturating_sub(1) / per_page);
-        let rows: Vec<_> = devices.iter().enumerate().skip(page * per_page).take(per_page)
+        let page = self
+            .operation
+            .job_page
+            .min(count.saturating_sub(1) / per_page);
+        let rows: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .skip(page * per_page)
+            .take(per_page)
             .map(|(index, device)| {
                 let name = device["name"].as_str().unwrap_or_default();
                 let kind = if let Some(pid) = device["process_id"].as_str() {
@@ -18292,39 +20538,87 @@ impl App {
                 };
                 let label = format!("{kind}  \u{b7}  {name}  \u{b7}  {format}");
                 (format!("op:desktop-source:{index}"), label)
-            }).collect();
-        let heading = format!("Choose a source  \u{b7}  Page {} of {}", page + 1, count.div_ceil(per_page));
+            })
+            .collect();
+        let heading = format!(
+            "Choose a source  \u{b7}  Page {} of {}",
+            page + 1,
+            count.div_ceil(per_page)
+        );
         c.txt(x + 24, y, width - 224, &heading, 14, true, WHITE);
         if page > 0 {
-            self.btn(c, x + width - 178, y, 70, 32, &format!("op:jobs:{}", page - 1), "Back", 0);
+            self.btn(
+                c,
+                x + width - 178,
+                y,
+                70,
+                32,
+                &format!("op:jobs:{}", page - 1),
+                "Back",
+                0,
+            );
         }
         if (page + 1) * per_page < count {
-            self.btn(c, x + width - 100, y, 70, 32, &format!("op:jobs:{}", page + 1), "Next", 0);
+            self.btn(
+                c,
+                x + width - 100,
+                y,
+                70,
+                32,
+                &format!("op:jobs:{}", page + 1),
+                "Next",
+                0,
+            );
         }
         for (i, (action, label)) in rows.iter().enumerate() {
-            self.btn(c, x + 24, y + 38 + i as i32 * 38, width - 48, 33, action, label, 0);
+            self.btn(
+                c,
+                x + 24,
+                y + 38 + i as i32 * 38,
+                width - 48,
+                33,
+                action,
+                label,
+                0,
+            );
         }
     }
 
     fn draw_audio_sessions(&mut self, c: &mut Canvas, x: i32, y: i32, width: i32, bottom: i32) {
-        let Some(sessions) = self.operation.last_response.as_ref()
+        let Some(sessions) = self
+            .operation
+            .last_response
+            .as_ref()
             .and_then(|v| v["sessions"].as_array())
-        else { return };
+        else {
+            return;
+        };
         let per_page = ((bottom - y - 40) / 38).max(1) as usize;
         let count = audio_session_choices(sessions).count();
-        let page = self.operation.job_page.min(count.saturating_sub(1) / per_page);
-        let rows: Vec<_> = audio_session_choices(sessions).skip(page * per_page).take(per_page)
+        let page = self
+            .operation
+            .job_page
+            .min(count.saturating_sub(1) / per_page);
+        let rows: Vec<_> = audio_session_choices(sessions)
+            .skip(page * per_page)
+            .take(per_page)
             .map(|(index, window)| {
                 let session = &sessions[index];
                 if let Some(n) = window {
                     let key = session["windows"][n]["window"].as_str().unwrap_or_default();
-                    return (format!("op:audio-session:{index}:window:{n}"), format!("Window  ·  {key}"), None);
+                    return (
+                        format!("op:audio-session:{index}:window:{n}"),
+                        format!("Window  ·  {key}"),
+                        None,
+                    );
                 }
                 let action = match audio_session_pid(session) {
                     Some(_) => format!("op:audio-session:{index}"),
                     None => String::new(),
                 };
-                let app = session["executable"].as_str().filter(|s| !s.is_empty())
+                let app = session["executable"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
                     .map(|_| format!("op:audio-session:{index}:executable"));
                 (action, audio_session_label(session), app)
             })
@@ -18332,18 +20626,44 @@ impl App {
         let heading = if count == 0 {
             "No active audio sessions found.".to_owned()
         } else {
-            format!("Choose a process, executable or window  ·  Page {} of {}", page + 1, count.div_ceil(per_page))
+            format!(
+                "Choose a process, executable or window  ·  Page {} of {}",
+                page + 1,
+                count.div_ceil(per_page)
+            )
         };
         c.txt(x + 24, y, width - 224, &heading, 14, true, WHITE);
         if page > 0 {
-            self.btn(c, x + width - 178, y, 70, 32, &format!("op:jobs:{}", page - 1), "Back", 0);
+            self.btn(
+                c,
+                x + width - 178,
+                y,
+                70,
+                32,
+                &format!("op:jobs:{}", page - 1),
+                "Back",
+                0,
+            );
         }
         if (page + 1) * per_page < count {
-            self.btn(c, x + width - 100, y, 70, 32, &format!("op:jobs:{}", page + 1), "Next", 0);
+            self.btn(
+                c,
+                x + width - 100,
+                y,
+                70,
+                32,
+                &format!("op:jobs:{}", page + 1),
+                "Next",
+                0,
+            );
         }
         for (i, (action, label, app)) in rows.iter().enumerate() {
             let top = y + 40 + i as i32 * 38;
-            let row_width = if app.is_some() { width - 182 } else { width - 48 };
+            let row_width = if app.is_some() {
+                width - 182
+            } else {
+                width - 48
+            };
             self.btn(c, x + 24, top, row_width, 33, action, label, 0);
             if let Some(action) = app {
                 self.btn(c, x + width - 150, top, 126, 33, action, "By executable", 0);
@@ -18360,15 +20680,23 @@ impl App {
         if let Some(rx) = &self.operation.color_preview_rx {
             let completed = match rx.try_recv() {
                 Ok(value) => Some(value),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Preview stopped unexpectedly".into())),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
                 Err(mpsc::TryRecvError::Empty) => None,
             };
             if let Some(result) = completed {
                 self.operation.color_preview_rx = None;
                 if self.operation.color_preview_key == self.operation.color_preview_pending {
                     match result {
-                        Ok(frames) => { self.operation.color_frames = Some(frames); self.operation.color_preview_error.clear(); }
-                        Err(error) => { self.operation.color_frames = None; self.operation.color_preview_error = error; }
+                        Ok(frames) => {
+                            self.operation.color_frames = Some(frames);
+                            self.operation.color_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.color_frames = None;
+                            self.operation.color_preview_error = error;
+                        }
                     }
                 } else {
                     self.operation.color_preview_key.clear();
@@ -18394,13 +20722,18 @@ impl App {
                 self.operation.color_preview_error.clear();
                 self.operation.color_preview_pending = key.clone();
             }
-            if self.operation.color_preview_rx.is_none() && key != self.operation.color_preview_key {
+            if self.operation.color_preview_rx.is_none() && key != self.operation.color_preview_key
+            {
                 self.operation.color_preview_key = key;
                 let (tx, rx) = mpsc::channel();
                 match thread::Builder::new().spawn(move || {
-                    let result = crate::engine_cli::color_preview(&value).and_then(|(graded, scopes)| {
-                        Ok((color_frame_for_canvas(graded)?, color_frame_for_canvas(scopes)?))
-                    });
+                    let result =
+                        crate::engine_cli::color_preview(&value).and_then(|(graded, scopes)| {
+                            Ok((
+                                color_frame_for_canvas(graded)?,
+                                color_frame_for_canvas(scopes)?,
+                            ))
+                        });
                     let _ = tx.send(result);
                 }) {
                     Ok(_) => self.operation.color_preview_rx = Some(rx),
@@ -18444,7 +20777,7 @@ impl App {
         // operation would write is on show before the operation runs.
         let painted = matches!(
             self.operation.kind,
-            "halftone_print" | "watercolor_effect"
+            "halftone_print" | "watercolor_effect" | "bloom_effect"
         );
         let request = painted
             .then(|| self.operation.payload().ok())
@@ -18455,31 +20788,32 @@ impl App {
             if let Some(object) = value.as_object_mut() {
                 object.remove("output");
             }
-            let key = value.to_string();
+            let key = format!("{} {value}", self.operation.kind);
             if key != self.operation.paint_preview_pending {
                 self.operation.paint_frame = None;
                 self.operation.paint_view = false;
                 self.operation.paint_preview_error.clear();
                 self.operation.paint_preview_pending = key.clone();
             }
-            if self.operation.paint_preview_rx.is_none()
-                && key != self.operation.paint_preview_key
+            if self.operation.paint_preview_rx.is_none() && key != self.operation.paint_preview_key
             {
                 self.operation.paint_preview_key = key;
                 let kind = self.operation.kind;
                 let (tx, rx) = mpsc::channel();
                 match thread::Builder::new().spawn(move || {
                     let result = match kind {
-                        "watercolor_effect" => {
-                            crate::engine_cli::watercolor_preview(&value).and_then(|preview| {
+                        "bloom_effect" => crate::engine_cli::bloom_preview(&value).and_then(|p| {
+                            paint_frame_for_canvas(p.width, p.height, p.rgba, p.lease)
+                        }),
+                        "watercolor_effect" => crate::engine_cli::watercolor_preview(&value)
+                            .and_then(|preview| {
                                 paint_frame_for_canvas(
                                     preview.width,
                                     preview.height,
                                     preview.rgba,
                                     preview._lease,
                                 )
-                            })
-                        }
+                            }),
                         _ => crate::engine_cli::halftone_preview(&value).and_then(|preview| {
                             paint_frame_for_canvas(
                                 preview.width,
@@ -18577,7 +20911,9 @@ impl App {
             };
             if let Some(result) = completed {
                 self.operation.tilt_shift_preview_rx = None;
-                if self.operation.tilt_shift_preview_key == self.operation.tilt_shift_preview_pending {
+                if self.operation.tilt_shift_preview_key
+                    == self.operation.tilt_shift_preview_pending
+                {
                     match result {
                         Ok(frame) => {
                             self.operation.tilt_shift_frame = Some(frame);
@@ -18629,6 +20965,71 @@ impl App {
             self.operation.tilt_shift_frame = None;
             self.operation.tilt_shift_view = false;
         }
+        if let Some(rx) = &self.operation.motion_blur_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Preview stopped unexpectedly".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.motion_blur_preview_rx = None;
+                if self.operation.motion_blur_preview_key
+                    == self.operation.motion_blur_preview_pending
+                {
+                    match result {
+                        Ok(frame) => {
+                            self.operation.motion_blur_frame = Some(frame);
+                            self.operation.motion_blur_preview_error.clear();
+                        }
+                        Err(error) => {
+                            self.operation.motion_blur_frame = None;
+                            self.operation.motion_blur_preview_error = error;
+                        }
+                    }
+                } else {
+                    self.operation.motion_blur_preview_key.clear();
+                }
+            }
+        }
+        let mb_request = (self.operation.kind == "motion_blur")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = mb_request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+            }
+            let key = value.to_string();
+            if key != self.operation.motion_blur_preview_pending {
+                self.operation.motion_blur_frame = None;
+                self.operation.motion_blur_view = false;
+                self.operation.motion_blur_preview_error.clear();
+                self.operation.motion_blur_preview_pending = key.clone();
+            }
+            if self.operation.motion_blur_preview_rx.is_none()
+                && key != self.operation.motion_blur_preview_key
+            {
+                self.operation.motion_blur_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::motion_blur_preview(&value)
+                        .and_then(|preview| motion_blur_frame_for_canvas(preview));
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.motion_blur_preview_rx = Some(rx),
+                    Err(e) => self.operation.motion_blur_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.motion_blur_preview_pending.clear();
+            self.operation.motion_blur_preview_key.clear();
+            self.operation.motion_blur_preview_error.clear();
+            self.operation.motion_blur_frame = None;
+            self.operation.motion_blur_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -18666,10 +21067,13 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.phaser_stop = None;
+                self.operation.bloom_cancel = None;
                 self.operation.quality = None;
                 self.operation.prompter_cancel = None;
                 self.operation.combing = None;
                 self.operation.tremolo_stop = None;
+                self.operation.silence_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -18704,8 +21108,11 @@ impl App {
                                 })
                                 .map(PathBuf::from)
                                 .filter(|p| {
-                                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")
-                                        || (self.operation.kind == "combing_detection" && e.eq_ignore_ascii_case("mov")))
+                                    p.extension().is_some_and(|e| {
+                                        e.eq_ignore_ascii_case("mp4")
+                                            || (self.operation.kind == "combing_detection"
+                                                && e.eq_ignore_ascii_case("mov"))
+                                    })
                                 });
                         }
                         if let Some(id) = job["id"].as_u64() {
@@ -18771,9 +21178,15 @@ impl App {
                 };
                 self.operation.receiver = None;
                 if self.operation.kind == "teleprompter_overlay" {
-                    let id = self.operation.last_response.as_ref()
+                    let id = self
+                        .operation
+                        .last_response
+                        .as_ref()
                         .and_then(|v| v["session"]["session"].as_str());
-                    self.operation.prompter = match id.map(crate::teleprompter_overlay::LiveFrame::open).transpose() {
+                    self.operation.prompter = match id
+                        .map(crate::teleprompter_overlay::LiveFrame::open)
+                        .transpose()
+                    {
                         Ok(view) => view,
                         Err(error) => {
                             self.operation.last_response = None;
@@ -18782,8 +21195,10 @@ impl App {
                         }
                     };
                 }
-                if self.operation.kind == "job_notifications" && self.operation.action == "configure"
-                    && self.operation.last_response.is_some() {
+                if self.operation.kind == "job_notifications"
+                    && self.operation.action == "configure"
+                    && self.operation.last_response.is_some()
+                {
                     let _ = self.reload_studio_settings_from_disk();
                 }
                 if self.operation.kind == "watch_state" {
@@ -18852,9 +21267,10 @@ impl App {
                         self.operation.menu_open = self.operation.menu_frame.is_some();
                     }
                     if self.operation.kind == "dvd_remote" {
-                        if let (Some(ref mut session), Some(ref resp)) =
-                            (self.remote_window.as_mut(), self.operation.last_response.as_ref())
-                        {
+                        if let (Some(ref mut session), Some(ref resp)) = (
+                            self.remote_window.as_mut(),
+                            self.operation.last_response.as_ref(),
+                        ) {
                             let decoded = self.operation.menu_frame.as_ref().map(|f| {
                                 crate::dvd_remote::DecodedFrame {
                                     width: f.width,
@@ -18868,9 +21284,8 @@ impl App {
                                         .as_str()
                                         .unwrap_or_default()
                                         .to_owned(),
-                                    mean_luma: resp["playback"]["mean_luma"]
-                                        .as_u64()
-                                        .unwrap_or(0) as u8,
+                                    mean_luma: resp["playback"]["mean_luma"].as_u64().unwrap_or(0)
+                                        as u8,
                                 }
                             });
                             session.sync_external(resp, decoded.as_ref());
@@ -18884,7 +21299,15 @@ impl App {
             && !self.operation.running
             && Instant::now() >= self.operation.next_queue_poll
         {
-            if (self.operation.action == "list" || (matches!(self.operation.action, "watch_start" | "watch_status") && self.operation.last_response.as_ref().is_some_and(|v| v["enabled"] == true))) && self.operation.last_response.is_some() {
+            if (self.operation.action == "list"
+                || (matches!(self.operation.action, "watch_start" | "watch_status")
+                    && self
+                        .operation
+                        .last_response
+                        .as_ref()
+                        .is_some_and(|v| v["enabled"] == true)))
+                && self.operation.last_response.is_some()
+            {
                 let (tx, rx) = mpsc::channel();
                 self.operation.receiver = Some(rx);
                 self.operation.running = true;
@@ -18892,7 +21315,14 @@ impl App {
                 self.operation.next_queue_poll = Instant::now() + Duration::from_secs(1);
                 let action = self.operation.action;
                 thread::spawn(move || {
-                    let _ = tx.send(crate::engine_cli::gui_operation("render_queue", if matches!(action, "watch_start" | "watch_status") { r#"{"action":"watch_status"}"# } else { r#"{"action":"list"}"# }));
+                    let _ = tx.send(crate::engine_cli::gui_operation(
+                        "render_queue",
+                        if matches!(action, "watch_start" | "watch_status") {
+                            r#"{"action":"watch_status"}"#
+                        } else {
+                            r#"{"action":"list"}"#
+                        },
+                    ));
                 });
             }
             if !self.operation.running {
@@ -18981,7 +21411,11 @@ impl App {
                     88,
                     36,
                     "op:spectral-scale",
-                    if surface.log_frequency { "Log Hz" } else { "Linear" },
+                    if surface.log_frequency {
+                        "Log Hz"
+                    } else {
+                        "Linear"
+                    },
                     2,
                 );
                 let ch_count = surface.channels.min(6);
@@ -19008,7 +21442,11 @@ impl App {
                     36,
                     "op:spectral-ch:all",
                     "All",
-                    if surface.display_channel.is_none() { 2 } else { 0 },
+                    if surface.display_channel.is_none() {
+                        2
+                    } else {
+                        0
+                    },
                 );
 
                 let plot_h = (h - 270).max(160);
@@ -19027,20 +21465,55 @@ impl App {
                         sel.end_ms,
                         sel.low_hz,
                         sel.high_hz.unwrap_or(surface.nyquist_hz),
-                        sel.channel.map_or_else(String::new, |ch| format!(" · ch {ch}")),
+                        sel.channel
+                            .map_or_else(String::new, |ch| format!(" · ch {ch}")),
                     ),
-                    None => "Drag across the spectrogram to select a time–frequency region.".to_owned(),
+                    None => {
+                        "Drag across the spectrogram to select a time–frequency region.".to_owned()
+                    }
                 };
-                c.txt(x + 24, foot_y, width - 48, &sel_text, 13, true, if has_sel { CYAN } else { SOFT });
+                c.txt(
+                    x + 24,
+                    foot_y,
+                    width - 48,
+                    &sel_text,
+                    13,
+                    true,
+                    if has_sel { CYAN } else { SOFT },
+                );
 
                 let btn_y = foot_y + 24;
                 let disabled = self.operation.running;
-                let sel_act = if !disabled && has_sel { "op:spectral-apply:select" } else { "" };
-                let att_act = if !disabled && has_sel { "op:spectral-apply:attenuate" } else { "" };
-                let rem_act = if !disabled && has_sel { "op:spectral-apply:remove" } else { "" };
-                let heal_act = if !disabled && has_sel { "op:spectral-apply:heal" } else { "" };
-                let undo_act = if !disabled { "op:spectral-apply:undo" } else { "" };
-                let redo_act = if !disabled { "op:spectral-apply:redo" } else { "" };
+                let sel_act = if !disabled && has_sel {
+                    "op:spectral-apply:select"
+                } else {
+                    ""
+                };
+                let att_act = if !disabled && has_sel {
+                    "op:spectral-apply:attenuate"
+                } else {
+                    ""
+                };
+                let rem_act = if !disabled && has_sel {
+                    "op:spectral-apply:remove"
+                } else {
+                    ""
+                };
+                let heal_act = if !disabled && has_sel {
+                    "op:spectral-apply:heal"
+                } else {
+                    ""
+                };
+                let undo_act = if !disabled {
+                    "op:spectral-apply:undo"
+                } else {
+                    ""
+                };
+                let redo_act = if !disabled {
+                    "op:spectral-apply:redo"
+                } else {
+                    ""
+                };
                 let clr_act = if has_sel { "op:spectral-clear-sel" } else { "" };
                 self.btn(c, x + 24, btn_y, 96, 36, sel_act, "Select", 0);
                 self.btn(c, x + 128, btn_y, 136, 36, att_act, "Attenuate", 1);
@@ -19056,31 +21529,57 @@ impl App {
         }
         if self.operation.color_view && self.operation.kind == "color_scopes" {
             if let Some((graded, scopes)) = &self.operation.color_frames {
-                c.txt(x + 24, 107, width - 200, "Graded picture · post-grade scopes", 22, true, WHITE);
+                c.txt(
+                    x + 24,
+                    107,
+                    width - 200,
+                    "Graded picture · post-grade scopes",
+                    22,
+                    true,
+                    WHITE,
+                );
                 let half = (width - 72) / 2;
                 c.txt(x + 24, 150, half, "Graded frame", 14, true, SOFT);
                 c.txt(x + 48 + half, 150, half, "Scopes", 14, true, SOFT);
                 draw_color_frame(c, graded, x + 24, 174, half, h - 236);
                 draw_color_frame(c, scopes, x + 48 + half, 174, half, h - 236);
-                self.btn(c, x + width - 140, 102, 116, 38, "op:color-close", "Back", 0);
+                self.btn(
+                    c,
+                    x + width - 140,
+                    102,
+                    116,
+                    38,
+                    "op:color-close",
+                    "Back",
+                    0,
+                );
                 return;
             }
         }
         if self.operation.paint_view
             && matches!(
                 self.operation.kind,
-                "halftone_print" | "watercolor_effect"
+                "halftone_print" | "watercolor_effect" | "bloom_effect"
             )
         {
             if let Some(frame) = &self.operation.paint_frame {
-                let title = if self.operation.kind == "watercolor_effect" {
-                    "Watercolour painting"
-                } else {
-                    "Halftone screen"
+                let title = match self.operation.kind {
+                    "bloom_effect" => "Bloom lighting",
+                    "watercolor_effect" => "Watercolour painting",
+                    _ => "Halftone screen",
                 };
                 c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
-                self.btn(c, x + width - 140, 102, 116, 38, "op:paint-close", "Back", 0);
+                self.btn(
+                    c,
+                    x + width - 140,
+                    102,
+                    116,
+                    38,
+                    "op:paint-close",
+                    "Back",
+                    0,
+                );
                 return;
             }
         }
@@ -19088,15 +21587,36 @@ impl App {
             if let Some(frame) = &self.operation.kaleidoscope_frame {
                 c.txt(x + 24, 107, width - 200, "Kaleidoscope", 22, true, WHITE);
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
-                self.btn(c, x + width - 140, 102, 116, 38, "op:kaleidoscope-close", "Back", 0);
+                self.btn(
+                    c,
+                    x + width - 140,
+                    102,
+                    116,
+                    38,
+                    "op:kaleidoscope-close",
+                    "Back",
+                    0,
+                );
                 return;
             }
         }
         if self.operation.tilt_shift_view && self.operation.kind == "tilt_shift" {
             if let Some(frame) = &self.operation.tilt_shift_frame {
                 let focus_on = self.operation.effective_bool("preview_focus");
-                let focus_label = if focus_on { "Focus region: On" } else { "Focus region: Off" };
-                c.txt(x + 24, 107, width - 380, "Tilt-shift miniature preview", 22, true, WHITE);
+                let focus_label = if focus_on {
+                    "Focus region: On"
+                } else {
+                    "Focus region: Off"
+                };
+                c.txt(
+                    x + 24,
+                    107,
+                    width - 380,
+                    "Tilt-shift miniature preview",
+                    22,
+                    true,
+                    WHITE,
+                );
                 draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
                 self.btn(
                     c,
@@ -19108,7 +21628,41 @@ impl App {
                     focus_label,
                     if focus_on { 2 } else { 0 },
                 );
-                self.btn(c, x + width - 140, 102, 116, 38, "op:tilt-shift-close", "Back", 0);
+                self.btn(
+                    c,
+                    x + width - 140,
+                    102,
+                    116,
+                    38,
+                    "op:tilt-shift-close",
+                    "Back",
+                    0,
+                );
+                return;
+            }
+        }
+        if self.operation.motion_blur_view && self.operation.kind == "motion_blur" {
+            if let Some(frame) = &self.operation.motion_blur_frame {
+                c.txt(
+                    x + 24,
+                    107,
+                    width - 200,
+                    "Motion blur preview",
+                    22,
+                    true,
+                    WHITE,
+                );
+                draw_color_frame(c, frame, x + 24, 152, width - 48, h - 256);
+                self.btn(
+                    c,
+                    x + width - 140,
+                    102,
+                    116,
+                    38,
+                    "op:motion-blur-close",
+                    "Back",
+                    0,
+                );
                 return;
             }
         }
@@ -19127,7 +21681,8 @@ impl App {
             {
                 self.operation.preview_view.viewport.area =
                     crate::preview_viewport::Rect::new(x + 24, 152, width - 48, h - 256);
-                let (before_slice, after_slice) = if self.operation.preview_view.comparison.enabled {
+                let (before_slice, after_slice) = if self.operation.preview_view.comparison.enabled
+                {
                     (
                         self.operation
                             .preview_before
@@ -19157,7 +21712,15 @@ impl App {
                 }
                 c.txt(x + 24, 96, width - 200, "Preview viewport", 22, true, WHITE);
                 if !self.operation.preview_meta.is_empty() {
-                    c.txt(x + 24, 126, width - 200, &self.operation.preview_meta, 12, false, SOFT);
+                    c.txt(
+                        x + 24,
+                        126,
+                        width - 200,
+                        &self.operation.preview_meta,
+                        12,
+                        false,
+                        SOFT,
+                    );
                 }
                 self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
                 return;
@@ -19191,9 +21754,13 @@ impl App {
                                     let br = (bg >> 16) & 0xff;
                                     let bg_g = (bg >> 8) & 0xff;
                                     let bb = bg & 0xff;
-                                    let r = (u32::from(frame.pixels[src]) * a + br * inv + 127) / 255;
-                                    let g = (u32::from(frame.pixels[src + 1]) * a + bg_g * inv + 127) / 255;
-                                    let b = (u32::from(frame.pixels[src + 2]) * a + bb * inv + 127) / 255;
+                                    let r =
+                                        (u32::from(frame.pixels[src]) * a + br * inv + 127) / 255;
+                                    let g =
+                                        (u32::from(frame.pixels[src + 1]) * a + bg_g * inv + 127)
+                                            / 255;
+                                    let b = (u32::from(frame.pixels[src + 2]) * a + bb * inv + 127)
+                                        / 255;
                                     *pixel = (r << 16) | (g << 8) | b;
                                 }
                             } else {
@@ -19211,30 +21778,95 @@ impl App {
         if let Some(field) = self.operation.list.clone() {
             if field == "__steps" {
                 c.txt(x + 24, 106, width - 48, "Media steps", 24, true, WHITE);
-                c.txt(x + 24, 142, width - 48, "Select a step, change its order, then save for future renders.", 14, false, SOFT);
-                let names: Vec<_> = self.operation.steps.iter().map(|step| {
-                    let name = step["operation"].as_str().unwrap_or("Media operation").replace('_', " ");
-                    let parameters = step.as_object().into_iter().flat_map(|fields| fields.iter())
-                        .filter(|(key, _)| key.as_str() != "operation")
-                        .map(|(key, value)| format!("{}: {}", key.replace('_', " "), value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string())))
-                        .collect::<Vec<_>>().join("  ·  ");
-                    if parameters.is_empty() { format!("{name}  ·  Default settings") } else { format!("{name}  ·  {parameters}") }
-                }).collect();
+                c.txt(
+                    x + 24,
+                    142,
+                    width - 48,
+                    "Select a step, change its order, then save for future renders.",
+                    14,
+                    false,
+                    SOFT,
+                );
+                let names: Vec<_> = self
+                    .operation
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        let name = step["operation"]
+                            .as_str()
+                            .unwrap_or("Media operation")
+                            .replace('_', " ");
+                        let parameters = step
+                            .as_object()
+                            .into_iter()
+                            .flat_map(|fields| fields.iter())
+                            .filter(|(key, _)| key.as_str() != "operation")
+                            .map(|(key, value)| {
+                                format!(
+                                    "{}: {}",
+                                    key.replace('_', " "),
+                                    value
+                                        .as_str()
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| value.to_string())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("  ·  ");
+                        if parameters.is_empty() {
+                            format!("{name}  ·  Default settings")
+                        } else {
+                            format!("{name}  ·  {parameters}")
+                        }
+                    })
+                    .collect();
                 let per_page = ((h - 330) / 44).max(1) as usize;
                 let max_page = names.len().saturating_sub(1) / per_page;
                 self.operation.steps_page = self.operation.steps_page.min(max_page);
                 let page = self.operation.steps_page;
-                for (index, name) in names.iter().enumerate().skip(page * per_page).take(per_page) {
-                    self.btn(c, x + 24, 180 + (index - page * per_page) as i32 * 44, width - 48, 38,
-                        &format!("op:step-select:{index}"), &format!("{}  {name}", index + 1),
-                        if index == self.operation.selected_step { 2 } else { 0 });
+                for (index, name) in names
+                    .iter()
+                    .enumerate()
+                    .skip(page * per_page)
+                    .take(per_page)
+                {
+                    self.btn(
+                        c,
+                        x + 24,
+                        180 + (index - page * per_page) as i32 * 44,
+                        width - 48,
+                        38,
+                        &format!("op:step-select:{index}"),
+                        &format!("{}  {name}", index + 1),
+                        if index == self.operation.selected_step {
+                            2
+                        } else {
+                            0
+                        },
+                    );
                 }
                 let previous = format!("op:steps-page:{}", page.saturating_sub(1));
                 let next = format!("op:steps-page:{}", page + 1);
-                self.btn(c, x + width - 172, 106, 68, 34,
-                    if page > 0 { &previous } else { "" }, "‹", 0);
-                self.btn(c, x + width - 96, 106, 68, 34,
-                    if page < max_page { &next } else { "" }, "›", 0);
+                self.btn(
+                    c,
+                    x + width - 172,
+                    106,
+                    68,
+                    34,
+                    if page > 0 { &previous } else { "" },
+                    "‹",
+                    0,
+                );
+                self.btn(
+                    c,
+                    x + width - 96,
+                    106,
+                    68,
+                    34,
+                    if page < max_page { &next } else { "" },
+                    "›",
+                    0,
+                );
                 let row = h - 130;
                 self.btn(c, x + 24, row, 116, 38, "op:step-up", "Move up", 0);
                 self.btn(c, x + 148, row, 116, 38, "op:step-down", "Move down", 0);
@@ -19261,9 +21893,32 @@ impl App {
             let page = self.operation.list_page;
             let previous = format!("op:list-page:{}", page.saturating_sub(1));
             let next = format!("op:list-page:{}", page + 1);
-            self.btn(c, x + width - 172, 106, 68, 34, if page > 0 { &previous } else { "" }, "‹", 0);
-            self.btn(c, x + width - 96, 106, 68, 34, if page < max_page { &next } else { "" }, "›", 0);
-            for (i, (name, kind)) in columns.iter().skip(page * per_page).take(per_page).enumerate() {
+            self.btn(
+                c,
+                x + width - 172,
+                106,
+                68,
+                34,
+                if page > 0 { &previous } else { "" },
+                "‹",
+                0,
+            );
+            self.btn(
+                c,
+                x + width - 96,
+                106,
+                68,
+                34,
+                if page < max_page { &next } else { "" },
+                "›",
+                0,
+            );
+            for (i, (name, kind)) in columns
+                .iter()
+                .skip(page * per_page)
+                .take(per_page)
+                .enumerate()
+            {
                 let left = x + 24 + (i % 3) as i32 * (col + 8);
                 let top = 170 + (i / 3) as i32 * 76;
                 let key = format!("cell.{name}");
@@ -19353,10 +22008,43 @@ impl App {
                     );
                 }
             }
-            let y = 184 + columns.len().saturating_sub(page * per_page).min(per_page).div_ceil(3) as i32 * 76;
-            let editing_row = self.operation.kind == "ad_breaks" && self.operation.review_row.is_some();
-            self.btn(c, x + 24, y, 152, 38, "op:row", if editing_row { "Save changes" } else { "Add row" }, 1);
-            self.btn(c, x + 184, y, 152, 38, "op:row-undo", if editing_row { "Remove row" } else { "Undo last row" }, 0);
+            let y = 184
+                + columns
+                    .len()
+                    .saturating_sub(page * per_page)
+                    .min(per_page)
+                    .div_ceil(3) as i32
+                    * 76;
+            let editing_row =
+                self.operation.kind == "ad_breaks" && self.operation.review_row.is_some();
+            self.btn(
+                c,
+                x + 24,
+                y,
+                152,
+                38,
+                "op:row",
+                if editing_row {
+                    "Save changes"
+                } else {
+                    "Add row"
+                },
+                1,
+            );
+            self.btn(
+                c,
+                x + 184,
+                y,
+                152,
+                38,
+                "op:row-undo",
+                if editing_row {
+                    "Remove row"
+                } else {
+                    "Undo last row"
+                },
+                0,
+            );
             self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
             if self.operation.kind == "ad_breaks" {
                 c.txt(x + 24, y + 50, width - 48,
@@ -19366,20 +22054,67 @@ impl App {
                 let pages = count.div_ceil(limit).max(1);
                 self.operation.job_page = self.operation.job_page.min(pages - 1);
                 let page = self.operation.job_page;
-                if page > 0 { self.btn(c, x + width - 180, y, 68, 38, &format!("op:jobs:{}",page-1), "‹", 0); }
-                if page+1 < pages { self.btn(c, x + width - 100, y, 68, 38, &format!("op:jobs:{}",page+1), "›", 0); }
-                let rows = self.operation.rows.get(&field).into_iter().flatten().enumerate()
-                    .skip(page * limit).take(limit).map(|(i,row)| {
+                if page > 0 {
+                    self.btn(
+                        c,
+                        x + width - 180,
+                        y,
+                        68,
+                        38,
+                        &format!("op:jobs:{}", page - 1),
+                        "‹",
+                        0,
+                    );
+                }
+                if page + 1 < pages {
+                    self.btn(
+                        c,
+                        x + width - 100,
+                        y,
+                        68,
+                        38,
+                        &format!("op:jobs:{}", page + 1),
+                        "›",
+                        0,
+                    );
+                }
+                let rows = self
+                    .operation
+                    .rows
+                    .get(&field)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .skip(page * limit)
+                    .take(limit)
+                    .map(|(i, row)| {
                         let label = if field == "cuts" {
                             format!("{} – {} ms", row["start_ms"], row["end_ms"])
                         } else {
-                            format!("{} ms   {}", row["at_ms"], row["label"].as_str().unwrap_or_default())
+                            format!(
+                                "{} ms   {}",
+                                row["at_ms"],
+                                row["label"].as_str().unwrap_or_default()
+                            )
                         };
                         (i, label)
-                    }).collect::<Vec<_>>();
+                    })
+                    .collect::<Vec<_>>();
                 for (line, (i, label)) in rows.into_iter().enumerate() {
-                    self.btn(c, x + 24, y + 80 + line as i32 * 38, width - 48, 34,
-                        &format!("op:review:{i}"), &label, if self.operation.review_row == Some(i) { 1 } else { 0 });
+                    self.btn(
+                        c,
+                        x + 24,
+                        y + 80 + line as i32 * 38,
+                        width - 48,
+                        34,
+                        &format!("op:review:{i}"),
+                        &label,
+                        if self.operation.review_row == Some(i) {
+                            1
+                        } else {
+                            0
+                        },
+                    );
                 }
                 return;
             }
@@ -19445,6 +22180,10 @@ impl App {
             ("watch_state", "clear") => "Clear saved resume state for one item, or leave source blank to clear all saved entries.",
             ("watch_state", _) => "Anonymous resume positions stay on this device. Completed items stay in History and replay from the beginning.",
             ("ad_breaks", "auto") => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
+            ("silence_splitting", "analyze") => "Preview quiet intervals and track boundaries before export. Short sections stay with their neighbours.",
+            ("silence_splitting", "split") => "Save a file for each segment. Adjacent tracks share short pauses without repeating audio.",
+            ("silence_splitting", "trim") => "Trim only the quiet beginning and end. Keep every pause between them.",
+            ("silence_splitting", "chapters") => "Save chapter start and end times on the original recording timeline.",
             ("ad_breaks", "analyze") => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
             ("ad_breaks", "export") => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
             ("ad_breaks", _) => "Save chapter markers for the full recording, including any manual markers.",
@@ -19559,6 +22298,10 @@ impl App {
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
                 ("ad_breaks", "auto") => "Auto cut",
+                ("silence_splitting", "analyze") => "Analyze",
+                ("silence_splitting", "split") => "Split",
+                ("silence_splitting", "trim") => "Trim",
+                ("silence_splitting", "chapters") => "Chapters",
                 ("ad_breaks", "analyze") => "Analyze",
                 ("ad_breaks", "export") => "Export",
                 ("ad_breaks", "chapters") => "Chapters",
@@ -19728,7 +22471,7 @@ impl App {
                 ("radio_recorder", "schedule_run_due") => "Run due",
                 ("radio_recorder", "wishlist_list") => "Wishlist",
                 ("radio_recorder", "wishlist_add") => "Add wish",
-                ("radio_recorder", "wishlist_remove") => "Remove wish",
+                ("radio_recorder", "wishlist_remove") => "Del wish",
                 ("radio_recorder", "history") => "History",
                 ("podcast_manager", "list_subscriptions") => "Feeds",
                 ("podcast_manager", "subscribe") => "Subscribe",
@@ -19746,6 +22489,12 @@ impl App {
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
                 ("render_delay", "list") => "List sources",
+                ("source_scroll", "set") => "Scroll",
+                ("source_scroll", "clear") => "Clear scroll",
+                ("source_scroll", "pause") => "Pause",
+                ("source_scroll", "resume") => "Resume",
+                ("source_scroll", "reset") => "Reset",
+                ("source_scroll", "list") => "List sources",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -19827,13 +22576,19 @@ impl App {
                 );
             }
         }
-        let selection = self.operation.last_response.as_ref()
+        let selection = self
+            .operation
+            .last_response
+            .as_ref()
             .filter(|_| self.operation.kind == "recording_recovery_prompt")
             .and_then(|r| r["recordings"].as_array())
             .and_then(|rows| {
                 let path = self.operation.field("path");
                 let index = rows.iter().position(|row| row["path"] == path)?;
-                let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
+                let name = std::path::Path::new(path)
+                    .file_name()?
+                    .to_string_lossy()
+                    .into_owned();
                 Some((index, rows.len(), name))
             });
         let action_rows = actions.len().div_ceil(action_cols) as i32;
@@ -19842,28 +22597,60 @@ impl App {
                 "A ratio of 0.5 halves the duration. A ratio of 2 doubles it. Speed points override the constant ratio.",
                 14, false, SOFT);
         }
-        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "transport_rist" {
-            316
-        } else if let Some((index, total, name)) = selection {
-            let previous = format!("op:recording:{}", index.saturating_sub(1));
-            let next = format!("op:recording:{}", index + 1);
-            self.btn(c, x + 24, 264, 40, 32, if index > 0 { &previous } else { "" }, "‹", 0);
-            self.btn(c, x + 72, 264, 40, 32, if index + 1 < total { &next } else { "" }, "›", 0);
-            c.txt(x + 124, 270, width - 148,
-                &format!("Selected {} of {total}   ·   {name}", index + 1), 14, true, WHITE);
-            308
-        } else if action_rows > 1 {
-            216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
-        } else {
-            274
-        };
+        let top =
+            if self.operation.kind == "transport_srt" || self.operation.kind == "transport_rist" {
+                316
+            } else if let Some((index, total, name)) = selection {
+                let previous = format!("op:recording:{}", index.saturating_sub(1));
+                let next = format!("op:recording:{}", index + 1);
+                self.btn(
+                    c,
+                    x + 24,
+                    264,
+                    40,
+                    32,
+                    if index > 0 { &previous } else { "" },
+                    "‹",
+                    0,
+                );
+                self.btn(
+                    c,
+                    x + 72,
+                    264,
+                    40,
+                    32,
+                    if index + 1 < total { &next } else { "" },
+                    "›",
+                    0,
+                );
+                c.txt(
+                    x + 124,
+                    270,
+                    width - 148,
+                    &format!("Selected {} of {total}   ·   {name}", index + 1),
+                    14,
+                    true,
+                    WHITE,
+                );
+                308
+            } else if action_rows > 1 {
+                216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
+            } else {
+                274
+            };
         let col = (width - 64) / 3;
         if self.operation.kind == "photo_slideshow" {
             let hint = match (self.operation.field("controls"), self.operation.field_page) {
-                ("auto", _) => "Choose where to save your movie. Short soundtracks repeat to the end.",
-                (_, 0) => "Each photo includes its transition. Set individual times in the photo list.",
+                ("auto", _) => {
+                    "Choose where to save your movie. Short soundtracks repeat to the end."
+                }
+                (_, 0) => {
+                    "Each photo includes its transition. Set individual times in the photo list."
+                }
                 (_, 1) => "Manual motion uses percentages. Set both dimensions to zero for Auto.",
-                _ => "Auto chooses H.264 for MP4 and 10-bit ProRes for MOV. Fades use milliseconds.",
+                _ => {
+                    "Auto chooses H.264 for MP4 and 10-bit ProRes for MOV. Fades use milliseconds."
+                }
             };
             c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
         }
@@ -19906,7 +22693,11 @@ impl App {
         self.refresh_ab_compare_bool_defaults();
         // Keep all shortcut preferences together on the second settings page.
         let shortcut_start = (self.operation.kind == "job_notifications")
-            .then(|| fields.iter().position(|field| field.starts_with("shortcut_")))
+            .then(|| {
+                fields
+                    .iter()
+                    .position(|field| field.starts_with("shortcut_"))
+            })
             .flatten();
         let per_page = shortcut_start.unwrap_or(9);
         let start = self.operation.field_page * per_page;
@@ -19928,7 +22719,10 @@ impl App {
                 let raw = self.operation.field(key);
                 let default = &self.operation.remap_defaults[key];
                 let selected = if raw.is_empty() && !editing {
-                    default.as_str().map(str::to_owned).unwrap_or_else(|| default.to_string())
+                    default
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| default.to_string())
                 } else {
                     raw.to_owned()
                 };
@@ -19938,11 +22732,22 @@ impl App {
                 } else {
                     "Number".to_owned()
                 };
-                self.seg_row(c, fx, fy + 22, col, 35, &[
-                    ("op:choice:audio_track:primary", "Primary", selected == "primary"),
-                    ("op:choice:audio_track:all", "All", selected == "all"),
-                    ("op:field:audio_track", &number, numeric),
-                ]);
+                self.seg_row(
+                    c,
+                    fx,
+                    fy + 22,
+                    col,
+                    35,
+                    &[
+                        (
+                            "op:choice:audio_track:primary",
+                            "Primary",
+                            selected == "primary",
+                        ),
+                        ("op:choice:audio_track:all", "All", selected == "all"),
+                        ("op:field:audio_track", &number, numeric),
+                    ],
+                );
                 continue;
             }
             if kind == "list" {
@@ -19999,15 +22804,34 @@ impl App {
                 };
                 c.txt(fx, fy, col, label, 14, true, SOFT);
                 self.btn(
-                    c, fx, fy + 22, col, 35, &format!("op:toggle:{key}"),
-                    state, if state == "On" { 2 } else { 0 },
+                    c,
+                    fx,
+                    fy + 22,
+                    col,
+                    35,
+                    &format!("op:toggle:{key}"),
+                    state,
+                    if state == "On" { 2 } else { 0 },
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "audio_tremolo" {
-                    format!("Replace existing file  ·  {}", if enabled { "On" } else { "Off" })
+                let label = if self.operation.kind == "silence_splitting" && key == "overwrite" {
+                    format!("Replace files   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "audio_phaser" && key == "overwrite" {
+                    format!(
+                        "Replace existing file  ·  {}",
+                        if enabled { "On" } else { "Off" }
+                    )
+                } else if self.operation.kind == "audio_tremolo" {
+                    format!(
+                        "Replace existing file  ·  {}",
+                        if enabled { "On" } else { "Off" }
+                    )
                 } else if self.operation.kind == "combing_detection" && key == "overwrite" {
-                    format!("Replace existing files   ·   {}", if enabled { "On" } else { "Off" })
+                    format!(
+                        "Replace existing files   ·   {}",
+                        if enabled { "On" } else { "Off" }
+                    )
                 } else if self.operation.kind == "job_notifications" {
                     let name = match key {
                         "success" => "Successful jobs",
@@ -20020,7 +22844,12 @@ impl App {
                     };
                     format!("{name}   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
-                    format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                    format!(
+                        "Rolling shutter   ·   {}",
+                        if enabled { "On" } else { "Off" }
+                    )
+                } else if self.operation.kind == "radio_recorder" && key == "legacy_store" {
+                    format!("Legacy store   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
                         "downmix" => "Downmix",
@@ -20040,7 +22869,11 @@ impl App {
                             _ => key.replace('_', " "),
                         },
                         if enabled { "On" } else { "Off" },
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                        if self.operation.configured_bools.contains(key) {
+                            " (saved)"
+                        } else {
+                            ""
+                        }
                     )
                 } else if self.operation.kind == "audio_fingerprint" {
                     format!(
@@ -20052,14 +22885,22 @@ impl App {
                             _ => key.replace('_', " "),
                         },
                         if enabled { "On" } else { "Off" },
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                        if self.operation.configured_bools.contains(key) {
+                            " (saved)"
+                        } else {
+                            ""
+                        }
                     )
                 } else {
                     format!(
                         "{}: {}{}",
                         key.replace('_', " "),
                         enabled,
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                        if self.operation.configured_bools.contains(key) {
+                            " (saved)"
+                        } else {
+                            ""
+                        }
                     )
                 };
                 self.btn(
@@ -20108,7 +22949,9 @@ impl App {
                         ("library_export", "collision") => "Existing files".into(),
                         ("live_voice_chain", "format") => "Output format".into(),
                         ("live_voice_chain", "voice_preset") => "Voice preset".into(),
-                        ("live_voice_chain", "voice_suppression_quality") => "Analysis quality".into(),
+                        ("live_voice_chain", "voice_suppression_quality") => {
+                            "Analysis quality".into()
+                        }
                         ("preview_viewport", "fit") => "Framing".to_owned(),
                         ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
                         ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
@@ -20121,7 +22964,9 @@ impl App {
                         ("desktop_audio_loopback", "kind") => "Source type".into(),
                         ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
                         ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
-                        ("audio_reverb", "resource_mode") => "Resource mode".into(),
+                        ("audio_reverb" | "audio_phaser", "resource_mode") => {
+                            "Resource mode".into()
+                        }
                         ("audio_tremolo", "resource_mode") => "Resource mode".into(),
                         ("audio_tremolo", "mode") => "Effect".into(),
                         ("audio_tremolo", "waveform") => "Waveform".into(),
@@ -20142,9 +22987,7 @@ impl App {
                         ("surround_upmix", "surround_side_gain") => "Surround side gain".into(),
                         ("surround_upmix", "surround_crossfeed") => "Surround crossfeed".into(),
                         ("surround_upmix", "ambience") => "Ambience".into(),
-                        ("surround_upmix", "modulation_depth_ms") => {
-                            "Modulation depth (ms)".into()
-                        }
+                        ("surround_upmix", "modulation_depth_ms") => "Modulation depth (ms)".into(),
                         ("surround_upmix", "modulation_hz") => "Modulation rate (Hz)".into(),
                         ("surround_upmix", "surround_side_offset_ms") => {
                             "Surround side offset (ms)".into()
@@ -20186,9 +23029,7 @@ impl App {
                         ("surround_upmix", "height_gain_db") => "Height level (dB)".into(),
                         ("surround_upmix", "binaural") => "Binaural headphone render".into(),
                         ("surround_upmix", "binaural_distance") => "Listener distance".into(),
-                        ("surround_upmix", "binaural_notch_depth") => {
-                            "Binaural notch depth".into()
-                        }
+                        ("surround_upmix", "binaural_notch_depth") => "Binaural notch depth".into(),
                         ("surround_upmix", "peak_ceiling_db") => "Peak ceiling (dBFS)".into(),
                         ("surround_upmix", "limiter") => "Peak limiter".into(),
                         ("surround_upmix", "limiter_lookahead_ms") => {
@@ -20215,19 +23056,49 @@ impl App {
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
                 if self.operation.kind == "per_app_audio" && key == "mode" {
                     let mode = self.operation.field(key);
-                    self.seg_row(c, fx, fy + 22, col, 35, &[
-                        ("op:choice:mode:single_pid", "PID only", mode == "single_pid"),
-                        ("op:choice:mode:include_tree", "Tree", mode == "include_tree"),
-                        ("op:choice:mode:exclude_from_system_mix", "Mix − tree", mode == "exclude_from_system_mix"),
-                    ]);
+                    self.seg_row(
+                        c,
+                        fx,
+                        fy + 22,
+                        col,
+                        35,
+                        &[
+                            (
+                                "op:choice:mode:single_pid",
+                                "PID only",
+                                mode == "single_pid",
+                            ),
+                            (
+                                "op:choice:mode:include_tree",
+                                "Tree",
+                                mode == "include_tree",
+                            ),
+                            (
+                                "op:choice:mode:exclude_from_system_mix",
+                                "Mix − tree",
+                                mode == "exclude_from_system_mix",
+                            ),
+                        ],
+                    );
                     continue;
                 }
                 if self.operation.kind == "per_app_audio" && key == "audio_source" {
                     // System loopback belongs to the general capture workflow.
-                    self.seg_row(c, fx, fy + 22, col, 35, &[
-                        ("op:choice:audio_source:per_application", "Application", self.operation.field(key) == "per_application"),
-                        ("", "System", false),
-                    ]);
+                    self.seg_row(
+                        c,
+                        fx,
+                        fy + 22,
+                        col,
+                        35,
+                        &[
+                            (
+                                "op:choice:audio_source:per_application",
+                                "Application",
+                                self.operation.field(key) == "per_application",
+                            ),
+                            ("", "System", false),
+                        ],
+                    );
                     continue;
                 }
                 if key == "output_format" {
@@ -20241,12 +23112,13 @@ impl App {
                             .unwrap_or(usize::MAX)
                     });
                 }
-                let compact_segmented =
-                    self.operation.kind == "spherical_video"
+                let compact_segmented = self.operation.kind == "spherical_video"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
-                    || (self.operation.kind == "live_voice_chain" && key == "voice_preset" && col >= 320)
+                    || (self.operation.kind == "live_voice_chain"
+                        && key == "voice_preset"
+                        && col >= 320)
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
@@ -20254,7 +23126,8 @@ impl App {
                         .iter()
                         .position(|&option| option == current)
                         .map_or(0, |i| (i + 1) % choices.len());
-                    let label = if self.operation.kind == "per_app_audio" && key == "channel_layout" {
+                    let label = if self.operation.kind == "per_app_audio" && key == "channel_layout"
+                    {
                         match current {
                             "" | "source" => "Preserve source".to_owned(),
                             "mono" => "Mono (1.0)".to_owned(),
@@ -20267,7 +23140,9 @@ impl App {
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
                         }
-                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo") && key == "format" {
+                    } else if matches!(self.operation.kind, "live_voice_chain" | "audio_tremolo")
+                        && key == "format"
+                    {
                         if current.is_empty() || current == "auto" {
                             "From output file".to_owned()
                         } else {
@@ -20318,26 +23193,52 @@ impl App {
                 for (n, choice) in choices.iter().enumerate() {
                     let choice_label = if self.operation.kind == "audio_tremolo" {
                         match *choice {
-                            "tremolo" => "Tremolo", "auto_pan" => "Auto pan", "sine" => "Sine",
-                            "triangle" => "Triangle", "smoothed_square" => "Soft square", other => other,
+                            "tremolo" => "Tremolo",
+                            "auto_pan" => "Auto pan",
+                            "sine" => "Sine",
+                            "triangle" => "Triangle",
+                            "smoothed_square" => "Soft square",
+                            other => other,
                         }
                     } else if self.operation.kind == "combing_detection" {
-                        match *choice { "both" => "Both", "combing" => "Combing", _ => "Blends" }
+                        match *choice {
+                            "both" => "Both",
+                            "combing" => "Combing",
+                            _ => "Blends",
+                        }
                     } else if self.operation.kind == "target_quality_encoding" {
-                        if *choice == "fail" { "Stop" } else { "Save + warn" }
+                        if *choice == "fail" {
+                            "Stop"
+                        } else {
+                            "Save + warn"
+                        }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
-                            "source" => "Source", "mp4" => "MP4", "mkv" => "MKV",
-                            "stream_copy" => "Stream copy", "reencode" => "Re-encode",
-                            "auto" => "Auto", "embedded" => "Tags", "sidecar" => "Sidecar",
-                            "none" => "None", other => other,
+                            "source" => "Source",
+                            "mp4" => "MP4",
+                            "mkv" => "MKV",
+                            "stream_copy" => "Stream copy",
+                            "reencode" => "Re-encode",
+                            "auto" => "Auto",
+                            "embedded" => "Tags",
+                            "sidecar" => "Sidecar",
+                            "none" => "None",
+                            other => other,
                         }
                     } else if self.operation.kind == "spherical_video" {
                         match *choice {
-                            "auto" => "Auto", "equirectangular" => "360°", "half_equirectangular" => "180°",
-                            "cubemap" => "Cube", "mesh" => "Mesh", "monoscopic" => "Mono",
-                            "top_bottom" => "Top / bottom", "side_by_side" => "Side by side",
-                            "smooth" => "Smooth", "bezier" => "Bezier", "hold" => "Hold", "linear" => "Linear",
+                            "auto" => "Auto",
+                            "equirectangular" => "360°",
+                            "half_equirectangular" => "180°",
+                            "cubemap" => "Cube",
+                            "mesh" => "Mesh",
+                            "monoscopic" => "Mono",
+                            "top_bottom" => "Top / bottom",
+                            "side_by_side" => "Side by side",
+                            "smooth" => "Smooth",
+                            "bezier" => "Bezier",
+                            "hold" => "Hold",
+                            "linear" => "Linear",
                             other => other,
                         }
                     } else if self.operation.kind == "video_stabilizer" {
@@ -20383,9 +23284,13 @@ impl App {
                         }
                     } else if self.operation.kind == "teleprompter_overlay" {
                         match *choice {
-                            "h264" => "H.264", "hevc" => "HEVC",
-                            "mp4" => "MP4", "mov" => "MOV",
-                            "left" => "Left", "center" => "Center", "right" => "Right",
+                            "h264" => "H.264",
+                            "hevc" => "HEVC",
+                            "mp4" => "MP4",
+                            "mov" => "MOV",
+                            "left" => "Left",
+                            "center" => "Center",
+                            "right" => "Right",
                             other => other,
                         }
                     } else if self.operation.kind == "audio_visualization" {
@@ -20414,11 +23319,18 @@ impl App {
                         }
                     } else if self.operation.kind == "photo_slideshow" {
                         match *choice {
-                            "auto" => "Auto", "professional" => "Professional",
-                            "fit" => "Fit", "fill" => "Fill", "still" => "Still",
-                            "gentle" => "Gentle", "manual" => "Manual",
-                            "prores" => "ProRes", "h264" => "H.264",
-                            "mp4" => "MP4", "mov" => "MOV", other => other,
+                            "auto" => "Auto",
+                            "professional" => "Professional",
+                            "fit" => "Fit",
+                            "fill" => "Fill",
+                            "still" => "Still",
+                            "gentle" => "Gentle",
+                            "manual" => "Manual",
+                            "prores" => "ProRes",
+                            "h264" => "H.264",
+                            "mp4" => "MP4",
+                            "mov" => "MOV",
+                            other => other,
                         }
                     } else if self.operation.kind == "timecode_slate" && key == "codec" {
                         match *choice {
@@ -20449,15 +23361,23 @@ impl App {
                         35,
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
-                        if (self.operation.kind == "library_export" && key == "kinds"
-                            && self.operation.field(key).split(',').any(|v| v.trim() == *choice))
+                        if (self.operation.kind == "library_export"
+                            && key == "kinds"
+                            && self
+                                .operation
+                                .field(key)
+                                .split(',')
+                                .any(|v| v.trim() == *choice))
                             || self.operation.display_choice(key) == *choice
                             || (self.operation.kind == "music_video_rip"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.music_defaults[key] == *choice)
                             || (self.operation.kind == "spherical_video"
                                 && self.operation.field(key).is_empty()
-                                && self.operation.remap_defaults[key].as_str().unwrap_or(choices[0]) == *choice)
+                                && self.operation.remap_defaults[key]
+                                    .as_str()
+                                    .unwrap_or(choices[0])
+                                    == *choice)
                             || (self.operation.kind == "clip_color_match"
                                 && self.operation.field(key).is_empty()
                                 && match &self.operation.clip_defaults[key] {
@@ -20465,8 +23385,14 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "teleprompter_overlay" | "combing_detection")
-                                && self.operation.field(key).is_empty()
+                            || (matches!(
+                                self.operation.kind,
+                                "time_remap"
+                                    | "video_stabilizer"
+                                    | "target_quality_encoding"
+                                    | "teleprompter_overlay"
+                                    | "combing_detection"
+                            ) && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
                             2
@@ -20476,25 +23402,59 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "audio_tremolo" {
+                let label = if self.operation.kind == "audio_phaser" {
                     match key {
-                        "source" => "Source audio or video", "output" => "Output file",
-                        "rate_hz" => "Rate (Hz)", "depth" => "Depth (0–1)",
-                        "phase_deg" => "Starting phase (°)", "stereo_offset_deg" => "Right phase offset (°)",
-                        "mix" => "Mix (0 dry, 1 wet)", "square_smoothing" => "Square edge (cycles, >0 to 0.5)",
-                        "track" => "Audio track (first is 0)", "bitrate_kbps" => "Audio bitrate (kbps)",
-                        "workers" => "CPU workers", "buffer_frames" => "Frames per buffer", _ => key,
-                    }.to_owned()
+                        "source" => "Source recording",
+                        "output" => "Output file",
+                        "stages" => "All-pass stages",
+                        "rate_hz" => "Modulation rate (Hz)",
+                        "depth" => "Sweep depth (0 to 1)",
+                        "center_hz" => "Center frequency (Hz)",
+                        "feedback" => "Feedback (-1 < gain < 1)",
+                        "stereo_phase_deg" => "Stereo phase offset (degrees)",
+                        "mix" => "Mix (0 dry to 1 wet)",
+                        "track" => "Audio track (from zero)",
+                        "workers" => "CPU workers (0 for auto)",
+                        "bitrate_kbps" => "Lossy audio bitrate (kbps)",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else if self.operation.kind == "audio_tremolo" {
+                    match key {
+                        "source" => "Source audio or video",
+                        "output" => "Output file",
+                        "rate_hz" => "Rate (Hz)",
+                        "depth" => "Depth (0–1)",
+                        "phase_deg" => "Starting phase (°)",
+                        "stereo_offset_deg" => "Right phase offset (°)",
+                        "mix" => "Mix (0 dry, 1 wet)",
+                        "square_smoothing" => "Square edge (cycles, >0 to 0.5)",
+                        "track" => "Audio track (first is 0)",
+                        "bitrate_kbps" => "Audio bitrate (kbps)",
+                        "workers" => "CPU workers",
+                        "buffer_frames" => "Frames per buffer",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "combing_detection" {
                     match key {
-                        "source" => "Source video", "output" => "Annotated preview", "report" => "Analysis report",
-                        "sensitivity" => "Sensitivity (0–1)", "motion_threshold" => "Minimum luma change (0–1)",
-                        "region_x" => "Region left (px)", "region_y" => "Region top (px)",
-                        "region_width" => "Region width (px)", "region_height" => "Region height (px)",
-                        "min_duration_ms" => "Minimum duration (ms)", "min_pixels" => "Minimum area (pixels)",
-                        "tracking_radius" => "Tracking distance (px)", "outline_width" => "Outline width (px)",
-                        "workers" => "CPU workers (0 for auto)", _ => key,
-                    }.to_owned()
+                        "source" => "Source video",
+                        "output" => "Annotated preview",
+                        "report" => "Analysis report",
+                        "sensitivity" => "Sensitivity (0–1)",
+                        "motion_threshold" => "Minimum luma change (0–1)",
+                        "region_x" => "Region left (px)",
+                        "region_y" => "Region top (px)",
+                        "region_width" => "Region width (px)",
+                        "region_height" => "Region height (px)",
+                        "min_duration_ms" => "Minimum duration (ms)",
+                        "min_pixels" => "Minimum area (pixels)",
+                        "tracking_radius" => "Tracking distance (px)",
+                        "outline_width" => "Outline width (px)",
+                        "workers" => "CPU workers (0 for auto)",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "job_notifications" {
                     match key {
                         "quiet_start" => "Quiet from (HH:MM)",
@@ -20506,38 +23466,73 @@ impl App {
                         "offset" => "Skip newest entries",
                         "limit" => "Entries to show (0 for all)",
                         other => other,
-                    }.to_owned()
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "target_quality_encoding" {
                     match key {
-                        "source" => "Source video", "output" => "Output MP4",
+                        "source" => "Source video",
+                        "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
-                        "min_qp" => "Minimum QP (0–51)", "max_qp" => "Maximum QP (0–51)",
-                        "qp_step" => "QP search step", "keyframe_interval" => "Keyframe interval (frames)",
-                        "audio_kbps" => "AAC bitrate (kbps)", "workers" => "Workers (0 for auto)",
-                        "max_frames" => "Frame limit (0 for all)", "hard_cut_percent" => "Hard cut threshold (%)",
-                        "cut_gap_frames" => "Minimum gap (frames)", "cut_margin_percent" => "Cut margin (%)",
-                        "adaptive_window" => "History (frames)", "histogram_bins" => "Luma histogram bins",
-                        "block_size" => "Block edge (pixels)", "block_delta" => "Block change (luma levels)",
-                        "block_change_percent" => "Changed blocks (%)", _ => key,
-                    }.to_owned()
+                        "min_qp" => "Minimum QP (0–51)",
+                        "max_qp" => "Maximum QP (0–51)",
+                        "qp_step" => "QP search step",
+                        "keyframe_interval" => "Keyframe interval (frames)",
+                        "audio_kbps" => "AAC bitrate (kbps)",
+                        "workers" => "Workers (0 for auto)",
+                        "max_frames" => "Frame limit (0 for all)",
+                        "hard_cut_percent" => "Hard cut threshold (%)",
+                        "cut_gap_frames" => "Minimum gap (frames)",
+                        "cut_margin_percent" => "Cut margin (%)",
+                        "adaptive_window" => "History (frames)",
+                        "histogram_bins" => "Luma histogram bins",
+                        "block_size" => "Block edge (pixels)",
+                        "block_delta" => "Block change (luma levels)",
+                        "block_change_percent" => "Changed blocks (%)",
+                        _ => key,
+                    }
+                    .to_owned()
+                } else if self.operation.kind == "silence_splitting" {
+                    match key {
+                        "source" => "Recording",
+                        "output" if self.operation.action == "split" => "Output folder",
+                        "output" if self.operation.action == "chapters" => "Chapter file",
+                        "output" => "Trimmed file",
+                        "threshold_db" => "Silence threshold (dBFS)",
+                        "min_silence_ms" => "Minimum silence (ms)",
+                        "keep_silence_ms" => "Keep on each side (ms)",
+                        "min_segment_ms" => "Minimum segment (ms)",
+                        "audio_track" => "Audio track (first is 1)",
+                        "workers" => "CPU workers (0 for all)",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "ad_breaks" {
                     match key {
                         "source" => "Recording".into(),
-                        "output" if self.operation.action == "chapters" => "Chapter file (.json)".into(),
+                        "output" if self.operation.action == "chapters" => {
+                            "Chapter file (.json)".into()
+                        }
                         "output" => "New recording (optional)".into(),
-                        _ => crate::settings_registry::AD_THRESHOLDS.iter()
-                            .find(|(name,..)| name.strip_prefix("ad_breaks.") == Some(key))
-                            .map(|(_,label,unit,..)| match *unit {
-                                crate::settings_registry::Unit::Milliseconds => format!("{label} (ms)"),
+                        _ => crate::settings_registry::AD_THRESHOLDS
+                            .iter()
+                            .find(|(name, ..)| name.strip_prefix("ad_breaks.") == Some(key))
+                            .map(|(_, label, unit, ..)| match *unit {
+                                crate::settings_registry::Unit::Milliseconds => {
+                                    format!("{label} (ms)")
+                                }
                                 crate::settings_registry::Unit::Bytes => format!("{label} (bytes)"),
                                 _ => label.to_string(),
-                            }).unwrap_or_else(|| key.replace('_', " ")),
+                            })
+                            .unwrap_or_else(|| key.replace('_', " ")),
                     }
                 } else if self.operation.kind == "music_video_rip" {
                     match key {
-                        "input" => "Recording", "output_dir" => "Clip folder",
-                        "output" => "Lyrics file (.lrc)", "catalog_dir" => "Catalog folder",
-                        "cover_path" => "Cover image", "name_template" => "Clip filename",
+                        "input" => "Recording",
+                        "output_dir" => "Clip folder",
+                        "output" => "Lyrics file (.lrc)",
+                        "catalog_dir" => "Catalog folder",
+                        "cover_path" => "Cover image",
+                        "name_template" => "Clip filename",
                         "min_clip_ms" => "Minimum length (ms)",
                         "max_clip_ms" => "Maximum length (ms, 0 = unlimited)",
                         "silence_db" => "Silence threshold (dB)",
@@ -20545,7 +23540,8 @@ impl App {
                         "audio_bitrate_kbps" => "Audio bitrate (kbps)",
                         "workers" => "Workers (0 = auto)",
                         _ => key,
-                    }.replace('_', " ")
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "autopilot" && key == "source" {
                     "Source file".to_owned()
                 } else if self.operation.kind == "library_export" {
@@ -20585,7 +23581,8 @@ impl App {
                         "voice_max_boost_db" => "Maximum boost (dB)",
                         "voice_max_cut_db" => "Maximum cut (dB)",
                         _ => key.trim_start_matches("voice_"),
-                    }.replace('_', " ")
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "preview_viewport" {
                     match key {
                         "source" => "Source media or image",
@@ -20608,7 +23605,8 @@ impl App {
                         "split_ratio" => "Split position (0–1)",
                         "display_peak_nits" => "Display peak (nits)",
                         _ => key,
-                    }.replace('_', " ")
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "per_app_audio" {
                     match key {
                         "pid" => "Process ID (PID)".to_owned(),
@@ -20619,7 +23617,10 @@ impl App {
                         "sample_rate" => "Sample rate Hz (blank = source)".to_owned(),
                         "channels" => "Channels 1–64 (blank = layout/source)".to_owned(),
                         "channel_map" => "Channel map (e.g. FL,FR,FC,LFE,SL,SR)".to_owned(),
-                        "bitrate_kbps" => format!("AAC kbps (16–4608, default {})", self.operation.field("default_bitrate")),
+                        "bitrate_kbps" => format!(
+                            "AAC kbps (16–4608, default {})",
+                            self.operation.field("default_bitrate")
+                        ),
                         "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
                         _ => key.replace('_', " "),
                     }
@@ -20643,7 +23644,10 @@ impl App {
                     // fills the editable path control.
                     let path = std::path::Path::new(self.operation.field(key));
                     match path.file_name().and_then(|s| s.to_str()) {
-                        Some(name) if matches!(key, "source" | "output") && path.components().count() > 1 => {
+                        Some(name)
+                            if matches!(key, "source" | "output")
+                                && path.components().count() > 1 =>
+                        {
                             format!("{label}   ·   {name}")
                         }
                         _ => label.to_owned(),
@@ -20662,7 +23666,8 @@ impl App {
                         "text_color" => "Text colour",
                         "background_color" => "Background colour",
                         _ => key,
-                    }.replace('_', " ")
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "time_remap" {
                     match key {
                         "source" => "Source",
@@ -20685,7 +23690,8 @@ impl App {
                         "audio_bitrate_kbps" => "Audio bitrate (kbps)",
                         "audio_bit_depth" => "Audio bit depth (16/24)",
                         _ => key,
-                    }.to_owned()
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "dvd_remote" {
                     match key {
                         "button" if self.operation.action == "press" => "Button or alias",
@@ -20698,7 +23704,8 @@ impl App {
                         "default_audio_language" => "Audio language",
                         "default_subtitle_language" => "Subtitle language",
                         _ => key,
-                    }.to_owned()
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "clip_color_match" {
                     match key {
                         "reference" => "Reference clip or picture",
@@ -20720,23 +23727,52 @@ impl App {
                         "timestamp_ms" => "Timestamp (ms)",
                         "timestamp_seconds" => "Timestamp (seconds)",
                         _ => key,
-                    }.to_owned()
+                    }
+                    .to_owned()
+                } else if self.operation.kind == "bloom_effect" {
+                    match key {
+                        "source" => "Source",
+                        "output" => "New output file",
+                        "threshold" => "Threshold (1 = diffuse white)",
+                        "softness" => "Softness (knee half-width)",
+                        "radius" => "Radius (pixels)",
+                        "intensity" => "Intensity",
+                        "tint" => "Tint (#RRGGBB)",
+                        "blend" => "Blend (0 to 1)",
+                        "workers" => "CPU workers (0 for automatic)",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
                     match key {
-                        "output" => "Movie file (.mp4 or .mov)", "folder" => "Photo folder",
-                        "soundtrack" => "Soundtrack (optional)", "duration_ms" => "Time per photo (ms)",
-                        "transition_ms" => "Transition length (ms)", "zoom_start" => "Starting zoom (%)",
-                        "zoom_end" => "Ending zoom (%)", "pan_x" => "Horizontal travel (%)",
-                        "pan_y" => "Vertical travel (%)", "fps" => "Frames per second",
-                        "denominator" => "Rate denominator", "width" => "Width (pixels)", "height" => "Height (pixels)",
-                        "fade_in_ms" => "Sound fade in (ms)", "fade_out_ms" => "Sound fade out (ms)", other => other,
-                    }.to_owned()
+                        "output" => "Movie file (.mp4 or .mov)",
+                        "folder" => "Photo folder",
+                        "soundtrack" => "Soundtrack (optional)",
+                        "duration_ms" => "Time per photo (ms)",
+                        "transition_ms" => "Transition length (ms)",
+                        "zoom_start" => "Starting zoom (%)",
+                        "zoom_end" => "Ending zoom (%)",
+                        "pan_x" => "Horizontal travel (%)",
+                        "pan_y" => "Vertical travel (%)",
+                        "fps" => "Frames per second",
+                        "denominator" => "Rate denominator",
+                        "width" => "Width (pixels)",
+                        "height" => "Height (pixels)",
+                        "fade_in_ms" => "Sound fade in (ms)",
+                        "fade_out_ms" => "Sound fade out (ms)",
+                        other => other,
+                    }
+                    .to_owned()
                 } else if self.operation.action == "menu_picture" {
                     match key {
-                        "output" => "PNG output", "button" => "Button (from zero)",
-                        "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
-                        "menu_number" => "Menu number", _ => key,
-                    }.to_owned()
+                        "output" => "PNG output",
+                        "button" => "Button (from zero)",
+                        "millis" => "Time (ms)",
+                        "menu_title" => "Title set (zero for disc menu)",
+                        "menu_number" => "Menu number",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "ab_compare" {
                     match key {
                         "output_fps" => "Output frame rate",
@@ -20749,6 +23785,13 @@ impl App {
                         _ => key,
                     }
                     .replace('_', " ")
+                } else if self.operation.kind == "radio_recorder" && key == "id" {
+                    match self.operation.action {
+                        "schedule_remove" => "Schedule ID",
+                        "wishlist_remove" => "Wishlist ID",
+                        _ => "ID",
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -20771,7 +23814,8 @@ impl App {
                         "poll_interval_ms" => "Poll interval (ms)",
                         "label" => "Session label",
                         _ => key,
-                    }.to_owned()
+                    }
+                    .to_owned()
                 } else if self.operation.kind == "audio_fingerprint" {
                     match key {
                         "source" => "Source audio or media file",
@@ -20797,8 +23841,11 @@ impl App {
                         "offset_hz" => "Offset vote grid (Hz)",
                         "workers" => "Workers (0 for all cores)",
                         _ => key,
-                    }.replace('_', " ")
-                } else { key.replace('_', " ") };
+                    }
+                    .replace('_', " ")
+                } else {
+                    key.replace('_', " ")
+                };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
         }
@@ -20811,12 +23858,24 @@ impl App {
             self.btn(c, x + width - 178, top - 42, 148, 32, action, label, 0);
         } else if fields.len() > per_page {
             let pages = fields.len().div_ceil(per_page);
-            let numbered = matches!(self.operation.kind,
-                "target_quality_encoding" | "audio_fingerprint" | "combing_detection" | "audio_tremolo");
+            let numbered = matches!(
+                self.operation.kind,
+                "target_quality_encoding"
+                    | "audio_fingerprint"
+                    | "combing_detection"
+                    | "audio_tremolo"
+                    | "audio_phaser"
+            );
             if numbered {
-                c.txt(x + width - 307, top - 33, 125,
+                c.txt(
+                    x + width - 307,
+                    top - 33,
+                    125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
-                    13, false, SOFT);
+                    13,
+                    false,
+                    SOFT,
+                );
             }
             let previous_fields =
                 format!("op:fields:{}", self.operation.field_page.saturating_sub(1));
@@ -20858,15 +23917,24 @@ impl App {
                 let label = button.replace('_', " ");
                 let selected = self.operation.field("button") == *button;
                 self.btn(
-                    c, x + 24 + (i % 8) as i32 * step, submit_y + (i / 8) as i32 * 41,
-                    step - 8, 35, if self.operation.running { "" } else { &action },
-                    &label, if selected { 2 } else { 0 },
+                    c,
+                    x + 24 + (i % 8) as i32 * step,
+                    submit_y + (i / 8) as i32 * 41,
+                    step - 8,
+                    35,
+                    if self.operation.running { "" } else { &action },
+                    &label,
+                    if selected { 2 } else { 0 },
                 );
             }
             submit_y += 88;
         }
         let submit_y = submit_y.min(h - 122);
-        let submit_w = if self.operation.kind == "ad_breaks" { 174 } else { 160 };
+        let submit_w = if self.operation.kind == "ad_breaks" {
+            174
+        } else {
+            160
+        };
         self.btn(
             c,
             x + 24,
@@ -20880,6 +23948,13 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "silence_splitting" {
+                match self.operation.action {
+                    "split" => "Save tracks",
+                    "trim" => "Save trimmed",
+                    "chapters" => "Save chapters",
+                    _ => "Find silence",
+                }
             } else if self.operation.kind == "job_notifications" {
                 match self.operation.action {
                     "configure" => "Save settings",
@@ -20904,7 +23979,8 @@ impl App {
                     "undo" => "Undo last plan",
                     _ => "Show status",
                 }
-            } else if self.operation.kind == "per_app_audio" && self.operation.action == "stop"
+            } else if self.operation.kind == "per_app_audio"
+                && self.operation.action == "stop"
                 && self.operation.field("label").is_empty()
             {
                 "Stop all recordings"
@@ -20916,12 +23992,18 @@ impl App {
                     "stop" => "Stop recording",
                     _ => "Refresh status",
                 }
+            } else if self.operation.kind == "audio_phaser" {
+                "Apply phaser"
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "combing_detection" {
-                if self.operation.action == "preview" { "Export preview" } else { "Analyze fields" }
+                if self.operation.action == "preview" {
+                    "Export preview"
+                } else {
+                    "Analyze fields"
+                }
             } else if self.operation.kind == "audio_tremolo" {
                 "Apply effect"
             } else if self.operation.kind == "library_export" {
@@ -20940,46 +24022,221 @@ impl App {
             1,
         );
         if self.operation.prompter_cancel.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel render", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-encode",
+                "Cancel render",
+                0,
+            );
+        } else if self.operation.bloom_cancel.is_some() {
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-bloom",
+                "Cancel bloom",
+                0,
+            );
+        } else if self.operation.phaser_stop.is_some() {
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-phaser",
+                "Cancel",
+                0,
+            );
         } else if self.operation.combing.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-analysis", "Cancel analysis", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-analysis",
+                "Cancel analysis",
+                0,
+            );
         } else if self.operation.tremolo_stop.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-tremolo", "Cancel render", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-tremolo",
+                "Cancel render",
+                0,
+            );
+        } else if self.operation.silence_stop.is_some() {
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-silence",
+                "Cancel",
+                0,
+            );
         } else if self.operation.quality.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-encode",
+                "Cancel encode",
+                0,
+            );
         } else if self.operation.movie.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:cancel-movie",
+                "Cancel export",
+                0,
+            );
         } else if self.operation.watch_folder_stop.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:stop-watch-folder",
+                "Stop watch",
+                0,
+            );
         } else if self.operation.kind == "color_scopes" && self.operation.action == "grade" {
-            let label = if self.operation.color_preview_rx.is_some() { "Updating preview…" }
-                else if self.operation.color_frames.is_some() { "View grade + scopes" }
-                else { "Preview unavailable" };
-            self.btn(c, x + 198, submit_y, 160, 40,
-                if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
+            let label = if self.operation.color_preview_rx.is_some() {
+                "Updating preview…"
+            } else if self.operation.color_frames.is_some() {
+                "View grade + scopes"
+            } else {
+                "Preview unavailable"
+            };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.color_frames.is_some() {
+                    "op:color-view"
+                } else {
+                    ""
+                },
+                label,
+                0,
+            );
         } else if matches!(
             self.operation.kind,
-            "halftone_print" | "watercolor_effect"
+            "halftone_print" | "watercolor_effect" | "bloom_effect"
         ) {
-            let label = if self.operation.paint_preview_rx.is_some() { "Updating preview…" }
-                else if self.operation.paint_frame.is_some() {
-                    if self.operation.kind == "watercolor_effect" { "View painting" } else { "View screen" }
+            let label = if self.operation.paint_preview_rx.is_some() {
+                "Updating preview…"
+            } else if self.operation.paint_frame.is_some() {
+                match self.operation.kind {
+                    "bloom_effect" => "View bloom",
+                    "watercolor_effect" => "View painting",
+                    _ => "View screen",
                 }
-                else { "Preview unavailable" };
-            self.btn(c, x + 198, submit_y, 160, 40,
-                if self.operation.paint_frame.is_some() { "op:paint-view" } else { "" }, label, 0);
+            } else {
+                "Preview unavailable"
+            };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.paint_frame.is_some() {
+                    "op:paint-view"
+                } else {
+                    ""
+                },
+                label,
+                0,
+            );
         } else if self.operation.kind == "kaleidoscope" {
-            let label = if self.operation.kaleidoscope_preview_rx.is_some() { "Updating preview…" }
-                else if self.operation.kaleidoscope_frame.is_some() { "View kaleidoscope" }
-                else { "Preview unavailable" };
-            self.btn(c, x + 198, submit_y, 160, 40,
-                if self.operation.kaleidoscope_frame.is_some() { "op:kaleidoscope-view" } else { "" }, label, 0);
+            let label = if self.operation.kaleidoscope_preview_rx.is_some() {
+                "Updating preview…"
+            } else if self.operation.kaleidoscope_frame.is_some() {
+                "View kaleidoscope"
+            } else {
+                "Preview unavailable"
+            };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.kaleidoscope_frame.is_some() {
+                    "op:kaleidoscope-view"
+                } else {
+                    ""
+                },
+                label,
+                0,
+            );
         } else if self.operation.kind == "tilt_shift" {
-            let label = if self.operation.tilt_shift_preview_rx.is_some() { "Updating preview…" }
-                else if self.operation.tilt_shift_frame.is_some() { "View focus preview" }
-                else { "Preview unavailable" };
-            self.btn(c, x + 198, submit_y, 176, 40,
-                if self.operation.tilt_shift_frame.is_some() { "op:tilt-shift-view" } else { "" }, label, 0);
+            let label = if self.operation.tilt_shift_preview_rx.is_some() {
+                "Updating preview…"
+            } else if self.operation.tilt_shift_frame.is_some() {
+                "View focus preview"
+            } else {
+                "Preview unavailable"
+            };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                176,
+                40,
+                if self.operation.tilt_shift_frame.is_some() {
+                    "op:tilt-shift-view"
+                } else {
+                    ""
+                },
+                label,
+                0,
+            );
+        } else if self.operation.kind == "motion_blur" {
+            let label = if self.operation.motion_blur_preview_rx.is_some() {
+                "Updating preview…"
+            } else if self.operation.motion_blur_frame.is_some() {
+                "View preview"
+            } else {
+                "Preview unavailable"
+            };
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                if self.operation.motion_blur_frame.is_some() {
+                    "op:motion-blur-view"
+                } else {
+                    ""
+                },
+                label,
+                0,
+            );
         } else if self.operation.kind == "spectral_audio_editor"
             && self.operation.spectral_view.is_some()
         {
@@ -20994,7 +24251,11 @@ impl App {
                 0,
             );
         } else if self.operation.picture_frame.is_some() {
-            let label = if self.operation.kind == "preview_viewport" { "View preview" } else { "View menu" };
+            let label = if self.operation.kind == "preview_viewport" {
+                "View preview"
+            } else {
+                "View menu"
+            };
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", label, 0);
         } else if self.operation.menu_frame.is_some() {
             let view_label = if self.operation.kind == "dvd_remote" {
@@ -21004,7 +24265,16 @@ impl App {
             };
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", view_label, 0);
         } else if self.operation.kind == "ab_compare" {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:ab:open", "Inspect inputs", 0);
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:ab:open",
+                "Inspect inputs",
+                0,
+            );
         } else if self.operation.preview.is_some() {
             self.btn(
                 c,
@@ -21032,7 +24302,11 @@ impl App {
                     submit_y,
                     168,
                     40,
-                    if self.operation.running { "" } else { &action_key },
+                    if self.operation.running {
+                        ""
+                    } else {
+                        &action_key
+                    },
                     label,
                     if selected { 2 } else { 0 },
                 );
@@ -21053,7 +24327,11 @@ impl App {
                     submit_y,
                     160,
                     40,
-                    if self.operation.running { "" } else { &action_key },
+                    if self.operation.running {
+                        ""
+                    } else {
+                        &action_key
+                    },
                     label,
                     if selected { 2 } else { 0 },
                 );
@@ -21071,7 +24349,11 @@ impl App {
                 submit_y,
                 156,
                 40,
-                if self.operation.running { "" } else { "op:remote-window" },
+                if self.operation.running {
+                    ""
+                } else {
+                    "op:remote-window"
+                },
                 win_label,
                 if self.remote_window.is_some() { 2 } else { 0 },
             );
@@ -21093,7 +24375,16 @@ impl App {
             );
         }
         if !matches!(self.operation.kind, "photo_slideshow" | "job_notifications") {
-            self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
+            self.btn(
+                c,
+                x + 708,
+                submit_y,
+                130,
+                40,
+                "op:steps-open",
+                &format!("Steps · {}", self.operation.steps.len()),
+                0,
+            );
         }
         let result_y = submit_y + 48;
         let result_bottom = if self.operation.kind == "scene_collections" {
@@ -21107,13 +24398,26 @@ impl App {
                     match view.refresh() {
                         Ok(()) => {
                             let session = view.session();
-                            let label = format!("{}   ·   {}   ·   {}   ·   {} × {}",
-                                session.id, session.state, format_duration_ms(view.elapsed_ms),
-                                session.width, session.height);
+                            let label = format!(
+                                "{}   ·   {}   ·   {}   ·   {} × {}",
+                                session.id,
+                                session.state,
+                                format_duration_ms(view.elapsed_ms),
+                                session.width,
+                                session.height
+                            );
                             c.txt(x + 24, result_y, width - 48, &label, 14, true, WHITE);
-                            draw_color_pixels(c, (session.width as usize, session.height as usize, &view.rgba),
-                                (x + 24, result_y + 24, width - 48, result_bottom - result_y - 24),
-                                [32, 32]);
+                            draw_color_pixels(
+                                c,
+                                (session.width as usize, session.height as usize, &view.rgba),
+                                (
+                                    x + 24,
+                                    result_y + 24,
+                                    width - 48,
+                                    result_bottom - result_y - 24,
+                                ),
+                                [32, 32],
+                            );
                             return;
                         }
                         Err(error) => {
@@ -21124,9 +24428,14 @@ impl App {
                     }
                 }
             }
-            if self.operation.kind == "desktop_audio_loopback" && self.operation.action == "list"
+            if self.operation.kind == "desktop_audio_loopback"
+                && self.operation.action == "list"
                 && result_bottom - result_y >= 76
-                && self.operation.last_response.as_ref().and_then(|r| r["devices"].as_array())
+                && self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .and_then(|r| r["devices"].as_array())
                     .is_some_and(|devices| !devices.is_empty())
             {
                 self.draw_desktop_sources(c, x, result_y, width, result_bottom);
@@ -21158,7 +24467,11 @@ impl App {
                             72,
                             24,
                             "op:spectral-scale",
-                            if surface.log_frequency { "Log Hz" } else { "Linear" },
+                            if surface.log_frequency {
+                                "Log Hz"
+                            } else {
+                                "Linear"
+                            },
                             2,
                         );
                         let ch_count = surface.channels.min(4);
@@ -21172,7 +24485,11 @@ impl App {
                                 24,
                                 &format!("op:spectral-ch:{ch}"),
                                 &format!("Ch{ch}"),
-                                if surface.display_channel == Some(ch) { 2 } else { 0 },
+                                if surface.display_channel == Some(ch) {
+                                    2
+                                } else {
+                                    0
+                                },
                             );
                         }
                         cx -= 44;
@@ -21184,7 +24501,11 @@ impl App {
                             24,
                             "op:spectral-ch:all",
                             "All",
-                            if surface.display_channel.is_none() { 2 } else { 0 },
+                            if surface.display_channel.is_none() {
+                                2
+                            } else {
+                                0
+                            },
                         );
                         let spec_y = result_y + 24;
                         let spec_h = (result_bottom - spec_y).max(60);
@@ -21269,85 +24590,180 @@ impl App {
             }
             if self.operation.kind == "per_app_audio"
                 && self.operation.action == "list_sessions"
-                && self.operation.last_response.as_ref().is_some_and(|v| v["sessions"].is_array())
+                && self
+                    .operation
+                    .last_response
+                    .as_ref()
+                    .is_some_and(|v| v["sessions"].is_array())
             {
                 self.draw_audio_sessions(c, x, result_y, width, result_bottom);
                 return;
             }
-            if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
-                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
-            }
-            if matches!(self.operation.kind, "halftone_print" | "watercolor_effect")
-                && !self.operation.paint_preview_error.is_empty()
+            if self.operation.kind == "color_scopes"
+                && !self.operation.color_preview_error.is_empty()
             {
-                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.paint_preview_error), 13, false, AMBER);
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.color_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
             }
-            if self.operation.kind == "kaleidoscope" && !self.operation.kaleidoscope_preview_error.is_empty() {
-                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.kaleidoscope_preview_error), 13, false, AMBER);
+            if matches!(
+                self.operation.kind,
+                "halftone_print" | "watercolor_effect" | "bloom_effect"
+            ) && !self.operation.paint_preview_error.is_empty()
+            {
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.paint_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
             }
-            if self.operation.kind == "tilt_shift" && !self.operation.tilt_shift_preview_error.is_empty() {
-                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.tilt_shift_preview_error), 13, false, AMBER);
+            if self.operation.kind == "kaleidoscope"
+                && !self.operation.kaleidoscope_preview_error.is_empty()
+            {
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.kaleidoscope_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
             }
-            if self.operation.kind == "color_scopes" && self.operation.action == "grade"
-                && self.operation.last_response.is_none() && self.operation.result.is_empty()
+            if self.operation.kind == "tilt_shift"
+                && !self.operation.tilt_shift_preview_error.is_empty()
+            {
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.tilt_shift_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
+            }
+            if self.operation.kind == "motion_blur"
+                && !self.operation.motion_blur_preview_error.is_empty()
+            {
+                c.txt(
+                    x + 108,
+                    result_y,
+                    width - 320,
+                    &format!("Preview: {}", self.operation.motion_blur_preview_error),
+                    13,
+                    false,
+                    AMBER,
+                );
+            }
+            if self.operation.kind == "bloom_effect"
+                && self.operation.last_response.is_none()
+                && self.operation.result.is_empty()
+            {
+                if let Some(frame) = &self.operation.paint_frame {
+                    c.txt(
+                        x + 24,
+                        result_y,
+                        width - 48,
+                        "Bloom preview",
+                        14,
+                        true,
+                        WHITE,
+                    );
+                    draw_color_frame(
+                        c,
+                        frame,
+                        x + 24,
+                        result_y + 22,
+                        width - 48,
+                        result_bottom - result_y - 22,
+                    );
+                    return;
+                }
+            }
+            if self.operation.kind == "color_scopes"
+                && self.operation.action == "grade"
+                && self.operation.last_response.is_none()
+                && self.operation.result.is_empty()
             {
                 if let Some((graded, scopes)) = &self.operation.color_frames {
                     let half = (width - 72) / 2;
                     let available = result_bottom - result_y - 22;
                     c.txt(x + 24, result_y, half, "Graded picture", 14, true, WHITE);
-                    c.txt(x + 48 + half, result_y, half, "Post-grade scopes", 14, true, WHITE);
+                    c.txt(
+                        x + 48 + half,
+                        result_y,
+                        half,
+                        "Post-grade scopes",
+                        14,
+                        true,
+                        WHITE,
+                    );
                     draw_color_frame(c, graded, x + 24, result_y + 22, half, available);
                     draw_color_frame(c, scopes, x + 48 + half, result_y + 22, half, available);
                     return;
                 }
             }
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
-            if matches!(self.operation.kind, "network_delivery" | "memory_budget" | "scene_collections") {
-                    let start_y = result_y + 24;
-                    let max_lines = ((result_bottom - start_y) / 20).max(0) as usize;
-                    let formatted = if let Some(response) = self.operation.last_response.as_ref() {
-                        if self.operation.kind == "network_delivery" {
-                            format_network_delivery_lines(response, max_lines)
-                        } else if self.operation.kind == "scene_collections" {
-                            format_scene_collections_lines(response)
-                                .into_iter()
-                                .take(max_lines)
-                                .enumerate()
-                                .map(|(idx, line)| {
-                                    (line, if idx == 0 { WHITE } else { SOFT }, idx == 0)
-                                })
-                                .collect()
-                        } else {
-                            format_memory_budget_lines(response, max_lines)
-                        }
-                    } else if !self.operation.result.is_empty() {
-                        let color = if self.operation.result.starts_with("Error:") {
-                            AMBER
-                        } else if self.operation.running {
-                            CYAN
-                        } else {
-                            SOFT
-                        };
-                        self.operation
-                            .result
-                            .lines()
+            if matches!(
+                self.operation.kind,
+                "network_delivery" | "memory_budget" | "scene_collections"
+            ) {
+                let start_y = result_y + 24;
+                let max_lines = ((result_bottom - start_y) / 20).max(0) as usize;
+                let formatted = if let Some(response) = self.operation.last_response.as_ref() {
+                    if self.operation.kind == "network_delivery" {
+                        format_network_delivery_lines(response, max_lines)
+                    } else if self.operation.kind == "scene_collections" {
+                        format_scene_collections_lines(response)
+                            .into_iter()
                             .take(max_lines)
-                            .map(|line| (line.to_owned(), color, false))
+                            .enumerate()
+                            .map(|(idx, line)| {
+                                (line, if idx == 0 { WHITE } else { SOFT }, idx == 0)
+                            })
                             .collect()
                     } else {
-                        Vec::new()
-                    };
-                    for (row, (text, color, bold)) in formatted.iter().take(max_lines).enumerate() {
-                        c.txt(
-                            x + 24,
-                            start_y + row as i32 * 20,
-                            width - 48,
-                            text,
-                            13,
-                            *bold,
-                            *color,
-                        );
+                        format_memory_budget_lines(response, max_lines)
                     }
+                } else if !self.operation.result.is_empty() {
+                    let color = if self.operation.result.starts_with("Error:") {
+                        AMBER
+                    } else if self.operation.running {
+                        CYAN
+                    } else {
+                        SOFT
+                    };
+                    self.operation
+                        .result
+                        .lines()
+                        .take(max_lines)
+                        .map(|line| (line.to_owned(), color, false))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for (row, (text, color, bold)) in formatted.iter().take(max_lines).enumerate() {
+                    c.txt(
+                        x + 24,
+                        start_y + row as i32 * 20,
+                        width - 48,
+                        text,
+                        13,
+                        *bold,
+                        *color,
+                    );
+                }
             } else {
                 let show_watch_status = self.operation.kind == "render_queue"
                     && self
@@ -21399,7 +24815,15 @@ impl App {
                     .map(|key| format!("{key}: {}", queue[key].as_u64().unwrap_or(0)))
                     .collect::<Vec<_>>()
                     .join("   ");
-                    c.txt(x + 24, result_y + 22 + status_offset, width - 48, &counts, 13, true, CYAN);
+                    c.txt(
+                        x + 24,
+                        result_y + 22 + status_offset,
+                        width - 48,
+                        &counts,
+                        13,
+                        true,
+                        CYAN,
+                    );
                     let eta = queue["eta_ms"]
                         .as_u64()
                         .map(|n| format!("{}s", n / 1000))
@@ -21492,30 +24916,64 @@ impl App {
                 } else {
                     0
                 };
-                let lines_y =
-                    result_y + 24 + status_offset + queue_offset + progress_offset + archive_progress_offset;
+                let lines_y = result_y
+                    + 24
+                    + status_offset
+                    + queue_offset
+                    + progress_offset
+                    + archive_progress_offset;
                 let per_page = ((h - 68 - lines_y) / 20).max(1) as usize;
                 let rendered = if self.operation.kind == "combing_detection"
-                    && self.operation.last_response.is_some() && !self.operation.running
+                    && self.operation.last_response.is_some()
+                    && !self.operation.running
                 {
                     // The completed job already formatted all regions. Avoid
                     // building a movie's worth of strings on every redraw.
                     let pages = self.operation.result.lines().count().div_ceil(per_page);
                     let page = self.operation.job_page.min(pages.saturating_sub(1));
                     if pages > 1 {
-                        c.txt(x + width - 365, result_y + 6, 180,
-                            &format!("Results {} of {pages}", page + 1), 13, false, SOFT);
+                        c.txt(
+                            x + width - 365,
+                            result_y + 6,
+                            180,
+                            &format!("Results {} of {pages}", page + 1),
+                            13,
+                            false,
+                            SOFT,
+                        );
                         if page > 0 {
-                            self.btn(c, x + width - 178, result_y, 70, 32,
-                                &format!("op:jobs:{}", page - 1), "Back", 0);
+                            self.btn(
+                                c,
+                                x + width - 178,
+                                result_y,
+                                70,
+                                32,
+                                &format!("op:jobs:{}", page - 1),
+                                "Back",
+                                0,
+                            );
                         }
                         if page + 1 < pages {
-                            self.btn(c, x + width - 100, result_y, 70, 32,
-                                &format!("op:jobs:{}", page + 1), "Next", 0);
+                            self.btn(
+                                c,
+                                x + width - 100,
+                                result_y,
+                                70,
+                                32,
+                                &format!("op:jobs:{}", page + 1),
+                                "Next",
+                                0,
+                            );
                         }
                     }
-                    let lines = self.operation.result.lines().skip(page * per_page)
-                        .take(per_page).map(str::to_owned).collect();
+                    let lines = self
+                        .operation
+                        .result
+                        .lines()
+                        .skip(page * per_page)
+                        .take(per_page)
+                        .map(str::to_owned)
+                        .collect();
                     Some((lines, "Regions"))
                 } else {
                     operation_result_lines(
@@ -21602,6 +25060,7 @@ impl App {
                                     | "timecode_slate"
                                     | "animated_gif"
                                     | "render_delay"
+                                    | "source_scroll"
                                     | "streaming_outputs"
                                     | "transport_rist"
                                     | "disc_mastering"
@@ -21745,9 +25204,17 @@ fn format_network_delivery_lines(
             .as_u64()
             .map(format_bytes_human)
             .unwrap_or_else(|| "—".to_owned());
-        lines.push((format!("Folder: {root}  ·  Free space: {free}"), SOFT, false));
+        lines.push((
+            format!("Folder: {root}  ·  Free space: {free}"),
+            SOFT,
+            false,
+        ));
         if files.is_empty() {
-            lines.push(("No files found in destination folder.".to_owned(), SOFT, false));
+            lines.push((
+                "No files found in destination folder.".to_owned(),
+                SOFT,
+                false,
+            ));
             return lines;
         }
         let file_slots = max_lines.saturating_sub(lines.len());
@@ -21879,7 +25346,9 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
                     value["count"].as_u64().unwrap_or(collections.len() as u64),
                     value["profile_count"]
                         .as_u64()
-                        .unwrap_or_else(|| value["profiles"].as_array().map_or(0, |p| p.len() as u64))
+                        .unwrap_or_else(|| value["profiles"]
+                            .as_array()
+                            .map_or(0, |p| p.len() as u64))
                 ),
             );
             for entry in collections {
@@ -22116,7 +25585,10 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
         }
         "relink" => {
             let relinked = value["relinked"].as_array().cloned().unwrap_or_default();
-            let remaining = value["still_missing"].as_array().cloned().unwrap_or_default();
+            let remaining = value["still_missing"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             push_wrapped(
                 &mut lines,
                 format!(
@@ -22175,10 +25647,7 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
         "profiles_create" => {
             push_wrapped(
                 &mut lines,
-                format!(
-                    "Created profile {}",
-                    value["name"].as_str().unwrap_or("—"),
-                ),
+                format!("Created profile {}", value["name"].as_str().unwrap_or("—"),),
             );
             if let Some(path) = value["path"].as_str() {
                 push_wrapped(&mut lines, format!("Path: {path}"));
@@ -22213,10 +25682,7 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
         "profiles_delete" => {
             push_wrapped(
                 &mut lines,
-                format!(
-                    "Archived profile {}",
-                    value["name"].as_str().unwrap_or("—"),
-                ),
+                format!("Archived profile {}", value["name"].as_str().unwrap_or("—"),),
             );
             if let Some(archived) = value["archived"].as_str() {
                 push_wrapped(&mut lines, format!("Archive: {archived}"));
@@ -22242,10 +25708,7 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
         "profiles_import" => {
             push_wrapped(
                 &mut lines,
-                format!(
-                    "Imported profile {}",
-                    value["name"].as_str().unwrap_or("—")
-                ),
+                format!("Imported profile {}", value["name"].as_str().unwrap_or("—")),
             );
             if let Some(saved) = value["saved"].as_str() {
                 push_wrapped(&mut lines, format!("Saved: {saved}"));
@@ -22265,7 +25728,9 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
                     value["video"]["width"].as_u64().unwrap_or(0),
                     value["video"]["height"].as_u64().unwrap_or(0),
                     value["video"]["frame_rate_numerator"].as_u64().unwrap_or(0),
-                    value["video"]["frame_rate_denominator"].as_u64().unwrap_or(1),
+                    value["video"]["frame_rate_denominator"]
+                        .as_u64()
+                        .unwrap_or(1),
                     value["audio"]["sample_rate_hz"].as_u64().unwrap_or(0),
                     value["audio"]["channels"].as_u64().unwrap_or(0),
                 ),
@@ -22315,7 +25780,10 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
         if let Some(output) = job["output"].as_str().filter(|text| !text.is_empty()) {
             line.push_str(&format!("  ->  {output}"));
         }
-        if let Some(moved) = job["moved_original"].as_str().filter(|text| !text.is_empty()) {
+        if let Some(moved) = job["moved_original"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+        {
             line.push_str(&format!("  ·  original moved to {moved}"));
         }
         if let Some(error) = job["error"].as_str().filter(|text| !text.is_empty()) {
@@ -22380,7 +25848,10 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
             } else {
                 format!("{reconcile_ms} ms")
             };
-            push_wrapped(&mut lines, format!("Fingerprint reconcile: {reconcile_label}"));
+            push_wrapped(
+                &mut lines,
+                format!("Fingerprint reconcile: {reconcile_label}"),
+            );
         }
         if let Some(output) = value["output_dir"].as_str() {
             push_wrapped(&mut lines, format!("Output: {output}"));
@@ -22485,7 +25956,10 @@ fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Renamed: job #{id} now at {path}"));
             }
         }
-        if let Some(unreadable) = scan["unreadable"].as_array().filter(|items| !items.is_empty()) {
+        if let Some(unreadable) = scan["unreadable"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+        {
             for entry in unreadable {
                 let path = entry["path"].as_str().unwrap_or("?");
                 let error = entry["error"].as_str().unwrap_or("unreadable");
@@ -22759,15 +26233,24 @@ mod operation_tests {
             }
         };
         app.page = Page::Main;
-        app.jobs.push(Job { phase: "Attention".into(), ..Default::default() });
-        for (next, image) in [("clear_finished", "queue-finished.png"), ("tab0", "queue.png")] {
+        app.jobs.push(Job {
+            phase: "Attention".into(),
+            ..Default::default()
+        });
+        for (next, image) in [
+            ("clear_finished", "queue-finished.png"),
+            ("tab0", "queue.png"),
+        ] {
             app.draw(&mut canvas);
             let hit = |key: &str| app.hits.iter().find(|h| h.action == key).unwrap();
             let button = hit("op:notifications");
             let recover = hit("mm:open");
             assert!(recover.x + recover.w < button.x);
             assert!(button.x + button.w < hit(next).x);
-            assert_eq!(disc_library::ui_font::fit_text("Notifications", button.w - 8, 13, true), "Notifications");
+            assert_eq!(
+                disc_library::ui_font::fit_text("Notifications", button.w - 8, 13, true),
+                "Notifications"
+            );
             snapshot(&mut canvas, image);
             app.jobs.clear();
         }
@@ -22849,14 +26332,23 @@ mod operation_tests {
         app.action("op:action:configure").unwrap();
         assert!(app.operation.effective_bool("desktop"));
         assert_eq!(app.operation.notice_defaults["quiet_start"], "21:45");
-        assert_eq!(app.operation.notice_defaults.get("shortcut_retries").is_some(), cfg!(windows));
+        assert_eq!(
+            app.operation
+                .notice_defaults
+                .get("shortcut_retries")
+                .is_some(),
+            cfg!(windows)
+        );
 
         // Exercise the shortcut layout and persisted settings on every host.
         // Only the Windows delivery test submits to the shell.
         app.operation.notification_settings(&prefs, "windows");
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:fields:1"));
-        assert!(!app.hits.iter().any(|hit| hit.action == "op:field:bus_timeout_ms"));
+        assert!(!app
+            .hits
+            .iter()
+            .any(|hit| hit.action == "op:field:bus_timeout_ms"));
         snapshot(&mut canvas, "alerts.png");
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
@@ -22889,19 +26381,30 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("music-video-panel");
         let source = data.path.join("studio.mp4");
         let options = crate::container_recording::ContainerEncodeOptions::basic_default(
-            crate::container_recording::RecordingContainer::Mp4, 64, 48, (10, 1), 256, None,
+            crate::container_recording::RecordingContainer::Mp4,
+            64,
+            48,
+            (10, 1),
+            256,
+            None,
         );
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&source, options).unwrap();
+        let mut sink =
+            crate::container_recording::ContainerMediaSink::create(&source, options).unwrap();
         for _ in 0..5 {
             sink.push_bgra(&[128; 64 * 48 * 4]).unwrap();
         }
         sink.finish().unwrap();
         fs::write(source.with_extension("lrc"), "[00:00.123]Opening cue\n").unwrap();
-        fs::write(data.path.join("studio.json"), serde_json::json!({
-            "overrides": {"music_video_rip.min_clip_ms": 100, "music_video_rip.grid_size": 16,
-                "music_video_rip.container": "mp4", "music_video_rip.write_cover": false,
-                "music_video_rip.workers": 3}
-        }).to_string()).unwrap();
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::json!({
+                "overrides": {"music_video_rip.min_clip_ms": 100, "music_video_rip.grid_size": 16,
+                    "music_video_rip.container": "mp4", "music_video_rip.write_cover": false,
+                    "music_video_rip.workers": 3}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
@@ -22913,17 +26416,33 @@ mod operation_tests {
         app.draw(&mut canvas);
         let snapshot = |c: &mut Canvas, name: &str| {
             if let Some(root) = std::env::var_os("DISC_MUSIC_PANEL_SNAPSHOTS") {
-                fs::write(PathBuf::from(root).join(name),
-                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+                fs::write(
+                    PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[]),
+                )
+                .unwrap();
             }
         };
         snapshot(&mut canvas, "controls.png");
-        for action in ["op:action:rip", "op:action:detect", "op:action:lyrics",
-                       "op:action:identify", "op:action:status", "op:field:input", "op:execute"] {
-            assert!(app.hits.iter().any(|hit| hit.action == action), "Missing control {action}");
+        for action in [
+            "op:action:rip",
+            "op:action:detect",
+            "op:action:lyrics",
+            "op:action:identify",
+            "op:action:status",
+            "op:field:input",
+            "op:execute",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == action),
+                "Missing control {action}"
+            );
         }
         for choice in ["auto", "embedded", "sidecar", "none"] {
-            assert!(app.hits.iter().any(|h| h.action == format!("op:choice:lyrics_source:{choice}")));
+            assert!(app
+                .hits
+                .iter()
+                .any(|h| h.action == format!("op:choice:lyrics_source:{choice}")));
         }
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
@@ -22937,13 +26456,24 @@ mod operation_tests {
         app.action("op:choice:container:mkv").unwrap();
         assert_eq!(app.operation.bool_defaults.get("write_cover"), Some(&false));
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["container"], "mkv", "{response}");
         let path = PathBuf::from(response["clips"][0]["path"].as_str().unwrap());
         let meta = crate::media_pipeline::mkv::read_mkv_metadata(&path).unwrap();
         assert!(meta.tracks.iter().any(|track| track.track_type == 1));
-        assert!(meta.tags.iter().any(|(k, v)| k == "LYRICS" && v.contains("[00:00.123]Opening cue")));
-        assert!(app.operation.result.contains("Lyrics file"), "{}", app.operation.result);
+        assert!(meta
+            .tags
+            .iter()
+            .any(|(k, v)| k == "LYRICS" && v.contains("[00:00.123]Opening cue")));
+        assert!(
+            app.operation.result.contains("Lyrics file"),
+            "{}",
+            app.operation.result
+        );
         snapshot(&mut canvas, "clips.png");
 
         app.action("op:action:lyrics").unwrap();
@@ -22951,7 +26481,11 @@ mod operation_tests {
         app.action("op:action:status").unwrap();
         assert!(app.operation.visible_fields().is_empty());
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["defaults"]["min_clip_ms"], 100);
         assert_eq!(response["defaults"]["grid_size"], 16);
         let lines = format_music_video_rip_lines(&serde_json::json!({
@@ -22967,34 +26501,58 @@ mod operation_tests {
         let source = data.path.join("panorama.mp4");
         let output = data.path.join("mesh.mp4");
         let clip = crate::footage::Clip {
-            width: 96, height: 64, fps: (25, 1), audio: Vec::new(),
-            frames: (0..4).map(|t| (0..96*64*3).map(|i| ((i/3 + t*9)%256) as u8).collect()).collect(),
+            width: 96,
+            height: 64,
+            fps: (25, 1),
+            audio: Vec::new(),
+            frames: (0..4)
+                .map(|t| {
+                    (0..96 * 64 * 3)
+                        .map(|i| ((i / 3 + t * 9) % 256) as u8)
+                        .collect()
+                })
+                .collect(),
         };
         crate::footage::write(&source, &clip, 500).unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         let snapshot = |canvas: &mut Canvas, name: &str| {
             if let Some(dir) = std::env::var_os("DISC_SPHERICAL_SNAPSHOTS") {
-                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+                fs::write(
+                    PathBuf::from(dir).join(name),
+                    crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+                )
+                .unwrap();
             }
         };
         app.action("operations_page").unwrap();
         app.action("op:kind:spherical_video").unwrap();
         app.draw(&mut canvas);
-        for action in ["op:action:convert", "op:action:reframe", "op:choice:source_projection:equirectangular",
-            "op:choice:projection:mesh", "op:choice:projection:cubemap", "op:field:source", "op:field:output"] {
+        for action in [
+            "op:action:convert",
+            "op:action:reframe",
+            "op:choice:source_projection:equirectangular",
+            "op:choice:projection:mesh",
+            "op:choice:projection:cubemap",
+            "op:field:source",
+            "op:field:output",
+        ] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         assert!(app.operation.effective_bool("write_metadata"));
         app.action("op:action:convert").unwrap();
-        app.action("op:choice:source_projection:equirectangular").unwrap();
+        app.action("op:choice:source_projection:equirectangular")
+            .unwrap();
         app.action("op:choice:projection:mesh").unwrap();
-        for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap())] {
+        for (key, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+        ] {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(value);
         }
         app.draw(&mut canvas);
-        snapshot(&mut canvas,"projections.png");
+        snapshot(&mut canvas, "projections.png");
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:field:view_fov"));
@@ -23002,25 +26560,36 @@ mod operation_tests {
         app.input("200");
         execute(&mut app, &mut canvas);
         app.draw(&mut canvas);
-        snapshot(&mut canvas,"refusal.png");
-        assert!(app.operation.result.contains("view_fov"), "{}",app.operation.result);
+        snapshot(&mut canvas, "refusal.png");
+        assert!(
+            app.operation.result.contains("view_fov"),
+            "{}",
+            app.operation.result
+        );
         assert!(!app.operation.running && !output.exists());
         app.operation.field_mut("view_fov").unwrap().clear();
         app.action("op:field:view_fov").unwrap();
         app.input("90");
         execute(&mut app, &mut canvas);
         app.draw(&mut canvas);
-        snapshot(&mut canvas,"conversion.png");
-        assert!(!app.operation.running && output.exists(), "{}",app.operation.result);
+        snapshot(&mut canvas, "conversion.png");
+        assert!(
+            !app.operation.running && output.exists(),
+            "{}",
+            app.operation.result
+        );
         assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
         app.action("op:jobs:1").unwrap();
         app.draw(&mut canvas);
-        snapshot(&mut canvas,"details.png");
+        snapshot(&mut canvas, "details.png");
         assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
         app.action("op:jobs:0").unwrap();
         let movie = crate::footage::read(&output).unwrap();
-        assert_eq!((movie.width,movie.height,movie.frames.len()),(96,64,4));
-        let inspected = crate::spherical_video::operation(&serde_json::json!({"source":output,"action":"inspect"})).unwrap();
+        assert_eq!((movie.width, movie.height, movie.frames.len()), (96, 64, 4));
+        let inspected = crate::spherical_video::operation(
+            &serde_json::json!({"source":output,"action":"inspect"}),
+        )
+        .unwrap();
         assert_eq!(inspected["metadata"]["projection"], "mesh");
     }
 
@@ -23074,9 +26643,8 @@ mod operation_tests {
         let total_audio_frames = ((10usize * 48_000) / 25).div_ceil(1024) * 1024;
         let mut pcm = Vec::with_capacity(total_audio_frames * 2);
         for n in 0..total_audio_frames {
-            let s =
-                ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 8192.0)
-                    as i16;
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 8192.0)
+                as i16;
             pcm.push(s);
             pcm.push(s);
         }
@@ -23114,7 +26682,10 @@ mod operation_tests {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         // The segment format is a segmented control with one button per option.
-        for action in ["op:choice:segment_format:fmp4", "op:choice:segment_format:ts"] {
+        for action in [
+            "op:choice:segment_format:fmp4",
+            "op:choice:segment_format:ts",
+        ] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         // The second field page carries the remaining typed controls.
@@ -23170,9 +26741,12 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        let receipt: OperationValue = serde_json::from_str(&app.operation.result)
-            .unwrap_or_else(|error| {
-                panic!("the export receipt is JSON: {error}\n{}", app.operation.result)
+        let receipt: OperationValue =
+            serde_json::from_str(&app.operation.result).unwrap_or_else(|error| {
+                panic!(
+                    "the export receipt is JSON: {error}\n{}",
+                    app.operation.result
+                )
             });
         assert_eq!(receipt["status"], "exported");
         assert_eq!(receipt["segments"], 1);
@@ -23183,9 +26757,8 @@ mod operation_tests {
         assert!(output.join("video/h264_96p/seg_00001.mp4").is_file());
         assert!(output.join("audio/eng/seg_00001.mp4").is_file());
         // The panel renders the receipt as a readable summary.
-        let (lines, label) =
-            operation_result_lines("adaptive_stream_export", Some(&receipt), "")
-                .expect("the export renders");
+        let (lines, label) = operation_result_lines("adaptive_stream_export", Some(&receipt), "")
+            .expect("the export renders");
         assert_eq!(label, "Stream");
         assert!(
             lines.iter().any(|line| line.contains("Package exported")),
@@ -23202,9 +26775,12 @@ mod operation_tests {
         // Inspect and validate run through the same panel.
         app.action("op:action:inspect").unwrap();
         execute(&mut app, &mut canvas);
-        let inspected: OperationValue = serde_json::from_str(&app.operation.result)
-            .unwrap_or_else(|error| {
-                panic!("the inspect receipt is JSON: {error}\n{}", app.operation.result)
+        let inspected: OperationValue =
+            serde_json::from_str(&app.operation.result).unwrap_or_else(|error| {
+                panic!(
+                    "the inspect receipt is JSON: {error}\n{}",
+                    app.operation.result
+                )
             });
         assert_eq!(inspected["status"], "inspected");
         assert_eq!(inspected["video"]["width"], 128);
@@ -23218,9 +26794,12 @@ mod operation_tests {
         );
         app.action("op:action:validate").unwrap();
         execute(&mut app, &mut canvas);
-        let checked: OperationValue = serde_json::from_str(&app.operation.result)
-            .unwrap_or_else(|error| {
-                panic!("the validate receipt is JSON: {error}\n{}", app.operation.result)
+        let checked: OperationValue =
+            serde_json::from_str(&app.operation.result).unwrap_or_else(|error| {
+                panic!(
+                    "the validate receipt is JSON: {error}\n{}",
+                    app.operation.result
+                )
             });
         assert_eq!(checked["status"], "valid", "the receipt: {checked}");
         assert_eq!(checked["problems"], serde_json::json!([]));
@@ -23228,7 +26807,9 @@ mod operation_tests {
             operation_result_lines("adaptive_stream_export", Some(&checked), "")
                 .expect("the validate renders");
         assert!(
-            validate_lines.iter().any(|line| line.contains("Package valid")),
+            validate_lines
+                .iter()
+                .any(|line| line.contains("Package valid")),
             "{validate_lines:?}"
         );
     }
@@ -23239,7 +26820,11 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("photo-movie");
         let photo = data.path.join("winter.ppm");
         fs::write(&photo, b"P6\n1 1\n255\n\x40\x90\xc0").unwrap();
-        fs::write(data.path.join("studio.json"), r#"{"overrides":{"slideshow.width":64,"slideshow.height":32,"slideshow.fps":10}}"#).unwrap();
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"slideshow.width":64,"slideshow.height":32,"slideshow.fps":10}}"#,
+        )
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
         app.action("operations_page").unwrap();
@@ -23247,7 +26832,11 @@ mod operation_tests {
         app.draw(&mut canvas);
         let snapshot = |canvas: &mut Canvas, name: &str| {
             if let Some(dir) = std::env::var_os("DISC_SLIDESHOW_TEST_SNAPSHOTS") {
-                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+                fs::write(
+                    PathBuf::from(dir).join(name),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+                )
+                .unwrap();
             }
         };
         snapshot(&mut canvas, "auto.png");
@@ -23275,7 +26864,11 @@ mod operation_tests {
             thread::sleep(Duration::from_millis(5));
             app.draw(&mut canvas);
         }
-        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
         assert!(!movie.exists());
         app.action("op:choice:controls:professional").unwrap();
         app.action("op:fields:1").unwrap();
@@ -23288,11 +26881,20 @@ mod operation_tests {
         assert!(app.hits.iter().any(|h| h.action == "op:choice:codec:h264"));
         app.action("op:choice:codec:h264").unwrap();
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["frames"], 3);
         assert_eq!(response["width"], 64);
         assert_eq!(app.operation.preview.as_ref(), Some(&movie));
-        assert_eq!(crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0].sizes.len(), 3);
+        assert_eq!(
+            crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0]
+                .sizes
+                .len(),
+            3
+        );
         snapshot(&mut canvas, "result.png");
     }
 
@@ -23347,7 +26949,10 @@ mod operation_tests {
         assert!(app.hits.iter().any(|h| h.action == "op:fields:1"));
         assert!(!app.hits.iter().any(|h| h.action == "op:pick:output"));
         assert!(!app.hits.iter().any(|h| h.action == "op:field:fft_size"));
-        assert!(!app.hits.iter().any(|h| h.action == "op:choice:colors:ember"));
+        assert!(!app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:colors:ember"));
         // The title switch starts from the engine default so the panel shows
         // what a run will do, and the toggle overrides it in both directions.
         assert!(app.operation.effective_bool("show_title"));
@@ -23377,19 +26982,34 @@ mod operation_tests {
         snapshot(&mut canvas, "analysis.png");
         assert!(app.hits.iter().any(|h| h.action == "op:field:fft_size"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:smoothing"));
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:frequency_scale:linear"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:frequency_scale:linear"));
         // The four colour schemes are more than three, so the panel shows a
         // single cycle button that steps through them.
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:colors:default"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:colors:default"));
         let codec_choices: Vec<&str> = app
             .hits
             .iter()
             .filter_map(|h| h.action.strip_prefix("op:choice:codec:"))
             .collect();
         assert_eq!(codec_choices, vec!["auto", "h264", "rdd36"]);
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:container:mp4"));
-        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:rdd36_profile:")));
-        assert!(app.hits.iter().any(|h| h.action.starts_with("op:choice:h264_rate_control:")));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:container:mp4"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action.starts_with("op:choice:rdd36_profile:")));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action.starts_with("op:choice:h264_rate_control:")));
         assert!(app.hits.iter().any(|h| h.action == "op:field:h264_crf"));
         assert!(app.hits.iter().any(|h| h.action == "op:fields:2"));
         app.action("op:field:fft_size").unwrap();
@@ -23409,9 +27029,18 @@ mod operation_tests {
 
         app.action("op:fields:2").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:field:h264_bitrate_kbps"));
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:audio_track_mode:select"));
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:audio_track_mode:mix"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:h264_bitrate_kbps"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:audio_track_mode:select"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:audio_track_mode:mix"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:audio_track"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:workers"));
         app.action("op:field:h264_bitrate_kbps").unwrap();
@@ -23450,7 +27079,11 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         app.draw(&mut canvas);
         snapshot(&mut canvas, "result.png");
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["frames"], serde_json::json!(10), "{response}");
         assert_eq!(response["width"], serde_json::json!(128));
         assert_eq!(response["height"], serde_json::json!(72));
@@ -23495,7 +27128,9 @@ mod operation_tests {
         );
         assert!(app.operation.last_response.is_none());
         assert_eq!(
-            crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0].sizes.len(),
+            crate::media_pipeline::mp4::read_tracks(&movie).unwrap()[0]
+                .sizes
+                .len(),
             10
         );
     }
@@ -23514,17 +27149,25 @@ mod operation_tests {
         }
         app.action("op:action:menu_picture").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:state:activated"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|hit| hit.action == "op:choice:state:activated"));
         assert!(!app.hits.iter().any(|hit| hit.action == "op:field:subtitle"));
         let output = data.path.join("menu.png");
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
         app.action("op:choice:state:activated").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["state"], "activated");
         assert!(payload.get("title").is_none());
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.starts_with("Error"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.starts_with("Error"),
+            "{}",
+            app.operation.result
+        );
         assert!(!output.exists());
         // Also drive the actual authoring fixture when supplied by the media-file run.
         if let Some(root) = std::env::var_os("DISC_MENU_FIXTURE") {
@@ -23542,7 +27185,8 @@ mod operation_tests {
             app.action("op:menu-close").unwrap();
         }
         app.action("op:action:play").unwrap();
-        let playback: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let playback: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(playback["title"], 1);
         assert!(playback.get("state").is_none());
     }
@@ -23559,7 +27203,11 @@ mod operation_tests {
         app.draw(&mut canvas);
         for action in widget_list("dvd_nav", "actions") {
             let target = format!("op:action:{action}");
-            let hit = app.hits.iter().find(|hit| hit.action == target).expect("DVD action target");
+            let hit = app
+                .hits
+                .iter()
+                .find(|hit| hit.action == target)
+                .expect("DVD action target");
             assert!(hit.w >= 200 && hit.h >= 38, "{target}: {}x{}", hit.w, hit.h);
             assert!(hit.x >= 0 && hit.x + hit.w <= 1200, "{target}");
         }
@@ -23595,8 +27243,8 @@ mod operation_tests {
         }
     }
     use super::*;
-    use serde_json::json;
     use crate::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    use serde_json::json;
     fn execute(app: &mut App, canvas: &mut Canvas) {
         app.action("op:execute").unwrap();
         wait_for_operation(app, canvas);
@@ -23615,15 +27263,19 @@ mod operation_tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("autopilot-panel");
         let clip = data.path.join("Studio reel.m2v");
-        std::fs::write(&clip, generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 64,
-            height: 32,
-            aspect: VideoAspect::Ratio4x3,
-            frame_count: 3,
-            telecined: false,
-            letterboxed: false,
-            luma_level: 100,
-        })).unwrap();
+        std::fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 3,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
         app.action("settings_page").unwrap();
@@ -23635,9 +27287,14 @@ mod operation_tests {
         assert!(app.hits.iter().any(|hit| hit.action == off));
         app.action(off).unwrap();
         app.action("cfg:search_clear").unwrap();
-        assert!(app.apply_studio_json_setting("autopilot", r#"{"peer_access":0}"#).is_err());
+        assert!(app
+            .apply_studio_json_setting("autopilot", r#"{"peer_access":0}"#)
+            .is_err());
         app.action("operations_page").unwrap();
-        let index = operation_names().iter().position(|s| *s == "autopilot").unwrap();
+        let index = operation_names()
+            .iter()
+            .position(|s| *s == "autopilot")
+            .unwrap();
         app.action(&format!("op:page:{}", index / 4)).unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:kind:autopilot"));
@@ -23668,30 +27325,45 @@ mod operation_tests {
         }
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
-        assert!(app.operation.result.contains("no source file"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("no source file"),
+            "{}",
+            app.operation.result
+        );
         assert!(!app.operation.effective_bool("peer_access"));
         app.action("op:toggle:peer_access").unwrap();
         app.action("op:field:source").unwrap();
         app.input(clip.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["peer_access"], true);
         let doc = PathBuf::from(response["decision_document"].as_str().unwrap());
         assert!(doc.is_file());
         let lines = format_autopilot_lines(response);
         assert!(lines[0].contains("32 lines"), "{lines:?}");
-        assert!(lines.iter().all(|s| s.chars().count() <= 108 && !s.contains('{')));
+        assert!(lines
+            .iter()
+            .all(|s| s.chars().count() <= 108 && !s.contains('{')));
         app.action("op:action:status").unwrap();
         assert!(app.operation.visible_fields().is_empty());
         execute(&mut app, &mut canvas);
         let status = app.operation.last_response.as_ref().unwrap();
         assert_eq!(status["filed"], 1);
         assert_eq!(status["peer_access"], false);
-        assert!(format_autopilot_lines(status).iter().any(|s| s.contains("Studio reel")));
+        assert!(format_autopilot_lines(status)
+            .iter()
+            .any(|s| s.contains("Studio reel")));
         app.action("op:action:undo").unwrap();
         assert!(app.operation.visible_fields().is_empty());
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["undone"], "Studio reel");
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["undone"],
+            "Studio reel"
+        );
         assert!(!doc.exists());
         assert!(clip.is_file());
     }
@@ -23701,10 +27373,19 @@ mod operation_tests {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("autopilot-export");
         let clip = data.path.join("Review.m2v");
-        std::fs::write(&clip, generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 4,
-            telecined: false, letterboxed: false, luma_level: 104,
-        })).unwrap();
+        std::fs::write(
+            &clip,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 4,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 104,
+            }),
+        )
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
@@ -23716,11 +27397,20 @@ mod operation_tests {
         app.action("op:choice:encoder:software").unwrap();
         app.action("op:toggle:peer_access").unwrap();
         execute(&mut app, &mut canvas);
-        let staged = app.operation.last_response.clone().expect(&app.operation.result);
+        let staged = app
+            .operation
+            .last_response
+            .clone()
+            .expect(&app.operation.result);
         assert_eq!(staged["status"], "pending_acceptance");
-        assert!(format_autopilot_lines(&staged).iter().any(|line| line.contains("MP4") && line.contains("h264")));
+        assert!(format_autopilot_lines(&staged)
+            .iter()
+            .any(|line| line.contains("MP4") && line.contains("h264")));
         app.action("op:action:accept").unwrap();
-        assert_eq!(app.operation.field("proposal_id"), staged["proposal_id"].as_str().unwrap());
+        assert_eq!(
+            app.operation.field("proposal_id"),
+            staged["proposal_id"].as_str().unwrap()
+        );
         let fields = app.operation.visible_fields();
         let mut reached = std::collections::BTreeSet::new();
         for page in 0..fields.len().div_ceil(9) {
@@ -23728,13 +27418,19 @@ mod operation_tests {
             app.draw(&mut canvas);
             reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
         }
-        for action in ["op:field:crf", "op:field:frame_rate", "op:field:target_bitrate_kbps",
-            "op:toggle:constant_frame_rate", "op:toggle:execute"] {
+        for action in [
+            "op:field:crf",
+            "op:field:frame_rate",
+            "op:field:target_bitrate_kbps",
+            "op:toggle:constant_frame_rate",
+            "op:toggle:execute",
+        ] {
             assert!(reached.contains(action), "{action}");
         }
         for expected in [Some(true), Some(false), None] {
             app.action("op:toggle:constant_frame_rate").unwrap();
-            let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            let request: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
             assert_eq!(request["constant_frame_rate"].as_bool(), expected);
         }
         app.action("op:choice:rate_control:crf").unwrap();
@@ -23755,12 +27451,18 @@ mod operation_tests {
             canvas.save_snapshot(path.to_str().unwrap(), "Review");
         }
         execute(&mut app, &mut canvas);
-        let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let saved = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(saved["execution"]["verified"], true);
         assert_eq!(saved["execution"]["export"]["rate_control"], "crf");
         assert_eq!(saved["execution"]["export"]["frame_rate"], "24000/1001");
         assert_eq!(saved["plan"]["crf"], 19.7);
-        assert!(crate::media_pipeline::mp4::read_tracks(&output).unwrap().iter()
+        assert!(crate::media_pipeline::mp4::read_tracks(&output)
+            .unwrap()
+            .iter()
             .any(|t| t.is_video() && t.sizes.len() >= 2));
         app.action("op:action:plan").unwrap();
         assert!(!app.operation.effective_bool("execute"));
@@ -23793,7 +27495,10 @@ mod operation_tests {
             "audio_track_splitter",
         ] {
             assert!(controls.contains_key(kind), "operations widget lost {kind}");
-            assert!(operation_names().contains(&kind), "operation list lost {kind}");
+            assert!(
+                operation_names().contains(&kind),
+                "operation list lost {kind}"
+            );
         }
         let mut body = widget.clone();
         let declared = body
@@ -23812,7 +27517,10 @@ mod operation_tests {
             let (lines, heading) = operation_result_lines(kind, None, "Error: refused here")
                 .unwrap_or_else(|| panic!("{kind} error rendering"));
             assert_eq!(heading, "Details");
-            assert!(lines.iter().any(|l| l.contains("Error: refused here")), "{kind}: {lines:?}");
+            assert!(
+                lines.iter().any(|l| l.contains("Error: refused here")),
+                "{kind}: {lines:?}"
+            );
         }
 
         // Both default to their status action, and the DLNA status runs
@@ -23899,9 +27607,8 @@ mod operation_tests {
         let ssdp_error = resp["ssdp_error"].as_str().expect("ssdp_error").to_owned();
         assert!(ssdp_error.contains(&ssdp_port.to_string()), "{ssdp_error}");
 
-        let (lines, heading) =
-            operation_result_lines("dlna", Some(resp), &app.operation.result)
-                .expect("dlna GUI details format");
+        let (lines, heading) = operation_result_lines("dlna", Some(resp), &app.operation.result)
+            .expect("dlna GUI details format");
         assert_eq!(heading, "Details");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
@@ -24051,12 +27758,13 @@ mod operation_tests {
         assert_eq!(resp["request_buffer_bytes"], 16_384, "{resp}");
         assert_eq!(resp["request_chunk_bytes"], 2_048, "{resp}");
 
-        let (lines, heading) =
-            operation_result_lines("dlna", Some(resp), &app.operation.result)
-                .expect("dlna GUI details");
+        let (lines, heading) = operation_result_lines("dlna", Some(resp), &app.operation.result)
+            .expect("dlna GUI details");
         assert_eq!(heading, "Details");
         assert!(
-            lines.iter().any(|l| l.contains("Buffers:") && l.contains("3145728")),
+            lines
+                .iter()
+                .any(|l| l.contains("Buffers:") && l.contains("3145728")),
             "GUI readout should display configured resource parameters: {lines:?}"
         );
 
@@ -24079,40 +27787,58 @@ mod operation_tests {
         assert_eq!(app.operation.action, "status");
         assert!(app.hits.iter().any(|h| h.action == "op:field:label"));
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["status"], "idle");
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["status"],
+            "idle"
+        );
         app.action("op:action:start").unwrap();
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "recording");
         for key in [
-            "op:field:pid", "op:field:window", "op:field:executable", "op:toggle:overwrite",
-            "op:choice:match_priority:class", "op:choice:match_priority:executable",
-            "op:choice:match_priority:title", "op:choice:mode:single_pid",
-            "op:choice:mode:include_tree", "op:choice:mode:exclude_from_system_mix",
+            "op:field:pid",
+            "op:field:window",
+            "op:field:executable",
+            "op:toggle:overwrite",
+            "op:choice:match_priority:class",
+            "op:choice:match_priority:executable",
+            "op:choice:match_priority:title",
+            "op:choice:mode:single_pid",
+            "op:choice:mode:include_tree",
+            "op:choice:mode:exclude_from_system_mix",
         ] {
             assert!(app.hits.iter().any(|h| h.action == key), "{key}");
         }
         assert_eq!(app.operation.field("audio_source"), "per_application");
         assert_eq!(app.operation.field("match_priority"), "executable");
         assert_eq!(
-            crate::engine_cli::runtime_settings().unwrap().get_text("capture.audio_source").unwrap(),
+            crate::engine_cli::runtime_settings()
+                .unwrap()
+                .get_text("capture.audio_source")
+                .unwrap(),
             "system_loopback"
         );
         app.action("op:execute").unwrap();
         assert!(app.operation.result.contains("one audio target"));
         assert!(!app.operation.running);
         for (key, text) in [
-            ("window", "Meeting:Window:chat"), ("label", "Meeting"), ("output", "speech.wav"),
+            ("window", "Meeting:Window:chat"),
+            ("label", "Meeting"),
+            ("output", "speech.wav"),
         ] {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(text);
         }
         app.action("op:choice:match_priority:title").unwrap();
-        app.action("op:choice:mode:exclude_from_system_mix").unwrap();
+        app.action("op:choice:mode:exclude_from_system_mix")
+            .unwrap();
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "quality");
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:bit_depth:24"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:bit_depth:24"));
         assert!(!app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"));
         app.action("op:choice:bit_depth:24").unwrap();
         app.action("op:field:duration_ms").unwrap();
@@ -24134,10 +27860,14 @@ mod operation_tests {
         app.action("op:choice:format:aac").unwrap();
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
-        let defaults: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let defaults: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(defaults["bitrate_kbps"], 192);
         assert!(app.hits.iter().any(|h| h.action == "op:field:bitrate_kbps"));
-        assert!(!app.hits.iter().any(|h| h.action == "op:choice:bit_depth:24"));
+        assert!(!app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:bit_depth:24"));
         app.action("op:field:bitrate_kbps").unwrap();
         app.input("15");
         assert!(app.operation.payload().is_err());
@@ -24154,7 +27884,8 @@ mod operation_tests {
         app.action("op:field:sample_rate").unwrap();
         app.input("96000");
         let multi = app.operation.payload().unwrap();
-        let multi_input = crate::engine_cli::operation_input("per_app_audio", &multi, true).unwrap();
+        let multi_input =
+            crate::engine_cli::operation_input("per_app_audio", &multi, true).unwrap();
         assert_eq!(multi_input["sample_rate"], 96000);
         assert_eq!(multi_input["channel_layout"], "surround_5_1");
         app.action("op:choice:channel_layout:source").unwrap();
@@ -24163,36 +27894,52 @@ mod operation_tests {
         app.action("op:field:channel_map").unwrap();
         app.input("FL, FR, FC, LFE, RL, RR");
         let custom = app.operation.payload().unwrap();
-        let custom_input = crate::engine_cli::operation_input("per_app_audio", &custom, true).unwrap();
+        let custom_input =
+            crate::engine_cli::operation_input("per_app_audio", &custom, true).unwrap();
         assert_eq!(custom_input["channels"], 6);
-        assert_eq!(custom_input["channel_map"], serde_json::json!(["FL","FR","FC","LFE","RL","RR"]));
+        assert_eq!(
+            custom_input["channel_map"],
+            serde_json::json!(["FL", "FR", "FC", "LFE", "RL", "RR"])
+        );
         assert!(custom_input.get("channel_layout").is_none());
         // WAV accepts sample rates above 655,350 Hz (no artificial FLAC ceiling on WAV),
         // while FLAC and AAC retain their real format limits.
         app.action("op:field:sample_rate").unwrap();
         app.input("\u{8}\u{8}\u{8}\u{8}\u{8}768000");
         let wav_high = app.operation.payload().unwrap();
-        let wav_high_input = crate::engine_cli::operation_input("per_app_audio", &wav_high, true).unwrap();
+        let wav_high_input =
+            crate::engine_cli::operation_input("per_app_audio", &wav_high, true).unwrap();
         assert_eq!(wav_high_input["sample_rate"], 768_000);
         app.action("op:choice:format:flac").unwrap();
         app.action("op:field:output").unwrap();
         app.input("\u{8}\u{8}\u{8}flac");
-        assert!(app.operation.payload().is_err(), "FLAC rejects sample rates above 655350 Hz");
+        assert!(
+            app.operation.payload().is_err(),
+            "FLAC rejects sample rates above 655350 Hz"
+        );
         app.action("op:choice:format:aac").unwrap();
         app.action("op:field:output").unwrap();
         app.input("\u{8}\u{8}\u{8}\u{8}aac");
-        assert!(app.operation.payload().is_err(), "AAC rejects sample rates outside ADTS table");
+        assert!(
+            app.operation.payload().is_err(),
+            "AAC rejects sample rates outside ADTS table"
+        );
         app.action("op:choice:format:wav").unwrap();
         app.action("op:field:output").unwrap();
         app.input("\u{8}\u{8}\u{8}wav");
         assert!(app.operation.payload().is_ok());
         for action in ["status", "stop"] {
             app.action(&format!("op:action:{action}")).unwrap();
-            let value: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-            assert_eq!(value, serde_json::json!({"action": action, "label": "Meeting"}));
+            let value: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(
+                value,
+                serde_json::json!({"action": action, "label": "Meeting"})
+            );
         }
         app.action("op:action:list_sessions").unwrap();
-        let value: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let value: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(value, serde_json::json!({"action":"list_sessions"}));
     }
 
@@ -24205,7 +27952,8 @@ mod operation_tests {
             "capture.per_app_audio_bit_depth=32",
             "capture.mute_speakers_while_recording=false",
         ] {
-            crate::engine_cli::settings_command(&["--settings-set".into(), setting.into()]).unwrap();
+            crate::engine_cli::settings_command(&["--settings-set".into(), setting.into()])
+                .unwrap();
         }
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -24236,25 +27984,36 @@ mod operation_tests {
         audio_panel_snapshot(&mut canvas, "sessions");
         assert!(!app.hits.iter().any(|h| h.action == "op:audio-session:0"));
         assert!(app.hits.iter().any(|h| h.action == "op:audio-session:1"));
-        assert!(app.hits.iter().any(|h| h.action == "op:audio-session:1:executable"));
-        assert!(app.hits.iter().any(|h| h.action == "op:audio-session:1:window:0"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:audio-session:1:executable"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:audio-session:1:window:0"));
         let sessions = app.operation.last_response.clone();
         app.action("op:audio-session:1:window:0").unwrap();
         assert_eq!(app.operation.field("window"), "Music: Track:Player:player");
-        assert!(app.operation.field("pid").is_empty() && app.operation.field("executable").is_empty());
+        assert!(
+            app.operation.field("pid").is_empty() && app.operation.field("executable").is_empty()
+        );
         app.action("op:action:list_sessions").unwrap();
         app.operation.last_response = sessions;
         app.action("op:audio-session:1").unwrap();
         assert_eq!(app.operation.action, "start");
         assert!(!app.operation.running);
-        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let request: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(request["pid"], 72);
         assert!(request.get("executable").is_none() && request.get("window").is_none());
         let tracks = serde_json::json!({"status":"recording","tracks":[
             {"status":"recording","label":"Music","pid":72,"format":"wav","bit_depth":32},
             {"status":"recording","label":"Speech","pid":314,"format":"aac","bitrate_kbps":256}
         ]});
-        let lines = operation_result_lines("per_app_audio", Some(&tracks), "").unwrap().0;
+        let lines = operation_result_lines("per_app_audio", Some(&tracks), "")
+            .unwrap()
+            .0;
         assert!(lines[0].contains("Music") && lines[0].contains("32-bit"));
         assert!(lines[1].contains("Speech") && lines[1].contains("256 kbps"));
         let stopped = serde_json::json!({"status":"stopped","tracks":[
@@ -24264,58 +28023,107 @@ mod operation_tests {
              "duration_seconds":2.0,"bytes":63800,"muted_speakers":true}
         ]});
         let lines = format_per_app_audio_lines(&stopped);
-        assert_eq!(lines.iter().filter(|s| s.starts_with("Recording stopped")).count(), 2);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|s| s.starts_with("Recording stopped"))
+                .count(),
+            2
+        );
         assert!(lines.iter().any(|s| s.contains("Another recording")));
     }
     #[test]
     fn dvd_remote_panel_navigates_the_disc_and_recovers_after_a_refused_jump() {
         let _lock = crate::overrides::test_env_lock();
+        struct UnloadDvdPlayers;
+        impl Drop for UnloadDvdPlayers {
+            fn drop(&mut self) {
+                let _ = crate::dvd_remote::unload_all_players();
+            }
+        }
+        let _unload = UnloadDvdPlayers;
         let data = crate::overrides::TestDataDir::new("disc-remote");
         let disc = crate::remote_disc::disc_fixture(&data.path);
         crate::engine_cli::settings_command(&[
-            "--settings-set".into(), "dvd_remote.default_audio_language=fr".into(),
-        ]).unwrap();
+            "--settings-set".into(),
+            "dvd_remote.default_audio_language=fr".into(),
+        ])
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
         let disc_settings = app.settings_category_keys(4);
-        for setting in ["dvd_remote", "dvd_remote.default_audio_language",
-            "dvd_remote.default_subtitle_language", "dvd_remote.repeat_delay_ms",
-            "dvd_remote.auto_skip_warnings", "dvd_remote.resume_last_position"] {
-            assert!(disc_settings.iter().any(|row| row.key == setting), "{setting}");
+        for setting in [
+            "dvd_remote",
+            "dvd_remote.default_audio_language",
+            "dvd_remote.default_subtitle_language",
+            "dvd_remote.repeat_delay_ms",
+            "dvd_remote.auto_skip_warnings",
+            "dvd_remote.resume_last_position",
+        ] {
+            assert!(
+                disc_settings.iter().any(|row| row.key == setting),
+                "{setting}"
+            );
         }
         app.action("operations_page").unwrap();
         app.action("op:kind:dvd_remote").unwrap();
         app.draw(&mut canvas);
-        for key in ["inspect", "status", "press", "jump", "keymap", "frame", "window"] {
-            assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{key}")));
+        for key in [
+            "inspect", "status", "press", "jump", "keymap", "frame", "window",
+        ] {
+            assert!(app
+                .hits
+                .iter()
+                .any(|hit| hit.action == format!("op:action:{key}")));
         }
         assert!(app.hits.iter().any(|hit| hit.action == "op:pick:source"));
         assert!(app.hits.iter().any(|hit| hit.action == "op:remote-window"));
         app.action("op:field:source").unwrap();
         app.input(disc.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("Title 1 of 2"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("Title 1 of 2"),
+            "{}",
+            app.operation.result
+        );
         // Live decoded picture preview directly in the Operations panel.
         app.action("op:menu-view").unwrap();
         assert!(app.operation.menu_open);
-        let live_pic = app.operation.menu_frame.as_ref().expect("live decoded frame");
+        let live_pic = app
+            .operation
+            .menu_frame
+            .as_ref()
+            .expect("live decoded frame");
         assert_eq!((live_pic.width, live_pic.height), (64, 48));
         app.action("op:menu-close").unwrap();
         assert!(!app.operation.menu_open);
         app.action("op:action:press").unwrap();
         app.draw(&mut canvas);
         for button in crate::dvd_remote::BUTTONS {
-            assert!(app.hits.iter().any(|hit| hit.action == format!("op:remote:{button}")));
+            assert!(app
+                .hits
+                .iter()
+                .any(|hit| hit.action == format!("op:remote:{button}")));
         }
         app.action("op:field:default_audio_language").unwrap();
         app.input("en");
-        assert!(!app.remote_key(40, false), "navigation must leave the editor alone");
+        assert!(
+            !app.remote_key(40, false),
+            "navigation must leave the editor alone"
+        );
         app.action("op:remote:enter").unwrap();
         wait_for_operation(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["current_audio"], 1);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["current_audio"],
+            1
+        );
         assert!(app.remote_key(34, false));
         wait_for_operation(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("00:01:00.060"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("00:01:00.060"),
+            "{}",
+            app.operation.result
+        );
         app.operation.last_remote_key = Some((34, Instant::now()));
         assert!(app.remote_key(34, true));
         assert!(!app.operation.running);
@@ -24328,7 +28136,10 @@ mod operation_tests {
         assert!(app.remote_window.is_some());
         app.remote_window.as_mut().unwrap().test_key(83);
         app.poll();
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["paused"], true);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["paused"],
+            true
+        );
         app.action("op:remote-window").unwrap();
         assert!(app.remote_window.is_none());
         app.action("op:action:jump").unwrap();
@@ -24338,17 +28149,28 @@ mod operation_tests {
         assert!(app.operation.result.contains("chapter 4 is not on title 1"));
         app.action("op:action:status").unwrap();
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["current_chapter"], 2);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["current_chapter"],
+            2
+        );
         app.action("op:action:keymap").unwrap();
         app.action("op:choice:keymap:apply").unwrap();
         app.action("op:field:alias").unwrap();
         app.input("confirm");
         app.operation.fields.insert("button".into(), "enter".into());
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("confirm"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("confirm"),
+            "{}",
+            app.operation.result
+        );
         app.action("op:choice:keymap:load").unwrap();
-        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(request, serde_json::json!({"action":"keymap","keymap":"load"}));
+        let request: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"action":"keymap","keymap":"load"})
+        );
     }
     #[test]
     fn media_step_editor_pages_saves_and_reopens() {
@@ -24358,7 +28180,9 @@ mod operation_tests {
         let mut canvas = Canvas::new(1200, 750);
         app.action("operations_page").unwrap();
         app.action("op:kind:time_remap").unwrap();
-        for _ in 0..14 { app.action("op:step").unwrap(); }
+        for _ in 0..14 {
+            app.action("op:step").unwrap();
+        }
         app.action("op:steps-open").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:steps-page:1"));
@@ -24369,11 +28193,27 @@ mod operation_tests {
         app.action("op:step-remove").unwrap();
         assert_eq!(app.operation.steps.len(), 13);
         app.action("op:step-save").unwrap();
-        let saved = crate::engine_cli::runtime_settings().unwrap().get_text("pipeline.steps").unwrap();
-        assert_eq!(serde_json::from_str::<OperationValue>(&saved).unwrap().as_array().unwrap().len(), 13);
-        let path = std::env::current_dir().unwrap().join("bloat/tmp/disc-library-media-steps.png");
+        let saved = crate::engine_cli::runtime_settings()
+            .unwrap()
+            .get_text("pipeline.steps")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<OperationValue>(&saved)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            13
+        );
+        let path = std::env::current_dir()
+            .unwrap()
+            .join("bloat/tmp/disc-library-media-steps.png");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        std::fs::write(
+            &path,
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
         let reopened = App::new(start(true));
         assert_eq!(reopened.operation.steps.len(), 13);
     }
@@ -24384,12 +28224,21 @@ mod operation_tests {
         let _data = crate::overrides::TestDataDir::new("watch-controls");
         struct StopWatch;
         impl Drop for StopWatch {
-            fn drop(&mut self) { let _ = crate::engine_cli::gui_operation("render_queue", r#"{"action":"watch_stop"}"#); }
+            fn drop(&mut self) {
+                let _ =
+                    crate::engine_cli::gui_operation("render_queue", r#"{"action":"watch_stop"}"#);
+            }
         }
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let folder = std::env::current_dir().unwrap().join("bloat/tmp").join(format!("watch-controls-{stamp}"));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::current_dir()
+            .unwrap()
+            .join("bloat/tmp")
+            .join(format!("watch-controls-{stamp}"));
         std::fs::create_dir_all(&folder).unwrap();
         let folder_text = folder.to_string_lossy().into_owned();
         app.action("operations_page").unwrap();
@@ -24397,7 +28246,8 @@ mod operation_tests {
         app.action("op:action:watch_start").unwrap();
         app.action("op:field:directory").unwrap();
         app.input(&folder_text);
-        let start: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let start: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(start["action"], "watch_start");
         assert_eq!(start["directory"], folder_text);
         let started = crate::engine_cli::gui_operation("render_queue", &start.to_string()).unwrap();
@@ -24406,9 +28256,11 @@ mod operation_tests {
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:action:watch_stop"));
         app.action("op:action:watch_status").unwrap();
-        let status: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let status: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(status, serde_json::json!({"action":"watch_status"}));
-        let current = crate::engine_cli::gui_operation("render_queue", &status.to_string()).unwrap();
+        let current =
+            crate::engine_cli::gui_operation("render_queue", &status.to_string()).unwrap();
         assert_eq!(current["enabled"], true);
         assert_eq!(
             std::fs::canonicalize(current["directory"].as_str().unwrap()).unwrap(),
@@ -24416,8 +28268,14 @@ mod operation_tests {
         );
         app.operation.last_response = Some(current);
         app.draw(&mut canvas);
-        let path = std::env::current_dir().unwrap().join("bloat/tmp/disc-library-watch-controls.png");
-        std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        let path = std::env::current_dir()
+            .unwrap()
+            .join("bloat/tmp/disc-library-watch-controls.png");
+        std::fs::write(
+            &path,
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
         app.action("op:action:watch_stop").unwrap();
         assert!(!app.operation.running);
         assert!(app.operation.last_response.is_none());
@@ -24436,30 +28294,63 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:keyframe_motion").unwrap();
         app.action("op:list:keyframes").unwrap();
-        for (name, value) in [("frame","3"),("position_x","12.5"),("position_y","9"),("scale_x","1.2"),("scale_y","1"),("opacity","0.5"),("crop_x","2"),("crop_y","3"),("crop_width","100"),("crop_height","50")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        for (name, value) in [
+            ("frame", "3"),
+            ("position_x", "12.5"),
+            ("position_y", "9"),
+            ("scale_x", "1.2"),
+            ("scale_y", "1"),
+            ("opacity", "0.5"),
+            ("crop_x", "2"),
+            ("crop_y", "3"),
+            ("crop_width", "100"),
+            ("crop_height", "50"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(payload["keyframes"][0]["position"], serde_json::json!([12.5,9.0]));
-        assert_eq!(payload["keyframes"][0]["scale"], serde_json::json!([1.2,1.0]));
-        assert_eq!(payload["keyframes"][0]["crop"], serde_json::json!([2.0,3.0,100.0,50.0]));
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload["keyframes"][0]["position"],
+            serde_json::json!([12.5, 9.0])
+        );
+        assert_eq!(
+            payload["keyframes"][0]["scale"],
+            serde_json::json!([1.2, 1.0])
+        );
+        assert_eq!(
+            payload["keyframes"][0]["crop"],
+            serde_json::json!([2.0, 3.0, 100.0, 50.0])
+        );
         assert_eq!(payload["keyframes"][0]["opacity"], 0.5);
         app.action("op:kind:timeline_edl").unwrap();
         app.action("op:list:sources").unwrap();
-        for (name, value) in [("reel","AX"),("path","/media/film.mp4")] { app.action(&format!("op:cell:{name}")).unwrap(); app.input(value); }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        for (name, value) in [("reel", "AX"), ("path", "/media/film.mp4")] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["sources"]["AX"], "/media/film.mp4");
         app.action("op:kind:media_organizer").unwrap();
-        app.action("op:field:source_folder").unwrap(); app.input("/media/folder");
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        app.action("op:field:source_folder").unwrap();
+        app.input("/media/folder");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["source_folder"], "/media/folder");
         app.action("op:kind:interchange_atoms").unwrap();
-        app.action("op:field:timecode_hours").unwrap(); app.input("1");
+        app.action("op:field:timecode_hours").unwrap();
+        app.input("1");
         app.action("op:choice:timecode_rate:24").unwrap();
-        app.action("op:field:track_name").unwrap(); app.input("Picture");
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        app.action("op:field:track_name").unwrap();
+        app.input("Picture");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["timecode"]["rate"], "24");
         assert_eq!(payload["timecode"]["hours"], 1);
         assert_eq!(payload["track_name"], "Picture");
@@ -24471,26 +28362,55 @@ mod operation_tests {
         }
         app.action("op:kind:motion_graphics").unwrap();
         app.action("op:list:layers").unwrap();
-        for (name, value) in [("title","Caption"),("start_frame","2"),("end_frame","8"),("start_x","10"),("start_y","20"),("end_x","30"),("end_y","40"),("start_opacity","0.2"),("end_opacity","1")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        for (name, value) in [
+            ("title", "Caption"),
+            ("start_frame", "2"),
+            ("end_frame", "8"),
+            ("start_x", "10"),
+            ("start_y", "20"),
+            ("end_x", "30"),
+            ("end_y", "40"),
+            ("start_opacity", "0.2"),
+            ("end_opacity", "1"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(payload["layers"][0]["keyframes"][0]["position"], serde_json::json!([10.0,20.0]));
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            payload["layers"][0]["keyframes"][0]["position"],
+            serde_json::json!([10.0, 20.0])
+        );
         assert_eq!(payload["layers"][0]["keyframes"][1]["frame"], 5);
         assert_eq!(payload["layers"][0]["keyframes"][1]["opacity"], 1.0);
         app.action("op:kind:hotkey_macros").unwrap();
         app.action("op:list:macros").unwrap();
-        for (name, value) in [("name","Sequence"),("delay_ms","25"),("operation_kind","scene"),("scene","Main")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        for (name, value) in [
+            ("name", "Sequence"),
+            ("delay_ms", "25"),
+            ("operation_kind", "scene"),
+            ("scene", "Main"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
-        app.action("op:field:stroke").unwrap(); app.input("Ctrl+M");
-        app.action("op:field:name").unwrap(); app.input("Sequence");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:field:stroke").unwrap();
+        app.input("Ctrl+M");
+        app.action("op:field:name").unwrap();
+        app.input("Sequence");
         app.action("op:choice:shortcut:macro").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["bindings"]["Ctrl+M"]["kind"], "run_macro");
-        assert_eq!(payload["macros"][0]["steps"][0]["operation"]["scene"], "Main");
+        assert_eq!(
+            payload["macros"][0]["steps"][0]["operation"]["scene"],
+            "Main"
+        );
     }
     #[test]
     fn the_nested_sequences_control_builds_its_placement_payload() {
@@ -24511,42 +28431,73 @@ mod operation_tests {
         assert!(columns("placements").contains(&("at", "float")));
         assert!(columns("sources").contains(&("reel", "text")));
 
-        app.action("op:field:root").unwrap(); app.input("Root");
-        app.action("op:field:fps").unwrap(); app.input("25");
+        app.action("op:field:root").unwrap();
+        app.input("Root");
+        app.action("op:field:fps").unwrap();
+        app.input("25");
 
         app.action("op:list:sequences").unwrap();
         for (name, value) in [("name", "Inner"), ("text_file", "/media/inner.edl")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
 
         app.action("op:list:changes").unwrap();
         for (name, value) in [("sequence", "Inner"), ("text_file", "/media/inner-new.edl")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
 
         app.action("op:list:placements").unwrap();
-        for (name, value) in [("parent", "Root"), ("sequence", "Inner"), ("track", "0"), ("at", "2.5")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+        for (name, value) in [
+            ("parent", "Root"),
+            ("sequence", "Inner"),
+            ("track", "0"),
+            ("at", "2.5"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
 
         app.action("op:list:sources").unwrap();
         for (name, value) in [("reel", "REEL01"), ("path", "/media/film.mp4")] {
-            app.action(&format!("op:cell:{name}")).unwrap(); app.input(value);
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
 
         app.draw(&mut canvas);
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["root"], serde_json::json!("Root"));
         assert_eq!(payload["fps"], serde_json::json!(25));
-        assert_eq!(payload["sequences"]["Inner"], serde_json::json!("/media/inner.edl"));
-        assert_eq!(payload["changes"]["Inner"], serde_json::json!("/media/inner-new.edl"));
-        assert_eq!(payload["sources"]["REEL01"], serde_json::json!("/media/film.mp4"));
-        assert_eq!(payload["placements"][0]["parent"], serde_json::json!("Root"));
-        assert_eq!(payload["placements"][0]["sequence"], serde_json::json!("Inner"));
+        assert_eq!(
+            payload["sequences"]["Inner"],
+            serde_json::json!("/media/inner.edl")
+        );
+        assert_eq!(
+            payload["changes"]["Inner"],
+            serde_json::json!("/media/inner-new.edl")
+        );
+        assert_eq!(
+            payload["sources"]["REEL01"],
+            serde_json::json!("/media/film.mp4")
+        );
+        assert_eq!(
+            payload["placements"][0]["parent"],
+            serde_json::json!("Root")
+        );
+        assert_eq!(
+            payload["placements"][0]["sequence"],
+            serde_json::json!("Inner")
+        );
         assert_eq!(payload["placements"][0]["track"], serde_json::json!(0));
         assert_eq!(payload["placements"][0]["at"], serde_json::json!(2.5));
     }
@@ -24605,7 +28556,12 @@ mod operation_tests {
         app.action("op:kind:nested_sequences").unwrap();
 
         // All four boolean switches start from their true built-in defaults.
-        for flag in ["carry_markers", "carry_effects", "mix_audio", "follow_source_length"] {
+        for flag in [
+            "carry_markers",
+            "carry_effects",
+            "mix_audio",
+            "follow_source_length",
+        ] {
             assert!(
                 app.operation.effective_bool(flag),
                 "{flag} must default to true in GUI"
@@ -24637,14 +28593,23 @@ mod operation_tests {
             app.action("op:row-close").unwrap();
         }
         app.action("op:list:placements").unwrap();
-        for (col, val) in [("parent", "Root"), ("sequence", "Inner"), ("track", "0"), ("at", "2.0")] {
+        for (col, val) in [
+            ("parent", "Root"),
+            ("sequence", "Inner"),
+            ("track", "0"),
+            ("at", "2.0"),
+        ] {
             app.action(&format!("op:cell:{col}")).unwrap();
             app.input(val);
         }
         app.action("op:row").unwrap();
         app.action("op:row-close").unwrap();
 
-        for (reel, path) in [("REEL01", &dark_path), ("REEL02", &tone_path), ("REEL03", &bright_path)] {
+        for (reel, path) in [
+            ("REEL01", &dark_path),
+            ("REEL02", &tone_path),
+            ("REEL03", &bright_path),
+        ] {
             app.action("op:list:sources").unwrap();
             app.action("op:cell:reel").unwrap();
             app.input(reel);
@@ -24733,7 +28698,12 @@ mod operation_tests {
             app.action("op:row-close").unwrap();
         }
         app.action("op:list:placements").unwrap();
-        for (col, val) in [("parent", "Root"), ("sequence", "Inner"), ("track", "1"), ("at", "2.0")] {
+        for (col, val) in [
+            ("parent", "Root"),
+            ("sequence", "Inner"),
+            ("track", "1"),
+            ("at", "2.0"),
+        ] {
             app.action(&format!("op:cell:{col}")).unwrap();
             app.input(val);
         }
@@ -24774,21 +28744,37 @@ mod operation_tests {
         let mut canvas = Canvas::new(1200, 750);
         app.action("operations_page").unwrap();
         app.action("op:kind:hotkey_macros").unwrap();
-        app.action("op:field:stroke").unwrap(); app.input("Ctrl+T");
-        app.action("op:field:endpoint").unwrap(); app.input("srt://127.0.0.1:9000");
+        app.action("op:field:stroke").unwrap();
+        app.input("Ctrl+T");
+        app.action("op:field:endpoint").unwrap();
+        app.input("srt://127.0.0.1:9000");
         app.action("op:choice:shortcut:stream").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:shortcut:macro"));
-        let shortcut: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(app
+            .hits
+            .iter()
+            .any(|hit| hit.action == "op:choice:shortcut:macro"));
+        let shortcut: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(shortcut["bindings"]["Ctrl+T"]["kind"], "toggle_streaming");
         assert_eq!(shortcut["endpoint"], "srt://127.0.0.1:9000");
         app.action("op:list:macros").unwrap();
-        for (field, value) in [("name", "Live"), ("operation_kind", "stream"), ("delay_ms", "25")] {
-            app.action(&format!("op:cell:{field}")).unwrap(); app.input(value);
+        for (field, value) in [
+            ("name", "Live"),
+            ("operation_kind", "stream"),
+            ("delay_ms", "25"),
+        ] {
+            app.action(&format!("op:cell:{field}")).unwrap();
+            app.input(value);
         }
-        app.action("op:row").unwrap(); app.action("op:row-close").unwrap();
-        let macro_payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(macro_payload["macros"][0]["steps"][0]["operation"]["kind"], "toggle_streaming");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let macro_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            macro_payload["macros"][0]["steps"][0]["operation"]["kind"],
+            "toggle_streaming"
+        );
         assert_eq!(macro_payload["endpoint"], "srt://127.0.0.1:9000");
     }
     #[test]
@@ -24801,18 +28787,26 @@ mod operation_tests {
         for key in ["de_click", "de_hum", "denoise", "de_esser", "leveler"] {
             assert!(app.operation.effective_bool(key), "{key}");
         }
-        let before: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let before: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert!(before.get("de_click").is_none());
         app.action("op:toggle:de_click").unwrap();
-        let after: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let after: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(after["de_click"], false);
-        crate::engine_cli::settings_command(&["--settings-set".into(), "audio_restoration={\"de_click\":false}".into()]).unwrap();
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "audio_restoration={\"de_click\":false}".into(),
+        ])
+        .unwrap();
         app.action("op:kind:audio_restoration").unwrap();
         assert!(!app.operation.effective_bool("de_click"));
-        let configured: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let configured: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert!(configured.get("de_click").is_none());
         app.action("op:toggle:de_click").unwrap();
-        let changed: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let changed: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert!(changed.get("de_click").is_none());
         assert!(!app.operation.effective_bool("de_click"));
         assert!(app.operation.result.contains("saved operation settings"));
@@ -24826,7 +28820,11 @@ mod operation_tests {
         let red = data.path.join("red.ppm");
         let blue = data.path.join("blue.ppm");
         for (path, pixel) in [(&red, [255u8, 0, 0]), (&blue, [0, 0, 255])] {
-            fs::write(path, [b"P6\n8 4\n255\n".to_vec(), pixel.repeat(32)].concat()).unwrap();
+            fs::write(
+                path,
+                [b"P6\n8 4\n255\n".to_vec(), pixel.repeat(32)].concat(),
+            )
+            .unwrap();
         }
         let category = app.settings_category_keys(3);
         for (key, value) in [
@@ -24839,12 +28837,17 @@ mod operation_tests {
             assert!(category.iter().any(|row| row.key == key), "{key}");
             app.apply_studio_json_setting(key, value).unwrap();
         }
-        assert!(app.apply_studio_json_setting("preview_viewport", r#"{"source_b":"saved.ppm"}"#).is_err());
+        assert!(app
+            .apply_studio_json_setting("preview_viewport", r#"{"source_b":"saved.ppm"}"#)
+            .is_err());
         app.action("operations_page").unwrap();
         app.action("op:kind:preview_viewport").unwrap();
         app.draw(&mut canvas);
         for action in ["inspect", "transform", "compare", "guides"] {
-            assert!(app.hits.iter().any(|h| h.action == format!("op:action:{action}")));
+            assert!(app
+                .hits
+                .iter()
+                .any(|h| h.action == format!("op:action:{action}")));
         }
         assert!(app.hits.iter().any(|h| h.action == "op:choice:fit:fill"));
         assert!(!app.hits.iter().any(|h| h.action == "op:field:source_b"));
@@ -24855,7 +28858,11 @@ mod operation_tests {
         enter(&mut app, "source", red.to_str().unwrap());
         enter(&mut app, "zoom_steps", "1");
         execute(&mut app, &mut canvas);
-        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(report["action"], "inspect");
         assert_eq!(report["framing"]["fit"], "actual");
         assert_eq!(report["framing"]["zoom"], 110.0);
@@ -24873,16 +28880,25 @@ mod operation_tests {
         app.action("op:action:compare").unwrap();
         enter(&mut app, "source_a", red.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("source_b"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("source_b"),
+            "{}",
+            app.operation.result
+        );
         assert!(app.operation.picture_frame.is_none());
         enter(&mut app, "source_b", blue.to_str().unwrap());
         app.action("op:choice:compare_mode:wipe").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         for hidden in ["width", "height", "zoom_steps", "source"] {
             assert!(payload.get(hidden).is_none(), "{payload}");
         }
         execute(&mut app, &mut canvas);
-        let frame = app.operation.picture_frame.as_ref().expect(&app.operation.result);
+        let frame = app
+            .operation
+            .picture_frame
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(&frame.pixels[..9], &[0, 0, 255, 0, 0, 255, 255, 0, 0]);
         assert_eq!(canvas.data()[300 * 1200 + 240] & 0xffffff, 0x0000ff);
         assert_eq!(canvas.data()[300 * 1200 + 780] & 0xffffff, 0xff0000);
@@ -24894,9 +28910,15 @@ mod operation_tests {
         app.action("op:action:guides").unwrap();
         execute(&mut app, &mut canvas);
         assert!(app.operation.picture_frame.is_none());
-        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(report["guides"]["crosshair"]["x"], 8);
-        assert!(viewport_lines(report).iter().any(|line| line.contains("4:3 matte")));
+        assert!(viewport_lines(report)
+            .iter()
+            .any(|line| line.contains("4:3 matte")));
     }
 
     #[test]
@@ -24908,12 +28930,13 @@ mod operation_tests {
 
         // 1. Page::Preview binds PreviewView transport, scrub, step and split controls live.
         app.page = Page::Preview;
-        app.preview_view.set_picture(crate::preview_viewport::Picture {
-            size: crate::preview_viewport::Size::new(320, 180),
-            pixel_aspect: (1, 1),
-            duration_ms: 1_000,
-            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
-        });
+        app.preview_view
+            .set_picture(crate::preview_viewport::Picture {
+                size: crate::preview_viewport::Size::new(320, 180),
+                pixel_aspect: (1, 1),
+                duration_ms: 1_000,
+                cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
+            });
         let f0 = vec![0x0010_2030u32; 320 * 180];
         let f1 = vec![0x00a0_2010u32; 320 * 180];
         app.push_preview_frame(crate::preview_viewport::CachedPreviewFrame::new(
@@ -24970,8 +28993,16 @@ mod operation_tests {
         // 2. Page::Operations routes preview_viewport compare output through PreviewView too.
         let red = data.path.join("before.ppm");
         let blue = data.path.join("after.ppm");
-        fs::write(&red, [b"P6\n16 8\n255\n".to_vec(), [255u8, 0, 0].repeat(128)].concat()).unwrap();
-        fs::write(&blue, [b"P6\n16 8\n255\n".to_vec(), [0u8, 0, 255].repeat(128)].concat()).unwrap();
+        fs::write(
+            &red,
+            [b"P6\n16 8\n255\n".to_vec(), [255u8, 0, 0].repeat(128)].concat(),
+        )
+        .unwrap();
+        fs::write(
+            &blue,
+            [b"P6\n16 8\n255\n".to_vec(), [0u8, 0, 255].repeat(128)].concat(),
+        )
+        .unwrap();
         app.action("operations_page").unwrap();
         app.action("op:kind:preview_viewport").unwrap();
         app.action("op:action:compare").unwrap();
@@ -25021,12 +29052,18 @@ mod operation_tests {
     }
 
     fn dominant_rgb(xrgb: u32) -> (u8, u8, u8) {
-        (((xrgb >> 16) & 0xff) as u8, ((xrgb >> 8) & 0xff) as u8, (xrgb & 0xff) as u8)
+        (
+            ((xrgb >> 16) & 0xff) as u8,
+            ((xrgb >> 8) & 0xff) as u8,
+            (xrgb & 0xff) as u8,
+        )
     }
 
     #[test]
-    fn operations_stepping_and_scrubbing_reapply_transform_guides_and_advance_both_compare_sources() {
+    fn operations_stepping_and_scrubbing_reapply_transform_guides_and_advance_both_compare_sources()
+    {
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("ops-step-reapply");
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -25046,7 +29083,12 @@ mod operation_tests {
             64,
             32,
             (24, 1),
-            &[[20, 220, 220], [220, 20, 220], [230, 230, 230], [20, 20, 20]],
+            &[
+                [20, 220, 220],
+                [220, 20, 220],
+                [230, 230, 230],
+                [20, 20, 20],
+            ],
         );
 
         // 1. Transform with resize (64x32 -> 32x16) and safe guides enabled: stepping & scrubbing
@@ -25067,9 +29109,17 @@ mod operation_tests {
 
         let check_transformed_frame = |app: &App, expected_dom: char, label: &str| {
             let pf = app.operation.picture_frame.as_ref().expect(label);
-            assert_eq!((pf.width, pf.height), (32, 16), "{label}: must preserve transformed 32x16 size");
+            assert_eq!(
+                (pf.width, pf.height),
+                (32, 16),
+                "{label}: must preserve transformed 32x16 size"
+            );
             let rendered = app.operation.preview_rendered.as_ref().expect(label);
-            assert_eq!(rendered.len(), 32 * 16, "{label}: rendered xrgb must stay 32x16");
+            assert_eq!(
+                rendered.len(),
+                32 * 16,
+                "{label}: rendered xrgb must stay 32x16"
+            );
             // Safe guides: title-safe outline draws pure yellow (0x00FFFF00) and action-safe white (0x00FFFFFF).
             assert!(
                 rendered.contains(&0x00FF_FF00) && rendered.contains(&0x00FF_FFFF),
@@ -25139,10 +29189,22 @@ mod operation_tests {
             let a0 = dominant_rgb(after[16 * 64 + 48]);
             let rl = dominant_rgb(rendered[16 * 64 + 16]);
             let rr = dominant_rgb(rendered[16 * 64 + 48]);
-            assert!(b0.0 > 120 && b0.1 < 80, "frame 0 before should be red, got {b0:?}");
-            assert!(a0.1 > 120 && a0.2 > 120 && a0.0 < 80, "frame 0 after should be cyan, got {a0:?}");
-            assert!(rl.0 > 120 && rl.1 < 80, "frame 0 left should be red, got {rl:?}");
-            assert!(rr.1 > 120 && rr.2 > 120 && rr.0 < 80, "frame 0 right should be cyan, got {rr:?}");
+            assert!(
+                b0.0 > 120 && b0.1 < 80,
+                "frame 0 before should be red, got {b0:?}"
+            );
+            assert!(
+                a0.1 > 120 && a0.2 > 120 && a0.0 < 80,
+                "frame 0 after should be cyan, got {a0:?}"
+            );
+            assert!(
+                rl.0 > 120 && rl.1 < 80,
+                "frame 0 left should be red, got {rl:?}"
+            );
+            assert!(
+                rr.1 > 120 && rr.2 > 120 && rr.0 < 80,
+                "frame 0 right should be cyan, got {rr:?}"
+            );
         }
 
         // Step forward to frame 1: BOTH sources must advance -> left = Green (clip_a[1]), right = Magenta (clip_b[1]).
@@ -25156,10 +29218,22 @@ mod operation_tests {
             let a1 = dominant_rgb(after[16 * 64 + 48]);
             let rl = dominant_rgb(rendered[16 * 64 + 16]);
             let rr = dominant_rgb(rendered[16 * 64 + 48]);
-            assert!(b1.1 > 120 && b1.0 < 80, "frame 1 before must advance to green, got {b1:?}");
-            assert!(a1.0 > 120 && a1.2 > 120 && a1.1 < 80, "frame 1 after must advance to magenta, got {a1:?}");
-            assert!(rl.1 > 120 && rl.0 < 80, "frame 1 left must advance to green, got {rl:?}");
-            assert!(rr.0 > 120 && rr.2 > 120 && rr.1 < 80, "frame 1 right must advance to magenta, got {rr:?}");
+            assert!(
+                b1.1 > 120 && b1.0 < 80,
+                "frame 1 before must advance to green, got {b1:?}"
+            );
+            assert!(
+                a1.0 > 120 && a1.2 > 120 && a1.1 < 80,
+                "frame 1 after must advance to magenta, got {a1:?}"
+            );
+            assert!(
+                rl.1 > 120 && rl.0 < 80,
+                "frame 1 left must advance to green, got {rl:?}"
+            );
+            assert!(
+                rr.0 > 120 && rr.2 > 120 && rr.1 < 80,
+                "frame 1 right must advance to magenta, got {rr:?}"
+            );
         }
 
         // Step forward to frame 2: left = Blue (clip_a[2]), right = White (clip_b[2]).
@@ -25171,9 +29245,18 @@ mod operation_tests {
             let a2 = dominant_rgb(after[16 * 64 + 48]);
             let rl = dominant_rgb(rendered[16 * 64 + 16]);
             let rr = dominant_rgb(rendered[16 * 64 + 48]);
-            assert!(a2.0 > 150 && a2.1 > 150 && a2.2 > 150, "frame 2 after must advance to white, got {a2:?}");
-            assert!(rl.2 > 120 && rl.0 < 80, "frame 2 left must advance to blue, got {rl:?}");
-            assert!(rr.0 > 150 && rr.1 > 150 && rr.2 > 150, "frame 2 right must advance to white, got {rr:?}");
+            assert!(
+                a2.0 > 150 && a2.1 > 150 && a2.2 > 150,
+                "frame 2 after must advance to white, got {a2:?}"
+            );
+            assert!(
+                rl.2 > 120 && rl.0 < 80,
+                "frame 2 left must advance to blue, got {rl:?}"
+            );
+            assert!(
+                rr.0 > 150 && rr.1 > 150 && rr.2 > 150,
+                "frame 2 right must advance to white, got {rr:?}"
+            );
         }
     }
 
@@ -25204,12 +29287,13 @@ mod operation_tests {
             app.preview_frames.clear();
             app.preview_current = None;
             let cadence = crate::preview_viewport::Cadence::from_parts(fps_num, 1);
-            app.preview_view.set_picture(crate::preview_viewport::Picture {
-                size: crate::preview_viewport::Size::new(64, 32),
-                pixel_aspect: (1, 1),
-                duration_ms: cadence.time_at(4),
-                cadence,
-            });
+            app.preview_view
+                .set_picture(crate::preview_viewport::Picture {
+                    size: crate::preview_viewport::Size::new(64, 32),
+                    pixel_aspect: (1, 1),
+                    duration_ms: cadence.time_at(4),
+                    cadence,
+                });
             app.sync_preview_frame_to_transport();
 
             let sample_canvas_center = |app: &mut App, canvas: &mut Canvas| -> (u8, u8, u8) {
@@ -25222,30 +29306,48 @@ mod operation_tests {
             };
 
             let c0 = sample_canvas_center(&mut app, &mut canvas);
-            assert!(c0.0 > 150 && c0.1 < 80, "{fps_num}fps frame 0 must draw red, got {c0:?}");
+            assert!(
+                c0.0 > 150 && c0.1 < 80,
+                "{fps_num}fps frame 0 must draw red, got {c0:?}"
+            );
 
             assert!(app.preview_view_command("pv:step_forward"));
             assert_eq!(app.preview_view.transport.position.frame, 1);
             let c1 = sample_canvas_center(&mut app, &mut canvas);
-            assert!(c1.1 > 150 && c1.0 < 80, "{fps_num}fps frame 1 must draw green (not stuck on frame 0), got {c1:?}");
+            assert!(
+                c1.1 > 150 && c1.0 < 80,
+                "{fps_num}fps frame 1 must draw green (not stuck on frame 0), got {c1:?}"
+            );
 
             assert!(app.preview_view_command("pv:step_forward"));
             assert_eq!(app.preview_view.transport.position.frame, 2);
             let c2 = sample_canvas_center(&mut app, &mut canvas);
-            assert!(c2.2 > 150 && c2.0 < 80, "{fps_num}fps frame 2 must draw blue, got {c2:?}");
+            assert!(
+                c2.2 > 150 && c2.0 < 80,
+                "{fps_num}fps frame 2 must draw blue, got {c2:?}"
+            );
 
             assert!(app.preview_view_command("pv:step_forward"));
             assert_eq!(app.preview_view.transport.position.frame, 3);
             let c3 = sample_canvas_center(&mut app, &mut canvas);
-            assert!(c3.0 > 150 && c3.1 > 150 && c3.2 < 80, "{fps_num}fps frame 3 must draw yellow, got {c3:?}");
+            assert!(
+                c3.0 > 150 && c3.1 > 150 && c3.2 < 80,
+                "{fps_num}fps frame 3 must draw yellow, got {c3:?}"
+            );
         }
 
         // 2. Preview cache settings are configurable in Settings UI (Tab 3 NLE & Color),
         //    enforce retained bytes in Standard mode, and lift the 240-frame cap in YOLO.
         let nle_settings = app.settings_category_keys(3);
-        assert!(nle_settings.iter().any(|r| r.key == "preview_viewport.cache_max_frames"));
-        assert!(nle_settings.iter().any(|r| r.key == "preview_viewport.cache_max_bytes"));
-        assert!(nle_settings.iter().any(|r| r.key == "preview_viewport.decode_chunk_bytes"));
+        assert!(nle_settings
+            .iter()
+            .any(|r| r.key == "preview_viewport.cache_max_frames"));
+        assert!(nle_settings
+            .iter()
+            .any(|r| r.key == "preview_viewport.cache_max_bytes"));
+        assert!(nle_settings
+            .iter()
+            .any(|r| r.key == "preview_viewport.decode_chunk_bytes"));
         app.apply_studio_json_setting("preview_viewport.decode_chunk_bytes", "524288")
             .unwrap();
         assert_eq!(
@@ -25299,8 +29401,13 @@ mod operation_tests {
         // 3. Radio concurrency setting is exposed in Settings UI (Tab 1 Broadcast & Output),
         //    configurable above 100 in Standard/Performance without clamping, and uncapped in YOLO.
         let broadcast_settings = app.settings_category_keys(1);
-        assert!(broadcast_settings.iter().any(|r| r.key == "radio.max_parallel_stations"));
-        assert_eq!(crate::radio_recorder::effective_max_concurrent_stations_opt(None), None);
+        assert!(broadcast_settings
+            .iter()
+            .any(|r| r.key == "radio.max_parallel_stations"));
+        assert_eq!(
+            crate::radio_recorder::effective_max_concurrent_stations_opt(None),
+            None
+        );
         app.apply_studio_json_setting("memory_budget.mode", "standard")
             .unwrap();
         app.apply_studio_json_setting("radio.max_parallel_stations", "175")
@@ -25349,12 +29456,13 @@ mod operation_tests {
             std::fs::write(&ppm_path, bytes).unwrap();
         }
         app.preview_source = Some(ppm_path.clone());
-        app.preview_view.set_picture(crate::preview_viewport::Picture {
-            size: crate::preview_viewport::Size::new(64, 32),
-            pixel_aspect: (1, 1),
-            duration_ms: 42,
-            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
-        });
+        app.preview_view
+            .set_picture(crate::preview_viewport::Picture {
+                size: crate::preview_viewport::Size::new(64, 32),
+                pixel_aspect: (1, 1),
+                duration_ms: 42,
+                cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
+            });
         app.preview_frames.clear();
         app.preview_current = None;
         // Standard ceiling = 24,000 bytes: fits decoded FrameData (22,528), but NOT decoded + XRGB (30,720)!
@@ -25442,12 +29550,14 @@ mod operation_tests {
             "show_safe_guides": false
         }));
         app.operation.preview_frame_counts = (3, 3);
-        app.operation.preview_view.set_picture(crate::preview_viewport::Picture {
-            size: crate::preview_viewport::Size::new(64, 32),
-            pixel_aspect: (1, 1),
-            duration_ms: 125,
-            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
-        });
+        app.operation
+            .preview_view
+            .set_picture(crate::preview_viewport::Picture {
+                size: crate::preview_viewport::Size::new(64, 32),
+                pixel_aspect: (1, 1),
+                duration_ms: 125,
+                cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
+            });
         app.sync_operation_preview_frame();
         assert!(
             app.operation.preview_rendered.is_some(),
@@ -25585,9 +29695,16 @@ mod operation_tests {
         ] {
             app.action(action).unwrap();
         }
-        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
         assert_eq!(
-            app.studio_settings.get_text("frame_interpolation.audio_bit_depth").unwrap(),
+            app.studio_settings
+                .get_float("frame_interpolation.crf")
+                .unwrap(),
+            51.0
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_text("frame_interpolation.audio_bit_depth")
+                .unwrap(),
             "auto"
         );
 
@@ -25605,7 +29722,11 @@ mod operation_tests {
             r#"cfg:set:frame_interpolation:{"audio_bit_depth":8}"#,
         ] {
             assert!(app.action(bad).is_err(), "{bad} must fail");
-            assert_eq!(fs::read(&settings).unwrap(), saved, "{bad} mutated studio.json");
+            assert_eq!(
+                fs::read(&settings).unwrap(),
+                saved,
+                "{bad} mutated studio.json"
+            );
         }
 
         // Operations panel exposes audio_bit_depth as a choice control (auto/0/16/24)
@@ -25621,7 +29742,11 @@ mod operation_tests {
             if app.hits.iter().any(|h| h.action == "op:field:crf") {
                 found_crf_field = true;
             }
-            if app.hits.iter().any(|h| h.action == "op:field:audio_bit_depth") {
+            if app
+                .hits
+                .iter()
+                .any(|h| h.action == "op:field:audio_bit_depth")
+            {
                 found_depth_uint_field = true;
             }
             if app
@@ -25632,7 +29757,10 @@ mod operation_tests {
                 found_depth_choice_btn = true;
             }
         }
-        assert!(found_crf_field, "frame_interpolation UI must expose crf field");
+        assert!(
+            found_crf_field,
+            "frame_interpolation UI must expose crf field"
+        );
         assert!(
             found_depth_choice_btn,
             "frame_interpolation UI must expose audio_bit_depth choice control"
@@ -25643,7 +29771,8 @@ mod operation_tests {
         );
 
         for choice in ["auto", "0", "16", "24"] {
-            app.action(&format!("op:choice:audio_bit_depth:{choice}")).unwrap();
+            app.action(&format!("op:choice:audio_bit_depth:{choice}"))
+                .unwrap();
         }
         assert!(app.action("op:choice:audio_bit_depth:8").is_err());
         assert!(app.action("op:choice:audio_bit_depth:32").is_err());
@@ -25674,20 +29803,39 @@ mod operation_tests {
         // Rule::MinInt setting accepts floor and uncapped large values, clamps dec at floor,
         // and rejects values below floor.
         app.action("cfg:set:ad_breaks.repeat_ms:500").unwrap();
-        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        assert_eq!(
+            app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(),
+            500
+        );
         app.action("cfg:dec:ad_breaks.repeat_ms").unwrap();
-        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 500);
+        assert_eq!(
+            app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(),
+            500
+        );
         app.action("cfg:set:ad_breaks.repeat_ms:600000").unwrap();
-        assert_eq!(app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(), 600_000);
+        assert_eq!(
+            app.studio_settings.get_int("ad_breaks.repeat_ms").unwrap(),
+            600_000
+        );
         assert!(app.action("cfg:set:ad_breaks.repeat_ms:499").is_err());
 
         // Rule::BoundedFloat setting stays clamped at both ends and rejects out-of-range edits.
         app.action("cfg:set:frame_interpolation.crf:0").unwrap();
         app.action("cfg:dec:frame_interpolation.crf").unwrap();
-        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 0.0);
+        assert_eq!(
+            app.studio_settings
+                .get_float("frame_interpolation.crf")
+                .unwrap(),
+            0.0
+        );
         app.action("cfg:set:frame_interpolation.crf:51").unwrap();
         app.action("cfg:inc:frame_interpolation.crf").unwrap();
-        assert_eq!(app.studio_settings.get_float("frame_interpolation.crf").unwrap(), 51.0);
+        assert_eq!(
+            app.studio_settings
+                .get_float("frame_interpolation.crf")
+                .unwrap(),
+            51.0
+        );
         assert!(app.action("cfg:set:frame_interpolation.crf:52").is_err());
     }
 
@@ -25697,10 +29845,19 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("remap-panel");
         let source = data.path.join("original.m2v");
         let output = data.path.join("retimed.mp4");
-        fs::write(&source, generate_mpeg2_clip(&Mpeg2ClipSpec {
-            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 8,
-            telecined: false, letterboxed: false, luma_level: 100,
-        })).unwrap();
+        fs::write(
+            &source,
+            generate_mpeg2_clip(&Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: VideoAspect::Ratio4x3,
+                frame_count: 8,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 100,
+            }),
+        )
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action("cfg:open_nle").unwrap();
@@ -25716,15 +29873,22 @@ mod operation_tests {
             "audio_sync_max_offset_ms",
             "audio_resync_horizon_ms",
         ] {
-            assert!(items.iter().any(|row| row.key == format!("time_remap.{field}")));
+            assert!(items
+                .iter()
+                .any(|row| row.key == format!("time_remap.{field}")));
         }
         for action in [
             r#"cfg:set:time_remap:{"speed":2,"interpolation":"motion","refinements":6}"#,
-            "cfg:set:time_remap.refinements:8", "cfg:set:time_remap.search_radius:7",
-            "cfg:set:time_remap.target_fps:2400", "cfg:set:time_remap.target_fps:",
-            "cfg:set:time_remap.audio_sync_offset_ms:65000", "cfg:set:time_remap.audio_sync_offset_ms:0",
-            "cfg:set:time_remap.audio_sync_max_offset_ms:90000", "cfg:set:time_remap.audio_sync_max_offset_ms:0",
-            "cfg:set:time_remap.audio_resync_horizon_ms:12000", "cfg:set:time_remap.audio_resync_horizon_ms:5000",
+            "cfg:set:time_remap.refinements:8",
+            "cfg:set:time_remap.search_radius:7",
+            "cfg:set:time_remap.target_fps:2400",
+            "cfg:set:time_remap.target_fps:",
+            "cfg:set:time_remap.audio_sync_offset_ms:65000",
+            "cfg:set:time_remap.audio_sync_offset_ms:0",
+            "cfg:set:time_remap.audio_sync_max_offset_ms:90000",
+            "cfg:set:time_remap.audio_sync_max_offset_ms:0",
+            "cfg:set:time_remap.audio_resync_horizon_ms:12000",
+            "cfg:set:time_remap.audio_resync_horizon_ms:5000",
         ] {
             app.action(action).unwrap();
         }
@@ -25732,7 +29896,8 @@ mod operation_tests {
         let saved = fs::read(&settings).unwrap();
         for action in [
             r#"cfg:set:time_remap:{"source":"redirect.mp4"}"#,
-            "cfg:set:time_remap.speed:0", "cfg:set:time_remap.interpolation:invalid",
+            "cfg:set:time_remap.speed:0",
+            "cfg:set:time_remap.interpolation:invalid",
             "cfg:set:time_remap.refinements:4294967296",
         ] {
             assert!(app.action(action).is_err());
@@ -25741,17 +29906,28 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:time_remap").unwrap();
         app.draw(&mut canvas);
-        for action in ["op:field:speed", "op:list:speed_points", "op:field:refinements",
-            "op:field:search_radius", "op:field:window_radius", "op:field:bitrate_kbps",
-            "op:choice:interpolation:motion", "op:choice:interpolation:blend", "op:execute"] {
+        for action in [
+            "op:field:speed",
+            "op:list:speed_points",
+            "op:field:refinements",
+            "op:field:search_radius",
+            "op:field:window_radius",
+            "op:field:bitrate_kbps",
+            "op:choice:interpolation:motion",
+            "op:choice:interpolation:blend",
+            "op:execute",
+        ] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         assert_eq!(app.operation.remap_defaults["refinements"], 8);
         assert_eq!(app.operation.remap_defaults["search_radius"], 7);
         assert!(app.operation.remap_defaults.get("window_radius").is_none());
         for (key, value) in [
-            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
-            ("speed", "1.5"), ("refinements", "2"), ("bitrate_kbps", "600"),
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("speed", "1.5"),
+            ("refinements", "2"),
+            ("bitrate_kbps", "600"),
         ] {
             app.action(&format!("op:field:{key}")).unwrap();
             app.input(value);
@@ -25764,21 +29940,34 @@ mod operation_tests {
         assert_eq!(resolved["interpolation"], "blend");
         assert_eq!(resolved["bitrate_kbps"], 600);
         execute(&mut app, &mut canvas);
-        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(result["video_frames"], 12);
         assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 12);
-        let lines = operation_result_lines("time_remap", Some(result), "").unwrap().0;
+        let lines = operation_result_lines("time_remap", Some(result), "")
+            .unwrap()
+            .0;
         assert!(lines.iter().any(|line| line.contains("12 video frames")));
         assert!(app.hits.iter().any(|hit| hit.action == "op:preview"));
         if let Some(path) = std::env::var_os("DISC_REMAP_PANEL_SNAPSHOT") {
-            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            fs::write(
+                path,
+                crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+            )
+            .unwrap();
         }
         app.action("op:preview").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.viewport.stats().published == 0 {
             app.poll();
-            assert!(app.prev_error.is_empty() && Instant::now() < deadline,
-                "Retimed preview failed {}", app.prev_error);
+            assert!(
+                app.prev_error.is_empty() && Instant::now() < deadline,
+                "Retimed preview failed {}",
+                app.prev_error
+            );
             thread::sleep(Duration::from_millis(5));
         }
         app.action("close").unwrap();
@@ -25786,7 +29975,11 @@ mod operation_tests {
 
         let before = fs::read(&output).unwrap();
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("new path"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("new path"),
+            "{}",
+            app.operation.result
+        );
         assert!(app.operation.last_response.is_none());
         assert!(app.operation.preview.is_none());
         assert_eq!(fs::read(&output).unwrap(), before);
@@ -25800,9 +29993,17 @@ mod operation_tests {
         app.action("op:row-close").unwrap();
         app.operation.output = data.path.join("curve.mp4").to_string_lossy().into_owned();
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().expect(&app.operation.result)["video_frames"], 4);
+        assert_eq!(
+            app.operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result)["video_frames"],
+            4
+        );
         let steps = serde_json::json!([{"operation":"time_remap","speed":0.5}]);
-        let delivered = crate::unified_pipeline::studio(&source, &data.path.join("studio.mp4"), &steps).unwrap();
+        let delivered =
+            crate::unified_pipeline::studio(&source, &data.path.join("studio.mp4"), &steps)
+                .unwrap();
         assert_eq!(delivered["steps"][0]["frames"], 4);
         assert_eq!(delivered["frames"], 4);
 
@@ -25820,7 +30021,10 @@ mod operation_tests {
             "op:field:target_fps",
             "op:toggle:cfr",
         ] {
-            assert!(app.hits.iter().any(|h| h.action == hit), "Page 1 missing {hit}");
+            assert!(
+                app.hits.iter().any(|h| h.action == hit),
+                "Page 1 missing {hit}"
+            );
         }
         app.action("op:choice:direction:reverse").unwrap();
         app.action("op:choice:audio_mode:wsola").unwrap();
@@ -25832,7 +30036,10 @@ mod operation_tests {
             "op:field:crf",
             "op:field:passes",
         ] {
-            assert!(app.hits.iter().any(|h| h.action == hit), "Page 2 missing {hit}");
+            assert!(
+                app.hits.iter().any(|h| h.action == hit),
+                "Page 2 missing {hit}"
+            );
         }
         app.action("op:fields:3").unwrap();
         app.draw(&mut canvas);
@@ -25843,7 +30050,10 @@ mod operation_tests {
             "op:field:audio_sync_max_offset_ms",
             "op:field:audio_resync_horizon_ms",
         ] {
-            assert!(app.hits.iter().any(|h| h.action == hit), "Page 3 missing {hit}");
+            assert!(
+                app.hits.iter().any(|h| h.action == hit),
+                "Page 3 missing {hit}"
+            );
         }
         app.action("op:field:audio_sync_max_offset_ms").unwrap();
         app.input("90000");
@@ -25887,7 +30097,10 @@ mod operation_tests {
             use sha2::{Digest, Sha256};
             format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
         };
-        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+        assert_eq!(
+            declared_digest, computed_digest,
+            "operations widget digest is stale"
+        );
 
         for list_name in ["speed_points", "segments"] {
             let cols = list_columns("time_remap", list_name);
@@ -25914,9 +30127,18 @@ mod operation_tests {
         assert!(app.hits.iter().any(|h| h.action == "op:cell:bezier_second"));
 
         // Reject invalid bezier handles without mutating rows.
-        for (bad_key, bad_val) in [("bezier_first", "0"), ("bezier_first", "-1"), ("bezier_second", "abc")] {
+        for (bad_key, bad_val) in [
+            ("bezier_first", "0"),
+            ("bezier_first", "-1"),
+            ("bezier_second", "abc"),
+        ] {
             app.operation.fields.retain(|k, _| !k.starts_with("cell."));
-            for (k, v) in [("at_seconds", "0"), ("speed", "1"), ("shape", "bezier"), (bad_key, bad_val)] {
+            for (k, v) in [
+                ("at_seconds", "0"),
+                ("speed", "1"),
+                ("shape", "bezier"),
+                (bad_key, bad_val),
+            ] {
                 app.action(&format!("op:cell:{k}")).unwrap();
                 app.input(v);
             }
@@ -25924,7 +30146,11 @@ mod operation_tests {
                 app.action("op:row").is_err(),
                 "speed_points must reject {bad_key}={bad_val}"
             );
-            assert!(app.operation.rows.get("speed_points").map_or(true, Vec::is_empty));
+            assert!(app
+                .operation
+                .rows
+                .get("speed_points")
+                .map_or(true, Vec::is_empty));
         }
         app.action("op:row-close").unwrap();
 
@@ -25932,7 +30158,8 @@ mod operation_tests {
                                 canvas: &mut Canvas,
                                 b1: &str,
                                 b2: &str,
-                                out: &std::path::Path| -> usize {
+                                out: &std::path::Path|
+         -> usize {
             app.action("op:kind:time_remap").unwrap();
             app.operation.source.clear();
             app.operation.output.clear();
@@ -25965,11 +30192,22 @@ mod operation_tests {
             }
             app.action("op:choice:interpolation:blend").unwrap();
             let payload = app.operation.payload().unwrap();
-            let resolved = crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
-            assert_eq!(resolved["speed_points"][0]["bezier_first"], b1.parse::<f64>().unwrap());
-            assert_eq!(resolved["speed_points"][0]["bezier_second"], b2.parse::<f64>().unwrap());
+            let resolved =
+                crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
+            assert_eq!(
+                resolved["speed_points"][0]["bezier_first"],
+                b1.parse::<f64>().unwrap()
+            );
+            assert_eq!(
+                resolved["speed_points"][0]["bezier_second"],
+                b2.parse::<f64>().unwrap()
+            );
             execute(app, canvas);
-            let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+            let resp = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
             let frames = resp["video_frames"].as_u64().unwrap() as usize;
             assert_eq!(crate::footage::read(out).unwrap().frames.len(), frames);
             frames
@@ -26006,14 +30244,19 @@ mod operation_tests {
             app.action("op:row").is_err(),
             "hold segment must reject bezier_first"
         );
-        assert!(app.operation.rows.get("segments").map_or(true, Vec::is_empty));
+        assert!(app
+            .operation
+            .rows
+            .get("segments")
+            .map_or(true, Vec::is_empty));
         app.action("op:row-close").unwrap();
 
         let run_segment = |app: &mut App,
                            canvas: &mut Canvas,
                            b1: &str,
                            b2: &str,
-                           out: &std::path::Path| -> usize {
+                           out: &std::path::Path|
+         -> usize {
             app.action("op:kind:time_remap").unwrap();
             app.operation.source.clear();
             app.operation.output.clear();
@@ -26045,11 +30288,22 @@ mod operation_tests {
             }
             app.action("op:choice:interpolation:blend").unwrap();
             let payload = app.operation.payload().unwrap();
-            let resolved = crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
-            assert_eq!(resolved["segments"][0]["bezier_first"], b1.parse::<f64>().unwrap());
-            assert_eq!(resolved["segments"][0]["bezier_second"], b2.parse::<f64>().unwrap());
+            let resolved =
+                crate::engine_cli::operation_input("time_remap", &payload, true).unwrap();
+            assert_eq!(
+                resolved["segments"][0]["bezier_first"],
+                b1.parse::<f64>().unwrap()
+            );
+            assert_eq!(
+                resolved["segments"][0]["bezier_second"],
+                b2.parse::<f64>().unwrap()
+            );
             execute(app, canvas);
-            let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+            let resp = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
             let frames = resp["video_frames"].as_u64().unwrap() as usize;
             assert_eq!(crate::footage::read(out).unwrap().frames.len(), frames);
             frames
@@ -26071,7 +30325,8 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("stabilisation-panel");
         let source = data.path.join("input.mp4");
         let output = data.path.join("output.mkv");
-        let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
+        let mut movie =
+            crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
         for shift in [0, 2, 0, 2] {
             let mut pixels = Vec::new();
             for y in 0..48 {
@@ -26086,18 +30341,33 @@ mod operation_tests {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action(r#"cfg:set:video_stabilizer:{"smoothing_window":5,"border":"zoom","rolling_shutter":true,"workers":2}"#).unwrap();
-        assert!(app.action(r#"cfg:set:video_stabilizer:{"output":"elsewhere.mkv"}"#).is_err());
+        assert!(app
+            .action(r#"cfg:set:video_stabilizer:{"output":"elsewhere.mkv"}"#)
+            .is_err());
         app.action("operations_page").unwrap();
-        let page = operation_names().iter().position(|k| *k == "video_stabilizer").unwrap() / 4;
+        let page = operation_names()
+            .iter()
+            .position(|k| *k == "video_stabilizer")
+            .unwrap()
+            / 4;
         app.action(&format!("op:page:{page}")).unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:kind:video_stabilizer"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:kind:video_stabilizer"));
         app.action("op:kind:video_stabilizer").unwrap();
         app.draw(&mut canvas);
         assert_eq!(app.operation.remap_defaults["border"], "zoom");
         assert_eq!(app.operation.remap_defaults["estimator"], "both");
-        for key in ["op:field:source", "op:field:output", "op:choice:border:mirror",
-                    "op:toggle:rolling_shutter", "op:choice:estimator:block", "op:fields:1"] {
+        for key in [
+            "op:field:source",
+            "op:field:output",
+            "op:choice:border:mirror",
+            "op:toggle:rolling_shutter",
+            "op:choice:estimator:block",
+            "op:fields:1",
+        ] {
             assert!(app.hits.iter().any(|h| h.action == key), "{key}");
         }
         for (key, path) in [("source", &source), ("output", &output)] {
@@ -26106,10 +30376,12 @@ mod operation_tests {
         }
         app.action("op:choice:border:mirror").unwrap();
         assert!(app.operation.effective_bool("rolling_shutter"));
-        let initial: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let initial: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert!(initial.get("rolling_shutter").is_none());
         app.action("op:toggle:rolling_shutter").unwrap();
-        let edited: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let edited: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(edited["rolling_shutter"], false);
         app.action("op:choice:estimator:block").unwrap();
         app.draw(&mut canvas);
@@ -26122,13 +30394,29 @@ mod operation_tests {
         snapshot(&mut canvas, "stabilisation-controls");
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
-        for key in ["block_size", "search_range", "estimator_scale", "workers", "bitrate_kbps", "audio_bitrate_kbps"] {
-            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")), "{key}");
+        for key in [
+            "block_size",
+            "search_range",
+            "estimator_scale",
+            "workers",
+            "bitrate_kbps",
+            "audio_bitrate_kbps",
+        ] {
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|h| h.action == format!("op:field:{key}")),
+                "{key}"
+            );
         }
         app.action("op:field:block_size").unwrap();
         app.input("8");
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["frames"], 4, "{response}");
         assert_eq!(response["border"], "mirror");
         assert_eq!(response["estimator"], "block");
@@ -26254,10 +30542,13 @@ mod operation_tests {
         fs::write(&first, &stream).unwrap();
         fs::write(&second, &stream).unwrap();
         let config = data.path.join("studio.json");
-        let settings = |enabled| serde_json::json!({"overrides": {
-            "recording.recovery_prompt_enabled": enabled,
-            "recording_recovery_prompt": serde_json::json!({"path": first}).to_string(),
-        }}).to_string();
+        let settings = |enabled| {
+            serde_json::json!({"overrides": {
+                "recording.recovery_prompt_enabled": enabled,
+                "recording_recovery_prompt": serde_json::json!({"path": first}).to_string(),
+            }})
+            .to_string()
+        };
         fs::write(&config, settings(false)).unwrap();
         app.offer_recording_recovery().unwrap();
         assert!(app.page != Page::Operations);
@@ -26270,18 +30561,33 @@ mod operation_tests {
         assert_eq!(app.operation.field("path"), first.to_str().unwrap());
         app.draw(&mut canvas);
         for key in crate::recording_recovery_prompt::ACTIONS {
-            assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{key}")));
+            assert!(app
+                .hits
+                .iter()
+                .any(|hit| hit.action == format!("op:action:{key}")));
         }
         assert!(app.hits.iter().any(|hit| hit.action == "op:recording:1"));
         if let Some(path) = std::env::var_os("RECOVERY_PANEL_SNAPSHOT") {
-            fs::write(path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+            fs::write(
+                path,
+                crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+            )
+            .unwrap();
         }
         app.action("op:recording:1").unwrap();
         app.action("op:action:discard").unwrap();
-        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(request, serde_json::json!({"action":"discard","path":second}));
+        let request: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            request,
+            serde_json::json!({"action":"discard","path":second})
+        );
         execute(&mut app, &mut canvas);
-        assert!(first.exists() && !second.exists(), "{}", app.operation.result);
+        assert!(
+            first.exists() && !second.exists(),
+            "{}",
+            app.operation.result
+        );
         app.action("op:action:restore").unwrap();
         execute(&mut app, &mut canvas);
         assert_eq!(fs::read(&second).unwrap(), stream);
@@ -26320,7 +30626,9 @@ mod operation_tests {
             "studio_status",
         ];
         for name in &names {
-            let wired = crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == *name)
+            let wired = crate::settings_registry::OPERATIONS
+                .iter()
+                .any(|op| op.0 == *name)
                 || STUDIO_ACTIONS.contains(name);
             assert!(wired, "Operations control {name} has no backend wiring");
         }
@@ -26330,8 +30638,8 @@ mod operation_tests {
         app.action("operations_page").unwrap();
 
         // 1. Disc identity on book_of_life: labeled lines with 29 feature chapters, no raw JSON.
-        let book_of_life = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/book_of_life");
+        let book_of_life =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/book_of_life");
         app.action("op:kind:disc_identify").unwrap();
         app.action("op:field:path").unwrap();
         app.input(book_of_life.to_str().unwrap());
@@ -26344,11 +30652,34 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("disc_identify formats labeled lines");
-        assert!(id_lines.iter().any(|l| l == "Kind: Mounted disc"), "{id_lines:?}");
-        assert!(id_lines.iter().any(|l| l.contains("Title 2") && l.contains("29 chapter")), "{id_lines:?}");
-        assert!(id_lines.iter().any(|l| l.contains("Chapter 01") && l.contains("00:00:00")), "{id_lines:?}");
-        assert!(id_lines.iter().any(|l| l.contains("Chapter 29") && l.contains("01:35:26")), "{id_lines:?}");
-        assert!(!id_lines.iter().any(|l| l.trim() == "{" || l.contains("\"chapters\"")), "{id_lines:?}");
+        assert!(
+            id_lines.iter().any(|l| l == "Kind: Mounted disc"),
+            "{id_lines:?}"
+        );
+        assert!(
+            id_lines
+                .iter()
+                .any(|l| l.contains("Title 2") && l.contains("29 chapter")),
+            "{id_lines:?}"
+        );
+        assert!(
+            id_lines
+                .iter()
+                .any(|l| l.contains("Chapter 01") && l.contains("00:00:00")),
+            "{id_lines:?}"
+        );
+        assert!(
+            id_lines
+                .iter()
+                .any(|l| l.contains("Chapter 29") && l.contains("01:35:26")),
+            "{id_lines:?}"
+        );
+        assert!(
+            !id_lines
+                .iter()
+                .any(|l| l.trim() == "{" || l.contains("\"chapters\"")),
+            "{id_lines:?}"
+        );
         app.draw(&mut canvas);
         let snap_dir = data.path.join("snaps");
         fs::create_dir_all(&snap_dir).unwrap();
@@ -26371,9 +30702,22 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("drive_watch formats labeled lines");
-        assert!(watch_lines.iter().any(|l| l.starts_with("Watcher:") && l.contains("Polls: 2")), "{watch_lines:?}");
-        assert!(!watch_lines.iter().any(|l| l.contains("dead_lettered") || l.contains("Throughput")), "{watch_lines:?}");
-        assert!(!watch_lines.iter().any(|l| l.trim() == "{"), "{watch_lines:?}");
+        assert!(
+            watch_lines
+                .iter()
+                .any(|l| l.starts_with("Watcher:") && l.contains("Polls: 2")),
+            "{watch_lines:?}"
+        );
+        assert!(
+            !watch_lines
+                .iter()
+                .any(|l| l.contains("dead_lettered") || l.contains("Throughput")),
+            "{watch_lines:?}"
+        );
+        assert!(
+            !watch_lines.iter().any(|l| l.trim() == "{"),
+            "{watch_lines:?}"
+        );
         app.draw(&mut canvas);
         fs::write(
             snap_dir.join("gui-drive-watch.png"),
@@ -26392,13 +30736,21 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("failed drive_health formats fault lines");
-        assert!(fault_lines.iter().any(|l| l == "Condition: unavailable."), "{fault_lines:?}");
+        assert!(
+            fault_lines.iter().any(|l| l == "Condition: unavailable."),
+            "{fault_lines:?}"
+        );
         assert!(
             fault_lines.iter().any(|l| l.starts_with("Fault:"))
                 && fault_lines.join(" ").contains("not an optical drive"),
             "{fault_lines:?}"
         );
-        assert!(!fault_lines.iter().any(|l| l.contains("No readings are recorded yet.")), "{fault_lines:?}");
+        assert!(
+            !fault_lines
+                .iter()
+                .any(|l| l.contains("No readings are recorded yet.")),
+            "{fault_lines:?}"
+        );
         app.draw(&mut canvas);
         fs::write(
             snap_dir.join("gui-drive-health-fault.png"),
@@ -26425,11 +30777,34 @@ mod operation_tests {
             &recover_sample.to_string(),
         )
         .expect("crash_safe_recover formats labeled lines");
-        assert!(rec_lines.iter().any(|l| l.contains("Recovery: 1 of 1 recording(s) recovered")), "{rec_lines:?}");
-        assert!(rec_lines.iter().any(|l| l.contains("State: Recovered") && l.contains("Fragments: 4")), "{rec_lines:?}");
-        assert!(rec_lines.iter().any(|l| l.contains("Track 1: 120 sample(s)")), "{rec_lines:?}");
-        assert!(rec_lines.iter().all(|l| l.chars().count() <= 108), "{rec_lines:?}");
-        assert!(!rec_lines.iter().any(|l| l.trim() == "{" || l.contains("\"files\"")), "{rec_lines:?}");
+        assert!(
+            rec_lines
+                .iter()
+                .any(|l| l.contains("Recovery: 1 of 1 recording(s) recovered")),
+            "{rec_lines:?}"
+        );
+        assert!(
+            rec_lines
+                .iter()
+                .any(|l| l.contains("State: Recovered") && l.contains("Fragments: 4")),
+            "{rec_lines:?}"
+        );
+        assert!(
+            rec_lines
+                .iter()
+                .any(|l| l.contains("Track 1: 120 sample(s)")),
+            "{rec_lines:?}"
+        );
+        assert!(
+            rec_lines.iter().all(|l| l.chars().count() <= 108),
+            "{rec_lines:?}"
+        );
+        assert!(
+            !rec_lines
+                .iter()
+                .any(|l| l.trim() == "{" || l.contains("\"files\"")),
+            "{rec_lines:?}"
+        );
 
         let replay_sample = serde_json::json!({
             "format": "mp4",
@@ -26457,10 +30832,28 @@ mod operation_tests {
             &replay_sample.to_string(),
         )
         .expect("replay_save formats labeled lines");
-        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Standard Mode")), "{rep_lines:?}");
-        assert!(rep_lines.iter().any(|l| l.contains("requested 5 s") && l.contains("actual 4.967 s")), "{rep_lines:?}");
-        assert!(rep_lines.iter().all(|l| l.chars().count() <= 108), "{rep_lines:?}");
-        assert!(!rep_lines.iter().any(|l| l.trim() == "{" || l.contains("\"retention_grown\"")), "{rep_lines:?}");
+        assert!(
+            rep_lines
+                .iter()
+                .any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Standard Mode")),
+            "{rep_lines:?}"
+        );
+        assert!(
+            rep_lines
+                .iter()
+                .any(|l| l.contains("requested 5 s") && l.contains("actual 4.967 s")),
+            "{rep_lines:?}"
+        );
+        assert!(
+            rep_lines.iter().all(|l| l.chars().count() <= 108),
+            "{rep_lines:?}"
+        );
+        assert!(
+            !rep_lines
+                .iter()
+                .any(|l| l.trim() == "{" || l.contains("\"retention_grown\"")),
+            "{rep_lines:?}"
+        );
 
         let status_sample = serde_json::json!({
             "capture": {"running": false},
@@ -26485,9 +30878,22 @@ mod operation_tests {
             &status_sample.to_string(),
         )
         .expect("studio_status formats labeled lines");
-        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Standard Mode") && l.contains("12 s")), "{st_lines:?}");
-        assert!(st_lines.iter().all(|l| l.chars().count() <= 108), "{st_lines:?}");
-        assert!(!st_lines.iter().any(|l| l.trim() == "{" || l.contains("\"budget_bytes\"")), "{st_lines:?}");
+        assert!(
+            st_lines
+                .iter()
+                .any(|l| l.contains("Replay buffer: Standard Mode") && l.contains("12 s")),
+            "{st_lines:?}"
+        );
+        assert!(
+            st_lines.iter().all(|l| l.chars().count() <= 108),
+            "{st_lines:?}"
+        );
+        assert!(
+            !st_lines
+                .iter()
+                .any(|l| l.trim() == "{" || l.contains("\"budget_bytes\"")),
+            "{st_lines:?}"
+        );
 
         // Error formatting for replay_save and crash_safe_recover wraps cleanly with zero raw JSON.
         let (err_lines, _) = operation_result_lines(
@@ -26496,7 +30902,12 @@ mod operation_tests {
             "Error: crash_safe_recover: unknown field \"bogus\"",
         )
         .expect("crash_safe_recover error formats wrapped lines");
-        assert!(err_lines.iter().any(|l| l.starts_with("Error:") && l.contains("unknown field")), "{err_lines:?}");
+        assert!(
+            err_lines
+                .iter()
+                .any(|l| l.starts_with("Error:") && l.contains("unknown field")),
+            "{err_lines:?}"
+        );
     }
 
     #[test]
@@ -26554,10 +30965,18 @@ mod operation_tests {
             .expect("status response present");
         let lines = format_memory_budget_lines(resp, 7);
         assert!(lines.len() >= 5, "{lines:?}");
-        assert!(lines.iter().all(|(text, _, _)| !text.trim_start().starts_with('{')));
-        assert!(lines.iter().any(|(text, _, _)| text.starts_with("Memory budget:")));
-        assert!(lines.iter().any(|(text, _, _)| text.starts_with("Host memory:")));
-        assert!(lines.iter().any(|(text, _, _)| text.starts_with("Resident:")));
+        assert!(lines
+            .iter()
+            .all(|(text, _, _)| !text.trim_start().starts_with('{')));
+        assert!(lines
+            .iter()
+            .any(|(text, _, _)| text.starts_with("Memory budget:")));
+        assert!(lines
+            .iter()
+            .any(|(text, _, _)| text.starts_with("Host memory:")));
+        assert!(lines
+            .iter()
+            .any(|(text, _, _)| text.starts_with("Resident:")));
 
         // Network delivery: Deliver and Verify (including tampered failure) produce readable lines.
         let src = data.path.join("sample.bin");
@@ -26577,10 +30996,18 @@ mod operation_tests {
             .as_ref()
             .expect("deliver response present");
         let deliver_lines = format_network_delivery_lines(deliver_resp, 6);
-        assert!(deliver_lines.iter().any(|(t, _, _)| t.starts_with("Deliver: Verified")));
-        assert!(deliver_lines.iter().any(|(t, _, _)| t.starts_with("Destination:")));
-        assert!(deliver_lines.iter().any(|(t, _, _)| t.starts_with("SHA-256:")));
-        assert!(deliver_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')));
+        assert!(deliver_lines
+            .iter()
+            .any(|(t, _, _)| t.starts_with("Deliver: Verified")));
+        assert!(deliver_lines
+            .iter()
+            .any(|(t, _, _)| t.starts_with("Destination:")));
+        assert!(deliver_lines
+            .iter()
+            .any(|(t, _, _)| t.starts_with("SHA-256:")));
+        assert!(deliver_lines
+            .iter()
+            .all(|(t, _, _)| !t.trim_start().starts_with('{')));
 
         // Switching to Verify must strip deliver-only fields from the payload and show clean lines.
         app.action("op:action:verify").unwrap();
@@ -26597,7 +31024,9 @@ mod operation_tests {
             .as_ref()
             .expect("verify response present");
         let verify_lines = format_network_delivery_lines(verify_resp, 6);
-        assert!(verify_lines.iter().any(|(t, _, _)| t.starts_with("Verify: 1 verified  ·  0 failed")));
+        assert!(verify_lines
+            .iter()
+            .any(|(t, _, _)| t.starts_with("Verify: 1 verified  ·  0 failed")));
 
         // Tamper the delivered file: Verify fails honestly and GUI still renders readable failure lines.
         fs::write(dst.join("sample.bin"), vec![0x99u8; 4096]).unwrap();
@@ -26608,9 +31037,15 @@ mod operation_tests {
             .as_ref()
             .expect("failed verify response still parsed for GUI");
         let failed_lines = format_network_delivery_lines(failed_resp, 6);
-        assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("Verify: 0 verified  ·  1 failed")));
-        assert!(failed_lines.iter().any(|(t, _, _)| t.starts_with("FAILED  sample.bin")));
-        assert!(failed_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')));
+        assert!(failed_lines
+            .iter()
+            .any(|(t, _, _)| t.starts_with("Verify: 0 verified  ·  1 failed")));
+        assert!(failed_lines
+            .iter()
+            .any(|(t, _, _)| t.starts_with("FAILED  sample.bin")));
+        assert!(failed_lines
+            .iter()
+            .all(|(t, _, _)| !t.trim_start().starts_with('{')));
     }
 
     #[test]
@@ -26650,7 +31085,12 @@ mod operation_tests {
         )
         .expect("hw_encoder_tuning formats human-readable lines");
         assert!(tuning_lines[0].starts_with("Platform:"), "{tuning_lines:?}");
-        assert!(tuning_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{tuning_lines:?}");
+        assert!(
+            tuning_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{tuning_lines:?}"
+        );
 
         // Toggling hardware once turns it to false and sends hardware=false.
         app.action("op:toggle:hardware").unwrap();
@@ -26678,7 +31118,10 @@ mod operation_tests {
         )
         .expect("workload_scheduler formats human-readable lines");
         assert!(sched_lines[0].starts_with("Scheduler:"), "{sched_lines:?}");
-        assert!(sched_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{sched_lines:?}");
+        assert!(
+            sched_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{sched_lines:?}"
+        );
 
         // The kernel command too.
         app.action("op:kind:accel_kernels").unwrap();
@@ -26701,7 +31144,12 @@ mod operation_tests {
             kernel_lines[0].starts_with("Accelerator kernels:"),
             "{kernel_lines:?}"
         );
-        assert!(kernel_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{kernel_lines:?}");
+        assert!(
+            kernel_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{kernel_lines:?}"
+        );
     }
 
     #[test]
@@ -26755,8 +31203,14 @@ mod operation_tests {
         });
         let lines = format_accel_kernels_lines(&executed_payload);
         let joined = lines.join(" ");
-        assert!(joined.contains("accel ceiling 12.00 GiB / 24.00 GiB"), "{joined}");
-        assert!(joined.contains("CUDA (NVIDIA GeForce RTX 3090)"), "{joined}");
+        assert!(
+            joined.contains("accel ceiling 12.00 GiB / 24.00 GiB"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("CUDA (NVIDIA GeForce RTX 3090)"),
+            "{joined}"
+        );
         assert!(joined.contains("verified (max err 0)"), "{joined}");
         assert!(joined.contains("VRAM: 24.00 GiB"), "{joined}");
 
@@ -26793,7 +31247,10 @@ mod operation_tests {
         });
         let fb_lines = format_accel_kernels_lines(&fallback_payload).join("\n");
         assert!(fb_lines.contains("unified with system RAM"), "{fb_lines}");
-        assert!(fb_lines.contains("Fallback: no eligible accelerator"), "{fb_lines}");
+        assert!(
+            fb_lines.contains("Fallback: no eligible accelerator"),
+            "{fb_lines}"
+        );
     }
 
     #[test]
@@ -26840,7 +31297,12 @@ mod operation_tests {
             widget_lines[0].starts_with("Encoder telemetry"),
             "{widget_lines:?}"
         );
-        assert!(widget_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{widget_lines:?}");
+        assert!(
+            widget_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{widget_lines:?}"
+        );
     }
 
     #[test]
@@ -26849,7 +31311,8 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("metadata-panel");
         let root = data.path.join("media");
         fs::create_dir_all(&root).unwrap();
-        let image = disc_library::jpeg::encode(&[128; 8 * 8 * 3], 8, 8, &Default::default()).unwrap();
+        let image =
+            disc_library::jpeg::encode(&[128; 8 * 8 * 3], 8, 8, &Default::default()).unwrap();
         fs::write(root.join("picture.jpg"), image).unwrap();
         fs::write(root.join("broken.wav"), b"broken").unwrap();
         let mut app = App::new(start(true));
@@ -26858,36 +31321,64 @@ mod operation_tests {
         app.action("op:kind:media_metadata").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:field:path"));
-        for (key, value) in [("root", root.to_str().unwrap()), ("fields", "technical"), ("workers", "301")] {
+        for (key, value) in [
+            ("root", root.to_str().unwrap()),
+            ("fields", "technical"),
+            ("workers", "301"),
+        ] {
             let action = format!("op:field:{key}");
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
             app.action(&action).unwrap();
             app.input(value);
         }
         execute(&mut app, &mut canvas);
-        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(report["files_ok"], 1);
         assert_eq!(report["files_failed"], 1);
         assert_eq!(report["workers"], 301);
         assert_eq!(report["fields"], serde_json::json!(["technical"]));
         let (lines, _) = operation_result_lines("media_metadata", Some(report), "").unwrap();
-        assert!(lines.iter().any(|line| line.contains("width 8")), "{lines:?}");
-        assert!(lines.iter().any(|line| line.contains("Error:")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("width 8")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.contains("Error:")),
+            "{lines:?}"
+        );
         if let Some(path) = std::env::var_os("DISC_METADATA_PANEL_SNAPSHOT") {
             app.draw(&mut canvas);
-            let rgb = canvas.data().iter().flat_map(|pixel| {
-                [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8]
-            }).collect::<Vec<_>>();
-            fs::write(path, disc_library::jpeg::encode(&rgb, 1200, 750, &Default::default()).unwrap()).unwrap();
+            let rgb = canvas
+                .data()
+                .iter()
+                .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
+                .collect::<Vec<_>>();
+            fs::write(
+                path,
+                disc_library::jpeg::encode(&rgb, 1200, 750, &Default::default()).unwrap(),
+            )
+            .unwrap();
         }
 
         app.action("op:kind:library_search").unwrap();
         app.action("op:action:reindex").unwrap();
-        for (key, value) in [("root", root.to_str().unwrap()), ("fields", "technical"), ("refresh", "always")] {
+        for (key, value) in [
+            ("root", root.to_str().unwrap()),
+            ("fields", "technical"),
+            ("refresh", "always"),
+        ] {
             *app.operation.field_mut(key).unwrap() = value.into();
         }
         execute(&mut app, &mut canvas);
-        let index = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let index = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(index["action"], "reindex");
         assert_eq!(index["refresh"], "always");
         assert_eq!(index["documents"], 2);
@@ -26926,7 +31417,12 @@ mod operation_tests {
         app.draw(&mut canvas);
         assert_eq!(app.operation.kind, "library_catalog");
         assert_eq!(app.operation.action, "status");
-        for forbidden in ["op:action:send", "op:role:caller", "op:role:listener", "op:role:rendezvous"] {
+        for forbidden in [
+            "op:action:send",
+            "op:role:caller",
+            "op:role:listener",
+            "op:role:rendezvous",
+        ] {
             assert!(
                 !app.hits.iter().any(|h| h.action == forbidden),
                 "stale transport/SRT button {forbidden} still visible on library_catalog"
@@ -26949,16 +31445,30 @@ mod operation_tests {
         let default_cat = data.path.join("library-catalog");
         assert!(!default_cat.exists());
         execute(&mut app, &mut canvas);
-        assert!(!default_cat.exists(), "read-only status must not create library-catalog dir");
+        assert!(
+            !default_cat.exists(),
+            "read-only status must not create library-catalog dir"
+        );
         let (status_lines, _) = operation_result_lines(
             "library_catalog",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
         .expect("library_catalog status formats human-readable lines");
-        assert!(status_lines[0].starts_with("Library catalog status:"), "{status_lines:?}");
-        assert!(status_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{status_lines:?}");
-        assert!(status_lines.iter().all(|l| l.chars().count() <= 108), "{status_lines:?}");
+        assert!(
+            status_lines[0].starts_with("Library catalog status:"),
+            "{status_lines:?}"
+        );
+        assert!(
+            status_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{status_lines:?}"
+        );
+        assert!(
+            status_lines.iter().all(|l| l.chars().count() <= 108),
+            "{status_lines:?}"
+        );
 
         // 2. Scan: switches to scan action, enters root, formats labeled scan summary.
         app.action("op:action:scan").unwrap();
@@ -26973,10 +31483,22 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("library_catalog scan formats human-readable lines");
-        assert!(scan_lines[0].starts_with("Library catalog scan:"), "{scan_lines:?}");
-        assert!(scan_lines.iter().any(|l| l.starts_with("Changes:")), "{scan_lines:?}");
-        assert!(scan_lines.iter().any(|l| l.contains("Solo Film 2024")), "{scan_lines:?}");
-        assert!(scan_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{scan_lines:?}");
+        assert!(
+            scan_lines[0].starts_with("Library catalog scan:"),
+            "{scan_lines:?}"
+        );
+        assert!(
+            scan_lines.iter().any(|l| l.starts_with("Changes:")),
+            "{scan_lines:?}"
+        );
+        assert!(
+            scan_lines.iter().any(|l| l.contains("Solo Film 2024")),
+            "{scan_lines:?}"
+        );
+        assert!(
+            scan_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{scan_lines:?}"
+        );
 
         // 3. Save: source:path field is exposed in Operations tab and save succeeds cleanly.
         app.action("op:action:save").unwrap();
@@ -26991,16 +31513,28 @@ mod operation_tests {
         app.action("op:field:destination").unwrap();
         app.input(dest.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        assert!(dest.join("Kept.Film.2024.mp4").is_file(), "saved file landed on destination");
+        assert!(
+            dest.join("Kept.Film.2024.mp4").is_file(),
+            "saved file landed on destination"
+        );
         let (save_lines, _) = operation_result_lines(
             "library_catalog",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
         .expect("library_catalog save formats human-readable lines");
-        assert!(save_lines[0].starts_with("Library catalog save: verified and committed"), "{save_lines:?}");
-        assert!(save_lines.iter().any(|l| l.starts_with("SHA-256:")), "{save_lines:?}");
-        assert!(save_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{save_lines:?}");
+        assert!(
+            save_lines[0].starts_with("Library catalog save: verified and committed"),
+            "{save_lines:?}"
+        );
+        assert!(
+            save_lines.iter().any(|l| l.starts_with("SHA-256:")),
+            "{save_lines:?}"
+        );
+        assert!(
+            save_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{save_lines:?}"
+        );
 
         // 4. Delete Solo.Film.2024.mp4, rescan, then report marks it missing cleanly.
         fs::remove_file(&solo).unwrap();
@@ -27014,9 +31548,23 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("library_catalog report formats human-readable lines");
-        assert!(report_lines[0].starts_with("Library catalog report:") && report_lines[0].contains("1 missing"), "{report_lines:?}");
-        assert!(report_lines.iter().any(|l| l.starts_with("Missing:") && l.contains("Solo Film 2024")), "{report_lines:?}");
-        assert!(report_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{report_lines:?}");
+        assert!(
+            report_lines[0].starts_with("Library catalog report:")
+                && report_lines[0].contains("1 missing"),
+            "{report_lines:?}"
+        );
+        assert!(
+            report_lines
+                .iter()
+                .any(|l| l.starts_with("Missing:") && l.contains("Solo Film 2024")),
+            "{report_lines:?}"
+        );
+        assert!(
+            report_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{report_lines:?}"
+        );
 
         // 5. Recover: formats labeled recovery summary.
         app.action("op:action:recover").unwrap();
@@ -27027,9 +31575,20 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("library_catalog recover formats human-readable lines");
-        assert!(recover_lines[0].starts_with("Library catalog recovery:"), "{recover_lines:?}");
-        assert!(recover_lines.iter().any(|l| l.contains("Confirmed")), "{recover_lines:?}");
-        assert!(recover_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{recover_lines:?}");
+        assert!(
+            recover_lines[0].starts_with("Library catalog recovery:"),
+            "{recover_lines:?}"
+        );
+        assert!(
+            recover_lines.iter().any(|l| l.contains("Confirmed")),
+            "{recover_lines:?}"
+        );
+        assert!(
+            recover_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{recover_lines:?}"
+        );
 
         // 6. Error lines format cleanly with zero raw JSON.
         let (err_lines, _) = operation_result_lines(
@@ -27038,8 +31597,14 @@ mod operation_tests {
             "Error: library_catalog: unknown field \"bogus_field\"",
         )
         .expect("library_catalog error formats wrapped lines");
-        assert!(err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"), "{err_lines:?}");
-        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+        assert!(
+            err_lines[0].starts_with("Error:") && err_lines[0].contains("bogus_field"),
+            "{err_lines:?}"
+        );
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
     }
 
     #[test]
@@ -27134,7 +31699,9 @@ mod operation_tests {
                     .write_block(1, (idx as u64 * 1000) / 24, *keyframe, sample)
                     .unwrap();
             }
-            writer.finish(Some((frames.len() as u64 * 1000) / 24)).unwrap();
+            writer
+                .finish(Some((frames.len() as u64 * 1000) / 24))
+                .unwrap();
             assert_eq!(detect(path).unwrap(), SourceKind::Matroska);
             assert_eq!(probe(path).unwrap().size, (64, 64));
             assert_eq!(count_matroska_video_frames(path).unwrap(), 4);
@@ -27242,7 +31809,9 @@ mod operation_tests {
                 .any(|l| l.contains("Spotlight Shelf") && l.contains("0 item(s)")),
             "{created_lines:?}"
         );
-        assert!(created_lines.iter().all(|l| !l.trim_start().starts_with('{')));
+        assert!(created_lines
+            .iter()
+            .all(|l| !l.trim_start().starts_with('{')));
 
         // 3. Rename the collection through the native panel controls.
         app.action("op:action:rename_collection").unwrap();
@@ -27302,12 +31871,14 @@ mod operation_tests {
             "{grouped_lines:?}"
         );
         assert!(
-            grouped_lines
-                .iter()
-                .any(|l| l.contains("Journey") && l.contains("2 item(s)") && l.contains("automatic")),
+            grouped_lines.iter().any(|l| l.contains("Journey")
+                && l.contains("2 item(s)")
+                && l.contains("automatic")),
             "{grouped_lines:?}"
         );
-        assert!(grouped_lines.iter().all(|l| !l.trim_start().starts_with('{')));
+        assert!(grouped_lines
+            .iter()
+            .all(|l| !l.trim_start().starts_with('{')));
 
         // Sidecars were written for the grouped sequels and not for the standalone MKV.
         for sequel in [&journey_two, &journey_three] {
@@ -27373,7 +31944,8 @@ mod operation_tests {
         for (path, expected_digest) in digests_before {
             let actual = format!("{:x}", Sha256::digest(fs::read(path).unwrap()));
             assert_eq!(
-                actual, expected_digest,
+                actual,
+                expected_digest,
                 "encoded media {} must remain untouched",
                 path.display()
             );
@@ -27426,15 +31998,21 @@ mod operation_tests {
         assert_eq!(resp["mode"], serde_json::json!("YOLO"));
         let lines = format_memory_budget_lines(resp, 8);
         assert!(
-            lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{') && !t.contains("Live Config")),
+            lines
+                .iter()
+                .all(|(t, _, _)| !t.trim_start().starts_with('{') && !t.contains("Live Config")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|(t, _, _)| t.contains("YOLO mode") && t.contains("Unbounded")),
+            lines
+                .iter()
+                .any(|(t, _, _)| t.contains("YOLO mode") && t.contains("Unbounded")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|(t, _, _)| t.contains("Runtime:") && t.contains("Lifted (YOLO)")),
+            lines
+                .iter()
+                .any(|(t, _, _)| t.contains("Runtime:") && t.contains("Lifted (YOLO)")),
             "{lines:?}"
         );
 
@@ -27449,11 +32027,15 @@ mod operation_tests {
         assert_eq!(std_resp["mode"], serde_json::json!("Standard"));
         let std_lines = format_memory_budget_lines(std_resp, 8);
         assert!(
-            std_lines.iter().any(|(t, _, _)| t.contains("Standard mode")),
+            std_lines
+                .iter()
+                .any(|(t, _, _)| t.contains("Standard mode")),
             "{std_lines:?}"
         );
         assert!(
-            std_lines.iter().all(|(t, _, _)| !t.trim_start().starts_with('{')),
+            std_lines
+                .iter()
+                .all(|(t, _, _)| !t.trim_start().starts_with('{')),
             "{std_lines:?}"
         );
 
@@ -27465,7 +32047,12 @@ mod operation_tests {
             for &(w, h) in &[(1200, 750), (1600, 1100)] {
                 let mut c = Canvas::new(w, h);
                 app.draw(&mut c);
-                super::ui_tests::assert_clean_hit_geometry(&app, w, h, &format!("yolo-settings-tab-{tab}-{w}x{h}"));
+                super::ui_tests::assert_clean_hit_geometry(
+                    &app,
+                    w,
+                    h,
+                    &format!("yolo-settings-tab-{tab}-{w}x{h}"),
+                );
             }
         }
         app.action("cfg:tab:0").unwrap();
@@ -27496,15 +32083,24 @@ mod operation_tests {
             crate::memory_budget::UNBOUNDED_CEILING
         );
         let disk = fs::read_to_string(data.path.join("studio.json")).unwrap();
-        assert!(disk.contains("\"memory_budget.mode\":\"yolo\"") || disk.contains("\"yolo\""), "{disk}");
+        assert!(
+            disk.contains("\"memory_budget.mode\":\"yolo\"") || disk.contains("\"yolo\""),
+            "{disk}"
+        );
 
         // Search memory_budget.mode on Tab 4 (Disc, Tape & Compute): segmented control renders there too.
         app.action("cfg:tab:4").unwrap();
         app.action("cfg:search").unwrap();
         app.input("memory_budget.mode");
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "cfg:set:memory_budget.mode:yolo"));
-        assert!(app.hits.iter().any(|h| h.action == "cfg:set:memory_budget.mode:standard"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "cfg:set:memory_budget.mode:yolo"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "cfg:set:memory_budget.mode:standard"));
 
         // Switch back to Standard -> persists studio.json and restores 50% ceiling.
         app.action("cfg:set:memory_budget.mode:standard").unwrap();
@@ -27523,10 +32119,13 @@ mod operation_tests {
         app.input("hardware_decode.");
         app.draw(&mut canvas);
         assert!(
-            app.hits.iter().any(|h| h.action == "cfg:toggle:hardware_decode.av1_enabled"),
+            app.hits
+                .iter()
+                .any(|h| h.action == "cfg:toggle:hardware_decode.av1_enabled"),
             "Settings Tab 4 must expose toggle for hardware_decode.av1_enabled"
         );
-        app.action("cfg:toggle:hardware_decode.av1_enabled").unwrap();
+        app.action("cfg:toggle:hardware_decode.av1_enabled")
+            .unwrap();
         assert_eq!(
             app.studio_settings
                 .get_bool("hardware_decode.av1_enabled")
@@ -27542,7 +32141,8 @@ mod operation_tests {
             disk_after_hw.contains("hardware_decode.av1_enabled"),
             "GUI toggle must persist hardware_decode.av1_enabled to studio.json: {disk_after_hw}"
         );
-        app.action("cfg:toggle:hardware_decode.av1_enabled").unwrap();
+        app.action("cfg:toggle:hardware_decode.av1_enabled")
+            .unwrap();
         assert!(crate::media_pipeline::hardware_decode::hardware_decode_config().av1_enabled);
     }
 
@@ -28373,7 +32973,10 @@ mod operation_tests {
             .expect("audio_track_splitter status must succeed after Settings tab updates");
         assert_eq!(resp["action"], serde_json::json!("status"));
         assert_eq!(resp["defaults"]["padding_ms"], serde_json::json!(10_000));
-        assert_eq!(resp["defaults"]["min_silence_seconds"], serde_json::json!(30.0));
+        assert_eq!(
+            resp["defaults"]["min_silence_seconds"],
+            serde_json::json!(30.0)
+        );
         assert_eq!(
             resp["defaults"]["silence_threshold_db"],
             serde_json::json!(-120.0)
@@ -28548,8 +33151,10 @@ mod operation_tests {
 
         // 2. Settings tab validation rejects out-of-range audials_autotag.* values and clamps stepping.
         app.action("settings_page").unwrap();
-        app.action("cfg:set:audials_autotag.padding_ms:200").unwrap();
-        app.action("cfg:set:audials_autotag.output_format:flac").unwrap();
+        app.action("cfg:set:audials_autotag.padding_ms:200")
+            .unwrap();
+        app.action("cfg:set:audials_autotag.output_format:flac")
+            .unwrap();
         for invalid in [
             "cfg:set:audials_autotag.padding_ms:25000",
             "cfg:set:audials_autotag.min_silence_seconds:50",
@@ -28558,22 +33163,29 @@ mod operation_tests {
         ] {
             assert!(app.action(invalid).is_err(), "{invalid} must be refused");
         }
-        app.action("cfg:set:audials_autotag.padding_ms:20000").unwrap();
+        app.action("cfg:set:audials_autotag.padding_ms:20000")
+            .unwrap();
         app.action("cfg:inc:audials_autotag.padding_ms").unwrap();
         assert_eq!(
-            app.studio_settings.get_int("audials_autotag.padding_ms").unwrap(),
+            app.studio_settings
+                .get_int("audials_autotag.padding_ms")
+                .unwrap(),
             20_000
         );
-        app.action("cfg:set:audials_autotag.min_track_seconds:600").unwrap();
-        app.action("cfg:inc:audials_autotag.min_track_seconds").unwrap();
+        app.action("cfg:set:audials_autotag.min_track_seconds:600")
+            .unwrap();
+        app.action("cfg:inc:audials_autotag.min_track_seconds")
+            .unwrap();
         assert_eq!(
             app.studio_settings
                 .get_float("audials_autotag.min_track_seconds")
                 .unwrap(),
             600.0
         );
-        app.action("cfg:set:audials_autotag.min_track_seconds:0").unwrap();
-        app.action("cfg:set:audials_autotag.padding_ms:150").unwrap();
+        app.action("cfg:set:audials_autotag.min_track_seconds:0")
+            .unwrap();
+        app.action("cfg:set:audials_autotag.padding_ms:150")
+            .unwrap();
 
         // 3. Explicit GUI output_format overrides saved audials_autotag.output_format=flac.
         let mut samples = Vec::new();
@@ -28584,8 +33196,11 @@ mod operation_tests {
         let mut pcm = crate::audio_track_splitter::audio_codecs::PcmTrack::new(44_100, 1, samples);
         pcm.bit_depth = 16;
         let wav_path = data.path.join("gui_autotag.wav");
-        std::fs::write(&wav_path, crate::audio_track_splitter::stream::write_wav(&pcm).unwrap())
-            .unwrap();
+        std::fs::write(
+            &wav_path,
+            crate::audio_track_splitter::stream::write_wav(&pcm).unwrap(),
+        )
+        .unwrap();
 
         let ogg_dir = data.path.join("gui-autotag-ogg");
         app.action("operations_page").unwrap();
@@ -28618,11 +33233,12 @@ mod operation_tests {
             .fields
             .insert("output_dir".into(), flac_dir.display().to_string());
         execute(&mut app, &mut canvas);
-        let default_resp = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("GUI default split response missing: {}", app.operation.result));
+        let default_resp = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "GUI default split response missing: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(
             default_resp["output_format"],
             serde_json::json!("flac"),
@@ -28675,9 +33291,9 @@ mod operation_tests {
         let lines = format_restore_presets_lines(&list);
         assert_eq!(lines[0], "Restoration presets: 7");
         assert!(
-            lines
-                .iter()
-                .any(|l| l.contains("film-grain") && l.contains("Film grain") && l.contains("film material, 480 to 1080 lines")),
+            lines.iter().any(|l| l.contains("film-grain")
+                && l.contains("Film grain")
+                && l.contains("film material, 480 to 1080 lines")),
             "{lines:?}"
         );
 
@@ -28696,19 +33312,28 @@ mod operation_tests {
             "ai": registry_ai,
         });
         let lines = format_restore_presets_lines(&status);
-        assert!(lines.iter().any(|l| l == "Restore presets operation"), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("Actions: list, show, plan, apply, status")),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.contains("Presets: 7") && l.contains("containers: mp4")),
+            lines.iter().any(|l| l == "Restore presets operation"),
             "{lines:?}"
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("Defaults: preset film-grain") && l.contains("720 lines") && l.contains("AI refine off")),
+                .any(|l| l.contains("Actions: list, show, plan, apply, status")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Presets: 7") && l.contains("containers: mp4")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Defaults: preset film-grain")
+                    && l.contains("720 lines")
+                    && l.contains("AI refine off")),
             "{lines:?}"
         );
         assert!(
@@ -28734,7 +33359,8 @@ mod operation_tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("lost-preset (not in the catalog)") && l.contains("the preset's own")),
+                .any(|l| l.contains("lost-preset (not in the catalog)")
+                    && l.contains("the preset's own")),
             "{lines:?}"
         );
 
@@ -28751,20 +33377,33 @@ mod operation_tests {
             "ai": registry_ai,
         });
         let lines = format_restore_presets_lines(&show);
-        assert!(lines.iter().any(|l| l.starts_with("film-grain — Film grain")), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("Keeps the photographic grain")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("film-grain — Film grain")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("Class: film") && l.contains("source 480 lines")),
+            lines
+                .iter()
+                .any(|l| l.contains("Keeps the photographic grain")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Class: film") && l.contains("source 480 lines")),
             "{lines:?}"
         );
         assert!(
             {
                 // The recipe line wraps at the panel width, so read it across its wrapped lines.
                 let joined = lines.join(" ");
-                joined.contains("Recipe: block 0") && joined.contains("denoise 0.35 / 0.5 / 0.5") && joined.contains("grain preserved") && joined.contains("resampler bicubic") && joined.contains("fields progressive")
+                joined.contains("Recipe: block 0")
+                    && joined.contains("denoise 0.35 / 0.5 / 0.5")
+                    && joined.contains("grain preserved")
+                    && joined.contains("resampler bicubic")
+                    && joined.contains("fields progressive")
             },
             "{lines:?}"
         );
@@ -28778,7 +33417,9 @@ mod operation_tests {
         });
         let lines = format_restore_presets_lines(&show);
         assert!(
-            lines.iter().any(|l| l == "AI: peer-a refined the recipe (sharpen=0.2)"),
+            lines
+                .iter()
+                .any(|l| l == "AI: peer-a refined the recipe (sharpen=0.2)"),
             "{lines:?}"
         );
 
@@ -28792,14 +33433,28 @@ mod operation_tests {
             "ai": asked_ai,
         });
         let lines = format_restore_presets_lines(&plan);
-        assert!(lines.iter().any(|l| l.starts_with("Plan for dvd-480-to-1080")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("Source: s.mp4") && l.contains("128x96 h264")), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("Geometry: 128x96 to 1440x1080")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Plan for dvd-480-to-1080")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l == "AI: off — the deterministic recipe is in charge"),
+            lines
+                .iter()
+                .any(|l| l.contains("Source: s.mp4") && l.contains("128x96 h264")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Geometry: 128x96 to 1440x1080")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "AI: off — the deterministic recipe is in charge"),
             "{lines:?}"
         );
 
@@ -28828,19 +33483,28 @@ mod operation_tests {
             "audit": {"container": "mp4", "bytes": 37024, "clean": true, "findings": []},
         });
         let lines = format_restore_presets_lines(&apply);
-        assert!(lines.iter().any(|l| l.starts_with("Restored film-grain — Film grain")), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("Output: o.mp4") && l.contains("mp4") && l.contains("25 picture(s) at 12800/512 fps")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Restored film-grain — Film grain")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Output: o.mp4")
+                && l.contains("mp4")
+                && l.contains("25 picture(s) at 12800/512 fps")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Sound: 1 track(s)")
+                && l.contains("44100 Hz")
+                && l.contains("46080 sample(s)")),
             "{lines:?}"
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l.contains("Sound: 1 track(s)") && l.contains("44100 Hz") && l.contains("46080 sample(s)")),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.starts_with("Audit: mp4") && l.contains("clean")),
+                .any(|l| l.starts_with("Audit: mp4") && l.contains("clean")),
             "{lines:?}"
         );
         // A source without sound is reported as such, not silently skipped.
@@ -28850,11 +33514,15 @@ mod operation_tests {
         silent["audit"]["findings"] = serde_json::json!(["a finding"]);
         let lines = format_restore_presets_lines(&silent);
         assert!(
-            lines.iter().any(|l| l.contains("Sound: 0 track(s) on the source, none carried")),
+            lines
+                .iter()
+                .any(|l| l.contains("Sound: 0 track(s) on the source, none carried")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("Audit: mp4") && l.contains("findings")),
+            lines
+                .iter()
+                .any(|l| l.contains("Audit: mp4") && l.contains("findings")),
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("a finding")), "{lines:?}");
@@ -28887,7 +33555,8 @@ mod operation_tests {
         let mut sink = crate::container_recording::ContainerMediaSink::create(&source, options)
             .expect("the fixture sink is created");
         for _ in 0..3 {
-            sink.push_bgra(&vec![128u8; 64 * 48 * 4]).expect("a frame is pushed");
+            sink.push_bgra(&vec![128u8; 64 * 48 * 4])
+                .expect("a frame is pushed");
         }
         sink.finish().expect("the fixture is finished");
 
@@ -28912,7 +33581,12 @@ mod operation_tests {
         app.draw(&mut canvas);
 
         // The panel carries the operation's actions and fields as controls.
-        for action in ["op:action:list", "op:field:id", "op:field:source", "op:field:output"] {
+        for action in [
+            "op:action:list",
+            "op:field:id",
+            "op:field:source",
+            "op:field:output",
+        ] {
             assert!(
                 app.hits.iter().any(|h| h.action == action),
                 "the panel is missing {action}"
@@ -28932,13 +33606,12 @@ mod operation_tests {
             .expect("list response present");
         let lines = format_restore_presets_lines(resp);
         assert!(
-            lines.iter().any(|l| l.starts_with("Restoration presets: 7")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Restoration presets: 7")),
             "{lines:?}"
         );
-        assert!(
-            lines.iter().any(|l| l.contains("film-grain")),
-            "{lines:?}"
-        );
+        assert!(lines.iter().any(|l| l.contains("film-grain")), "{lines:?}");
         assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
 
         // plan with only the source named: the saved settings fill the gaps.
@@ -28961,11 +33634,15 @@ mod operation_tests {
         assert_eq!(resp["plan"]["oh"].as_u64(), Some(720));
         let lines = format_restore_presets_lines(resp);
         assert!(
-            lines.iter().any(|l| l.starts_with("Plan for tape-interlaced")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Plan for tape-interlaced")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("Geometry: 64x48 to 960x720")),
+            lines
+                .iter()
+                .any(|l| l.contains("Geometry: 64x48 to 960x720")),
             "{lines:?}"
         );
 
@@ -29010,7 +33687,9 @@ mod operation_tests {
             .expect("show response present");
         let lines = format_restore_presets_lines(resp);
         assert!(
-            lines.iter().any(|l| l.starts_with("film-grain — Film grain")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("film-grain — Film grain")),
             "{lines:?}"
         );
 
@@ -29046,7 +33725,9 @@ mod operation_tests {
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("Audit: mp4") && l.contains("clean")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("Audit: mp4") && l.contains("clean")),
             "{lines:?}"
         );
         assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
@@ -29055,12 +33736,18 @@ mod operation_tests {
             .unwrap()
             .join("bloat/tmp/disc-library-restore-presets-ui.png");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        std::fs::write(
+            &path,
+            crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+        )
+        .unwrap();
 
         // Invalid input after a successful run clears stale last_response and shows a clean Error line.
         assert!(app.operation.last_response.is_some());
         app.action("op:action:plan").unwrap();
-        app.operation.fields.insert("target_height".into(), "not-a-number".into());
+        app.operation
+            .fields
+            .insert("target_height".into(), "not-a-number".into());
         app.action("op:execute").unwrap();
         assert!(
             app.operation.last_response.is_none(),
@@ -29078,11 +33765,19 @@ mod operation_tests {
         )
         .expect("restore_presets error renders structured Details lines");
         assert_eq!(label, "Details");
-        assert!(err_lines.iter().any(|l| l.starts_with("Error: ")), "{err_lines:?}");
-        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+        assert!(
+            err_lines.iter().any(|l| l.starts_with("Error: ")),
+            "{err_lines:?}"
+        );
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
 
         // Execution failure (unknown preset) also leaves last_response cleared and renders an Error line.
-        app.operation.fields.insert("target_height".into(), "".into());
+        app.operation
+            .fields
+            .insert("target_height".into(), "".into());
         app.operation.id = "no-such-preset".into();
         execute(&mut app, &mut canvas);
         assert!(
@@ -29102,10 +33797,15 @@ mod operation_tests {
         .expect("restore_presets backend error renders structured Details lines");
         assert_eq!(label, "Details");
         assert!(
-            err_lines.iter().any(|l| l.starts_with("Error: ") && l.contains("no-such-preset")),
+            err_lines
+                .iter()
+                .any(|l| l.starts_with("Error: ") && l.contains("no-such-preset")),
             "{err_lines:?}"
         );
-        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
     }
 
     #[test]
@@ -29124,8 +33824,14 @@ mod operation_tests {
 
         // Operations declaration exposes screen_width and screen_height.
         let declared_fields = widget_list("layout_scaling", "fields");
-        assert!(declared_fields.contains(&"screen_width:uint"), "{declared_fields:?}");
-        assert!(declared_fields.contains(&"screen_height:uint"), "{declared_fields:?}");
+        assert!(
+            declared_fields.contains(&"screen_width:uint"),
+            "{declared_fields:?}"
+        );
+        assert!(
+            declared_fields.contains(&"screen_height:uint"),
+            "{declared_fields:?}"
+        );
 
         // 1. Profile action with pinned scale renders human-readable labels and zero raw JSON.
         app.action("op:choice:action:profile").unwrap();
@@ -29150,10 +33856,22 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("layout_scaling formats human-readable lines");
-        assert!(lines.iter().any(|l| l.starts_with("Display scale profile")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("Metrics (px):")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("Typography (px):")), "{lines:?}");
-        assert!(lines.iter().all(|l| !l.contains('{') && !l.contains('}')), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Display scale profile")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Metrics (px):")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Typography (px):")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
 
         // 2. Fit-window action with screen_width/screen_height renders clean fit summary.
         app.action("op:choice:action:fit_window_to_screen").unwrap();
@@ -29162,71 +33880,133 @@ mod operation_tests {
         app.action("op:field:screen_height").unwrap();
         app.input("1080");
         execute(&mut app, &mut canvas);
-        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        assert!(
+            !app.operation.result.contains('{'),
+            "{}",
+            app.operation.result
+        );
         let (fit_lines, _) = operation_result_lines(
             "layout_scaling",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
         .expect("fit_window_to_screen formats human-readable lines");
-        assert!(fit_lines.iter().any(|l| l.contains("Fit window to screen")), "{fit_lines:?}");
-        assert!(fit_lines.iter().any(|l| l.contains("Fitted:")), "{fit_lines:?}");
-        assert!(fit_lines.iter().any(|l| l.contains("1920x1080")), "{fit_lines:?}");
+        assert!(
+            fit_lines.iter().any(|l| l.contains("Fit window to screen")),
+            "{fit_lines:?}"
+        );
+        assert!(
+            fit_lines.iter().any(|l| l.contains("Fitted:")),
+            "{fit_lines:?}"
+        );
+        assert!(
+            fit_lines.iter().any(|l| l.contains("1920x1080")),
+            "{fit_lines:?}"
+        );
         assert!(fit_lines.iter().all(|l| !l.contains('{')), "{fit_lines:?}");
 
         // 3. Focus-order action renders clean focus navigation lines.
         app.action("op:choice:action:focus_order").unwrap();
         execute(&mut app, &mut canvas);
-        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        assert!(
+            !app.operation.result.contains('{'),
+            "{}",
+            app.operation.result
+        );
         let (focus_lines, _) = operation_result_lines(
             "layout_scaling",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
         .expect("focus_order formats human-readable lines");
-        assert!(focus_lines.iter().any(|l| l.contains("Keyboard focus order")), "{focus_lines:?}");
-        assert!(focus_lines.iter().any(|l| l.contains("Controls:")), "{focus_lines:?}");
-        assert!(focus_lines.iter().all(|l| !l.contains('{')), "{focus_lines:?}");
+        assert!(
+            focus_lines
+                .iter()
+                .any(|l| l.contains("Keyboard focus order")),
+            "{focus_lines:?}"
+        );
+        assert!(
+            focus_lines.iter().any(|l| l.contains("Controls:")),
+            "{focus_lines:?}"
+        );
+        assert!(
+            focus_lines.iter().all(|l| !l.contains('{')),
+            "{focus_lines:?}"
+        );
 
         // 4. Restore-default-scale action renders clean lines.
-        app.action("op:choice:action:restore_default_scale").unwrap();
+        app.action("op:choice:action:restore_default_scale")
+            .unwrap();
         execute(&mut app, &mut canvas);
-        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        assert!(
+            !app.operation.result.contains('{'),
+            "{}",
+            app.operation.result
+        );
         let (restore_lines, _) = operation_result_lines(
             "layout_scaling",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
         .expect("restore_default_scale formats human-readable lines");
-        assert!(restore_lines.iter().any(|l| l.contains("Default scale restored")), "{restore_lines:?}");
-        assert!(restore_lines.iter().all(|l| !l.contains('{')), "{restore_lines:?}");
+        assert!(
+            restore_lines
+                .iter()
+                .any(|l| l.contains("Default scale restored")),
+            "{restore_lines:?}"
+        );
+        assert!(
+            restore_lines.iter().all(|l| !l.contains('{')),
+            "{restore_lines:?}"
+        );
 
         // 5. Out-of-range DPI fails cleanly in Operations GUI, clears stale last_response, and shows an Error line.
         app.action("op:choice:action:profile").unwrap();
-        app.operation.fields.insert("display_dpi".into(), "600".into());
+        app.operation
+            .fields
+            .insert("display_dpi".into(), "600".into());
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
-        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
-        assert!(!app.operation.result.contains('{'), "{}", app.operation.result);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "{}",
+            app.operation.result
+        );
+        assert!(
+            !app.operation.result.contains('{'),
+            "{}",
+            app.operation.result
+        );
         let (err_lines, _) = operation_result_lines(
             "layout_scaling",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
         .expect("error renders cleanly");
-        assert!(err_lines.iter().any(|l| l.starts_with("Error:")), "{err_lines:?}");
+        assert!(
+            err_lines.iter().any(|l| l.starts_with("Error:")),
+            "{err_lines:?}"
+        );
 
         // 6. Invalid field syntax (failing payload() before execution) also clears stale last_response and shows Error.
-        app.operation.fields.insert("display_dpi".into(), "144".into());
+        app.operation
+            .fields
+            .insert("display_dpi".into(), "144".into());
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
-        app.operation.fields.insert("display_dpi".into(), "not-a-number".into());
+        app.operation
+            .fields
+            .insert("display_dpi".into(), "not-a-number".into());
         execute(&mut app, &mut canvas);
         assert!(
             app.operation.last_response.is_none(),
             "stale last_response must be cleared on invalid input"
         );
-        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "{}",
+            app.operation.result
+        );
         let (syntax_err_lines, _) = operation_result_lines(
             "layout_scaling",
             app.operation.last_response.as_ref(),
@@ -29238,7 +34018,9 @@ mod operation_tests {
             "{syntax_err_lines:?}"
         );
         assert!(
-            syntax_err_lines.iter().all(|l| !l.starts_with("Display scale profile")),
+            syntax_err_lines
+                .iter()
+                .all(|l| !l.starts_with("Display scale profile")),
             "stale profile must not be rendered on invalid input: {syntax_err_lines:?}"
         );
     }
@@ -29250,7 +34032,8 @@ mod operation_tests {
         let path = data.path.join("capture.disctape");
         let order = crate::vhs_restore::FieldOrder::TopFieldFirst;
         let mut tape = crate::vhs_restore::Container::new(64, 64, order);
-        tape.frames.push(crate::vhs_restore::Clip::new(64, 64, order));
+        tape.frames
+            .push(crate::vhs_restore::Clip::new(64, 64, order));
         crate::vhs_restore::write_container(&path, &tape).unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -29260,7 +34043,10 @@ mod operation_tests {
         app.input(path.to_str().unwrap());
         assert_eq!(app.operation.action, "probe");
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["family"], "disctape");
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["family"],
+            "disctape"
+        );
         app.action("op:action:inspect").unwrap();
         app.action("op:field:sources").unwrap();
         app.input(path.to_str().unwrap());
@@ -29272,7 +34058,10 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         let batch = app.operation.last_response.as_ref().unwrap();
         assert_eq!(batch["sources"], 2);
-        assert_eq!(batch["workers"], crate::memory_budget::host_cpu_cores().min(2));
+        assert_eq!(
+            batch["workers"],
+            crate::memory_budget::host_cpu_cores().min(2)
+        );
         assert!(batch["resource_mode"].is_string());
         assert!(batch["files"][0]["demux"]["packet_list"].is_array());
         let batch_lines = format_legacy_intake_lines(batch);
@@ -29282,7 +34071,11 @@ mod operation_tests {
         );
         for action in ["demux", "convert", "remux"] {
             app.action(&format!("op:action:{action}")).unwrap();
-            let target = data.path.join(if action == "demux" { action.to_owned() } else { format!("{action}.mkv") });
+            let target = data.path.join(if action == "demux" {
+                action.to_owned()
+            } else {
+                format!("{action}.mkv")
+            });
             app.operation.output.clear();
             app.action("op:field:output").unwrap();
             app.input(target.to_str().unwrap());
@@ -29299,7 +34092,8 @@ mod operation_tests {
                 app.action("op:field:audio_resync_ms").unwrap();
                 app.input("900000");
             }
-            let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            let request: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
             assert!(request.get("sources").is_none());
             assert!(
                 request.get("workers").is_none(),
@@ -29321,17 +34115,29 @@ mod operation_tests {
                 assert_eq!(answer["audio_resync_ms"], 900_000);
             }
             let lines = format_legacy_intake_lines(answer);
-            assert!(lines.iter().any(|s| s.contains(if action == "demux" { "Demux" } else { "Output" })));
+            assert!(lines.iter().any(|s| s.contains(if action == "demux" {
+                "Demux"
+            } else {
+                "Output"
+            })));
         }
         if let Some(image) = std::env::var_os("DISC_INTAKE_PANEL_IMAGE") {
-            std::fs::write(image, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+            std::fs::write(
+                image,
+                crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+            )
+            .unwrap();
         }
         // Reusing the destination must fail locally and clear the last result.
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
         app.action("op:action:probe").unwrap();
         execute(&mut app, &mut canvas);
-        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        assert!(
+            app.operation.last_response.is_some(),
+            "{}",
+            app.operation.result
+        );
     }
 
     #[test]
@@ -29435,8 +34241,7 @@ mod operation_tests {
         app.input("9999999");
         app.action("op:execute").unwrap();
         assert!(
-            app.operation.last_response.is_none()
-                && app.operation.result.starts_with("Error:"),
+            app.operation.last_response.is_none() && app.operation.result.starts_with("Error:"),
             "Out-of-bounds head_switch must fail in Operations tab: {}",
             app.operation.result
         );
@@ -29493,7 +34298,10 @@ mod operation_tests {
             .expect("disc_mastering in operations");
         app.action(&format!("op:page:{}", disc_idx / 4)).unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:kind:disc_mastering"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:kind:disc_mastering"));
         app.action("op:kind:disc_mastering").unwrap();
         app.draw(&mut canvas);
         for action in [
@@ -29508,7 +34316,10 @@ mod operation_tests {
             "op:action:burn_disc",
             "op:action:burn_audio_cd",
         ] {
-            assert!(app.hits.iter().any(|h| h.action == action), "missing {action}");
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "missing {action}"
+            );
         }
         let sample = data.path.join("archive.txt");
         let iso_out = data.path.join("gui_master.iso");
@@ -29582,7 +34393,9 @@ mod operation_tests {
         app.draw(&mut canvas);
 
         // Also verify out-of-range u32 wrap attempt (4294967297) is rejected in GUI execution!
-        app.operation.fields.insert("write_speed".into(), "4294967297".into());
+        app.operation
+            .fields
+            .insert("write_speed".into(), "4294967297".into());
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
         assert!(
@@ -29663,8 +34476,7 @@ mod operation_tests {
                 assert!(
                     !overlap,
                     "controls {:?} and {:?} overlap at pinned 2.0 on 2560x1440",
-                    a.action,
-                    b.action
+                    a.action, b.action
                 );
             }
         }
@@ -29878,14 +34690,17 @@ mod operation_tests {
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|hit| hit.action == "op:ab:open"));
         if let Some(path) = std::env::var_os("DISC_AB_PREVIEW_SNAPSHOT") {
-            let form=std::path::PathBuf::from(path).with_file_name("form.png");
+            let form = std::path::PathBuf::from(path).with_file_name("form.png");
             canvas.save_snapshot(form.to_str().unwrap(), "operations-ab-form");
         }
         app.action("op:ab:open").unwrap();
         assert!(app.operation.ab_pair.is_some(), "{}", app.operation.result);
         app.draw(&mut canvas);
         if let Some(path) = std::env::var_os("DISC_AB_PREVIEW_SNAPSHOT") {
-            canvas.save_snapshot(path.to_str().expect("snapshot path"), "operations-ab-preview");
+            canvas.save_snapshot(
+                path.to_str().expect("snapshot path"),
+                "operations-ab-preview",
+            );
         }
         assert!(app.hits.iter().any(|hit| hit.action == "op:ab:split"));
         assert!(app.hits.iter().any(|hit| hit.action == "op:ab:scrub"));
@@ -29894,7 +34709,8 @@ mod operation_tests {
         app.action("op:ab:alignment").unwrap();
         assert_eq!(app.operation.field("alignment"), "time");
         assert!(app.operation.ab_pair.is_some(), "{}", app.operation.result);
-        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let request: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(request["alignment"], "time");
         assert_eq!(request["reference"], "second");
         app.action("op:ab:close").unwrap();
@@ -29964,14 +34780,21 @@ mod operation_tests {
             lines.iter().all(|l| l.chars().count() <= 108),
             "wrapped lines must fit Operations panel: {lines:?}"
         );
-        assert!(lines[0].contains("Split vertical") && lines[0].contains("32x32"), "{lines:?}");
+        assert!(
+            lines[0].contains("Split vertical") && lines[0].contains("32x32"),
+            "{lines:?}"
+        );
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("PSNR") && l.contains("SSIM")),
+            lines
+                .iter()
+                .any(|l| l.contains("PSNR") && l.contains("SSIM")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("MSE") && l.contains("MAE") && l.contains("Max delta")),
+            lines
+                .iter()
+                .any(|l| l.contains("MSE") && l.contains("MAE") && l.contains("Max delta")),
             "{lines:?}"
         );
         let joined_lines: String = lines.concat();
@@ -29996,7 +34819,10 @@ mod operation_tests {
         .expect("ab_compare error formats cleanly");
         assert_eq!(err_label, "Details");
         assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
-        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
     }
 
     #[test]
@@ -30105,11 +34931,12 @@ mod operation_tests {
         app.action("op:toggle:metrics").unwrap();
 
         execute(&mut app, &mut canvas);
-        let resp = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("ab_compare GUI run should succeed, got: {}", app.operation.result));
+        let resp = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ab_compare GUI run should succeed, got: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(
             resp["mode"].as_str(),
             Some("split_vertical"),
@@ -30241,11 +35068,12 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         app.input(out_inherited.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        let resp_vfr = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("ab_compare VFR run should succeed: {}", app.operation.result));
+        let resp_vfr = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ab_compare VFR run should succeed: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(
             resp_vfr["encode"]["cfr"],
             serde_json::json!(false),
@@ -30337,11 +35165,12 @@ mod operation_tests {
 
         app.operation.output = out_overridden.to_str().unwrap().to_owned();
         execute(&mut app, &mut canvas);
-        let resp_cfr = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("ab_compare CFR override run should succeed: {}", app.operation.result));
+        let resp_cfr = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ab_compare CFR override run should succeed: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(
             resp_cfr["encode"]["cfr"],
             serde_json::json!(true),
@@ -30428,12 +35257,16 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         app.input(out_saved.to_str().unwrap());
         execute(&mut app, &mut canvas);
-        let resp_saved = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("ab_compare GUI run should succeed: {}", app.operation.result));
-        assert_eq!(resp_saved["encode"]["fps"], serde_json::json!([30_000, 1001]));
+        let resp_saved = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ab_compare GUI run should succeed: {}",
+                app.operation.result
+            )
+        });
+        assert_eq!(
+            resp_saved["encode"]["fps"],
+            serde_json::json!([30_000, 1001])
+        );
         let lines_saved = format_ab_compare_lines(resp_saved);
         assert!(
             lines_saved.iter().any(|l| l.contains("30000/1001 fps")),
@@ -30447,11 +35280,12 @@ mod operation_tests {
         app.input("60");
         app.operation.output = out_explicit.to_str().unwrap().to_owned();
         execute(&mut app, &mut canvas);
-        let resp_explicit = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("ab_compare explicit 60 fps run should succeed: {}", app.operation.result));
+        let resp_explicit = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ab_compare explicit 60 fps run should succeed: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(resp_explicit["encode"]["fps"], serde_json::json!([60, 1]));
         let lines_explicit = format_ab_compare_lines(resp_explicit);
         assert!(
@@ -30461,14 +35295,17 @@ mod operation_tests {
 
         // 3. Explicit GUI output_fps="auto" overrides saved 30000/1001 back to 25 fps still default.
         let out_auto = data.path.join("gui_auto_still.mp4");
-        app.operation.fields.insert("output_fps".into(), "auto".into());
+        app.operation
+            .fields
+            .insert("output_fps".into(), "auto".into());
         app.operation.output = out_auto.to_str().unwrap().to_owned();
         execute(&mut app, &mut canvas);
-        let resp_auto = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("ab_compare auto fps run should succeed: {}", app.operation.result));
+        let resp_auto = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "ab_compare auto fps run should succeed: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(resp_auto["encode"]["fps"], serde_json::json!([25, 1]));
     }
 
@@ -30538,7 +35375,10 @@ mod operation_tests {
                     !line.trim_start().starts_with('{'),
                     "{label}: raw JSON line {line:?}"
                 );
-                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+                assert!(
+                    line.chars().count() <= 108,
+                    "{label}: unwrapped line {line:?}"
+                );
             }
             lines
         };
@@ -30557,9 +35397,14 @@ mod operation_tests {
         // 3. Add destination via segmented protocol choice + masked stream_key field.
         app.action("op:action:add").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:choice:protocol:whip"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:choice:protocol:whip"));
         assert!(
-            app.hits.iter().any(|h| h.action == "op:choice:protocol:rist"),
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:protocol:rist"),
             "streaming_outputs Operations tab must offer segmented RIST protocol button"
         );
         app.action("op:choice:protocol:whip").unwrap();
@@ -30606,13 +35451,21 @@ mod operation_tests {
             app.operation.result
         );
         assert!(
-            fanout_lines.iter().any(|l| l.contains("video test_pattern")),
+            fanout_lines
+                .iter()
+                .any(|l| l.contains("video test_pattern")),
             "fan-out lines must identify actual media source: {fanout_lines:?}"
         );
         let (whip_auth, whip_rtp_count, whip_deleted) = server_thread.join().unwrap();
         assert_eq!(whip_auth, format!("Bearer {secret}"));
-        assert!(whip_rtp_count >= 2, "RFC 9725 WHIP server must decrypt >=2 SRTP packets, got {whip_rtp_count}");
-        assert!(whip_deleted, "RFC 9725 WHIP server must receive DELETE teardown");
+        assert!(
+            whip_rtp_count >= 2,
+            "RFC 9725 WHIP server must decrypt >=2 SRTP packets, got {whip_rtp_count}"
+        );
+        assert!(
+            whip_deleted,
+            "RFC 9725 WHIP server must receive DELETE teardown"
+        );
         // Verify studio.json on disk never holds the plaintext stream key!
         let studio_on_disk =
             std::fs::read_to_string(crate::queue::home().join("studio.json")).unwrap_or_default();
@@ -30691,38 +35544,182 @@ mod operation_tests {
     }
 
     #[test]
+    fn silence_splitting_panel_previews_exports_and_recovers() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("silence-panel");
+        let source = data.path.join("program.wav");
+        crate::recorded_break::recording(&source, true);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("cfg:set:silence_splitting.threshold_db:-45.5")
+            .unwrap();
+        app.action("cfg:set:silence_splitting.workers:5").unwrap();
+        app.action("operations_page").unwrap();
+        let page = operation_names()
+            .iter()
+            .position(|k| *k == "silence_splitting")
+            .unwrap()
+            / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:kind:silence_splitting"));
+        app.action("op:kind:silence_splitting").unwrap();
+        assert_eq!(app.operation.remap_defaults["threshold_db"], -45.5);
+        assert_eq!(app.operation.action, "analyze");
+        assert!(!app.operation.visible_fields().contains(&"output:path"));
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("threshold_db", "-52.25"),
+            ("min_silence_ms", "850"),
+            ("min_segment_ms", "2000"),
+            ("keep_silence_ms", "125"),
+            ("audio_track", "1"),
+            ("workers", "3"),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["segment_count"], 3);
+        assert_eq!(response["segments"][0]["end_ms"], 5125);
+        assert_eq!(response["workers"], 3);
+        assert_eq!(response["threshold_db"], -52.25);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_SILENCE_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                fs::write(
+                    path,
+                    crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+                )
+                .unwrap();
+            }
+        };
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "preview");
+        for action in ["analyze", "split", "trim", "chapters"] {
+            assert!(app
+                .hits
+                .iter()
+                .any(|h| h.action == format!("op:action:{action}")));
+        }
+        for (action, name) in [
+            ("split", "tracks"),
+            ("trim", "trim.wav"),
+            ("chapters", "chapters.xml"),
+        ] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let path = data.path.join(name);
+            app.action("op:field:output").unwrap();
+            app.input(path.to_str().unwrap());
+            if action == "split" {
+                app.draw(&mut canvas);
+                snapshot(&mut canvas, "tracks");
+                for control in [
+                    "op:field:source",
+                    "op:pick:source",
+                    "op:field:output",
+                    "op:pick:output",
+                    "op:field:threshold_db",
+                    "op:field:min_silence_ms",
+                    "op:field:keep_silence_ms",
+                    "op:field:min_segment_ms",
+                    "op:field:audio_track",
+                    "op:field:workers",
+                    "op:toggle:overwrite",
+                    "op:execute",
+                ] {
+                    assert!(app.hits.iter().any(|h| h.action == control), "{control}");
+                }
+                app.action("op:toggle:overwrite").unwrap();
+                assert!(app.operation.effective_bool("overwrite"));
+                app.draw(&mut canvas);
+                snapshot(&mut canvas, "options");
+            }
+            execute(&mut app, &mut canvas);
+            assert!(path.exists(), "{}", app.operation.result);
+            assert!(!app.operation.effective_bool("overwrite"));
+            assert_eq!(
+                app.operation.last_response.as_ref().unwrap()["action"],
+                action
+            );
+        }
+        app.action("op:action:analyze").unwrap();
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none() && app.operation.result.contains("Cannot open")
+        );
+        app.operation.source = source.display().to_string();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-silence").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["segment_count"],
+            3
+        );
+    }
+
+    #[test]
     fn ad_breaks_panel_runs_auto_and_professional_review() {
         let _guard = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("break-panel");
         let source = data.path.join("program.wav");
         crate::recorded_break::recording(&source, true);
         let mut app = App::new(start(true));
-        let mut canvas = Canvas::new(1440,900);
+        let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
         app.action("op:kind:ad_breaks").unwrap();
         app.action("op:field:source").unwrap();
         app.input(source.to_str().unwrap());
-        assert_eq!(app.operation.visible_fields(), ["source:path","output:path"]);
+        assert_eq!(
+            app.operation.visible_fields(),
+            ["source:path", "output:path"]
+        );
         execute(&mut app, &mut canvas);
-        assert!(data.path.join("program.clean.wav").is_file(), "{}",app.operation.result);
+        assert!(
+            data.path.join("program.clean.wav").is_file(),
+            "{}",
+            app.operation.result
+        );
         app.action("capmode:professional").unwrap();
         app.action("operations_page").unwrap();
         app.action("op:action:analyze").unwrap();
         app.action("op:field:silence_db").unwrap();
         app.input("-52");
-        execute(&mut app,&mut canvas);
-        assert_eq!(app.operation.rows["cuts"][0]["start_ms"],5500);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["thresholds"]["silence_db"],-52);
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.rows["cuts"][0]["start_ms"], 5500);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["thresholds"]["silence_db"],
+            -52
+        );
         app.action("op:action:export").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h|h.action=="op:list:cuts"));
+        assert!(app.hits.iter().any(|h| h.action == "op:list:cuts"));
         if let Some(path) = std::env::var_os("DISC_TEST_CHAPTER_CANVAS") {
-            std::fs::write(path, crate::snapshot_png::encode(1440,900,canvas.data(),&[])).unwrap();
+            std::fs::write(
+                path,
+                crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+            )
+            .unwrap();
         }
         app.action("op:list:cuts").unwrap();
         app.action("op:review:0").unwrap();
         app.action("op:row-close").unwrap();
-        assert_eq!(app.operation.rows["cuts"][0]["start_ms"],5500);
+        assert_eq!(app.operation.rows["cuts"][0]["start_ms"], 5500);
         app.action("op:list:cuts").unwrap();
         app.action("op:review:0").unwrap();
         app.action("op:row-undo").unwrap();
@@ -30747,13 +35744,16 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         let output = data.path.join("review.wav");
         app.input(output.to_str().unwrap());
-        execute(&mut app,&mut canvas);
-        assert!(output.is_file(), "{}",app.operation.result);
+        execute(&mut app, &mut canvas);
+        assert!(output.is_file(), "{}", app.operation.result);
         let v = app.operation.last_response.as_ref().unwrap();
-        assert_eq!(v["duration_ms"],11300);
-        assert_eq!(v["markers"].as_array().unwrap().last().unwrap()["at_ms"],7300);
-        let (lines,_) = operation_result_lines("ad_breaks",Some(v),"").unwrap();
-        assert!(lines.iter().any(|s|s.contains("After")));
+        assert_eq!(v["duration_ms"], 11300);
+        assert_eq!(
+            v["markers"].as_array().unwrap().last().unwrap()["at_ms"],
+            7300
+        );
+        let (lines, _) = operation_result_lines("ad_breaks", Some(v), "").unwrap();
+        assert!(lines.iter().any(|s| s.contains("After")));
     }
 
     #[test]
@@ -30770,27 +35770,45 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:ad_breaks").unwrap();
         assert_eq!(
-            app.operation.break_defaults.get("silence_ms").map(String::as_str),
+            app.operation
+                .break_defaults
+                .get("silence_ms")
+                .map(String::as_str),
             Some("Default  600")
         );
         assert_eq!(
-            app.operation.break_defaults.get("black_ms").map(String::as_str),
+            app.operation
+                .break_defaults
+                .get("black_ms")
+                .map(String::as_str),
             Some("Default  300")
         );
         assert_eq!(
-            app.operation.break_defaults.get("repeat_ms").map(String::as_str),
+            app.operation
+                .break_defaults
+                .get("repeat_ms")
+                .map(String::as_str),
             Some("Default  2500")
         );
         assert_eq!(
-            app.operation.break_defaults.get("snap_ms").map(String::as_str),
+            app.operation
+                .break_defaults
+                .get("snap_ms")
+                .map(String::as_str),
             Some("Default  2000")
         );
         assert_eq!(
-            app.operation.break_defaults.get("stream_chunk_bytes").map(String::as_str),
+            app.operation
+                .break_defaults
+                .get("stream_chunk_bytes")
+                .map(String::as_str),
             Some("Default  0")
         );
         assert_eq!(
-            app.operation.break_defaults.get("audio_working_bytes").map(String::as_str),
+            app.operation
+                .break_defaults
+                .get("audio_working_bytes")
+                .map(String::as_str),
             Some("Default  0")
         );
         app.action("op:action:analyze").unwrap();
@@ -30809,11 +35827,10 @@ mod operation_tests {
         app.action("op:field:audio_working_bytes").unwrap();
         app.input("4194304");
         execute(&mut app, &mut canvas);
-        let resp = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| panic!("expected analyze response, got {}", app.operation.result));
+        let resp =
+            app.operation.last_response.as_ref().unwrap_or_else(|| {
+                panic!("expected analyze response, got {}", app.operation.result)
+            });
         assert_eq!(resp["thresholds"]["silence_ms"], 75_000);
         assert_eq!(resp["thresholds"]["black_ms"], 75_000);
         assert_eq!(resp["thresholds"]["repeat_ms"], 45_000);
@@ -30824,7 +35841,9 @@ mod operation_tests {
         assert_eq!(resp["effective_audio_working_bytes"], 4_194_304);
         let (lines, _) = operation_result_lines("ad_breaks", Some(resp), "").unwrap();
         assert!(
-            lines.iter().any(|l| l.contains("chunk 16777216 B") && l.contains("audio 4194304 B")),
+            lines
+                .iter()
+                .any(|l| l.contains("chunk 16777216 B") && l.contains("audio 4194304 B")),
             "Operations readout must report effective chunk and audio working bytes: {lines:?}"
         );
 
@@ -30928,7 +35947,9 @@ mod operation_tests {
             "marker_count": 3
         }));
         assert!(
-            added_lines.iter().any(|l| l.contains("#3") && l.contains("Act One") && l.contains("00:00:04")),
+            added_lines
+                .iter()
+                .any(|l| l.contains("#3") && l.contains("Act One") && l.contains("00:00:04")),
             "unexpected add_marker lines: {added_lines:?}"
         );
         let rec_list_lines = format_live_chapter_marker_lines(&serde_json::json!({
@@ -30936,7 +35957,9 @@ mod operation_tests {
             "recordings": [{"recording": "/tmp/captures/a.mp4", "marker_count": 2, "media_present": true}]
         }));
         assert!(
-            rec_list_lines.iter().any(|l| l.contains("a.mp4") && l.contains("2")),
+            rec_list_lines
+                .iter()
+                .any(|l| l.contains("a.mp4") && l.contains("2")),
             "unexpected recover(list) lines: {rec_list_lines:?}"
         );
         let rec_fin_lines = format_live_chapter_marker_lines(&serde_json::json!({
@@ -30945,7 +35968,9 @@ mod operation_tests {
             "finalized": [{"recording": "/tmp/captures/a.mp4", "chapters": 2, "duration_ms": 5000}]
         }));
         assert!(
-            rec_fin_lines.iter().any(|l| l.contains("a.mp4") && l.contains("2")),
+            rec_fin_lines
+                .iter()
+                .any(|l| l.contains("a.mp4") && l.contains("2")),
             "unexpected recover(finalize) lines: {rec_fin_lines:?}"
         );
         let pause_lines = format_live_chapter_marker_lines(&serde_json::json!({
@@ -30953,7 +35978,9 @@ mod operation_tests {
             "paused_ms": 1200
         }));
         assert!(
-            pause_lines.iter().any(|l| l.to_ascii_lowercase().contains("paused")),
+            pause_lines
+                .iter()
+                .any(|l| l.to_ascii_lowercase().contains("paused")),
             "unexpected pause lines: {pause_lines:?}"
         );
 
@@ -30964,7 +35991,10 @@ mod operation_tests {
         app.action("op:choice:shortcut:chapter_marker").unwrap();
         let hk_payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(hk_payload["bindings"]["Ctrl+Shift+C"]["kind"], "add_chapter_marker");
+        assert_eq!(
+            hk_payload["bindings"]["Ctrl+Shift+C"]["kind"],
+            "add_chapter_marker"
+        );
     }
 
     #[test]
@@ -31052,7 +36082,12 @@ mod operation_tests {
         expect_fields(
             &app,
             "ladder",
-            &["destination", "rungs", "rungs_per_step", "decision_capacity"],
+            &[
+                "destination",
+                "rungs",
+                "rungs_per_step",
+                "decision_capacity",
+            ],
         );
         app.action("op:field:rungs_per_step").unwrap();
         app.input("2");
@@ -31111,13 +36146,19 @@ mod operation_tests {
         // The formatter must read the real backend response shapes and never
         // leak raw JSON or an unwrapped line into the panel.
         let assert_clean = |lines: Vec<String>, label: &str| {
-            assert!(!lines.is_empty(), "{label}: the formatter produced no lines");
+            assert!(
+                !lines.is_empty(),
+                "{label}: the formatter produced no lines"
+            );
             for line in &lines {
                 assert!(
                     !line.trim_start().starts_with('{'),
                     "{label}: raw JSON line {line:?}"
                 );
-                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+                assert!(
+                    line.chars().count() <= 108,
+                    "{label}: unwrapped line {line:?}"
+                );
             }
         };
 
@@ -31408,7 +36449,10 @@ mod operation_tests {
                 .iter()
                 .filter_map(|spec| spec.split(':').next())
                 .collect();
-            assert_eq!(shown, expected, "render_delay/{action} shows the wrong fields");
+            assert_eq!(
+                shown, expected,
+                "render_delay/{action} shows the wrong fields"
+            );
         };
         app.action("op:action:set").unwrap();
         expect_fields(
@@ -31467,13 +36511,19 @@ mod operation_tests {
         // The formatter must read the real backend response shapes and never
         // leak raw JSON or an unwrapped line into the panel.
         let assert_clean = |lines: Vec<String>, label: &str| {
-            assert!(!lines.is_empty(), "{label}: the formatter produced no lines");
+            assert!(
+                !lines.is_empty(),
+                "{label}: the formatter produced no lines"
+            );
             for line in &lines {
                 assert!(
                     !line.trim_start().starts_with('{'),
                     "{label}: raw JSON line {line:?}"
                 );
-                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+                assert!(
+                    line.chars().count() <= 108,
+                    "{label}: unwrapped line {line:?}"
+                );
             }
         };
         assert_clean(
@@ -31545,6 +36595,213 @@ mod operation_tests {
                 }]
             })),
             "clear",
+        );
+    }
+
+    #[test]
+    fn source_scroll_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("source-scroll-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        assert!(
+            operation_names().contains(&"source_scroll"),
+            "source_scroll must be listed in Operations"
+        );
+        app.action("op:kind:source_scroll").unwrap();
+        assert_eq!(app.operation.kind, "source_scroll");
+        assert_eq!(app.operation.action, "set");
+
+        // Every action the .dzv3 declaration names must be reachable from the
+        // panel, and the panel must not offer an action the declaration does
+        // not name. The two surfaces are the same list.
+        let declared: Vec<String> = operation_widget()["controls"]["source_scroll"]["actions"]
+            .as_array()
+            .expect("source_scroll actions")
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            declared,
+            vec!["set", "clear", "pause", "resume", "reset", "status", "list"]
+        );
+        for action in &declared {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, action.as_str());
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action.as_str());
+        }
+
+        // Each action reads its own fields. The panel shows and sends exactly
+        // the set the engine accepts for that action, and nothing another
+        // action's fields leak across the switch.
+        let expect_fields = |app: &App, action: &str, expected: &[&str]| {
+            let shown: Vec<&str> = app
+                .operation
+                .visible_fields()
+                .iter()
+                .filter_map(|spec| spec.split(':').next())
+                .collect();
+            assert_eq!(
+                shown, expected,
+                "source_scroll/{action} shows the wrong fields"
+            );
+        };
+        app.action("op:action:set").unwrap();
+        expect_fields(
+            &app,
+            "set",
+            &[
+                "source",
+                "speed_x",
+                "speed_y",
+                "edge_mode",
+                "bounds_x",
+                "bounds_y",
+                "paused",
+                "enabled",
+            ],
+        );
+        for action in ["clear", "pause", "resume", "reset"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            expect_fields(&app, action, &["source"]);
+        }
+        app.action("op:action:status").unwrap();
+        expect_fields(&app, "status", &[]);
+        app.action("op:action:list").unwrap();
+        expect_fields(&app, "list", &[]);
+
+        // A set payload carries the fields the panel filled in and nothing
+        // else. A bound axis typed as a number pair travels as the object the
+        // engine reads.
+        app.action("op:action:set").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input("studio-1");
+        app.action("op:field:speed_x").unwrap();
+        app.input("30");
+        app.action("op:field:speed_y").unwrap();
+        app.input("-12.5");
+        app.action("op:choice:edge_mode:wrap").unwrap();
+        app.action("op:field:bounds_x").unwrap();
+        app.input("0,1920");
+        let set_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            set_payload,
+            serde_json::json!({
+                "action": "set",
+                "source": "studio-1",
+                "speed_x": 30.0,
+                "speed_y": -12.5,
+                "edge_mode": "wrap",
+                "bounds_x": {"min": 0.0, "max": 1920.0}
+            })
+        );
+
+        // A pause payload names only the source it pauses. The panel keeps
+        // the value the field already carries, and the fields the pause
+        // action does not read do not travel with it.
+        app.action("op:action:pause").unwrap();
+        let pause_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            pause_payload,
+            serde_json::json!({"action": "pause", "source": "studio-1"})
+        );
+
+        // The formatter must read the real backend response shapes and never
+        // leak raw JSON or an unwrapped line into the panel.
+        let assert_clean = |lines: Vec<String>, label: &str| {
+            assert!(
+                !lines.is_empty(),
+                "{label}: the formatter produced no lines"
+            );
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(
+                    line.chars().count() <= 108,
+                    "{label}: unwrapped line {line:?}"
+                );
+            }
+        };
+        assert_clean(
+            format_source_scroll_lines(&serde_json::json!({
+                "action": "status",
+                "capture_running": false,
+                "default": {
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": {"min": 0.0, "max": 1920.0},
+                    "bounds_y": null,
+                    "paused": false
+                },
+                "source": "studio-1",
+                "scroll": {
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": {"min": 0.0, "max": 1920.0},
+                    "bounds_y": null,
+                    "paused": false
+                },
+                "sources": [{
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": {"min": 0.0, "max": 1920.0},
+                    "bounds_y": null,
+                    "paused": false,
+                    "source": "studio-1"
+                }],
+                "capture_sources": []
+            })),
+            "status",
+        );
+        assert_clean(
+            format_source_scroll_lines(&serde_json::json!({
+                "action": "pause",
+                "capture_running": true,
+                "default": {
+                    "enabled": false,
+                    "speed_x": 0.0,
+                    "speed_y": 0.0,
+                    "edge_mode": "transparent",
+                    "bounds_x": null,
+                    "bounds_y": null,
+                    "paused": false
+                },
+                "source": "studio-1",
+                "scroll": {
+                    "enabled": true,
+                    "speed_x": 30.0,
+                    "speed_y": -12.5,
+                    "edge_mode": "wrap",
+                    "bounds_x": null,
+                    "bounds_y": null,
+                    "paused": true
+                },
+                "applied": true,
+                "sources": [],
+                "capture_sources": [{
+                    "source": "studio-1",
+                    "elapsed_ms": 4000,
+                    "offset_x": 120.0,
+                    "offset_y": -50.0,
+                    "paused": true,
+                    "edge_mode": "wrap"
+                }]
+            })),
+            "pause",
         );
     }
 
@@ -31667,8 +36924,14 @@ mod operation_tests {
             "{prof_export_lines:?}"
         );
         let list_lines = format_scene_collections_lines(&samples[0]);
-        assert!(list_lines.iter().any(|l| l.contains("Studio Main")), "{list_lines:?}");
-        assert!(list_lines.iter().any(|l| l.contains("Stream 1440p")), "{list_lines:?}");
+        assert!(
+            list_lines.iter().any(|l| l.contains("Studio Main")),
+            "{list_lines:?}"
+        );
+        assert!(
+            list_lines.iter().any(|l| l.contains("Stream 1440p")),
+            "{list_lines:?}"
+        );
     }
 
     #[test]
@@ -31806,9 +37069,7 @@ mod operation_tests {
             "{status_lines:?}"
         );
         assert!(
-            status_lines
-                .iter()
-                .any(|l| l.contains("living-room-1080p")),
+            status_lines.iter().any(|l| l.contains("living-room-1080p")),
             "{status_lines:?}"
         );
         assert!(
@@ -31824,49 +37085,35 @@ mod operation_tests {
         );
         let job_lines = format_watch_folder_convert_lines(&samples[2]);
         assert!(
-            job_lines
-                .iter()
-                .any(|l| l.starts_with("#1 completed")),
+            job_lines.iter().any(|l| l.starts_with("#1 completed")),
             "{job_lines:?}"
         );
         assert!(
-            job_lines
-                .iter()
-                .any(|l| l.contains("decode failed")),
+            job_lines.iter().any(|l| l.contains("decode failed")),
             "{job_lines:?}"
         );
         let scan_lines = format_watch_folder_convert_lines(&samples[3]);
         assert!(scan_lines[0].starts_with("watch scan:"), "{scan_lines:?}");
         assert!(
-            scan_lines
-                .iter()
-                .any(|l| l.starts_with("Duplicate: ")),
+            scan_lines.iter().any(|l| l.starts_with("Duplicate: ")),
             "{scan_lines:?}"
         );
         assert!(
-            scan_lines
-                .iter()
-                .any(|l| l.starts_with("Renamed: job #3")),
+            scan_lines.iter().any(|l| l.starts_with("Renamed: job #3")),
             "{scan_lines:?}"
         );
         assert!(
-            scan_lines
-                .iter()
-                .any(|l| l.contains("permission denied")),
+            scan_lines.iter().any(|l| l.contains("permission denied")),
             "{scan_lines:?}"
         );
         let moved_lines = format_watch_folder_convert_lines(&samples[4]);
         assert!(
-            moved_lines
-                .iter()
-                .any(|l| l.contains("original moved to")),
+            moved_lines.iter().any(|l| l.contains("original moved to")),
             "{moved_lines:?}"
         );
         let watch_lines = format_watch_folder_convert_lines(&samples[5]);
         assert!(
-            watch_lines
-                .iter()
-                .any(|l| l.starts_with("Scan round 1: ")),
+            watch_lines.iter().any(|l| l.starts_with("Scan round 1: ")),
             "{watch_lines:?}"
         );
         let cancel_lines = format_watch_folder_convert_lines(&samples[6]);
@@ -31876,9 +37123,7 @@ mod operation_tests {
         );
         let retry_lines = format_watch_folder_convert_lines(&samples[7]);
         assert!(
-            retry_lines
-                .iter()
-                .any(|l| l.contains("Retried: no jobs")),
+            retry_lines.iter().any(|l| l.contains("Retried: no jobs")),
             "{retry_lines:?}"
         );
         let stream_lines = format_watch_folder_convert_lines(&samples[8]);
@@ -31889,9 +37134,7 @@ mod operation_tests {
             "{stream_lines:?}"
         );
         assert!(
-            stream_lines
-                .iter()
-                .any(|l| l.starts_with("Watch log: ")),
+            stream_lines.iter().any(|l| l.starts_with("Watch log: ")),
             "{stream_lines:?}"
         );
         assert!(
@@ -31918,18 +37161,16 @@ mod operation_tests {
                 .any(|l| l.contains("Retry backoff: 250..30000 ms")),
             "{status_lines:?}"
         );
-        let err_lines = operation_result_lines(
-            "watch_folder_auto_convert",
-            None,
-            "Error: needs folders",
-        )
-        .expect("error details");
+        let err_lines =
+            operation_result_lines("watch_folder_auto_convert", None, "Error: needs folders")
+                .expect("error details");
         assert_eq!(err_lines.1, "Details");
         assert_eq!(err_lines.0[0], "Error: needs folders");
     }
 
     #[test]
-    fn watch_folder_auto_convert_gui_indefinite_watch_shows_live_progress_stops_and_configures_backoff() {
+    fn watch_folder_auto_convert_gui_indefinite_watch_shows_live_progress_stops_and_configures_backoff(
+    ) {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("watch-folder-gui-stop-backoff");
         let inbox = data.path.join("inbox");
@@ -31956,7 +37197,8 @@ mod operation_tests {
             app.action(&format!("op:field:{field}")).unwrap();
             app.input(&val);
         }
-        app.action("op:choice:delivery_profile:archival-master").unwrap();
+        app.action("op:choice:delivery_profile:archival-master")
+            .unwrap();
 
         // 1. Run status through GUI and confirm custom backoff & reconcile parameters are applied.
         app.action("op:action:status").unwrap();
@@ -31966,9 +37208,21 @@ mod operation_tests {
             .last_response
             .as_ref()
             .expect("status response");
-        assert_eq!(status["reconcile_interval_ms"], serde_json::json!(45_000), "{status}");
-        assert_eq!(status["backoff_floor_ms"], serde_json::json!(120), "{status}");
-        assert_eq!(status["backoff_ceiling_ms"], serde_json::json!(2400), "{status}");
+        assert_eq!(
+            status["reconcile_interval_ms"],
+            serde_json::json!(45_000),
+            "{status}"
+        );
+        assert_eq!(
+            status["backoff_floor_ms"],
+            serde_json::json!(120),
+            "{status}"
+        );
+        assert_eq!(
+            status["backoff_ceiling_ms"],
+            serde_json::json!(2400),
+            "{status}"
+        );
         assert_eq!(status["backoff_growth"], serde_json::json!(1.5), "{status}");
 
         // 2. Start an indefinite watch (no duration_ms) in GUI.
@@ -32028,8 +37282,8 @@ mod operation_tests {
             f.write_all(b"data").unwrap();
             f.write_all(&data_bytes.to_le_bytes()).unwrap();
             for i in 0..frames {
-                let sample = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()
-                    * 12_000.0) as i16;
+                let sample =
+                    ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
                 f.write_all(&sample.to_le_bytes()).unwrap();
                 f.write_all(&sample.to_le_bytes()).unwrap();
             }
@@ -32060,7 +37314,10 @@ mod operation_tests {
             serde_json::json!(1),
             "GUI live progress should report completed job: {after_job}"
         );
-        assert!(out.join("gui-tone.m4a").is_file(), "converted audio missing");
+        assert!(
+            out.join("gui-tone.m4a").is_file(),
+            "converted audio missing"
+        );
 
         // 3. Click Stop watch in GUI while watch is still running.
         app.action("op:stop-watch-folder").unwrap();
@@ -32076,13 +37333,22 @@ mod operation_tests {
             .last_response
             .as_ref()
             .expect("final watch_stopped receipt");
-        assert_eq!(stopped["event"], serde_json::json!("watch_stopped"), "{stopped}");
+        assert_eq!(
+            stopped["event"],
+            serde_json::json!("watch_stopped"),
+            "{stopped}"
+        );
         assert_eq!(stopped["stopped"], serde_json::json!(true), "{stopped}");
-        assert_eq!(stopped["totals"]["completed"], serde_json::json!(1), "{stopped}");
+        assert_eq!(
+            stopped["totals"]["completed"],
+            serde_json::json!(1),
+            "{stopped}"
+        );
     }
 
     #[test]
-    fn scene_collections_operations_gui_renders_multiline_results_and_pro_dock_uses_configured_dir() {
+    fn scene_collections_operations_gui_renders_multiline_results_and_pro_dock_uses_configured_dir()
+    {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("scene-collections-gui-layout");
         let custom_dir = data.path.join("custom-scene-collections");
@@ -32316,7 +37582,10 @@ mod operation_tests {
         app.action("op:kind:disc_mastering").unwrap();
 
         let assert_labeled_no_braces = |lines: &[String], expected_prefix: &str| {
-            assert!(!lines.is_empty(), "expected non-empty labeled lines for {expected_prefix}");
+            assert!(
+                !lines.is_empty(),
+                "expected non-empty labeled lines for {expected_prefix}"
+            );
             assert!(
                 lines[0].starts_with(expected_prefix),
                 "expected first line to start with {expected_prefix:?}, got {:?}",
@@ -32361,7 +37630,9 @@ mod operation_tests {
 
         // 2. Real GUI `verify` execution renders labeled lines.
         app.action("op:action:verify").unwrap();
-        app.operation.fields.insert("path".into(), iso_out.display().to_string());
+        app.operation
+            .fields
+            .insert("path".into(), iso_out.display().to_string());
         execute(&mut app, &mut canvas);
         let (ver_lines, _) = operation_result_lines(
             app.operation.kind,
@@ -32560,7 +37831,10 @@ mod operation_tests {
             lines.iter().any(|line| line.starts_with("Disc image:")),
             "{lines:?}"
         );
-        assert!(lines.iter().any(|line| line.starts_with("BIN:")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("BIN:")),
+            "{lines:?}"
+        );
         for line in &lines {
             assert!(
                 !line.contains('{') && !line.contains('}'),
@@ -32642,7 +37916,9 @@ mod operation_tests {
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            lines
+                .iter()
+                .any(|line| line.contains("Resource mode: YOLO")),
             "{lines:?}"
         );
         assert!(
@@ -32666,7 +37942,9 @@ mod operation_tests {
         .expect("the WHEP status formats human-readable lines");
         assert!(lines[0].contains("listening"), "{lines:?}");
         assert!(
-            lines.iter().any(|line| line.contains("Resource mode: YOLO")),
+            lines
+                .iter()
+                .any(|line| line.contains("Resource mode: YOLO")),
             "{lines:?}"
         );
 
@@ -32695,7 +37973,9 @@ mod operation_tests {
         .expect("the WHEP stop formats human-readable lines");
         assert!(lines[0].contains("stopped"), "{lines:?}");
         assert!(
-            lines.iter().any(|line| line.contains("Resource mode: STANDARD")),
+            lines
+                .iter()
+                .any(|line| line.contains("Resource mode: STANDARD")),
             "{lines:?}"
         );
     }
@@ -32713,14 +37993,21 @@ mod operation_tests {
             language: *b"eng",
             name: "Speech".into(),
         };
-        fs::write(&path, disc_library::audio_codecs::flac::encode_flac(&track).unwrap()).unwrap();
+        fs::write(
+            &path,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1600, 960);
         app.action("operations_page").unwrap();
         app.action("op:kind:live_voice_chain").unwrap();
         assert_eq!(app.operation.display_choice("voice_preset"), "podcast");
         app.action("op:choice:voice_preset:streaming").unwrap();
-        assert_eq!(app.operation.display_choice("voice_suppression_quality"), "low_latency");
+        assert_eq!(
+            app.operation.display_choice("voice_suppression_quality"),
+            "low_latency"
+        );
         assert!(app.operation.effective_bool("voice_suppression_enabled"));
         app.action("op:toggle:voice_suppression_enabled").unwrap();
         app.action("op:field:source").unwrap();
@@ -32745,14 +38032,24 @@ mod operation_tests {
         }
         app.action("op:fields:0").unwrap();
         execute(&mut app, &mut canvas);
-        let resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(resp["detail"]["voice_preset"], "streaming");
         assert_eq!(resp["detail"]["suppression_enabled"], false);
         assert_eq!(resp["detail"]["target_lufs"], -14.0);
-        assert!(resp["detail"]["tracks"][0]["sibilance_db"].as_f64().unwrap() > 0.0);
+        assert!(
+            resp["detail"]["tracks"][0]["sibilance_db"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
         assert_eq!(resp["frames"], 7200);
         assert!(output.is_file());
-        let (lines, _) = operation_result_lines("live_voice_chain", Some(resp), &app.operation.result).unwrap();
+        let (lines, _) =
+            operation_result_lines("live_voice_chain", Some(resp), &app.operation.result).unwrap();
         assert!(lines.iter().any(|line| line.contains("dBTP")), "{lines:?}");
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "voice-results");
@@ -32806,8 +38103,14 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("audio_loudness formats human-readable lines");
-        assert!(loud_lines[0].starts_with("Audio loudness:"), "{loud_lines:?}");
-        assert!(loud_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{loud_lines:?}");
+        assert!(
+            loud_lines[0].starts_with("Audio loudness:"),
+            "{loud_lines:?}"
+        );
+        assert!(
+            loud_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{loud_lines:?}"
+        );
 
         // 2. audio_mastering -> .m4a (reuses persisted `source` path box across operation switch)
         let out_master = data.path.join("out_master.m4a");
@@ -32830,8 +38133,16 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("audio_mastering formats human-readable lines");
-        assert!(master_lines[0].starts_with("Audio mastering:"), "{master_lines:?}");
-        assert!(master_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{master_lines:?}");
+        assert!(
+            master_lines[0].starts_with("Audio mastering:"),
+            "{master_lines:?}"
+        );
+        assert!(
+            master_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
+            "{master_lines:?}"
+        );
 
         // 3. audio_route -> .mkv with .ogg stem
         let out_route = data.path.join("out_route.mkv");
@@ -32869,8 +38180,14 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("audio_route formats human-readable lines");
-        assert!(route_lines[0].starts_with("Audio routing:"), "{route_lines:?}");
-        assert!(route_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{route_lines:?}");
+        assert!(
+            route_lines[0].starts_with("Audio routing:"),
+            "{route_lines:?}"
+        );
+        assert!(
+            route_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{route_lines:?}"
+        );
 
         // 4. Scoped validation errors (SoundLevel > 0) also render human-readable
         //    Error lines (no raw `{` JSON) and leave no output file behind.
@@ -32882,8 +38199,15 @@ mod operation_tests {
             .fields
             .insert("target_lufs".into(), "5".into());
         execute(&mut app, &mut canvas);
-        assert!(!bad_loud.exists(), "invalid target_lufs must not write output");
-        assert!(app.operation.result.starts_with("Error:"), "{}", app.operation.result);
+        assert!(
+            !bad_loud.exists(),
+            "invalid target_lufs must not write output"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:"),
+            "{}",
+            app.operation.result
+        );
         let (err_lines, _) = operation_result_lines(
             "audio_loudness",
             app.operation.last_response.as_ref(),
@@ -32891,17 +38215,21 @@ mod operation_tests {
         )
         .expect("audio_loudness error formats human-readable lines");
         assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
-        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
 
         let bad_master = data.path.join("bad_master.flac");
         app.action("op:kind:audio_mastering").unwrap();
         app.operation.source = src_flac.to_str().unwrap().to_owned();
         app.operation.output = bad_master.to_str().unwrap().to_owned();
-        app.operation
-            .fields
-            .insert("ceiling_db".into(), "3".into());
+        app.operation.fields.insert("ceiling_db".into(), "3".into());
         execute(&mut app, &mut canvas);
-        assert!(!bad_master.exists(), "invalid ceiling_db must not write output");
+        assert!(
+            !bad_master.exists(),
+            "invalid ceiling_db must not write output"
+        );
         let (merr_lines, _) = operation_result_lines(
             "audio_mastering",
             app.operation.last_response.as_ref(),
@@ -32909,7 +38237,10 @@ mod operation_tests {
         )
         .expect("audio_mastering error formats human-readable lines");
         assert!(merr_lines[0].starts_with("Error:"), "{merr_lines:?}");
-        assert!(merr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{merr_lines:?}");
+        assert!(
+            merr_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{merr_lines:?}"
+        );
 
         let (rerr_lines, _) = operation_result_lines(
             "audio_route",
@@ -32918,7 +38249,10 @@ mod operation_tests {
         )
         .expect("audio_route error formats human-readable lines");
         assert!(rerr_lines[0].starts_with("Error:"), "{rerr_lines:?}");
-        assert!(rerr_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{rerr_lines:?}");
+        assert!(
+            rerr_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{rerr_lines:?}"
+        );
 
         // 5. Operations UI rejects 3-track input on single-stream output (.wav/.mp3)
         //    unless `track` or `downmix` is selected, and rejects out-of-range bitrate_kbps.
@@ -32935,11 +38269,8 @@ mod operation_tests {
         let multi_ogg = data.path.join("multi3.ogg");
         fs::write(
             &multi_ogg,
-            disc_library::audio_codecs::ogg::encode_ogg_vorbis(
-                &[track.clone(), spa, fra],
-                192,
-            )
-            .unwrap(),
+            disc_library::audio_codecs::ogg::encode_ogg_vorbis(&[track.clone(), spa, fra], 192)
+                .unwrap(),
         )
         .unwrap();
 
@@ -32954,7 +38285,10 @@ mod operation_tests {
         );
         assert!(
             app.operation.result.starts_with("Error:")
-                && app.operation.result.contains("supports only 1 audio stream"),
+                && app
+                    .operation
+                    .result
+                    .contains("supports only 1 audio stream"),
             "{}",
             app.operation.result
         );
@@ -33020,10 +38354,15 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("tremolo-panel");
         let source = data.path.join("Tone.wav");
         let output = data.path.join("Panned.wav");
-        let samples = (0..48_000).map(|n| {
-            (std::f64::consts::TAU * 440.0 * n as f64 / 48_000.0).cos() as f32 * 0.4
-        }).collect();
-        write_wave(&source, &Soundtrack::new(48_000, 1, samples), WaveFormat::Float32).unwrap();
+        let samples = (0..48_000)
+            .map(|n| (std::f64::consts::TAU * 440.0 * n as f64 / 48_000.0).cos() as f32 * 0.4)
+            .collect();
+        write_wave(
+            &source,
+            &Soundtrack::new(48_000, 1, samples),
+            WaveFormat::Float32,
+        )
+        .unwrap();
         fs::write(data.path.join("studio.json"), json!({
             "overrides": {"audio_tremolo": r#"{"rate_hz":3.25,"waveform":"triangle","workers":4}"#}
         }).to_string()).unwrap();
@@ -33038,7 +38377,14 @@ mod operation_tests {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
             reached.extend(app.hits.iter().map(|h| h.action.clone()));
-            audio_panel_snapshot(&mut canvas, if page == 0 { "tremolo-controls" } else { "tremolo-output" });
+            audio_panel_snapshot(
+                &mut canvas,
+                if page == 0 {
+                    "tremolo-controls"
+                } else {
+                    "tremolo-output"
+                },
+            );
         }
         for spec in widget_list("audio_tremolo", "fields") {
             let mut parts = spec.split(':');
@@ -33050,14 +38396,23 @@ mod operation_tests {
             };
             assert!(reached.iter().any(|h| h.starts_with(&action)), "{action}");
         }
-        for action in ["op:pick:output", "op:pick:source", "op:execute", "op:fields:1"] {
+        for action in [
+            "op:pick:output",
+            "op:pick:source",
+            "op:execute",
+            "op:fields:1",
+        ] {
             assert!(reached.contains(action), "{action}");
         }
         app.action("op:fields:0").unwrap();
         for (field, text) in [
-            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
-            ("rate_hz", "2"), ("phase_deg", "90"), ("depth", "1"),
-            ("mix", "1"), ("stereo_offset_deg", "0"),
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("rate_hz", "2"),
+            ("phase_deg", "90"),
+            ("depth", "1"),
+            ("mix", "1"),
+            ("stereo_offset_deg", "0"),
         ] {
             app.action(&format!("op:field:{field}")).unwrap();
             app.input(text);
@@ -33065,13 +38420,21 @@ mod operation_tests {
         app.action("op:choice:mode:auto_pan").unwrap();
         app.action("op:choice:waveform:smoothed_square").unwrap();
         app.action("op:fields:1").unwrap();
-        for (field, text) in [("workers","2"), ("square_smoothing","0.12"), ("buffer_frames","1111")] {
+        for (field, text) in [
+            ("workers", "2"),
+            ("square_smoothing", "0.12"),
+            ("buffer_frames", "1111"),
+        ] {
             app.action(&format!("op:field:{field}")).unwrap();
             app.input(text);
         }
         app.action("op:choice:resource_mode:performance").unwrap();
         execute(&mut app, &mut canvas);
-        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let report = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(report["workers"], 2);
         assert_eq!(report["rate_hz"], 2.0);
         assert_eq!(report["waveform"], "smoothed_square");
@@ -33083,7 +38446,7 @@ mod operation_tests {
         let rendered = read_wave(&output).unwrap();
         assert_eq!(rendered.channels, 2);
         assert_eq!(rendered.frames(), 48_000);
-        assert_eq!(&rendered.samples[..2], &[0.0,0.4]);
+        assert_eq!(&rendered.samples[..2], &[0.0, 0.4]);
         app.action("op:fields:0").unwrap();
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "tremolo-delivery");
@@ -33094,17 +38457,138 @@ mod operation_tests {
         app.action("op:cancel-tremolo").unwrap();
         wait_for_operation(&mut app, &mut canvas);
         assert!(app.operation.tremolo_stop.is_none());
-        assert!(app.operation.result.contains("Cancelled"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("Cancelled"),
+            "{}",
+            app.operation.result
+        );
         assert!(!app.operation.effective_bool("overwrite"));
         app.operation.source = data.path.join("missing.wav").to_string_lossy().into_owned();
         app.action("op:toggle:overwrite").unwrap();
         execute(&mut app, &mut canvas);
-        assert!(app.operation.last_response.is_none() && app.operation.result.contains("missing.wav"));
+        assert!(
+            app.operation.last_response.is_none() && app.operation.result.contains("missing.wav")
+        );
         assert_eq!(before, fs::read(&output).unwrap());
         app.operation.source = source.to_string_lossy().into_owned();
         app.action("op:toggle:overwrite").unwrap();
         execute(&mut app, &mut canvas);
-        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+        assert!(
+            app.operation.last_response.is_some(),
+            "{}",
+            app.operation.result
+        );
+    }
+
+    #[test]
+    fn audio_phaser_panel_edits_saved_settings_renders_and_cancels() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("phaser-panel");
+        let source = data.path.join("guitar.wav");
+        let output = data.path.join("sweep.wav");
+        assert!(phaser_path_label(&source.display().to_string(), 180).ends_with("guitar.wav"));
+        assert!(phaser_path_label(&output.display().to_string(), 180).ends_with("sweep.wav"));
+        let samples = (0..24000).map(|i| (i as f32 * 0.1).sin() * 0.25).collect();
+        let track = crate::audio_mastering::Soundtrack::new(48000, 1, samples);
+        crate::audio_mastering::write_wave(
+            &source,
+            &track,
+            crate::audio_mastering::WaveFormat::Float32,
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("settings_page").unwrap();
+        app.action(r#"cfg:set:audio_phaser:{"mix":0.1,"stages":6,"workers":1}"#)
+            .unwrap();
+        assert!(app
+            .action(r#"cfg:set:audio_phaser:{"feedback":1}"#)
+            .is_err());
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_phaser").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["mix"], 0.1);
+        assert_eq!(app.operation.remap_defaults["stages"], 6);
+        for action in ["op:pick:source", "op:pick:output", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+        }
+        audio_panel_snapshot(&mut canvas, "phaser");
+        for (field, value) in [
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("stages", "8"),
+            ("rate_hz", "0.6"),
+            ("depth", "0.95"),
+            ("center_hz", "840"),
+            ("feedback", "-0.3"),
+            ("stereo_phase_deg", "120"),
+            ("mix", "0.75"),
+        ] {
+            let action = format!("op:field:{field}");
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:field:workers",
+            "op:field:track",
+            "op:field:bitrate_kbps",
+            "op:toggle:overwrite",
+            "op:choice:resource_mode:standard",
+            "op:execute",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+        }
+        app.action("op:field:workers").unwrap();
+        app.input("3");
+        app.action("op:field:track").unwrap();
+        app.input("0");
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "phaser-output");
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["mix"], 0.75);
+        assert_eq!(response["stages"], 8);
+        assert_eq!(response["workers"], 3);
+        assert_eq!(response["feedback"], -0.3);
+        assert_eq!(response["tracks"][0]["processed"], true);
+        let phased = crate::audio_mastering::read_wave(&output).unwrap();
+        assert_eq!(phased.frames(), track.frames());
+        assert_ne!(phased.samples, track.samples);
+        let original = fs::read(&output).unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        audio_panel_snapshot(&mut canvas, "phaser-result");
+        app.operation.fields.insert("stages".into(), "4096".into());
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:cancel-phaser"));
+        app.action("op:cancel-phaser").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(fs::read(&output).unwrap(), original);
+        app.operation.source = data.path.join("missing.wav").display().to_string();
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("source"),
+            "{}",
+            app.operation.result
+        );
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(output).unwrap(), original);
     }
 
     #[test]
@@ -33200,7 +38684,9 @@ mod operation_tests {
             }
         }
         assert_eq!(app.operation.field("room"), "cathedral");
-        app.operation.fields.insert("diffusion".into(), "0.9".into());
+        app.operation
+            .fields
+            .insert("diffusion".into(), "0.9".into());
         execute(&mut app, &mut canvas);
         assert!(out.is_file(), "{}", app.operation.result);
         let reverb: OperationValue =
@@ -33230,7 +38716,9 @@ mod operation_tests {
         // no delivery behind.
         let bad = data.path.join("bad.wav");
         app.operation.output = bad.to_str().unwrap().to_owned();
-        app.operation.fields.insert("diffusion".into(), "1.5".into());
+        app.operation
+            .fields
+            .insert("diffusion".into(), "1.5".into());
         execute(&mut app, &mut canvas);
         assert!(
             !bad.exists(),
@@ -33390,7 +38878,9 @@ mod operation_tests {
         // and leaves no delivery behind.
         let bad = data.path.join("bad.wav");
         app.operation.output = bad.to_str().unwrap().to_owned();
-        app.operation.fields.insert("center_extract".into(), "1.5".into());
+        app.operation
+            .fields
+            .insert("center_extract".into(), "1.5".into());
         execute(&mut app, &mut canvas);
         assert!(
             !bad.exists(),
@@ -33414,9 +38904,7 @@ mod operation_tests {
             sample_rate: 48_000,
             channels: 1,
             samples: (0..48_000usize)
-                .map(|i| {
-                    (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() as f32 * amp
-                })
+                .map(|i| (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() as f32 * amp)
                 .collect(),
             language: *b"eng",
             name: "Main".to_owned(),
@@ -33437,12 +38925,17 @@ mod operation_tests {
         app.action("operations_page").unwrap();
         app.action("op:kind:audio_ducking").unwrap();
         assert_eq!(
-            app.operation.fields.get("max_output_tracks").map(String::as_str),
+            app.operation
+                .fields
+                .get("max_output_tracks")
+                .map(String::as_str),
             Some("6")
         );
 
         // Configure max_output_tracks=12 directly in the Operations UI and check status.
-        app.operation.fields.insert("max_output_tracks".into(), "12".into());
+        app.operation
+            .fields
+            .insert("max_output_tracks".into(), "12".into());
         execute(&mut app, &mut canvas);
         let status_json: OperationValue =
             serde_json::from_str(&app.operation.result).expect(&app.operation.result);
@@ -33461,7 +38954,9 @@ mod operation_tests {
 
         // Switch to duck action, route music to track 10 (> 6), and prove the stem is written.
         app.action("op:action:duck").unwrap();
-        app.operation.fields.insert("max_output_tracks".into(), "12".into());
+        app.operation
+            .fields
+            .insert("max_output_tracks".into(), "12".into());
         app.action("op:list:sources").unwrap();
         app.action("op:cell:source").unwrap();
         app.input(voice_flac.to_str().unwrap());
@@ -33579,7 +39074,10 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("formatted error lines");
-        assert_eq!(err_lines, vec!["Error: target_lufs must be a number".to_owned()]);
+        assert_eq!(
+            err_lines,
+            vec!["Error: target_lufs must be a number".to_owned()]
+        );
     }
 
     #[test]
@@ -33588,7 +39086,10 @@ mod operation_tests {
         let mut picture = crate::color_scopes::Frame::solid(3, 1, 65535).unwrap();
         picture.alpha = Some(vec![0, 32768, 65535]);
         let image = color_frame_for_canvas(picture).unwrap();
-        assert_eq!([image.rgba[3], image.rgba[7], image.rgba[11]], [0, 128, 255]);
+        assert_eq!(
+            [image.rgba[3], image.rgba[7], image.rgba[11]],
+            [0, 128, 255]
+        );
         let mut canvas = Canvas::new(1200, 750);
         draw_color_frame(&mut canvas, &image, 0, 0, 3, 1);
         let pixels = canvas.data();
@@ -33604,9 +39105,16 @@ mod operation_tests {
         fs::create_dir_all(&root).unwrap();
         use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
         let spec = MkvTrackSpec {
-            track_number: 1, codec_id: "A_PCM/INT/LIT".into(), codec_private: vec![],
-            language: *b"und", name: "Sound".into(), default_track: true,
-            kind: MkvTrackKind::Audio { sample_rate: 48000, channels: 1 },
+            track_number: 1,
+            codec_id: "A_PCM/INT/LIT".into(),
+            codec_private: vec![],
+            language: *b"und",
+            name: "Sound".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48000,
+                channels: 1,
+            },
         };
         let media = root.join("Film (2025).mkv");
         let mut mux = MkvWriter::create(&media, "Film", &[spec]).unwrap();
@@ -33617,10 +39125,17 @@ mod operation_tests {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
-        let page = operation_names().iter().position(|&name| name == "library_export").unwrap() / 4;
+        let page = operation_names()
+            .iter()
+            .position(|&name| name == "library_export")
+            .unwrap()
+            / 4;
         app.action(&format!("op:page:{page}")).unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:kind:library_export"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:kind:library_export"));
         app.action("op:kind:library_export").unwrap();
         app.draw(&mut canvas);
         for action in crate::library_export::ACTIONS {
@@ -33630,8 +39145,10 @@ mod operation_tests {
             assert_eq!(app.operation.action, action);
             app.draw(&mut canvas);
             assert!(app.hits.iter().any(|h| h.action == "op:execute"));
-            assert_eq!(app.hits.iter().any(|h| h.action == "op:pick:output"),
-                matches!(action, "export" | "extract_art"));
+            assert_eq!(
+                app.hits.iter().any(|h| h.action == "op:pick:output"),
+                matches!(action, "export" | "extract_art")
+            );
         }
         app.action("op:action:scan").unwrap();
         app.action("op:field:root").unwrap();
@@ -33645,7 +39162,10 @@ mod operation_tests {
         app.action("op:action:export").unwrap();
         app.draw(&mut canvas);
         for policy in crate::library_export::COLLISIONS {
-            assert!(app.hits.iter().any(|h| h.action == format!("op:choice:collision:{policy}")));
+            assert!(app
+                .hits
+                .iter()
+                .any(|h| h.action == format!("op:choice:collision:{policy}")));
         }
         let fields = app.operation.visible_fields();
         for page in 1..fields.len().div_ceil(9) {
@@ -33670,7 +39190,12 @@ mod operation_tests {
         let nfo = output.join("Film (2025)").join("movie.nfo");
         assert!(nfo.is_file(), "{}", app.operation.result);
         assert!(!fs::read_to_string(&nfo).unwrap().contains("\n  <title>"));
-        let (lines, _) = operation_result_lines("library_export", app.operation.last_response.as_ref(), &app.operation.result).unwrap();
+        let (lines, _) = operation_result_lines(
+            "library_export",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .unwrap();
         assert!(lines[0].contains("1 written"), "{lines:?}");
         if let Ok(path) = std::env::var("DISC_LIBRARY_PANEL_SNAPSHOT") {
             app.draw(&mut canvas);
@@ -33679,7 +39204,10 @@ mod operation_tests {
         app.action("op:action:read").unwrap();
         app.operation.source = nfo.to_string_lossy().into_owned();
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["documents"][0]["document"]["name"], "movie");
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["documents"][0]["document"]["name"],
+            "movie"
+        );
         app.action("op:action:embed_art").unwrap();
         assert!(app.operation.output.is_empty());
         execute(&mut app, &mut canvas);
@@ -33738,7 +39266,11 @@ mod operation_tests {
         app.draw(&mut canvas);
 
         assert_eq!(app.operation.action, "measure");
-        for action in ["op:action:measure", "op:action:grade", "op:action:export_lut"] {
+        for action in [
+            "op:action:measure",
+            "op:action:grade",
+            "op:action:export_lut",
+        ] {
             assert!(
                 app.hits.iter().any(|h| h.action == action),
                 "missing action button {action}"
@@ -33772,7 +39304,10 @@ mod operation_tests {
         )
         .expect("measure formats readable lines");
         assert_eq!(label, "Scopes");
-        assert!(measure_lines[0].starts_with("Colour scopes"), "{measure_lines:?}");
+        assert!(
+            measure_lines[0].starts_with("Colour scopes"),
+            "{measure_lines:?}"
+        );
         assert!(
             measure_lines
                 .iter()
@@ -33780,11 +39315,15 @@ mod operation_tests {
             "GUI measure must report rendered scope image: {measure_lines:?}"
         );
         assert!(
-            measure_lines.iter().any(|l| l.contains("Vectorscope (16x16)")),
+            measure_lines
+                .iter()
+                .any(|l| l.contains("Vectorscope (16x16)")),
             "live GUI vectorscope_cells=16 must override saved 4: {measure_lines:?}"
         );
         assert!(
-            measure_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            measure_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
             "must never render raw JSON: {measure_lines:?}"
         );
 
@@ -33809,7 +39348,10 @@ mod operation_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             app.draw(&mut canvas);
         }
-        let (image, scopes) = app.operation.color_frames.as_ref()
+        let (image, scopes) = app
+            .operation
+            .color_frames
+            .as_ref()
             .unwrap_or_else(|| panic!("Preview failed: {}", app.operation.color_preview_error));
         let delivered = fs::read(&graded_out).unwrap();
         let pixels = delivered.strip_prefix(b"P6\n4 2\n255\n").unwrap();
@@ -33829,9 +39371,15 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("grade formats readable lines");
-        assert!(grade_lines[0].starts_with("Colour grading"), "{grade_lines:?}");
+        assert!(
+            grade_lines[0].starts_with("Colour grading"),
+            "{grade_lines:?}"
+        );
         assert!(grade_lines[0].contains("(1 frame)"), "{grade_lines:?}");
-        assert!(grade_lines.iter().any(|l| l.starts_with("Output:")), "{grade_lines:?}");
+        assert!(
+            grade_lines.iter().any(|l| l.starts_with("Output:")),
+            "{grade_lines:?}"
+        );
         assert!(
             grade_lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{grade_lines:?}"
@@ -33874,10 +39422,18 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("export_lut formats readable lines");
-        assert!(export_lines[0].starts_with("Cube LUT export"), "{export_lines:?}");
-        assert!(export_lines[0].contains("3x3x3 (27 samples)"), "{export_lines:?}");
         assert!(
-            export_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            export_lines[0].starts_with("Cube LUT export"),
+            "{export_lines:?}"
+        );
+        assert!(
+            export_lines[0].contains("3x3x3 (27 samples)"),
+            "{export_lines:?}"
+        );
+        assert!(
+            export_lines
+                .iter()
+                .all(|l| !l.trim_start().starts_with('{')),
             "{export_lines:?}"
         );
 
@@ -33899,29 +39455,47 @@ mod operation_tests {
     fn halftone_preview_charges_samples_and_retains_the_display_buffer() {
         use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
         let _lock = crate::overrides::test_env_lock();
+        let _budget_guard = crate::memory_budget::SharedBudgetTestGuard::lock();
         let data = crate::overrides::TestDataDir::new("halftone-preview-budget");
         let source = data.path.join("source.ppm");
         let mut ppm = b"P6\n128 128\n255\n".to_vec();
         const PIXELS: u64 = 128 * 128;
         ppm.extend(vec![128; PIXELS as usize * 3]);
         fs::write(&source, ppm).unwrap();
+        let status = crate::memory_budget::shared_status();
+        let baseline = status
+            .resident_system
+            .saturating_add(if status.unified {
+                status.resident_accelerator
+            } else {
+                0
+            })
+            .saturating_add(crate::memory_budget::shared_reserved_host_bytes());
         let request = serde_json::json!({"source": source, "workers": 1});
         let preview = crate::engine_cli::halftone_preview(&request).unwrap();
         let mut policy = crate::memory_budget::shared_system_policy();
-        policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        policy.ceiling = Ceiling::Bytes(baseline + 4 * PIXELS);
         assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
         let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
         let frame =
-            paint_frame_for_canvas(preview.width, preview.height, preview.rgba, preview._lease).unwrap();
+            paint_frame_for_canvas(preview.width, preview.height, preview.rgba, preview._lease)
+                .unwrap();
         assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
-        assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
+        assert_eq!(
+            frame._preview_lease.as_ref().unwrap().host_bytes(),
+            4 * PIXELS
+        );
         let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
         drop(frame);
+        assert!(
+            reserve_dispatch(&policy, 1, None).is_ok(),
+            "dropping the display frame must release its 4*PIXELS lease"
+        );
         {
             // Decoding fits, but the RGB planes and four 16-bit samples per
             // pixel cannot coexist under this ceiling.
             let _limited = enter_local_config(BudgetConfig {
-                ceiling: Ceiling::Bytes(13 * PIXELS),
+                ceiling: Ceiling::Bytes(baseline + 13 * PIXELS),
                 ..BudgetConfig::default()
             });
             let err = crate::engine_cli::halftone_preview(&request).err();
@@ -33989,7 +39563,8 @@ mod operation_tests {
         }
         // Cycling the 5-option accelerator control reaches every mode and returns to auto.
         for choice in ["auto", "gpu", "npu", "simd", "cpu", "auto"] {
-            app.action(&format!("op:choice:accelerator:{choice}")).unwrap();
+            app.action(&format!("op:choice:accelerator:{choice}"))
+                .unwrap();
             assert_eq!(app.operation.field("accelerator"), choice);
         }
 
@@ -34002,11 +39577,9 @@ mod operation_tests {
             app.draw(&mut canvas);
         }
         let (frame_width, frame_height, frame_rgba) = {
-            let frame = app
-                .operation
-                .paint_frame
-                .as_ref()
-                .unwrap_or_else(|| panic!("the preview failed: {}", app.operation.paint_preview_error));
+            let frame = app.operation.paint_frame.as_ref().unwrap_or_else(|| {
+                panic!("the preview failed: {}", app.operation.paint_preview_error)
+            });
             (frame.width, frame.height, frame.rgba.clone())
         };
         assert_eq!((frame_width, frame_height), (8, 8));
@@ -34106,7 +39679,10 @@ mod operation_tests {
         let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
         let frame = kaleidoscope_frame_for_canvas(preview).unwrap();
         assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
-        assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
+        assert_eq!(
+            frame._preview_lease.as_ref().unwrap().host_bytes(),
+            4 * PIXELS
+        );
         let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
         drop(frame);
         {
@@ -34142,7 +39718,8 @@ mod operation_tests {
         .unwrap();
         let preview = crate::engine_cli::kaleidoscope_preview(&json!({"source": source})).unwrap();
         let request = json!({"source": source, "output": output});
-        let result = crate::engine_cli::gui_operation("kaleidoscope", &request.to_string()).unwrap();
+        let result =
+            crate::engine_cli::gui_operation("kaleidoscope", &request.to_string()).unwrap();
         assert_eq!(result["kaleidoscope"]["segments"].to_string(), digits);
         let written = fs::read(output).unwrap();
         let pixels = written.strip_prefix(b"P6\n3 3\n255\n").unwrap();
@@ -34305,14 +39882,20 @@ mod operation_tests {
         )
         .expect("kaleidoscope receipt formats readable lines");
         assert!(lines[0].starts_with("Kaleidoscope"), "{lines:?}");
-        assert!(lines[0].contains(&format!("{segments} segments")), "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("{segments} segments")),
+            "{lines:?}"
+        );
         if let Ok(path) = std::env::var("DISC_KALEIDOSCOPE_PANEL_SNAPSHOT") {
             app.draw(&mut canvas);
             canvas.save_snapshot(&path, "Kaleidoscope");
         }
         assert!(lines.iter().any(|l| l.starts_with("Geometry")), "{lines:?}");
         assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
-        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -34391,16 +39974,12 @@ mod operation_tests {
             app.draw(&mut canvas);
         }
         let plain_rgba = {
-            let frame = app
-                .operation
-                .tilt_shift_frame
-                .as_ref()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "tilt-shift preview failed: {}",
-                        app.operation.tilt_shift_preview_error
-                    )
-                });
+            let frame = app.operation.tilt_shift_frame.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "tilt-shift preview failed: {}",
+                    app.operation.tilt_shift_preview_error
+                )
+            });
             assert_eq!((frame.width, frame.height), (w, h));
             frame.rgba.clone()
         };
@@ -34408,7 +39987,10 @@ mod operation_tests {
         // Opening the preview exposes the focus-region overlay toggle and Back button.
         app.action("op:tilt-shift-view").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:toggle:preview_focus"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:toggle:preview_focus"));
         assert!(app.hits.iter().any(|h| h.action == "op:tilt-shift-close"));
 
         // Toggling preview_focus updates the live preview with the focus-region overlay.
@@ -34463,7 +40045,10 @@ mod operation_tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             app.draw(&mut canvas);
         }
-        assert!(!app.operation.running, "tilt-shift operation did not finish");
+        assert!(
+            !app.operation.running,
+            "tilt-shift operation did not finish"
+        );
         assert!(output.is_file(), "tilt-shift operation wrote no output");
         let written = fs::read(&output).unwrap();
         let header = format!("P6\n{w} {h}\n255\n");
@@ -34486,6 +40071,389 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn motion_blur_panel_exposes_all_controls_previews_and_reads_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("motion-blur-panel");
+        let source = data.path.join("bar.ppm");
+        let output = data.path.join("blurred.ppm");
+
+        // 16x8 image with a vertical white bar at x == 8.
+        let mut ppm = b"P6\n16 8\n255\n".to_vec();
+        for _y in 0..8 {
+            for x in 0..16 {
+                let v = if x == 8 { 255u8 } else { 0u8 };
+                ppm.extend_from_slice(&[v, v, v]);
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:motion_blur").unwrap();
+        app.draw(&mut canvas);
+
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:choice:mode:directional",
+            "op:choice:mode:radial",
+            "op:choice:mode:zoom",
+            "op:field:strength",
+            "op:field:angle",
+            "op:field:center_x",
+            "op:field:center_y",
+            "op:choice:sample_quality:draft",
+            "op:field:samples",
+            "op:field:shutter_angle",
+            "op:field:blend",
+            "op:toggle:temporal",
+            "op:field:temporal_frames",
+            "op:field:temporal_decay",
+            "op:list:keyframes",
+            "op:field:workers",
+            "op:field:max_cached_frames",
+            "op:field:bitrate_kbps",
+        ] {
+            assert!(
+                controls.iter().any(|hit| hit == action),
+                "motion_blur panel missing control {action}; saw {controls:?}"
+            );
+        }
+        // Cycling the 5-option sample_quality control reaches every quality level.
+        for choice in ["draft", "balanced", "high", "ultra", "custom", "balanced"] {
+            app.action(&format!("op:choice:sample_quality:{choice}"))
+                .unwrap();
+            assert_eq!(app.operation.field("sample_quality"), choice);
+        }
+
+        // Keyframe list popup allows adding a structured keyframe row.
+        app.action("op:list:keyframes").unwrap();
+        for (name, value) in [
+            ("frame", "0"),
+            ("strength", "8"),
+            ("angle", "0"),
+            ("center_x", "0.5"),
+            ("center_y", "0.5"),
+        ] {
+            app.action(&format!("op:cell:{name}")).unwrap();
+            app.input(value);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        app.action("op:choice:mode:directional").unwrap();
+        app.action("op:field:shutter_angle").unwrap();
+        app.input("360");
+        app.action("op:field:samples").unwrap();
+        app.input("9");
+        app.action("op:field:max_cached_frames").unwrap();
+        app.input("12");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["keyframes"][0]["frame"], 0);
+        assert_eq!(payload["keyframes"][0]["strength"], 8.0);
+        assert_eq!(payload["shutter_angle"], 360.0);
+        assert_eq!(payload["samples"], 9);
+        assert_eq!(payload["max_cached_frames"], 12);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.motion_blur_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (fw, fh, frame_rgba) = {
+            let frame = app.operation.motion_blur_frame.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "motion blur preview failed: {}",
+                    app.operation.motion_blur_preview_error
+                )
+            });
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((fw, fh), (16, 8));
+        // Horizontal directional blur spreads x=8 into x=7 and x=9.
+        assert!(
+            frame_rgba[(4 * 16 + 7) * 4] > 0,
+            "preview must smear left of bar"
+        );
+        assert!(
+            frame_rgba[(4 * 16 + 9) * 4] > 0,
+            "preview must smear right of bar"
+        );
+
+        app.action("op:motion-blur-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action == "op:motion-blur-close"),
+            "motion blur preview overlay must offer a close action"
+        );
+        app.action("op:motion-blur-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.motion_blur_view);
+
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(
+            !app.operation.running,
+            "motion blur operation did not finish"
+        );
+        assert!(output.is_file(), "motion blur did not write output picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n16 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        let (lines, tab_label) = operation_result_lines(
+            "motion_blur",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("motion blur receipt formats readable lines");
+        assert_eq!(tab_label, "Blur");
+        assert!(lines[0].starts_with("Motion blur"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Keyframes")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+        let with_cache = serde_json::json!({
+            "output": output,
+            "motion_blur": {
+                "mode": "directional",
+                "strength": 8.0,
+                "angle": 0.0,
+                "shutter_angle": 360.0,
+                "blend": 1.0,
+                "sample_quality": "custom",
+                "samples": 9,
+                "center_x": 0.5,
+                "center_y": 0.5,
+                "frames_processed": 4,
+                "workers": 2,
+                "elapsed_ms": 10,
+                "memory_mode": "standard",
+                "max_cached_frames": 12
+            }
+        });
+        let (cache_lines, _) = operation_result_lines("motion_blur", Some(&with_cache), "")
+            .expect("high-depth motion blur receipt formats reader cache line");
+        assert!(
+            cache_lines
+                .iter()
+                .any(|l| l.starts_with("Reader cache") && l.contains("12")),
+            "{cache_lines:?}"
+        );
+    }
+
+    #[test]
+    fn motion_blur_saved_defaults_validate_and_yield_to_panel_overrides() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("motion-blur-defaults");
+        let mut app = App::new(start(true));
+        app.action(r#"cfg:set:motion_blur:{"mode":"radial","strength":30.0,"shutter_angle":270.0,"workers":2,"max_cached_frames":6}"#)
+            .unwrap();
+        for invalid in [
+            r#"cfg:set:motion_blur:{"source":"a.png"}"#,
+            r#"cfg:set:motion_blur:{"output":"b.png"}"#,
+            r#"cfg:set:motion_blur:{"blend":1.5}"#,
+            r#"cfg:set:motion_blur:{"temporal_frames":0}"#,
+            r#"cfg:set:motion_blur:{"max_cached_frames":-1}"#,
+            r#"cfg:set:motion_blur:{"bitrate_kbps":0}"#,
+            "cfg:set:motion_blur.max_cached_frames:-2",
+        ] {
+            assert!(
+                app.action(invalid).is_err(),
+                "settings tab must refuse invalid motion_blur default: {invalid}"
+            );
+        }
+        let source = data.path.join("in.ppm");
+        let out_inherited = data.path.join("out-inherited.ppm");
+        let out_dotted = data.path.join("out-dotted.ppm");
+        let out_override = data.path.join("out-override.ppm");
+        let mut ppm = b"P6\n16 16\n255\n".to_vec();
+        for y in 0..16 {
+            for x in 0..16 {
+                let v = if y == 8 && x > 8 { 255u8 } else { 0u8 };
+                ppm.extend_from_slice(&[v, v, v]);
+            }
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let inherited_res = crate::engine_cli::gui_operation(
+            "motion_blur",
+            &serde_json::json!({"source": source, "output": out_inherited}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(inherited_res["motion_blur"]["mode"], "radial");
+        assert_eq!(inherited_res["motion_blur"]["strength"], 30.0);
+        assert_eq!(inherited_res["motion_blur"]["shutter_angle"], 270.0);
+        assert_eq!(inherited_res["motion_blur"]["workers"], 2);
+        assert_eq!(
+            inherited_res["motion_blur"]["requested_max_cached_frames"],
+            6
+        );
+
+        app.action("cfg:set:motion_blur.max_cached_frames:10")
+            .unwrap();
+        let dotted_res = crate::engine_cli::gui_operation(
+            "motion_blur",
+            &serde_json::json!({"source": source, "output": out_dotted}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(dotted_res["motion_blur"]["requested_max_cached_frames"], 10);
+
+        let override_res = crate::engine_cli::gui_operation(
+            "motion_blur",
+            &serde_json::json!({
+                "source": source,
+                "output": out_override,
+                "mode": "zoom",
+                "strength": 18.0,
+                "workers": 1,
+                "max_cached_frames": 14
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(override_res["motion_blur"]["mode"], "zoom");
+        assert_eq!(override_res["motion_blur"]["strength"], 18.0);
+        assert_eq!(override_res["motion_blur"]["workers"], 1);
+        assert_eq!(
+            override_res["motion_blur"]["requested_max_cached_frames"],
+            14
+        );
+    }
+
+    #[test]
+    fn bloom_effect_panel_edits_live_defaults_previews_exports_and_cancels() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bloom-panel");
+        let src = data.path.join("lights.ppm");
+        let dst = data.path.join("halo.ppm");
+        let mut picture = b"P6\n240 120\n255\n".to_vec();
+        for y in 0..120i32 {
+            for x in 0..240i32 {
+                let rgb = if (x - 164).pow(2) + (y - 42).pow(2) < 13 * 13 {
+                    [255, 244, 214]
+                } else if y > 78 && (x + y / 5) % 31 < 3 && y % 12 < 6 {
+                    [255, 212, 106]
+                } else if y > 75 + (x / 23 * 7) % 11 {
+                    [16, 24, 40]
+                } else {
+                    [16 + y as u8 / 3, 29 + y as u8 / 4, 64 + y as u8 / 5]
+                };
+                picture.extend_from_slice(&rgb);
+            }
+        }
+        fs::write(&src, &picture).unwrap();
+        fs::write(
+            data.path.join("studio.json"),
+            json!({"overrides":{
+                "bloom_effect":json!({"threshold":0.9,"intensity":0.0,"workers":1}).to_string()
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:bloom_effect").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["intensity"], 0.0);
+        for (field, value) in [
+            ("threshold", "0.35"),
+            ("softness", "0.18"),
+            ("radius", "14"),
+            ("intensity", "1.5"),
+            ("tint", "#ffad78"),
+            ("blend", "0.85"),
+            ("workers", "3"),
+            ("output", dst.to_str().unwrap()),
+            ("source", src.to_str().unwrap()),
+        ] {
+            let action = format!("op:field:{field}");
+            assert!(app.hits.iter().any(|h| h.action == action), "{field}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while app.operation.paint_frame.is_none() {
+            app.draw(&mut canvas);
+            assert!(
+                app.operation.paint_preview_error.is_empty(),
+                "{}",
+                app.operation.paint_preview_error
+            );
+            assert!(Instant::now() < deadline, "{}", app.operation.result);
+            thread::sleep(Duration::from_millis(10));
+        }
+        if let Ok(p) = std::env::var("DISC_BLOOM_PANEL") {
+            canvas.save_snapshot(&p, "Bloom lighting");
+        }
+        let preview = app.operation.paint_frame.as_ref().unwrap().rgba.clone();
+        app.action("op:paint-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:paint-close"));
+        if let Ok(p) = std::env::var("DISC_BLOOM_PREVIEW") {
+            canvas.save_snapshot(&p, "Bloom preview");
+        }
+        app.action("op:paint-close").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-bloom").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
+        assert!(!dst.exists());
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["bloom_effect"]["workers"], 3);
+        assert_eq!(response["bloom_effect"]["intensity"], 1.5);
+        let (lines, _) = operation_result_lines("bloom_effect", Some(response), "").unwrap();
+        assert!(lines[0].starts_with("Bloom lighting"));
+        let bytes = fs::read(&dst).unwrap();
+        assert_ne!(bytes, picture);
+        let rgb = bytes.strip_prefix(b"P6\n240 120\n255\n").unwrap();
+        assert_eq!(rgb.len(), preview.len() / 4 * 3);
+        for (p, q) in preview.chunks_exact(4).zip(rgb.chunks_exact(3)) {
+            assert_eq!(&p[..3], q);
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read(dst).unwrap(), bytes);
     }
 
     #[test]
@@ -34548,13 +40516,9 @@ mod operation_tests {
             app.draw(&mut canvas);
         }
         let (frame_width, frame_height, frame_rgba) = {
-            let frame = app
-                .operation
-                .paint_frame
-                .as_ref()
-                .unwrap_or_else(|| {
-                    panic!("the preview failed: {}", app.operation.paint_preview_error)
-                });
+            let frame = app.operation.paint_frame.as_ref().unwrap_or_else(|| {
+                panic!("the preview failed: {}", app.operation.paint_preview_error)
+            });
             (frame.width, frame.height, frame.rgba.clone())
         };
         assert_eq!((frame_width, frame_height), (8, 8));
@@ -34666,7 +40630,8 @@ mod operation_tests {
         fs::write(
             data.path.join("studio.json"),
             serde_json::json!({"overrides":{"clip_color_match":defaults.to_string()}}).to_string(),
-        ).unwrap();
+        )
+        .unwrap();
 
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
@@ -34754,7 +40719,12 @@ mod operation_tests {
         app.input("0");
         execute(&mut app, &mut canvas);
         let lines = format_clip_color_match_lines(app.operation.last_response.as_ref().unwrap());
-        assert!(lines.iter().any(|l| l.contains("Frame 0") && l.contains("0 ms")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Frame 0") && l.contains("0 ms")),
+            "{lines:?}"
+        );
 
         // The match action carries the output the user named and writes the picture.
         app.action("op:action:match").unwrap();
@@ -34787,13 +40757,20 @@ mod operation_tests {
         app.action("op:jobs:1").unwrap();
         app.draw(&mut canvas);
         for key in [
-            "distribution_bins", "analysis_frames", "iterations",
-            "damping", "contrast_damping", "workers",
+            "distribution_bins",
+            "analysis_frames",
+            "iterations",
+            "damping",
+            "contrast_damping",
+            "workers",
         ] {
             let action = format!("op:field:{key}");
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
-        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:output_depth:16"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|hit| hit.action == "op:choice:output_depth:16"));
         if let Some(folder) = std::env::var_os("DISC_CLIP_MATCH_SNAPSHOTS") {
             let path = PathBuf::from(folder).join("clip-controls.png");
             canvas.save_snapshot(path.to_str().unwrap(), "Clip colour match controls");
@@ -34845,7 +40822,9 @@ mod operation_tests {
 
         // 2. Enter non-numeric "abc" into vectorscope_cells and click Run:
         //    prior last_response and preview MUST be cleared before payload() returns early.
-        app.operation.fields.insert("vectorscope_cells".into(), String::new());
+        app.operation
+            .fields
+            .insert("vectorscope_cells".into(), String::new());
         app.action("op:field:vectorscope_cells").unwrap();
         app.input("abc");
         app.action("op:execute").unwrap();
@@ -34889,8 +40868,7 @@ mod operation_tests {
             execute(&mut app, &mut canvas);
             assert!(app.operation.last_response.is_none());
             assert!(
-                app.operation.result.starts_with("Error:")
-                    && app.operation.result.contains(".."),
+                app.operation.result.starts_with("Error:") && app.operation.result.contains(".."),
                 "GUI must refuse {bad_out}: {}",
                 app.operation.result
             );
@@ -34991,13 +40969,21 @@ mod operation_tests {
             }
         }
         let report_lines = format_captions_lines(&samples[0]);
-        assert!(report_lines[0].contains("Caption report"), "{report_lines:?}");
         assert!(
-            report_lines.iter().any(|l| l.contains("00:00:01.000 -> 00:00:24.000")),
+            report_lines[0].contains("Caption report"),
+            "{report_lines:?}"
+        );
+        assert!(
+            report_lines
+                .iter()
+                .any(|l| l.contains("00:00:01.000 -> 00:00:24.000")),
             "{report_lines:?}"
         );
         let cea708_lines = format_captions_lines(&samples[7]);
-        assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+        assert!(
+            cea708_lines[0].contains("Decoded CEA-708"),
+            "{cea708_lines:?}"
+        );
     }
     #[test]
     fn the_reframe_panel_keeps_the_ratio_in_its_shape_choices() {
@@ -35021,7 +41007,8 @@ mod operation_tests {
                 .collect::<Vec<_>>()
         );
         app.action("op:choice:aspect:1:1").unwrap();
-        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(payload["aspect"], "1:1");
         assert_eq!(payload["fill"], "crop");
         assert_eq!(payload["container"], "auto");
@@ -35079,9 +41066,15 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         app.input(&out_path.to_string_lossy());
         app.action("op:choice:container:mkv").unwrap();
-        app.operation.fields.insert("output_width".into(), "10000".into());
-        app.operation.fields.insert("tightest_share".into(), "0.35".into());
-        app.operation.fields.insert("motion_weight".into(), "2.0".into());
+        app.operation
+            .fields
+            .insert("output_width".into(), "10000".into());
+        app.operation
+            .fields
+            .insert("tightest_share".into(), "0.35".into());
+        app.operation
+            .fields
+            .insert("motion_weight".into(), "2.0".into());
         let raw_payload = app.operation.payload().unwrap();
         let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
             .expect("UI auto_reframe payload with detector params must validate");
@@ -35197,7 +41190,9 @@ mod operation_tests {
             execute(&mut app, &mut canvas);
             app.draw(&mut canvas);
             audio_panel_snapshot(&mut canvas, "desktop-sources");
-            let devices = app.operation.last_response.as_ref().unwrap()["devices"].as_array().unwrap();
+            let devices = app.operation.last_response.as_ref().unwrap()["devices"]
+                .as_array()
+                .unwrap();
             if let Some(device) = devices.first() {
                 let id = device["id"].as_str().unwrap().to_owned();
                 assert!(app.hits.iter().any(|h| h.action == "op:desktop-source:0"));
@@ -35256,12 +41251,13 @@ mod operation_tests {
             .as_ref()
             .expect("desktop_audio_loopback select must succeed in GUI");
         assert_eq!(resp["selected"], serde_json::json!(true));
-        let (lines, heading) =
-            operation_result_lines("desktop_audio_loopback", Some(resp), "")
-                .expect("formatted lines");
+        let (lines, heading) = operation_result_lines("desktop_audio_loopback", Some(resp), "")
+            .expect("formatted lines");
         assert_eq!(heading, "Details");
         assert!(
-            lines.iter().any(|l| l.contains("Studio desktop source selected")),
+            lines
+                .iter()
+                .any(|l| l.contains("Studio desktop source selected")),
             "{lines:?}"
         );
         disc_library::desktop_audio_loopback::clear_studio_source();
@@ -35374,34 +41370,65 @@ mod operation_tests {
         app.action("op:field:genre").unwrap();
         app.input("Jazz");
         execute(&mut app, &mut canvas);
-        let add_resp = app.operation.last_response.as_ref().expect("station_add response");
-        assert_eq!(add_resp["station"]["id"], "ui-jazz-fm", "{}", app.operation.result);
-        let (add_lines, _) = operation_result_lines(
-            "radio_recorder",
-            Some(add_resp),
-            &app.operation.result,
-        )
-        .expect("radio_recorder station_add formatted lines");
-        assert!(add_lines.iter().any(|l| l.contains("UI Jazz Horizon")), "{add_lines:?}");
-        assert!(add_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{add_lines:?}");
+        let add_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("station_add response");
+        assert_eq!(
+            add_resp["station"]["id"], "ui-jazz-fm",
+            "{}",
+            app.operation.result
+        );
+        let (add_lines, _) =
+            operation_result_lines("radio_recorder", Some(add_resp), &app.operation.result)
+                .expect("radio_recorder station_add formatted lines");
+        assert!(
+            add_lines.iter().any(|l| l.contains("UI Jazz Horizon")),
+            "{add_lines:?}"
+        );
+        assert!(
+            add_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{add_lines:?}"
+        );
 
         app.action("op:action:record_multi").unwrap();
         app.action("op:field:station_ids").unwrap();
         app.input("ui-jazz-fm, second-station");
-        let multi: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
-        assert_eq!(multi["station_ids"], serde_json::json!(["ui-jazz-fm", "second-station"]));
+        let multi: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            multi["station_ids"],
+            serde_json::json!(["ui-jazz-fm", "second-station"])
+        );
         assert_eq!(multi["action"], "record_multi");
         app.action("op:action:status").unwrap();
         execute(&mut app, &mut canvas);
-        let status_resp = app.operation.last_response.as_ref().expect("radio status response");
+        let status_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("radio status response");
         assert_eq!(status_resp["stations_count"], 1, "{status_resp}");
         assert_eq!(status_resp["output_format"], "m4b", "{status_resp}");
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:action:station_add"));
-        assert!(app.hits.iter().any(|h| h.action == "op:action:record_station"));
-        assert!(app.hits.iter().any(|h| h.action == "op:action:schedule_add"));
-        assert!(app.hits.iter().any(|h| h.action == "op:action:wishlist_add"));
-        assert!(canvas.data().iter().any(|&b| b != 0), "radio canvas must not be blank");
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:action:record_station"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:action:schedule_add"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:action:wishlist_add"));
+        assert!(
+            canvas.data().iter().any(|&b| b != 0),
+            "radio canvas must not be blank"
+        );
         if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
             let dir = std::path::PathBuf::from(dir);
             fs::create_dir_all(&dir).unwrap();
@@ -35417,25 +41444,41 @@ mod operation_tests {
         assert_eq!(app.operation.kind, "podcast_manager");
         app.action("op:action:status").unwrap();
         execute(&mut app, &mut canvas);
-        let pod_resp = app.operation.last_response.as_ref().expect("podcast status response");
+        let pod_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("podcast status response");
         assert_eq!(pod_resp["subscriptions_count"], 0, "{pod_resp}");
         assert_eq!(pod_resp["output_format"], "m4b", "{pod_resp}");
-        let (pod_lines, _) = operation_result_lines(
-            "podcast_manager",
-            Some(pod_resp),
-            &app.operation.result,
-        )
-        .expect("podcast_manager status formatted lines");
-        assert!(pod_lines.iter().any(|l| l.contains("Podcast manager")), "{pod_lines:?}");
-        assert!(pod_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{pod_lines:?}");
+        let (pod_lines, _) =
+            operation_result_lines("podcast_manager", Some(pod_resp), &app.operation.result)
+                .expect("podcast_manager status formatted lines");
+        assert!(
+            pod_lines.iter().any(|l| l.contains("Podcast manager")),
+            "{pod_lines:?}"
+        );
+        assert!(
+            pod_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{pod_lines:?}"
+        );
 
         app.action("op:action:subscribe").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:action:subscribe"));
-        assert!(app.hits.iter().any(|h| h.action == "op:action:download_episode"));
-        assert!(app.hits.iter().any(|h| h.action == "op:action:schedule_set"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:action:download_episode"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:action:schedule_set"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:feed_url"));
-        assert!(canvas.data().iter().any(|&b| b != 0), "podcast canvas must not be blank");
+        assert!(
+            canvas.data().iter().any(|&b| b != 0),
+            "podcast canvas must not be blank"
+        );
         if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
             let dir = std::path::PathBuf::from(dir);
             fs::create_dir_all(&dir).unwrap();
@@ -35508,10 +41551,14 @@ mod operation_tests {
         app.action("op:field:output").unwrap();
         app.input(out.to_str().unwrap());
         app.action("op:toggle:burn_in").unwrap();
-        app.action("op:choice:timecode_position:bottom_left").unwrap();
+        app.action("op:choice:timecode_position:bottom_left")
+            .unwrap();
         app.action("op:choice:output_depth:16").unwrap();
         execute(&mut app, &mut canvas);
-        assert!(out.is_file(), "GUI timecode_slate burn must write output file");
+        assert!(
+            out.is_file(),
+            "GUI timecode_slate burn must write output file"
+        );
         let resp = app
             .operation
             .last_response
@@ -35522,12 +41569,9 @@ mod operation_tests {
             "live GUI choice must override persisted top_right setting"
         );
         assert_eq!(resp["bit_depth"], 16);
-        let (ok_lines, ok_label) = operation_result_lines(
-            "timecode_slate",
-            Some(resp),
-            &app.operation.result,
-        )
-        .expect("timecode_slate result formats readable lines");
+        let (ok_lines, ok_label) =
+            operation_result_lines("timecode_slate", Some(resp), &app.operation.result)
+                .expect("timecode_slate result formats readable lines");
         assert_eq!(ok_label, "Details");
         assert!(
             ok_lines[0].contains("Timecode burn-in") && ok_lines[0].contains("16-bit"),
@@ -35654,7 +41698,10 @@ mod operation_tests {
         app.action("op:field:gop").unwrap();
         app.input("2");
         execute(&mut app, &mut canvas);
-        assert!(gui_video_out.is_file(), "GUI video burn must write MP4 output");
+        assert!(
+            gui_video_out.is_file(),
+            "GUI video burn must write MP4 output"
+        );
         let vresp = app
             .operation
             .last_response
@@ -35765,7 +41812,9 @@ mod operation_tests {
             app.action("op:fields:1").unwrap();
             app.draw(&mut canvas);
             canvas.save_snapshot(
-                dir.join("caption-burn-in-encoder-controls.png").to_str().unwrap(),
+                dir.join("caption-burn-in-encoder-controls.png")
+                    .to_str()
+                    .unwrap(),
                 "Caption burn-in encoder controls",
             );
             app.action("op:fields:0").unwrap();
@@ -35776,7 +41825,9 @@ mod operation_tests {
             let dir = std::path::PathBuf::from(&snap_dir);
             app.draw(&mut canvas);
             canvas.save_snapshot(
-                dir.join("caption-burn-in-burn-result.png").to_str().unwrap(),
+                dir.join("caption-burn-in-burn-result.png")
+                    .to_str()
+                    .unwrap(),
                 "Caption burn-in result",
             );
         }
@@ -35818,7 +41869,12 @@ mod operation_tests {
         app.action("op:action:render").unwrap();
         app.draw(&mut canvas);
         for key in ["codec:h264", "codec:hevc", "container:mp4", "container:mov"] {
-            assert!(app.hits.iter().any(|h| h.action == format!("op:choice:{key}")), "{key}");
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|h| h.action == format!("op:choice:{key}")),
+                "{key}"
+            );
         }
 
         let keys: Vec<&str> = app
@@ -35884,39 +41940,69 @@ mod operation_tests {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         for action in [
-            "operations_page", "op:kind:teleprompter_overlay", "op:action:render",
-            "op:choice:codec:hevc", "op:choice:container:mov",
+            "operations_page",
+            "op:kind:teleprompter_overlay",
+            "op:action:render",
+            "op:choice:codec:hevc",
+            "op:choice:container:mov",
         ] {
             app.action(action).unwrap();
         }
         app.operation.source = source.to_string_lossy().into_owned();
         app.operation.output = output.to_string_lossy().into_owned();
         for (key, value) in [
-            ("text","CUE"), ("font_size","2"), ("margin_left","4"), ("margin_right","4"),
-            ("margin_top","4"), ("margin_bottom","4"), ("fps","500"),
+            ("text", "CUE"),
+            ("font_size", "2"),
+            ("margin_left", "4"),
+            ("margin_right", "4"),
+            ("margin_top", "4"),
+            ("margin_bottom", "4"),
+            ("fps", "500"),
         ] {
             *app.operation.field_mut(key).unwrap() = value.into();
         }
         app.action("op:execute").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:cancel-encode"), "{}", app.operation.result);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:cancel-encode"),
+            "{}",
+            app.operation.result
+        );
         if let Some(path) = std::env::var_os("DISC_TELEPROMPTER_RENDER_SNAPSHOT") {
-            let rgba: Vec<_> = canvas.data().iter().flat_map(|pixel| {
-                let [_, r, g, b] = pixel.to_be_bytes();
-                [r, g, b, 255]
-            }).collect();
-            std::fs::write(path, crate::color_scopes::encode_rgba8_png(1440, 900, &rgba).unwrap()).unwrap();
+            let rgba: Vec<_> = canvas
+                .data()
+                .iter()
+                .flat_map(|pixel| {
+                    let [_, r, g, b] = pixel.to_be_bytes();
+                    [r, g, b, 255]
+                })
+                .collect();
+            std::fs::write(
+                path,
+                crate::color_scopes::encode_rgba8_png(1440, 900, &rgba).unwrap(),
+            )
+            .unwrap();
         }
         app.action("op:cancel-encode").unwrap();
         wait_for_operation(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
         assert!(!output.exists());
         assert!(!app.hits.iter().any(|h| h.action == "op:cancel-encode"));
-        assert!(std::fs::read_dir(&data.path).unwrap().all(|entry|
-            !entry.unwrap().file_name().to_string_lossy().contains(".teleprompter-")));
+        assert!(std::fs::read_dir(&data.path).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".teleprompter-")));
         *app.operation.field_mut("fps").unwrap() = "5".into();
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref()
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
             .unwrap_or_else(|| panic!("{}", app.operation.result));
         assert_eq!(response["codec"], "hevc");
         assert_eq!(response["container"], "mov");
@@ -35948,8 +42034,13 @@ mod operation_tests {
             *app.operation.field_mut(key).unwrap() = value.into();
         }
         execute(&mut app, &mut canvas);
-        let script_pixels = |c: &mut Canvas| c.data().iter().enumerate()
-            .filter_map(|(i, pixel)| (*pixel == 0x00ffe6aa).then_some(i)).collect::<Vec<_>>();
+        let script_pixels = |c: &mut Canvas| {
+            c.data()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, pixel)| (*pixel == 0x00ffe6aa).then_some(i))
+                .collect::<Vec<_>>()
+        };
         let first = script_pixels(&mut canvas);
         assert!(first.len() > 100, "{}", app.operation.result);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -35971,11 +42062,19 @@ mod operation_tests {
         app.draw(&mut canvas);
         assert_eq!(paused, script_pixels(&mut canvas));
         if let Some(path) = std::env::var_os("DISC_TELEPROMPTER_SNAPSHOT") {
-            let rgba: Vec<_> = canvas.data().iter().flat_map(|pixel| {
-                let [_, r, g, b] = pixel.to_be_bytes();
-                [r, g, b, 255]
-            }).collect();
-            std::fs::write(path, crate::color_scopes::encode_rgba8_png(1440, 900, &rgba).unwrap()).unwrap();
+            let rgba: Vec<_> = canvas
+                .data()
+                .iter()
+                .flat_map(|pixel| {
+                    let [_, r, g, b] = pixel.to_be_bytes();
+                    [r, g, b, 255]
+                })
+                .collect();
+            std::fs::write(
+                path,
+                crate::color_scopes::encode_rgba8_png(1440, 900, &rgba).unwrap(),
+            )
+            .unwrap();
         }
         app.action("op:action:stop").unwrap();
         execute(&mut app, &mut canvas);
@@ -36308,7 +42407,8 @@ mod operation_tests {
 
         // Settings tab accepts arbitrary rational rates AND cycles preset choices.
         let mut app = App::new(start(true));
-        app.action("cfg:set:premiere_ingest.frame_rate:12.5").unwrap();
+        app.action("cfg:set:premiere_ingest.frame_rate:12.5")
+            .unwrap();
         assert_eq!(
             app.studio_settings
                 .get_text("premiere_ingest.frame_rate")
@@ -36324,8 +42424,12 @@ mod operation_tests {
             "24000/1001"
         );
         assert!(app.action("cfg:set:premiere_ingest.frame_rate:0").is_err());
-        assert!(app.action("cfg:set:premiere_ingest.frame_rate:-12.5").is_err());
-        assert!(app.action("cfg:set:premiere_ingest.frame_rate:nan").is_err());
+        assert!(app
+            .action("cfg:set:premiere_ingest.frame_rate:-12.5")
+            .is_err());
+        assert!(app
+            .action("cfg:set:premiere_ingest.frame_rate:nan")
+            .is_err());
         app.action("cfg:cycle:premiere_ingest.frame_rate").unwrap();
         assert_eq!(
             app.studio_settings
@@ -36441,8 +42545,7 @@ mod operation_tests {
         // Switching to YOLO mode in the GUI lifts the 16-byte limit.
         app.action("op:choice:resource_mode:yolo").unwrap();
         let payload_yolo = app.operation.payload().unwrap();
-        let res_yolo =
-            crate::engine_cli::gui_operation("premiere_ingest", &payload_yolo).unwrap();
+        let res_yolo = crate::engine_cli::gui_operation("premiere_ingest", &payload_yolo).unwrap();
         assert_eq!(res_yolo["frames"], 1);
 
         // Setting 0 in Standard mode also lifts the limit.
@@ -36451,8 +42554,7 @@ mod operation_tests {
         app.action("op:field:mkv_metadata_limit_bytes").unwrap();
         app.input("0");
         let payload_zero = app.operation.payload().unwrap();
-        let res_zero =
-            crate::engine_cli::gui_operation("premiere_ingest", &payload_zero).unwrap();
+        let res_zero = crate::engine_cli::gui_operation("premiere_ingest", &payload_zero).unwrap();
         assert_eq!(res_zero["frames"], 1);
 
         // Status formatting shows the Matroska metadata limit cleanly.
@@ -36564,7 +42666,11 @@ mod operation_tests {
 
         // 5. Scoped failure (missing source) reports State: unavailable locally without
         // breaking subsequent valid operations.
-        app.operation.source = data.path.join("does-not-exist.jp2").to_string_lossy().into_owned();
+        app.operation.source = data
+            .path
+            .join("does-not-exist.jp2")
+            .to_string_lossy()
+            .into_owned();
         app.action("op:jpeg2000:probe_media").unwrap();
         wait_for_operation(&mut app, &mut canvas);
         let (err_lines, _) = operation_result_lines("jpeg2000", None, &app.operation.result)
@@ -36665,9 +42771,8 @@ mod operation_tests {
         assert_eq!(response["format"], "prores_4444");
         assert_eq!(response["container"], "mov");
 
-        let (lines, label) =
-            operation_result_lines("alpha_channel_export", Some(response), "")
-                .expect("the alpha channel export details format");
+        let (lines, label) = operation_result_lines("alpha_channel_export", Some(response), "")
+            .expect("the alpha channel export details format");
         assert_eq!(label, "Details");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(
@@ -36675,7 +42780,9 @@ mod operation_tests {
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("Colour against alpha: keep")),
+            lines
+                .iter()
+                .any(|l| l.contains("Colour against alpha: keep")),
             "{lines:?}"
         );
         assert!(
@@ -36712,8 +42819,18 @@ mod operation_tests {
         // Step both counts from Pro Studio and verify persistence.
         app.action("pro:inc:capture.ad_skip_enter_frames").unwrap();
         app.action("pro:dec:capture.ad_skip_resume_frames").unwrap();
-        assert_eq!(app.studio_settings.get_int("capture.ad_skip_enter_frames").unwrap(), 7);
-        assert_eq!(app.studio_settings.get_int("capture.ad_skip_resume_frames").unwrap(), 3);
+        assert_eq!(
+            app.studio_settings
+                .get_int("capture.ad_skip_enter_frames")
+                .unwrap(),
+            7
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_int("capture.ad_skip_resume_frames")
+                .unwrap(),
+            3
+        );
 
         // 2. Clicking the Ad In/Out badge jumps straight to Settings Tab 1 filtered to capture.ad_skip_.
         app.action("pro:ad_skip_settings").unwrap();
@@ -36721,31 +42838,57 @@ mod operation_tests {
         assert_eq!(app.settings_tab, 1);
         assert_eq!(app.settings_search, "capture.ad_skip_");
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "cfg:edit:capture.ad_skip_enter_frames"));
-        assert!(app.hits.iter().any(|h| h.action == "cfg:edit:capture.ad_skip_resume_frames"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "cfg:edit:capture.ad_skip_enter_frames"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "cfg:edit:capture.ad_skip_resume_frames"));
 
         // 3. Typing an arbitrarily large positive value into the Settings UI succeeds with no cap.
         app.action("cfg:edit:capture.ad_skip_enter_frames").unwrap();
         app.input("50000");
         app.action("cfg:edit:capture.ad_skip_enter_frames").unwrap();
         assert_eq!(
-            app.studio_settings.get_int("capture.ad_skip_enter_frames").unwrap(),
+            app.studio_settings
+                .get_int("capture.ad_skip_enter_frames")
+                .unwrap(),
             50_000
         );
         let reloaded = crate::engine_cli::runtime_settings().unwrap();
-        assert_eq!(reloaded.get_int("capture.ad_skip_enter_frames").unwrap(), 50_000);
-        assert_eq!(reloaded.get_int("capture.ad_skip_resume_frames").unwrap(), 3);
+        assert_eq!(
+            reloaded.get_int("capture.ad_skip_enter_frames").unwrap(),
+            50_000
+        );
+        assert_eq!(
+            reloaded.get_int("capture.ad_skip_resume_frames").unwrap(),
+            3
+        );
 
         // 4. Default button restores built-in 6.
-        app.action("cfg:clear:capture.ad_skip_enter_frames").unwrap();
-        assert_eq!(app.studio_settings.get_int("capture.ad_skip_enter_frames").unwrap(), 6);
+        app.action("cfg:clear:capture.ad_skip_enter_frames")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("capture.ad_skip_enter_frames")
+                .unwrap(),
+            6
+        );
 
         // 5. Operations tab exposes capture_start debounce fields from operations.dzv3.
         app.action("operations_page").unwrap();
         app.action("op:kind:capture_start").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:field:ad_skip_enter_frames"));
-        assert!(app.hits.iter().any(|h| h.action == "op:field:ad_skip_resume_frames"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:ad_skip_enter_frames"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:ad_skip_resume_frames"));
     }
 
     #[test]
@@ -36780,7 +42923,12 @@ mod operation_tests {
         // Verify persistence and live control propagation.
         let reloaded = crate::engine_cli::runtime_settings().unwrap();
         assert_eq!(reloaded.get_int("capture.ad_skip_chroma_min").unwrap(), 105);
-        assert_eq!(reloaded.get_int("capture.ad_skip_audio_loud_dbfs_tenths").unwrap(), -130);
+        assert_eq!(
+            reloaded
+                .get_int("capture.ad_skip_audio_loud_dbfs_tenths")
+                .unwrap(),
+            -130
+        );
         let live = app
             .mcp
             .studio_ad_skip_analysis_snapshot()
@@ -36884,9 +43032,8 @@ mod operation_tests {
             Some("bt2020")
         );
 
-        let (lines, label) =
-            operation_result_lines("radiance_hdr_export", Some(response), "")
-                .expect("the radiance HDR export details format");
+        let (lines, label) = operation_result_lines("radiance_hdr_export", Some(response), "")
+            .expect("the radiance HDR export details format");
         assert_eq!(label, "Details");
         assert!(lines[0].contains("Radiance HDR sequence"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("bt2020")), "{lines:?}");
@@ -36941,7 +43088,10 @@ mod operation_tests {
         assert_eq!(overwritten["verified"], true);
         let replaced_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
         let decoded_replaced = disc_library::radiance_hdr::decode(&replaced_hdr).unwrap();
-        assert!(decoded_replaced.rle, "overwritten file reflects the new RLE setting");
+        assert!(
+            decoded_replaced.rle,
+            "overwritten file reflects the new RLE setting"
+        );
     }
 
     #[test]
@@ -37046,9 +43196,8 @@ mod operation_tests {
         assert_eq!(response["interlace"], "none");
         assert_eq!(response["read_cache_frames"], 9);
 
-        let (lines, label) =
-            operation_result_lines("png_sequence", Some(response), "")
-                .expect("the PNG sequence details format");
+        let (lines, label) = operation_result_lines("png_sequence", Some(response), "")
+            .expect("the PNG sequence details format");
         assert_eq!(label, "Details");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(lines[0].contains("3 PNG files"), "{lines:?}");
@@ -37057,7 +43206,9 @@ mod operation_tests {
             "the details must report the configured read cache capacity: {lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("Source alpha channel carried")),
+            lines
+                .iter()
+                .any(|l| l.contains("Source alpha channel carried")),
             "{lines:?}"
         );
         assert!(
@@ -37081,46 +43232,87 @@ mod operation_tests {
         //    are action-scoped rather than dumping all 27 fields on status/probe.
         assert_eq!(app.operation.action, "status");
         let status_fields = app.operation.visible_fields();
-        assert_eq!(status_fields.len(), 1, "status should show only device filter: {status_fields:?}");
+        assert_eq!(
+            status_fields.len(),
+            1,
+            "status should show only device filter: {status_fields:?}"
+        );
 
         // 2. Initial readout comes from SdiInputWidgetSurface and widget action buttons render.
         let (init_lines, init_label) =
             operation_result_lines("sdi_input", None, "").expect("initial SDI widget readout");
         assert_eq!(init_label, "Readout");
-        assert!(init_lines.iter().any(|l| l.contains("Key/Fill:")), "{init_lines:?}");
+        assert!(
+            init_lines.iter().any(|l| l.contains("Key/Fill:")),
+            "{init_lines:?}"
+        );
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:sdi_input:probe_sdi_devices"));
-        assert!(app.hits.iter().any(|h| h.action == "op:sdi_input:apply_sdi_settings"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:sdi_input:probe_sdi_devices"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:sdi_input:apply_sdi_settings"));
 
         // 3. Dispatch all declared widget.disc-library.sdi-input commands through the live GUI
         //    and verify persistence to SettingsRegistry (studio.json) + EngineSettings.
-        app.action("op:sdi_input:select_sdi_device:SDI Capture 1").unwrap();
-        app.action("op:sdi_input:select_sdi_key_device:SDI Capture 2").unwrap();
-        app.action("op:sdi_input:select_sdi_input_format:1080p59.94").unwrap();
-        app.action("op:sdi_input:select_sdi_key_fill_mode:premultiplied_key_fill").unwrap();
-        app.action("op:sdi_input:select_sdi_audio_channels:3+4").unwrap();
-        app.action("op:sdi_input:select_sdi_timecode_source:rp188_vitc").unwrap();
-        app.action("op:sdi_input:select_sdi_timecode_drop_frame:drop_frame").unwrap();
-        app.action("op:sdi_input:select_sdi_key_fill_sync_policy:strict").unwrap();
-        app.action("op:sdi_input:select_sdi_key_fill_max_skew_ms:12").unwrap();
+        app.action("op:sdi_input:select_sdi_device:SDI Capture 1")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_key_device:SDI Capture 2")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_input_format:1080p59.94")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_mode:premultiplied_key_fill")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_audio_channels:3+4")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_timecode_source:rp188_vitc")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_timecode_drop_frame:drop_frame")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_sync_policy:strict")
+            .unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_max_skew_ms:12")
+            .unwrap();
         app.action("op:sdi_input:select_sdi_workers:4").unwrap();
         app.action("op:sdi_input:select_sdi_yolo:true").unwrap();
         app.action("op:sdi_input:apply_sdi_settings").unwrap();
 
         let persisted = crate::engine_cli::runtime_settings().unwrap();
-        assert_eq!(persisted.get_text("cap.pro.sdi_device").unwrap(), "SDI Capture 1");
-        assert_eq!(persisted.get_text("cap.pro.sdi_key_device").unwrap(), "SDI Capture 2");
-        assert_eq!(persisted.get_text("cap.pro.sdi_input_format").unwrap(), "1080p59.94");
+        assert_eq!(
+            persisted.get_text("cap.pro.sdi_device").unwrap(),
+            "SDI Capture 1"
+        );
+        assert_eq!(
+            persisted.get_text("cap.pro.sdi_key_device").unwrap(),
+            "SDI Capture 2"
+        );
+        assert_eq!(
+            persisted.get_text("cap.pro.sdi_input_format").unwrap(),
+            "1080p59.94"
+        );
         assert_eq!(
             persisted.get_text("cap.pro.sdi_key_fill_mode").unwrap(),
             "premultiplied_key_fill"
         );
-        assert_eq!(persisted.get_text("cap.pro.sdi_audio_channels").unwrap(), "3+4");
         assert_eq!(
-            persisted.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
+            persisted.get_text("cap.pro.sdi_audio_channels").unwrap(),
+            "3+4"
+        );
+        assert_eq!(
+            persisted
+                .get_text("cap.pro.sdi_key_fill_sync_policy")
+                .unwrap(),
             "strict"
         );
-        assert_eq!(persisted.get_int("cap.pro.sdi_key_fill_max_skew_ms").unwrap(), 12);
+        assert_eq!(
+            persisted
+                .get_int("cap.pro.sdi_key_fill_max_skew_ms")
+                .unwrap(),
+            12
+        );
         assert_eq!(persisted.get_int("cap.pro.sdi_workers").unwrap(), 4);
         assert!(persisted.get_bool("cap.pro.sdi_yolo").unwrap());
         let eng = crate::screen_capture::config::EngineSettings::load();
@@ -37232,16 +43424,12 @@ mod operation_tests {
             .fields
             .insert("key_fill_sync_policy".into(), "align".into());
         execute(&mut app, &mut canvas);
-        let aligned = app
-            .operation
-            .last_response
-            .as_ref()
-            .unwrap_or_else(|| {
-                panic!(
-                    "GUI aligned dual-link capture_frame must succeed, got: {}",
-                    app.operation.result
-                )
-            });
+        let aligned = app.operation.last_response.as_ref().unwrap_or_else(|| {
+            panic!(
+                "GUI aligned dual-link capture_frame must succeed, got: {}",
+                app.operation.result
+            )
+        });
         assert_eq!(aligned["workers_used"], 4);
         assert_eq!(aligned["yolo_mode"], true);
         assert_eq!(aligned["key_fill_dropped_fill"], 2);
@@ -37358,9 +43546,8 @@ mod operation_tests {
         assert_eq!(response["mode"], "lossless");
         assert_eq!(response["frames"], 3);
 
-        let (lines, label) =
-            operation_result_lines("webp_sequence", Some(response), "")
-                .expect("the WebP sequence pictures format");
+        let (lines, label) = operation_result_lines("webp_sequence", Some(response), "")
+            .expect("the WebP sequence pictures format");
         assert_eq!(label, "Pictures");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(lines[0].contains("3 pictures"), "{lines:?}");
@@ -37377,7 +43564,9 @@ mod operation_tests {
         let response = app.operation.last_response.as_ref().unwrap();
         assert_eq!(response["alpha_written"], false);
         let (lines, _) = operation_result_lines("webp_sequence", Some(response), "").unwrap();
-        assert!(lines.iter().any(|line| line.contains("Alpha channel discarded")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("Alpha channel discarded")));
         let bytes = std::fs::read(output.join("frame0002.webp")).unwrap();
         let picture = disc_library::preview_stills::decode_webp_bytes(&bytes, 0).unwrap();
         assert!(!picture.has_alpha);
@@ -37475,14 +43664,12 @@ mod operation_tests {
         assert_eq!(response["bit_depth"], 16);
         let files = response["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
-        let first = crate::film_log_sequence::read(std::path::Path::new(
-            files[0].as_str().unwrap(),
-        ))
-        .unwrap();
-        let second = crate::film_log_sequence::read(std::path::Path::new(
-            files[1].as_str().unwrap(),
-        ))
-        .unwrap();
+        let first =
+            crate::film_log_sequence::read(std::path::Path::new(files[0].as_str().unwrap()))
+                .unwrap();
+        let second =
+            crate::film_log_sequence::read(std::path::Path::new(files[1].as_str().unwrap()))
+                .unwrap();
         assert_eq!(&first.samples[0..3], &[60_000, 10_000, 20_000]);
         assert_eq!(&second.samples[0..3], &[10_000, 50_000, 40_000]);
 
@@ -37579,7 +43766,10 @@ mod operation_tests {
         assert!(app.operation.spectral_open);
         assert!(app.hits.iter().any(|h| h.action == "op:spectral-ch:1"));
         assert!(app.hits.iter().any(|h| h.action == "op:spectral-scale"));
-        assert!(app.hits.iter().any(|h| h.action == "op:spectral-apply:remove"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:spectral-apply:remove"));
 
         app.action("op:spectral-ch:1").unwrap();
         app.draw(&mut canvas);
@@ -37608,7 +43798,10 @@ mod operation_tests {
         app.draw(&mut canvas);
         let post_remove_db = {
             let view = app.operation.spectral_view.as_ref().unwrap();
-            assert_eq!(view.edits, 1, "remove edit must be recorded on the spectrogram");
+            assert_eq!(
+                view.edits, 1,
+                "remove edit must be recorded on the spectrogram"
+            );
             let g = &view.channel_grids[1];
             let mid_col = g.columns / 2;
             let row_1khz = ((1000.0 / view.nyquist_hz) * (g.rows - 1) as f64).round() as usize;
@@ -37625,7 +43818,9 @@ mod operation_tests {
         if let Some(dir) = std::env::var_os("DISC_SPECTRAL_GUI_SNAPSHOTS") {
             let dir = PathBuf::from(dir);
             canvas.save_snapshot(
-                dir.join("spectral-expanded-after-remove.png").to_str().unwrap(),
+                dir.join("spectral-expanded-after-remove.png")
+                    .to_str()
+                    .unwrap(),
                 "spectral-expanded-after-remove",
             );
         }
@@ -37751,12 +43946,11 @@ mod operation_tests {
         assert_eq!(label, "Details");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(lines[0].contains("3 pictures"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("4 channels")), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("4 channels")),
-            "{lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.contains("First file: frame0001.qoi")),
+            lines
+                .iter()
+                .any(|l| l.contains("First file: frame0001.qoi")),
             "{lines:?}"
         );
         assert!(
@@ -37889,13 +44083,24 @@ mod operation_tests {
             .expect(&app.operation.result);
         assert_eq!(response["action"], "export");
         assert_eq!(response["frames"], 3);
-        assert_eq!(response["width"], 8);
-        assert_eq!(response["height"], 4);
+        assert_eq!(response["width"], 16);
+        assert_eq!(response["height"], 16);
         assert_eq!(response["bit_depth"], 32);
         assert_eq!(response["row_order"], "bottom_up");
+        let first_bmp = output.join("frame0001.bmp");
         assert!(
-            output.join("frame0001.bmp").is_file(),
+            first_bmp.is_file(),
             "the GUI bitmap sequence export must write the bitmaps"
+        );
+        let bmp_bytes = fs::read(&first_bmp).unwrap();
+        assert!(bmp_bytes.len() >= 54 && &bmp_bytes[0..2] == b"BM");
+        assert_eq!(
+            i32::from_le_bytes(bmp_bytes[18..22].try_into().unwrap()),
+            16
+        );
+        assert_eq!(
+            i32::from_le_bytes(bmp_bytes[22..26].try_into().unwrap()),
+            16
         );
 
         let (lines, label) = operation_result_lines("bmp_sequence", Some(response), "")
@@ -37985,7 +44190,9 @@ mod operation_tests {
         app.action("op:choice:color_mode:rgb").unwrap();
         assert_eq!(app.operation.field("color_mode"), "rgb");
         assert!(
-            app.hits.iter().any(|h| h.action == "op:choice:alpha:source"),
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:alpha:source"),
             "the panel offers the ways of handling the transparency"
         );
         let mut all_export_hits = std::collections::BTreeSet::new();
@@ -38082,7 +44289,9 @@ mod operation_tests {
         app.action("op:action:import").unwrap();
         app.draw(&mut canvas);
         assert!(
-            app.hits.iter().any(|h| h.action == "op:choice:codec:lossless"),
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:codec:lossless"),
             "the import action offers the lossless codec option"
         );
         assert!(
@@ -38116,11 +44325,17 @@ mod operation_tests {
         assert_eq!(imp_response["bitrate_kbps"], 350);
         assert_eq!(imp_response["bitrate_applied"], true);
         assert_eq!(imp_response["frames"], 3);
-        assert!(gui_movie.is_file(), "the GUI H.264 import must write the movie");
+        assert!(
+            gui_movie.is_file(),
+            "the GUI H.264 import must write the movie"
+        );
         let (imp_lines, _) = operation_result_lines("psd_sequence", Some(imp_response), "")
             .expect("the import details format");
         assert!(imp_lines[0].contains("h264"), "{imp_lines:?}");
-        assert!(imp_lines.iter().any(|l| l.contains("350 kbps")), "{imp_lines:?}");
+        assert!(
+            imp_lines.iter().any(|l| l.contains("350 kbps")),
+            "{imp_lines:?}"
+        );
     }
 
     #[test]
@@ -38188,9 +44403,17 @@ mod operation_tests {
             "the farbfeld sequence panel exposes the output field"
         );
         assert!(
-            app.hits.iter().any(|h| h.action == "op:choice:encoding:raw")
-                && app.hits.iter().any(|h| h.action == "op:choice:encoding:gzip")
-                && app.hits.iter().any(|h| h.action == "op:choice:encoding:zlib"),
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:encoding:raw")
+                && app
+                    .hits
+                    .iter()
+                    .any(|h| h.action == "op:choice:encoding:gzip")
+                && app
+                    .hits
+                    .iter()
+                    .any(|h| h.action == "op:choice:encoding:zlib"),
             "the export action offers standard raw, gzip (.ff.gz), and zlib (.ff.zz) encoding"
         );
         assert!(
@@ -38231,7 +44454,9 @@ mod operation_tests {
             "the import action offers the overwrite policy"
         );
         assert!(
-            !app.hits.iter().any(|h| h.action == "op:choice:encoding:raw"),
+            !app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:encoding:raw"),
             "the import action carries no writer encoding option"
         );
         assert!(
@@ -38251,10 +44476,9 @@ mod operation_tests {
             "the status action offers no timeline"
         );
         assert!(
-            app.hits
-                .iter()
-                .any(|h| h.action == "op:choice:bit_depth:8"
-                    || h.action == "op:choice:bit_depth:16"),
+            app.hits.iter().any(
+                |h| h.action == "op:choice:bit_depth:8" || h.action == "op:choice:bit_depth:16"
+            ),
             "the status action still offers the shape of the sequence"
         );
 
@@ -38320,9 +44544,8 @@ mod operation_tests {
             "http_port": 8200,
             "item_count": 0
         });
-        let (dlna_lines, dlna_label) =
-            operation_result_lines("dlna", Some(&dlna_sample), "")
-                .expect("the dlna details format remains wired");
+        let (dlna_lines, dlna_label) = operation_result_lines("dlna", Some(&dlna_sample), "")
+            .expect("the dlna details format remains wired");
         assert_eq!(dlna_label, "Details");
         assert!(
             !dlna_lines.is_empty() && dlna_lines.iter().all(|l| !l.trim_start().starts_with('{')),
@@ -38396,8 +44619,14 @@ mod operation_tests {
             Some(out_str.as_str()),
             "capture payload must carry output path: {capture_payload}"
         );
-        assert_eq!(capture_json.get("width").and_then(OperationValue::as_u64), Some(320));
-        assert_eq!(capture_json.get("height").and_then(OperationValue::as_u64), Some(240));
+        assert_eq!(
+            capture_json.get("width").and_then(OperationValue::as_u64),
+            Some(320)
+        );
+        assert_eq!(
+            capture_json.get("height").and_then(OperationValue::as_u64),
+            Some(240)
+        );
 
         let validated = crate::engine_cli::operation_input("game_capture", &capture_payload, true)
             .expect("capture payload with output, width, and height must pass CLI validation");
@@ -38429,10 +44658,22 @@ mod operation_tests {
             app.draw(&mut canvas);
             let payload = app.operation.payload().unwrap();
             let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
-            assert_eq!(parsed.get("action").and_then(OperationValue::as_str), Some(non_capture));
-            assert!(parsed.get("output").is_none(), "{non_capture} must omit output: {payload}");
-            assert!(parsed.get("width").is_none(), "{non_capture} must omit width: {payload}");
-            assert!(parsed.get("height").is_none(), "{non_capture} must omit height: {payload}");
+            assert_eq!(
+                parsed.get("action").and_then(OperationValue::as_str),
+                Some(non_capture)
+            );
+            assert!(
+                parsed.get("output").is_none(),
+                "{non_capture} must omit output: {payload}"
+            );
+            assert!(
+                parsed.get("width").is_none(),
+                "{non_capture} must omit width: {payload}"
+            );
+            assert!(
+                parsed.get("height").is_none(),
+                "{non_capture} must omit height: {payload}"
+            );
             crate::engine_cli::operation_input("game_capture", &payload, true)
                 .expect("switching back from capture must remain valid");
         }
@@ -38529,9 +44770,8 @@ mod operation_tests {
             "the GUI response reports active resource_mode: {response}"
         );
 
-        let (lines, label) =
-            operation_result_lines("dpx_sequence_export", Some(response), "")
-                .expect("the dpx sequence export details format");
+        let (lines, label) = operation_result_lines("dpx_sequence_export", Some(response), "")
+            .expect("the dpx sequence export details format");
         assert_eq!(label, "Details");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(
@@ -38834,8 +45074,9 @@ mod operation_tests {
         let overwrite_payload = app.operation.payload().unwrap();
         let overwrite_json: serde_json::Value = serde_json::from_str(&overwrite_payload).unwrap();
         assert_eq!(overwrite_json["overwrite"], serde_json::json!(true));
-        let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &overwrite_payload)
-            .expect("explicit overwrite=true succeeds through GUI");
+        let receipt =
+            crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &overwrite_payload)
+                .expect("explicit overwrite=true succeeds through GUI");
         assert_eq!(receipt["overwrite"], true);
         assert_eq!(receipt["frame_count"], 4);
         let replaced = std::fs::read(output.join("shot_0002.jxl")).unwrap();
@@ -38982,8 +45223,8 @@ mod operation_tests {
             );
         }
 
-        let (lines, label) =
-            operation_result_lines("pcx_sequence", Some(response), "").expect("the PCX sequence pictures format");
+        let (lines, label) = operation_result_lines("pcx_sequence", Some(response), "")
+            .expect("the PCX sequence pictures format");
         assert_eq!(label, "Pictures");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(lines[0].contains("3 pictures"), "{lines:?}");
@@ -39055,7 +45296,9 @@ mod operation_tests {
             "the JPEG sequence panel exposes the output field"
         );
         assert!(
-            app.hits.iter().any(|h| h.action == "op:choice:mode:baseline"),
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:mode:baseline"),
             "the JPEG sequence panel exposes the stream kind"
         );
         assert!(
@@ -39089,9 +45332,8 @@ mod operation_tests {
         assert_eq!(response["height"], 4);
         assert_eq!(response["source_has_alpha"], true);
 
-        let (lines, label) =
-            operation_result_lines("jpeg_sequence", Some(response), "")
-                .expect("the JPEG sequence pictures format");
+        let (lines, label) = operation_result_lines("jpeg_sequence", Some(response), "")
+            .expect("the JPEG sequence pictures format");
         assert_eq!(label, "Pictures");
         assert!(lines[0].contains("8 x 4"), "{lines:?}");
         assert!(lines[0].contains("3 pictures"), "{lines:?}");
@@ -39131,21 +45373,33 @@ mod operation_tests {
         // Settings tab rejects invalid step and bit depth, cycles valid choices,
         // and accepts resolution + per-channel settings.
         assert!(app.action("cfg:set:tiff_sequence.step:0").is_err());
-        assert!(app.action("cfg:set:tiff_sequence.bits_per_sample:2").is_err());
-        app.action("cfg:cycle:tiff_sequence.bits_per_sample").unwrap();
+        assert!(app
+            .action("cfg:set:tiff_sequence.bits_per_sample:2")
+            .is_err());
+        app.action("cfg:cycle:tiff_sequence.bits_per_sample")
+            .unwrap();
         assert_eq!(
-            app.studio_settings.get_int("tiff_sequence.bits_per_sample").unwrap(),
+            app.studio_settings
+                .get_int("tiff_sequence.bits_per_sample")
+                .unwrap(),
             16
         );
-        app.action("cfg:cycle:tiff_sequence.resolution_unit").unwrap();
+        app.action("cfg:cycle:tiff_sequence.resolution_unit")
+            .unwrap();
         assert_eq!(
-            app.studio_settings.get_int("tiff_sequence.resolution_unit").unwrap(),
+            app.studio_settings
+                .get_int("tiff_sequence.resolution_unit")
+                .unwrap(),
             3
         );
-        app.action("cfg:set:tiff_sequence.resolution_x:300.0").unwrap();
-        app.action("cfg:set:tiff_sequence.resolution_y:200.0").unwrap();
-        app.action("cfg:set:tiff_sequence.compression:deflate_legacy").unwrap();
-        app.action("cfg:set:tiff_sequence.channel_bits:5,6,5").unwrap();
+        app.action("cfg:set:tiff_sequence.resolution_x:300.0")
+            .unwrap();
+        app.action("cfg:set:tiff_sequence.resolution_y:200.0")
+            .unwrap();
+        app.action("cfg:set:tiff_sequence.compression:deflate_legacy")
+            .unwrap();
+        app.action("cfg:set:tiff_sequence.channel_bits:5,6,5")
+            .unwrap();
 
         // Operations tab loads tiff_sequence_export, draws cleanly, and formats
         // mixed-channel receipts cleanly.
@@ -39168,7 +45422,10 @@ mod operation_tests {
             "first": "frame_00000.tif"
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("deflate_legacy")),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -39178,13 +45435,18 @@ mod operation_tests {
         let data = crate::overrides::TestDataDir::new("quality-panel");
         let source = data.path.join("detail.mov");
         let output = data.path.join("detail.mp4");
-        let mut writer = Mp4Writer::create(&source, 48, 32, 24, &MediaTags::default(), &[]).unwrap();
+        let mut writer =
+            Mp4Writer::create(&source, 48, 32, 24, &MediaTags::default(), &[]).unwrap();
         writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
         writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
         for frame in 0..4 {
             let mut bytes = Vec::new();
             for n in 0..48 * 32 {
-                let level = if frame < 2 { 8192 } else { 40000 + (n * 271 % 21000) as u16 };
+                let level = if frame < 2 {
+                    8192
+                } else {
+                    40000 + (n * 271 % 21000) as u16
+                };
                 for channel in [u16::MAX, level, level, level] {
                     bytes.extend_from_slice(&channel.to_be_bytes());
                 }
@@ -39216,8 +45478,12 @@ mod operation_tests {
         assert!(reached.contains("op:pick:output") && reached.contains("op:execute"));
         app.action("op:fields:0").unwrap();
         for (key, value) in [
-            ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
-            ("min_qp", "40"), ("max_qp", "46"), ("qp_step", "6"), ("workers", "2"),
+            ("source", source.to_str().unwrap()),
+            ("output", output.to_str().unwrap()),
+            ("min_qp", "40"),
+            ("max_qp", "46"),
+            ("qp_step", "6"),
+            ("workers", "2"),
             ("target_quality", "100"),
         ] {
             app.action(&format!("op:field:{key}")).unwrap();
@@ -39226,22 +45492,37 @@ mod operation_tests {
         app.action("op:choice:shortfall:fail").unwrap();
         execute(&mut app, &mut canvas);
         assert!(!output.exists() && app.operation.last_response.is_none());
-        assert!(app.operation.result.contains("below target"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("below target"),
+            "{}",
+            app.operation.result
+        );
         app.action("op:choice:shortfall:report").unwrap();
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("Below target"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("Below target"),
+            "{}",
+            app.operation.result
+        );
         assert!(output.is_file());
         app.action("op:toggle:overwrite").unwrap();
         app.action("op:choice:shortfall:fail").unwrap();
         app.action("op:field:target_quality").unwrap();
         app.input("\u{8}\u{8}\u{8}0.5");
         execute(&mut app, &mut canvas);
-        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(response["target_met"], true);
         assert_eq!(response["target_quality"], 0.5);
         assert_eq!(response["workers"], 2);
         assert_eq!(response["scene_count"], 2);
-        assert_eq!(response["output_bytes"], fs::metadata(&output).unwrap().len());
+        assert_eq!(
+            response["output_bytes"],
+            fs::metadata(&output).unwrap().len()
+        );
         assert!(app.operation.result.contains("QP") && app.operation.result.contains("Minimum"));
         assert_eq!(app.operation.preview.as_ref(), Some(&output));
         let screenshot = |canvas: &mut Canvas| {
@@ -39264,7 +45545,11 @@ mod operation_tests {
         app.action("op:cancel-encode").unwrap();
         wait_for_operation(&mut app, &mut canvas);
         assert!(app.operation.quality.is_none() && app.operation.last_response.is_none());
-        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("cancelled"),
+            "{}",
+            app.operation.result
+        );
         assert_eq!(before, fs::read(output).unwrap());
 
         // Optionally exercise the same controls on a local movie as well.
@@ -39274,17 +45559,28 @@ mod operation_tests {
             panel.action("operations_page").unwrap();
             panel.action("op:kind:target_quality_encoding").unwrap();
             for (field, value) in [
-                ("source", movie.as_str()), ("output", destination.to_str().unwrap()),
-                ("target_quality", "80"), ("min_qp", "9"), ("max_qp", "27"),
-                ("qp_step", "3"), ("workers", "4"),
+                ("source", movie.as_str()),
+                ("output", destination.to_str().unwrap()),
+                ("target_quality", "80"),
+                ("min_qp", "9"),
+                ("max_qp", "27"),
+                ("qp_step", "3"),
+                ("workers", "4"),
             ] {
                 panel.action(&format!("op:field:{field}")).unwrap();
                 panel.input(value);
             }
             execute(&mut panel, &mut canvas);
-            let report = panel.operation.last_response.as_ref().expect(&panel.operation.result);
+            let report = panel
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&panel.operation.result);
             assert_eq!(report["target_met"], true);
-            assert_eq!(report["output_bytes"], fs::metadata(destination).unwrap().len());
+            assert_eq!(
+                report["output_bytes"],
+                fs::metadata(destination).unwrap().len()
+            );
             println!("{report}");
             screenshot(&mut canvas);
         }
@@ -39343,7 +45639,9 @@ mod operation_tests {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         assert!(
-            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:sampling:")),
+            app.hits
+                .iter()
+                .any(|hit| hit.action.starts_with("op:choice:sampling:")),
             "the sampling choice is exposed"
         );
 
@@ -39360,7 +45658,9 @@ mod operation_tests {
         app.action("op:fields:2").unwrap();
         app.draw(&mut canvas);
         assert!(
-            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:format:")),
+            app.hits
+                .iter()
+                .any(|hit| hit.action.starts_with("op:choice:format:")),
             "the format choice is exposed"
         );
 
@@ -39396,7 +45696,9 @@ mod operation_tests {
         assert_eq!(response["sheets"], 1);
 
         // The sheet is written and carries the PNG signature.
-        let files = response["files"].as_array().expect("the response names its files");
+        let files = response["files"]
+            .as_array()
+            .expect("the response names its files");
         assert_eq!(files.len(), 1);
         let sheet = output.join(files[0].as_str().unwrap());
         let bytes = fs::read(&sheet).expect("the written sheet is read");
@@ -39581,7 +45883,12 @@ mod operation_tests {
         if let Some(path) = std::env::var_os("DISC_LIBRARY_FIELD_PANEL_PNG") {
             fs::write(
                 std::path::Path::new(&path).with_extension("settings.png"),
-                crate::snapshot_png::encode(canvas.w as usize, canvas.h as usize, canvas.data(), &[]),
+                crate::snapshot_png::encode(
+                    canvas.w as usize,
+                    canvas.h as usize,
+                    canvas.data(),
+                    &[],
+                ),
             )
             .unwrap();
         }
@@ -39639,18 +45946,15 @@ mod operation_tests {
         // and shear_sample_rows) and refuse request-owned fields or invalid counts.
         app.action(r#"cfg:set:rolling_shutter:{"correction_strength":1.25,"workers":1,"shear_sample_rows":12,"analysis_height":32,"audio_bitrate_kbps":640}"#)
             .unwrap();
-        assert!(
-            app.action(r#"cfg:set:rolling_shutter:{"output":"nope.mp4"}"#)
-                .is_err()
-        );
-        assert!(
-            app.action(r#"cfg:set:rolling_shutter:{"audio_bitrate_kbps":0}"#)
-                .is_err()
-        );
-        assert!(
-            app.action(r#"cfg:set:rolling_shutter:{"shear_sample_rows":1}"#)
-                .is_err()
-        );
+        assert!(app
+            .action(r#"cfg:set:rolling_shutter:{"output":"nope.mp4"}"#)
+            .is_err());
+        assert!(app
+            .action(r#"cfg:set:rolling_shutter:{"audio_bitrate_kbps":0}"#)
+            .is_err());
+        assert!(app
+            .action(r#"cfg:set:rolling_shutter:{"shear_sample_rows":1}"#)
+            .is_err());
 
         app.action("operations_page").unwrap();
         let page = operation_names()
@@ -39660,7 +45964,10 @@ mod operation_tests {
             / 4;
         app.action(&format!("op:page:{page}")).unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:kind:rolling_shutter"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:kind:rolling_shutter"));
 
         app.action("op:kind:rolling_shutter").unwrap();
         app.draw(&mut canvas);
@@ -39671,8 +45978,14 @@ mod operation_tests {
         // Second field page exposes shear_sample_rows and audio_bitrate_kbps on the Operations UI.
         app.action("op:fields:1").unwrap();
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|h| h.action == "op:field:shear_sample_rows"));
-        assert!(app.hits.iter().any(|h| h.action == "op:field:audio_bitrate_kbps"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:shear_sample_rows"));
+        assert!(app
+            .hits
+            .iter()
+            .any(|h| h.action == "op:field:audio_bitrate_kbps"));
         app.action("op:fields:0").unwrap();
         app.draw(&mut canvas);
 
@@ -39762,7 +46075,9 @@ mod operation_tests {
             writer.set_hdr_boxes(vec![
                 (
                     *b"colr",
-                    vec![b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09, 0x00],
+                    vec![
+                        b'n', b'c', b'l', b'x', 0x00, 0x09, 0x00, 0x10, 0x00, 0x09, 0x00,
+                    ],
                 ),
                 (*b"mdcv", mdcv),
                 (*b"clli", vec![0x03, 0xe8, 0x01, 0x90]),
@@ -39789,7 +46104,9 @@ mod operation_tests {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
         assert!(
-            app.hits.iter().any(|hit| hit.action.starts_with("op:choice:mode:")),
+            app.hits
+                .iter()
+                .any(|hit| hit.action.starts_with("op:choice:mode:")),
             "the mode choice is exposed"
         );
 
@@ -39816,10 +46133,7 @@ mod operation_tests {
         let tracks = crate::media_pipeline::mp4::read_tracks(&output).unwrap();
         let video = tracks.iter().find(|track| track.is_video()).unwrap();
         assert!(
-            video
-                .hdr_boxes
-                .iter()
-                .any(|(code, _)| code == b"colr"),
+            video.hdr_boxes.iter().any(|(code, _)| code == b"colr"),
             "the copy carries the colour description"
         );
 
@@ -39831,7 +46145,9 @@ mod operation_tests {
         assert_eq!(label, "HDR metadata");
         assert!(lines[0].contains("High dynamic range"), "{lines:?}");
         assert!(
-            lines.iter().any(|l| l.contains("mastered 0.005–1000 cd/m²")),
+            lines
+                .iter()
+                .any(|l| l.contains("mastered 0.005–1000 cd/m²")),
             "expected scaled mastering min–max luminance in {lines:?}"
         );
         assert!(
@@ -39866,7 +46182,9 @@ mod operation_tests {
         });
         let lines = format_hdr_metadata_lines(&response);
         assert!(
-            lines.iter().any(|l| l.contains("mastered 0.005–1000 cd/m²")),
+            lines
+                .iter()
+                .any(|l| l.contains("mastered 0.005–1000 cd/m²")),
             "expected scaled min–max cd/m² in {lines:?}"
         );
         assert!(
@@ -40005,8 +46323,7 @@ mod operation_tests {
                         y[r * w + c] = (140 + ((c + i * 7) % 80)) as u8;
                     }
                 }
-                let (coded, _) =
-                    enc.encode_yuv420p(&topo, &y, &u, &v, i as u64 * 33_333, i == 0);
+                let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, i as u64 * 33_333, i == 0);
                 writer
                     .write_video_sample(&coded.avcc_sample, coded.keyframe)
                     .unwrap();
@@ -40046,8 +46363,7 @@ mod operation_tests {
             .insert("fps".into(), "4294967326".into());
         execute(&mut app, &mut canvas);
         assert!(
-            app.operation.result.starts_with("Error:")
-                && app.operation.result.contains("fps"),
+            app.operation.result.starts_with("Error:") && app.operation.result.contains("fps"),
             "GUI overflow fps must fail cleanly via op:execute, got {:?}",
             app.operation.result
         );
@@ -40071,7 +46387,10 @@ mod operation_tests {
         assert_eq!(plan_out["action"], serde_json::json!("plan"));
         assert_eq!(plan_out["output"]["container"], serde_json::json!("mkv"));
         assert_eq!(plan_out["output"]["rate_control"], serde_json::json!("vbr"));
-        assert_eq!(plan_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert_eq!(
+            plan_out["duration_limit"]["unbounded"],
+            serde_json::json!(true)
+        );
         assert_eq!(
             plan_out["duration_limit"]["source"],
             serde_json::json!("yolo_unbounded")
@@ -40096,7 +46415,10 @@ mod operation_tests {
             .as_ref()
             .expect("GUI op:execute capture must write real MKV output");
         assert_eq!(cap_out["frames"], serde_json::json!(8));
-        assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert_eq!(
+            cap_out["duration_limit"]["unbounded"],
+            serde_json::json!(true)
+        );
         assert!(output_path.is_file());
     }
 
@@ -40129,11 +46451,15 @@ mod operation_tests {
         });
         let lines = format_audio_fingerprint_lines(&sample);
         assert!(
-            lines.iter().any(|l| l.contains("1 failed") && l.contains("2 skipped")),
+            lines
+                .iter()
+                .any(|l| l.contains("1 failed") && l.contains("2 skipped")),
             "summary line reports failed and skipped counts: {lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("malformed.wav") && l.contains("corrupt wav header")),
+            lines
+                .iter()
+                .any(|l| l.contains("malformed.wav") && l.contains("corrupt wav header")),
             "error line reports malformed candidate: {lines:?}"
         );
 
@@ -40141,7 +46467,9 @@ mod operation_tests {
             operation_result_lines("audio_fingerprint", None, "Error: index unreadable")
                 .expect("error rendering");
         assert_eq!(heading, "Details");
-        assert!(err_lines.iter().any(|l| l.contains("Error: index unreadable")));
+        assert!(err_lines
+            .iter()
+            .any(|l| l.contains("Error: index unreadable")));
 
         // GUI op:execute surfaces a directory index_path failure and recovers on valid status.
         let mut app = App::new(start(true));
@@ -40150,9 +46478,10 @@ mod operation_tests {
         app.action("op:kind:audio_fingerprint").unwrap();
         assert_eq!(app.operation.action, "status");
 
-        app.operation
-            .fields
-            .insert("index_path".into(), data.path.to_string_lossy().into_owned());
+        app.operation.fields.insert(
+            "index_path".into(),
+            data.path.to_string_lossy().into_owned(),
+        );
         execute(&mut app, &mut canvas);
         assert!(
             app.operation.result.starts_with("Error:"),
@@ -40209,7 +46538,8 @@ mod operation_tests {
             for i in 0..frames {
                 let t = i as f64 / sample_rate as f64;
                 let s = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.5
-                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25) as f32;
+                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25)
+                    as f32;
                 let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
                 wav.extend_from_slice(&q.to_le_bytes());
             }
@@ -40292,7 +46622,8 @@ mod operation_tests {
             for i in 0..frames {
                 let t = i as f64 / sample_rate as f64;
                 let s = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.5
-                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25) as f32;
+                    + (std::f64::consts::TAU * 880.0 * t).sin() * 0.25)
+                    as f32;
                 let q = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
                 wav.extend_from_slice(&q.to_le_bytes());
             }
@@ -40369,7 +46700,8 @@ mod operation_tests {
         let movie = data.path.join("program.mov");
         let mut writer = Mp4Writer::create(&movie, 0, 0, 1, &MediaTags::default(), &[]).unwrap();
         for (rate, hz) in [(16_000, 440.0), (24_000, 880.0)] {
-            let track = writer.add_audio(AudioTrackSpec::pcm("", *b"eng", rate, 1, PcmDepth::Float32));
+            let track =
+                writer.add_audio(AudioTrackSpec::pcm("", *b"eng", rate, 1, PcmDepth::Float32));
             let samples: Vec<_> = (0..rate * 4)
                 .map(|i| (i as f32 * std::f32::consts::TAU * hz / rate as f32).sin() * 0.5)
                 .collect();
@@ -40378,49 +46710,99 @@ mod operation_tests {
         writer.finish().unwrap();
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
-        app.apply_studio_json_setting("audio_fingerprint", r#"{"audio_track":1}"#).unwrap();
-        app.apply_studio_json_setting("audio_fingerprint.audio_track", "all").unwrap();
-        assert!(app.apply_studio_json_setting("audio_fingerprint.audio_track", "0").is_err());
+        app.apply_studio_json_setting("audio_fingerprint", r#"{"audio_track":1}"#)
+            .unwrap();
+        app.apply_studio_json_setting("audio_fingerprint.audio_track", "all")
+            .unwrap();
+        assert!(app
+            .apply_studio_json_setting("audio_fingerprint.audio_track", "0")
+            .is_err());
         app.action("operations_page").unwrap();
         app.action("op:kind:audio_fingerprint").unwrap();
         app.action("op:action:fingerprint").unwrap();
         app.operation.source = movie.to_string_lossy().into_owned();
         app.draw(&mut canvas);
-        for key in ["op:choice:audio_track:primary", "op:choice:audio_track:all", "op:field:audio_track"] {
+        for key in [
+            "op:choice:audio_track:primary",
+            "op:choice:audio_track:all",
+            "op:field:audio_track",
+        ] {
             assert!(app.hits.iter().any(|hit| hit.action == key), "{key}");
         }
         execute(&mut app, &mut canvas);
-        let both = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let both = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(both["tracks"].as_array().unwrap().len(), 2);
-        let (lines, _) = operation_result_lines(app.operation.kind, Some(both), &app.operation.result).unwrap();
-        assert!(lines.iter().any(|line| line.contains("Track 1") && line.contains("16000 Hz")), "{lines:?}");
-        assert!(lines.iter().any(|line| line.contains("Track 2") && line.contains("24000 Hz")), "{lines:?}");
+        let (lines, _) =
+            operation_result_lines(app.operation.kind, Some(both), &app.operation.result).unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Track 1") && line.contains("16000 Hz")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Track 2") && line.contains("24000 Hz")),
+            "{lines:?}"
+        );
         app.action("op:choice:audio_track:primary").unwrap();
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["sample_rate"], 16_000);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["sample_rate"],
+            16_000
+        );
         app.action("op:field:audio_track").unwrap();
         assert!(app.operation.payload().is_err());
         app.input("2");
         execute(&mut app, &mut canvas);
-        let second = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let second = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(second["audio_track"], 2);
         assert_eq!(second["sample_rate"], 24_000);
         app.action("op:field:audio_track").unwrap();
         app.input("\u{8}3");
         execute(&mut app, &mut canvas);
-        assert!(app.operation.result.contains("track 3"), "{}", app.operation.result);
+        assert!(
+            app.operation.result.contains("track 3"),
+            "{}",
+            app.operation.result
+        );
         app.action("op:choice:audio_track:all").unwrap();
         execute(&mut app, &mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["tracks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            app.operation.last_response.as_ref().unwrap()["tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         if let Some(path) = std::env::var_os("DISC_LIBRARY_FINGERPRINT_PANEL_PNG") {
             app.draw(&mut canvas);
-            fs::write(path, crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            fs::write(
+                path,
+                crate::snapshot_png::encode(1440, 900, canvas.data(), &[]),
+            )
+            .unwrap();
         }
         app.action("op:action:scan").unwrap();
         let index = data.path.join("tracks.jsonl");
-        app.operation.fields.insert("index_path".into(), index.to_string_lossy().into_owned());
+        app.operation
+            .fields
+            .insert("index_path".into(), index.to_string_lossy().into_owned());
         execute(&mut app, &mut canvas);
-        let scan = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let scan = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(scan["indexed"], 2);
         app.action("op:action:match").unwrap();
         let copy = data.path.join("copy.mov");
@@ -40429,16 +46811,31 @@ mod operation_tests {
         app.action("op:field:audio_track").unwrap();
         app.input("2");
         execute(&mut app, &mut canvas);
-        let matched = app.operation.last_response.as_ref().expect(&app.operation.result);
+        let matched = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
         assert_eq!(matched["matches"][0]["query_audio_track"], 2);
         assert_eq!(matched["matches"][0]["audio_track"], 2);
         assert_eq!(matched["matches"][0]["matched"], true);
-        let (lines, _) = operation_result_lines(app.operation.kind, Some(matched), &app.operation.result).unwrap();
-        assert!(lines.iter().any(|line| line.contains("Query Track 2") && line.matches("Track 2").count() == 2), "{lines:?}");
+        let (lines, _) =
+            operation_result_lines(app.operation.kind, Some(matched), &app.operation.result)
+                .unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Query Track 2") && line.matches("Track 2").count() == 2),
+            "{lines:?}"
+        );
         app.action("op:action:index").unwrap();
         assert!(!app.operation.visible_fields().contains(&"audio_track:text"));
         execute(&mut app, &mut canvas);
-        let records = &app.operation.last_response.as_ref().expect(&app.operation.result)["records"];
+        let records = &app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result)["records"];
         assert_eq!(records[0]["audio_track"], 1);
         assert_eq!(records[1]["audio_track"], 2);
     }
@@ -40459,7 +46856,10 @@ mod operation_tests {
             use sha2::{Digest, Sha256};
             format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
         };
-        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+        assert_eq!(
+            declared_digest, computed_digest,
+            "operations widget digest is stale"
+        );
 
         let af_fields = widget_doc["controls"]["audio_fingerprint"]["fields"]
             .as_array()
@@ -40506,7 +46906,9 @@ mod operation_tests {
             "recursive": true,
         }));
         assert!(
-            status_lines.iter().any(|l| l.contains("2 incompatible (reindex required)")),
+            status_lines
+                .iter()
+                .any(|l| l.contains("2 incompatible (reindex required)")),
             "status formatter reports incompatible records: {status_lines:?}"
         );
         let status_joined = status_lines.join(" ");
@@ -40523,8 +46925,8 @@ mod operation_tests {
             let frames = sample_rate as usize * 6;
             let data_len = (frames * 2) as u32;
             let freqs = [
-                240.0, 440.0, 680.0, 960.0, 1280.0, 1650.0, 2060.0,
-                2520.0, 3030.0, 3590.0, 4210.0, 4890.0,
+                240.0, 440.0, 680.0, 960.0, 1280.0, 1650.0, 2060.0, 2520.0, 3030.0, 3590.0, 4210.0,
+                4890.0,
             ];
             let mut wav = Vec::with_capacity(44 + frames * 2);
             wav.extend_from_slice(b"RIFF");
@@ -40543,7 +46945,8 @@ mod operation_tests {
                 let t = i as f64 / sample_rate as f64;
                 let mut s = 0.0f64;
                 for (k, &hz) in freqs.iter().enumerate() {
-                    s += (std::f64::consts::TAU * hz * t).sin() * (0.04 + 0.004 * (freqs.len() - k) as f64);
+                    s += (std::f64::consts::TAU * hz * t).sin()
+                        * (0.04 + 0.004 * (freqs.len() - k) as f64);
                 }
                 let q = ((s as f32 * gain).clamp(-1.0, 1.0) * 32_767.0).round() as i16;
                 wav.extend_from_slice(&q.to_le_bytes());
@@ -40564,12 +46967,24 @@ mod operation_tests {
         // 1. Fingerprint in GUI with max_peaks_per_frame=2 vs 0 (unlimited).
         app.action("op:action:fingerprint").unwrap();
         app.operation.source = orig.to_string_lossy().into_owned();
-        app.operation.fields.insert("max_peaks_per_frame".into(), "2".into());
+        app.operation
+            .fields
+            .insert("max_peaks_per_frame".into(), "2".into());
         execute(&mut app, &mut canvas);
-        let fp_2 = app.operation.last_response.clone().expect("GUI fingerprint at cap 2");
-        app.operation.fields.insert("max_peaks_per_frame".into(), "0".into());
+        let fp_2 = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI fingerprint at cap 2");
+        app.operation
+            .fields
+            .insert("max_peaks_per_frame".into(), "0".into());
         execute(&mut app, &mut canvas);
-        let fp_all = app.operation.last_response.clone().expect("GUI fingerprint unlimited");
+        let fp_all = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI fingerprint unlimited");
         assert!(
             fp_all["peak_count"].as_u64().unwrap() > fp_2["peak_count"].as_u64().unwrap(),
             "GUI max_peaks_per_frame=0 retains more peaks than 2: {fp_2} vs {fp_all}"
@@ -40579,18 +46994,34 @@ mod operation_tests {
         app.action("op:action:scan").unwrap();
         app.operation.source.clear();
         app.operation.fields.clear();
-        app.operation.fields.insert("sources".into(), orig.to_string_lossy().into_owned());
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "1024".into());
+        app.operation
+            .fields
+            .insert("sources".into(), orig.to_string_lossy().into_owned());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "1024".into());
         execute(&mut app, &mut canvas);
-        let scan_resp = app.operation.last_response.clone().expect("GUI scan succeeds");
+        let scan_resp = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI scan succeeds");
         assert_eq!(scan_resp["indexed"], serde_json::json!(1));
 
         app.action("op:action:match").unwrap();
         app.operation.source = copy.to_string_lossy().into_owned();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
         execute(&mut app, &mut canvas);
         assert!(
             app.operation.result.starts_with("Error:")
@@ -40603,22 +47034,42 @@ mod operation_tests {
         app.action("op:action:index").unwrap();
         app.operation.source.clear();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
         app.action("op:toggle:reindex").unwrap();
         execute(&mut app, &mut canvas);
-        let idx_resp = app.operation.last_response.clone().expect("GUI reindex succeeds");
+        let idx_resp = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI reindex succeeds");
         assert_eq!(idx_resp["reindexed"], serde_json::json!(1));
         assert_eq!(idx_resp["compatible"], serde_json::json!(true));
 
         app.action("op:action:match").unwrap();
         app.operation.source = copy.to_string_lossy().into_owned();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("max_times_per_hash".into(), "0".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("max_times_per_hash".into(), "0".into());
         execute(&mut app, &mut canvas);
-        let match_resp = app.operation.last_response.clone().expect("GUI match succeeds after reindex");
+        let match_resp = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI match succeeds after reindex");
         assert_eq!(match_resp["matched"], serde_json::json!(1));
         assert_eq!(match_resp["max_times_per_hash"], serde_json::json!(0));
 
@@ -40626,9 +47077,16 @@ mod operation_tests {
         app.action("op:action:match").unwrap();
         app.operation.source = copy.to_string_lossy().into_owned();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("analysis_sample_rate".into(), "8000".into());
         execute(&mut app, &mut canvas);
         assert!(
             app.operation.result.starts_with("Error:")
@@ -40640,25 +47098,50 @@ mod operation_tests {
         app.action("op:action:index").unwrap();
         app.operation.source.clear();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("analysis_sample_rate".into(), "8000".into());
         app.action("op:toggle:reindex").unwrap();
         execute(&mut app, &mut canvas);
-        let rate_reindex = app.operation.last_response.clone().expect("GUI reindex at 8000 Hz succeeds");
+        let rate_reindex = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI reindex at 8000 Hz succeeds");
         assert_eq!(rate_reindex["reindexed"], serde_json::json!(1));
         assert_eq!(rate_reindex["compatible"], serde_json::json!(true));
 
         app.action("op:action:match").unwrap();
         app.operation.source = copy.to_string_lossy().into_owned();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("analysis_sample_rate".into(), "8000".into());
         execute(&mut app, &mut canvas);
-        let rate_match = app.operation.last_response.clone().expect("GUI match at 8000 Hz succeeds");
+        let rate_match = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI match at 8000 Hz succeeds");
         assert_eq!(rate_match["matched"], serde_json::json!(1));
-        assert_eq!(rate_match["analysis"]["analysis_sample_rate"], serde_json::json!(8000));
+        assert_eq!(
+            rate_match["analysis"]["analysis_sample_rate"],
+            serde_json::json!(8000)
+        );
 
         // 5. All 11 newly exposed fingerprint parameters flow through the GUI panel
         //    (including comma-separated pair_frame_distances), trigger index
@@ -40666,19 +47149,46 @@ mod operation_tests {
         app.action("op:action:match").unwrap();
         app.operation.source = copy.to_string_lossy().into_owned();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
-        app.operation.fields.insert("min_freq_hz".into(), "100".into());
-        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
-        app.operation.fields.insert("relative_floor".into(), "0.25".into());
-        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
-        app.operation.fields.insert("peak_neighbours".into(), "3".into());
-        app.operation.fields.insert("floor_window_bins".into(), "12".into());
-        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
-        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
-        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
-        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("analysis_sample_rate".into(), "8000".into());
+        app.operation
+            .fields
+            .insert("min_freq_hz".into(), "100".into());
+        app.operation
+            .fields
+            .insert("max_freq_fraction".into(), "0.85".into());
+        app.operation
+            .fields
+            .insert("relative_floor".into(), "0.25".into());
+        app.operation
+            .fields
+            .insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation
+            .fields
+            .insert("peak_neighbours".into(), "3".into());
+        app.operation
+            .fields
+            .insert("floor_window_bins".into(), "12".into());
+        app.operation
+            .fields
+            .insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation
+            .fields
+            .insert("max_pair_frame_distance".into(), "3".into());
+        app.operation
+            .fields
+            .insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation
+            .fields
+            .insert("hash_dt_hz".into(), "32".into());
         app.operation.fields.insert("offset_hz".into(), "32".into());
         execute(&mut app, &mut canvas);
         assert!(
@@ -40691,51 +47201,128 @@ mod operation_tests {
         app.action("op:action:index").unwrap();
         app.operation.source.clear();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
-        app.operation.fields.insert("min_freq_hz".into(), "100".into());
-        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
-        app.operation.fields.insert("relative_floor".into(), "0.25".into());
-        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
-        app.operation.fields.insert("peak_neighbours".into(), "3".into());
-        app.operation.fields.insert("floor_window_bins".into(), "12".into());
-        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
-        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
-        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
-        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("analysis_sample_rate".into(), "8000".into());
+        app.operation
+            .fields
+            .insert("min_freq_hz".into(), "100".into());
+        app.operation
+            .fields
+            .insert("max_freq_fraction".into(), "0.85".into());
+        app.operation
+            .fields
+            .insert("relative_floor".into(), "0.25".into());
+        app.operation
+            .fields
+            .insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation
+            .fields
+            .insert("peak_neighbours".into(), "3".into());
+        app.operation
+            .fields
+            .insert("floor_window_bins".into(), "12".into());
+        app.operation
+            .fields
+            .insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation
+            .fields
+            .insert("max_pair_frame_distance".into(), "3".into());
+        app.operation
+            .fields
+            .insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation
+            .fields
+            .insert("hash_dt_hz".into(), "32".into());
         app.action("op:toggle:reindex").unwrap();
         execute(&mut app, &mut canvas);
-        let custom_reindex = app.operation.last_response.clone().expect("GUI reindex with custom params succeeds");
+        let custom_reindex = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI reindex with custom params succeeds");
         assert_eq!(custom_reindex["reindexed"], serde_json::json!(1));
         assert_eq!(custom_reindex["compatible"], serde_json::json!(true));
 
         app.action("op:action:match").unwrap();
         app.operation.source = copy.to_string_lossy().into_owned();
         app.operation.fields.clear();
-        app.operation.fields.insert("index_path".into(), index_path.to_string_lossy().into_owned());
-        app.operation.fields.insert("hop_samples".into(), "4096".into());
-        app.operation.fields.insert("analysis_sample_rate".into(), "8000".into());
-        app.operation.fields.insert("min_freq_hz".into(), "100".into());
-        app.operation.fields.insert("max_freq_fraction".into(), "0.85".into());
-        app.operation.fields.insert("relative_floor".into(), "0.25".into());
-        app.operation.fields.insert("frame_dynamic_floor".into(), "0.002".into());
-        app.operation.fields.insert("peak_neighbours".into(), "3".into());
-        app.operation.fields.insert("floor_window_bins".into(), "12".into());
-        app.operation.fields.insert("pair_frame_distances".into(), "1, 3".into());
-        app.operation.fields.insert("max_pair_frame_distance".into(), "3".into());
-        app.operation.fields.insert("frequency_bins_per_bucket".into(), "16".into());
-        app.operation.fields.insert("hash_dt_hz".into(), "32".into());
+        app.operation.fields.insert(
+            "index_path".into(),
+            index_path.to_string_lossy().into_owned(),
+        );
+        app.operation
+            .fields
+            .insert("hop_samples".into(), "4096".into());
+        app.operation
+            .fields
+            .insert("analysis_sample_rate".into(), "8000".into());
+        app.operation
+            .fields
+            .insert("min_freq_hz".into(), "100".into());
+        app.operation
+            .fields
+            .insert("max_freq_fraction".into(), "0.85".into());
+        app.operation
+            .fields
+            .insert("relative_floor".into(), "0.25".into());
+        app.operation
+            .fields
+            .insert("frame_dynamic_floor".into(), "0.002".into());
+        app.operation
+            .fields
+            .insert("peak_neighbours".into(), "3".into());
+        app.operation
+            .fields
+            .insert("floor_window_bins".into(), "12".into());
+        app.operation
+            .fields
+            .insert("pair_frame_distances".into(), "1, 3".into());
+        app.operation
+            .fields
+            .insert("max_pair_frame_distance".into(), "3".into());
+        app.operation
+            .fields
+            .insert("frequency_bins_per_bucket".into(), "16".into());
+        app.operation
+            .fields
+            .insert("hash_dt_hz".into(), "32".into());
         app.operation.fields.insert("offset_hz".into(), "32".into());
         execute(&mut app, &mut canvas);
-        let custom_match = app.operation.last_response.clone().expect("GUI match with all 11 custom params succeeds");
+        let custom_match = app
+            .operation
+            .last_response
+            .clone()
+            .expect("GUI match with all 11 custom params succeeds");
         assert_eq!(custom_match["matched"], serde_json::json!(1));
         assert_eq!(custom_match["offset_hz"], serde_json::json!(32.0));
-        assert_eq!(custom_match["analysis"]["min_freq_hz"], serde_json::json!(100.0));
-        assert_eq!(custom_match["analysis"]["max_freq_fraction"], serde_json::json!(0.85));
-        assert_eq!(custom_match["analysis"]["pair_frame_distances"], serde_json::json!([1, 3]));
-        assert_eq!(custom_match["analysis"]["frequency_bins_per_bucket"], serde_json::json!(16));
-        assert_eq!(custom_match["analysis"]["hash_dt_hz"], serde_json::json!(32.0));
+        assert_eq!(
+            custom_match["analysis"]["min_freq_hz"],
+            serde_json::json!(100.0)
+        );
+        assert_eq!(
+            custom_match["analysis"]["max_freq_fraction"],
+            serde_json::json!(0.85)
+        );
+        assert_eq!(
+            custom_match["analysis"]["pair_frame_distances"],
+            serde_json::json!([1, 3])
+        );
+        assert_eq!(
+            custom_match["analysis"]["frequency_bins_per_bucket"],
+            serde_json::json!(16)
+        );
+        assert_eq!(
+            custom_match["analysis"]["hash_dt_hz"],
+            serde_json::json!(32.0)
+        );
     }
 
     #[test]
@@ -40845,14 +47432,22 @@ mod operation_tests {
             compression = app
                 .hits
                 .iter()
-                .find_map(|h| h.action.strip_prefix("op:choice:compression:").map(str::to_owned))
+                .find_map(|h| {
+                    h.action
+                        .strip_prefix("op:choice:compression:")
+                        .map(str::to_owned)
+                })
                 .expect("the texture sequence panel exposes the compression");
-            app.action(&format!("op:choice:compression:{compression}")).unwrap();
+            app.action(&format!("op:choice:compression:{compression}"))
+                .unwrap();
             if compression == "bc1" {
                 break;
             }
         }
-        assert_eq!(compression, "bc1", "the compression button walks the choices");
+        assert_eq!(
+            compression, "bc1",
+            "the compression button walks the choices"
+        );
         app.action("op:choice:header:dx10").unwrap();
 
         // Switch to page 2 of export fields and verify prefix, workers, and yolo
@@ -40965,7 +47560,10 @@ mod operation_tests {
             use sha2::{Digest, Sha256};
             format!("sha256:{:x}", Sha256::digest(canonical_json.as_bytes()))
         };
-        assert_eq!(declared_digest, computed_digest, "operations widget digest is stale");
+        assert_eq!(
+            declared_digest, computed_digest,
+            "operations widget digest is stale"
+        );
 
         // Build a response with 8 review cues (>5) and verify every single cue renders.
         let review: Vec<OperationValue> = (1..=8)
@@ -41155,8 +47753,7 @@ mod operation_tests {
             serde_json::json!(1_048_576)
         );
         assert_eq!(resp["streaming"], serde_json::json!(true));
-        let written_path =
-            std::path::PathBuf::from(resp["files"][0]["path"].as_str().unwrap());
+        let written_path = std::path::PathBuf::from(resp["files"][0]["path"].as_str().unwrap());
         let raw = std::fs::read(&written_path).unwrap();
         assert_eq!(&raw[0..2], &[0x01, 0xda]);
         assert_eq!(raw[2], 1); // standard 1-byte RLE storage at offset 2
@@ -41180,7 +47777,9 @@ mod operation_tests {
         app.operation
             .fields
             .insert("name_pattern".into(), "collision.sgi".into());
-        app.operation.fields.insert("overwrite".into(), "true".into());
+        app.operation
+            .fields
+            .insert("overwrite".into(), "true".into());
         execute(&mut app, &mut canvas);
         assert!(
             app.operation.result.starts_with("Error:")
@@ -41189,7 +47788,10 @@ mod operation_tests {
             "GUI must refuse multi-frame filename collision, got {:?}",
             app.operation.result
         );
-        assert!(!collide_out.exists(), "GUI collision must not create output_dir");
+        assert!(
+            !collide_out.exists(),
+            "GUI collision must not create output_dir"
+        );
 
         // Switch to the Probe action in GUI and verify resource_mode, memory_budget_bytes,
         // yolo, and sample_limit controls are rendered and functional.
@@ -41230,7 +47832,9 @@ mod operation_tests {
         app.operation
             .fields
             .insert("memory_budget_bytes".into(), "128".into());
-        app.operation.fields.insert("sample_limit".into(), "0".into());
+        app.operation
+            .fields
+            .insert("sample_limit".into(), "0".into());
         app.operation.fields.insert("yolo".into(), "false".into());
         execute(&mut app, &mut canvas);
         assert!(
@@ -41250,7 +47854,10 @@ mod operation_tests {
             .expect("GUI YOLO probe must return response");
         assert_eq!(probe_resp["action"], serde_json::json!("probe"));
         assert_eq!(probe_resp["resource_mode"], serde_json::json!("yolo"));
-        assert_eq!(probe_resp["memory_budget_uncapped"], serde_json::json!(true));
+        assert_eq!(
+            probe_resp["memory_budget_uncapped"],
+            serde_json::json!(true)
+        );
         assert_eq!(probe_resp["samples_count"], serde_json::json!(12));
         assert!(
             app.operation.result.contains("Mode yolo")
@@ -41282,7 +47889,10 @@ mod operation_tests {
                 "GUI must reject overflowing {bad_field}, got {:?}",
                 app.operation.result
             );
-            assert!(!gui_bad_out.exists(), "GUI overflow on {bad_field} must not create output_dir");
+            assert!(
+                !gui_bad_out.exists(),
+                "GUI overflow on {bad_field} must not create output_dir"
+            );
         }
         app.operation.fields.remove("fps");
         app.operation.fields.remove("denominator");
@@ -41290,8 +47900,7 @@ mod operation_tests {
             .fields
             .insert("frame_digits".into(), "13".into());
         let gui_out13 = work_root.join("gui-out-13");
-        *app.operation.field_mut("output_dir").unwrap() =
-            gui_out13.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() = gui_out13.to_string_lossy().into_owned();
         execute(&mut app, &mut canvas);
         let resp13 = app
             .operation
@@ -41303,5 +47912,204 @@ mod operation_tests {
             serde_json::json!("frame_0000000000001.sgi")
         );
         assert!(gui_out13.join("frame_0000000000001.sgi").is_file());
+    }
+
+    #[test]
+    fn wrap_display_line_keeps_label_prefixes_with_long_paths_and_preserves_word_boundaries() {
+        let long_path = format!("/{}/labeled_master.iso", "segment_dir".repeat(11));
+        assert!(long_path.len() > 108);
+        let wrapped_long = wrap_display_line(&format!("Output: {long_path}"), 108);
+        assert!(wrapped_long.len() >= 2, "{wrapped_long:?}");
+        assert!(
+            wrapped_long[0].starts_with("Output: /"),
+            "long path must stay attached to its label prefix: {wrapped_long:?}"
+        );
+        assert!(
+            wrapped_long.iter().all(|l| l.chars().count() <= 108),
+            "{wrapped_long:?}"
+        );
+        assert_eq!(wrapped_long.concat(), format!("Output: {long_path}"));
+
+        // Path of 104 chars (<= 108 alone, > 108 with "Output: ") must also keep its prefix.
+        let med_path = format!("/{}/out.iso", "a".repeat(95));
+        assert_eq!(med_path.len(), 104);
+        let wrapped_med = wrap_display_line(&format!("Output: {med_path}"), 108);
+        assert!(
+            wrapped_med[0].starts_with("Output: /"),
+            "104-char path must stay attached to its label prefix: {wrapped_med:?}"
+        );
+        assert!(
+            wrapped_med.iter().all(|l| l.chars().count() <= 108),
+            "{wrapped_med:?}"
+        );
+        assert_eq!(wrapped_med.concat(), format!("Output: {med_path}"));
+
+        // Normal prose wraps at word boundaries without splitting words mid-word.
+        let prose = "Note: alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi";
+        let wrapped_prose = wrap_display_line(prose, 40);
+        assert!(
+            wrapped_prose.iter().all(|l| l.chars().count() <= 40),
+            "{wrapped_prose:?}"
+        );
+        assert_eq!(wrapped_prose.join(" "), prose);
+
+        // Disc mastering formatter keeps "Output: " on long paths with zero raw JSON braces.
+        let resp = serde_json::json!({
+            "action": "master_iso",
+            "verified": true,
+            "filesystem": "iso9660_udf",
+            "volume_label": "LONG_PATH_DISC",
+            "total_bytes": 4096,
+            "total_sectors": 2,
+            "file_count": 1,
+            "directory_count": 0,
+            "session_count": 1,
+            "finalized": true,
+            "output": long_path,
+            "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        });
+        let (lines, tab) = operation_result_lines("disc_mastering", Some(&resp), "").unwrap();
+        assert_eq!(tab, "Details");
+        assert!(lines.iter().any(|l| l.starts_with("Output: ")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.contains('{') && !l.contains('}')),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn radio_recorder_removes_decimal_slugs_from_the_displayed_store() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-removal");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_recorder").unwrap();
+
+        for (kind, key, id) in [("schedule", "schedule", "42"), ("wishlist", "item", "0042")] {
+            app.action(&format!("op:action:{kind}_add")).unwrap();
+            app.operation.id.clear();
+            app.action("op:field:id").unwrap();
+            app.input(id);
+            if kind == "schedule" {
+                for (field, text) in [
+                    ("name", "Morning show"),
+                    ("url", "http://127.0.0.1:9/stream"),
+                    ("start_utc", "2040-01-01T00:00:00Z"),
+                ] {
+                    app.action(&format!("op:field:{field}")).unwrap();
+                    app.input(text);
+                }
+            } else {
+                app.action("op:field:query").unwrap();
+                app.input("Morning show");
+            }
+            execute(&mut app, &mut canvas);
+            let added = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
+            assert_eq!(added[key]["id"], id, "{added}");
+
+            app.action(&format!("op:action:{kind}_remove")).unwrap();
+            execute(&mut app, &mut canvas);
+            let removed = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
+            assert_eq!(removed["removed_id"], id, "{removed}");
+            assert_eq!(removed["count"], 0);
+            app.draw(&mut canvas);
+            assert!(app
+                .hits
+                .iter()
+                .any(|hit| hit.action == "op:toggle:legacy_store"));
+            if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+                let dir = std::path::PathBuf::from(dir);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(
+                    dir.join(format!("radio-{kind}-removal.png")),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+                )
+                .unwrap();
+            }
+            app.action(&format!("op:action:{kind}_list")).unwrap();
+            execute(&mut app, &mut canvas);
+            let listed = app
+                .operation
+                .last_response
+                .as_ref()
+                .expect(&app.operation.result);
+            assert_eq!(listed["count"], 0, "{listed}");
+        }
+    }
+
+    #[test]
+    fn radio_recorder_gui_payload_supports_slug_and_numeric_ids() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radio-id-payloads");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radio_recorder").unwrap();
+
+        // station_add always serializes id as a string slug (even when all digits).
+        app.action("op:action:station_add").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("ui-jazz-fm");
+        app.action("op:field:name").unwrap();
+        app.input("Jazz FM");
+        app.action("op:field:url").unwrap();
+        app.input("http://127.0.0.1:9/stream");
+        let slug_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(slug_payload["id"], serde_json::json!("ui-jazz-fm"));
+
+        *app.operation.field_mut("id").unwrap() = "42".into();
+        let numeric_slug: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(numeric_slug["id"], serde_json::json!("42"));
+
+        // The same digits can identify different records in the two stores.
+        for action in ["wishlist_remove", "schedule_remove"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert!(!app.operation.effective_bool("legacy_store"));
+            for slug in ["7", "0042", "wl-jazz"] {
+                *app.operation.field_mut("id").unwrap() = slug.into();
+                let payload: OperationValue =
+                    serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+                assert_eq!(payload, json!({"action": action, "id": slug}));
+            }
+            app.action("op:toggle:legacy_store").unwrap();
+            assert!(app.operation.payload().is_err());
+            let added = if action == "schedule_remove" {
+                crate::radio_recorder::operation(&json!({
+                    "action": "schedule_add", "stream_url": "http://127.0.0.1:9/stream",
+                    "output_dir": data.path, "enabled": false,
+                }))
+                .unwrap()["schedule"]
+                    .clone()
+            } else {
+                crate::radio_recorder::operation(&json!({
+                    "action": "wishlist_add", "title": "Evening show",
+                }))
+                .unwrap()["entry"]
+                    .clone()
+            };
+            let id = added["id"].as_u64().unwrap();
+            app.operation.id = id.to_string();
+            let num_payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(num_payload, json!({"action": action, "id": id}));
+            let payload = num_payload.to_string();
+            let removed = crate::engine_cli::gui_operation("radio_recorder", &payload).unwrap();
+            assert_eq!(removed["removed"], true);
+            let missing = crate::engine_cli::gui_operation("radio_recorder", &payload).unwrap();
+            assert_eq!(missing["removed"], false);
+            assert!(
+                format_radio_recorder_lines(&missing)[0].contains(&format!("[{id}] was not found"))
+            );
+        }
     }
 }
