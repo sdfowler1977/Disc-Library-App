@@ -880,6 +880,29 @@ pub fn kill_process_group(pgid: u32) {
     }
 }
 
+/// Send `SIGTERM` directly to a Unix process via POSIX `kill(2)`.
+#[cfg(unix)]
+pub fn send_sigterm(pid: u32) -> Result<(), String> {
+    if pid == 0 {
+        return Err("Refusing to send SIGTERM to process ID 0".into());
+    }
+    let target = i32::try_from(pid).map_err(|_| format!("Process ID {pid} exceeds i32 range"))?;
+    extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    // SAFETY: POSIX kill(2) with a positive pid delivers SIGTERM directly to that process.
+    let rc = unsafe { kill(target, SIGTERM) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not send SIGTERM to process {pid}: {}",
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
 /// Win32 `PROCESSENTRY32W` (`<tlhelp32.h>`) used by `Process32FirstW` / `Process32NextW`.
 #[cfg(windows)]
 #[repr(C)]
@@ -2148,5 +2171,12 @@ mod system_env_tests {
                 .expect("loopback socket binds once system environment is populated");
             assert_ne!(listener.local_addr().unwrap().port(), 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_sigterm_rejects_pid_zero_without_signaling_process_group() {
+        let err = super::send_sigterm(0).expect_err("pid 0 must be rejected");
+        assert!(err.contains("0"), "unexpected error: {err}");
     }
 }

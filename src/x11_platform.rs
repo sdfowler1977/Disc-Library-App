@@ -68,6 +68,7 @@ pub(crate) fn create(
         if s.d.is_null() {
             if hidden {
                 s.window = 1;
+                s.hidden = true;
                 s.focused = true;
                 return Ok((1, 1.));
             }
@@ -286,6 +287,9 @@ pub(crate) fn focus_window(w: H) {
 }
 pub(crate) fn cursor(hand: bool) {
     state(|s| {
+        if s.d.is_null() {
+            return;
+        }
         let c = if hand { s.hand } else { s.arrow };
         if s.current != c {
             ffi::safe_XDefineCursor(s.d, s.window, c);

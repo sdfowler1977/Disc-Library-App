@@ -1587,6 +1587,10 @@ pub(crate) fn create(
     QUIT.store(false, Ordering::Relaxed);
     if let Err(e) = ensure_connected() {
         if hidden {
+            state(|s| {
+                s.hidden = true;
+                s.focused = true;
+            });
             return Ok((1, 1.0));
         }
         return Err(e);

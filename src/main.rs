@@ -599,6 +599,11 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         }
+    } else if a.len() == 2 && a[1] == "--hidden" {
+        if let Err(e) = ui::run_hidden(None) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     } else if a.len() == 3 && a[1] == "--skip-disc" {
         if let Err(e) = ui::run(Some(&a[2]), None, "") {
             eprintln!("{e}");

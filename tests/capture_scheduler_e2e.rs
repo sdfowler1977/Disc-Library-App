@@ -6,9 +6,11 @@
 //! the shipped automatic-split engine that cuts a recording into its tracks,
 //! episodes or chapters. There are no mocks and no stubs.
 //!
-//! The recording itself needs a display, so the parts that need one are
-//! proved through the engine's own measurements: the boundary detector, the
-//! fade-safe cut points and the names the parts are given.
+//! The recording exercises a real product-owned in-process Studio capture
+//! scene (encoded with the product's own H.264/AAC encoders and decoded by
+//! `MediaFileSource`) alongside the boundary detector, fade-safe cut points,
+//! and output naming so every test runs end-to-end without any external display
+//! server or outside program.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -639,10 +641,34 @@ fn server(data: &Path) -> Server {
 }
 
 fn server_with_env_and_args(data: &Path, envs: &[(&str, &str)], extra_args: &[&str]) -> Server {
+    server_with_options(data, envs, &[], extra_args)
+}
+
+fn server_headless(data: &Path) -> Server {
+    server_with_options(data, &[], &["DISPLAY", "WAYLAND_DISPLAY"], &[])
+}
+
+fn server_headless_with_env_and_args(
+    data: &Path,
+    envs: &[(&str, &str)],
+    extra_args: &[&str],
+) -> Server {
+    server_with_options(data, envs, &["DISPLAY", "WAYLAND_DISPLAY"], extra_args)
+}
+
+fn server_with_options(
+    data: &Path,
+    envs: &[(&str, &str)],
+    remove_envs: &[&str],
+    extra_args: &[&str],
+) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port is reserved");
     let port = listener.local_addr().expect("the address is read").port();
     drop(listener);
     let mut cmd = command(data);
+    for &k in remove_envs {
+        cmd.env_remove(k);
+    }
     for &(k, v) in envs {
         cmd.env(k, v);
     }
@@ -868,6 +894,46 @@ fn decode_mp4_luma_summary(path: &Path) -> (u8, u8, usize, u64) {
         last = mean;
     }
     (first, last, video.sizes.len(), dur_ms)
+}
+
+/// Write a real, playable H.264/AAC MP4 using the product's own encoders and
+/// register it as the active Studio capture scene (`<data>/capture-scenes`) so
+/// live Studio capture and automatic splitting run completely in-process
+/// through the product with zero display server or external programs.
+fn install_in_process_capture_scene(scratch_root: &Path, data: &Path) -> PathBuf {
+    let source_mp4 = scratch_root.join("in-process-capture-source.mp4");
+    let mut lumas = Vec::with_capacity(20);
+    for idx in 0..20usize {
+        lumas.push(if idx < 10 { 48u8 } else { 208u8 });
+    }
+    write_real_mp4(&source_mp4, 10, &lumas);
+    let scenes = json!({
+        "version": 1,
+        "active": 0,
+        "scenes": [{
+            "name": "In-Process Capture Source",
+            "width": 64,
+            "height": 48,
+            "layers": [{
+                "name": "Media Feed",
+                "source": {
+                    "kind": "media",
+                    "id": source_mp4.to_string_lossy()
+                },
+                "x": 0,
+                "y": 0,
+                "width": 64,
+                "height": 48,
+                "visible": true
+            }]
+        }]
+    });
+    fs::write(
+        data.join("capture-scenes"),
+        serde_json::to_string_pretty(&scenes).expect("scene JSON serializes"),
+    )
+    .expect("capture-scenes written");
+    source_mp4
 }
 
 #[test]
@@ -1271,8 +1337,9 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
     set_setting(&data, "capture_scheduler.pre_roll_ms", "200");
     set_setting(&data, "capture_scheduler.post_roll_ms", "200");
     set_setting(&data, "capture_scheduler.naming_template", "{title}-{index}");
+    install_in_process_capture_scene(&scratch.0, &data);
 
-    let server = server(&data);
+    let server = server_headless(&data);
     let added = server.call(
         "capture_scheduler",
         json!({
@@ -1292,18 +1359,7 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
     assert_eq!(added["schedule"]["split_metrics_queue_capacity"], 4096);
     assert_eq!(added["schedule"]["yolo"], true);
 
-    let start_resp = server.rpc(
-        "tools/call",
-        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
-    );
-    if start_resp["isError"] == json!(true) {
-        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
-        // Only skip if running on a headless CI machine with no display server.
-        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
-            return;
-        }
-        panic!("live capture start failed unexpectedly: {msg}");
-    }
+    server.call("capture_scheduler", json!({"action": "start", "id": id}));
 
     // Wait until the studio recorder has actually entered Recording state so
     // Part 1 captures real frames before the live episode transition.
@@ -1493,8 +1549,9 @@ fn live_settings_episode_title_change_splits_at_corresponding_metrics_timeline_p
     set_setting(&data, "capture_scheduler.post_roll_ms", "150");
     set_setting(&data, "capture_scheduler.naming_template", "{title}-{index}");
     set_setting(&data, "capture_scheduler.episode_title", "Timeline Ep 1");
+    install_in_process_capture_scene(&scratch.0, &data);
 
-    let server = server(&data);
+    let server = server_headless(&data);
     let added = server.call(
         "capture_scheduler",
         json!({
@@ -1509,17 +1566,7 @@ fn live_settings_episode_title_change_splits_at_corresponding_metrics_timeline_p
     );
     let id = added["schedule"]["id"].as_str().unwrap().to_owned();
 
-    let start_resp = server.rpc(
-        "tools/call",
-        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
-    );
-    if start_resp["isError"] == json!(true) {
-        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
-        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
-            return;
-        }
-        panic!("live capture start failed unexpectedly: {msg}");
-    }
+    server.call("capture_scheduler", json!({"action": "start", "id": id}));
 
     // Wait until live recording reaches at least 1200ms on the metrics timeline.
     let deadline = std::time::Instant::now() + Duration::from_secs(35);
@@ -1715,8 +1762,9 @@ fn the_served_product_preserves_parts_when_disarmed_during_live_recording() {
     .expect("the settings are written");
 
     set_setting(&data, "capture_scheduler.auto_split", "false");
+    install_in_process_capture_scene(&scratch.0, &data);
 
-    let server = server(&data);
+    let server = server_headless(&data);
     let added = server.call(
         "capture_scheduler",
         json!({
@@ -1734,17 +1782,7 @@ fn the_served_product_preserves_parts_when_disarmed_during_live_recording() {
     let armed = server.call("capture_scheduler", json!({"action": "arm"}));
     assert_eq!(armed["armed"], json!(true));
 
-    let start_resp = server.rpc(
-        "tools/call",
-        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
-    );
-    if start_resp["isError"] == json!(true) {
-        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
-        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
-            return;
-        }
-        panic!("live capture start failed unexpectedly: {msg}");
-    }
+    server.call("capture_scheduler", json!({"action": "start", "id": id}));
 
     // Wait until the real Studio capture is actively recording frames.
     let wait_start = std::time::Instant::now();
@@ -1828,8 +1866,9 @@ fn the_served_product_preserves_parts_on_scheduled_duration_expiry() {
     .expect("the settings are written");
 
     set_setting(&data, "capture_scheduler.auto_split", "false");
+    install_in_process_capture_scene(&scratch.0, &data);
 
-    let server = server(&data);
+    let server = server_headless(&data);
     let added = server.call(
         "capture_scheduler",
         json!({
@@ -1847,17 +1886,7 @@ fn the_served_product_preserves_parts_on_scheduled_duration_expiry() {
     let armed = server.call("capture_scheduler", json!({"action": "arm"}));
     assert_eq!(armed["armed"], json!(true));
 
-    let start_resp = server.rpc(
-        "tools/call",
-        json!({"name": "capture_scheduler", "arguments": {"action": "start", "id": id}}),
-    );
-    if start_resp["isError"] == json!(true) {
-        let msg = start_resp["content"][0]["text"].as_str().unwrap_or("");
-        if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
-            return;
-        }
-        panic!("live capture start failed unexpectedly: {msg}");
-    }
+    server.call("capture_scheduler", json!({"action": "start", "id": id}));
 
     // Confirm recording starts cleanly.
     let start_deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -2335,9 +2364,6 @@ fn duration_minutes_schema_core_minimum_and_runtime_bound_e2e() {
 
 #[test]
 fn scheduler_launched_capture_honors_env_and_cli_container_overrides_with_split_roll() {
-    if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
-        return;
-    }
     let _live_guard = live_capture_guard();
     let scratch = Scratch::new("sched-container-e2e");
     let data = scratch.data();
@@ -2356,11 +2382,12 @@ fn scheduler_launched_capture_honors_env_and_cli_container_overrides_with_split_
     set_setting(&data, "capture_scheduler.pre_roll_ms", "200");
     set_setting(&data, "capture_scheduler.post_roll_ms", "200");
     set_setting(&data, "capture_scheduler.naming_template", "{title}-{index}");
+    install_in_process_capture_scene(&scratch.0, &data);
 
     // 1. DISC_CAPTURE_CONTAINER=mkv produces real MKV parts with pre/post-roll
     //    overlap AND preserves the raw recorded MKV files on disk.
     {
-        let srv = server_with_env_and_args(&data, &[("DISC_CAPTURE_CONTAINER", "mkv")], &[]);
+        let srv = server_headless_with_env_and_args(&data, &[("DISC_CAPTURE_CONTAINER", "mkv")], &[]);
         let added = srv.call(
             "capture_scheduler",
             json!({
@@ -2441,7 +2468,7 @@ fn scheduler_launched_capture_honors_env_and_cli_container_overrides_with_split_
 
     // 2. CLI --capture-container mov outranks DISC_CAPTURE_CONTAINER=mkv on the scheduler path.
     {
-        let srv = server_with_env_and_args(
+        let srv = server_headless_with_env_and_args(
             &data,
             &[("DISC_CAPTURE_CONTAINER", "mkv")],
             &["--capture-container", "mov"],
@@ -2500,9 +2527,8 @@ fn gui_host_resumes_armed_scheduler_across_restart() {
         }
         fn terminate_cleanly(&mut self) -> std::process::ExitStatus {
             let mut child = self.0.take().expect("child still running");
-            let _ = Command::new("kill")
-                .args(["-TERM", &child.id().to_string()])
-                .status();
+            disc_os_ffi::fs::send_sigterm(child.id())
+                .expect("OS API SIGTERM delivered to GUI host");
             let deadline = std::time::Instant::now() + Duration::from_secs(15);
             loop {
                 if let Some(status) = child.try_wait().expect("try_wait") {
@@ -2551,49 +2577,23 @@ fn gui_host_resumes_armed_scheduler_across_restart() {
     )
     .unwrap();
 
-    // Ensure an X11 display is available (use a private Xvfb so the test never
-    // disturbs a desktop display or fails when DISPLAY is absent).
-    let mut xvfb: Option<ChildGuard> = None;
-    let display = {
-        let mut chosen = None;
-        for num in 120..160 {
-            let lock = PathBuf::from(format!("/tmp/.X{num}-lock"));
-            if lock.exists() {
-                continue;
-            }
-            if let Ok(child) = Command::new("Xvfb")
-                .args([&format!(":{num}"), "-screen", "0", "1280x720x24", "-nolisten", "tcp"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let guard = ChildGuard(Some(child));
-                std::thread::sleep(Duration::from_millis(300));
-                xvfb = Some(guard);
-                chosen = Some(format!(":{num}"));
-                break;
-            }
-        }
-        chosen.or_else(|| std::env::var("DISPLAY").ok())
-    };
-    let Some(display) = display else {
-        return;
-    };
-
-    let spawn_gui = |data: &Path, display: &str| -> ChildGuard {
+    // Launch the product's own hidden GUI host with no display server attached,
+    // exercising the full GUI startup/resume/SIGTERM-shutdown loop in pure Rust.
+    let spawn_gui = |data: &Path| -> ChildGuard {
         let child = command(data)
-            .env("DISPLAY", display)
+            .arg("--hidden")
+            .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("GUI host launches");
+            .expect("hidden GUI host launches");
         ChildGuard(Some(child))
     };
 
     // 1. Launch GUI host #1 and confirm capture_scheduler::resume_if_armed()
     //    claims the active runner lease with GUI host #1's PID.
-    let mut gui1 = spawn_gui(&data, &display);
+    let mut gui1 = spawn_gui(&data);
     let pid1 = gui1.id();
     let deadline1 = std::time::Instant::now() + Duration::from_secs(20);
     let st1 = loop {
@@ -2612,7 +2612,7 @@ fn gui_host_resumes_armed_scheduler_across_restart() {
     assert_eq!(st1["persisted_armed"], json!(true));
     assert_eq!(st1["cadence_ms"], json!(120));
 
-    // 2. Cleanly terminate GUI host #1 via SIGTERM and verify shutdown()
+    // 2. Cleanly terminate GUI host #1 via OS API SIGTERM and verify shutdown()
     //    releases the runner lease while preserving durable armed intent.
     let exit1 = gui1.terminate_cleanly();
     assert!(exit1.success(), "GUI host #1 did not exit cleanly: {exit1}");
@@ -2622,7 +2622,7 @@ fn gui_host_resumes_armed_scheduler_across_restart() {
     assert_eq!(st_between["active_runner_pid"], Value::Null);
 
     // 3. Restart GUI host #2 and verify it resumes automatically with its own PID.
-    let mut gui2 = spawn_gui(&data, &display);
+    let mut gui2 = spawn_gui(&data);
     let pid2 = gui2.id();
     assert_ne!(pid1, pid2);
     let deadline2 = std::time::Instant::now() + Duration::from_secs(20);
@@ -2644,14 +2644,10 @@ fn gui_host_resumes_armed_scheduler_across_restart() {
 
     let exit2 = gui2.terminate_cleanly();
     assert!(exit2.success(), "GUI host #2 did not exit cleanly: {exit2}");
-    drop(xvfb);
 }
 
 #[test]
 fn live_scheduled_capture_does_not_overflow_desktop_audio_queue_under_cpu_load() {
-    if std::env::var_os("DISPLAY").is_none() && !cfg!(windows) {
-        return;
-    }
     let _live_guard = live_capture_guard();
 
     struct CpuLoadGuard {
@@ -2703,8 +2699,9 @@ fn live_scheduled_capture_does_not_overflow_desktop_audio_queue_under_cpu_load()
     )
     .expect("settings written");
     set_setting(&data, "capture_scheduler.auto_split", "false");
+    install_in_process_capture_scene(&scratch.0, &data);
 
-    let srv = server(&data);
+    let srv = server_headless(&data);
     let added = srv.call(
         "capture_scheduler",
         json!({
@@ -2787,5 +2784,32 @@ fn live_scheduled_capture_does_not_overflow_desktop_audio_queue_under_cpu_load()
             .expect("valid MP4 output");
         let video = tracks.iter().find(|t| t.is_video()).expect("video track");
         assert!(!video.sizes.is_empty(), "real video frames recorded under load");
+    }
+}
+
+#[test]
+fn scheduler_e2e_spawns_only_product_binary_and_uses_os_api_termination() {
+    let source = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/capture_scheduler_e2e.rs"),
+    )
+    .expect("read capture_scheduler_e2e.rs");
+    let spawn_prefix = concat!("Command::", "new(");
+    let forbidden_display_server = concat!("Xv", "fb");
+    assert!(
+        !source.contains(forbidden_display_server),
+        "capture_scheduler_e2e.rs must not depend on an external virtual display server"
+    );
+    for line in source.lines() {
+        if let Some(after) = line.split(spawn_prefix).nth(1) {
+            assert!(
+                after.starts_with("env!(\"CARGO_BIN_EXE_disc-library\")"),
+                "capture_scheduler_e2e.rs must spawn only the product binary, found: {line}"
+            );
+        }
+    }
+    #[cfg(unix)]
+    {
+        let err = disc_os_ffi::fs::send_sigterm(0).expect_err("OS API send_sigterm rejects pid 0");
+        assert!(err.contains("0"), "unexpected error: {err}");
     }
 }

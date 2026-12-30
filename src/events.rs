@@ -15,10 +15,23 @@ fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
     }
 }
 
-pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
+pub fn run(skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
+    run_with_visibility(skip_disc, snapshot, screen, snapshot.is_some())
+}
+
+pub fn run_hidden(skip_disc: Option<&str>) -> R<()> {
+    run_with_visibility(skip_disc, None, "", true)
+}
+
+fn run_with_visibility(
+    mut skip_disc: Option<&str>,
+    snapshot: Option<&str>,
+    screen: &str,
+    hidden: bool,
+) -> R<()> {
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
-        snapshot.is_some(),
+        hidden,
         startup_target.physical_width,
         startup_target.physical_height,
         startup_target.physical_margin,
