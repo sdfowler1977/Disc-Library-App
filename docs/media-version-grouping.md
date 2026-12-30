@@ -58,8 +58,9 @@ Paths, member selections and actions apply to one request only.
 The matcher compares equal positions through each recording. Picture
 measurements use area-averaged colour grids and spatial and temporal
 variation. Sound measurements use gain-normalized spectra on a common
-sample clock. The matcher uses pictures for video, allowing a new language
-track, and sound for audio-only recordings. Unchanging flat video and
+sample clock. The matcher accepts strong picture matches even with a new
+language track. Matching sound can corroborate a weaker picture match.
+For audio-only recordings, the matcher uses sound alone. Unchanging flat video and
 digital silence alone have no identifying signal. A shared title can lower
 the required agreement when years, episode numbers and artists are
 compatible. Every proposed member must agree with every existing member.

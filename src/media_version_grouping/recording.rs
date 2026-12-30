@@ -326,6 +326,7 @@ pub(super) fn inspect(path: &Path, count: usize, cancel: Option<&AtomicBool>) ->
     let row = json!({
         "path":path, "title":sig.title, "artist":sig.artist, "year":sig.year, "episode":sig.episode,
         "duration_ms":sig.duration_ms, "bytes":before.len(),
+        "modified_ns":crate::library_catalog::modified_ns(&before),
         "bitrate_bps":(u128::from(before.len()) * 8000 / u128::from(sig.duration_ms)) as u64,
         "container":info.name, "video":video, "audio_tracks":info.audio, "subtitle_tracks":info.subtitles,
         "audio_warning":audio_warning, "picture_samples":sig.pictures.len(), "audio_samples":sig.sound.len()

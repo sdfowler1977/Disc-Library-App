@@ -195,12 +195,15 @@ impl Signature {
         let metadata = compatible && !title.is_empty() && title == normal(&other.title);
         let visual_percent = visual(&self.pictures, &other.pictures);
         let audio_percent = audio(&self.sound, &other.sound);
-        // Dubbed editions can replace every audio track. For video the
-        // picture is decisive, so shared theme music cannot join episodes.
+        // Matching sound can corroborate a degraded image. A dub must not
+        // penalize a strong picture match, and a shared soundtrack alone
+        // cannot link different video sequences.
         let signal = if self.pictures.is_empty() {
             audio_percent
         } else {
             visual_percent
+                .filter(|&v| v > 0.)
+                .map(|v| audio_percent.map_or(v, |a| v.max((v + a) / 2.)))
         };
         let threshold = if metadata {
             policy.tagged_percent
@@ -261,6 +264,25 @@ mod tests {
         assert_eq!(a.compare(&a, &policy()).audio_percent, None);
         a.pictures.push(picture(&[73; 12], 2, 2).unwrap());
         assert!(!a.compare(&a, &policy()).matches);
+    }
+
+    #[test]
+    fn audio_can_support_pictures_without_linking_different_scenes_or_excluding_dubs() {
+        let mut a = recording(440., 8000, 0.7);
+        let mut b = recording(440., 8000, 0.2);
+        b.title = "Different release".into();
+        for n in [0u8, 100] {
+            a.pictures.push(picture(&[n; 12], 2, 2).unwrap());
+            b.pictures.push(picture(&[n + 30; 48], 4, 4).unwrap());
+        }
+        let score = a.compare(&b, &policy());
+        assert!(score.visual_percent.unwrap() < policy().similarity_percent);
+        assert!(score.matches);
+        b.pictures.reverse();
+        assert!(!a.compare(&b, &policy()).matches);
+        b.pictures = a.pictures.clone();
+        b.sound = recording(880., 8000, 0.3).sound;
+        assert!(a.compare(&b, &policy()).matches);
     }
 
     #[test]

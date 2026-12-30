@@ -159,6 +159,25 @@ fn version_details(row: &OperationValue, group: Option<&OperationValue>) -> Vec<
 }
 
 impl App {
+    fn version_folder_change(&mut self) {
+        let panel = &mut self.operation;
+        if panel
+            .last_response
+            .as_ref()
+            .is_some_and(|r| r["root"].as_str() != Some(panel.field("root")))
+        {
+            panel.last_response = None;
+            panel.result.clear();
+            panel.versions.selected.clear();
+            panel.versions.expanded.clear();
+            panel.versions.details = None;
+            panel.job_page = 0;
+            if !matches!(panel.action, "scan" | "list") {
+                panel.action = "scan";
+            }
+        }
+    }
+
     fn version_action(&mut self, command: &str) -> R<()> {
         if self.operation.kind != "media_version_grouping" {
             return Err("Open Media versions first".into());
@@ -234,6 +253,7 @@ impl App {
     }
 
     fn draw_versions(&mut self, c: &mut Canvas, x: i32, w: i32, bottom: i32) {
+        self.version_folder_change();
         let action = self.operation.action;
         let running = self.operation.running;
         let options = self.operation.versions.options;
@@ -739,9 +759,17 @@ mod media_version_grouping_gui {
             app.operation.last_response.as_ref().unwrap()["groups"][0]["origin"],
             "manual"
         );
+        app.action("op:versions:expand:0").unwrap();
+        app.action("op:versions:select:0").unwrap();
+        app.action("op:action:prefer").unwrap();
         app.operation
             .fields
             .insert("root".into(), root.join("missing").display().to_string());
+        app.draw(&mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.versions.selected.is_empty());
+        assert!(app.operation.versions.expanded.is_empty());
+        assert_eq!(app.operation.action, "scan");
         app.action("op:execute").unwrap();
         wait(&mut app, &mut canvas);
         assert!(

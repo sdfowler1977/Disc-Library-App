@@ -16821,6 +16821,8 @@ impl App {
             if name == "media_version_grouping" {
                 let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 self.operation.versions.cancel = Some(cancel.clone());
+                self.operation.versions.selected.clear();
+                self.operation.versions.expanded.clear();
                 self.operation.versions.options = false;
                 self.operation.versions.details = None;
                 thread::spawn(move || {
@@ -17583,7 +17585,6 @@ impl App {
                             self.operation.id = id.to_string();
                         }
                         if self.operation.kind == "media_version_grouping" {
-                            self.operation.versions.selected.clear();
                             self.operation.job_page = 0;
                             self.operation.action = "scan";
                             self.operation.fields.insert("root".into(), v["root"].as_str().unwrap_or_default().into());

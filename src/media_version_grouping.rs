@@ -345,7 +345,10 @@ impl Library {
                 .get(member.as_str())
                 .ok_or_else(|| format!("No playable library member at {member}"))?;
             let metadata = fs::metadata(member).map_err(|e| format!("{member}: {e}"))?;
-            if !metadata.is_file() || metadata.len() != number(&row["bytes"]) {
+            if !metadata.is_file()
+                || metadata.len() != number(&row["bytes"])
+                || row["modified_ns"].as_i64() != Some(library_catalog::modified_ns(&metadata))
+            {
                 return Err(format!("Source changed, scan the library again: {member}"));
             }
         }

@@ -250,6 +250,61 @@ fn video_resolution_codec_and_language_differences_are_measured() {
 }
 
 #[test]
+fn tagless_compressed_audio_recursion_and_worker_settings() {
+    use disc_library::audio_track_splitter::{
+        audio_codecs::{mpeg_audio, PcmTrack},
+        stream,
+    };
+    let lib = Library::new("compressed");
+    let copies = lib.root.join("Portable");
+    fs::create_dir(&copies).unwrap();
+    let pcm = (0..48000)
+        .map(|i| 0.6 * (std::f32::consts::TAU * 440. * i as f32 / 48000.).sin())
+        .collect();
+    let track = PcmTrack::new(48000, 1, pcm);
+    let master = lib.root.join("Tone.wav");
+    let compressed = copies.join("Portable.mp3");
+    let mp3 = mpeg_audio::encode_mp3(&track, 192).unwrap();
+    assert_eq!(mp3[0], 0xff);
+    fs::write(&compressed, mp3).unwrap();
+    fs::write(&master, stream::write_wav(&track).unwrap()).unwrap();
+    fs::write(copies.join("Broken.wav"), b"truncated").unwrap();
+    for setting in [
+        "memory_budget.mode=yolo",
+        r#"media_version_grouping={"recursive":false,"samples":9,"workers":1}"#,
+    ] {
+        let out = lib
+            .command()
+            .args(["--settings-set", setting])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let top = lib.action("scan", json!({}));
+    assert_eq!(top["total"], 1);
+    assert_eq!(top["singles"][0]["audio_samples"], 9);
+    let all = lib.action("scan", json!({"recursive":true, "workers":0}));
+    assert_eq!(all["group_count"], 1, "{all}");
+    assert_eq!(all["groups"][0]["best"], json!(master));
+    assert_eq!(all["groups"][0]["members"][1]["path"], json!(compressed));
+    assert_eq!(all["warnings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        all["workers_used"],
+        std::thread::available_parallelism().unwrap().get().min(3)
+    );
+    let explicit = lib.action("scan", json!({"recursive":true, "workers":3}));
+    assert_eq!(explicit["workers_used"], 3);
+    assert_eq!(explicit["groups"], all["groups"]);
+    let nested = lib.action("scan", json!({"recursive":true}));
+    assert_eq!(nested["workers_used"], 1);
+    assert_eq!(nested["groups"], all["groups"]);
+}
+
+#[test]
 fn invalid_members_and_invalid_media_leave_the_catalog_intact() {
     let lib = Library::new("failures");
     let paths = fixtures::audio(&lib.root);
@@ -272,6 +327,17 @@ fn invalid_members_and_invalid_media_leave_the_catalog_intact() {
     fs::create_dir(&bad).unwrap();
     fs::write(bad.join("broken.wav"), b"this is not a sound file").unwrap();
     lib.refusal(json!({"root":bad}));
+    assert_eq!(state, lib.state());
+    // Even a same-size replacement must not inherit stale measurements.
+    let len = fs::metadata(&paths[0]).unwrap().len() as usize;
+    fs::write(&paths[0], vec![0; len]).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&paths[0])
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    lib.refusal(json!({"root":lib.root,"action":"prefer","members":[paths[0]]}));
     assert_eq!(state, lib.state());
     assert_eq!(lib.action("list", json!({}))["groups"], good["groups"]);
 }
