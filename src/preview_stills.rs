@@ -1600,29 +1600,8 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
 // DPX Decoder (SMPTE 268M 1/8/10/12/16-bit, Half, Single & Double Stills)
 // ===========================================================================
 
-/// Whether a DPX file uses one of the sample layouts the in-house codec owns.
-///
-/// The one-bit layout and the IEEE 754 floating-point layouts have no legacy
-/// decoder here; everything else keeps the long-standing integer path below.
-fn uses_codec_dpx_layout(data: &[u8]) -> bool {
-    if data.len() < 1664 {
-        return false;
-    }
-    let big = match &data[0..4] {
-        b"SDPX" => true,
-        b"XPDS" => false,
-        _ => return false,
-    };
-    let data_sign = if big {
-        u32::from_be_bytes([data[780], data[781], data[782], data[783]])
-    } else {
-        u32::from_le_bytes([data[780], data[781], data[782], data[783]])
-    };
-    data_sign == 2 || data[803] == 1
-}
-
-/// Decode a DPX file that carries one-bit or floating-point samples.
-fn decode_dpx_codec_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+/// Preview and sequence export share the same layout checks and sample decoder.
+pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
     let image = crate::dpx_codec::read(data)?;
     let header = &image.header;
     let channels = header.descriptor.channels();
@@ -1650,23 +1629,22 @@ fn decode_dpx_codec_bytes(data: &[u8], resident: usize) -> Result<FrameData, Str
         rgba16[pixel * 4 + 2] = crate::dpx_codec::quantise(blue);
         rgba16[pixel * 4 + 3] = crate::dpx_codec::quantise(alpha);
     }
-    let mut color = ColorMetadata::default();
-    match header.hdr.transfer {
-        crate::dpx_codec::Transfer::Linear => color.transfer = "linear".to_owned(),
-        crate::dpx_codec::Transfer::Bt709 => color.transfer = "bt709".to_owned(),
-        crate::dpx_codec::Transfer::St2084 => color.transfer = "pq".to_owned(),
-        crate::dpx_codec::Transfer::Bt2100 => color.transfer = "hlg".to_owned(),
-    }
-    match header.hdr.colorimetric {
-        crate::dpx_codec::Colorimetric::Bt709 => {
-            color.space = "bt709".to_owned();
-            color.primaries = "bt709".to_owned();
-        }
-        crate::dpx_codec::Colorimetric::Bt2020 => {
-            color.space = "bt2020".to_owned();
-            color.primaries = "bt2020".to_owned();
-        }
-    }
+    let hdr = &header.hdr;
+    let extended = hdr.extended.as_ref();
+    let primaries = hdr.colorimetric.label();
+    let transfer = hdr.transfer.label();
+    let color = ColorMetadata {
+        transfer: transfer.into(),
+        target_transfer: transfer.into(),
+        space: primaries.into(),
+        target_space: primaries.into(),
+        primaries: primaries.into(),
+        hdr: hdr.is_hdr() || hdr.colorimetric == crate::dpx_codec::Colorimetric::Bt2020,
+        mastering_max_nits: extended.map(|v| v.mastering_luminance).filter(|&v| v > 0.0),
+        max_cll: extended.map(|v| v.max_content_light_level).filter(|&v| v != 0),
+        max_fall: extended.map(|v| v.max_frame_average_light_level).filter(|&v| v != 0),
+        ..Default::default()
+    };
     let has_alpha = header.descriptor.has_alpha();
     let media = MediaMetadata {
         kind: "image".to_owned(),
@@ -1682,303 +1660,6 @@ fn decode_dpx_codec_bytes(data: &[u8], resident: usize) -> Result<FrameData, Str
         header.height,
         rgba16,
         header.format.bit_size(),
-        has_alpha,
-        color,
-        media,
-        resident,
-    )
-}
-
-pub fn decode_dpx_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
-    if uses_codec_dpx_layout(data) {
-        return decode_dpx_codec_bytes(data, resident);
-    }
-    if data.len() < 1664 {
-        return Err("Truncated DPX header".into());
-    }
-    let be = match &data[0..4] {
-        b"SDPX" => true,
-        b"XPDS" => false,
-        _ => return Err("Invalid DPX magic".into()),
-    };
-    let r16 = |o: usize| -> u16 {
-        if be {
-            u16::from_be_bytes([data[o], data[o + 1]])
-        } else {
-            u16::from_le_bytes([data[o], data[o + 1]])
-        }
-    };
-    let r32 = |o: usize| -> u32 {
-        if be {
-            u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
-        } else {
-            u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
-        }
-    };
-    let data_offset = r32(4) as usize;
-    let width = r32(772) as usize;
-    let height = r32(776) as usize;
-    let descriptor = data[800]; // 6=Luma, 50=RGB, 51=RGBA, 52=ABGR
-    let transfer_code = data[801];
-    let colorimetric = data[802];
-    let bit_size = data[803];
-    let packing = r16(804); // 0=packed, 1=filled Method A, 2=filled Method B
-    let elem_offset = r32(808) as usize;
-    let raw_eol_padding = r32(812);
-    let eol_padding = if raw_eol_padding == 0xFFFF_FFFF {
-        0usize
-    } else {
-        raw_eol_padding as usize
-    };
-    let start = if elem_offset != 0 && elem_offset != 0xFFFF_FFFF {
-        elem_offset
-    } else {
-        data_offset
-    };
-    if width == 0 || height == 0 || start < 1664 || start >= data.len() {
-        return Err("Invalid DPX dimensions or pixel data offset".into());
-    }
-    let pixels = width
-        .checked_mul(height)
-        .ok_or("DPX dimensions overflow")?;
-    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
-    let has_alpha = matches!(descriptor, 51 | 52);
-    let channels: usize = match descriptor {
-        6 => 1,
-        50 => 3,
-        51 | 52 => 4,
-        _ => 3,
-    };
-    let payload = &data[start..];
-
-    // Map on-disk component datums to RGBA16 per interoperable SMPTE 268M-2003
-    // interchange: 6 = Luma [Y], 50 = RGB [R, G, B], 51 = RGBA [R, G, B, A],
-    // 52 = ABGR [A, B, G, R].
-    let store_pixel = |rgba16: &mut [u16], pixel_idx: usize, d: [u16; 4]| {
-        let dst = &mut rgba16[pixel_idx * 4..pixel_idx * 4 + 4];
-        match descriptor {
-            6 => dst.copy_from_slice(&[d[0], d[0], d[0], 65_535]),
-            51 => dst.copy_from_slice(&[d[0], d[1], d[2], d[3]]),
-            52 => dst.copy_from_slice(&[d[3], d[2], d[1], d[0]]),
-            _ => dst.copy_from_slice(&[d[0], d[1], d[2], 65_535]),
-        }
-    };
-
-    if bit_size == 10 && matches!(packing, 0 | 1 | 2) {
-        let datums_per_line = width
-            .checked_mul(channels)
-            .ok_or("DPX dimensions overflow")?;
-        if packing == 0 {
-            let words_per_line = (datums_per_line * 10).div_ceil(32);
-            let line_stride = words_per_line
-                .checked_mul(4)
-                .and_then(|v| v.checked_add(eol_padding))
-                .ok_or("DPX dimensions overflow")?;
-            if payload.len() < height.saturating_mul(line_stride) {
-                return Err("Truncated 10-bit DPX raster".into());
-            }
-            for row in 0..height {
-                let line = &payload[row * line_stride..row * line_stride + words_per_line * 4];
-                let mut bit_cursor = 0usize;
-                let mut read_10 = || -> u16 {
-                    let mut raw = 0u32;
-                    for _ in 0..10 {
-                        let word_idx = bit_cursor / 32;
-                        let bit_in_word = 31 - (bit_cursor % 32);
-                        let w = if be {
-                            u32::from_be_bytes([
-                                line[word_idx * 4],
-                                line[word_idx * 4 + 1],
-                                line[word_idx * 4 + 2],
-                                line[word_idx * 4 + 3],
-                            ])
-                        } else {
-                            u32::from_le_bytes([
-                                line[word_idx * 4],
-                                line[word_idx * 4 + 1],
-                                line[word_idx * 4 + 2],
-                                line[word_idx * 4 + 3],
-                            ])
-                        };
-                        raw = (raw << 1) | ((w >> bit_in_word) & 1);
-                        bit_cursor += 1;
-                    }
-                    ((raw * 65_535 + 511) / 1_023) as u16
-                };
-                for col in 0..width {
-                    let mut d = [0u16; 4];
-                    for c in 0..channels {
-                        d[c] = read_10();
-                    }
-                    store_pixel(&mut rgba16, row * width + col, d);
-                }
-            }
-        } else {
-            let words_per_line = datums_per_line.div_ceil(3);
-            let line_stride = words_per_line
-                .checked_mul(4)
-                .and_then(|v| v.checked_add(eol_padding))
-                .ok_or("DPX dimensions overflow")?;
-            if payload.len() < height.saturating_mul(line_stride) {
-                return Err("Truncated 10-bit DPX raster".into());
-            }
-            for row in 0..height {
-                let line = &payload[row * line_stride..row * line_stride + words_per_line * 4];
-                let mut datum_idx = 0usize;
-                let mut next_datum = || -> u16 {
-                    let word_idx = datum_idx / 3;
-                    let slot = datum_idx % 3;
-                    datum_idx += 1;
-                    let p = word_idx * 4;
-                    let w = if be {
-                        u32::from_be_bytes([line[p], line[p + 1], line[p + 2], line[p + 3]])
-                    } else {
-                        u32::from_le_bytes([line[p], line[p + 1], line[p + 2], line[p + 3]])
-                    };
-                    let raw = if packing == 1 {
-                        // Method A: 2 trailing padding bits in bits 1..0.
-                        // Single-component Luma (descriptor 6) packs datum 0..2 from LSB to MSB;
-                        // multi-component RGB/RGBA/ABGR pack datum 0..2 from MSB to LSB.
-                        if descriptor == 6 {
-                            (w >> (2 + slot * 10)) & 0x3FF
-                        } else {
-                            (w >> (22 - slot * 10)) & 0x3FF
-                        }
-                    } else {
-                        // Method B: 2 leading padding bits in bits 31..30.
-                        if descriptor == 6 {
-                            (w >> (slot * 10)) & 0x3FF
-                        } else {
-                            (w >> (20 - slot * 10)) & 0x3FF
-                        }
-                    };
-                    ((raw * 65_535 + 511) / 1_023) as u16
-                };
-                for col in 0..width {
-                    let mut d = [0u16; 4];
-                    for c in 0..channels {
-                        d[c] = next_datum();
-                    }
-                    store_pixel(&mut rgba16, row * width + col, d);
-                }
-            }
-        }
-    } else if bit_size == 16 {
-        let raw_line = width
-            .checked_mul(channels)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or("DPX dimensions overflow")?;
-        let line_stride = raw_line
-            .checked_add(eol_padding)
-            .ok_or("DPX dimensions overflow")?;
-        if payload.len() < height.saturating_mul(line_stride) {
-            return Err("Truncated 16-bit DPX raster".into());
-        }
-        for row in 0..height {
-            let line = &payload[row * line_stride..row * line_stride + raw_line];
-            for col in 0..width {
-                let s = col * channels * 2;
-                let mut d = [0u16; 4];
-                for c in 0..channels {
-                    d[c] = if be {
-                        u16::from_be_bytes([line[s + c * 2], line[s + c * 2 + 1]])
-                    } else {
-                        u16::from_le_bytes([line[s + c * 2], line[s + c * 2 + 1]])
-                    };
-                }
-                store_pixel(&mut rgba16, row * width + col, d);
-            }
-        }
-    } else if bit_size == 12 && matches!(packing, 1 | 2) {
-        let raw_line = width
-            .checked_mul(channels)
-            .and_then(|v| v.checked_mul(2))
-            .ok_or("DPX dimensions overflow")?;
-        let line_stride = raw_line
-            .checked_add(eol_padding)
-            .ok_or("DPX dimensions overflow")?;
-        if payload.len() < height.saturating_mul(line_stride) {
-            return Err("Truncated 12-bit DPX raster".into());
-        }
-        for row in 0..height {
-            let line = &payload[row * line_stride..row * line_stride + raw_line];
-            for col in 0..width {
-                let s = col * channels * 2;
-                let mut d = [0u16; 4];
-                for c in 0..channels {
-                    let container = if be {
-                        u16::from_be_bytes([line[s + c * 2], line[s + c * 2 + 1]])
-                    } else {
-                        u16::from_le_bytes([line[s + c * 2], line[s + c * 2 + 1]])
-                    };
-                    let raw = if packing == 1 {
-                        // Method A: 12-bit value in bits 15..4, 4 trailing padding bits (bits 3..0).
-                        container >> 4
-                    } else {
-                        // Method B: 4 leading padding bits (bits 15..12), 12-bit value in bits 11..0.
-                        container & 0x0FFF
-                    };
-                    d[c] = ((u32::from(raw) * 65_535 + 2_047) / 4_095) as u16;
-                }
-                store_pixel(&mut rgba16, row * width + col, d);
-            }
-        }
-    } else if bit_size == 8 {
-        let raw_line = width
-            .checked_mul(channels)
-            .ok_or("DPX dimensions overflow")?;
-        let aligned_line = raw_line.div_ceil(4) * 4;
-        let line_stride = if eol_padding > 0 {
-            raw_line
-                .checked_add(eol_padding)
-                .ok_or("DPX dimensions overflow")?
-        } else if payload.len() >= height.saturating_mul(aligned_line) {
-            aligned_line
-        } else {
-            raw_line
-        };
-        if payload.len() < height.saturating_mul(line_stride) {
-            return Err("Truncated 8-bit DPX raster".into());
-        }
-        for row in 0..height {
-            let line = &payload[row * line_stride..row * line_stride + raw_line];
-            for col in 0..width {
-                let s = col * channels;
-                let mut d = [0u16; 4];
-                for c in 0..channels {
-                    d[c] = u16::from(line[s + c]) * 257;
-                }
-                store_pixel(&mut rgba16, row * width + col, d);
-            }
-        }
-    } else {
-        return Err(format!("Unsupported DPX bit depth {bit_size} / packing {packing}"));
-    }
-
-    let mut color = ColorMetadata::default();
-    if transfer_code == 2 {
-        color.transfer = "linear".to_owned();
-    } else if transfer_code == 6 {
-        color.transfer = "bt709".to_owned();
-    }
-    if colorimetric == 6 {
-        color.space = "bt709".to_owned();
-        color.primaries = "bt709".to_owned();
-    }
-    let media = MediaMetadata {
-        kind: "image".to_owned(),
-        container: "dpx".to_owned(),
-        codec: format!("dpx_{bit_size}bit"),
-        bit_depth: bit_size,
-        channels: if has_alpha { 4 } else { 3 },
-        has_alpha,
-        ..Default::default()
-    };
-    FrameData::from_leased_rgba16(
-        width as u32,
-        height as u32,
-        rgba16,
-        bit_size,
         has_alpha,
         color,
         media,

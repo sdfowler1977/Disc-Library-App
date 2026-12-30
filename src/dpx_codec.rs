@@ -1,63 +1,23 @@
+//! DPX image elements and SMPTE ST 268-2 HDR/WCG extensions.
 //!
-//! An in-house DPX (SMPTE 268M) reader and writer.
-//!
-//! The codec owns the whole container: the file information header, the image
-//! information header, the image source information header, the SMPTE 268M-2003
-//! user-defined header that carries the extended HDR metadata, and the raster
-//! itself. Nothing here calls out to an external image library.
-//!
-//! # Sample formats
-//!
-//! The raster carries one component datum per channel per pixel, ordered by the
-//! image descriptor: 6 (Luma) emits one ITU-R BT.709 luma datum, 50 (RGB) emits
-//! R, G, B, 51 (RGBA) emits R, G, B, A and 52 (ABGR) emits A, B, G, R.
-//!
-//! | `SampleFormat` | DPX bit size | Packing | Data sign | Datum |
-//! |---|---|---|---|---|
-//! | [`SampleFormat::Bits1`] | 1 | 0 (packed) | unsigned | one bit, eight datums per byte, most significant bit first |
-//! | [`SampleFormat::Bits8`] | 8 | 0 | unsigned | one byte |
-//! | [`SampleFormat::Bits10`] | 10 | 1 (Method A) | unsigned | three datums per 32-bit word |
-//! | [`SampleFormat::Bits12`] | 12 | 1 (Method A) | unsigned | one datum per 16-bit word, value in bits 15..4 |
-//! | [`SampleFormat::Bits16`] | 16 | 0 | unsigned | one 16-bit word |
-//! | [`SampleFormat::Float16`] | 16 | 0 | floating point | IEEE 754 binary16 |
-//! | [`SampleFormat::Float32`] | 32 | 0 | floating point | IEEE 754 binary32 |
-//! | [`SampleFormat::Float64`] | 64 | 0 | floating point | IEEE 754 binary64 |
-//!
-//! The image element's data sign field separates the two families: zero means
-//! unsigned integer codes and two means IEEE 754 floating-point values.
-//!
-//! # Versions
-//!
-//! [`DpxVersion::V1`] writes the SMPTE 268M-1993 header and its `V1.0` version
-//! string. [`DpxVersion::V2`] writes the SMPTE 268M-2003 header and its `V2.0`
-//! version string. Both carry the 1664-byte generic header; the V2.0 file
-//! grows to 2048 bytes when it carries the extended HDR metadata, because that
-//! metadata lives in the 384-byte user-defined header that follows the generic
-//! header.
-//!
-//! # HDR metadata
-//!
-//! Two tiers travel together. The standard tier - the transfer characteristic,
-//! the colorimetric specification and the reference low/high data code and
-//! quantity - lives in the image information header, where every DPX reader
-//! sees it. The extended tier - the mastering display primaries and luminance
-//! together with the maximum content and frame average light levels - lives in
-//! the V2.0 user-defined header under the `DHDR` marker, and records the
-//! transfer and colorimetric by name so a round trip stays exact.
+//! The base layouts use a 1664-byte generic header. Binary16, extended
+//! transfer or primaries codes, and standards-based metadata select V2.0HDR
+//! with a 384-byte industry section and explicit datum mapping direction.
+//! Static mastering and content light values use fields 85–87 before the
+//! raster. Older private metadata is supported on input only.
 
 use std::fmt;
 
-/// The SMPTE 268M generic header length in bytes.
-pub const GENERIC_HEADER_SIZE: usize = 1664;
-/// The SMPTE 268M-2003 user-defined header length in bytes.
-pub const USER_DEFINED_HEADER_SIZE: usize = 384;
-/// The header length of a DPX V2.0 file that carries the extended HDR block.
-pub const V2_EXTENDED_HEADER_SIZE: usize = GENERIC_HEADER_SIZE + USER_DEFINED_HEADER_SIZE;
+mod metadata;
 
-/// The marker the extended HDR block starts with inside the user-defined header.
-pub const HDR_BLOCK_MAGIC: &[u8; 4] = b"DHDR";
-/// The version of the extended HDR block layout.
-pub const HDR_BLOCK_VERSION: u8 = 1;
+pub const GENERIC_HEADER_SIZE: usize = 1664;
+const INDUSTRY_HEADER_SIZE: usize = 384;
+const HDR_HEADER_SIZE: usize = GENERIC_HEADER_SIZE + INDUSTRY_HEADER_SIZE;
+/// A word-aligned region for the XMP packet, including fields 85 and 86.
+pub const V2_EXTENDED_HEADER_SIZE: usize = 4096;
+const HDR_VERSION: &[u8; 8] = b"V2.0HDR\0";
+const OFFSET_METADATA: usize = 664;
+const OFFSET_MAPPING: usize = 668;
 
 /// The header offset of the file information header's image data offset.
 const OFFSET_DATA: usize = 4;
@@ -74,7 +34,7 @@ const OFFSET_INDUSTRY_LENGTH: usize = 28;
 /// The header offset of the user-defined header length.
 const OFFSET_USER_DEFINED_LENGTH: usize = 32;
 /// The header offset of the encryption sentinel.
-const OFFSET_ENCRYPTION: usize = 764;
+const OFFSET_ENCRYPTION: usize = 660;
 /// The header offset of the image orientation.
 const OFFSET_ORIENTATION: usize = 768;
 /// The header offset of the image element count.
@@ -126,35 +86,12 @@ const ENCRYPTION_NONE: u32 = 0xFFFF_FFFF;
 const PACKING_PACKED: u16 = 0;
 /// The SMPTE 268M-2003 Table 3B packing code for Method A word filling.
 const PACKING_METHOD_A: u16 = 1;
+const PACKING_METHOD_B: u16 = 2;
 /// The image element data sign for unsigned integer samples.
 const DATA_SIGN_UNSIGNED: u32 = 0;
-/// The image element data sign for IEEE 754 floating-point samples.
-const DATA_SIGN_FLOAT: u32 = 2;
-
-/// The extended HDR block's offset of the mastering display red x coordinate.
-const HDR_MASTERING_RED_X: usize = 8;
-/// The extended HDR block's offset of the mastering display red y coordinate.
-const HDR_MASTERING_RED_Y: usize = 12;
-/// The extended HDR block's offset of the mastering display green x coordinate.
-const HDR_MASTERING_GREEN_X: usize = 16;
-/// The extended HDR block's offset of the mastering display green y coordinate.
-const HDR_MASTERING_GREEN_Y: usize = 20;
-/// The extended HDR block's offset of the mastering display blue x coordinate.
-const HDR_MASTERING_BLUE_X: usize = 24;
-/// The extended HDR block's offset of the mastering display blue y coordinate.
-const HDR_MASTERING_BLUE_Y: usize = 28;
-/// The extended HDR block's offset of the mastering display luminance.
-const HDR_MASTERING_LUMINANCE: usize = 32;
-/// The extended HDR block's offset of the maximum content light level.
-const HDR_MAX_CONTENT_LIGHT: usize = 36;
-/// The extended HDR block's offset of the maximum frame average light level.
-const HDR_MAX_FRAME_AVERAGE_LIGHT: usize = 38;
-/// The extended HDR block's offset of the transfer characteristic name.
-const HDR_TRANSFER_NAME: usize = 40;
-/// The extended HDR block's offset of the colorimetric name.
-const HDR_COLORIMETRIC_NAME: usize = 56;
-/// The length of the extended HDR block.
-const HDR_BLOCK_LENGTH: usize = 72;
+// Older exports used a private floating-point sign and metadata block.
+const LEGACY_FLOAT: u32 = 2;
+const LEGACY_HDR_MAGIC: &[u8; 4] = b"DHDR";
 
 /// The DPX header revision a file declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,7 +165,7 @@ impl SampleFormat {
         }
     }
 
-    /// The sample bit size the header declares.
+    /// Physical precision, independent of the extension code on disk.
     pub fn bit_size(self) -> u8 {
         match self {
             Self::Bits1 => 1,
@@ -241,7 +178,15 @@ impl SampleFormat {
         }
     }
 
-    /// The packing code the header declares.
+    pub fn depth_code(self) -> u8 {
+        if self == Self::Float16 {
+            253
+        } else {
+            self.bit_size()
+        }
+    }
+
+    /// The packing code for ordinary 268M image elements.
     pub fn packing(self) -> u16 {
         match self {
             Self::Bits10 | Self::Bits12 => PACKING_METHOD_A,
@@ -249,13 +194,9 @@ impl SampleFormat {
         }
     }
 
-    /// The data sign the header declares.
+    /// Floating point is specified by the depth code. Field 21.1 is binary.
     pub fn data_sign(self) -> u32 {
-        if self.is_float() {
-            DATA_SIGN_FLOAT
-        } else {
-            DATA_SIGN_UNSIGNED
-        }
+        DATA_SIGN_UNSIGNED
     }
 
     /// Whether the samples are IEEE 754 floating-point values.
@@ -296,12 +237,14 @@ impl SampleFormat {
         match (bit_size, data_sign) {
             (1, DATA_SIGN_UNSIGNED) if packing == PACKING_PACKED => Some(Self::Bits1),
             (8, DATA_SIGN_UNSIGNED) if packing == PACKING_PACKED => Some(Self::Bits8),
-            (10, DATA_SIGN_UNSIGNED) if packing == PACKING_METHOD_A => Some(Self::Bits10),
-            (12, DATA_SIGN_UNSIGNED) if packing == PACKING_METHOD_A => Some(Self::Bits12),
+            (10, DATA_SIGN_UNSIGNED) if packing <= PACKING_METHOD_B => Some(Self::Bits10),
+            (12, DATA_SIGN_UNSIGNED) if packing <= PACKING_METHOD_B => Some(Self::Bits12),
             (16, DATA_SIGN_UNSIGNED) if packing == PACKING_PACKED => Some(Self::Bits16),
-            (16, DATA_SIGN_FLOAT) if packing == PACKING_PACKED => Some(Self::Float16),
-            (32, DATA_SIGN_FLOAT) if packing == PACKING_PACKED => Some(Self::Float32),
-            (64, DATA_SIGN_FLOAT) if packing == PACKING_PACKED => Some(Self::Float64),
+            (16, LEGACY_FLOAT) | (253, 0..=LEGACY_FLOAT) if packing == PACKING_PACKED => {
+                Some(Self::Float16)
+            }
+            (32, 0..=LEGACY_FLOAT) if packing == PACKING_PACKED => Some(Self::Float32),
+            (64, 0..=LEGACY_FLOAT) if packing == PACKING_PACKED => Some(Self::Float64),
             _ => None,
         }
     }
@@ -328,6 +271,15 @@ impl Descriptor {
             Self::Rgb => 50,
             Self::Rgba => 51,
             Self::Abgr => 52,
+        }
+    }
+
+    /// ST 268-2 Table 10 gives explicit datum orders for RGB, RGBA and ABGR.
+    pub fn wire_code(self, extension: bool) -> u8 {
+        if extension && self != Self::Luma {
+            self.code() + 6
+        } else {
+            self.code()
         }
     }
 
@@ -385,6 +337,33 @@ impl Endianness {
         }
     }
 
+    fn word(self, bytes: &[u8], offset: usize) -> u32 {
+        let raw = bytes[offset..offset + 4].try_into().unwrap();
+        if self.big_endian() {
+            u32::from_be_bytes(raw)
+        } else {
+            u32::from_le_bytes(raw)
+        }
+    }
+
+    fn short(self, bytes: &[u8], offset: usize) -> u16 {
+        let raw = bytes[offset..offset + 2].try_into().unwrap();
+        if self.big_endian() {
+            u16::from_be_bytes(raw)
+        } else {
+            u16::from_le_bytes(raw)
+        }
+    }
+
+    fn put_word(self, bytes: &mut [u8], offset: usize, value: u32) {
+        let raw = if self.big_endian() {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        };
+        bytes[offset..offset + 4].copy_from_slice(&raw);
+    }
+
     /// Whether the samples are stored most-significant byte first.
     pub fn big_endian(self) -> bool {
         matches!(self, Self::Big)
@@ -392,17 +371,16 @@ impl Endianness {
 }
 
 /// The transfer characteristic the DPX header declares.
-///
-/// The linear and BT.709 codes are the ones the product has always written.
-/// The two HDR codes name the SMPTE ST 2084 (PQ) and ITU-R BT.2100 (HLG)
-/// characteristics this codec writes; the extended HDR block also records the
-/// characteristic by name so a round trip never depends on the number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transfer {
     /// Linear data.
     Linear,
     /// ITU-R BT.709 data.
     Bt709,
+    Bt601_625,
+    Bt601_525,
+    Bt2020,
+    Srgb,
     /// SMPTE ST 2084 (PQ) data.
     St2084,
     /// ITU-R BT.2100 (HLG) data.
@@ -415,8 +393,12 @@ impl Transfer {
         match self {
             Self::Linear => 2,
             Self::Bt709 => 6,
-            Self::St2084 => 16,
-            Self::Bt2100 => 18,
+            Self::Bt601_625 => 7,
+            Self::Bt601_525 => 8,
+            Self::Bt2020 => 14,
+            Self::St2084 => 17,
+            Self::Bt2100 => 19,
+            Self::Srgb => 22,
         }
     }
 
@@ -425,6 +407,9 @@ impl Transfer {
         match self {
             Self::Linear => "linear",
             Self::Bt709 => "bt709",
+            Self::Bt601_625 | Self::Bt601_525 => "bt601",
+            Self::Bt2020 => "bt2020",
+            Self::Srgb => "srgb",
             Self::St2084 => "pq",
             Self::Bt2100 => "hlg",
         }
@@ -435,8 +420,12 @@ impl Transfer {
         match code {
             2 => Some(Self::Linear),
             6 => Some(Self::Bt709),
-            16 => Some(Self::St2084),
-            18 => Some(Self::Bt2100),
+            7 => Some(Self::Bt601_625),
+            8 => Some(Self::Bt601_525),
+            14 => Some(Self::Bt2020),
+            17 => Some(Self::St2084),
+            19 => Some(Self::Bt2100),
+            22 => Some(Self::Srgb),
             _ => None,
         }
     }
@@ -447,6 +436,10 @@ impl Transfer {
 pub enum Colorimetric {
     /// ITU-R BT.709 primaries.
     Bt709,
+    Bt601_625,
+    Bt601_525,
+    DisplayP3,
+    DciP3,
     /// ITU-R BT.2020 primaries.
     Bt2020,
 }
@@ -456,7 +449,11 @@ impl Colorimetric {
     pub fn code(self) -> u8 {
         match self {
             Self::Bt709 => 6,
-            Self::Bt2020 => 9,
+            Self::Bt601_625 => 7,
+            Self::Bt601_525 => 8,
+            Self::Bt2020 => 14,
+            Self::DisplayP3 => 15,
+            Self::DciP3 => 16,
         }
     }
 
@@ -464,7 +461,10 @@ impl Colorimetric {
     pub fn label(self) -> &'static str {
         match self {
             Self::Bt709 => "bt709",
+            Self::Bt601_625 | Self::Bt601_525 => "bt601",
             Self::Bt2020 => "bt2020",
+            Self::DisplayP3 => "display_p3",
+            Self::DciP3 => "dci_p3",
         }
     }
 
@@ -472,20 +472,27 @@ impl Colorimetric {
     pub fn from_code(code: u8) -> Option<Self> {
         match code {
             6 => Some(Self::Bt709),
-            9 => Some(Self::Bt2020),
+            7 => Some(Self::Bt601_625),
+            8 => Some(Self::Bt601_525),
+            14 => Some(Self::Bt2020),
+            15 => Some(Self::DisplayP3),
+            16 => Some(Self::DciP3),
             _ => None,
         }
     }
 }
 
-/// The extended HDR metadata the V2.0 user-defined header carries.
+/// Mastering display colour volume and content light levels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HdrExtended {
     /// The mastering display primaries: red x, red y, green x, green y, blue
     /// x and blue y.
     pub mastering_primaries: [f32; 6],
-    /// The mastering display luminance in nits.
-    pub mastering_luminance: f32,
+    /// Mastering display white point in CIE xy.
+    pub mastering_white_point: [f32; 2],
+    /// Minimum and maximum display luminance in cd/m².
+    pub mastering_min_luminance: f64,
+    pub mastering_luminance: f64,
     /// The maximum content light level in nits.
     pub max_content_light_level: u16,
     /// The maximum frame average light level in nits.
@@ -496,9 +503,11 @@ impl Default for HdrExtended {
     fn default() -> Self {
         Self {
             mastering_primaries: [0.708, 0.292, 0.170, 0.797, 0.131, 0.046],
+            mastering_white_point: [0.3127, 0.3290],
+            mastering_min_luminance: 0.0,
             mastering_luminance: 1_000.0,
-            max_content_light_level: 1_000,
-            max_frame_average_light_level: 1_000,
+            max_content_light_level: 0,
+            max_frame_average_light_level: 0,
         }
     }
 }
@@ -518,8 +527,7 @@ pub struct HdrMetadata {
     pub reference_high_code: u32,
     /// The reference high quantity.
     pub reference_high_quantity: f32,
-    /// The extended metadata, which only a V2.0 file with a user-defined
-    /// header can carry.
+    /// Static metadata carried in the standards-based metadata section.
     pub extended: Option<HdrExtended>,
 }
 
@@ -538,6 +546,13 @@ impl Default for HdrMetadata {
 }
 
 impl HdrMetadata {
+    pub fn needs_extension(&self, format: SampleFormat) -> bool {
+        format == SampleFormat::Float16
+            || self.transfer.code() >= 14
+            || self.colorimetric.code() >= 14
+            || self.extended.is_some()
+    }
+
     /// Whether the metadata names an HDR transfer characteristic.
     pub fn is_hdr(&self) -> bool {
         matches!(self.transfer, Transfer::St2084 | Transfer::Bt2100)
@@ -712,29 +727,30 @@ pub fn pixel_datums(
 
 /// The reference high data code an image element of `format` declares.
 ///
-/// An integer format's full scale is the largest code it stores; a
-/// floating-point format carries the whole 16-bit code range because its
-/// samples are values rather than codes.
+/// The code fields hold R32 values for floating-point samples.
 pub fn reference_high_code(format: SampleFormat) -> u32 {
     if format.is_float() {
-        u32::from(u16::MAX)
+        1.0f32.to_bits()
     } else {
         format.max_code()
     }
 }
 
-/// The byte length of one encoded scanline.
+fn row_bytes(datums: usize, format: SampleFormat, packing: u16) -> usize {
+    let words = match (format, packing) {
+        (SampleFormat::Bits10, 1 | 2) => datums.div_ceil(3),
+        (SampleFormat::Bits12, 1 | 2) => datums.div_ceil(2),
+        _ => (datums * usize::from(format.bit_size())).div_ceil(32),
+    };
+    words * 4
+}
+
 pub fn scanline_bytes(width: u32, descriptor: Descriptor, format: SampleFormat) -> usize {
-    let datums = (width as usize) * descriptor.channels();
-    match format {
-        SampleFormat::Bits1 => datums.div_ceil(8).div_ceil(4) * 4,
-        SampleFormat::Bits8 => datums.div_ceil(4) * 4,
-        SampleFormat::Bits10 => datums.div_ceil(3) * 4,
-        SampleFormat::Bits12 | SampleFormat::Bits16 => datums * 2,
-        SampleFormat::Float16 => datums * 2,
-        SampleFormat::Float32 => datums * 4,
-        SampleFormat::Float64 => datums * 8,
-    }
+    row_bytes(
+        width as usize * descriptor.channels(),
+        format,
+        format.packing(),
+    )
 }
 
 /// The byte length of the full encoded raster.
@@ -744,7 +760,7 @@ pub fn raster_bytes(
     descriptor: Descriptor,
     format: SampleFormat,
 ) -> usize {
-    (height as usize) * scanline_bytes(width, descriptor, format)
+    (height as usize).saturating_mul(scanline_bytes(width, descriptor, format))
 }
 
 /// The header layout an image needs.
@@ -795,11 +811,8 @@ fn float_value(datum: Datum) -> f64 {
     }
 }
 
-/// Pack one scanline of component datums into its on-disk bytes.
-///
-/// The scanline is padded to a 32-bit word boundary, which leaves the integer
-/// formats exactly as SMPTE 268M packs them and pads the floating-point
-/// formats, whose datum sizes are already word multiples, with nothing.
+/// Pack a base DPX row. The HDR extension explicitly maps datums within
+/// 32-bit words, so callers writing a file use DpxHeader::pack_scanline.
 pub fn pack_scanline(
     format: SampleFormat,
     endianness: Endianness,
@@ -807,179 +820,119 @@ pub fn pack_scanline(
     datums: &[Datum],
     out: &mut [u8],
 ) -> Result<(), String> {
-    let big = endianness.big_endian();
+    let needed = row_bytes(datums.len(), format, format.packing());
+    let row = out
+        .get_mut(..needed)
+        .ok_or_else(|| format!("DPX scanline needs {needed} bytes"))?;
+    row.fill(0);
     match format {
         SampleFormat::Bits1 => {
-            let needed = datums.len().div_ceil(8);
-            if out.len() < needed {
-                return Err(format!(
-                    "DPX scanline needs {needed} bytes for {} one-bit datums",
-                    datums.len()
-                ));
-            }
-            out[..needed].fill(0);
-            for (index, datum) in datums.iter().enumerate() {
-                if integer_code(format, *datum) != 0 {
-                    out[index / 8] |= 1 << (7 - (index % 8));
-                }
+            for (i, &datum) in datums.iter().enumerate() {
+                row[i / 8] |= (integer_code(format, datum) as u8) << (i % 8);
             }
         }
         SampleFormat::Bits8 => {
-            if out.len() < datums.len() {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} eight-bit datums",
-                    out.len(),
-                    datums.len()
-                ));
-            }
-            for (index, datum) in datums.iter().enumerate() {
-                out[index] = integer_code(format, *datum) as u8;
+            for (dst, &datum) in row.iter_mut().zip(datums) {
+                *dst = integer_code(format, datum) as u8;
             }
         }
         SampleFormat::Bits10 => {
-            // Method A: three datums per 32-bit word with two trailing zero
-            // padding bits in bits 1..0. Multi-component descriptors put datum
-            // 0 in bits 31..22, datum 1 in bits 21..12 and datum 2 in bits
-            // 11..2; the single-component Luma descriptor packs datum 0 in bits
-            // 11..2, datum 1 in bits 21..12 and datum 2 in bits 31..22.
-            let luma_order = descriptor == Descriptor::Luma;
-            let words = datums.len().div_ceil(3);
-            if out.len() < words * 4 {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} ten-bit datums",
-                    words * 4,
-                    datums.len()
-                ));
+            for (word, group) in datums.chunks(3).enumerate() {
+                let mut bits = 0;
+                for (slot, &datum) in group.iter().enumerate() {
+                    let shift = if descriptor == Descriptor::Luma {
+                        slot * 10
+                    } else {
+                        20 - slot * 10
+                    };
+                    bits |= integer_code(format, datum) << shift;
+                }
+                endianness.put_word(row, word * 4, bits);
             }
-            out[..words * 4].fill(0);
-            for (index, datum) in datums.iter().enumerate() {
-                let slot = index % 3;
-                let sample = integer_code(format, *datum) & 0x3FF;
-                let shift = if luma_order {
-                    2 + slot * 10
+        }
+        SampleFormat::Bits12 | SampleFormat::Bits16 | SampleFormat::Float16 => {
+            for (dst, &datum) in row.chunks_exact_mut(2).zip(datums) {
+                let value = if format == SampleFormat::Float16 {
+                    f32_to_half_bits(float_value(datum) as f32)
                 } else {
-                    22 - slot * 10
+                    integer_code(format, datum) as u16
                 };
-                let word = index / 3;
-                let offset = word * 4;
-                let mut value = if big {
-                    u32::from_be_bytes([
-                        out[offset],
-                        out[offset + 1],
-                        out[offset + 2],
-                        out[offset + 3],
-                    ])
-                } else {
-                    u32::from_le_bytes([
-                        out[offset],
-                        out[offset + 1],
-                        out[offset + 2],
-                        out[offset + 3],
-                    ])
-                };
-                value |= sample << shift;
-                let bytes = if big {
+                let bytes = if endianness.big_endian() {
                     value.to_be_bytes()
                 } else {
                     value.to_le_bytes()
                 };
-                out[offset..offset + 4].copy_from_slice(&bytes);
-            }
-        }
-        SampleFormat::Bits12 => {
-            // Method A: the 12-bit value sits in bits 15..4 with four trailing
-            // zero padding bits in bits 3..0.
-            if out.len() < datums.len() * 2 {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} twelve-bit datums",
-                    datums.len() * 2,
-                    datums.len()
-                ));
-            }
-            for (index, datum) in datums.iter().enumerate() {
-                let packed = ((integer_code(format, *datum) & 0x0FFF) as u16) << 4;
-                let bytes = if big {
-                    packed.to_be_bytes()
-                } else {
-                    packed.to_le_bytes()
-                };
-                out[index * 2..index * 2 + 2].copy_from_slice(&bytes);
-            }
-        }
-        SampleFormat::Bits16 => {
-            if out.len() < datums.len() * 2 {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} sixteen-bit datums",
-                    datums.len() * 2,
-                    datums.len()
-                ));
-            }
-            for (index, datum) in datums.iter().enumerate() {
-                let packed = integer_code(format, *datum) as u16;
-                let bytes = if big {
-                    packed.to_be_bytes()
-                } else {
-                    packed.to_le_bytes()
-                };
-                out[index * 2..index * 2 + 2].copy_from_slice(&bytes);
-            }
-        }
-        SampleFormat::Float16 => {
-            if out.len() < datums.len() * 2 {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} half-float datums",
-                    datums.len() * 2,
-                    datums.len()
-                ));
-            }
-            for (index, datum) in datums.iter().enumerate() {
-                let packed = f32_to_half_bits(float_value(*datum) as f32);
-                let bytes = if big {
-                    packed.to_be_bytes()
-                } else {
-                    packed.to_le_bytes()
-                };
-                out[index * 2..index * 2 + 2].copy_from_slice(&bytes);
+                dst.copy_from_slice(&bytes);
             }
         }
         SampleFormat::Float32 => {
-            if out.len() < datums.len() * 4 {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} single-float datums",
-                    datums.len() * 4,
-                    datums.len()
-                ));
-            }
-            for (index, datum) in datums.iter().enumerate() {
-                let packed = (float_value(*datum) as f32).to_bits();
-                let bytes = if big {
-                    packed.to_be_bytes()
-                } else {
-                    packed.to_le_bytes()
-                };
-                out[index * 4..index * 4 + 4].copy_from_slice(&bytes);
+            for (index, &datum) in datums.iter().enumerate() {
+                endianness.put_word(row, index * 4, (float_value(datum) as f32).to_bits());
             }
         }
         SampleFormat::Float64 => {
-            if out.len() < datums.len() * 8 {
-                return Err(format!(
-                    "DPX scanline needs {} bytes for {} double-float datums",
-                    datums.len() * 8,
-                    datums.len()
-                ));
-            }
-            for (index, datum) in datums.iter().enumerate() {
-                let packed = float_value(*datum).to_bits();
-                let bytes = if big {
-                    packed.to_be_bytes()
+            for (dst, &datum) in row.chunks_exact_mut(8).zip(datums) {
+                let value = float_value(datum);
+                let bytes = if endianness.big_endian() {
+                    value.to_be_bytes()
                 } else {
-                    packed.to_le_bytes()
+                    value.to_le_bytes()
                 };
-                out[index * 8..index * 8 + 8].copy_from_slice(&bytes);
+                dst.copy_from_slice(&bytes);
             }
         }
     }
     Ok(())
+}
+
+impl DpxHeader {
+    fn uses_extension(&self) -> bool {
+        self.version == DpxVersion::V2 && self.hdr.needs_extension(self.format)
+    }
+
+    pub fn layout(&self) -> HeaderLayout {
+        if self.uses_extension() && self.hdr.extended.is_none() {
+            return HeaderLayout {
+                length: HDR_HEADER_SIZE,
+                data_offset: HDR_HEADER_SIZE,
+            };
+        }
+        header_layout(self.version, self.hdr.extended.is_some())
+    }
+
+    /// ST 268-2 section 8.4 specifies packing 2 for right-justified
+    /// 10/12-bit codes. Mapping 1 puts the first datum at the high end.
+    fn packing(&self) -> u16 {
+        if self.uses_extension()
+            && matches!(self.format, SampleFormat::Bits10 | SampleFormat::Bits12)
+        {
+            PACKING_METHOD_B
+        } else {
+            self.format.packing()
+        }
+    }
+
+    pub fn pack_scanline(&self, datums: &[Datum], out: &mut [u8]) -> Result<(), String> {
+        if !self.uses_extension() {
+            return pack_scanline(self.format, self.endianness, self.descriptor, datums, out);
+        }
+        // Assemble the row in mapping direction 1, then serialize each U32
+        // independently, including the last word with unused zero bits.
+        let size = row_bytes(datums.len(), self.format, self.packing());
+        let row = out.get_mut(..size).ok_or("truncated DPX row buffer")?;
+        pack_scanline(self.format, Endianness::Big, Descriptor::Rgb, datums, row)?;
+        if self.format == SampleFormat::Bits1 {
+            for byte in row.iter_mut() {
+                *byte = byte.reverse_bits();
+            }
+        }
+        if self.endianness == Endianness::Little {
+            for word in row.chunks_exact_mut(4) {
+                word.reverse();
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Write the DPX header of an image into `header`.
@@ -992,8 +945,17 @@ pub fn write_header(
     image: &DpxHeader,
     raster_bytes: usize,
 ) -> Result<(), String> {
-    let extended = image.hdr.extended.is_some() && image.version == DpxVersion::V2;
-    let layout = header_layout(image.version, extended);
+    let extension = image.uses_extension();
+    if image.version == DpxVersion::V1
+        && (image.format == SampleFormat::Float16
+            || image.hdr.transfer.code() >= 14
+            || image.hdr.colorimetric.code() >= 14)
+    {
+        return Err(
+            "DPX V1.0 cannot carry this sample or colour format, choose the v2 version".into(),
+        );
+    }
+    let layout = image.layout();
     if header.len() != layout.length {
         return Err(format!(
             "DPX header needs {} bytes for the {} header, got {}",
@@ -1005,12 +967,7 @@ pub fn write_header(
     header.fill(0);
     let big = image.endianness.big_endian();
     let put_u32 = |header: &mut [u8], offset: usize, value: u32| {
-        let bytes = if big {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        };
-        header[offset..offset + 4].copy_from_slice(&bytes);
+        image.endianness.put_word(header, offset, value)
     };
     let put_u16 = |header: &mut [u8], offset: usize, value: u16| {
         let bytes = if big {
@@ -1020,25 +977,46 @@ pub fn write_header(
         };
         header[offset..offset + 2].copy_from_slice(&bytes);
     };
-    let total_size = u32::try_from(layout.length + raster_bytes).unwrap_or(u32::MAX);
+    let total_size = layout
+        .length
+        .checked_add(raster_bytes)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("DPX file size overflows")?;
 
     // File Information Header (bytes 0..767).
     header[0..4].copy_from_slice(if big { b"SDPX" } else { b"XPDS" });
     put_u32(header, OFFSET_DATA, layout.data_offset as u32);
-    header[OFFSET_VERSION..OFFSET_VERSION + 8].copy_from_slice(image.version.header_version());
+    header[OFFSET_VERSION..OFFSET_VERSION + 8].copy_from_slice(if extension {
+        HDR_VERSION
+    } else {
+        image.version.header_version()
+    });
     put_u32(header, OFFSET_FILE_SIZE, total_size);
     put_u32(header, OFFSET_DITTO, 1);
     put_u32(header, OFFSET_GENERIC_LENGTH, GENERIC_HEADER_SIZE as u32);
-    put_u32(header, OFFSET_INDUSTRY_LENGTH, 0);
     put_u32(
         header,
-        OFFSET_USER_DEFINED_LENGTH,
-        if extended {
-            USER_DEFINED_HEADER_SIZE as u32
+        OFFSET_INDUSTRY_LENGTH,
+        if extension {
+            INDUSTRY_HEADER_SIZE as u32
         } else {
             0
         },
     );
+    put_u32(header, OFFSET_USER_DEFINED_LENGTH, 0);
+    if extension {
+        header[GENERIC_HEADER_SIZE..HDR_HEADER_SIZE].fill(0xff);
+        header[OFFSET_MAPPING] = 1;
+        put_u32(
+            header,
+            OFFSET_METADATA,
+            if image.hdr.extended.is_some() {
+                HDR_HEADER_SIZE as u32
+            } else {
+                u32::MAX
+            },
+        );
+    }
     put_u32(header, OFFSET_ENCRYPTION, ENCRYPTION_NONE);
 
     // Image Information Header (bytes 768..1407).
@@ -1060,18 +1038,22 @@ pub fn write_header(
     put_u32(
         header,
         OFFSET_REFERENCE_HIGH_CODE,
-        image.hdr.reference_high_code,
+        if image.format.is_float() && image.hdr.reference_high_code == 65_535 {
+            reference_high_code(image.format)
+        } else {
+            image.hdr.reference_high_code
+        },
     );
     put_u32(
         header,
         OFFSET_REFERENCE_HIGH_QUANTITY,
         image.hdr.reference_high_quantity.to_bits(),
     );
-    header[OFFSET_DESCRIPTOR] = image.descriptor.code();
+    header[OFFSET_DESCRIPTOR] = image.descriptor.wire_code(extension);
     header[OFFSET_TRANSFER] = image.hdr.transfer.code();
     header[OFFSET_COLORIMETRIC] = image.hdr.colorimetric.code();
-    header[OFFSET_BIT_SIZE] = image.format.bit_size();
-    put_u16(header, OFFSET_PACKING, image.format.packing());
+    header[OFFSET_BIT_SIZE] = image.format.depth_code();
+    put_u16(header, OFFSET_PACKING, image.packing());
     put_u16(header, OFFSET_ENCODING, 0);
     put_u32(header, OFFSET_ELEMENT_DATA, layout.data_offset as u32);
     put_u32(header, OFFSET_EOL_PADDING, 0);
@@ -1083,154 +1065,51 @@ pub fn write_header(
     put_u32(header, OFFSET_PIXEL_ASPECT_X, 1);
     put_u32(header, OFFSET_PIXEL_ASPECT_Y, 1);
 
-    if let Some(extended) = &image.hdr.extended {
-        if image.version == DpxVersion::V2 {
-            write_hdr_block(&mut header[GENERIC_HEADER_SIZE..], extended, image, big);
+    if extension {
+        if let Some(extended) = &image.hdr.extended {
+            metadata::write(&mut header[HDR_HEADER_SIZE..], extended, image.endianness)?;
         }
     }
     Ok(())
 }
 
-/// Write the extended HDR block into the user-defined header.
-fn write_hdr_block(block: &mut [u8], extended: &HdrExtended, image: &DpxHeader, big: bool) {
-    block.fill(0);
-    block[0..4].copy_from_slice(HDR_BLOCK_MAGIC);
-    block[4] = HDR_BLOCK_VERSION;
-    block[5] = 0x01;
-    let put_f32 = |block: &mut [u8], offset: usize, value: f32| {
-        let bytes = if big {
-            value.to_bits().to_be_bytes()
-        } else {
-            value.to_bits().to_le_bytes()
-        };
-        block[offset..offset + 4].copy_from_slice(&bytes);
-    };
-    let put_u16 = |block: &mut [u8], offset: usize, value: u16| {
-        let bytes = if big {
-            value.to_be_bytes()
-        } else {
-            value.to_le_bytes()
-        };
-        block[offset..offset + 2].copy_from_slice(&bytes);
-    };
-    put_f32(block, HDR_MASTERING_RED_X, extended.mastering_primaries[0]);
-    put_f32(block, HDR_MASTERING_RED_Y, extended.mastering_primaries[1]);
-    put_f32(
-        block,
-        HDR_MASTERING_GREEN_X,
-        extended.mastering_primaries[2],
-    );
-    put_f32(
-        block,
-        HDR_MASTERING_GREEN_Y,
-        extended.mastering_primaries[3],
-    );
-    put_f32(block, HDR_MASTERING_BLUE_X, extended.mastering_primaries[4]);
-    put_f32(block, HDR_MASTERING_BLUE_Y, extended.mastering_primaries[5]);
-    put_f32(block, HDR_MASTERING_LUMINANCE, extended.mastering_luminance);
-    put_u16(
-        block,
-        HDR_MAX_CONTENT_LIGHT,
-        extended.max_content_light_level,
-    );
-    put_u16(
-        block,
-        HDR_MAX_FRAME_AVERAGE_LIGHT,
-        extended.max_frame_average_light_level,
-    );
-    let name = image.hdr.transfer.label().as_bytes();
-    block[HDR_TRANSFER_NAME..HDR_TRANSFER_NAME + name.len().min(16)]
-        .copy_from_slice(&name[..name.len().min(16)]);
-    let name = image.hdr.colorimetric.label().as_bytes();
-    block[HDR_COLORIMETRIC_NAME..HDR_COLORIMETRIC_NAME + name.len().min(16)]
-        .copy_from_slice(&name[..name.len().min(16)]);
-}
-
-/// Read the extended HDR block out of the user-defined header.
-fn read_hdr_block(block: &[u8], big: bool) -> Option<HdrExtended> {
-    if block.len() < HDR_BLOCK_LENGTH || &block[0..4] != HDR_BLOCK_MAGIC {
-        return None;
-    }
-    if block[4] != HDR_BLOCK_VERSION {
-        return None;
-    }
-    let get_f32 = |block: &[u8], offset: usize| -> f32 {
-        let bytes = [
-            block[offset],
-            block[offset + 1],
-            block[offset + 2],
-            block[offset + 3],
-        ];
-        let bits = if big {
-            u32::from_be_bytes(bytes)
-        } else {
-            u32::from_le_bytes(bytes)
-        };
-        f32::from_bits(bits)
-    };
-    let get_u16 = |block: &[u8], offset: usize| -> u16 {
-        let bytes = [block[offset], block[offset + 1]];
-        if big {
-            u16::from_be_bytes(bytes)
-        } else {
-            u16::from_le_bytes(bytes)
-        }
-    };
-    Some(HdrExtended {
-        mastering_primaries: [
-            get_f32(block, HDR_MASTERING_RED_X),
-            get_f32(block, HDR_MASTERING_RED_Y),
-            get_f32(block, HDR_MASTERING_GREEN_X),
-            get_f32(block, HDR_MASTERING_GREEN_Y),
-            get_f32(block, HDR_MASTERING_BLUE_X),
-            get_f32(block, HDR_MASTERING_BLUE_Y),
-        ],
-        mastering_luminance: get_f32(block, HDR_MASTERING_LUMINANCE),
-        max_content_light_level: get_u16(block, HDR_MAX_CONTENT_LIGHT),
-        max_frame_average_light_level: get_u16(block, HDR_MAX_FRAME_AVERAGE_LIGHT),
-    })
-}
-
 /// Read the DPX header of a file.
 pub fn read_header(bytes: &[u8]) -> Result<DpxHeader, String> {
+    parse_header(bytes).map(|(header, _)| header)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mapping {
+    Base,
+    Legacy,
+    LowFirst,
+    HighFirst,
+}
+
+struct ImageElement {
+    mapping: Mapping,
+    packing: u16,
+    start: usize,
+    stride: usize,
+    end: usize,
+}
+
+fn parse_header(bytes: &[u8]) -> Result<(DpxHeader, ImageElement), String> {
     if bytes.len() < GENERIC_HEADER_SIZE {
         return Err(format!(
             "truncated DPX header: {} bytes, {GENERIC_HEADER_SIZE} needed",
             bytes.len()
         ));
     }
-    let endianness = match &bytes[0..4] {
+    let endianness = match &bytes[..4] {
         b"SDPX" => Endianness::Big,
         b"XPDS" => Endianness::Little,
-        other => {
-            return Err(format!(
-                "not a DPX file: the magic is {other:?} instead of SDPX or XPDS"
-            ))
-        }
+        _ => return Err("not a DPX file: expected SDPX or XPDS".into()),
     };
-    let big = endianness.big_endian();
-    let r16 = |offset: usize| -> u16 {
-        let raw = [bytes[offset], bytes[offset + 1]];
-        if big {
-            u16::from_be_bytes(raw)
-        } else {
-            u16::from_le_bytes(raw)
-        }
-    };
-    let r32 = |offset: usize| -> u32 {
-        let raw = [
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ];
-        if big {
-            u32::from_be_bytes(raw)
-        } else {
-            u32::from_le_bytes(raw)
-        }
-    };
-    let version = match &bytes[OFFSET_VERSION..OFFSET_VERSION + 8] {
+    let r16 = |offset| endianness.short(bytes, offset);
+    let r32 = |offset| endianness.word(bytes, offset);
+    let revision = &bytes[OFFSET_VERSION..OFFSET_VERSION + 8];
+    let version = match revision {
         [b'V', b'1', ..] => DpxVersion::V1,
         [b'V', b'2', ..] => DpxVersion::V2,
         other => {
@@ -1240,6 +1119,18 @@ pub fn read_header(bytes: &[u8]) -> Result<DpxHeader, String> {
             ))
         }
     };
+    for (offset, expected, name) in [
+        (OFFSET_ORIENTATION, 0, "orientation"),
+        (OFFSET_ELEMENTS, 1, "image element count"),
+        (OFFSET_ENCODING, 0, "encoding"),
+    ] {
+        let value = r16(offset);
+        if value != expected {
+            return Err(format!(
+                "unsupported DPX {name} {value}, expected {expected}"
+            ));
+        }
+    }
     let width = r32(OFFSET_WIDTH);
     let height = r32(OFFSET_HEIGHT);
     if width == 0 || height == 0 {
@@ -1247,287 +1138,258 @@ pub fn read_header(bytes: &[u8]) -> Result<DpxHeader, String> {
             "invalid DPX dimensions {width} x {height}: both must be positive"
         ));
     }
-    let descriptor_code = bytes[OFFSET_DESCRIPTOR];
-    let descriptor = Descriptor::from_code(descriptor_code)
-        .ok_or_else(|| format!("unsupported DPX image descriptor code {descriptor_code}"))?;
+    let extension = revision == HDR_VERSION;
+    let start = match r32(OFFSET_ELEMENT_DATA) {
+        0 | u32::MAX => r32(OFFSET_DATA),
+        value => value,
+    } as usize;
+    let mut extended = None;
+    let mapping = if extension {
+        if r32(OFFSET_GENERIC_LENGTH) != GENERIC_HEADER_SIZE as u32
+            || r32(OFFSET_INDUSTRY_LENGTH) != INDUSTRY_HEADER_SIZE as u32
+            || r32(OFFSET_USER_DEFINED_LENGTH) == u32::MAX
+            || start < HDR_HEADER_SIZE + r32(OFFSET_USER_DEFINED_LENGTH) as usize
+            || bytes.len() < HDR_HEADER_SIZE
+            || start % 4 != 0
+        {
+            return Err("invalid DPX HDR header lengths or data offset".into());
+        }
+        match bytes[OFFSET_MAPPING] {
+            0 => Mapping::LowFirst,
+            1 => Mapping::HighFirst,
+            other => return Err(format!("unsupported DPX datum mapping direction {other}")),
+        }
+    } else if r32(OFFSET_INDUSTRY_LENGTH) == 0
+        && ((r32(OFFSET_ENCRYPTION) == 0 && r32(764) == u32::MAX)
+            || (r32(OFFSET_USER_DEFINED_LENGTH) == 384
+                && bytes.get(1664..1668) == Some(LEGACY_HDR_MAGIC)))
+    {
+        // The earlier writer placed the encryption sentinel at 764 instead
+        // of 660 and used the opposite fill convention and tight halfwords.
+        if r32(OFFSET_USER_DEFINED_LENGTH) == 384 && bytes.get(1664..1668) == Some(LEGACY_HDR_MAGIC)
+        {
+            let block = bytes
+                .get(1664..1736)
+                .ok_or("truncated legacy DPX metadata")?;
+            if block[4] == 1 {
+                let float = |offset| f32::from_bits(endianness.word(block, offset));
+                let data = HdrExtended {
+                    mastering_primaries: std::array::from_fn(|i| float(8 + i * 4)),
+                    mastering_luminance: f64::from(float(32)),
+                    max_content_light_level: endianness.short(block, 36),
+                    max_frame_average_light_level: endianness.short(block, 38),
+                    ..HdrExtended::default()
+                };
+                data.validate()?;
+                extended = Some(data);
+            }
+        }
+        Mapping::Legacy
+    } else {
+        Mapping::Base
+    };
+    if start < GENERIC_HEADER_SIZE {
+        return Err(format!("invalid DPX pixel data offset {start}"));
+    }
+    let code = bytes[OFFSET_DESCRIPTOR];
+    let descriptor = Descriptor::from_code(if extension && (56..=58).contains(&code) {
+        code - 6
+    } else {
+        code
+    })
+    .ok_or_else(|| format!("unsupported DPX image descriptor code {code}"))?;
     let bit_size = bytes[OFFSET_BIT_SIZE];
     let packing = r16(OFFSET_PACKING);
     let data_sign = r32(OFFSET_DATA_SIGN);
     let format = SampleFormat::from_image_element(bit_size, packing, data_sign).ok_or_else(|| {
-        format!(
-            "unsupported DPX sample layout: bit size {bit_size}, packing {packing}, data sign {data_sign}"
-        )
+        format!("unsupported DPX sample layout: bit size {bit_size}, packing {packing}, data sign {data_sign}")
     })?;
-    let transfer = Transfer::from_code(bytes[OFFSET_TRANSFER]).unwrap_or(Transfer::Bt709);
-    let colorimetric =
-        Colorimetric::from_code(bytes[OFFSET_COLORIMETRIC]).unwrap_or(Colorimetric::Bt709);
-    let mut hdr = HdrMetadata {
+    if bit_size == 253 && !extension {
+        return Err("DPX binary16 requires V2.0HDR".into());
+    }
+    let eol = match r32(OFFSET_EOL_PADDING) {
+        u32::MAX => 0,
+        value => value as usize,
+    };
+    if extension && eol % 4 != 0 {
+        return Err("invalid DPX HDR end-of-line padding".into());
+    }
+    let count = width as usize * descriptor.channels();
+    let line = if mapping == Mapping::Legacy
+        && (matches!(format, SampleFormat::Bits16 | SampleFormat::Float16)
+            || (format == SampleFormat::Bits12 && packing != 0))
+    {
+        count * 2
+    } else {
+        row_bytes(count, format, packing)
+    };
+    let stride = line.checked_add(eol).ok_or("DPX row size overflows")?;
+    let end = stride
+        .checked_mul(height as usize)
+        .and_then(|n| start.checked_add(n))
+        .ok_or("DPX dimensions overflow")?;
+    if extension && r32(OFFSET_METADATA) != u32::MAX {
+        extended = metadata::read(bytes, r32(OFFSET_METADATA) as usize, start..end, endianness)?;
+    }
+    let transfer = match (mapping, bytes[OFFSET_TRANSFER]) {
+        (Mapping::Legacy, 16) => Transfer::St2084,
+        (Mapping::Legacy, 18) => Transfer::Bt2100,
+        (_, code) => Transfer::from_code(code).unwrap_or(Transfer::Bt709),
+    };
+    let colorimetric = match (mapping, bytes[OFFSET_COLORIMETRIC]) {
+        (Mapping::Legacy, 9) => Colorimetric::Bt2020,
+        (_, code) => Colorimetric::from_code(code).unwrap_or(Colorimetric::Bt709),
+    };
+    let hdr = HdrMetadata {
         transfer,
         colorimetric,
         reference_low_code: r32(OFFSET_REFERENCE_LOW_CODE),
         reference_low_quantity: f32::from_bits(r32(OFFSET_REFERENCE_LOW_QUANTITY)),
         reference_high_code: r32(OFFSET_REFERENCE_HIGH_CODE),
         reference_high_quantity: f32::from_bits(r32(OFFSET_REFERENCE_HIGH_QUANTITY)),
-        extended: None,
+        extended,
     };
-    let user_defined_length = r32(OFFSET_USER_DEFINED_LENGTH) as usize;
-    if version == DpxVersion::V2 && user_defined_length >= HDR_BLOCK_LENGTH {
-        let start = GENERIC_HEADER_SIZE;
-        let end = start
-            .checked_add(user_defined_length)
-            .ok_or("the DPX user-defined header length overflows")?;
-        if end <= bytes.len() {
-            if let Some(extended) = read_hdr_block(&bytes[start..end], big) {
-                hdr.extended = Some(extended);
-            }
-        }
-    }
-    Ok(DpxHeader {
-        version,
-        endianness,
-        width,
-        height,
-        descriptor,
-        format,
-        hdr,
-    })
+    Ok((
+        DpxHeader {
+            version,
+            endianness,
+            width,
+            height,
+            descriptor,
+            format,
+            hdr,
+        },
+        ImageElement {
+            start,
+            end,
+            stride,
+            mapping,
+            packing,
+        },
+    ))
 }
 
-/// Read a DPX file into its header and raster.
-pub fn read(bytes: &[u8]) -> Result<DpxImage, String> {
-    let header = read_header(bytes)?;
-    let big = header.endianness.big_endian();
-    let r32 = |offset: usize| -> u32 {
-        let raw = [
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ];
-        if big {
-            u32::from_be_bytes(raw)
-        } else {
-            u32::from_le_bytes(raw)
-        }
-    };
-    let data_offset = r32(OFFSET_DATA) as usize;
-    let element_offset = r32(OFFSET_ELEMENT_DATA) as usize;
-    let start = if element_offset != 0 && element_offset != 0xFFFF_FFFF {
-        element_offset
+/// Extract a packed datum, including a possible split across two U32 words.
+/// The bit cursor restarts on every line. Base packed 10/12-bit data begins
+/// in the low bits of the first word (268M Annex C).
+fn packed(line: &[u8], endian: Endianness, index: usize, depth: usize, high_first: bool) -> u32 {
+    let bit = index * depth;
+    let offset = bit / 32 * 4;
+    let position = bit % 32;
+    let a = u64::from(endian.word(line, offset));
+    let b = if position + depth > 32 {
+        u64::from(endian.word(line, offset + 4))
     } else {
-        data_offset
+        0
     };
-    if start < GENERIC_HEADER_SIZE {
-        return Err(format!(
-            "invalid DPX pixel data offset {start}: it points inside the generic header"
-        ));
-    }
-    if start >= bytes.len() {
-        return Err(format!(
-            "truncated DPX file: the pixel data starts at {start} but the file holds {} bytes",
-            bytes.len()
-        ));
-    }
-    let eol_padding = match r32(OFFSET_EOL_PADDING) {
-        0xFFFF_FFFF => 0usize,
-        value => value as usize,
+    let value = if high_first {
+        ((a << 32) | b) >> (64 - position - depth)
+    } else {
+        (a | (b << 32)) >> position
     };
-    let line_bytes = scanline_bytes(header.width, header.descriptor, header.format);
-    let stride = line_bytes
-        .checked_add(eol_padding)
-        .ok_or("the DPX dimensions overflow")?;
-    let total = (header.height as usize)
-        .checked_mul(stride)
-        .ok_or("the DPX dimensions overflow")?;
-    let payload = &bytes[start..];
-    if payload.len() < total {
-        return Err(format!(
-            "truncated DPX raster: {} bytes available, {total} needed",
-            payload.len()
-        ));
-    }
-    let raster = read_raster(
-        payload,
-        header.width,
-        header.height,
-        header.descriptor,
-        header.format,
-        header.endianness,
-        eol_padding,
-    )?;
+    value as u32 & ((1 << depth) - 1)
+}
+
+pub fn read(bytes: &[u8]) -> Result<DpxImage, String> {
+    let (header, element) = parse_header(bytes)?;
+    let payload = bytes.get(element.start..element.end).ok_or_else(|| {
+        format!(
+            "truncated DPX raster: {} bytes available, {} needed",
+            bytes.len().saturating_sub(element.start),
+            element.end - element.start
+        )
+    })?;
+    let raster = read_raster(payload, &header, element)?;
     Ok(DpxImage { header, raster })
 }
 
-/// Read the raster of a DPX file.
-#[allow(clippy::too_many_arguments)]
 fn read_raster(
     payload: &[u8],
-    width: u32,
-    height: u32,
-    descriptor: Descriptor,
-    format: SampleFormat,
-    endianness: Endianness,
-    eol_padding: usize,
+    header: &DpxHeader,
+    element: ImageElement,
 ) -> Result<Raster, String> {
-    let big = endianness.big_endian();
-    let channels = descriptor.channels();
-    let datums_per_line = (width as usize)
-        .checked_mul(channels)
-        .ok_or("the DPX dimensions overflow")?;
-    let line_bytes = scanline_bytes(width, descriptor, format);
-    let stride = line_bytes
-        .checked_add(eol_padding)
-        .ok_or("the DPX dimensions overflow")?;
-    let mut values: Vec<f64> = Vec::with_capacity(
-        (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|pixels| pixels.checked_mul(channels))
-            .ok_or("the DPX dimensions overflow")?,
-    );
-    for row in 0..height as usize {
-        let line = &payload[row * stride..row * stride + line_bytes];
-        match format {
-            SampleFormat::Bits1 => {
-                for index in 0..datums_per_line {
-                    let byte = line[index / 8];
-                    let bit = (byte >> (7 - (index % 8))) & 1;
-                    values.push(f64::from(bit));
+    let endian = header.endianness;
+    let format = header.format;
+    let ImageElement {
+        stride,
+        mapping,
+        packing,
+        ..
+    } = element;
+    let per_line = header.width as usize * header.descriptor.channels();
+    let count = per_line
+        .checked_mul(header.height as usize)
+        .ok_or("DPX raster size overflows")?;
+    let hdr = matches!(mapping, Mapping::LowFirst | Mapping::HighFirst);
+    let high = mapping == Mapping::HighFirst;
+    let legacy = mapping == Mapping::Legacy;
+    let mut raster = match format {
+        SampleFormat::Float16 => Raster::Halves(reserved(count)?),
+        SampleFormat::Float32 => Raster::Singles(reserved(count)?),
+        SampleFormat::Float64 => Raster::Doubles(reserved(count)?),
+        _ => Raster::Codes(reserved(count)?),
+    };
+    for line in payload.chunks_exact(stride) {
+        for i in 0..per_line {
+            let halfword = || {
+                if hdr {
+                    packed(line, endian, i, 16, high) as u16
+                } else {
+                    endian.short(line, i * 2)
                 }
-            }
-            SampleFormat::Bits8 => {
-                for index in 0..datums_per_line {
-                    values.push(f64::from(line[index]));
-                }
-            }
-            SampleFormat::Bits10 => {
-                let words = datums_per_line.div_ceil(3);
-                for word_index in 0..words {
-                    let offset = word_index * 4;
-                    let raw = [
-                        line[offset],
-                        line[offset + 1],
-                        line[offset + 2],
-                        line[offset + 3],
-                    ];
-                    let word = if big {
-                        u32::from_be_bytes(raw)
-                    } else {
-                        u32::from_le_bytes(raw)
-                    };
-                    for slot in 0..3 {
-                        let index = word_index * 3 + slot;
-                        if index >= datums_per_line {
-                            break;
+            };
+            match &mut raster {
+                Raster::Codes(codes) => {
+                    let code = match format {
+                        SampleFormat::Bits1 if !hdr => {
+                            let shift = if legacy { 7 - i % 8 } else { i % 8 };
+                            u32::from(line[i / 8] >> shift & 1)
                         }
-                        let shift = if descriptor == Descriptor::Luma {
-                            2 + slot * 10
-                        } else {
-                            22 - slot * 10
-                        };
-                        let code = (word >> shift) & 0x3FF;
-                        values.push(f64::from(code) / 1_023.0);
-                    }
-                }
-            }
-            SampleFormat::Bits12 => {
-                for index in 0..datums_per_line {
-                    let offset = index * 2;
-                    let raw = [line[offset], line[offset + 1]];
-                    let container = if big {
-                        u16::from_be_bytes(raw)
-                    } else {
-                        u16::from_le_bytes(raw)
+                        SampleFormat::Bits8 if !hdr => u32::from(line[i]),
+                        SampleFormat::Bits16 => u32::from(halfword()),
+                        _ if packing == PACKING_PACKED => {
+                            packed(line, endian, i, usize::from(format.bit_size()), high)
+                        }
+                        SampleFormat::Bits10 => {
+                            let low_first = mapping == Mapping::LowFirst
+                                || (!hdr && header.descriptor == Descriptor::Luma);
+                            let slot = if low_first { i % 3 } else { 2 - i % 3 };
+                            let trailing = (hdr || legacy) == (packing == PACKING_METHOD_A);
+                            let shift = slot * 10 + usize::from(trailing) * 2;
+                            (endian.word(line, i / 3 * 4) >> shift) & 1023
+                        }
+                        SampleFormat::Bits12 => {
+                            let trailing = (hdr || legacy) == (packing == PACKING_METHOD_A);
+                            u32::from(halfword() >> (usize::from(trailing) * 4)) & 4095
+                        }
+                        _ => unreachable!("validated DPX packing"),
                     };
-                    values.push(f64::from(container >> 4) / 4_095.0);
+                    codes.push(code);
                 }
-            }
-            SampleFormat::Bits16 => {
-                for index in 0..datums_per_line {
-                    let offset = index * 2;
-                    let raw = [line[offset], line[offset + 1]];
-                    let code = if big {
-                        u16::from_be_bytes(raw)
+                Raster::Halves(values) => values.push(halfword()),
+                Raster::Singles(values) => values.push(f32::from_bits(endian.word(line, i * 4))),
+                Raster::Doubles(values) => {
+                    let first = u64::from(endian.word(line, i * 8));
+                    let second = u64::from(endian.word(line, i * 8 + 4));
+                    let bits = if high || (!hdr && endian.big_endian()) {
+                        (first << 32) | second
                     } else {
-                        u16::from_le_bytes(raw)
-                    };
-                    values.push(f64::from(code) / 65_535.0);
-                }
-            }
-            SampleFormat::Float16 => {
-                for index in 0..datums_per_line {
-                    let offset = index * 2;
-                    let raw = [line[offset], line[offset + 1]];
-                    let bits = if big {
-                        u16::from_be_bytes(raw)
-                    } else {
-                        u16::from_le_bytes(raw)
-                    };
-                    values.push(f64::from(half_bits_to_f32(bits)));
-                }
-            }
-            SampleFormat::Float32 => {
-                for index in 0..datums_per_line {
-                    let offset = index * 4;
-                    let raw = [
-                        line[offset],
-                        line[offset + 1],
-                        line[offset + 2],
-                        line[offset + 3],
-                    ];
-                    let bits = if big {
-                        u32::from_be_bytes(raw)
-                    } else {
-                        u32::from_le_bytes(raw)
-                    };
-                    values.push(f64::from(f32::from_bits(bits)));
-                }
-            }
-            SampleFormat::Float64 => {
-                for index in 0..datums_per_line {
-                    let offset = index * 8;
-                    let mut raw = [0u8; 8];
-                    raw.copy_from_slice(&line[offset..offset + 8]);
-                    let bits = if big {
-                        u64::from_be_bytes(raw)
-                    } else {
-                        u64::from_le_bytes(raw)
+                        (second << 32) | first
                     };
                     values.push(f64::from_bits(bits));
                 }
             }
         }
     }
-    let raster = match format {
-        SampleFormat::Bits1 => {
-            Raster::Codes(values.iter().map(|value| *value as u32).collect::<Vec<_>>())
-        }
-        SampleFormat::Bits8
-        | SampleFormat::Bits10
-        | SampleFormat::Bits12
-        | SampleFormat::Bits16 => {
-            let max = format.max_code();
-            Raster::Codes(
-                values
-                    .iter()
-                    .map(|value| {
-                        let scaled = (value * f64::from(max)).round();
-                        scaled.clamp(0.0, f64::from(max)) as u32
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        }
-        SampleFormat::Float16 => Raster::Halves(
-            values
-                .iter()
-                .map(|value| f32_to_half_bits(*value as f32))
-                .collect::<Vec<_>>(),
-        ),
-        SampleFormat::Float32 => {
-            Raster::Singles(values.iter().map(|value| *value as f32).collect::<Vec<_>>())
-        }
-        SampleFormat::Float64 => Raster::Doubles(values),
-    };
     Ok(raster)
+}
+
+fn reserved<T>(count: usize) -> Result<Vec<T>, String> {
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(count)
+        .map_err(|e| format!("cannot allocate DPX samples: {e}"))?;
+    Ok(samples)
 }
 
 /// Write a DPX image into the bytes of a file.
@@ -1539,13 +1401,11 @@ pub fn write(image: &DpxImage) -> Result<Vec<u8>, String> {
         header.descriptor,
         header.format,
     );
-    let layout = header_layout(header.version, header.hdr.extended.is_some());
+    let layout = header.layout();
     let total = layout
         .length
         .checked_add(raster_len)
         .ok_or("the DPX file size overflows")?;
-    let mut out = vec![0u8; total];
-    write_header(&mut out[..layout.length], header, raster_len)?;
     let channels = header.descriptor.channels();
     let per_line = (header.width as usize) * channels;
     let needed = per_line
@@ -1557,40 +1417,25 @@ pub fn write(image: &DpxImage) -> Result<Vec<u8>, String> {
             image.raster.len()
         ));
     }
-    let mut line = vec![0u8; line_bytes_for(header)];
-    let mut offset = layout.length;
-    let mut index = 0usize;
-    for _ in 0..header.height {
-        let mut datums_line = Vec::with_capacity(per_line);
-        for _ in 0..per_line {
-            let datum = match &image.raster {
-                Raster::Codes(values) => Datum::Code(values.get(index).copied().unwrap_or(0)),
-                Raster::Halves(values) => Datum::Value(
-                    values
-                        .get(index)
-                        .map(|bits| f64::from(half_bits_to_f32(*bits)))
-                        .unwrap_or(0.0),
-                ),
-                Raster::Singles(values) => Datum::Value(
-                    values
-                        .get(index)
-                        .map(|value| f64::from(*value))
-                        .unwrap_or(0.0),
-                ),
-                Raster::Doubles(values) => Datum::Value(values.get(index).copied().unwrap_or(0.0)),
-            };
-            datums_line.push(datum);
-            index += 1;
+    if header.width == 0 || header.height == 0 || total > u32::MAX as usize {
+        return Err("invalid DPX dimensions or file size".into());
+    }
+    let mut out = reserved(total)?;
+    out.resize(total, 0);
+    let (prefix, raster) = out.split_at_mut(layout.length);
+    write_header(prefix, header, raster_len)?;
+    let mut datums = reserved(per_line)?;
+    for (row, line) in raster.chunks_exact_mut(line_bytes_for(header)).enumerate() {
+        datums.clear();
+        for index in row * per_line..(row + 1) * per_line {
+            datums.push(match &image.raster {
+                Raster::Codes(values) => Datum::Code(values[index]),
+                Raster::Halves(values) => Datum::Value(f64::from(half_bits_to_f32(values[index]))),
+                Raster::Singles(values) => Datum::Value(f64::from(values[index])),
+                Raster::Doubles(values) => Datum::Value(values[index]),
+            });
         }
-        pack_scanline(
-            header.format,
-            header.endianness,
-            header.descriptor,
-            &datums_line,
-            &mut line,
-        )?;
-        out[offset..offset + line.len()].copy_from_slice(&line);
-        offset += line.len();
+        header.pack_scanline(&datums, line)?;
     }
     Ok(out)
 }
@@ -1794,9 +1639,204 @@ mod tests {
     }
 
     #[test]
+    fn invalid_mastering_and_overlapping_or_truncated_metadata_are_refused() {
+        let mut image = sample_image(SampleFormat::Bits12);
+        let mut display = HdrExtended::default();
+        display.mastering_primaries[5] = f32::NAN;
+        image.header.hdr.extended = Some(display);
+        assert!(write(&image).is_err());
+        image.header.hdr.extended = Some(HdrExtended::default());
+        let good = write(&image).unwrap();
+        for (field, value) in [(664, 4096u32), (2176, 2000), (2176, u32::MAX)] {
+            let mut bytes = good.clone();
+            bytes[field..field + 4].copy_from_slice(&value.to_be_bytes());
+            assert!(read(&bytes).is_err());
+        }
+        let mut data = good.clone();
+        data[668] = 2;
+        assert!(read_header(&data).unwrap_err().contains("mapping"));
+        let mut after = good[..2048].to_vec();
+        after.extend_from_slice(&good[4096..]);
+        let offset = after.len() as u32;
+        after.extend_from_slice(&good[2048..4096]);
+        for (field, value) in [(4, 2048u32), (808, 2048), (664, offset)] {
+            after[field..field + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        assert_eq!(read(&good).unwrap(), read(&after).unwrap());
+    }
+
+    #[test]
+    fn previous_private_metadata_and_tight_rows_can_be_migrated() {
+        let mut bytes = vec![0u8; 2054];
+        bytes[..4].copy_from_slice(b"SDPX");
+        bytes[8..12].copy_from_slice(b"V2.0");
+        bytes[764..768].fill(0xff);
+        for (field, value) in [(4, 2048u32), (32, 384), (772, 1), (776, 1), (808, 2048)] {
+            bytes[field..field + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes[771] = 1;
+        bytes[800..804].copy_from_slice(&[50, 16, 9, 12]);
+        bytes[805] = 1;
+        bytes[1664..1669].copy_from_slice(b"DHDR\x01");
+        for (i, value) in [0.64f32, 0.33, 0.30, 0.60, 0.15, 0.06, 4000.0]
+            .iter()
+            .enumerate()
+        {
+            bytes[1672 + i * 4..1676 + i * 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes[2048..].copy_from_slice(&[0xff, 0xf0, 0x12, 0x30, 0, 0]);
+        let image = read(&bytes).unwrap();
+        assert_eq!(image.raster, Raster::Codes(vec![4095, 291, 0]));
+        let converted = write(&image).unwrap();
+        assert_eq!(&converted[801..804], &[17, 14, 12]);
+        assert_eq!(converted.len(), 4096 + 8);
+        assert_eq!(&converted[2048..2052], b"XMP\0");
+        assert_eq!(read(&converted).unwrap().raster, image.raster);
+    }
+
+    #[test]
+    fn packed_words_span_boundaries_and_restart_after_row_padding() {
+        for (format, expected, low, high) in [
+            (
+                SampleFormat::Bits10,
+                [837, 291, 597, 938, 15, 1023],
+                &[0xa5548f45u32, 0x0ffc0fea][..],
+                &[0xd1523957u32, 0xaa03fff0][..],
+            ),
+            (
+                SampleFormat::Bits12,
+                [3349, 1165, 2389, 3753, 61, 4093],
+                &[0x5548dd15, 0xd03dea99, 0xff],
+                &[0xd1548d95, 0x5ea903df, 0xfd000000],
+            ),
+        ] {
+            for endian in [Endianness::Big, Endianness::Little] {
+                for mapping in [None, Some(0), Some(1)] {
+                    let mut image = sample_image(format);
+                    image.header.endianness = endian;
+                    if mapping.is_some() {
+                        image.header.hdr.transfer = Transfer::Bt2100;
+                    }
+                    let mut bytes = write(&image).unwrap();
+                    bytes.truncate(image.header.layout().length);
+                    if let Some(direction) = mapping {
+                        bytes[668] = direction;
+                    }
+                    bytes[804..806].fill(0);
+                    endian.put_word(&mut bytes, 776, 2);
+                    endian.put_word(&mut bytes, 812, 4);
+                    let words = if mapping == Some(1) { high } else { low };
+                    for _ in 0..2 {
+                        for word in words.iter().copied().chain([0xdeadbeef]) {
+                            bytes.extend(if endian.big_endian() {
+                                word.to_be_bytes()
+                            } else {
+                                word.to_le_bytes()
+                            });
+                        }
+                    }
+                    let len = bytes.len() as u32;
+                    endian.put_word(&mut bytes, 16, len);
+                    assert_eq!(
+                        read(&bytes).unwrap().raster,
+                        Raster::Codes(expected.repeat(2))
+                    );
+                    assert!(read(&bytes[..bytes.len() - 5]).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extension_word_order_preserves_samples_in_both_byte_orders() {
+        for format in [
+            SampleFormat::Bits1,
+            SampleFormat::Bits8,
+            SampleFormat::Bits10,
+            SampleFormat::Bits12,
+            SampleFormat::Bits16,
+            SampleFormat::Float16,
+            SampleFormat::Float32,
+            SampleFormat::Float64,
+        ] {
+            let mut image = sample_image(format);
+            if let Raster::Codes(codes) = &mut image.raster {
+                for value in codes {
+                    *value &= format.max_code();
+                }
+            }
+            image.header.hdr.transfer = Transfer::Bt2100;
+            let big = write(&image).unwrap();
+            image.header.endianness = Endianness::Little;
+            let little = write(&image).unwrap();
+            assert_eq!(big[801], 19);
+            assert_eq!(big[668], 1);
+            assert_eq!(read(&big).unwrap().raster, image.raster);
+            assert_eq!(read(&little).unwrap().raster, image.raster);
+            for (a, b) in big[2048..]
+                .chunks_exact(4)
+                .zip(little[2048..].chunks_exact(4))
+            {
+                assert!(a.iter().eq(b.iter().rev()), "{format}");
+            }
+        }
+    }
+
+    #[test]
+    fn first_component_and_odd_rows_have_known_wire_bytes() {
+        for (format, expected) in [
+            (SampleFormat::Bits1, &[1, 0, 0, 0][..]),
+            (SampleFormat::Bits10, &[0x3f, 0xf0, 0, 0]),
+            (SampleFormat::Bits12, &[0x0f, 0xff, 0, 0, 0, 0, 0, 0]),
+            (SampleFormat::Bits16, &[0xff, 0xff, 0, 0, 0, 0, 0, 0]),
+            (SampleFormat::Float16, &[0x3c, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let mut line = [0x55; 8];
+            let size = scanline_bytes(1, Descriptor::Rgb, format);
+            assert_eq!(size, expected.len(), "{format}");
+            pack_scanline(
+                format,
+                Endianness::Big,
+                Descriptor::Rgb,
+                &[Datum::Value(1.0), Datum::Value(0.0), Datum::Value(0.0)],
+                &mut line[..size],
+            )
+            .unwrap();
+            assert_eq!(&line[..size], expected, "{format}");
+        }
+    }
+
+    #[test]
+    fn unsupported_layouts_fail_before_returning_a_header_or_raster() {
+        let good = write(&sample_image(SampleFormat::Bits16)).unwrap();
+        for (offset, value, field) in [
+            (769, 1, "orientation"),
+            (771, 0, "element"),
+            (771, 2, "element"),
+            (807, 1, "encoding"),
+            (800, 100, "descriptor"),
+        ] {
+            let mut bytes = good.clone();
+            bytes[offset] = value;
+            assert!(read_header(&bytes).unwrap_err().contains(field));
+            assert!(read(&bytes).unwrap_err().contains(field));
+        }
+    }
+
+    #[test]
+    fn half_float_uses_the_hdr_extension_even_without_static_metadata() {
+        let bytes = write(&sample_image(SampleFormat::Float16)).unwrap();
+        assert_eq!(&bytes[8..16], b"V2.0HDR\0");
+        assert_eq!(header_u32(&bytes, 28), 384);
+        assert_eq!(header_u32(&bytes, 32), 0);
+        assert_eq!(header_u32(&bytes, 664), u32::MAX);
+        assert_eq!(bytes[803], 253);
+        assert_eq!(header_u32(&bytes, 792), 1.0f32.to_bits());
+        assert_eq!(read(&bytes).unwrap().header.format.bit_size(), 16);
+    }
+
+    #[test]
     fn a_ten_bit_file_uses_the_method_a_word_layout() {
-        // Three datums share one 32-bit word: datum 0 in bits 31..22, datum 1
-        // in bits 21..12 and datum 2 in bits 11..2.
         let image = DpxImage {
             header: DpxHeader {
                 width: 1,
@@ -1811,10 +1851,8 @@ mod tests {
         assert_eq!(bytes[803], 10);
         assert_eq!(u16::from_be_bytes([bytes[804], bytes[805]]), 1);
         let word = header_u32(&bytes, 1664);
-        assert_eq!((word >> 22) & 0x3FF, 1_023);
-        assert_eq!((word >> 12) & 0x3FF, 0);
-        assert_eq!((word >> 2) & 0x3FF, 512);
-        assert_eq!(word & 0x3, 0, "the two trailing padding bits are zero");
+        assert_eq!(word, 0x3ff0_0200);
+        assert_eq!(read(&bytes).unwrap().raster, image.raster);
     }
 
     #[test]
@@ -1832,20 +1870,20 @@ mod tests {
         let bytes = write(&image).expect("the file encodes");
         assert_eq!(bytes[803], 1);
         assert_eq!(
-            bytes[1664], 0b1010_0000,
+            bytes[1664], 0b0000_0101,
             "the first byte carries eight datums"
         );
         assert_eq!(
-            bytes[1665], 0b1000_0000,
+            bytes[1665], 0b0000_0001,
             "the ninth datum opens the second byte"
         );
     }
 
     #[test]
-    fn a_float_thirty_two_bit_file_declares_the_floating_point_data_sign() {
+    fn a_float_thirty_two_bit_file_uses_the_ieee_depth_code() {
         let image = sample_image(SampleFormat::Float32);
         let bytes = write(&image).expect("the file encodes");
-        assert_eq!(header_u32(&bytes, 780), 2, "the data sign declares floats");
+        assert_eq!(header_u32(&bytes, 780), 0, "the depth identifies floats");
         assert_eq!(bytes[803], 32);
         assert_eq!(bytes.len(), 1664 + 24);
         let first = f32::from_bits(header_u32(&bytes, 1664));
@@ -1943,7 +1981,7 @@ mod tests {
     }
 
     #[test]
-    fn the_extended_hdr_block_grows_a_v2_file_to_the_user_defined_header() {
+    fn hdr_static_values_are_in_the_standards_based_metadata_section() {
         let mut image = sample_image(SampleFormat::Bits16);
         image.header.hdr.transfer = Transfer::St2084;
         image.header.hdr.colorimetric = Colorimetric::Bt2020;
@@ -1952,13 +1990,25 @@ mod tests {
             mastering_luminance: 4_000.0,
             max_content_light_level: 4_000,
             max_frame_average_light_level: 1_200,
+            mastering_white_point: [0.31, 0.32],
+            mastering_min_luminance: 0.005,
         });
         let bytes = write(&image).expect("the file encodes");
-        assert_eq!(header_u32(&bytes, 4), 2048);
-        assert_eq!(header_u32(&bytes, 32), 384);
-        assert_eq!(header_u32(&bytes, 808), 2048);
-        assert_eq!(&bytes[1664..1668], HDR_BLOCK_MAGIC);
-        assert_eq!(bytes[1668], HDR_BLOCK_VERSION);
+        assert_eq!(&bytes[8..16], b"V2.0HDR\0");
+        assert_eq!(&bytes[800..804], &[56, 17, 14, 16]);
+        assert_eq!(header_u32(&bytes, 4), 4096);
+        assert_eq!(header_u32(&bytes, 28), 384);
+        assert_eq!(header_u32(&bytes, 32), 0);
+        assert_eq!(header_u32(&bytes, 808), 4096);
+        assert_eq!(header_u32(&bytes, 664), 2048);
+        assert_eq!(&bytes[2048..2052], b"XMP\0");
+        let len = header_u32(&bytes, 2176) as usize;
+        let packet = std::str::from_utf8(&bytes[2180..2180 + len]).unwrap();
+        assert!(packet.contains("MasteringDisplayMinimumLuminance>50<"));
+        assert!(packet.contains("MasteringDisplayMaximumLuminance>40000000<"));
+        assert!(packet.contains("<r2:X>15500</r2:X><r2:Y>16000</r2:Y>"));
+        assert!(packet.contains("<r2:X>35400</r2:X><r2:Y>14600</r2:Y>"));
+        assert!(!bytes.windows(4).any(|v| v == b"DHDR"));
 
         let decoded = read(&bytes).expect("the file decodes");
         assert_eq!(decoded.header.hdr.transfer, Transfer::St2084);
@@ -1969,6 +2019,8 @@ mod tests {
             .extended
             .expect("the extended block survives");
         assert_eq!(extended.mastering_luminance, 4_000.0);
+        assert_eq!(extended.mastering_white_point, [0.31, 0.32]);
+        assert_eq!(extended.mastering_min_luminance, 0.005);
         assert_eq!(extended.max_content_light_level, 4_000);
         assert_eq!(extended.max_frame_average_light_level, 1_200);
         assert_eq!(extended.mastering_primaries[0], 0.708);
@@ -2019,6 +2071,6 @@ mod tests {
         assert_eq!(reference_high_code(SampleFormat::Bits10), 1_023);
         assert_eq!(reference_high_code(SampleFormat::Bits12), 4_095);
         assert_eq!(reference_high_code(SampleFormat::Bits16), 65_535);
-        assert_eq!(reference_high_code(SampleFormat::Float32), 65_535);
+        assert_eq!(reference_high_code(SampleFormat::Float32), 1.0f32.to_bits());
     }
 }

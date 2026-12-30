@@ -122,7 +122,7 @@ fn write_png_still(path: &Path) {
         fixture_rgba(0),
         16,
         true,
-        ColorMetadata::default(),
+        ColorMetadata { target_transfer: "bt709".into(), ..ColorMetadata::default() },
         MediaMetadata {
             container: "png".into(),
             bit_depth: 16,
@@ -211,7 +211,7 @@ fn raster_bytes(width: u32, height: u32, depth: u8, descriptor_code: u8) -> usiz
     let line_bytes = match depth {
         8 => datums_per_line.div_ceil(4) * 4,
         10 => datums_per_line.div_ceil(3) * 4,
-        12 | 16 => datums_per_line * 2,
+        12 | 16 => datums_per_line.div_ceil(2) * 4,
         other => panic!("the bit depth {other} is not published"),
     };
     (height as usize) * line_bytes
@@ -263,7 +263,7 @@ fn assert_smpte_header(
     assert_eq!(&bytes[8..16], b"V2.0\0\0\0\0", "offset 8 must hold the 8-byte ASCII V2.0 version");
     assert_eq!(r32(16) as usize, bytes.len(), "offset 16 must equal total file size");
     assert_eq!(r32(24) as usize, DPX_HEADER_SIZE, "offset 24 must report 1664-byte generic header");
-    assert_eq!(r32(764), 0xFFFF_FFFF, "offset 764 must declare unencrypted (0xFFFFFFFF)");
+    assert_eq!(r32(660), 0xFFFF_FFFF, "offset 660 must declare unencrypted (0xFFFFFFFF)");
     assert_eq!(r16(768), 0, "offset 768 orientation must be left-to-right, top-to-bottom (0)");
     assert_eq!(r16(770), 1, "offset 770 image-element count must be 1");
     assert_eq!(r32(772), width, "offset 772 must hold width");
@@ -350,7 +350,7 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
             }
             16 => {
                 assert_eq!(packing, 0, "16-bit must declare packing 0");
-                let stride = width * channels * 2;
+                let stride = (width * channels).div_ceil(2) * 4;
                 let line = &raster[row * stride..(row + 1) * stride];
                 for col in 0..width {
                     let mut d = [0u16; 4];
@@ -367,7 +367,7 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
             }
             12 => {
                 assert_eq!(packing, 1, "12-bit must declare packing 1 (Method A)");
-                let stride = width * channels * 2;
+                let stride = (width * channels).div_ceil(2) * 4;
                 let line = &raster[row * stride..(row + 1) * stride];
                 for col in 0..width {
                     let mut d = [0u16; 4];
@@ -378,12 +378,8 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
                         } else {
                             u16::from_le_bytes([line[o], line[o + 1]])
                         };
-                        assert_eq!(
-                            container & 0x000F,
-                            0,
-                            "12-bit Method A must place 4 trailing zero padding bits in bits 3..0"
-                        );
-                        d[c] = decode_sample(u32::from(container >> 4), 12);
+                        assert_eq!(container & 0xf000, 0, "12-bit Method A has four leading zeros");
+                        d[c] = decode_sample(u32::from(container), 12);
                     }
                     push_pixel(&mut out, &d);
                 }
@@ -402,19 +398,10 @@ fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
                     } else {
                         u32::from_le_bytes([line[o], line[o + 1], line[o + 2], line[o + 3]])
                     };
-                    assert_eq!(
-                        w & 0x3,
-                        0,
-                        "10-bit Method A must place 2 trailing zero padding bits in bits 1..0"
-                    );
-                    if descriptor == 6 {
-                        datums.push(decode_sample((w >> 2) & 0x3FF, 10));
-                        datums.push(decode_sample((w >> 12) & 0x3FF, 10));
-                        datums.push(decode_sample((w >> 22) & 0x3FF, 10));
-                    } else {
-                        datums.push(decode_sample((w >> 22) & 0x3FF, 10));
-                        datums.push(decode_sample((w >> 12) & 0x3FF, 10));
-                        datums.push(decode_sample((w >> 2) & 0x3FF, 10));
+                    assert_eq!(w >> 30, 0, "10-bit Method A has two leading zeros");
+                    let shifts = if descriptor == 6 { [0, 10, 20] } else { [20, 10, 0] };
+                    for shift in shifts {
+                        datums.push(decode_sample((w >> shift) & 0x3ff, 10));
                     }
                 }
                 for col in 0..width {
@@ -491,6 +478,7 @@ fn expected_samples(source: &FrameData, depth: u8, descriptor_code: u8) -> Vec<u
 
 fn command(data: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.current_dir(data);
     command.args(args).env("DISC_LIBRARY_DATA", data);
     command.env("XDG_DATA_HOME", data.join("xdg-data"));
     command.env("XDG_CONFIG_HOME", data.join("xdg-config"));
@@ -962,6 +950,22 @@ fn settings_drive_the_export() {
     let decoded = decode_dpx(&file);
     let expected = expected_samples(&source, 12, 52);
     assert_round_trip(&decoded, &expected, tolerance(12), "the settings-driven export");
+
+    for setting in [
+        "dpx_sequence_export.mastering_white_point=0.31,0.32",
+        "dpx_sequence_export.mastering_min_luminance=0.005",
+        "dpx_sequence_export.mastering_luminance=4000",
+    ] {
+        cli_ok(data, &["--settings-set", setting]);
+    }
+    let report = export(data, json!({"source": still, "output": output, "name_start": 6}));
+    assert_eq!(report["header_version"], "V2.0HDR");
+    let bytes = fs::read(root.join("frame_0006.dpx")).unwrap();
+    let volume = dpx_codec::read_header(&bytes).unwrap().hdr.extended.unwrap();
+    assert_eq!(volume.mastering_white_point, [0.31, 0.32]);
+    assert_eq!(volume.mastering_min_luminance, 0.005);
+    assert_eq!(volume.mastering_luminance, 4000.0);
+    assert_round_trip(&decode_dpx_bytes(&bytes, 0).unwrap(), &expected, tolerance(12), "HDR from settings");
 }
 
 #[test]
@@ -1070,6 +1074,7 @@ impl Server {
         seed_settings(data);
         let port = free_port();
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(data)
             .arg("--serve")
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", data)
@@ -1224,6 +1229,8 @@ fn the_served_surface_lists_and_exports_the_operation() {
         "colorimetric",
         "hdr_metadata",
         "mastering_primaries",
+        "mastering_white_point",
+        "mastering_min_luminance",
         "mastering_luminance",
         "max_content_light_level",
         "max_frame_average_light_level",
@@ -1470,7 +1477,7 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
         src_rgba.clone(),
         16,
         true,
-        ColorMetadata::default(),
+        ColorMetadata { target_transfer: "bt709".into(), ..ColorMetadata::default() },
         MediaMetadata {
             container: "png".into(),
             bit_depth: 16,
@@ -1532,8 +1539,7 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
         "descriptor 52 must store A,B,G,R on disk"
     );
 
-    // 3. 10-bit RGB (descriptor 50) -> packing = 1 (Method A), trailing 2 padding bits (bits 1..0 = 0),
-    //    datums in R (31..22), G (21..12), B (11..2).
+    // 10-bit Method A RGB has leading fill followed by R, G, B.
     let rgb10 = root.join("rgb10");
     export(
         &data,
@@ -1548,13 +1554,9 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     let b = fs::read(rgb10.with_file_name("rgb10_0000.dpx")).unwrap();
     assert_smpte_header(&b, true, 2, 1, 50, 6, 10);
     let w0 = u32::from_be_bytes(b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
-    assert_eq!(w0 & 0x3, 0, "10-bit Method A must have 2 trailing zero padding bits");
-    assert_eq!((w0 >> 22) & 0x3FF, scale_sample(65_535, 10), "datum 0 in bits 31..22 is R");
-    assert_eq!((w0 >> 12) & 0x3FF, scale_sample(16_384, 10), "datum 1 in bits 21..12 is G");
-    assert_eq!((w0 >> 2) & 0x3FF, scale_sample(0, 10), "datum 2 in bits 11..2 is B");
+    assert_eq!(w0, 0x3ff4_0000, "two leading zeros, red 1023, green 256, blue 0");
 
-    // 4. 10-bit RGBA (descriptor 51) -> packing = 1 (Method A): 8 datums across 3 32-bit words (12 bytes),
-    //    every 32-bit word carrying 2 trailing zero padding bits in bits 1..0.
+    // 8 datums span three 32-bit words.
     let rgba10 = root.join("rgba10");
     export(
         &data,
@@ -1577,20 +1579,14 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
         .chunks_exact(4)
         .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
         .collect();
-    assert!(words.iter().all(|w| (w & 0x3) == 0), "every 10-bit Method A word has trailing 00");
-    // Word 0 = (R0, G0, B0), Word 1 = (A0, R1, G1), Word 2 = (B1, A1, 0)
-    assert_eq!((words[0] >> 22) & 0x3FF, scale_sample(65_535, 10));
-    assert_eq!((words[0] >> 12) & 0x3FF, scale_sample(16_384, 10));
-    assert_eq!((words[0] >> 2) & 0x3FF, scale_sample(0, 10));
-    assert_eq!((words[1] >> 22) & 0x3FF, scale_sample(32_768, 10));
-    assert_eq!((words[1] >> 12) & 0x3FF, scale_sample(0, 10));
-    assert_eq!((words[1] >> 2) & 0x3FF, scale_sample(65_535, 10));
-    assert_eq!((words[2] >> 22) & 0x3FF, scale_sample(49_152, 10));
-    assert_eq!((words[2] >> 12) & 0x3FF, scale_sample(16_384, 10));
-    assert_eq!((words[2] >> 2) & 0x3FF, 0);
+    // Word 0 = (R0, G0, B0), Word 1 = (A0, R1, G1), Word 2 = (B1, A1, 0).
+    assert_eq!(words, [
+        (1023 << 20) | (256 << 10),
+        (512 << 20) | 1023,
+        (scale_sample(49_152, 10) << 20) | (256 << 10),
+    ]);
 
-    // 5. 12-bit RGB (descriptor 50) -> packing = 1 (Method A): 12-bit value in bits 15..4,
-    //    4 trailing zero padding bits in bits 3..0.
+    // 12-bit Method A has four leading zeros per halfword.
     let rgb12 = root.join("rgb12");
     export(
         &data,
@@ -1607,10 +1603,9 @@ fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
     let s_r = u16::from_be_bytes([b[DPX_HEADER_SIZE], b[DPX_HEADER_SIZE + 1]]);
     let s_g = u16::from_be_bytes([b[DPX_HEADER_SIZE + 2], b[DPX_HEADER_SIZE + 3]]);
     let s_b = u16::from_be_bytes([b[DPX_HEADER_SIZE + 4], b[DPX_HEADER_SIZE + 5]]);
-    assert_eq!(s_r, 0xFFF0, "12-bit Method A max red must be 0xFFF0 (bits 15..4 with 4 trailing pad bits)");
-    assert_eq!(s_g >> 4, scale_sample(16_384, 12) as u16);
-    assert_eq!(s_g & 0x000F, 0, "12-bit Method A trailing 4 padding bits must be zero");
-    assert_eq!(s_b, (scale_sample(0, 12) as u16) << 4);
+    assert_eq!(s_r, 0x0fff);
+    assert_eq!(s_g, scale_sample(16_384, 12) as u16);
+    assert_eq!(s_b, 0);
 
     // 6. 8-bit RGB (descriptor 50) -> packing = 0, R,G,B order, 2x1 line (6 bytes) padded to 8 bytes.
     let rgb8 = root.join("rgb8");
@@ -1677,8 +1672,7 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
     assert_eq!(y_green, 46_871, "pure green BT.709 luma must be round(65535 * 0.7152) = 46871 (not Rec. 601 38469)");
     assert_eq!(y_blue, 4_732, "pure blue BT.709 luma must be round(65535 * 0.0722) = 4732 (not Rec. 601 7470)");
 
-    // Also verify 10-bit Method A luma packs all 3 pixels into a single 32-bit word per Figure 3:
-    // trailing 2 zero padding bits (bits 1..0), datum 0 at bits 11..2, datum 1 at 21..12, datum 2 at 31..22.
+    // Luma starts in the low slot with two leading zero fill bits.
     let out10 = root.join("luma10");
     export(
         &data,
@@ -1694,10 +1688,10 @@ fn luma_samples_match_declared_bt709_colorimetric_specification() {
     assert_smpte_header(&b10, true, 3, 1, 6, 6, 10);
     assert_eq!(b10.len() - DPX_HEADER_SIZE, 4, "3 luma pixels at 10-bit Method A fit in 1 32-bit word");
     let w = u32::from_be_bytes(b10[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
-    assert_eq!(w & 0x3, 0, "10-bit Method A luma must carry 2 trailing zero padding bits");
-    assert_eq!((w >> 2) & 0x3FF, scale_sample(13_933, 10));
-    assert_eq!((w >> 12) & 0x3FF, scale_sample(46_871, 10));
-    assert_eq!((w >> 22) & 0x3FF, scale_sample(4_732, 10));
+    assert_eq!(w >> 30, 0);
+    assert_eq!(w & 0x3FF, scale_sample(13_933, 10));
+    assert_eq!((w >> 10) & 0x3FF, scale_sample(46_871, 10));
+    assert_eq!((w >> 20) & 0x3FF, scale_sample(4_732, 10));
 
     let decoded10 = decode_dpx(&out10.with_file_name("luma10_0000.dpx"));
     assert_eq!(decoded10.rgba16, independent_smpte_read_rgba16(&b10));
@@ -1789,7 +1783,7 @@ fn independent_readers_decode_exported_dpx_without_red_blue_swap() {
         rgba_src,
         16,
         true,
-        ColorMetadata::default(),
+        ColorMetadata { target_transfer: "bt709".into(), ..ColorMetadata::default() },
         MediaMetadata {
             container: "png".into(),
             bit_depth: 16,
@@ -1899,7 +1893,7 @@ fn single_frame_export_parallelizes_across_multicore_cpu_and_matches_single_work
         rgba,
         16,
         true,
-        ColorMetadata::default(),
+        ColorMetadata { target_transfer: "bt709".into(), ..ColorMetadata::default() },
         MediaMetadata {
             container: "png".into(),
             bit_depth: 16,
@@ -2048,7 +2042,7 @@ fn runtime_resource_settings_and_memory_budget_govern_dpx_export() {
         large_rgba,
         16,
         true,
-        ColorMetadata::default(),
+        ColorMetadata { target_transfer: "bt709".into(), ..ColorMetadata::default() },
         MediaMetadata {
             container: "png".into(),
             bit_depth: 16,
@@ -2834,9 +2828,9 @@ fn every_sample_format_family_round_trips_through_the_export() {
     for (layout, bit_size, data_sign) in [
         ("integer", 16u8, 0u32),
         ("bit1", 1, 0),
-        ("float16", 16, 2),
-        ("float32", 32, 2),
-        ("float64", 64, 2),
+        ("float16", 16, 0),
+        ("float32", 32, 0),
+        ("float64", 64, 0),
     ] {
         let out = scratch.data().join(format!("out-{layout}"));
         let report = export(
@@ -2849,6 +2843,7 @@ fn every_sample_format_family_round_trips_through_the_export() {
             }),
         );
         assert_eq!(report["sample_layout"], json!(layout), "{layout}: the layout is reported");
+        assert_eq!(report["sample_bit_depth"], bit_size);
 
         let path = out.with_file_name(format!("out-{layout}_0000.dpx"));
         let bytes = fs::read(&path).expect("the exported file reads");
@@ -2858,7 +2853,7 @@ fn every_sample_format_family_round_trips_through_the_export() {
             "{layout}: the file opens with the DPX magic"
         );
         assert_eq!(
-            bytes[803], bit_size,
+            bytes[803], if layout == "float16" { 253 } else { bit_size },
             "{layout}: the header declares the sample size"
         );
         assert_eq!(
@@ -3201,6 +3196,8 @@ fn the_served_surface_accepts_the_extended_dpx_choices() {
             "max_content_light_level": 4000,
             "max_frame_average_light_level": 800,
             "mastering_luminance": 4000.0,
+            "mastering_white_point": "0.31,0.32",
+            "mastering_min_luminance": 0.005,
         }),
     );
     assert_ne!(res["isError"], json!(true), "{res}");
@@ -3215,7 +3212,16 @@ fn the_served_surface_accepts_the_extended_dpx_choices() {
     assert_eq!(report["max_content_light_level"], json!(4000));
 
     let written = fs::read(out.with_file_name("served_0000.dpx")).expect("the file reads");
+    assert_eq!(report["header_version"], "V2.0HDR");
+    assert_eq!(report["transfer_code"], 17);
+    assert_eq!(report["colorimetric_code"], 14);
+    assert_eq!(&written[8..16], b"V2.0HDR\0");
+    assert_eq!(&written[801..804], &[17,14,32]);
+    assert_eq!(report["descriptor_code"], written[800]);
     let image = dpx_codec::read(&written).expect("the in-house codec reads the file back");
+    let volume = image.header.hdr.extended.as_ref().unwrap();
+    assert_eq!(volume.mastering_white_point, [0.31, 0.32]);
+    assert_eq!(volume.mastering_min_luminance, 0.005);
     assert_eq!(image.header.format, SampleFormat::Float32);
     assert_eq!(image.header.hdr.transfer, Transfer::St2084);
     assert_eq!(image.header.hdr.colorimetric, Colorimetric::Bt2020);
@@ -3228,4 +3234,289 @@ fn the_served_surface_accepts_the_extended_dpx_choices() {
             .max_content_light_level,
         4000
     );
+}
+
+#[test]
+fn odd_rgb_scanlines_have_the_expected_bytes_and_independent_padding() {
+    let scratch = Scratch::new("wire");
+    let source = scratch.path().join("primaries.ppm");
+    fs::write(&source, b"P6\n1 2\n255\n\xff\x00\x00\x00\x00\xff").unwrap();
+    for (family, depth, red, blue) in [
+        ("bit1", "16", &[1, 0, 0, 0][..], &[4, 0, 0, 0][..]),
+        ("integer", "10", &[0x3f, 0xf0, 0, 0], &[0, 0, 3, 0xff]),
+        (
+            "integer",
+            "12",
+            &[0x0f, 0xff, 0, 0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0x0f, 0xff, 0, 0],
+        ),
+        (
+            "integer",
+            "16",
+            &[0xff, 0xff, 0, 0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0xff, 0xff, 0, 0],
+        ),
+        (
+            "float16",
+            "16",
+            &[0x3c, 0, 0, 0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0x3c, 0, 0, 0],
+        ),
+    ] {
+        let output = scratch.path().join(format!("{family}-{depth}"));
+        let report = export(
+            scratch.data(),
+            json!({
+                "source": source, "output": output, "sample_format": family,
+                "descriptor": "rgb", "bit_depth": depth, "workers": 2
+            }),
+        );
+        let bytes = fs::read(report["files"][0].as_str().unwrap()).unwrap();
+        let offset = u32::from_be_bytes(bytes[808..812].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[offset..], [red, blue].concat(), "{family} {depth}");
+        assert_eq!(report["bytes_written"], bytes.len());
+        assert_eq!(
+            decode_dpx_bytes(&bytes, 0).unwrap().rgba16,
+            [65535, 0, 0, 65535, 0, 0, 65535, 65535]
+        );
+    }
+}
+
+#[test]
+fn raw_packed_inputs_keep_cross_word_samples_in_preview_and_export() {
+    let scratch = Scratch::new("packed-input");
+    for (depth, words, codes) in [
+        (
+            10u8,
+            &[0xa5548f45u32, 0x0ffc0fea][..],
+            [837, 291, 597, 938, 15, 1023],
+        ),
+        (
+            12,
+            &[0x5548dd15, 0xd03dea99, 0xff],
+            [3349, 1165, 2389, 3753, 61, 4093],
+        ),
+    ] {
+        let mut file = vec![0u8; 1664];
+        file[0..4].copy_from_slice(b"SDPX");
+        file[4..8].copy_from_slice(&1664u32.to_be_bytes());
+        file[8..12].copy_from_slice(b"V2.0");
+        file[24..28].copy_from_slice(&1664u32.to_be_bytes());
+        file[660..664].fill(0xff);
+        file[771] = 1;
+        file[775] = 2;
+        file[779] = 1;
+        file[800..804].copy_from_slice(&[50, 6, 6, depth]);
+        file[808..812].copy_from_slice(&1664u32.to_be_bytes());
+        for word in words {
+            file.extend(word.to_be_bytes());
+        }
+        let len = file.len() as u32;
+        file[16..20].copy_from_slice(&len.to_be_bytes());
+        let source = scratch.path().join(format!("packed-{depth}.dpx"));
+        fs::write(&source, &file).unwrap();
+        let preview = decode_dpx_bytes(&file, 0).unwrap();
+        let report = export(
+            scratch.data(),
+            json!({
+                "source": source, "output": scratch.path().join(format!("filled-{depth}")),
+                "descriptor": "rgb", "bit_depth": depth.to_string(),
+            }),
+        );
+        let filled = fs::read(report["files"][0].as_str().unwrap()).unwrap();
+        assert_eq!(&filled[804..806], &[0, 1]);
+        assert_eq!(independent_smpte_read_rgba16(&filled), preview.rgba16);
+        for (i, code) in codes.into_iter().enumerate() {
+            assert_eq!(
+                preview.rgba16[i / 3 * 4 + i % 3],
+                decode_sample(code, depth)
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_metadata_and_unsupported_layouts_stay_local_to_the_request() {
+    let scratch = Scratch::new("scoped");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("red.ppm");
+    fs::write(&source, b"P6\n1 1\n255\n\xff\x00\x00").unwrap();
+    let server = Server::start(data);
+    let ordinary = json!({"source": source, "output": root.join("ordinary"), "descriptor": "rgb"});
+    let report = export(data, ordinary.clone());
+    let good = fs::read(report["files"][0].as_str().unwrap()).unwrap();
+    assert_eq!(&good[1664..], &[255, 255, 0, 0, 0, 0, 0, 0]);
+    let served = server.call(
+        "dpx_sequence_export",
+        json!({
+            "source": source, "output": root.join("served"), "descriptor": "rgb",
+        }),
+    );
+    assert_ne!(served["isError"], true, "{served}");
+    assert_eq!(fs::read(root.join("served_0000.dpx")).unwrap(), good);
+
+    let refused = |input: &Path, field: &str, value: Option<&str>| {
+        let mut request = json!({"source": input, "output": root.join("refused")});
+        if let Some(text) = value {
+            request[field] = json!(text);
+        }
+        let error = cli_fails(data, &["--dpx-sequence-export", &request.to_string()]);
+        assert!(error.contains(field), "{error}");
+        assert!(!root.join("refused_0000.dpx").exists());
+        let rpc = server.call("dpx_sequence_export", request);
+        assert_eq!(rpc["isError"], true, "{rpc}");
+        assert!(
+            rpc["content"][0]["text"].as_str().unwrap().contains(field),
+            "{rpc}"
+        );
+        assert!(!root.join("refused_0000.dpx").exists());
+    };
+    for bad in ["NaN", "inf", "-0.001", "1.000001"] {
+        refused(
+            &source,
+            "mastering_primaries",
+            Some(&format!("0.64,0.33,0.30,0.60,0.15,{bad}")),
+        );
+    }
+    refused(&source, "mastering_white_point", Some("0.3127,NaN"));
+    let malformed = root.join("malformed.dpx");
+    for (offset, value, field) in [
+        (769, 1, "orientation"),
+        (771, 2, "element"),
+        (807, 1, "encoding"),
+        (800, 101, "descriptor"),
+    ] {
+        let mut bytes = good.clone();
+        bytes[offset] = value;
+        fs::write(&malformed, &bytes).unwrap();
+        assert!(decode_dpx_bytes(&bytes, 0).unwrap_err().contains(field));
+        refused(&malformed, field, None);
+    }
+    let status = server.call("memory_budget", json!({"action": "status"}));
+    assert_ne!(status["isError"], true, "{status}");
+    let details: Value =
+        serde_json::from_str(status["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(details["mode"].is_string(), "{details}");
+    let again = server.call(
+        "dpx_sequence_export",
+        json!({
+            "source": source, "output": root.join("recovery"), "descriptor": "rgb",
+        }),
+    );
+    assert_ne!(again["isError"], true, "{again}");
+    assert_eq!(fs::read(root.join("recovery_0000.dpx")).unwrap(), good);
+}
+
+#[test]
+fn still_video_and_timeline_preserve_their_own_colour_signalling() {
+    let scratch = Scratch::new("source-colour");
+    let root = scratch.path();
+    let still = root.join("hlg.png");
+    let frame = FrameData::from_rgba16(
+        WIDTH,
+        HEIGHT,
+        fixture_rgba(1),
+        16,
+        true,
+        ColorMetadata {
+            target_transfer: "hlg".into(),
+            target_space: "bt2020".into(),
+            ..ColorMetadata::default()
+        },
+        MediaMetadata::default(),
+    )
+    .unwrap();
+    fs::write(&still, encode_png_rgba(&frame, 16)).unwrap();
+
+    let movie = root.join("tagged.mov");
+    let embedded = root.join("frame-tags.mov");
+    for path in [&movie, &embedded] {
+        let mut writer =
+            Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+        if path == &movie {
+            writer.set_color_info(9, 16, 9, false);
+            let mut volume = Vec::new();
+            for n in [35400u16, 14600, 8500, 39850, 6550, 2300, 15635, 16450] {
+                volume.extend(n.to_be_bytes());
+            }
+            volume.extend(40_000_001u32.to_be_bytes());
+            volume.extend(50u32.to_be_bytes());
+            writer.set_hdr_boxes(vec![
+                (*b"mdcv", volume),
+                (*b"clli", vec![0x0f, 0xa0, 0x03, 0x20]),
+            ]);
+        }
+        for (frame, transfer) in [18, 16].into_iter().enumerate() {
+            let sample = encode_prores_rgba16(
+                &fixture_rgba(frame as u32),
+                WIDTH as usize,
+                HEIGHT as usize,
+                true,
+                ProResProfile::Yuv4444,
+                9,
+                transfer,
+                9,
+            )
+            .unwrap();
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let timeline = root.join("shots.json");
+    fs::write(
+        &timeline,
+        json!({"segments": [
+            {"source": movie, "first": 0, "last": 0},
+            {"source": still},
+            {"source": embedded},
+            {"source": embedded, "first": 0, "last": 0},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let report = export(
+        scratch.data(),
+        json!({
+            "timeline": timeline, "output": root.join("shots"), "workers": 1,
+            "endianness": "little", "bit_depth": "12",
+        }),
+    );
+    assert_eq!(report["frames"], 5);
+    assert_eq!(report["transfer"], "pq");
+    assert_eq!(report["colorimetric"], "bt2020");
+    for (i, transfer) in [17, 19, 19, 17, 19].into_iter().enumerate() {
+        let file = fs::read(report["files"][i].as_str().unwrap()).unwrap();
+        assert_eq!(&file[8..16], b"V2.0HDR\0");
+        assert_eq!(&file[801..804], &[transfer, 14, 12], "segment {i}");
+        let decoded = decode_dpx_bytes(&file, 0).unwrap();
+        assert!(decoded.color.hdr);
+        assert_eq!(decoded.color.primaries, "bt2020");
+        assert_eq!(
+            decoded.color.transfer,
+            if transfer == 17 { "pq" } else { "hlg" }
+        );
+        if i == 0 {
+            let extended = dpx_codec::read_header(&file).unwrap().hdr.extended.unwrap();
+            assert_eq!(extended.mastering_white_point, [0.3127, 0.329]);
+            assert_eq!(extended.mastering_min_luminance, 0.005);
+            assert_eq!(extended.mastering_luminance, 4000.0001);
+            assert_eq!(decoded.color.max_cll, Some(4000));
+            assert_eq!(decoded.color.max_fall, Some(800));
+        }
+    }
+
+    let plain = export(
+        scratch.data(),
+        json!({
+            "source": movie, "output": root.join("override"), "hdr_metadata": "replace",
+            "transfer": "linear", "colorimetric": "bt709",
+        }),
+    );
+    let file = fs::read(plain["files"][0].as_str().unwrap()).unwrap();
+    assert_eq!(&file[8..16], b"V2.0\0\0\0\0");
+    assert_eq!(&file[801..803], &[2, 6]);
+    assert_eq!(plain["hdr_extended"], false);
 }

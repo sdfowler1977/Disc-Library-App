@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:32f5cf82d331b9546b72f50f67beffbe89f48fc612f69d60554f7fc1b7a74b34",
+  "content_digest": "sha256:085e2a3db621c5f81a7e6957514c484ab79a79b5b3325acf8a39ea1751834528",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -490,6 +490,8 @@
         "colorimetric:choice:inherit|bt709|bt2020",
         "hdr_metadata:choice:preserve|replace",
         "mastering_primaries:text",
+        "mastering_white_point:text",
+        "mastering_min_luminance:float",
         "mastering_luminance:float",
         "max_content_light_level:uint",
         "max_frame_average_light_level:uint",

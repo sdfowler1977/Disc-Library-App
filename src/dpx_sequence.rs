@@ -6,15 +6,8 @@
 //! naming and runtime resource budget controls all chosen at runtime through
 //! the CLI, the RPC surface, saved settings and the GUI.
 //!
-//! The container follows SMPTE 268M: a 1664-byte generic header (file
-//! information, image information, and image source information) whose u32/u16
-//! fields carry the file's endianness behind an SDPX/XPDS magic, R,G,B,(A)
-//! component ordering for descriptors 50 and 51 (and A,B,G,R for descriptor
-//! 52), ITU-R BT.709 luma matching colorimetric code 6, packing 0 for 8- and
-//! 16-bit rasters, and packing 1 (Method A, trailing LSB padding) for 10- and
-//! 12-bit rasters. The V2.0 revision adds the 384-byte user-defined header
-//! that carries the extended HDR metadata; the V1.0 revision keeps the
-//! 1664-byte generic header alone.
+//! The shared DPX codec handles word alignment, packing, byte order and
+//! the ST 268-2 header and metadata sections for HDR/WCG and binary16.
 //!
 //! The sample format is chosen at runtime too: the integer depths the writer
 //! has always emitted, one-bit samples, and IEEE 754 binary16, binary32 and
@@ -174,8 +167,10 @@ pub struct HdrOptions {
     pub mode: HdrMode,
     /// The mastering display chromaticity coordinates, red, green and blue.
     pub mastering_primaries: Option<[f32; 6]>,
-    /// The mastering display luminance in nits.
-    pub mastering_luminance: Option<f32>,
+    pub mastering_white_point: Option<[f32; 2]>,
+    pub mastering_min_luminance: Option<f64>,
+    /// The mastering display peak luminance in nits.
+    pub mastering_luminance: Option<f64>,
     /// The maximum content light level in nits.
     pub max_content_light_level: Option<u16>,
     /// The maximum frame average light level in nits.
@@ -183,10 +178,15 @@ pub struct HdrOptions {
 }
 
 impl HdrOptions {
-    /// Whether the request names any extended metadata at all.
-    fn names_extended(&self) -> bool {
+    fn names_display(&self) -> bool {
         self.mastering_primaries.is_some()
+            || self.mastering_white_point.is_some()
+            || self.mastering_min_luminance.is_some()
             || self.mastering_luminance.is_some()
+    }
+
+    fn names_extended(&self) -> bool {
+        self.names_display()
             || self.max_content_light_level.is_some()
             || self.max_frame_average_light_level.is_some()
     }
@@ -875,7 +875,7 @@ struct FrameSamples {
     /// them.
     values: Option<FloatSamples>,
     has_alpha: bool,
-    /// The HDR metadata a DPX source carried.
+    /// Source colour signalling, before any export overrides.
     hdr: Option<HdrMetadata>,
 }
 
@@ -946,7 +946,7 @@ fn decode_frame(
             let reader = readers
                 .get_mut(source)
                 .ok_or_else(|| format!("{}: the reader vanished", source.display()))?;
-            let frame = reader.load_frame(index as usize).map_err(|e| {
+            let (frame, mut color) = reader.load_frame_with_color(index as usize).map_err(|e| {
                 format!(
                     "{OPERATION_NAME}: cannot read frame {index} of {}: {e}",
                     source.display()
@@ -954,9 +954,14 @@ fn decode_frame(
             })?;
             let picture = match frame {
                 PrecisionFrame::Rgb16(picture) => picture,
-                PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+                PrecisionFrame::Yuv(picture) => {
+                    if !reader.header().color_explicit {
+                        color = picture.color();
+                    }
+                    picture.to_picture16()
+                }
             };
-            Ok(picture_samples(&picture))
+            Ok(picture_samples(&picture, video_hdr(color, reader.hdr_boxes())))
         }
         SourceKind::Still => {
             let selector = FrameSelector {
@@ -1073,8 +1078,110 @@ fn dpx_samples(image: &dpx_codec::DpxImage) -> FrameSamples {
     }
 }
 
+/// Translate CICP tags before converting a precision picture to RGBA.
+/// The numeric tables for CICP and DPX are different.
+fn video_hdr(
+    color: disc_library::time_remap::ColorMetadata,
+    boxes: &[([u8; 4], Vec<u8>)],
+) -> HdrMetadata {
+    let transfer = match color.transfer_characteristics {
+        5 => Transfer::Bt601_625,
+        6 => Transfer::Bt601_525,
+        8 => Transfer::Linear,
+        13 => Transfer::Srgb,
+        14 | 15 => Transfer::Bt2020,
+        16 => Transfer::St2084,
+        18 => Transfer::Bt2100,
+        _ => Transfer::Bt709,
+    };
+    let colorimetric = match color.primaries {
+        5 => Colorimetric::Bt601_625,
+        6 => Colorimetric::Bt601_525,
+        9 => Colorimetric::Bt2020,
+        11 => Colorimetric::DciP3,
+        12 => Colorimetric::DisplayP3,
+        _ => Colorimetric::Bt709,
+    };
+    let mut extended = None;
+    for (kind, data) in boxes {
+        match kind {
+            b"mdcv" => {
+                if let Some(display) = disc_library::hdr_metadata::parse_mastering(data) {
+                    let block = extended.get_or_insert_with(HdrExtended::default);
+                    let coordinate = |n| f32::from(n) / 50_000.0;
+                    for (pair, (x, y)) in block
+                        .mastering_primaries
+                        .chunks_exact_mut(2)
+                        .zip(display.display_primaries)
+                    {
+                        pair.copy_from_slice(&[coordinate(x), coordinate(y)]);
+                    }
+                    block.mastering_white_point = [
+                        coordinate(display.white_point.0),
+                        coordinate(display.white_point.1),
+                    ];
+                    block.mastering_min_luminance = display.min_luminance_cd_m2();
+                    block.mastering_luminance = display.max_luminance_cd_m2();
+                }
+            }
+            b"clli" => {
+                if let Some(light) = disc_library::hdr_metadata::parse_content_light(data) {
+                    let block = extended.get_or_insert_with(HdrExtended::light_levels);
+                    block.max_content_light_level = light.max_content_light_level;
+                    block.max_frame_average_light_level = light.max_frame_average_light_level;
+                }
+            }
+            _ => {}
+        }
+    }
+    HdrMetadata {
+        transfer,
+        colorimetric,
+        extended,
+        ..HdrMetadata::default()
+    }
+}
+
+fn preview_hdr(color: &disc_library::preview_media_io::ColorMetadata) -> Option<HdrMetadata> {
+    // Untagged stills receive the preview display defaults. They have no
+    // source signalling to override the exporter's ordinary BT.709 default.
+    if color == &disc_library::preview_media_io::ColorMetadata::default() {
+        return None;
+    }
+    let transfer = match color.transfer.as_str() {
+        "pq" | "smpte2084" => Transfer::St2084,
+        "hlg" | "arib-std-b67" => Transfer::Bt2100,
+        "linear" => Transfer::Linear,
+        "srgb" => Transfer::Srgb,
+        "bt601" => Transfer::Bt601_525,
+        "bt2020" => Transfer::Bt2020,
+        _ => Transfer::Bt709,
+    };
+    let colorimetric = match color.primaries.as_str() {
+        "bt2020" => Colorimetric::Bt2020,
+        "display_p3" | "p3" => Colorimetric::DisplayP3,
+        "dci_p3" => Colorimetric::DciP3,
+        "bt601" => Colorimetric::Bt601_525,
+        _ => Colorimetric::Bt709,
+    };
+    let extended =
+        (color.mastering_max_nits.is_some() || color.max_cll.is_some() || color.max_fall.is_some())
+            .then(|| HdrExtended {
+                mastering_luminance: color.mastering_max_nits.unwrap_or(0.0),
+                max_content_light_level: color.max_cll.unwrap_or(0),
+                max_frame_average_light_level: color.max_fall.unwrap_or(0),
+                ..HdrExtended::default()
+            });
+    Some(HdrMetadata {
+        transfer,
+        colorimetric,
+        extended,
+        ..HdrMetadata::default()
+    })
+}
+
 /// The exporter's view of a precision picture.
-fn picture_samples(picture: &Picture) -> FrameSamples {
+fn picture_samples(picture: &Picture, hdr: HdrMetadata) -> FrameSamples {
     let alpha = picture.alpha();
     let mut rgba16 = Vec::with_capacity(picture.pixels().len() * 4);
     for (index, colour) in picture.pixels().iter().enumerate() {
@@ -1094,7 +1201,7 @@ fn picture_samples(picture: &Picture) -> FrameSamples {
         rgba16,
         values: None,
         has_alpha: picture.has_alpha(),
-        hdr: None,
+        hdr: Some(hdr),
     }
 }
 
@@ -1107,7 +1214,7 @@ fn frame_samples(frame: &FrameData) -> FrameSamples {
             rgba16: frame.rgba16.clone(),
             values: None,
             has_alpha: frame.has_alpha,
-            hdr: None,
+            hdr: preview_hdr(&frame.color),
         };
     }
     let mut rgba16 =
@@ -1124,7 +1231,7 @@ fn frame_samples(frame: &FrameData) -> FrameSamples {
         rgba16,
         values: None,
         has_alpha: frame.has_alpha,
-        hdr: None,
+        hdr: preview_hdr(&frame.color),
     }
 }
 
@@ -1168,9 +1275,18 @@ fn resolve_hdr(
         HdrMode::Replace => None,
     };
     if options.hdr.names_extended() {
-        let mut block = extended.unwrap_or_default();
+        let mut block = extended.unwrap_or_else(HdrExtended::light_levels);
+        if options.hdr.names_display() && block.mastering_luminance == 0.0 {
+            block.mastering_luminance = HdrExtended::default().mastering_luminance;
+        }
         if let Some(primaries) = options.hdr.mastering_primaries {
             block.mastering_primaries = primaries;
+        }
+        if let Some(point) = options.hdr.mastering_white_point {
+            block.mastering_white_point = point;
+        }
+        if let Some(min) = options.hdr.mastering_min_luminance {
+            block.mastering_min_luminance = min;
         }
         if let Some(luminance) = options.hdr.mastering_luminance {
             block.mastering_luminance = luminance;
@@ -1181,12 +1297,13 @@ fn resolve_hdr(
         if let Some(max_fall) = options.hdr.max_frame_average_light_level {
             block.max_frame_average_light_level = max_fall;
         }
+        block.validate()?;
         extended = Some(block);
     }
     if extended.is_some() && options.version == DpxVersion::V1 {
         if options.hdr.names_extended() {
             return Err(format!(
-                "{OPERATION_NAME}: the DPX V1.0 header carries no user-defined header, so the extended HDR metadata (mastering display, maximum content light level, maximum frame average light level) cannot be written; choose the v2 version"
+                "{OPERATION_NAME}: DPX V1.0 cannot carry standards-based HDR metadata, choose the v2 version"
             ));
         }
         extended = None;
@@ -1231,15 +1348,15 @@ fn reference_range(
 /// bands run safely in parallel with deterministic byte-for-byte results.
 fn encode_row_band(
     samples: &FrameSamples,
-    descriptor: Descriptor,
-    format: SampleFormat,
-    endianness: Endianness,
+    image: &DpxHeader,
     start_row: usize,
     row_count: usize,
     line_bytes: usize,
     dst: &mut [u8],
 ) -> Result<(), String> {
     let width = samples.width as usize;
+    let descriptor = image.descriptor;
+    let format = image.format;
     let channels = descriptor.channels();
     let mut datums: Vec<Datum> = Vec::with_capacity(width * channels);
     for local_row in 0..row_count {
@@ -1267,7 +1384,7 @@ fn encode_row_band(
                 }
             }
         }
-        dpx_codec::pack_scanline(format, endianness, descriptor, &datums, line)?;
+        image.pack_scanline(&datums, line)?;
     }
     Ok(())
 }
@@ -1311,7 +1428,16 @@ fn encode_frame_parallel(
     let height = samples.height as usize;
     let line_bytes = dpx_codec::scanline_bytes(samples.width, descriptor, format);
     let raster_bytes = dpx_codec::raster_bytes(samples.width, samples.height, descriptor, format);
-    let layout = dpx_codec::header_layout(options.version, hdr.extended.is_some());
+    let image = DpxHeader {
+        version: options.version,
+        endianness: options.endianness,
+        width: samples.width,
+        height: samples.height,
+        descriptor,
+        format,
+        hdr: hdr.clone(),
+    };
+    let layout = image.layout();
     let total_bytes = layout
         .length
         .checked_add(raster_bytes)
@@ -1339,24 +1465,14 @@ fn encode_frame_parallel(
     out.resize(total_bytes, 0);
 
     let (header_bytes, raster_bytes_slice) = out.split_at_mut(layout.length);
-    let image = DpxHeader {
-        version: options.version,
-        endianness: options.endianness,
-        width: samples.width,
-        height: samples.height,
-        descriptor,
-        format,
-        hdr: hdr.clone(),
-    };
     dpx_codec::write_header(header_bytes, &image, raster_bytes)?;
+    let image = &image;
 
     let effective_row_workers = row_workers.min(height).max(1);
     if effective_row_workers <= 1 || height == 0 {
         encode_row_band(
             samples,
-            descriptor,
-            format,
-            options.endianness,
+            image,
             0,
             height,
             line_bytes,
@@ -1381,9 +1497,7 @@ fn encode_frame_parallel(
                 scope.spawn(move || {
                     encode_row_band(
                         samples,
-                        descriptor,
-                        format,
-                        options.endianness,
+                        image,
                         band_start,
                         rows,
                         line_bytes,
@@ -1411,7 +1525,7 @@ pub struct ExportReport {
     pub width: u32,
     /// The height of the written pictures.
     pub height: u32,
-    /// The bit depth written.
+    /// Configured integer depth. The sample family selects the actual precision.
     pub bit_depth: u8,
     /// The sample format written.
     pub sample_format: SampleFormat,
@@ -1423,20 +1537,10 @@ pub struct ExportReport {
     pub endianness: Endianness,
     /// The descriptor written.
     pub descriptor: Descriptor,
-    /// The transfer characteristic declared.
-    pub transfer: Transfer,
-    /// The colorimetric specification declared.
-    pub colorimetric: Colorimetric,
+    /// Colour and static metadata from the first written frame.
+    pub hdr: HdrMetadata,
     /// What the export did with the source's HDR metadata.
     pub hdr_metadata: HdrMode,
-    /// Whether the written files carry the extended HDR metadata block.
-    pub hdr_extended: bool,
-    /// The maximum content light level the written files declare.
-    pub max_content_light_level: Option<u16>,
-    /// The maximum frame average light level the written files declare.
-    pub max_frame_average_light_level: Option<u16>,
-    /// The mastering display luminance the written files declare.
-    pub mastering_luminance: Option<f32>,
     /// The first source frame exported.
     pub first: u64,
     /// The last source frame exported.
@@ -1466,6 +1570,9 @@ pub struct ExportReport {
 impl ExportReport {
     /// The report as the operation result.
     pub fn to_json(&self) -> Value {
+        let levels = self.hdr.extended.as_ref();
+        let display = levels.filter(|block| block.mastering_luminance != 0.0);
+        let extension = self.hdr.needs_extension(self.sample_format);
         json!({
             "output": self.output.to_string_lossy(),
             "directory": self.directory.to_string_lossy(),
@@ -1473,21 +1580,27 @@ impl ExportReport {
             "width": self.width,
             "height": self.height,
             "bit_depth": self.bit_depth,
+            "sample_bit_depth": self.sample_format.bit_size(),
             "sample_format": self.sample_format.label(),
             "sample_layout": self.sample_layout.label(),
             "version": self.version.label(),
             "endianness": self.endianness.label(),
             "descriptor": self.descriptor.label(),
-            "descriptor_code": self.descriptor.code(),
-            "transfer": self.transfer.label(),
-            "transfer_code": self.transfer.code(),
-            "colorimetric": self.colorimetric.label(),
-            "colorimetric_code": self.colorimetric.code(),
+            "descriptor_code": self.descriptor.wire_code(extension),
+            "header_version": if extension { "V2.0HDR" } else if self.version == DpxVersion::V1 { "V1.0" } else { "V2.0" },
+            "depth_code": self.sample_format.depth_code(),
+            "transfer": self.hdr.transfer.label(),
+            "transfer_code": self.hdr.transfer.code(),
+            "colorimetric": self.hdr.colorimetric.label(),
+            "colorimetric_code": self.hdr.colorimetric.code(),
             "hdr_metadata": self.hdr_metadata.label(),
-            "hdr_extended": self.hdr_extended,
-            "max_content_light_level": self.max_content_light_level,
-            "max_frame_average_light_level": self.max_frame_average_light_level,
-            "mastering_luminance": self.mastering_luminance,
+            "hdr_extended": levels.is_some(),
+            "max_content_light_level": levels.map(|block| block.max_content_light_level).filter(|&n| n != 0),
+            "max_frame_average_light_level": levels.map(|block| block.max_frame_average_light_level).filter(|&n| n != 0),
+            "mastering_primaries": display.map(|block| block.mastering_primaries),
+            "mastering_white_point": display.map(|block| block.mastering_white_point),
+            "mastering_min_luminance": display.map(|block| block.mastering_min_luminance),
+            "mastering_luminance": display.map(|block| block.mastering_luminance),
             "first": self.first,
             "last": self.last,
             "name_start": self.name_start,
@@ -1642,22 +1755,8 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             version: options.version,
             endianness: options.endianness,
             descriptor,
-            transfer: first_hdr.transfer,
-            colorimetric: first_hdr.colorimetric,
+            hdr: first_hdr,
             hdr_metadata: options.hdr.mode,
-            hdr_extended: first_hdr.extended.is_some(),
-            max_content_light_level: first_hdr
-                .extended
-                .as_ref()
-                .map(|block| block.max_content_light_level),
-            max_frame_average_light_level: first_hdr
-                .extended
-                .as_ref()
-                .map(|block| block.max_frame_average_light_level),
-            mastering_luminance: first_hdr
-                .extended
-                .as_ref()
-                .map(|block| block.mastering_luminance),
             first: plan[0].source_index,
             last: plan[0].source_index,
             name_start: options.name_start,
@@ -1806,22 +1905,8 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         version: options.version,
         endianness: options.endianness,
         descriptor,
-        transfer: first_hdr.transfer,
-        colorimetric: first_hdr.colorimetric,
+        hdr: first_hdr,
         hdr_metadata: options.hdr.mode,
-        hdr_extended: first_hdr.extended.is_some(),
-        max_content_light_level: first_hdr
-            .extended
-            .as_ref()
-            .map(|block| block.max_content_light_level),
-        max_frame_average_light_level: first_hdr
-            .extended
-            .as_ref()
-            .map(|block| block.max_frame_average_light_level),
-        mastering_luminance: first_hdr
-            .extended
-            .as_ref()
-            .map(|block| block.mastering_luminance),
         first: plan.first().map(|frame| frame.source_index).unwrap_or(0),
         last: plan.last().map(|frame| frame.source_index).unwrap_or(0),
         name_start: options.name_start,
@@ -1917,7 +2002,11 @@ fn parse_resource_mode(value: &Value) -> Result<Option<ResourceMode>, String> {
 
 /// Read the extended HDR metadata a request asks for.
 fn parse_hdr_options(request: &Value) -> Result<HdrOptions, String> {
-    let mode = match request.get("hdr_metadata").and_then(Value::as_str).map(str::trim) {
+    let mode = match request
+        .get("hdr_metadata")
+        .and_then(Value::as_str)
+        .map(str::trim)
+    {
         Some(name) => HdrMode::from_label(name).ok_or_else(|| {
             format!(
                 "unknown {OPERATION_NAME} hdr_metadata {name}; expected one of {}",
@@ -1926,18 +2015,23 @@ fn parse_hdr_options(request: &Value) -> Result<HdrOptions, String> {
         })?,
         None => HdrMode::Preserve,
     };
-    let mastering_primaries = match request.get("mastering_primaries") {
-        Some(Value::String(text)) if text.trim().is_empty() => None,
-        Some(value) => Some(parse_mastering_primaries(value)?),
-        None => None,
-    };
-    let mastering_luminance = match request.get("mastering_luminance") {
-        Some(value) => {
-            let luminance = parse_f64("mastering_luminance", value)? as f32;
-            (luminance > 0.0).then_some(luminance)
+    let mastering_primaries = coordinates(request, "mastering_primaries")?;
+    let mastering_white_point = coordinates(request, "mastering_white_point")?;
+    let luminance = |field: &str, unset: f64| -> Result<Option<f64>, String> {
+        let Some(value) = request.get(field) else {
+            return Ok(None);
+        };
+        let value = parse_f64(field, value)?;
+        if value == unset {
+            return Ok(None);
         }
-        None => None,
+        if !(0.0..=f64::from(u32::MAX) / 10_000.0).contains(&value) {
+            return Err(format!("invalid {OPERATION_NAME} {field}, expected finite nonnegative nits in the DPX range"));
+        }
+        Ok(Some(value))
     };
+    let mastering_luminance = luminance("mastering_luminance", 0.0)?;
+    let mastering_min_luminance = luminance("mastering_min_luminance", -1.0)?;
     let max_content_light_level = match request.get("max_content_light_level") {
         Some(value) => {
             let level = parse_u16("max_content_light_level", value)?;
@@ -1955,47 +2049,51 @@ fn parse_hdr_options(request: &Value) -> Result<HdrOptions, String> {
     Ok(HdrOptions {
         mode,
         mastering_primaries,
+        mastering_white_point,
+        mastering_min_luminance,
         mastering_luminance,
         max_content_light_level,
         max_frame_average_light_level,
     })
 }
 
-/// Read the mastering display chromaticity coordinates a request asks for.
-///
-/// The coordinates arrive either as six numbers in an array or as one string
-/// of six comma-separated numbers.
-fn parse_mastering_primaries(value: &Value) -> Result<[f32; 6], String> {
-    let numbers: Vec<f64> = match value {
-        Value::Array(items) => items
-            .iter()
-            .map(|item| parse_f64("mastering_primaries", item))
-            .collect::<Result<Vec<_>, _>>()?,
-        Value::String(text) => text
-            .split(',')
-            .map(|part| {
-                part.trim()
-                    .parse::<f64>()
-                    .map_err(|_| format!("unknown {OPERATION_NAME} mastering_primaries {text:?}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-        other => {
-            return Err(format!(
-                "unknown {OPERATION_NAME} mastering_primaries {other}; expected six numbers"
-            ))
-        }
+/// Check the original numbers before narrowing. Text settings also admit
+/// values such as NaN and infinity that cannot occur as JSON numbers.
+fn coordinates<const N: usize>(request: &Value, field: &str) -> Result<Option<[f32; N]>, String> {
+    let invalid = || {
+        format!("invalid {OPERATION_NAME} {field}, expected {N} finite xy coordinates in 0..1 with x + y <= 1")
     };
-    if numbers.len() != 6 {
-        return Err(format!(
-            "unknown {OPERATION_NAME} mastering_primaries; expected six numbers, got {}",
-            numbers.len()
-        ));
+    let mut values = [0.0f64; N];
+    match request.get(field) {
+        None => return Ok(None),
+        Some(Value::String(text)) if text.trim().is_empty() => return Ok(None),
+        Some(Value::String(text)) => {
+            let mut parts = text.split(',');
+            for slot in &mut values {
+                *slot = parts
+                    .next()
+                    .ok_or_else(invalid)?
+                    .trim()
+                    .parse()
+                    .map_err(|_| invalid())?;
+            }
+            if parts.next().is_some() {
+                return Err(invalid());
+            }
+        }
+        Some(Value::Array(items)) if items.len() == N => {
+            for (slot, item) in values.iter_mut().zip(items) {
+                *slot = parse_f64(field, item)?;
+            }
+        }
+        _ => return Err(invalid()),
     }
-    let mut primaries = [0.0f32; 6];
-    for (slot, number) in primaries.iter_mut().zip(numbers) {
-        *slot = number as f32;
+    if values.chunks_exact(2).any(|xy| {
+        !(0.0..=1.0).contains(&xy[0]) || !(0.0..=1.0).contains(&xy[1]) || xy[0] + xy[1] > 1.0
+    }) {
+        return Err(invalid());
     }
-    Ok(primaries)
+    Ok(Some(values.map(|n| n as f32)))
 }
 
 /// Read one floating-point request field.
@@ -2274,6 +2372,28 @@ mod tests {
     }
 
     #[test]
+    fn mastering_values_are_validated_before_narrowing_and_before_encoding() {
+        for invalid in ["NaN", "Inf", "-inf", "1e400", "-0.1", "1.000000001", "0.9"] {
+            let value = format!("0.64,0.33,0.30,0.60,0.15,{invalid}");
+            let error = parse_hdr_options(&json!({"mastering_primaries": value})).unwrap_err();
+            assert!(error.contains("mastering_primaries"));
+        }
+        for input in [
+            json!({"mastering_white_point": "NaN,0.33"}),
+            json!({"mastering_white_point": [0.81, 0.32]}),
+            json!({"mastering_luminance": "Infinity"}),
+            json!({"mastering_luminance": -0.01}),
+            json!({"mastering_min_luminance": "NaN"}),
+        ] {
+            assert!(parse_hdr_options(&input).is_err(), "{input}");
+        }
+        let mut options = ExportOptions::default();
+        options.hdr.mastering_min_luminance = Some(10.0);
+        options.hdr.mastering_luminance = Some(5.0);
+        assert!(resolve_hdr(&options, None).is_err());
+    }
+
+    #[test]
     fn hdr_metadata_resolution_prefers_the_request_then_the_source() {
         let source = HdrMetadata {
             transfer: Transfer::St2084,
@@ -2332,14 +2452,14 @@ mod tests {
 
     #[test]
     fn the_reference_range_describes_the_raster_the_export_writes() {
-        let mut options = ExportOptions::default();
+        let options = ExportOptions::default();
         assert_eq!(
             reference_range(&options, SampleFormat::Bits10, None),
             (0, 0.0, 1_023, 1.0)
         );
         assert_eq!(
             reference_range(&options, SampleFormat::Float32, None),
-            (0, 0.0, 65_535, 1.0)
+            (0, 0.0, 1.0f32.to_bits(), 1.0)
         );
 
         // A floating-point output keeps the source's light range.
@@ -2350,7 +2470,7 @@ mod tests {
         };
         assert_eq!(
             reference_range(&options, SampleFormat::Float64, Some(&source)),
-            (0, 0.0, 65_535, 100.0)
+            (0, 0.0, 1.0f32.to_bits(), 100.0)
         );
         // An integer output cannot hold values above white, so it describes
         // its own range instead.
