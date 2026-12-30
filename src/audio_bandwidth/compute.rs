@@ -19,14 +19,6 @@ use std::{
     time::Instant,
 };
 
-/// Maximum FFT length eligible for dense GPU matrix-DFT dispatch. Larger FFTs
-/// execute faster in O(N log N) on the multicore CPU SIMD FFT path.
-const MAX_GPU_MATRIX_FFT_SIZE: usize = 4096;
-
-/// Maximum frames bundled into one GPU batched-DFT launch so device staging
-/// stays bounded within the R16 resource budget.
-pub(super) const GPU_STFT_BATCH_FRAMES: usize = 64;
-
 /// Discovered OS accelerator fact recorded without inventing unmeasured data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DiscoveredAccelerator {
@@ -144,6 +136,8 @@ impl ComputeSession {
     /// basis matrices when an eligible verified GPU is admitted.
     pub(super) fn discover(
         fft_size: usize,
+        gpu_fft_threshold: usize,
+        gpu_batch_frames: usize,
         requires_f64: bool,
         budget_policy: BudgetPolicy,
     ) -> Self {
@@ -159,13 +153,17 @@ impl ComputeSession {
             Some(report) => report.gpu.clone(),
             None => Err("accelerator probe skipped".into()),
         };
-        let gpu_matmul_supported = cfg!(target_os = "linux");
+        // Windows reaches GPU matrix dispatch through the same CUDA driver
+        // API as Linux; nvcuda.dll exports the identical driver symbols.
+        let gpu_matmul_supported = cfg!(any(target_os = "linux", windows));
         let plan = plan_compute_from_inventory(
             &policy,
             &os_accels,
             &gpu_driver_status,
             gpu_matmul_supported,
             fft_size,
+            gpu_fft_threshold,
+            gpu_batch_frames,
             requires_f64,
             budget_policy,
         );
@@ -351,6 +349,7 @@ impl ComputeSession {
             "transfer_bytes": transfer_bytes,
             "residency_bytes": residency_bytes,
             "working_set_bytes": self.plan.working_set_bytes,
+            "max_batch": self.plan.max_batch,
             "precision": actual_precision,
             "elapsed_ms": self.started.elapsed().as_secs_f64() * 1000.0,
             "fallback_reason": fallback_reason,
@@ -366,6 +365,8 @@ pub(super) fn plan_compute_from_inventory(
     gpu_driver_status: &Result<String, String>,
     gpu_matmul_supported: bool,
     fft_size: usize,
+    gpu_fft_threshold: usize,
+    gpu_batch_frames: usize,
     requires_f64: bool,
     budget_policy: BudgetPolicy,
 ) -> ComputePlan {
@@ -376,8 +377,12 @@ pub(super) fn plan_compute_from_inventory(
         .saturating_mul(fft_size as u64)
         .saturating_mul(2);
     let per_frame_bytes = (fft_size + 2 * half) as u64 * 4;
+    // The planned working set follows the requested batch. Automatic sizing
+    // (0) leaves the batch to the measured budget below, so the pre-routing
+    // estimate covers the basis plus a single frame of staging.
+    let requested_batch = gpu_batch_frames.max(1);
     let working_set_bytes =
-        matrix_bytes.saturating_add(per_frame_bytes.saturating_mul(GPU_STFT_BATCH_FRAMES as u64));
+        matrix_bytes.saturating_add(per_frame_bytes.saturating_mul(requested_batch as u64));
 
     let gpu_verified = gpu_driver_status.is_ok() && gpu_matmul_supported;
     let discovered: Vec<DiscoveredAccelerator> = os_accels
@@ -395,7 +400,7 @@ pub(super) fn plan_compute_from_inventory(
         })
         .collect();
 
-    let cpu_fallback = |reason: String| ComputePlan {
+    let cpu_fallback = |reason: String, working_set_bytes: u64| ComputePlan {
         policy: policy.to_owned(),
         discovered: discovered.clone(),
         eligible: false,
@@ -404,24 +409,31 @@ pub(super) fn plan_compute_from_inventory(
         planned_device: "CPU".to_owned(),
         precision: "f64",
         working_set_bytes,
-        max_batch: GPU_STFT_BATCH_FRAMES,
+        max_batch: requested_batch,
         fallback_reason: Some(reason),
     };
 
     if policy == "cpu" {
-        return cpu_fallback("accelerator disabled by policy".into());
+        return cpu_fallback("accelerator disabled by policy".into(), working_set_bytes);
     }
     if requires_f64 {
-        return cpu_fallback("double-precision f64 audio requires CPU f64 FFT".into());
+        return cpu_fallback(
+            "double-precision f64 audio requires CPU f64 FFT".into(),
+            working_set_bytes,
+        );
     }
-    if fft_size > MAX_GPU_MATRIX_FFT_SIZE {
-        return cpu_fallback(format!(
-            "FFT size {fft_size} exceeds GPU matrix-DFT threshold ({MAX_GPU_MATRIX_FFT_SIZE}); using CPU SIMD FFT"
-        ));
+    if fft_size > gpu_fft_threshold {
+        return cpu_fallback(
+            format!(
+                "FFT size {fft_size} exceeds GPU matrix-DFT threshold ({gpu_fft_threshold}); using CPU SIMD FFT"
+            ),
+            working_set_bytes,
+        );
     }
     if policy == "npu" || policy.starts_with("npu:") {
         return cpu_fallback(
             "NPU lacks complex STFT matrix operator; deterministic multicore CPU fallback".into(),
+            working_set_bytes,
         );
     }
 
@@ -443,7 +455,14 @@ pub(super) fn plan_compute_from_inventory(
             TensorShape::new(vec![(2 * half) as u32, 2]),
             QuantizationDescriptor::float16(),
         ),
-        max_batch: GPU_STFT_BATCH_FRAMES as u32,
+        // Zero requests no user ceiling: the router sizes the batch against
+        // the measured R16 budget alone. A positive value is honoured up to
+        // that budget.
+        max_batch: if gpu_batch_frames == 0 {
+            u32::MAX
+        } else {
+            u32::try_from(gpu_batch_frames).unwrap_or(u32::MAX)
+        },
         preferred,
     };
 
@@ -481,9 +500,12 @@ pub(super) fn plan_compute_from_inventory(
     let decision = match routed {
         Ok(decision) => decision,
         Err(err) => {
-            return cpu_fallback(format!(
-                "accelerator budget routing unavailable ({err}); deterministic multicore CPU fallback"
-            ));
+            return cpu_fallback(
+                format!(
+                    "accelerator budget routing unavailable ({err}); deterministic multicore CPU fallback"
+                ),
+                working_set_bytes,
+            );
         }
     };
 
@@ -492,26 +514,48 @@ pub(super) fn plan_compute_from_inventory(
             Err(err) => err.clone(),
             Ok(_) => "no eligible GPU within active R16 resource budget; deterministic multicore CPU fallback".into(),
         };
-        return cpu_fallback(reason);
+        return cpu_fallback(reason, working_set_bytes);
     }
 
     if decision.engine == Engine::Npu {
         return cpu_fallback(
             "NPU lacks complex STFT matrix operator; deterministic multicore CPU fallback".into(),
+            working_set_bytes,
         );
     }
 
+    // Size the GPU batch. A user-requested batch is honoured up to the
+    // router's measured decision; automatic batches (0) are sized against
+    // the device budget the DFT basis matrices leave, with no fixed ceiling.
+    let max_batch = usize::try_from(decision.batch).unwrap_or(usize::MAX);
+    let max_batch = if decision.budget_bytes > 0 {
+        let affordable = decision
+            .budget_bytes
+            .saturating_sub(matrix_bytes)
+            / per_frame_bytes;
+        max_batch.min(usize::try_from(affordable).unwrap_or(usize::MAX))
+    } else {
+        max_batch
+    };
+    let max_batch = max_batch.max(1);
+    let working_set_bytes =
+        matrix_bytes.saturating_add(per_frame_bytes.saturating_mul(max_batch as u64));
+
     // Verify basis + batch working set fits inside the router's measured budget.
     if decision.budget_bytes > 0 && working_set_bytes > decision.budget_bytes {
-        return cpu_fallback(format!(
-            "GPU STFT working set ({working_set_bytes} bytes) exceeds active R16 device budget ({} bytes); deterministic multicore CPU fallback",
-            decision.budget_bytes
-        ));
+        return cpu_fallback(
+            format!(
+                "GPU STFT working set ({working_set_bytes} bytes) exceeds active R16 device budget ({} bytes); deterministic multicore CPU fallback",
+                decision.budget_bytes
+            ),
+            working_set_bytes,
+        );
     }
 
     if !gpu_matmul_supported {
         return cpu_fallback(
             "GPU matmul compute kernel unavailable on this platform; deterministic multicore CPU fallback".into(),
+            working_set_bytes,
         );
     }
 
@@ -525,9 +569,9 @@ pub(super) fn plan_compute_from_inventory(
             planned_device: device_name.clone(),
             precision: "f32",
             working_set_bytes,
-            max_batch: (decision.batch as usize).clamp(1, GPU_STFT_BATCH_FRAMES),
+            max_batch,
             fallback_reason: None,
         },
-        Err(err) => cpu_fallback(err.clone()),
+        Err(err) => cpu_fallback(err.clone(), working_set_bytes),
     }
 }

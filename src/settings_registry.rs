@@ -7334,8 +7334,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "audio_bandwidth_extension",
-        "Audio bandwidth extension for sound files and video soundtracks. Analyze the upper bandwidth, compare a before/after WAV excerpt or render all tracks. Sample rate in Hz, strength from 0 to 1, crossover in Hz (0 for detected), threshold in dB relative to peak power. Lossy audio outputs accept bitrate_kbps; zero keeps the format default. Preview times in seconds and track index from zero. Zero workers selects automatic scheduling.",
-        r#"{"sample_rate":96000,"strength":0.5,"crossover_hz":0,"threshold_db":-60,"fft_size":2048,"sinc_radius":32,"harmonic_decay":1.5,"bitrate_kbps":0,"preview_start_s":0,"preview_duration_s":5,"preview_track":0,"workers":0,"resource_mode":"auto"}"#,
+        "Audio bandwidth extension for sound files and video soundtracks. Analyze the upper bandwidth, compare a before/after WAV excerpt or render all tracks. Sample rate in Hz, strength from 0 to 1, crossover in Hz (0 for detected), threshold in dB relative to peak power. Lossy audio outputs accept bitrate_kbps; zero keeps the format default. Preview times in seconds and track index from zero. Zero workers selects automatic scheduling. gpu_fft_threshold is the largest FFT size dispatched to the GPU matrix DFT; larger FFTs use the CPU SIMD path. gpu_batch_frames caps the frames bundled into one GPU launch; zero sizes the batch against the measured R16 device budget with no fixed ceiling.",
+        r#"{"sample_rate":96000,"strength":0.5,"crossover_hz":0,"threshold_db":-60,"fft_size":2048,"gpu_fft_threshold":4096,"gpu_batch_frames":0,"sinc_radius":32,"harmonic_decay":1.5,"bitrate_kbps":0,"preview_start_s":0,"preview_duration_s":5,"preview_track":0,"workers":0,"resource_mode":"auto"}"#,
     ),
     (
         "audio_tremolo",

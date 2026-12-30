@@ -21306,6 +21306,8 @@ impl App {
                         "threshold_db" => "Detection threshold (dB)",
                         "workers" => "CPU workers (0 for auto)",
                         "fft_size" => "FFT size (power of 2)",
+                        "gpu_fft_threshold" => "GPU FFT threshold (max size on GPU)",
+                        "gpu_batch_frames" => "GPU batch frames (0 for budget)",
                         "sinc_radius" => "Sinc radius (samples)",
                         "harmonic_decay" => "Harmonic decay",
                         "bitrate_kbps" => "Bitrate (kbps, 0 for default)",

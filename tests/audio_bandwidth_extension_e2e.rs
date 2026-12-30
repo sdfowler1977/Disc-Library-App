@@ -643,6 +643,8 @@ fn served_movie_preserves_picture_timing_tracks_and_scoped_rpc_failure() {
         "resource_mode",
         "sinc_radius",
         "fft_size",
+        "gpu_fft_threshold",
+        "gpu_batch_frames",
         "harmonic_decay",
         "overwrite",
         "preview_track",
@@ -945,4 +947,50 @@ fn raw_picture_cannot_be_silently_lost_when_exporting_a_soundtrack() {
         let sample = mp4::read_sample(&mut file, &delivered[0], index).unwrap();
         assert_eq!(sample, vec![index as u8 * 70; 32 * 16 * 3]);
     }
+}
+
+#[test]
+fn gpu_dispatch_parameters_are_runtime_configurable_and_truthfully_reported() {
+    // Regression: the GPU matrix-DFT threshold and the STFT batch size were
+    // fixed constants. Both are runtime-configurable operation parameters now,
+    // and the receipt must report the values the run actually used.
+    let session = Session::new("gpu-parameters");
+    let source = session.source();
+
+    // Normal success operation with explicit runtime parameters. The masked
+    // CUDA environment routes to the CPU fallback, which must still carry the
+    // requested batch request into the plan receipt.
+    let output = session.0.join("explicit.wav");
+    let receipt = session.render(json!({
+        "source": source,
+        "output": output,
+        "sample_rate": 48000,
+        "gpu_fft_threshold": 8192,
+        "gpu_batch_frames": 512,
+        "workers": 2
+    }));
+    assert_eq!(receipt["gpu_fft_threshold"], 8192, "{receipt}");
+    assert_eq!(receipt["gpu_batch_frames"], 512, "{receipt}");
+    assert_eq!(receipt["compute"]["max_batch"], 512, "{receipt}");
+    assert!(receipt["bytes"].as_u64().unwrap_or(0) > 1000, "{receipt}");
+    assert_eq!(&fs::read(&output).unwrap()[..4], b"RIFF");
+
+    // Scope-limited failure: a zero threshold is rejected before any work.
+    let rejected = session.cli(&[FLAG, &json!({
+        "source": source,
+        "output": session.0.join("rejected.wav"),
+        "gpu_fft_threshold": 0
+    }).to_string()]);
+    let error = rejected.unwrap_err();
+    assert!(error.contains("gpu_fft_threshold"), "{error}");
+
+    // Registry defaults remain valid operation parameters.
+    let defaults = session.render(json!({
+        "source": source,
+        "output": session.0.join("defaults.wav"),
+        "sample_rate": 48000,
+        "workers": 2
+    }));
+    assert_eq!(defaults["gpu_fft_threshold"], 4096, "{defaults}");
+    assert_eq!(defaults["gpu_batch_frames"], 0, "{defaults}");
 }

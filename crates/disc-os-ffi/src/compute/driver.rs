@@ -1,7 +1,9 @@
-//! Optional Linux GPU compute through the installed kernel driver interface.
+//! Optional GPU compute through the installed CUDA driver interface.
 //! The device is advertised only after an actual kernel launch and readback.
 
-use super::{interpolation, DeviceInfo, ResampleKernel};
+use super::DeviceInfo;
+#[cfg(target_os = "linux")]
+use super::{interpolation, ResampleKernel};
 use core::ffi::{c_char, c_int, c_void};
 use std::ffi::{CStr, CString, OsString};
 use std::path::PathBuf;
@@ -12,6 +14,7 @@ type Handle = *mut c_void;
 type Device = c_int;
 type Address = u64;
 
+#[cfg(target_os = "linux")]
 #[link(name = "dl")]
 unsafe extern "C" {
     fn dlopen(path: *const c_char, flags: c_int) -> Handle;
@@ -19,14 +22,70 @@ unsafe extern "C" {
     fn dlclose(handle: Handle) -> c_int;
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> Handle;
+    fn GetProcAddress(lib: Handle, name: *const u8) -> Handle;
+    fn FreeLibrary(lib: Handle) -> c_int;
+}
+
 struct Library(Handle);
 impl Drop for Library {
     fn drop(&mut self) {
-        // SAFETY: The handle is acquired once by dlopen and owned by this object.
+        // SAFETY: The handle is acquired once by the platform loader and
+        // owned by this object.
         unsafe {
+            #[cfg(target_os = "linux")]
             dlclose(self.0);
+            #[cfg(windows)]
+            FreeLibrary(self.0);
         }
     }
+}
+
+/// Open the CUDA driver library. Linux loads `libcuda.so.1`; Windows loads
+/// `nvcuda.dll`, which exports the identical driver API ABI, so the PTX
+/// kernels in this module serve both hosts.
+fn open_driver() -> Result<Library, String> {
+    if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|s| s.is_empty() || s == "-1") {
+        return Err("GPU disabled by CUDA_VISIBLE_DEVICES".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: The path is a NUL-terminated constant and the Linux loader
+        // returns an owned handle or null.
+        let raw = unsafe { dlopen(c"libcuda.so.1".as_ptr(), 2) };
+        if raw.is_null() {
+            return Err("GPU driver unavailable".into());
+        }
+        Ok(Library(raw))
+    }
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = "nvcuda.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated and the Windows loader returns an
+        // owned module handle or null.
+        let raw = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if raw.is_null() {
+            return Err("GPU driver unavailable".into());
+        }
+        Ok(Library(raw))
+    }
+}
+
+/// Resolve one CUDA driver entry point inside the opened library.
+#[cfg(target_os = "linux")]
+fn driver_symbol(library: Handle, name: &[u8]) -> Handle {
+    // SAFETY: The caller passes a live library handle and a NUL-terminated name.
+    unsafe { dlsym(library, name.as_ptr()) }
+}
+
+/// Resolve one CUDA driver entry point inside the opened library.
+#[cfg(windows)]
+fn driver_symbol(library: Handle, name: &[u8]) -> Handle {
+    // SAFETY: The caller passes a live module handle and a NUL-terminated name.
+    unsafe { GetProcAddress(library, name.as_ptr()) }
 }
 
 struct Api {
@@ -67,18 +126,10 @@ struct Api {
 
 impl Api {
     fn open() -> Result<Self, String> {
-        if std::env::var_os("CUDA_VISIBLE_DEVICES").is_some_and(|s| s.is_empty() || s == "-1") {
-            return Err("GPU disabled by CUDA_VISIBLE_DEVICES".into());
-        }
-        // SAFETY: NUL-terminated constant, Linux loader returns an owned handle or null.
-        let raw = unsafe { dlopen(c"libcuda.so.1".as_ptr(), 2) };
-        if raw.is_null() {
-            return Err("GPU driver unavailable".into());
-        }
-        let library = Library(raw);
+        let library = open_driver()?;
         macro_rules! symbol { ($name:literal, $ty:ty) => {{
             // SAFETY: The symbol is looked up in a live driver library. Exact ABI type is declared below.
-            let address = unsafe { dlsym(library.0, concat!($name, "\0").as_ptr()) };
+            let address = driver_symbol(library.0, concat!($name, "\0").as_bytes());
             if address.is_null() { return Err(format!("GPU driver lacks {}", $name)); }
             // SAFETY: CUDA driver API ABI signature matches the declared function pointer.
             unsafe { core::mem::transmute::<Handle, $ty>(address) }
@@ -104,7 +155,7 @@ impl Api {
                 unsafe extern "C" fn(*mut i32, i32, Device) -> i32
             ),
             mem_info: {
-                let addr = unsafe { dlsym(library.0, b"cuMemGetInfo_v2\0".as_ptr()) };
+                let addr = driver_symbol(library.0, b"cuMemGetInfo_v2\0");
                 if addr.is_null() {
                     None
                 } else {
@@ -121,7 +172,7 @@ impl Api {
                 unsafe extern "C" fn(*mut Handle, u32, Device) -> i32
             ),
             context_set_current: {
-                let addr = unsafe { dlsym(library.0, b"cuCtxSetCurrent\0".as_ptr()) };
+                let addr = driver_symbol(library.0, b"cuCtxSetCurrent\0");
                 if addr.is_null() {
                     None
                 } else {
@@ -362,6 +413,9 @@ fn readback_buffer(elements: usize) -> Result<Vec<f32>, String> {
     Ok(values)
 }
 
+/// Storage layout of the two resampling phase buffers. The kernel is Linux
+/// CUDA-only, so the layout check serves the Linux dispatch path alone.
+#[cfg(target_os = "linux")]
 fn resample_storage_bytes(
     pixels: usize,
     phase_weights: usize,
@@ -382,7 +436,7 @@ fn resample_storage_bytes(
 
 #[cfg(test)]
 mod storage_tests {
-    use super::{classify_cuda_memory_observed, resample_storage_bytes};
+    use super::classify_cuda_memory_observed;
 
     #[test]
     fn readback_overflow_is_local_and_recoverable() {
@@ -390,13 +444,14 @@ mod storage_tests {
         assert_eq!(super::readback_buffer(3).unwrap(), [0.0; 3]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resample_counts_both_phase_buffers_and_rejects_overflow() {
-        let (input, output, weight) = resample_storage_bytes(4, 6).unwrap();
+        let (input, output, weight) = super::resample_storage_bytes(4, 6).unwrap();
         assert_eq!((input, output, weight), (16, 64, 24));
         assert_eq!(input + output + 2 * weight, 128);
-        assert!(resample_storage_bytes(usize::MAX / 4, 1).is_err());
-        assert!(resample_storage_bytes(1, usize::MAX).is_err());
+        assert!(super::resample_storage_bytes(usize::MAX / 4, 1).is_err());
+        assert!(super::resample_storage_bytes(1, usize::MAX).is_err());
     }
 
     #[test]
@@ -453,6 +508,7 @@ done: ret;
 }
 "#;
 
+#[cfg(target_os = "linux")]
 pub(super) fn dispatch(
     pixels: &[f32],
     width: usize,
@@ -465,6 +521,7 @@ pub(super) fn dispatch(
     dispatch_on_device(&api, device, pixels, width, height, scale)
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn dispatch_kernel(
     kernel: ResampleKernel,
     pixels: &[f32],
@@ -490,6 +547,7 @@ pub(super) fn dispatch_kernel(
     Ok((out, label))
 }
 
+#[cfg(target_os = "linux")]
 fn resample_2x_on_device(
     api: &Api,
     device: Device,
@@ -766,6 +824,7 @@ fn dispatch_on_device(
     result
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn probe() -> (Vec<DeviceInfo>, Result<String, String>) {
     let fp = current_driver_fingerprint();
     let measured = (|| {
@@ -807,6 +866,7 @@ pub(super) fn probe() -> (Vec<DeviceInfo>, Result<String, String>) {
 /// Lightweight, context-free GPU metadata query cached behind the host
 /// hardware fingerprint. Never creates CUDA contexts, compiles PTX, or
 /// launches verification kernels.
+#[cfg(target_os = "linux")]
 pub(super) fn measure_devices() -> Vec<DeviceInfo> {
     let fp = current_driver_fingerprint();
     {
@@ -1007,6 +1067,7 @@ fn verify_device(api: &Api, device: Device) -> Result<Option<u64>, String> {
     Ok(query_free_vram_in_context(api, device))
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn convolve(
     pixels: &[f32],
     width: usize,
@@ -1183,6 +1244,7 @@ fn convolve_on_device(
 
 // Separable 2× resampling kernel for Nearest, Bilinear, Bicubic, and Lanczos3
 // with clamp-to-edge borders and caller-supplied phase-0 / phase-1 tap weights.
+#[cfg(target_os = "linux")]
 const RESAMPLE_2X: &str = r#".version 6.0
 .target sm_30
 .address_size 64
@@ -1355,6 +1417,7 @@ done: ret;
 // Cuts global VRAM reads by 9x with zero div/rem in the inner loop and
 // JIT-compiles on NVIDIA RTX 3090 (sm_86), RTX 4090 (sm_89), RTX 5090 (sm_120),
 // and future GPUs.
+#[cfg(target_os = "linux")]
 const CONV3X3_BIAS_PRELU: &str = r#".version 6.4
 .target sm_50
 .address_size 64
@@ -1452,6 +1515,7 @@ done: ret;
 }
 "#;
 
+#[cfg(target_os = "linux")]
 struct CachedCudaLayer {
     weights: Address,
     bias: Address,
@@ -1462,6 +1526,7 @@ struct CachedCudaLayer {
     prelu_per_channel: u32,
 }
 
+#[cfg(target_os = "linux")]
 struct CachedCudaModel {
     api: Api,
     device: Device,
@@ -1478,8 +1543,10 @@ struct CachedCudaModel {
 // SAFETY: Access to CachedCudaModel is serialized behind CUDA_MODEL_CACHE Mutex,
 // and `cuCtxSetCurrent` binds the context to the executing thread before every
 // CUDA driver call.
+#[cfg(target_os = "linux")]
 unsafe impl Send for CachedCudaModel {}
 
+#[cfg(target_os = "linux")]
 impl Drop for CachedCudaModel {
     fn drop(&mut self) {
         unsafe {
@@ -1516,11 +1583,14 @@ impl Drop for CachedCudaModel {
 // Per-device cache map so multi-GPU rigs (e.g. dual RTX 3090 / 4090 / 5090)
 // keep each GPU's weights and ping-pong VRAM resident concurrently with zero
 // cross-GPU mutex contention.
+#[cfg(target_os = "linux")]
 type CudaDeviceSlot = std::sync::Arc<std::sync::Mutex<Option<CachedCudaModel>>>;
+#[cfg(target_os = "linux")]
 static CUDA_MODEL_CACHE: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<Device, CudaDeviceSlot>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(target_os = "linux")]
 fn cuda_device_slot(device: Device) -> Result<CudaDeviceSlot, String> {
     let mut map = CUDA_MODEL_CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1532,6 +1602,7 @@ fn cuda_device_slot(device: Device) -> Result<CudaDeviceSlot, String> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 impl CachedCudaModel {
     fn open(
         device: Device,
@@ -1782,6 +1853,7 @@ impl CachedCudaModel {
 /// Execute an entire 3x3 conv + bias + PReLU neural super-resolution model on
 /// a verified Linux NVIDIA GPU (RTX 3090 / 4090 / 5090 / future GPUs) with
 /// persistent VRAM-resident weights and ping-pong intermediate activations.
+#[cfg(target_os = "linux")]
 pub(super) fn convolve_model(
     pixels: &[f32],
     width: usize,
@@ -1887,6 +1959,7 @@ done: ret;
 /// 9-tap bilinear deformable alignment kernel over CHW features `[c][h][w]`
 /// with per-tap offsets `[18][h][w]` (`dy_k, dx_k`) and modulation masks
 /// `[9][h][w]` (`alpha_k`), used by pure-Rust BasicVSR++/MambaVSR alignment.
+#[cfg(target_os = "linux")]
 const DEFORMABLE_ALIGN_F32: &str = r#".version 6.0
 .target sm_50
 .address_size 64
@@ -2034,6 +2107,7 @@ pub(super) fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Resu
     res
 }
 
+#[cfg(target_os = "linux")]
 pub(super) fn deformable_align(
     features: &[f32],
     offsets: &[f32],

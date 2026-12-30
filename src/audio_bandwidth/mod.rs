@@ -29,6 +29,8 @@ struct Options {
     crossover_hz: f64,
     threshold_db: f64,
     fft_size: usize,
+    gpu_fft_threshold: usize,
+    gpu_batch_frames: usize,
     sinc_radius: usize,
     harmonic_decay: f64,
     bitrate_kbps: u32,
@@ -60,6 +62,9 @@ impl Options {
         }
         if !options.fft_size.is_power_of_two() || options.fft_size < 8 {
             return Err("fft_size must be a power of two with at least 8 bins".into());
+        }
+        if options.gpu_fft_threshold == 0 {
+            return Err("gpu_fft_threshold must be positive".into());
         }
         if options.sinc_radius < 2 {
             return Err("sinc_radius must span at least two samples".into());
@@ -208,7 +213,13 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             .iter()
             .any(|track| track.source_f64_samples.is_some());
         let budget_policy = config.to_policy(memory_budget::measure_system());
-        let compute = ComputeSession::discover(options.fft_size, requires_f64, budget_policy);
+        let compute = ComputeSession::discover(
+            options.fft_size,
+            options.gpu_fft_threshold,
+            options.gpu_batch_frames,
+            requires_f64,
+            budget_policy,
+        );
         let engine = Spectrum::new(&options, &job.schedule, &compute, stop);
         let mut tracks = Vec::new();
         for (i, track) in program.audio.iter_mut().enumerate() {
@@ -248,7 +259,9 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             "action":action, "source":source, "tracks":tracks, "sample_rate":options.sample_rate,
             "strength":options.strength, "video_size":video_size, "workers":job.schedule.workers,
             "workers_used":job.schedule.observed_workers(), "resource_mode":job.profile.mode.key(),
-            "fft_size":options.fft_size, "threshold_db":options.threshold_db,
+            "fft_size":options.fft_size, "gpu_fft_threshold":options.gpu_fft_threshold,
+            "gpu_batch_frames":options.gpu_batch_frames,
+            "threshold_db":options.threshold_db,
             "harmonic_decay":options.harmonic_decay, "sinc_radius":options.sinc_radius,
             "bitrate_kbps":options.bitrate_kbps,
             "compute":compute.receipt(engine.execution_isa())

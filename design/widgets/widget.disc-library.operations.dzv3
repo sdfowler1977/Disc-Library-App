@@ -1750,6 +1750,8 @@
         "resource_mode:choice:auto|standard|performance|yolo",
         "overwrite:bool",
         "fft_size:uint",
+        "gpu_fft_threshold:uint",
+        "gpu_batch_frames:uint",
         "sinc_radius:uint",
         "harmonic_decay:float",
         "bitrate_kbps:uint",

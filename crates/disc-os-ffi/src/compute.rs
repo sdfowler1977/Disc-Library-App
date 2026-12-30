@@ -299,7 +299,9 @@ pub fn cached_hardware_profile() -> HardwareProfile {
 
 #[cfg(windows)]
 pub(crate) mod adapters;
-#[cfg(target_os = "linux")]
+// The CUDA driver API is identical on Linux (libcuda.so.1) and Windows
+// (nvcuda.dll), so the PTX kernels below serve both hosts.
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) mod driver;
 #[cfg(windows)]
 mod execution;
@@ -1283,17 +1285,17 @@ pub fn convolve_model_gpu(
 }
 
 /// Execute a dense matrix multiplication `C[m x n] = A[m x k] * B[k x n]` on a
-/// verified GPU (Linux CUDA tiled shared-memory PTX kernel), used by pure-Rust
-/// DiT / Mamba / Attention VSR blocks.
+/// verified GPU (tiled shared-memory PTX kernel through the CUDA driver API),
+/// used by pure-Rust DiT / Mamba / Attention VSR blocks.
 pub fn matmul_gpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
     if m == 0 || k == 0 || n == 0 || a.len() != m * k || b.len() != k * n {
         return Err("GPU matmul dimensions do not match input buffers".into());
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         driver::matmul(a, b, m, k, n)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (a, b, m, k, n);
         Err("GPU matmul PTX kernel is Linux CUDA only; use CPU SIMD path".into())

@@ -369,7 +369,12 @@ impl<'a> Target<'a> {
         }
         check(stop)?;
         verify(source, path, program, flags, self.format)?;
-        let file = File::open(path).map_err(|e| e.to_string())?;
+        // Windows rejects FlushFileBuffers on a read-only handle, so the
+        // staged output is reopened with write access before the flush.
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
         file.sync_all()
             .map_err(|e| format!("Cannot flush output: {e}"))?;
         let bytes = file.metadata().map_err(|e| e.to_string())?.len();

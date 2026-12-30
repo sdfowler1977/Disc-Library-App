@@ -22,6 +22,10 @@ fn properties_audio_bandwidth_extension(_name: &str, props: &mut Value) {
         "description":"Zero uses the measured upper bandwidth of each track"});
     props["threshold_db"] = json!({"type":"number","exclusiveMaximum":0});
     props["fft_size"] = json!({"type":"integer","minimum":8,"description":"Power of two"});
+    props["gpu_fft_threshold"] = json!({"type":"integer","minimum":1,
+        "description":"Largest FFT size dispatched to the GPU matrix DFT; larger FFTs use the CPU SIMD path"});
+    props["gpu_batch_frames"] = json!({"type":"integer","minimum":0,
+        "description":"Frames bundled into one GPU launch; zero sizes the batch against the measured R16 device budget"});
     props["sinc_radius"]["minimum"] = json!(2);
     props["harmonic_decay"] = json!({"type":"number","exclusiveMinimum":0});
     props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX,

@@ -22,9 +22,36 @@ fn options() -> Options {
 fn cpu_compute(fft_size: usize) -> ComputeSession {
     ComputeSession::discover(
         fft_size,
+        4096,
+        64,
         false,
         BudgetPolicy::new(ResourceMode::Standard, memory_budget::measure_system()),
     )
+}
+
+fn discrete_gpu() -> OsAccelerator {
+    let gib = 1024u64 * 1024 * 1024;
+    OsAccelerator {
+        device: OsDevice {
+            kind: OsKind::Gpu,
+            name: "Discrete GPU".into(),
+            path: "/dev/dri/renderD128".into(),
+        },
+        dispatch_identity: Some("gpu:00000000:01:00.0".into()),
+        vendor_id: 0x10de,
+        device_id: 0x2684,
+        device_bytes: 16 * gib,
+        available_bytes: 12 * gib,
+        headroom_bytes: Some(12 * gib),
+        backing: MemoryBacking::Device,
+        shared_bytes: 0,
+        vector_bytes: 0,
+        workgroup: (1024, 1024, 64),
+        unified: false,
+        compute: true,
+        preference: ComputePreference::HighPerformance,
+        ml: None,
+    }
 }
 
 fn tones(rate: u32, freq: f64, length: usize) -> Soundtrack {
@@ -304,27 +331,7 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         accelerator_available: 12 * gib,
         unified: false,
     };
-    let discrete_gpu = OsAccelerator {
-        device: OsDevice {
-            kind: OsKind::Gpu,
-            name: "Discrete GPU".into(),
-            path: "/dev/dri/renderD128".into(),
-        },
-        dispatch_identity: Some("gpu:00000000:01:00.0".into()),
-        vendor_id: 0x10de,
-        device_id: 0x2684,
-        device_bytes: 16 * gib,
-        available_bytes: 12 * gib,
-        headroom_bytes: Some(12 * gib),
-        backing: MemoryBacking::Device,
-        shared_bytes: 0,
-        vector_bytes: 0,
-        workgroup: (1024, 1024, 64),
-        unified: false,
-        compute: true,
-        preference: ComputePreference::HighPerformance,
-        ml: None,
-    };
+    let discrete_gpu = discrete_gpu();
     let unified_gpu = OsAccelerator {
         device: OsDevice {
             kind: OsKind::Gpu,
@@ -355,6 +362,8 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         &Ok("Discrete GPU".into()),
         true,
         2048,
+        4096,
+        64,
         false,
         policy_std,
     );
@@ -378,6 +387,8 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         &Ok("Unified SoC GPU".into()),
         true,
         2048,
+        4096,
+        64,
         false,
         BudgetPolicy::new(ResourceMode::Standard, unified_cap),
     );
@@ -392,6 +403,8 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         &Ok("Discrete GPU".into()),
         true,
         2048,
+        4096,
+        64,
         false,
         policy_std,
     );
@@ -410,6 +423,8 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         &Ok("Discrete GPU".into()),
         true,
         2048,
+        4096,
+        64,
         true,
         policy_std,
     );
@@ -424,6 +439,8 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         &Err("GPU disabled by CUDA_VISIBLE_DEVICES".into()),
         true,
         2048,
+        4096,
+        64,
         false,
         policy_std,
     );
@@ -440,6 +457,8 @@ fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget
         &Ok("Discrete GPU".into()),
         true,
         2048,
+        4096,
+        64,
         false,
         policy_std,
     );
@@ -496,5 +515,151 @@ fn gpu_dft_basis_matches_cpu_fft_forward_and_inverse() {
                 "inverse DFT round-trip mismatch at col={col} j={j}: got={got} want={want}"
             );
         }
+    }
+}
+
+#[test]
+fn published_output_is_flushed_through_a_writable_handle() {
+    // Regression: the staged output used to stay on a read-only handle before
+    // sync_all(), which Windows rejects with Access denied. Publication now
+    // reopens the staged file for writing, flushes it, and reports the
+    // published byte count.
+    let _lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("bandwidth-flush");
+    let source = data.path.join("in.wav");
+    let output = data.path.join("out.wav");
+    let track = Soundtrack::new(24000, 2, vec![0.125f32; 240]);
+    crate::audio_mastering::write_wave(
+        &source,
+        &track,
+        crate::audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+    let program = MediaProgram::audio_only(vec![track]);
+    let target = delivery::Target::new(&source, &output, true, false, 0).unwrap();
+    let stop = AtomicBool::new(false);
+    let bytes = target
+        .publish(&source, &program, &[true], false, &stop)
+        .unwrap();
+    assert!(bytes > 0);
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), bytes);
+    assert!(crate::audio_mastering::read_wave(&output).is_ok());
+}
+
+#[test]
+fn gpu_fft_threshold_routes_at_the_runtime_configured_boundary() {
+    // Regression: the GPU matrix-DFT routing threshold was a fixed 4096
+    // constant. It is now a runtime parameter: the same workload is admitted
+    // or refused purely by the configured value.
+    let gib = 1024u64 * 1024 * 1024;
+    let host_cap = MemoryCapacity {
+        system_total: 32 * gib,
+        system_available: 24 * gib,
+        accelerator_total: 16 * gib,
+        accelerator_available: 12 * gib,
+        unified: false,
+    };
+    let policy = BudgetPolicy::new(ResourceMode::Standard, host_cap);
+    let gpu = discrete_gpu();
+    let admitted = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        4096,
+        64,
+        false,
+        policy,
+    );
+    assert!(admitted.use_gpu);
+    let refused = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        1024,
+        64,
+        false,
+        policy,
+    );
+    assert!(!refused.use_gpu);
+    assert_eq!(refused.planned_backend, "multicore_cpu");
+    let reason = refused.fallback_reason.as_deref().unwrap();
+    assert!(reason.contains("threshold"), "{reason}");
+    assert!(reason.contains("1024"), "{reason}");
+}
+
+#[test]
+fn gpu_batch_frames_follows_the_runtime_request_and_measured_budget() {
+    // Regression: GPU STFT batches were clamped to a fixed 64-frame ceiling.
+    // An explicit runtime request above that ceiling is honoured, and
+    // automatic sizing (0) scales against the measured R16 budget instead.
+    let gib = 1024u64 * 1024 * 1024;
+    let host_cap = MemoryCapacity {
+        system_total: 32 * gib,
+        system_available: 24 * gib,
+        accelerator_total: 16 * gib,
+        accelerator_available: 12 * gib,
+        unified: false,
+    };
+    let policy = BudgetPolicy::new(ResourceMode::Standard, host_cap);
+    let gpu = discrete_gpu();
+    let explicit = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        4096,
+        512,
+        false,
+        policy,
+    );
+    assert!(explicit.use_gpu);
+    assert_eq!(explicit.max_batch, 512);
+    let automatic = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        4096,
+        0,
+        false,
+        policy,
+    );
+    assert!(automatic.use_gpu);
+    assert!(
+        automatic.max_batch > 512,
+        "automatic batch still clamped: {}",
+        automatic.max_batch
+    );
+    let half = 2048 / 2 + 1;
+    let matrix_bytes = 4 * 2 * half * 2048 * 2;
+    let per_frame_bytes = (2048 + 2 * half) * 4;
+    assert_eq!(
+        explicit.working_set_bytes,
+        matrix_bytes + per_frame_bytes * 512
+    );
+    assert_eq!(
+        automatic.working_set_bytes,
+        matrix_bytes + per_frame_bytes * automatic.max_batch as u64
+    );
+}
+
+#[test]
+fn gpu_matrix_dispatch_covers_linux_and_windows_hosts() {
+    // Regression: GPU matrix support was hard-coded to Linux. The CUDA driver
+    // API is ABI-identical on Windows (nvcuda.dll exports the same driver
+    // symbols), so the dispatch gate covers both hosts and any other platform
+    // falls back truthfully at runtime.
+    assert!(cfg!(any(target_os = "linux", windows)));
+    let a = vec![1.0f32; 16];
+    let b = vec![1.0f32; 16];
+    match disc_os_ffi::compute::matmul_gpu(&a, &b, 4, 4, 4) {
+        Ok(out) => assert!(out.iter().all(|value| *value == 4.0)),
+        Err(err) => assert!(!err.is_empty()),
     }
 }
