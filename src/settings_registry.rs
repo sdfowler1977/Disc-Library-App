@@ -474,6 +474,8 @@ pub enum Unit {
     FramesPerSecond,
     /// Pixels.
     Pixels,
+    /// Pixels per second.
+    PixelsPerSecond,
     /// Kilobits per second.
     KilobitsPerSecond,
     /// Milliseconds.
@@ -517,6 +519,7 @@ impl Unit {
             Unit::None => "none",
             Unit::FramesPerSecond => "frames per second",
             Unit::Pixels => "pixels",
+            Unit::PixelsPerSecond => "pixels per second",
             Unit::KilobitsPerSecond => "kilobits per second",
             Unit::Milliseconds => "milliseconds",
             Unit::Seconds => "seconds",
@@ -1340,6 +1343,10 @@ pub enum Rule {
     SourceBalanceSyncJson,
     /// Optional JSON object mapping source keys to per-source render delays.
     RenderDelaySourcesJson,
+    /// Optional JSON object mapping source keys to per-source scroll specs.
+    ScrollSourcesJson,
+    /// Optional JSON text describing per-axis scroll bounds (empty means no bounds).
+    ScrollBoundsJson,
     /// Optional JSON object or array mapping Cineon timeline reel names to media paths.
     CineonSourcesJson,
     /// Optional JSON object mapping SGI timeline reel names to media paths.
@@ -1729,6 +1736,14 @@ impl Rule {
             Rule::RenderDelaySourcesJson => match value.as_text() {
                 Some(text) => crate::render_delay_filter::validate_sources_json(text),
                 None => Err("render_delay.sources must be JSON text".to_owned()),
+            },
+            Rule::ScrollSourcesJson => match value.as_text() {
+                Some(text) => crate::source_scroll_filter::validate_sources_json(text),
+                None => Err("source_scroll.sources must be JSON text".to_owned()),
+            },
+            Rule::ScrollBoundsJson => match value.as_text() {
+                Some(text) => crate::source_scroll_filter::ScrollBounds::validate_json_text(text),
+                None => Err("source_scroll.bounds must be JSON text".to_owned()),
             },
             Rule::CineonSourcesJson => match value.as_text() {
                 Some(text) => validate_cineon_sources_json(text),
@@ -5163,6 +5178,69 @@ fn validate_render_delay_setting(
     Ok(())
 }
 
+fn validate_source_scroll_setting(
+    registry: &SettingsRegistry,
+    field: &str,
+    value: &SettingValue,
+) -> Result<(), String> {
+    use crate::source_scroll_filter::{ScrollBounds, ScrollEdgeMode};
+    let mut spec = source_scroll_spec(registry)?;
+    match field {
+        "enabled" => {
+            spec.enabled = value
+                .as_bool()
+                .ok_or("source_scroll.enabled must be boolean")?;
+            spec.validate()?;
+        }
+        "speed_x" => {
+            spec.speed_x = value
+                .as_float()
+                .ok_or("source_scroll.speed_x must be a number")?;
+            spec.validate()?;
+        }
+        "speed_y" => {
+            spec.speed_y = value
+                .as_float()
+                .ok_or("source_scroll.speed_y must be a number")?;
+            spec.validate()?;
+        }
+        "edge_mode" => {
+            spec.edge_mode = ScrollEdgeMode::parse(
+                value
+                    .as_text()
+                    .ok_or("source_scroll.edge_mode must be text")?,
+            )?;
+            spec.validate()?;
+        }
+        "paused" => {
+            spec.paused = value
+                .as_bool()
+                .ok_or("source_scroll.paused must be boolean")?;
+            spec.validate()?;
+        }
+        "bounds" => {
+            spec.bounds = ScrollBounds::from_json_text(
+                value
+                    .as_text()
+                    .ok_or("source_scroll.bounds must be JSON text")?,
+            )?;
+            spec.validate()?;
+        }
+        "sources" => {
+            let raw = value
+                .as_text()
+                .ok_or("source_scroll.sources must be JSON text")?;
+            let sources = crate::source_scroll_filter::parse_sources_json(raw)?;
+            for (source, own) in &sources {
+                own.validate()
+                    .map_err(|err| format!("source_scroll.sources entry {source:?}: {err}"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The per-source delays the registry carries.
 ///
 /// A source named here carries its own delay instead of the default one.
@@ -5173,6 +5251,61 @@ pub fn render_delay_sources(
         .get_text("render_delay.sources")
         .map_err(|err| err.to_string())?;
     crate::render_delay_filter::parse_sources_json(&raw)
+}
+
+/// The scroll every studio source carries until a source is given its own.
+///
+/// The values come from the settings registry, so the scroll is changed from
+/// the panel, the command line or the served surface, and the change is kept
+/// across restarts.
+pub fn source_scroll_spec(
+    registry: &SettingsRegistry,
+) -> Result<crate::source_scroll_filter::ScrollSpec, String> {
+    use crate::source_scroll_filter::{ScrollBounds, ScrollEdgeMode, ScrollSpec};
+    let enabled = registry
+        .get_bool("source_scroll.enabled")
+        .map_err(|err| err.to_string())?;
+    let speed_x = registry
+        .get_float("source_scroll.speed_x")
+        .map_err(|err| err.to_string())?;
+    let speed_y = registry
+        .get_float("source_scroll.speed_y")
+        .map_err(|err| err.to_string())?;
+    let edge_mode = ScrollEdgeMode::parse(
+        &registry
+            .get_text("source_scroll.edge_mode")
+            .map_err(|err| err.to_string())?,
+    )?;
+    let paused = registry
+        .get_bool("source_scroll.paused")
+        .map_err(|err| err.to_string())?;
+    let bounds = ScrollBounds::from_json_text(
+        &registry
+            .get_text("source_scroll.bounds")
+            .map_err(|err| err.to_string())?,
+    )?;
+    let spec = ScrollSpec {
+        enabled,
+        speed_x,
+        speed_y,
+        edge_mode,
+        bounds,
+        paused,
+    };
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// The per-source scrolls the registry carries.
+///
+/// A source named here carries its own scroll instead of the default one.
+pub fn source_scroll_sources(
+    registry: &SettingsRegistry,
+) -> Result<BTreeMap<String, crate::source_scroll_filter::ScrollSpec>, String> {
+    let raw = registry
+        .get_text("source_scroll.sources")
+        .map_err(|err| err.to_string())?;
+    crate::source_scroll_filter::parse_sources_json(&raw)
 }
 
 fn canonicalize_setting_value(key: &str, value: SettingValue) -> SettingValue {
@@ -5622,6 +5755,14 @@ impl SettingsRegistry {
         if strict_write {
             if let Some(field) = descriptor.key.strip_prefix("render_delay.") {
                 validate_render_delay_setting(self, field, value).map_err(|reason| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    }
+                })?;
+            }
+            if let Some(field) = descriptor.key.strip_prefix("source_scroll.") {
+                validate_source_scroll_setting(self, field, value).map_err(|reason| {
                     RegistryError::Refused {
                         key: descriptor.key.to_owned(),
                         reason,
@@ -7541,6 +7682,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "render_delay",
         "Hold a studio source's pictures back so it lines up with the other sources (set, clear, status, list; source, delay_ms, delay_frames, unit, enabled, frame_rate_num, frame_rate_den)",
+        r#"{}"#,
+    ),
+    (
+        "source_scroll",
+        "Scroll a studio source's picture over time in any direction (set, clear, pause, resume, reset, status, list; source, speed_x, speed_y, edge_mode, bounds_x, bounds_y, paused, enabled)",
         r#"{}"#,
     ),
     (
@@ -15931,6 +16077,16 @@ static STUDIO_BOOLS: &[(&str, &str, bool)] = &[
         false,
     ),
     (
+        "source_scroll.enabled",
+        "Scroll studio source pictures over time",
+        false,
+    ),
+    (
+        "source_scroll.paused",
+        "Hold the scrolling sources where they stand",
+        false,
+    ),
+    (
         "stream.auto_reconnect",
         "Reconnect automatically on drop",
         true,
@@ -16918,6 +17074,20 @@ static STUDIO_INTS: &[(&str, &str, i64, Unit, Rule)] = &[
 
 static STUDIO_FLOATS_PRE: &[(&str, &str, f64, Unit, Rule)] = &[
     (
+        "source_scroll.speed_x",
+        "Default scroll speed across the picture horizontally",
+        0.0,
+        Unit::PixelsPerSecond,
+        Rule::AnyFloat,
+    ),
+    (
+        "source_scroll.speed_y",
+        "Default scroll speed across the picture vertically",
+        0.0,
+        Unit::PixelsPerSecond,
+        Rule::AnyFloat,
+    ),
+    (
         "audio.noise_suppression_level_db",
         "Noise suppression level",
         -30.0,
@@ -17578,6 +17748,36 @@ static STUDIO_SPECS_19: &[DescriptorSpec] = &[
         Unit::Choice,
         DefaultSpec::Text("milliseconds"),
         Rule::Choice(&["milliseconds", "frames"]),
+        BOTH_MODES,
+        2,
+    ),
+    DescriptorSpec::new(
+        "source_scroll.sources",
+        "Per-source scroll specs JSON (keyed by source ID)",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::ScrollSourcesJson,
+        BOTH_MODES,
+        2,
+    ),
+    DescriptorSpec::new(
+        "source_scroll.edge_mode",
+        "Default scroll edge mode (wrap tiles the picture; transparent leaves the edges empty)",
+        ValueType::Text,
+        Unit::Choice,
+        DefaultSpec::Text("transparent"),
+        Rule::Choice(&["wrap", "transparent"]),
+        BOTH_MODES,
+        2,
+    ),
+    DescriptorSpec::new(
+        "source_scroll.bounds",
+        "Default scroll bounds JSON (optional {x:{min,max},y:{min,max}} pixel window)",
+        ValueType::Text,
+        Unit::None,
+        DefaultSpec::Text(""),
+        Rule::ScrollBoundsJson,
         BOTH_MODES,
         2,
     ),
