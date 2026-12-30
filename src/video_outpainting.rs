@@ -1,10 +1,11 @@
 //! Canvas extension in the source's sample space. Neighbours are always original
 //! pictures. Only the immediately preceding result may provide a synthetic prior.
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 pub type Pixel = [u16; 4];
 type R<T> = Result<T, String>;
-type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Extension {
@@ -186,47 +187,76 @@ fn buffer<T: Clone>(len: usize, value: T) -> R<Vec<T>> {
     Ok(data)
 }
 
-// Claim independent strips dynamically, then assemble by index. Do not reduce
-// a requested team to the host core count, or silently retry on spawn failure.
+#[derive(Default)]
+struct RenderMeter {
+    cpu_workers: AtomicUsize,
+    cpu_vector_calls: AtomicUsize,
+    cpu_vector_samples: AtomicUsize,
+    cpu_vector_backend: Mutex<Option<&'static str>>,
+}
+
+impl RenderMeter {
+    fn parallel(&self, workers: usize) {
+        self.cpu_workers.fetch_max(workers, Ordering::Relaxed);
+    }
+
+    fn vector(&self, backend: &'static str, samples: usize) {
+        if backend == "cpu_scalar" {
+            return;
+        }
+        self.cpu_vector_calls.fetch_add(1, Ordering::Relaxed);
+        self.cpu_vector_samples
+            .fetch_add(samples, Ordering::Relaxed);
+        let mut selected = self
+            .cpu_vector_backend
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if selected.is_none() {
+            *selected = Some(backend);
+        }
+    }
+
+    fn vector_backend(&self) -> Option<&'static str> {
+        *self
+            .cpu_vector_backend
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+// Share the product compute pool for bounded multicore scheduling, preserve
+// deterministic input-order assembly, and keep explicit worker requests intact.
 fn parallel<T: Send>(
     jobs: usize,
-    workers: usize,
+    requested_workers: usize,
+    explicit_workers: bool,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
+    meter: &RenderMeter,
     work: impl Fn(usize) -> R<T> + Sync,
 ) -> R<Vec<T>> {
-    if workers == 1 {
-        return (0..jobs).map(work).collect();
+    if jobs == 0 {
+        return Ok(Vec::new());
     }
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        let mut threads = Vec::new();
-        threads
-            .try_reserve_exact(workers)
-            .map_err(|e| format!("Invalid worker count: {e}"))?;
-        let task = || {
-            let mut results = Vec::new();
-            loop {
-                let job = next.fetch_add(1, Ordering::Relaxed);
-                if job >= jobs {
-                    break;
-                }
-                results.push((job, work(job)?));
-            }
-            Ok::<_, String>(results)
-        };
-        for _ in 1..workers {
-            threads.push(
-                std::thread::Builder::new()
-                    .spawn_scoped(scope, task)
-                    .map_err(|e| format!("Cannot start outpainting worker: {e}"))?,
-            );
-        }
-        let mut results = task()?;
-        for thread in threads {
-            results.extend(thread.join().map_err(|_| "Outpainting worker failed")??);
-        }
-        results.sort_unstable_by_key(|p| p.0);
-        Ok(results.into_iter().map(|p| p.1).collect())
-    })
+    let workers = if explicit_workers {
+        requested_workers
+    } else {
+        topology.cpu_cores.max(1)
+    };
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(jobs)
+        .map_err(|e| format!("Outpainting dispatch allocation failed: {e}"))?;
+    items.extend(0..jobs);
+    let (results, receipt) = crate::media_pipeline::compute::parallel_map_workers(
+        topology,
+        "video_outpainting",
+        workers,
+        explicit_workers,
+        &items,
+        |job| work(*job),
+    );
+    meter.parallel(receipt.threads);
+    results.into_iter().collect()
 }
 
 fn mix(a: Pixel, b: Pixel, weight: f64) -> Pixel {
@@ -238,6 +268,221 @@ fn mix(a: Pixel, b: Pixel, weight: f64) -> Pixel {
 
 fn error(a: Pixel, b: Pixel) -> u64 {
     (0..4).map(|i| u64::from(a[i].abs_diff(b[i]))).sum()
+}
+
+fn rgba_distance(
+    a: &[Pixel],
+    b: &[Pixel],
+    allow_simd: bool,
+    squared: bool,
+    meter: &RenderMeter,
+) -> u128 {
+    let (rgb, backend) =
+        disc_os_ffi::simd_kernels::diff_metrics_rgba16_pixels_with_backend(a, b, allow_simd);
+    meter.vector(backend, a.len());
+    if squared {
+        rgb.sq_sum_16
+            + a.iter()
+                .zip(b)
+                .map(|(left, right)| {
+                    let delta = u128::from(left[3].abs_diff(right[3]));
+                    delta * delta
+                })
+                .sum::<u128>()
+    } else {
+        rgb.abs_sum_16
+            + a.iter()
+                .zip(b)
+                .map(|(left, right)| u128::from(left[3].abs_diff(right[3])))
+                .sum::<u128>()
+    }
+}
+
+/// A global, low-frequency scene model for the unseen canvas. The six-term
+/// quadratic surface captures broad lighting and curvature while its measured
+/// fit confidence keeps textured or moving regions under exemplar control.
+#[derive(Clone, Copy)]
+struct GlobalGuidance {
+    coefficients: [[f64; 6]; 4],
+    confidence: [f64; 4],
+    width: usize,
+    height: usize,
+}
+
+impl GlobalGuidance {
+    fn basis(x: f64, y: f64) -> [f64; 6] {
+        [1.0, x, y, x * x, x * y, y * y]
+    }
+
+    fn coordinates(x: f64, y: f64, width: usize, height: usize) -> (f64, f64) {
+        let sx = width.saturating_sub(1).max(1) as f64;
+        let sy = height.saturating_sub(1).max(1) as f64;
+        (2.0 * x / sx - 1.0, 2.0 * y / sy - 1.0)
+    }
+
+    fn fit(
+        pixels: &[Pixel],
+        width: usize,
+        height: usize,
+        spacing: usize,
+        stop: Stop<'_>,
+    ) -> R<Self> {
+        let mut normal = [[0.0; 6]; 6];
+        let mut rhs = [[0.0; 4]; 6];
+        let mut means = [0.0; 4];
+        let mut squares = [0.0; 4];
+        let spacing = spacing.div_ceil(2).max(1);
+        let mut samples = 0usize;
+        for top in (0..height).step_by(spacing) {
+            check(stop)?;
+            let bottom = top.saturating_add(spacing).min(height);
+            let y = top + (bottom - top - 1) / 2;
+            for left in (0..width).step_by(spacing) {
+                let right = left.saturating_add(spacing).min(width);
+                let x = left + (right - left - 1) / 2;
+                let pixel = pixels[y * width + x];
+                let (x, y) = Self::coordinates(x as f64, y as f64, width, height);
+                let terms = Self::basis(x, y);
+                for row in 0..6 {
+                    for column in 0..6 {
+                        normal[row][column] += terms[row] * terms[column];
+                    }
+                    for channel in 0..4 {
+                        rhs[row][channel] += terms[row] * f64::from(pixel[channel]);
+                    }
+                }
+                for channel in 0..4 {
+                    let value = f64::from(pixel[channel]);
+                    means[channel] += value;
+                    squares[channel] += value * value;
+                }
+                samples += 1;
+            }
+        }
+        let count = samples.max(1) as f64;
+        means.iter_mut().for_each(|value| *value /= count);
+
+        // A ridge smaller than one sample's least-significant squared unit
+        // makes degenerate one-row and one-column images well-defined without
+        // changing a full-rank fit at 16-bit sample precision.
+        for (index, row) in normal.iter_mut().enumerate().skip(1) {
+            row[index] += 1.0e-8;
+        }
+        let mut augmented = [[0.0; 10]; 6];
+        for row in 0..6 {
+            augmented[row][..6].copy_from_slice(&normal[row]);
+            augmented[row][6..].copy_from_slice(&rhs[row]);
+        }
+        let mut solved =
+            samples >= 6 && width.div_ceil(spacing) >= 3 && height.div_ceil(spacing) >= 3;
+        for pivot in 0..6 {
+            if !solved {
+                break;
+            }
+            let best = (pivot..6).max_by(|&a, &b| {
+                augmented[a][pivot]
+                    .abs()
+                    .total_cmp(&augmented[b][pivot].abs())
+            });
+            let Some(best) = best else {
+                solved = false;
+                break;
+            };
+            if augmented[best][pivot].abs() < 1.0e-12 {
+                solved = false;
+                break;
+            }
+            augmented.swap(pivot, best);
+            let divisor = augmented[pivot][pivot];
+            for column in pivot..10 {
+                augmented[pivot][column] /= divisor;
+            }
+            for row in 0..6 {
+                if row == pivot {
+                    continue;
+                }
+                let factor = augmented[row][pivot];
+                for column in pivot..10 {
+                    augmented[row][column] -= factor * augmented[pivot][column];
+                }
+            }
+        }
+
+        let mut coefficients = [[0.0; 6]; 4];
+        if solved {
+            for term in 0..6 {
+                for channel in 0..4 {
+                    coefficients[channel][term] = augmented[term][6 + channel];
+                }
+            }
+        }
+        let confidence = if solved {
+            let mut residual = [0.0; 4];
+            for top in (0..height).step_by(spacing) {
+                check(stop)?;
+                let bottom = top.saturating_add(spacing).min(height);
+                let y = top + (bottom - top - 1) / 2;
+                for left in (0..width).step_by(spacing) {
+                    let right = left.saturating_add(spacing).min(width);
+                    let x = left + (right - left - 1) / 2;
+                    let pixel = pixels[y * width + x];
+                    let (x, y) = Self::coordinates(x as f64, y as f64, width, height);
+                    let terms = Self::basis(x, y);
+                    for channel in 0..4 {
+                        let predicted = coefficients[channel]
+                            .iter()
+                            .zip(terms)
+                            .map(|(coefficient, term)| coefficient * term)
+                            .sum::<f64>();
+                        let error = f64::from(pixel[channel]) - predicted;
+                        residual[channel] += error * error;
+                    }
+                }
+            }
+            std::array::from_fn(|channel| {
+                let variance = squares[channel] - count * means[channel] * means[channel];
+                if variance <= f64::EPSILON {
+                    if residual[channel] <= f64::EPSILON {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    (1.0 - residual[channel] / variance).clamp(0.0, 1.0)
+                }
+            })
+        } else {
+            [0.0; 4]
+        };
+        Ok(Self {
+            coefficients,
+            confidence,
+            width,
+            height,
+        })
+    }
+
+    fn at(self, x: f64, y: f64) -> [f64; 4] {
+        let (x, y) = Self::coordinates(x, y, self.width, self.height);
+        let terms = Self::basis(x, y);
+        std::array::from_fn(|channel| {
+            self.coefficients[channel]
+                .iter()
+                .zip(terms)
+                .map(|(coefficient, term)| coefficient * term)
+                .sum()
+        })
+    }
+
+    fn delta(self, from: (f64, f64), to: (f64, f64)) -> [f64; 4] {
+        let a = self.at(from.0, from.1);
+        let b = self.at(to.0, to.1);
+        std::array::from_fn(|channel| b[channel] - a[channel])
+    }
+
+    fn mean_confidence(self) -> f64 {
+        self.confidence.iter().sum::<f64>() / self.confidence.len() as f64
+    }
 }
 
 fn smooth(x: f64) -> f64 {
@@ -271,6 +516,10 @@ impl Edge {
         start: usize,
         size: usize,
         opt: &Settings,
+        layout: Canvas,
+        guidance: &GlobalGuidance,
+        allow_simd: bool,
+        meter: &RenderMeter,
         stop: Stop<'_>,
     ) -> R<Vec<Pixel>> {
         let mut strip = buffer(size * self.extra, [0; 4])?;
@@ -280,6 +529,8 @@ impl Edge {
         // Test the original samples once per scan line, independently for
         // each channel. Do not infer a new slope from already clipped output.
         let mut ramps = buffer(size, [None; 4])?;
+        let mut known_samples = buffer(size, [0; 4])?;
+        let mut donor_samples = buffer(size, [0; 4])?;
         let support = self.extent.min(opt.patch_size.max(4));
         if support >= 4 {
             for (t, channels) in ramps.iter_mut().enumerate() {
@@ -336,10 +587,10 @@ impl Edge {
                     }
                     let d = (distance + j).min(self.extent);
                     for t in 0..size {
-                        let donor = input[self.at(offset + t, -(d as isize))];
-                        let delta = error(known(t, j), donor);
-                        cost += u128::from(delta * delta);
+                        known_samples[t] = known(t, j);
+                        donor_samples[t] = input[self.at(offset + t, -(d as isize))];
                     }
+                    cost += rgba_distance(&known_samples, &donor_samples, allow_simd, true, meter);
                     if cost >= best.0 {
                         break;
                     }
@@ -369,14 +620,36 @@ impl Edge {
                     let agreement = 1.0 - (a - b).abs() / (a.abs() + b.abs() + 1.0);
                     a * agreement * agreement
                 });
+                let edge_index = self.at(
+                    start + t,
+                    if depth == 0 { -1 } else { (depth - 1) as isize },
+                );
+                let edge_point = (
+                    (edge_index % layout.width) as isize - layout.left as isize,
+                    (edge_index / layout.width) as isize - layout.top as isize,
+                );
                 for j in 0..run {
                     let donor = input[self.at(offset + t, -((distance - j) as isize))];
+                    let destination_index = self.at(start + t, (depth + j) as isize);
+                    let destination_point = (
+                        (destination_index % layout.width) as isize - layout.left as isize,
+                        (destination_index / layout.width) as isize - layout.top as isize,
+                    );
+                    let global_delta = guidance.delta(
+                        (edge_point.0 as f64, edge_point.1 as f64),
+                        (destination_point.0 as f64, destination_point.1 as f64),
+                    );
                     let corrected = std::array::from_fn(|c| {
                         let residual = f64::from(last[c]) - f64::from(prior[c]);
-                        let prediction = f64::from(last[c]) + slope[c] * (j + 1) as f64;
+                        let local_trend = slope[c] * (j + 1) as f64;
+                        let trend = local_trend * (1.0 - guidance.confidence[c])
+                            + global_delta[c] * guidance.confidence[c];
+                        let prediction = f64::from(last[c]) + trend;
                         let variation = f64::from(donor[c]) - f64::from(prior[c]);
-                        let gain = (variation - slope[c] * (j + 1) as f64).abs();
-                        let confidence = 1.0 / (1.0 + gain / (slope[c].abs() + 1.0));
+                        let gain = (variation - local_trend).abs();
+                        let local_confidence = 1.0 / (1.0 + gain / (slope[c].abs() + 1.0));
+                        let confidence = local_confidence * (1.0 - guidance.confidence[c])
+                            + guidance.confidence[c];
                         let shifted = f64::from(donor[c]) + residual;
                         (shifted + (prediction - shifted) * confidence).round() as u16
                     });
@@ -401,7 +674,16 @@ impl Edge {
     }
 }
 
-fn quilt(canvas: &mut [Pixel], edges: [Edge; 2], opt: &Settings, stop: Stop<'_>) -> R<()> {
+fn quilt(
+    canvas: &mut [Pixel],
+    edges: [Edge; 2],
+    layout: Canvas,
+    guidance: &GlobalGuidance,
+    opt: &Settings,
+    topology: &crate::media_pipeline::compute::ComputeTopology,
+    meter: &RenderMeter,
+    stop: Stop<'_>,
+) -> R<()> {
     let overlap = opt.patch_size / 3;
     let step = opt.patch_size - overlap;
     let count = |e: Edge| {
@@ -416,21 +698,38 @@ fn quilt(canvas: &mut [Pixel], edges: [Edge; 2], opt: &Settings, stop: Stop<'_>)
     if jobs == 0 {
         return Ok(());
     }
-    let strips = parallel(jobs, opt.worker_count(), |job| {
-        let (edge, k) = if job < first {
-            (edges[0], job)
-        } else {
-            (edges[1], job - first)
-        };
-        let start = k * step;
-        let size = (edge.span - start).min(opt.patch_size);
-        Ok((
-            edge,
-            start,
-            size,
-            edge.strip(canvas, start, size, opt, stop)?,
-        ))
-    })?;
+    let strips = parallel(
+        jobs,
+        opt.worker_count(),
+        opt.workers != 0,
+        topology,
+        meter,
+        |job| {
+            let (edge, k) = if job < first {
+                (edges[0], job)
+            } else {
+                (edges[1], job - first)
+            };
+            let start = k * step;
+            let size = (edge.span - start).min(opt.patch_size);
+            Ok((
+                edge,
+                start,
+                size,
+                edge.strip(
+                    canvas,
+                    start,
+                    size,
+                    opt,
+                    layout,
+                    guidance,
+                    topology.accelerators_enabled,
+                    meter,
+                    stop,
+                )?,
+            ))
+        },
+    )?;
     for (edge, start, size, pixels) in strips {
         check(stop)?;
         for (j, row) in pixels.chunks_exact(size).enumerate() {
@@ -470,6 +769,8 @@ struct Match<'a> {
     current: &'a [Pixel],
     neighbour: &'a [Pixel],
     opt: &'a Settings,
+    allow_simd: bool,
+    meter: &'a RenderMeter,
 }
 
 impl Match<'_> {
@@ -488,19 +789,35 @@ impl Match<'_> {
         let h = self.layout.source_height;
         let x0 = x.max((-dx).max(0) as usize);
         let y0 = y.max((-dy).max(0) as usize);
-        let x1 = right.min(w.saturating_sub(dx.max(0) as usize));
-        let y1 = bottom.min(h.saturating_sub(dy.max(0) as usize));
-        let mut sum = 0u64;
+        let x1 = right.min(w.saturating_sub(dx.max(0) as usize)).max(x0);
+        let y1 = bottom.min(h.saturating_sub(dy.max(0) as usize)).max(y0);
+        let mut sum = 0u128;
         let mut count = 0u64;
-        for row in (y0..y1).step_by(step) {
-            let a = row * w;
-            let b = (row as isize + dy) as usize * w;
-            for col in (x0..x1).step_by(step) {
-                sum += error(
-                    self.current[a + col],
-                    self.neighbour[b + (col as isize + dx) as usize],
+        if step == 1 {
+            for row in y0..y1 {
+                let a = row * w + x0;
+                let b = (row as isize + dy) as usize * w + (x0 as isize + dx) as usize;
+                let length = x1 - x0;
+                sum += rgba_distance(
+                    &self.current[a..a + length],
+                    &self.neighbour[b..b + length],
+                    self.allow_simd,
+                    false,
+                    self.meter,
                 );
-                count += 1;
+                count += length as u64;
+            }
+        } else {
+            for row in (y0..y1).step_by(step) {
+                let a = row * w;
+                let b = (row as isize + dy) as usize * w;
+                for col in (x0..x1).step_by(step) {
+                    sum += u128::from(error(
+                        self.current[a + col],
+                        self.neighbour[b + (col as isize + dx) as usize],
+                    ));
+                    count += 1;
+                }
             }
         }
         let coverage = (x1.saturating_sub(x0) * y1.saturating_sub(y0)) as f64
@@ -604,6 +921,12 @@ pub struct Metrics {
     pub revealed_pixels: u64,
     pub propagated_pixels: u64,
     pub excluded_neighbours: usize,
+    pub cpu_workers: usize,
+    pub cpu_vector_backend: Option<&'static str>,
+    pub cpu_vector_calls: usize,
+    pub cpu_vector_samples: usize,
+    pub cpu_vector_accelerators_enabled: bool,
+    pub global_guidance_confidence: f64,
 }
 
 struct Reference<'a> {
@@ -631,6 +954,8 @@ impl Settings {
         frames: &[&[Pixel]],
         center: usize,
         prior: Option<&[Pixel]>,
+        topology: &crate::media_pipeline::compute::ComputeTopology,
+        meter: &RenderMeter,
         stop: Stop<'_>,
     ) -> R<Metrics> {
         let mut stats = Metrics::default();
@@ -646,6 +971,8 @@ impl Settings {
                         current: frames[center],
                         neighbour: other,
                         opt: self,
+                        allow_simd: topology.accelerators_enabled,
+                        meter,
                     },
                 )
             })
@@ -653,9 +980,14 @@ impl Settings {
         if pairs.is_empty() {
             return Ok(stats);
         }
-        let motions = parallel(pairs.len(), self.worker_count(), |i| {
-            pairs[i].1.global(stop)
-        })?;
+        let motions = parallel(
+            pairs.len(),
+            self.worker_count(),
+            self.workers != 0,
+            topology,
+            meter,
+            |i| pairs[i].1.global(stop),
+        )?;
         let mut refs = Vec::new();
         for past in [true, false] {
             let mut side = pairs
@@ -697,88 +1029,104 @@ impl Settings {
                 }
             }
         }
-        let offsets = parallel(blocks.len(), self.worker_count(), |i| {
-            check(stop)?;
-            let (bx, by) = blocks[i];
-            let x = (bx * p + p / 2).min(c.source_width - 1);
-            let y = (by * p + p / 2).min(c.source_height - 1);
-            Ok(refs
-                .iter()
-                .map(|r| r.pair.local(x, y, r.motion))
-                .collect::<Vec<_>>())
-        })?;
+        let offsets = parallel(
+            blocks.len(),
+            self.worker_count(),
+            self.workers != 0,
+            topology,
+            meter,
+            |i| {
+                check(stop)?;
+                let (bx, by) = blocks[i];
+                let x = (bx * p + p / 2).min(c.source_width - 1);
+                let y = (by * p + p / 2).min(c.source_height - 1);
+                Ok(refs
+                    .iter()
+                    .map(|r| r.pair.local(x, y, r.motion))
+                    .collect::<Vec<_>>())
+            },
+        )?;
         let mut index = std::collections::BTreeMap::new();
         for (pos, field) in blocks.into_iter().zip(offsets) {
             index.insert(pos, field);
         }
-        let strips = parallel(c.height, self.worker_count(), |row| {
-            check(stop)?;
-            let y = row as isize - c.top as isize;
-            let by = (y.clamp(0, c.source_height as isize - 1) as usize) / p;
-            let mut results = Vec::new();
-            for col in 0..c.width {
-                if c.inside(col, row) {
-                    continue;
-                }
-                let x = col as isize - c.left as isize;
-                let bx = (x.clamp(0, c.source_width as isize - 1) as usize) / p;
-                let field = &index[&(bx, by)];
-                let mut seen = [0.0; 4];
-                let mut total = 0.0;
-                let mut confidence = 0.0_f64;
-                let mut history = None;
-                for (r, m) in refs.iter().zip(field) {
-                    let trust = self.confidence(m.cost);
-                    if trust == 0.0 {
+        let strips = parallel(
+            c.height,
+            self.worker_count(),
+            self.workers != 0,
+            topology,
+            meter,
+            |row| {
+                check(stop)?;
+                let y = row as isize - c.top as isize;
+                let by = (y.clamp(0, c.source_height as isize - 1) as usize) / p;
+                let mut results = Vec::new();
+                for col in 0..c.width {
+                    if c.inside(col, row) {
                         continue;
                     }
-                    let (u, v) = (x + m.dx, y + m.dy);
-                    if (0..c.source_width as isize).contains(&u)
-                        && (0..c.source_height as isize).contains(&v)
-                    {
-                        let observed = r.pair.neighbour[v as usize * c.source_width + u as usize];
-                        let weight = trust / r.distance as f64;
-                        for i in 0..4 {
-                            seen[i] += f64::from(observed[i]) * weight;
+                    let x = col as isize - c.left as isize;
+                    let bx = (x.clamp(0, c.source_width as isize - 1) as usize) / p;
+                    let field = &index[&(bx, by)];
+                    let mut seen = [0.0; 4];
+                    let mut total = 0.0;
+                    let mut confidence = 0.0_f64;
+                    let mut history = None;
+                    for (r, m) in refs.iter().zip(field) {
+                        let trust = self.confidence(m.cost);
+                        if trust == 0.0 {
+                            continue;
                         }
-                        total += weight;
-                        confidence = confidence.max(trust);
-                    } else if r.previous {
-                        if let Some(old) = prior {
-                            let (px, py) = (u + c.left as isize, v + c.top as isize);
-                            if (0..c.width as isize).contains(&px)
-                                && (0..c.height as isize).contains(&py)
-                            {
-                                history = Some((old[py as usize * c.width + px as usize], trust));
+                        let (u, v) = (x + m.dx, y + m.dy);
+                        if (0..c.source_width as isize).contains(&u)
+                            && (0..c.source_height as isize).contains(&v)
+                        {
+                            let observed =
+                                r.pair.neighbour[v as usize * c.source_width + u as usize];
+                            let weight = trust / r.distance as f64;
+                            for i in 0..4 {
+                                seen[i] += f64::from(observed[i]) * weight;
+                            }
+                            total += weight;
+                            confidence = confidence.max(trust);
+                        } else if r.previous {
+                            if let Some(old) = prior {
+                                let (px, py) = (u + c.left as isize, v + c.top as isize);
+                                if (0..c.width as isize).contains(&px)
+                                    && (0..c.height as isize).contains(&py)
+                                {
+                                    history =
+                                        Some((old[py as usize * c.width + px as usize], trust));
+                                }
                             }
                         }
                     }
+                    let at = row * c.width + col;
+                    let current = canvas[at];
+                    if total > 0.0 {
+                        results.push((
+                            at,
+                            mix(
+                                current,
+                                seen.map(|s| (s / total).round() as u16),
+                                self.temporal_strength * confidence,
+                            ),
+                            true,
+                        ));
+                    } else if let Some((old, trust)) = history {
+                        // A finite window's worth of history, with a fresh spatial
+                        // contribution on every picture (no indefinite freeze).
+                        let weight = refs.len() as f64 / (refs.len() + 1) as f64;
+                        results.push((
+                            at,
+                            mix(current, old, self.temporal_strength * trust * weight),
+                            false,
+                        ));
+                    }
                 }
-                let at = row * c.width + col;
-                let current = canvas[at];
-                if total > 0.0 {
-                    results.push((
-                        at,
-                        mix(
-                            current,
-                            seen.map(|s| (s / total).round() as u16),
-                            self.temporal_strength * confidence,
-                        ),
-                        true,
-                    ));
-                } else if let Some((old, trust)) = history {
-                    // A finite window's worth of history, with a fresh spatial
-                    // contribution on every picture (no indefinite freeze).
-                    let weight = refs.len() as f64 / (refs.len() + 1) as f64;
-                    results.push((
-                        at,
-                        mix(current, old, self.temporal_strength * trust * weight),
-                        false,
-                    ));
-                }
-            }
-            Ok(results)
-        })?;
+                Ok(results)
+            },
+        )?;
         for (at, value, revealed) in strips.into_iter().flatten() {
             canvas[at] = value;
             if revealed {
@@ -801,7 +1149,33 @@ impl Settings {
         previous_canvas: Option<&[Pixel]>,
         stop: Stop<'_>,
     ) -> R<(Vec<Pixel>, Metrics)> {
+        let topology =
+            crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+        self.render_with_topology(
+            width,
+            height,
+            frames,
+            center,
+            previous_canvas,
+            &topology,
+            stop,
+        )
+    }
+
+    /// Render with the already measured operation topology. Media adapters
+    /// can share one topology across every frame rather than rediscovering it.
+    pub fn render_with_topology(
+        &self,
+        width: usize,
+        height: usize,
+        frames: &[&[Pixel]],
+        center: usize,
+        previous_canvas: Option<&[Pixel]>,
+        topology: &crate::media_pipeline::compute::ComputeTopology,
+        stop: Stop<'_>,
+    ) -> R<(Vec<Pixel>, Metrics)> {
         check(stop)?;
+        let meter = RenderMeter::default();
         let c = self.canvas(width, height)?;
         let len = c.len()?;
         if center >= frames.len()
@@ -810,6 +1184,7 @@ impl Settings {
         {
             return Err("Frame window does not match the canvas".into());
         }
+        let guidance = GlobalGuidance::fit(frames[center], width, height, self.patch_size, stop)?;
         let mut out = buffer(len, [0; 4])?;
         let origin = c.top * c.width + c.left;
         for (y, row) in frames[center].chunks_exact(width).enumerate() {
@@ -835,7 +1210,11 @@ impl Settings {
                     ..sides
                 },
             ],
+            c,
+            &guidance,
             self,
+            topology,
+            &meter,
             stop,
         )?;
         let ends = Edge {
@@ -857,10 +1236,23 @@ impl Settings {
                     ..ends
                 },
             ],
+            c,
+            &guidance,
             self,
+            topology,
+            &meter,
             stop,
         )?;
-        let stats = self.temporal(c, &mut out, frames, center, previous_canvas, stop)?;
+        let mut stats = self.temporal(
+            c,
+            &mut out,
+            frames,
+            center,
+            previous_canvas,
+            topology,
+            &meter,
+            stop,
+        )?;
         if !self.protect_source && self.feather > 0 && self.blend > 0.0 {
             for y in 0..height {
                 check(stop)?;
@@ -888,6 +1280,12 @@ impl Settings {
             }
         }
         check(stop)?;
+        stats.cpu_workers = meter.cpu_workers.load(Ordering::Relaxed);
+        stats.cpu_vector_backend = meter.vector_backend();
+        stats.cpu_vector_calls = meter.cpu_vector_calls.load(Ordering::Relaxed);
+        stats.cpu_vector_samples = meter.cpu_vector_samples.load(Ordering::Relaxed);
+        stats.cpu_vector_accelerators_enabled = topology.accelerators_enabled;
+        stats.global_guidance_confidence = guidance.mean_confidence();
         Ok((out, stats))
     }
 }
@@ -1045,6 +1443,147 @@ mod tests {
         for (i, &pixel) in pixels.iter().enumerate() {
             assert_eq!(pixel, ramp(i % c.width, i / c.width));
         }
+    }
+
+    #[test]
+    fn global_quadratic_guidance_preserves_curved_fields_across_large_margins() {
+        let width = 16;
+        let height = 12;
+        let field = |x: f64, y: f64| {
+            let nx = 2.0 * x / (width - 1) as f64 - 1.0;
+            let ny = 2.0 * y / (height - 1) as f64 - 1.0;
+            [
+                (30_000.0 + 7_000.0 * nx + 2_500.0 * nx * nx + 5_000.0 * ny - 1_200.0 * nx * ny
+                    + 1_600.0 * ny * ny)
+                    .round() as u16,
+                (28_000.0 - 4_000.0 * nx + 1_300.0 * nx * nx - 6_000.0 * ny
+                    + 800.0 * nx * ny
+                    + 1_100.0 * ny * ny)
+                    .round() as u16,
+                (25_000.0 + 2_000.0 * nx - 1_000.0 * nx * nx + 3_500.0 * ny + 1_500.0 * nx * ny
+                    - 900.0 * ny * ny)
+                    .round() as u16,
+                65_535,
+            ]
+        };
+        let source = (0..width * height)
+            .map(|index| field((index % width) as f64, (index / width) as f64))
+            .collect::<Vec<_>>();
+        let settings = Settings {
+            width: Some(56),
+            height: Some(40),
+            workers: 1,
+            patch_size: 4,
+            candidates: 24,
+            blend: 1.0,
+            feather: usize::MAX,
+            ..Settings::default()
+        };
+        let layout = settings.canvas(width, height).unwrap();
+        let guidance =
+            GlobalGuidance::fit(&source, width, height, settings.patch_size, &|| false).unwrap();
+        assert!(guidance.confidence[..3].iter().all(|&score| score > 0.999));
+        let (output, metrics) = settings
+            .render(width, height, &[&source], 0, None, &|| false)
+            .unwrap();
+        assert!(metrics.global_guidance_confidence > 0.74);
+        for y in 0..layout.height {
+            for x in 0..layout.width {
+                let expected = field(
+                    (x as isize - layout.left as isize) as f64,
+                    (y as isize - layout.top as isize) as f64,
+                );
+                let actual = output[y * layout.width + x];
+                for channel in 0..3 {
+                    assert!(
+                        actual[channel].abs_diff(expected[channel]) <= 8,
+                        "channel {channel} at {x},{y}: {} != {}",
+                        actual[channel],
+                        expected[channel]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn global_guidance_reduces_its_weight_for_texture_without_a_scene_wide_field() {
+        let width = 64;
+        let height = 48;
+        let texture = (0..width * height)
+            .map(|index| {
+                let x = index % width;
+                let y = index / width;
+                let channel = |salt: u64| {
+                    let mut value = (x as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ (y as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                        ^ salt;
+                    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (value ^ (value >> 31)) as u16
+                };
+                [channel(1), channel(2), channel(3), channel(4)]
+            })
+            .collect::<Vec<_>>();
+        let guidance = GlobalGuidance::fit(&texture, width, height, 16, &|| false).unwrap();
+        assert!(guidance.mean_confidence() < 0.2);
+    }
+
+    #[test]
+    fn global_guidance_observes_cancellation_during_fit() {
+        let input = panorama(0);
+        let settings = Settings {
+            width: Some(40),
+            patch_size: 2,
+            ..Settings::default()
+        };
+        let checks = AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, Ordering::Relaxed) >= 2;
+        let error = settings
+            .render(24, 12, &[&input], 0, None, &stop)
+            .unwrap_err();
+        assert!(error.contains("cancelled"));
+    }
+
+    #[test]
+    fn render_receipt_reports_actual_cpu_vector_and_worker_execution() {
+        let settings = Settings {
+            width: Some(72),
+            workers: 3,
+            patch_size: 4,
+            candidates: 16,
+            ..Settings::default()
+        };
+        let first = panorama(0);
+        let second = panorama(2);
+        let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            true,
+        );
+        let (_, metrics) = settings
+            .render_with_topology(24, 12, &[&first, &second], 0, None, &topology, &|| false)
+            .unwrap();
+        assert!(metrics.cpu_workers > 0);
+        assert_eq!(metrics.cpu_workers, settings.workers);
+        if let Some(backend) = metrics.cpu_vector_backend {
+            assert_ne!(backend, "cpu_scalar");
+            assert!(metrics.cpu_vector_calls > 0);
+            assert!(metrics.cpu_vector_samples > 0);
+        } else {
+            assert_eq!(metrics.cpu_vector_calls, 0);
+            assert_eq!(metrics.cpu_vector_samples, 0);
+        }
+        let cpu_only = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let (_, fallback) = settings
+            .render_with_topology(24, 12, &[&first, &second], 0, None, &cpu_only, &|| false)
+            .unwrap();
+        assert!(!fallback.cpu_vector_accelerators_enabled);
+        assert_eq!(fallback.cpu_vector_backend, None);
+        assert_eq!(fallback.cpu_vector_calls, 0);
+        assert!(fallback.cpu_workers > 0);
     }
 
     #[test]

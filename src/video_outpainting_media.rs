@@ -21,6 +21,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Instant,
 };
 
 #[derive(Default)]
@@ -165,6 +166,7 @@ pub(crate) fn operation(
     let opt = settings(x)?;
     let overwrite = x["overwrite"].as_bool().unwrap_or(false);
     let policy = memory_budget::shared_system_policy();
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut input =
         File::open(source).map_err(|e| format!("Cannot open source {}: {e}", source.display()))?;
     let meta = input.metadata().map_err(|e| e.to_string())?;
@@ -191,8 +193,18 @@ pub(crate) fn operation(
     destination(source, output, overwrite)?;
     let (temporary, mut file) = mp4::open_unique_scratch_file(output, &format)?;
     let stage = Stage(temporary);
+    let render_started = Instant::now();
     let mut result = if still {
-        still_picture(source, meta.len(), &mut file, &format, &opt, &policy, &stop)?
+        still_picture(
+            source,
+            meta.len(),
+            &mut file,
+            &format,
+            &opt,
+            &policy,
+            &topology,
+            &stop,
+        )?
     } else {
         movie(
             source,
@@ -201,10 +213,12 @@ pub(crate) fn operation(
             format == "mov",
             &opt,
             &policy,
+            &topology,
             progress,
             &stop,
         )?
     };
+    result["execution"]["elapsed_us"] = json!(render_started.elapsed().as_micros() as u64);
     file.sync_all()
         .map_err(|e| format!("Cannot sync output: {e}"))?;
     let bytes = file.metadata().map_err(|e| e.to_string())?.len();
@@ -228,11 +242,36 @@ pub(crate) fn operation(
 }
 
 fn report(c: Canvas, frames: usize, depth: u8, alpha: bool, metrics: &Metrics) -> Value {
+    let vector_backend = metrics.cpu_vector_backend.unwrap_or("cpu_scalar");
+    let cpu_engine = if metrics.cpu_workers > 1 {
+        "cpu-multicore"
+    } else {
+        "cpu-single"
+    };
+    let engine = metrics.cpu_vector_backend.map_or_else(
+        || format!("{cpu_engine}-scalar"),
+        |backend| format!("{cpu_engine}+{backend}"),
+    );
+    let fallback_reason = metrics.cpu_vector_backend.is_none().then(|| {
+        if metrics.cpu_vector_accelerators_enabled {
+            format!("No compatible CPU vector kernel ran; deterministic {cpu_engine} CPU processing completed")
+        } else {
+            format!("CPU vector acceleration is disabled by the active policy; deterministic {cpu_engine} CPU processing completed")
+        }
+    });
     json!({"width":c.width,"height":c.height,"frames":frames,"bit_depth":depth,"alpha":alpha,
         "source_width":c.source_width,"source_height":c.source_height,
         "left":c.left,"top":c.top,"right":c.width-c.source_width-c.left,"bottom":c.height-c.source_height-c.top,
         "revealed_pixels":metrics.revealed_pixels,"propagated_pixels":metrics.propagated_pixels,
-        "excluded_neighbours":metrics.excluded_neighbours})
+        "excluded_neighbours":metrics.excluded_neighbours,
+        "execution":{"device_id":"cpu:0","engine":engine,"worker_threads":metrics.cpu_workers,
+            "cpu_vector_backend":vector_backend,"cpu_vector_calls":metrics.cpu_vector_calls,
+            "cpu_vector_samples":metrics.cpu_vector_samples,
+            "vector_bytes_processed":metrics.cpu_vector_samples.saturating_mul(size_of::<Pixel>() * 2),
+            "host_device_transfers":0,"residency":"system-memory","numeric_format":"u16-rgba",
+            "fallback_used":metrics.cpu_vector_backend.is_none(),
+            "fallback_reason":fallback_reason,
+            "global_guidance_confidence":metrics.global_guidance_confidence}})
 }
 
 // Account for the input window, the reader's two cached pictures, decoder
@@ -269,6 +308,7 @@ fn still_picture(
     format: &str,
     opt: &Settings,
     policy: &BudgetPolicy,
+    topology: &ComputeTopology,
     stop: Stop<'_>,
 ) -> R<Value> {
     let _input = memory_budget::reserve_dispatch(policy, length, None)?;
@@ -292,7 +332,15 @@ fn still_picture(
             ]
         })
         .collect();
-    let (pixels, metrics) = opt.render(frame.width, frame.height, &[&input], 0, None, stop)?;
+    let (pixels, metrics) = opt.render_with_topology(
+        frame.width,
+        frame.height,
+        &[&input],
+        0,
+        None,
+        topology,
+        stop,
+    )?;
     frame.width = c.width;
     frame.height = c.height;
     frame.red = pixels.iter().map(|p| p[0]).collect();
@@ -411,7 +459,7 @@ impl Encoder {
         h: &PrecisionHeader,
         opt: &Settings,
         mode: ResourceMode,
-    ) -> R<(Self, scope_movie::VisualEntry, Chroma)> {
+    ) -> R<(Self, scope_movie::IntraFormat, Chroma)> {
         let (sx, sy) = factors(h.chroma);
         // A half-cell placement must not average generated colour into the
         // original. Promote to full chroma when the new grid is out of phase.
@@ -465,7 +513,7 @@ impl Encoder {
         };
         Ok((
             encoder,
-            scope_movie::VisualEntry {
+            scope_movie::IntraFormat {
                 dimensions: (w as u32, height as u32, depth),
                 codec,
                 config,
@@ -528,6 +576,7 @@ struct Stream<'a> {
     encoder: Encoder,
     chroma: Chroma,
     opt: &'a Settings,
+    topology: &'a ComputeTopology,
     metrics: Metrics,
     progress: Option<&'a Progress>,
     stop: Stop<'a>,
@@ -538,7 +587,7 @@ impl Stream<'_> {
         let h = &self.header;
         let mut window = VecDeque::new();
         let mut first = 0;
-        let mut previous = None;
+        let mut previous: Option<Vec<Pixel>> = None;
         let radius = self.opt.radius();
         for i in 0..h.frame_count {
             check(self.stop)?;
@@ -553,17 +602,38 @@ impl Stream<'_> {
                 window.push_back(unpack(picture, h)?);
             }
             let neighbours = window.iter().map(Vec::as_slice).collect::<Vec<_>>();
-            let (pixels, stats) = self.opt.render(
+            let (pixels, stats) = self.opt.render_with_topology(
                 h.width,
                 h.height,
                 &neighbours,
                 i - first,
                 previous.as_deref(),
+                self.topology,
                 self.stop,
             )?;
             self.metrics.revealed_pixels += stats.revealed_pixels;
             self.metrics.propagated_pixels += stats.propagated_pixels;
             self.metrics.excluded_neighbours += stats.excluded_neighbours;
+            self.metrics.cpu_workers = self.metrics.cpu_workers.max(stats.cpu_workers);
+            self.metrics.cpu_vector_calls = self
+                .metrics
+                .cpu_vector_calls
+                .saturating_add(stats.cpu_vector_calls);
+            self.metrics.cpu_vector_samples = self
+                .metrics
+                .cpu_vector_samples
+                .saturating_add(stats.cpu_vector_samples);
+            self.metrics.cpu_vector_accelerators_enabled = stats.cpu_vector_accelerators_enabled;
+            self.metrics.cpu_vector_backend =
+                match (self.metrics.cpu_vector_backend, stats.cpu_vector_backend) {
+                    (None, backend) => backend,
+                    (Some(previous), Some(next)) if previous != next => Some("mixed_cpu_vector"),
+                    (existing, _) => existing,
+                };
+            self.metrics.global_guidance_confidence = (self.metrics.global_guidance_confidence
+                * i as f64
+                + stats.global_guidance_confidence)
+                / (i + 1) as f64;
             let sample = self
                 .encoder
                 .encode(&pixels, self.canvas, h, self.chroma, i)?;
@@ -586,7 +656,7 @@ impl Stream<'_> {
         stage: &Path,
         file: &File,
         mov: bool,
-        visual: scope_movie::VisualEntry,
+        visual: scope_movie::IntraFormat,
         yolo: bool,
     ) -> R<&'static str> {
         let mut writer = Mp4Writer::create_with_file(
@@ -702,6 +772,7 @@ fn movie(
     mov: bool,
     opt: &Settings,
     policy: &BudgetPolicy,
+    topology: &ComputeTopology,
     progress: Option<&Progress>,
     stop: Stop<'_>,
 ) -> R<Value> {
@@ -759,6 +830,7 @@ fn movie(
         encoder,
         chroma,
         opt,
+        topology,
         metrics: Metrics::default(),
         progress,
         stop,
@@ -775,7 +847,7 @@ fn movie(
                 );
                 out.write_all(packet).map_err(|e| e.to_string())
             })?;
-            Ok((sizes, visual))
+            Ok((visual, sizes))
         })?;
         "copy"
     } else {

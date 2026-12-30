@@ -229,6 +229,26 @@ fn cli_lossless_pan_preserves_audio_edits_and_variable_picture_clock() {
     assert_eq!(result["audio_tracks"], 2);
     assert_eq!(result["audio"], "copy");
     assert_eq!(result["workers"], 3);
+    let execution = &result["execution"];
+    assert_eq!(execution["device_id"], "cpu:0");
+    assert_eq!(execution["residency"], "system-memory");
+    assert_eq!(execution["host_device_transfers"], 0);
+    assert!(execution["worker_threads"].as_u64().unwrap() > 0);
+    assert!(execution["elapsed_us"].as_u64().is_some());
+    assert!(execution["global_guidance_confidence"].as_f64().unwrap() >= 0.0);
+    assert!(execution["global_guidance_confidence"].as_f64().unwrap() <= 1.0);
+    if execution["cpu_vector_backend"] != "cpu_scalar" {
+        assert!(execution["cpu_vector_calls"].as_u64().unwrap() > 0);
+        assert!(execution["cpu_vector_samples"].as_u64().unwrap() > 0);
+        assert!(execution["vector_bytes_processed"].as_u64().unwrap() > 0);
+        assert_eq!(execution["fallback_used"], false);
+    } else {
+        assert_eq!(execution["fallback_used"], true);
+        assert!(execution["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("CPU"));
+    }
     assert!(result["revealed_pixels"].as_u64().unwrap() >= 16 * 48);
     verify_movie(&src, &dst);
     let old = fs::read(&dst).unwrap();
@@ -656,6 +676,7 @@ fn served_rpc_cancellation_and_missing_file_are_local_and_next_call_is_playable(
         }}),
     );
     assert_eq!(result["frames"], 5);
+    assert!(result["execution"]["worker_threads"].as_u64().unwrap() > 0);
     verify_movie(&src, &dst);
     let next = movie_rpc::rpc_call(port, &key, "tools/list", json!({}));
     assert_eq!(

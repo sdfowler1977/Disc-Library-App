@@ -68,6 +68,49 @@ fn video_outpainting_settings_round_trip_without_export_paths_or_consent() {
 }
 
 #[test]
+fn operations_merge_keeps_video_outpainting_and_current_master_controls() {
+    let operation_names = settings_registry::OPERATIONS
+        .iter()
+        .map(|(name, _, _)| *name)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(operation_names.contains("video_outpainting"));
+    assert!(operation_names.contains("kaleidoscope"));
+    assert!(operation_names.contains("audio_phaser"));
+    assert!(operation_names.contains("audio_tremolo"));
+
+    let widget: Value = serde_json::from_str(include_str!(
+        "../design/widgets/widget.disc-library.operations.dzv3"
+    ))
+    .unwrap();
+    for control in [
+        "video_outpainting",
+        "source_scroll",
+        "kaleidoscope",
+        "audio_phaser",
+        "audio_tremolo",
+    ] {
+        assert!(widget["controls"][control].is_object(), "missing {control}");
+    }
+
+    let declared = widget["content_digest"]
+        .as_str()
+        .expect("operations widget declares its canonical digest");
+    let mut canonical = widget.clone();
+    canonical
+        .as_object_mut()
+        .expect("operations widget is an object")
+        .remove("content_digest");
+    let bytes = serde_json::to_vec(&canonical).unwrap();
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(&bytes);
+    let computed = format!(
+        "sha256:{}",
+        digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+    );
+    assert_eq!(declared, computed, "operations widget digest must match its canonical document");
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

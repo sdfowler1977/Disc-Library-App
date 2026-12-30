@@ -951,6 +951,18 @@ unsafe fn resample_vertical_rgba_f32_sse42(
 /// Accumulate exact 16-bit and 8-bit-equivalent RGB difference metrics across
 /// two equal-length RGBA16 slices (`len % 4 == 0`).
 pub fn diff_metrics_rgba16(a: &[u16], b: &[u16], allow_simd: bool) -> RowDiffAccum {
+    diff_metrics_rgba16_with_backend(a, b, allow_simd).0
+}
+
+/// Return exact RGB16 difference metrics and the kernel that actually ran.
+/// The backend receipt follows the same runtime feature checks as the kernel
+/// dispatch, so callers can report scalar fallback without guessing from a
+/// machine-wide ISA inventory.
+pub fn diff_metrics_rgba16_with_backend(
+    a: &[u16],
+    b: &[u16],
+    allow_simd: bool,
+) -> (RowDiffAccum, &'static str) {
     assert_eq!(a.len(), b.len());
     assert_eq!(a.len() % 4, 0);
 
@@ -958,16 +970,16 @@ pub fn diff_metrics_rgba16(a: &[u16], b: &[u16], allow_simd: bool) -> RowDiffAcc
     if allow_simd {
         if std::arch::is_aarch64_feature_detected!("sve2") {
             // SAFETY: SVE2 availability verified at runtime; lengths validated above.
-            return unsafe { diff_metrics_rgba16_sve2(a, b) };
+            return (unsafe { diff_metrics_rgba16_sve2(a, b) }, "cpu_sve2");
         }
         if std::arch::is_aarch64_feature_detected!("sve") {
             // SAFETY: SVE availability verified at runtime; lengths validated above.
-            return unsafe { diff_metrics_rgba16_sve(a, b) };
+            return (unsafe { diff_metrics_rgba16_sve(a, b) }, "cpu_sve");
         }
         if std::arch::is_aarch64_feature_detected!("neon") {
             // SAFETY: NEON availability verified at runtime; equal length and multiple-of-4
             // alignment checked above.
-            return unsafe { diff_metrics_rgba16_neon(a, b) };
+            return (unsafe { diff_metrics_rgba16_neon(a, b) }, "cpu_neon");
         }
     }
 
@@ -977,20 +989,34 @@ pub fn diff_metrics_rgba16(a: &[u16], b: &[u16], allow_simd: bool) -> RowDiffAcc
             && std::arch::is_x86_feature_detected!("avx512bw")
         {
             // SAFETY: AVX-512F+BW availability verified at runtime; lengths validated above.
-            return unsafe { diff_metrics_rgba16_avx512bw(a, b) };
+            return (
+                unsafe { diff_metrics_rgba16_avx512bw(a, b) },
+                "cpu_avx512f_bw",
+            );
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime; lengths validated above.
-            return unsafe { diff_metrics_rgba16_avx2(a, b) };
+            return (unsafe { diff_metrics_rgba16_avx2(a, b) }, "cpu_avx2");
         }
         if std::arch::is_x86_feature_detected!("sse4.2") {
             // SAFETY: SSE4.2 availability verified at runtime; lengths validated above.
-            return unsafe { diff_metrics_rgba16_sse42(a, b) };
+            return (unsafe { diff_metrics_rgba16_sse42(a, b) }, "cpu_sse42");
         }
     }
 
     let _ = allow_simd;
-    diff_metrics_rgba16_scalar(a, b)
+    (diff_metrics_rgba16_scalar(a, b), "cpu_scalar")
+}
+
+/// Pixel-array form for owned RGBA16 surfaces. Array flattening is safe and
+/// preserves the exact interleaved four-channel layout expected by the kernel.
+pub fn diff_metrics_rgba16_pixels_with_backend(
+    a: &[[u16; 4]],
+    b: &[[u16; 4]],
+    allow_simd: bool,
+) -> (RowDiffAccum, &'static str) {
+    assert_eq!(a.len(), b.len());
+    diff_metrics_rgba16_with_backend(a.as_flattened(), b.as_flattened(), allow_simd)
 }
 
 fn diff_metrics_rgba16_scalar(a: &[u16], b: &[u16]) -> RowDiffAccum {
@@ -5967,6 +5993,21 @@ mod tests {
         let simd = diff_metrics_rgba16(&a, &b, true);
         let scalar = diff_metrics_rgba16(&a, &b, false);
         assert_eq!(simd, scalar);
+
+        let pixel_a = (0..34)
+            .map(|i| [a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3]])
+            .collect::<Vec<_>>();
+        let pixel_b = (0..34)
+            .map(|i| [b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+            .collect::<Vec<_>>();
+        let (pixel_simd, pixel_backend) =
+            diff_metrics_rgba16_pixels_with_backend(&pixel_a, &pixel_b, true);
+        let (pixel_scalar, scalar_backend) =
+            diff_metrics_rgba16_pixels_with_backend(&pixel_a, &pixel_b, false);
+        let (_, slice_backend) = diff_metrics_rgba16_with_backend(&a, &b, true);
+        assert_eq!(pixel_backend, slice_backend);
+        assert_eq!(scalar_backend, "cpu_scalar");
+        assert_eq!(pixel_simd, pixel_scalar);
 
         // Edge-case alpha values including 0, 1, 32767, 32768, 65534, 65535.
         let mut a_edge = a.clone();

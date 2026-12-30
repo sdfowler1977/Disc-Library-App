@@ -17880,6 +17880,7 @@ impl App {
                         _ => "mp4",
                     };
                     path.push(format!("{stem}-canvas.{ext}"));
+                }
                 if phaser_output {
                     let source = std::path::Path::new(&self.operation.source);
                     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Audio");
