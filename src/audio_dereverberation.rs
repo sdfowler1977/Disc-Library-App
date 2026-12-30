@@ -132,8 +132,7 @@ impl Settings {
 /// A poor fit (music, competing talker, noise floor) leaves the prior intact.
 #[derive(Default)]
 struct Fall {
-    peak: Option<f64>,
-    release: usize,
+    rapid: bool,
     first: f64,
     last: f64,
     count: usize,
@@ -144,31 +143,18 @@ struct Fall {
 
 impl Fall {
     fn observe(&mut self, db: f64, seconds: f64, early: f64) -> Option<f64> {
-        if self
-            .peak
-            .is_none_or(|peak| db > peak || (self.release != 0 && db > peak - 3.0))
-            || db > self.last + 3.0
-        {
+        // A direct release often drops several dB within a window, followed
+        // by a gentler slope. Fit separate lines across a change between
+        // those regimes. A consistently fast room can still be measured.
+        let rapid = self.count > 0 && self.last - db > 3.0;
+        if self.count == 0 || db > self.last + 3.0 || db >= self.first || rapid != self.rapid {
             *self = Self {
-                peak: Some(db),
+                first: db,
+                rapid,
                 ..Self::default()
             };
         }
         self.last = db;
-        // A voice stopping can drop several dB in one analysis window.
-        // That step is the end of the direct sound, not the room slope.
-        // Begin fitting only after the early reflections have passed.
-        if db > self.peak.unwrap() - 3.0 {
-            self.release = 0;
-            return None;
-        }
-        self.release += 1;
-        if (self.release - 1) as f64 * seconds < early {
-            return None;
-        }
-        if self.count == 0 {
-            self.first = db;
-        }
         let t = self.count as f64;
         self.count += 1;
         let n = self.count as f64;
@@ -540,6 +526,12 @@ mod tests {
         }
         assert!(!estimates.is_empty());
         assert!(estimates.iter().all(|rt| (rt - 0.7).abs() < 1e-10));
+        let mut fast = Fall::default();
+        let mut rt = None;
+        for i in 0..12 {
+            rt = fast.observe(-5.0 * i as f64, 0.01, 0.045);
+        }
+        assert!((rt.unwrap() - 0.12).abs() < 1e-10);
     }
 
     #[test]

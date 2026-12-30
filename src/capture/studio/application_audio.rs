@@ -401,7 +401,7 @@ mod room_tests {
     #[test]
     fn audio_dereverberation_precedes_application_and_microphone_routing() {
         let inputs = disc_library::studio_audio_mixer::application_inputs(
-            r#"[{"label":"Dialogue","window":"Dialogue"}]"#,
+            r#"[{"label":"Dialogue","window":"Dialogue:Audio:Player"}]"#,
         ).unwrap();
         let mut desk = ApplicationDesk::new(&inputs, true, 1, Some(3)).unwrap();
         let (_, control) = crate::dereverberation::split_filters(

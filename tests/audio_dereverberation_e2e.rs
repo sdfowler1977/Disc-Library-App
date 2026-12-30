@@ -179,6 +179,41 @@ fn cli_suppresses_reflections_and_keeps_wave_precision_timing_and_cues() {
 }
 
 #[test]
+fn signed_wave_preserves_low_bits_and_refuses_source_replacement() {
+    let studio = Studio::new();
+    let source = studio.wave();
+    let mut input = fs::read(&source).unwrap();
+    // One 32-bit channel uses the same frame stride as the stereo fixture.
+    input[22..24].copy_from_slice(&1u16.to_le_bytes());
+    input[34..36].copy_from_slice(&32u16.to_le_bytes());
+    for (word, x) in input[44..].chunks_exact_mut(4).zip(speech()) {
+        let signed = (f64::from(x) * 2147483648.0).round() as i32;
+        word.copy_from_slice(&(signed | 1).to_le_bytes());
+    }
+    fs::write(&source, &input).unwrap();
+    let attempt = studio.cli(
+        FLAG,
+        &json!({
+            "source":source,"output":source,"overwrite":true
+        })
+        .to_string(),
+    );
+    assert!(!attempt.status.success());
+    assert_eq!(fs::read(&source).unwrap(), input);
+    let output = studio.0.join("mono.wav");
+    studio.call(json!({"source":source,"output":output,"workers":2}));
+    let rendered = fs::read(output).unwrap();
+    assert_eq!(input.len(), rendered.len());
+    assert_eq!(input[..44 + 4 * 900], rendered[..44 + 4 * 900]);
+    let pcm: Vec<_> = rendered[44..]
+        .chunks_exact(4)
+        .take(RATE as usize)
+        .map(|s| i32::from_le_bytes(s.try_into().unwrap()) as f32 / 2147483648.0)
+        .collect();
+    verify_sound(&speech(), &pcm);
+}
+
+#[test]
 fn recorded_speech_keeps_its_clock_channels_and_direct_signal() {
     let studio = Studio::new();
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -655,6 +690,91 @@ fn matroska_preserves_picture_and_source_start_with_playable_pcm() {
         }
     }
     verify_sound(&speech(), &samples);
+}
+
+#[test]
+fn matroska_keeps_submillisecond_ticks_laced_alternates_and_wide_pcm() {
+    let studio = Studio::new();
+    let source = studio.0.join("session.mka");
+    let output = studio.0.join("speech.mka");
+    let wide: Vec<f64> = speech()
+        .into_iter()
+        .map(|s| f64::from(s) + 1.0e-11)
+        .collect();
+    let audio = |laced: bool| mkv::MkvAudioTrack {
+        codec_id: "A_PCM/FLOAT/IEEE".into(),
+        codec_private: vec![],
+        sample_rate: RATE,
+        channels: 1,
+        bit_depth: 64,
+        language: *b"eng",
+        name: if laced { "Alternate" } else { "Main" }.into(),
+        default_track: !laced,
+        codec_delay_ns: 0,
+        packets: wide
+            .chunks(600)
+            .enumerate()
+            .map(|(i, s)| {
+                let mut data = if laced { vec![1] } else { Vec::new() };
+                data.extend(s.iter().flat_map(|x| x.to_le_bytes()));
+                mkv::MkvPacket {
+                    timestamp_ms: i as u64 * 50 + u64::from(!laced),
+                    duration_ms: 50,
+                    keyframe: true,
+                    data,
+                }
+            })
+            .collect(),
+    };
+    mkv::write_mkv(&source, None, &[audio(true), audio(false)]).unwrap();
+    // Each tick is half a millisecond. The alternate packs two equal-length
+    // frames in each SimpleBlock. Both changes leave element sizes intact.
+    let index = mkv::index_mkv_media(&source).unwrap();
+    let mut bytes = fs::read(&source).unwrap();
+    let scale = bytes
+        .windows(7)
+        .position(|p| p == [0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40])
+        .unwrap();
+    bytes[scale + 4..scale + 7].copy_from_slice(&500000u32.to_be_bytes()[1..]);
+    let flag = bytes.windows(3).position(|p| p == [0x9c, 0x81, 0]).unwrap();
+    bytes[flag + 2] = 1;
+    for block in index.blocks.iter().filter(|b| b.track_number == 1) {
+        bytes[block.payload_offset as usize - 1] |= 0x04;
+    }
+    fs::write(&source, bytes).unwrap();
+    studio.call(json!({"source":source,"output":output,"track":1,"workers":2}));
+    let read = |path: &Path| {
+        let mut other = Vec::new();
+        let mut main = Vec::new();
+        let meta = mkv::stream_source_blocks(path, |_, block, raw| {
+            if block.track_number == 1 {
+                assert_eq!(block.frames.len(), 2);
+                other.push((raw.ticks(), block.frames.concat()));
+            } else {
+                assert_eq!(raw.ticks(), (main.len() / 600) as u64 * 50 + 1);
+                main.extend(
+                    block.frames[0]
+                        .chunks_exact(8)
+                        .map(|b| f64::from_le_bytes(b.try_into().unwrap())),
+                );
+            }
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(meta.timestamp_scale, 500000);
+        assert_eq!(meta.tracks[1].bit_depth, 64);
+        assert_eq!(other.len(), 40);
+        (other, main, meta.duration_ms)
+    };
+    let (before, original, duration) = read(&source);
+    let (after, filtered, new_duration) = read(&output);
+    assert_eq!(before, after);
+    assert_eq!(duration, new_duration);
+    assert_eq!(original[..900], filtered[..900]);
+    verify_sound(
+        &speech(),
+        &filtered.into_iter().map(|s| s as f32).collect::<Vec<_>>(),
+    );
 }
 
 #[test]

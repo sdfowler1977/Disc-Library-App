@@ -3,7 +3,7 @@
 use super::{check_cancel, AudioFormat, Settings, R};
 use crate::audio_io;
 use crate::audio_mastering::{self, Soundtrack};
-use crate::media_pipeline::{aac::AacEncoder, compute::ConversionSchedule, mp4};
+use crate::media_pipeline::{aac::AacEncoder, compute::ConversionSchedule, mkv, mp4};
 use disc_library::audio_codecs::{alac, PcmTrack};
 use disc_library::audio_dereverberation::{reservation, Processor};
 use disc_library::media_organizer::{probe_magic, MediaSignature};
@@ -88,7 +88,7 @@ pub(super) fn render(input: &Value, settings: Settings, cancel: Option<&AtomicBo
         .join(output.file_name().ok_or("Missing output name")?);
     let mut report = schedule.run(|| {
         check_cancel(cancel)?;
-        let mut media = Media::open(source, format, index, policy.system_ceiling())?;
+        let mut media = Media::open(source, format, index, policy.system_ceiling(), cancel)?;
         if media.video && !format.supports_video() {
             return Err("A video source requires a video output (mp4, mov or mkv)".into());
         }
@@ -177,7 +177,13 @@ struct Media {
 }
 
 impl Media {
-    fn open(source: &Path, format: AudioFormat, index: usize, budget: u64) -> R<Self> {
+    fn open(
+        source: &Path,
+        format: AudioFormat,
+        index: usize,
+        budget: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> R<Self> {
         let mut file = File::open(source).map_err(|e| e.to_string())?;
         let mut signature = [0; 64];
         let n = file.read(&mut signature).map_err(|e| e.to_string())?;
@@ -208,12 +214,23 @@ impl Media {
                 let meta = crate::media_pipeline::mkv::read_mkv_metadata(source)?;
                 let count = meta.tracks.iter().filter(|t| t.track_type == 2).count();
                 let video = meta.tracks.iter().any(|t| t.track_type == 1);
-                let (track, _, _, _) = crate::legacy_footage::read_matroska_audio_track_inner(
-                    source,
-                    index,
-                    Some(budget),
-                    false,
-                )?;
+                let audio = meta
+                    .tracks
+                    .iter()
+                    .filter(|t| t.track_type == 2)
+                    .nth(index)
+                    .ok_or_else(|| format!("Missing soundtrack {index}"))?;
+                let track = if audio.wide_pcm() {
+                    wide_matroska_pcm(source, audio, cancel)?
+                } else {
+                    crate::legacy_footage::read_matroska_audio_track_inner(
+                        source,
+                        index,
+                        Some(budget),
+                        false,
+                    )?
+                    .0
+                };
                 Ok(Self {
                     program: audio_io::MediaProgram::audio_only(vec![track]),
                     layout: Layout::Matroska(index),
@@ -289,7 +306,7 @@ impl Media {
                     source, file, tracks, *actual, &spec, packets, cancel,
                 )
             }
-            Layout::Matroska(index) => matroska(source, staged, track, *index, cancel),
+            Layout::Matroska(index) => matroska(source, staged, track, exact, *index, cancel),
             Layout::Conversion(defaults) => {
                 // The media writer reopens and verifies its own output.
                 audio_io::write_media_preserving_order(
@@ -394,78 +411,131 @@ fn movie_packets(
     }
 }
 
+fn wide_matroska_pcm(
+    source: &Path,
+    audio: &mkv::MkvDemuxTrack,
+    cancel: Option<&AtomicBool>,
+) -> R<Soundtrack> {
+    let channels = usize::from(audio.channels);
+    let stride = usize::from(audio.bit_depth / 8);
+    if channels == 0 || audio.sample_rate == 0 {
+        return Err("Missing PCM rate or channels".into());
+    }
+    let mut samples = Vec::new();
+    mkv::stream_mkv_blocks(source, |_, block| {
+        check_cancel(cancel)?;
+        if block.track_number == audio.track_number {
+            for frame in &block.frames {
+                if frame.len() % (stride * channels) != 0 {
+                    return Err("Incomplete Matroska PCM frame".into());
+                }
+                samples
+                    .try_reserve(frame.len() / stride)
+                    .map_err(|e| e.to_string())?;
+                for word in frame.chunks_exact(stride) {
+                    let x = match audio.codec_id.as_str() {
+                        "A_PCM/FLOAT/IEEE" => f64::from_le_bytes(word.try_into().unwrap()),
+                        "A_PCM/INT/BIG" => {
+                            f64::from(i32::from_be_bytes(word.try_into().unwrap())) / 2147483648.0
+                        }
+                        _ => f64::from(i32::from_le_bytes(word.try_into().unwrap())) / 2147483648.0,
+                    };
+                    samples.push(x);
+                }
+            }
+        }
+        Ok(true)
+    })?;
+    let mut track = Soundtrack::new(
+        audio.sample_rate,
+        channels,
+        samples.iter().map(|&s| s as f32).collect(),
+    );
+    track.source_f64_samples = Some(samples);
+    Ok(track)
+}
+
 fn matroska(
     source: &Path,
     staged: &Path,
     track: &Soundtrack,
+    exact: &[f64],
     index: usize,
     cancel: Option<&AtomicBool>,
 ) -> R<()> {
-    use crate::media_pipeline::mkv::{stream_mkv_blocks, MkvWriter};
     let file = File::create_new(staged).map_err(|e| e.to_string())?;
     let (mut writer, meta, number) =
-        MkvWriter::soundtrack(file, source, index, track.sample_rate, track.channels)?;
+        mkv::MkvWriter::soundtrack(file, source, index, track.sample_rate, track.channels)?;
     let original = meta
         .tracks
         .iter()
         .find(|t| t.track_number == number)
         .ok_or("Missing sound description")?;
+    let pcm = original.codec_id.starts_with("A_PCM/") && original.bit_depth != 0;
+    let aac = original.codec_id.starts_with("A_AAC");
+    let mut boundaries = Vec::new();
+    if !pcm && !aac {
+        // Convert absolute packet boundaries from the original media clock.
+        // Rounding them separately as durations would accumulate drift.
+        let mut first = None;
+        mkv::stream_source_blocks(source, |_, block, raw| {
+            check_cancel(cancel)?;
+            if block.track_number == number {
+                let start = *first.get_or_insert(raw.ticks());
+                let elapsed = raw
+                    .ticks()
+                    .checked_sub(start)
+                    .ok_or("Invalid audio timestamps")?;
+                let samples = u128::from(elapsed)
+                    .checked_mul(u128::from(meta.timestamp_scale))
+                    .and_then(|n| n.checked_mul(u128::from(track.sample_rate)))
+                    .and_then(|n| n.checked_add(500_000_000))
+                    .ok_or("Invalid Matroska time scale")?;
+                boundaries.push((samples / 1_000_000_000).min(track.frames() as u128) as usize);
+            }
+            Ok(true)
+        })?;
+        boundaries.push(track.frames());
+    }
+    let mut ends = boundaries.into_iter().skip(1);
     let mut frame = 0;
-    let mut first = None;
-    let mut pending = None;
-    let mut send = |writer: &mut MkvWriter, pts, end: usize| -> R<()> {
+    mkv::stream_source_blocks(source, |_, block, raw| {
+        check_cancel(cancel)?;
+        if block.track_number != number {
+            writer.soundtrack_block(raw, None)?;
+            return Ok(true);
+        }
+        let end = if pcm {
+            let stride = track.channels * usize::from(original.bit_depth.div_ceil(8));
+            if block.frames.iter().any(|b| b.len() % stride != 0) {
+                return Err("Incomplete Matroska PCM frame".into());
+            }
+            frame + block.frames.iter().map(|b| b.len() / stride).sum::<usize>()
+        } else if aac {
+            frame + 1024 * block.frames.len()
+        } else {
+            ends.next().ok_or("Incomplete Matroska audio timing")?
+        };
         if end > track.frames() || end < frame {
             return Err("Invalid soundtrack block timing".into());
         }
         if end > frame {
-            let pcm = &track.samples[frame * track.channels..end * track.channels];
-            let bytes: Vec<_> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
-            writer.write_block(number, pts, true, &bytes)?;
+            let range = frame * track.channels..end * track.channels;
+            let bytes: Vec<_> = if original.wide_pcm() {
+                exact[range].iter().flat_map(|x| x.to_le_bytes()).collect()
+            } else {
+                track.samples[range]
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect()
+            };
+            writer.soundtrack_block(raw, Some(&bytes))?;
         }
         frame = end;
-        Ok(())
-    };
-    let mut pcm_frames = 0;
-    stream_mkv_blocks(source, |_, block| {
-        check_cancel(cancel)?;
-        if block.track_number != number {
-            for data in &block.frames {
-                writer.write_block_with_duration(
-                    block.track_number,
-                    block.pts_ms,
-                    block.duration_ms,
-                    block.keyframe,
-                    data,
-                )?;
-            }
-        } else if original.codec_id.starts_with("A_PCM/") && original.bit_depth != 0 {
-            let stride = track.channels * usize::from(original.bit_depth.div_ceil(8));
-            pcm_frames += block.frames.iter().map(|b| b.len() / stride).sum::<usize>();
-            send(&mut writer, block.pts_ms, pcm_frames)?;
-        } else {
-            // Unlace compressed packets into PCM on the original presentation
-            // clock. Round absolute boundaries so fractional frames never add up.
-            let origin = *first.get_or_insert(block.pts_ms);
-            if let Some(pts) = pending.replace(block.pts_ms) {
-                let elapsed = block
-                    .pts_ms
-                    .checked_sub(origin)
-                    .ok_or("Invalid audio timestamps")?;
-                let end = ((u128::from(elapsed) * u128::from(track.sample_rate) + 500) / 1000)
-                    .min(track.frames() as u128);
-                send(&mut writer, pts, end as usize)?;
-            }
-        }
         Ok(true)
     })?;
-    if let Some(pts) = pending {
-        send(&mut writer, pts, track.frames())?;
-    }
     if frame != track.frames() {
         return Err("Incomplete Matroska soundtrack".into());
     }
-    writer.finish_with_chapters(
-        (meta.duration_ms != 0).then_some(meta.duration_ms),
-        &meta.chapters,
-    )
+    writer.finish_with_chapters(None, &meta.chapters)
 }
