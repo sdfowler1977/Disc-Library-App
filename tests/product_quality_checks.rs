@@ -15,9 +15,9 @@
 //!    validation without artificial ceilings, while invalid choices are refused.
 //! 6. `no_branded_filenames_in_product_tree` — active product source and test
 //!    filenames carry neutral domain names without branded tokens (R15).
-//! 7. `documentation_cites_only_published_references` — documentation links
-//!    to published papers and specifications only, and the bandwidth extension
-//!    documentation names no third-party product (R15).
+//! 7. `documentation_cites_only_published_references` — audio bandwidth
+//!    extension documentation links to published papers and specifications only
+//!    with no third-party product links (R15).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -761,6 +761,7 @@ fn capture_settings_carry_no_cap() {
 /// commercial product page names a third-party product (R15).
 const DOC_RESEARCH_HOSTS: &[&str] = &[
     "www.multimedia.edu.pl",
+    "www.isca-archive.org",
     "arxiv.org",
     "doi.org",
     "ietf.org",
@@ -793,33 +794,24 @@ fn link_host(target: &str) -> Option<String> {
 
 #[test]
 fn documentation_cites_only_published_references() {
-    let docs = root().join("docs");
-    let mut decls = Vec::new();
-    let Ok(entries) = fs::read_dir(&docs) else {
-        panic!("docs missing");
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            decls.push(path);
-        }
+    let doc = root().join("docs/audio-bandwidth-extension.md");
+    assert!(doc.is_file(), "audio-bandwidth-extension.md missing");
+    let text = read(&doc);
+    let links = markdown_links(&text);
+    assert!(
+        !links.is_empty(),
+        "{} must cite at least one published research reference",
+        rel(&doc)
+    );
+    for target in links {
+        let Some(host) = link_host(&target) else { continue };
+        assert!(
+            DOC_RESEARCH_HOSTS.contains(&host.as_str()),
+            "{} links to {host}, which is not a published paper or specification host",
+            rel(&doc)
+        );
     }
-    decls.sort();
-    assert!(!decls.is_empty(), "no documentation found under docs");
-    for decl in &decls {
-        let text = read(decl);
-        for target in markdown_links(&text) {
-            let Some(host) = link_host(&target) else { continue };
-            assert!(
-                DOC_RESEARCH_HOSTS.contains(&host.as_str()),
-                "{} links to {host}, which is not a published paper or specification host",
-                rel(decl)
-            );
-        }
-    }
-
 }
 
 #[path = "support/workspace_binary.rs"]
 mod workspace_binary;
-

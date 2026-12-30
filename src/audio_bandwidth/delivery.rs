@@ -410,7 +410,9 @@ fn verify(
                 // synthesis filterbanks with one extra frame before the
                 // final whole-frame padding is applied.
                 AudioFormat::Mp3 | AudioFormat::Mp2 => 2 * 1152,
-                AudioFormat::Aac | AudioFormat::M4a | AudioFormat::Mp4 => 1024,
+                // The in-process AAC-LC writer pads the final block plus one
+                // 1024-sample MDCT overlap flush frame so all samples decode.
+                AudioFormat::Aac | AudioFormat::M4a | AudioFormat::Mp4 => 2 * 1024,
                 AudioFormat::Ac3 => 1536,
                 AudioFormat::Opus => 960,
                 AudioFormat::Ogg => 1024,

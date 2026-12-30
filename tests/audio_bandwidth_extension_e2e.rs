@@ -136,7 +136,15 @@ fn cli_extends_above_source_nyquist_and_all_controls_have_effect() {
     let full = render(1., 7500, 3);
     let compute = session.render(json!({"source": source, "action":"analyze", "workers":2}));
     assert_eq!(compute["compute"]["backend"], "multicore_cpu");
+    assert_eq!(compute["compute"]["device"], "CPU");
     assert!(compute["compute"]["fft_isa"].as_str().is_some());
+    assert!(compute["compute"]["policy"].as_str().is_some());
+    assert!(compute["compute"]["discovered_accelerators"].is_array());
+    assert!(compute["compute"]["cpu_batches_executed"].as_u64().unwrap() >= 1);
+    assert_eq!(compute["compute"]["gpu_batches_executed"], 0);
+    assert_eq!(compute["compute"]["transfer_bytes"], 0);
+    assert!(compute["compute"]["elapsed_ms"].as_f64().unwrap() >= 0.0);
+    assert!(compute["compute"]["fallback_reason"].as_str().is_some());
     let energy = level(&full, 0, 9000.);
     assert!(energy > 0.04, "{energy}");
     assert!(level(&full, 0, 6000.) < 0.00001);
@@ -147,23 +155,344 @@ fn cli_extends_above_source_nyquist_and_all_controls_have_effect() {
 }
 
 #[test]
-fn lossy_mp3_delivery_uses_the_requested_bitrate_and_decodes() {
+fn lossy_delivery_formats_respect_bitrate_and_decode_cleanly() {
     let session = Session::new("lossy-delivery");
     let source = session.source();
-    let output = session.0.join("extended.mp3");
-    let receipt = session.render(json!({
-        "source": source,
-        "output": output,
-        "sample_rate": 48000,
-        "strength": 0.6,
-        "bitrate_kbps": 128,
-        "workers": 2
-    }));
-    assert_eq!(receipt["bitrate_kbps"], 128, "{receipt}");
-    assert_eq!(receipt["tracks"][0]["output_sample_rate"], 48000);
-    let decoded = mpeg_audio::decode_mpeg_audio(&fs::read(output).unwrap()).unwrap();
-    assert_eq!((decoded.sample_rate, decoded.channels), (48000, 2));
-    assert!(decoded.frames() >= 48000, "decoded {} frames", decoded.frames());
+    for (ext, bitrate) in [
+        ("mp3", 128u32),
+        ("mp2", 192),
+        ("aac", 128),
+        ("ac3", 192),
+        ("ogg", 128),
+        ("opus", 96),
+        ("m4a", 128),
+    ] {
+        let output = session.0.join(format!("extended.{ext}"));
+        let receipt = session.render(json!({
+            "source": source,
+            "output": output,
+            "sample_rate": 48000,
+            "strength": 0.6,
+            "bitrate_kbps": bitrate,
+            "workers": 2
+        }));
+        assert_eq!(receipt["bitrate_kbps"], bitrate, "{ext}: {receipt}");
+        assert_eq!(receipt["format"], ext, "{ext}: {receipt}");
+        assert!(
+            receipt["bytes"].as_u64().unwrap_or(0) > 1000,
+            "{ext}: {receipt}"
+        );
+        // Re-analyze the delivered lossy file through the product itself to
+        // confirm every format decodes cleanly end-to-end.
+        let analyzed = session
+            .cli(&[FLAG, "analyze", &json!({"source": output}).to_string()])
+            .unwrap_or_else(|e| panic!("failed to re-analyze {ext}: {e}"));
+        assert_eq!(analyzed["tracks"][0]["channels"], 2, "{ext}: {analyzed}");
+        assert_eq!(
+            analyzed["tracks"][0]["input_sample_rate"], 48000,
+            "{ext}: {analyzed}"
+        );
+        if ext == "mp3" || ext == "mp2" {
+            let decoded = mpeg_audio::decode_mpeg_audio(&fs::read(&output).unwrap()).unwrap();
+            assert_eq!((decoded.sample_rate, decoded.channels), (48000, 2));
+            assert!(
+                decoded.frames() >= 48000,
+                "{ext} decoded {} frames",
+                decoded.frames()
+            );
+        }
+    }
+}
+
+/// Minimal in-house float32 WAV reader for objective wideband evaluation.
+fn read_float_wav(path: &Path) -> (u32, usize, Vec<f64>) {
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    let mut pos = 12usize;
+    let mut sample_rate = 0u32;
+    let mut channels = 0usize;
+    let mut bits = 0u16;
+    let mut data_slice: &[u8] = &[];
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = &bytes[pos + 8..(pos + 8 + size).min(bytes.len())];
+        if id == b"fmt " {
+            channels = u16::from_le_bytes(body[2..4].try_into().unwrap()) as usize;
+            sample_rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+            bits = u16::from_le_bytes(body[14..16].try_into().unwrap());
+        } else if id == b"data" {
+            data_slice = body;
+            break;
+        }
+        pos += 8 + size + (size & 1);
+    }
+    assert!(sample_rate > 0 && channels > 0 && !data_slice.is_empty());
+    let samples: Vec<f64> = match bits {
+        32 => data_slice
+            .chunks_exact(4)
+            .map(|c| f64::from(f32::from_le_bytes(c.try_into().unwrap())))
+            .collect(),
+        64 => data_slice
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect(),
+        other => panic!("unexpected WAV bit depth {other}"),
+    };
+    (sample_rate, channels, samples)
+}
+
+/// Pure-Rust radix-2 Cooley-Tukey FFT for objective log-spectral and
+/// Bark-scale perceptual distortion measurement against held-out wideband truth.
+fn radix2_fft(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len / 2;
+        let step = -TAU / len as f64;
+        for start in (0..n).step_by(len) {
+            for k in 0..half {
+                let (s, c) = (step * k as f64).sin_cos();
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half] * c - im[start + k + half] * s;
+                let v_im = re[start + k + half] * s + im[start + k + half] * c;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+            }
+        }
+        len <<= 1;
+    }
+}
+
+/// Compute (full-band LSD dB, high-band LSD dB above `split_hz`, Bark-scale
+/// perceptual critical-band distortion dB) between a candidate signal and
+/// held-out wideband ground truth across overlapping Hann frames.
+fn wideband_spectral_metrics(
+    reference: &[f64],
+    candidate: &[f64],
+    channels: usize,
+    sample_rate: u32,
+    split_hz: f64,
+) -> (f64, f64, f64) {
+    let frames = (reference.len().min(candidate.len())) / channels;
+    let n = 512usize;
+    let hop = n / 2;
+    let half = n / 2 + 1;
+    let split_bin =
+        ((split_hz * n as f64 / f64::from(sample_rate)).ceil() as usize).clamp(1, half - 1);
+    let window: Vec<f64> = (0..n)
+        .map(|i| 0.5 - 0.5 * (TAU * i as f64 / n as f64).cos())
+        .collect();
+    // Map FFT bins to 24 Zwicker critical (Bark) bands (Traunmuller 1990).
+    let bark_of = |bin: usize| -> usize {
+        let f = bin as f64 * f64::from(sample_rate) / n as f64;
+        let z = 26.81 * f / (1960.0 + f) - 0.53;
+        (z.floor().max(0.0) as usize).min(23)
+    };
+    let mut full_sum = 0.0;
+    let mut high_sum = 0.0;
+    let mut bark_sum = 0.0;
+    let mut count = 0usize;
+    let floor_power = 1e-10;
+    for start in (0..=frames.saturating_sub(n)).step_by(hop) {
+        let mut r_re = vec![0.0; n];
+        let mut r_im = vec![0.0; n];
+        let mut c_re = vec![0.0; n];
+        let mut c_im = vec![0.0; n];
+        for i in 0..n {
+            let idx = (start + i) * channels;
+            let mut r_mono = 0.0;
+            let mut c_mono = 0.0;
+            for ch in 0..channels {
+                r_mono += reference[idx + ch];
+                c_mono += candidate[idx + ch];
+            }
+            let scale = window[i] / channels as f64;
+            r_re[i] = r_mono * scale;
+            c_re[i] = c_mono * scale;
+        }
+        radix2_fft(&mut r_re, &mut r_im);
+        radix2_fft(&mut c_re, &mut c_im);
+        let mut full_sq = 0.0;
+        let mut high_sq = 0.0;
+        let mut ref_bark = [0.0f64; 24];
+        let mut cand_bark = [0.0f64; 24];
+        let mut bark_used = [false; 24];
+        for k in 1..half {
+            let rp = (r_re[k] * r_re[k] + r_im[k] * r_im[k]).max(floor_power);
+            let cp = (c_re[k] * c_re[k] + c_im[k] * c_im[k]).max(floor_power);
+            let diff_db = 10.0 * (rp / cp).log10();
+            full_sq += diff_db * diff_db;
+            if k >= split_bin {
+                high_sq += diff_db * diff_db;
+            }
+            let b = bark_of(k);
+            ref_bark[b] += rp;
+            cand_bark[b] += cp;
+            bark_used[b] = true;
+        }
+        full_sum += (full_sq / (half - 1) as f64).sqrt();
+        high_sum += (high_sq / (half - split_bin) as f64).sqrt();
+        let mut bark_sq = 0.0;
+        let mut active_barks = 0usize;
+        for b in 0..24 {
+            if bark_used[b] {
+                let d =
+                    10.0 * (ref_bark[b].max(floor_power) / cand_bark[b].max(floor_power)).log10();
+                bark_sq += d * d;
+                active_barks += 1;
+            }
+        }
+        bark_sum += (bark_sq / active_barks.max(1) as f64).sqrt();
+        count += 1;
+    }
+    let denom = count.max(1) as f64;
+    (full_sum / denom, high_sum / denom, bark_sum / denom)
+}
+
+#[test]
+fn held_out_wideband_speech_and_music_improve_lsd_and_bark_perceptual_metrics() {
+    let session = Session::new("wideband-eval");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/spoken_language");
+
+    // 1. Real recorded wideband speech fixtures (16 kHz truth -> 8 kHz narrowband -> 16 kHz BWE).
+    let mut cases: Vec<(String, PathBuf, u32, u32)> = vec![
+        (
+            "english_speech".into(),
+            fixtures.join("english_speech.mp3"),
+            16000,
+            8000,
+        ),
+        (
+            "english_speech_alt".into(),
+            fixtures.join("english_speech_alt.mp3"),
+            16000,
+            8000,
+        ),
+    ];
+
+    // 2. Wideband harmonic + broadband-air musical signal (48 kHz truth -> 16 kHz narrowband -> 48 kHz BWE).
+    let music_truth_src = session.0.join("music-truth-src.flac");
+    let music_frames = 48000usize;
+    let mut prng = 0x9e37_79b9_7f4a_7c15u64;
+    let music_samples: Vec<f32> = (0..music_frames)
+        .flat_map(|i| {
+            let t = i as f64 / 48000.0;
+            // Rich harmonic chord (440 Hz, 660 Hz, 1320 Hz, 2640 Hz + upper overtones).
+            let mut harmonic = 0.0;
+            for &(f0, amp) in &[(440.0, 0.22), (660.0, 0.16), (1320.0, 0.12)] {
+                for order in 1..=12 {
+                    let freq = f0 * order as f64;
+                    if freq < 20000.0 {
+                        harmonic += amp * (TAU * freq * t).sin() / (order as f64).powf(1.4);
+                    }
+                }
+            }
+            // Broadband percussive air envelope (high-hat / cymbal shimmer).
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            let white = ((prng >> 40) as i32 - (1 << 23)) as f64 / (1 << 24) as f64;
+            let env = 0.04 * (0.5 + 0.5 * (TAU * 4.0 * t).sin());
+            let sample = (harmonic + env * white).clamp(-0.95, 0.95) as f32;
+            [sample, sample]
+        })
+        .collect();
+    fs::write(
+        &music_truth_src,
+        flac::encode_flac(&PcmTrack::new(48000, 2, music_samples)).unwrap(),
+    )
+    .unwrap();
+    cases.push(("wideband_music".into(), music_truth_src, 48000, 16000));
+
+    for (label, source, wb_rate, nb_rate) in cases {
+        let split_hz = f64::from(nb_rate) * 0.5;
+
+        // Held-out wideband truth WAV (pure decode, strength=0 at native rate).
+        let truth_wav = session.0.join(format!("{label}-truth.wav"));
+        session.render(json!({
+            "source": source,
+            "output": truth_wav,
+            "sample_rate": wb_rate,
+            "strength": 0.0,
+            "workers": 2
+        }));
+
+        // Band-limited narrowband degradation via windowed-sinc decimation.
+        let narrow_wav = session.0.join(format!("{label}-narrow.wav"));
+        session.render(json!({
+            "source": truth_wav,
+            "output": narrow_wav,
+            "sample_rate": nb_rate,
+            "strength": 0.0,
+            "workers": 2
+        }));
+
+        // Unextended baseline: pure band-limited upsampling back to wb_rate.
+        let baseline_wav = session.0.join(format!("{label}-baseline.wav"));
+        session.render(json!({
+            "source": narrow_wav,
+            "output": baseline_wav,
+            "sample_rate": wb_rate,
+            "strength": 0.0,
+            "workers": 2
+        }));
+
+        // Bandwidth-extended reconstruction at wb_rate.
+        let extended_wav = session.0.join(format!("{label}-extended.wav"));
+        let receipt = session.render(json!({
+            "source": narrow_wav,
+            "output": extended_wav,
+            "sample_rate": wb_rate,
+            "strength": 0.5,
+            "workers": 2
+        }));
+        assert!(
+            receipt["tracks"][0]["added_rms"].as_f64().unwrap() > 0.0,
+            "{label}: expected nonzero reconstructed high band: {receipt}"
+        );
+
+        let (rate_t, ch_t, truth) = read_float_wav(&truth_wav);
+        let (rate_b, ch_b, baseline) = read_float_wav(&baseline_wav);
+        let (rate_e, ch_e, extended) = read_float_wav(&extended_wav);
+        assert_eq!((rate_t, ch_t), (rate_b, ch_b));
+        assert_eq!((rate_t, ch_t), (rate_e, ch_e));
+
+        let (base_full, base_hf, base_bark) =
+            wideband_spectral_metrics(&truth, &baseline, ch_t, rate_t, split_hz);
+        let (ext_full, ext_hf, ext_bark) =
+            wideband_spectral_metrics(&truth, &extended, ch_t, rate_t, split_hz);
+
+        assert!(
+            ext_hf < base_hf,
+            "{label}: expected HF-LSD reduction vs band-limited baseline: extended={ext_hf:.3} dB, baseline={base_hf:.3} dB"
+        );
+        assert!(
+            ext_full < base_full,
+            "{label}: expected Full-LSD reduction vs band-limited baseline: extended={ext_full:.3} dB, baseline={base_full:.3} dB"
+        );
+        assert!(
+            ext_bark < base_bark,
+            "{label}: expected Bark-scale perceptual distortion reduction vs baseline: extended={ext_bark:.3} dB, baseline={base_bark:.3} dB"
+        );
+    }
 }
 
 #[test]

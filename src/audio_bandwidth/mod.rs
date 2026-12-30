@@ -1,6 +1,7 @@
 //! Audio bandwidth extension for standalone recordings and movie tracks.
 //! All public entry points resolve the same operation document before dispatch.
 
+mod compute;
 mod delivery;
 mod spectrum;
 
@@ -10,6 +11,7 @@ use crate::{
     conversion_resources::{self, Profile},
     memory_budget::{self, ResourceMode},
 };
+use compute::ComputeSession;
 use disc_library::audio_codecs::AudioFormat;
 use serde_json::{json, Map, Value};
 use spectrum::Spectrum;
@@ -201,7 +203,13 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             }
             job.ensure(working_bytes(cost, &options, job.schedule.workers)?)?;
         }
-        let engine = Spectrum::new(&options, &job.schedule, stop);
+        let requires_f64 = program
+            .audio
+            .iter()
+            .any(|track| track.source_f64_samples.is_some());
+        let budget_policy = config.to_policy(memory_budget::measure_system());
+        let compute = ComputeSession::discover(options.fft_size, requires_f64, budget_policy);
+        let engine = Spectrum::new(&options, &job.schedule, &compute, stop);
         let mut tracks = Vec::new();
         for (i, track) in program.audio.iter_mut().enumerate() {
             check(stop)?;
@@ -243,7 +251,7 @@ pub(crate) fn operation(input: &Value, stop: &AtomicBool) -> R<Value> {
             "fft_size":options.fft_size, "threshold_db":options.threshold_db,
             "harmonic_decay":options.harmonic_decay, "sinc_radius":options.sinc_radius,
             "bitrate_kbps":options.bitrate_kbps,
-            "compute":{"backend":"multicore_cpu","fft_isa":engine.execution_isa()}
+            "compute":compute.receipt(engine.execution_isa())
         });
         if let Some(out) = target {
             receipt["video_preserved"] = json!(video);

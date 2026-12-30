@@ -1,5 +1,13 @@
 use super::*;
-use crate::media_pipeline::compute::ConversionSchedule;
+use crate::{
+    media_pipeline::compute::ConversionSchedule,
+    memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode},
+    spectral_audio_editor::Twiddles,
+};
+use disc_os_ffi::accel::{
+    Accelerator as OsAccelerator, ComputePreference, Device as OsDevice, Kind as OsKind,
+    MemoryBacking,
+};
 use std::f64::consts::TAU;
 
 fn options() -> Options {
@@ -9,6 +17,14 @@ fn options() -> Options {
         .unwrap()
         .2;
     Options::parse(serde_json::from_str(defaults).unwrap()).unwrap()
+}
+
+fn cpu_compute(fft_size: usize) -> ComputeSession {
+    ComputeSession::discover(
+        fft_size,
+        false,
+        BudgetPolicy::new(ResourceMode::Standard, memory_budget::measure_system()),
+    )
 }
 
 fn tones(rate: u32, freq: f64, length: usize) -> Soundtrack {
@@ -43,8 +59,9 @@ fn off_bin_harmonics_preserve_phase_and_ignore_worker_order() {
     config.sample_rate = 48000;
     let run = |workers, options: &Options, cross| {
         let schedule = ConversionSchedule::new(workers, 65536);
+        let compute = cpu_compute(options.fft_size);
         let stop = AtomicBool::new(false);
-        let engine = Spectrum::new(options, &schedule, &stop);
+        let engine = Spectrum::new(options, &schedule, &compute, &stop);
         let edge = engine.edge(&input).unwrap();
         assert!((edge - 3078.0).abs() < 8.0, "{edge}");
         let dry = engine.resample(&input).unwrap();
@@ -70,10 +87,11 @@ fn silence_dc_and_bypass_add_no_tones() {
     let mut opts = options();
     opts.sample_rate = 44100;
     let schedule = ConversionSchedule::new(3, 65536);
+    let compute = cpu_compute(opts.fft_size);
     let stop = AtomicBool::new(false);
     for value in [0.0, 0.25] {
         let input = Soundtrack::new(44100, 1, vec![value; 5001]);
-        let engine = Spectrum::new(&opts, &schedule, &stop);
+        let engine = Spectrum::new(&opts, &schedule, &compute, &stop);
         assert_eq!(engine.edge(&input).unwrap(), 0.0);
         assert!(engine
             .extend(&engine.resample(&input).unwrap(), 1, 0., 0.)
@@ -83,7 +101,7 @@ fn silence_dc_and_bypass_add_no_tones() {
     }
     opts.strength = 0.0;
     let input = tones(44100, 5500., 6001);
-    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let engine = Spectrum::new(&opts, &schedule, &compute, &stop);
     let dry = engine.resample(&input).unwrap();
     assert!(dry.iter().zip(&input.samples).all(|(&a, &b)| a == b as f64));
     assert!(engine
@@ -98,8 +116,9 @@ fn non_integer_conversion_preserves_duration_and_rejects_aliases() {
     let mut opts = options();
     opts.sample_rate = 22050;
     let schedule = ConversionSchedule::new(3, 65536);
+    let compute = cpu_compute(opts.fft_size);
     let stop = AtomicBool::new(false);
-    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let engine = Spectrum::new(&opts, &schedule, &compute, &stop);
     let audio = tones(48000, 17000., 48001);
     let dry = engine.resample(&audio).unwrap();
     assert_eq!(dry.len(), 44100);
@@ -162,16 +181,17 @@ fn detection_threshold_and_harmonic_decay_control_the_added_band() {
     opts.sample_rate = 48000;
     let stop = AtomicBool::new(false);
     let schedule = ConversionSchedule::new(2, 65536);
-    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let compute = cpu_compute(opts.fft_size);
+    let engine = Spectrum::new(&opts, &schedule, &compute, &stop);
     assert!((engine.edge(&source).unwrap() - 5125.).abs() < 1.);
     opts.threshold_db = -30.;
-    let engine = Spectrum::new(&opts, &schedule, &stop);
+    let engine = Spectrum::new(&opts, &schedule, &compute, &stop);
     let edge = engine.edge(&source).unwrap();
     assert!((edge - 2000.).abs() < 1.);
     let dry = engine.resample(&source).unwrap();
     let high = engine.extend(&dry, 2, 7000., edge).unwrap();
     opts.harmonic_decay += 1.;
-    let softer = Spectrum::new(&opts, &schedule, &stop)
+    let softer = Spectrum::new(&opts, &schedule, &compute, &stop)
         .extend(&dry, 2, 7000., edge)
         .unwrap();
     let strength = amplitude(&high, 8000., 48000);
@@ -180,7 +200,7 @@ fn detection_threshold_and_harmonic_decay_control_the_added_band() {
 }
 
 #[test]
-fn aperiodic_texture_is_reconstructed_deterministically_without_tonal_leakage() {
+fn aperiodic_texture_is_reconstructed_deterministically_with_rolloff_and_without_tonal_leakage() {
     let noise = Soundtrack::new(
         16000,
         1,
@@ -196,21 +216,58 @@ fn aperiodic_texture_is_reconstructed_deterministically_without_tonal_leakage() 
     let mut config = options();
     config.sample_rate = 48000;
     config.strength = 0.75;
-    let render = |workers| {
+    let render = |workers, cross_override: Option<f64>| {
         let schedule = ConversionSchedule::new(workers, 65536);
+        let compute = cpu_compute(config.fft_size);
         let stop = AtomicBool::new(false);
-        let engine = Spectrum::new(&config, &schedule, &stop);
+        let engine = Spectrum::new(&config, &schedule, &compute, &stop);
         let edge = engine.edge(&noise).unwrap();
         assert!(edge > 7000.0, "measured noise edge was {edge}");
         let dry = engine.resample(&noise).unwrap();
-        let high = engine.extend(&dry, 1, edge, edge).unwrap();
+        let cross = cross_override.unwrap_or(edge);
+        let high = engine.extend(&dry, 1, cross, edge).unwrap();
         let rms = (high.iter().map(|value| value * value).sum::<f64>() / high.len() as f64).sqrt();
         assert!(rms > 0.02, "aperiodic output RMS was {rms}");
-        high
+        (edge, high)
     };
-    let single = render(1);
-    assert_eq!(render(4), single);
+    let (edge, single) = render(1, None);
+    assert_eq!(render(4, None).1, single);
 
+    // Verify natural spectral roll-off: band [9..12 kHz] must carry more energy
+    // than band [18..21 kHz] instead of flat ultrasonic noise replication.
+    let band_energy = |pcm: &[f64], lo_hz: f64, hi_hz: f64| -> f64 {
+        let n = 2048usize;
+        let fft = Twiddles::new(n);
+        let mut re = vec![0.0; n];
+        let mut im = vec![0.0; n];
+        let offset = pcm.len() / 2;
+        for i in 0..n {
+            let w = 0.5 - 0.5 * (TAU * i as f64 / n as f64).cos();
+            re[i] = pcm[offset + i] * w;
+        }
+        fft.fft(&mut re, &mut im, false);
+        let lo = (lo_hz * n as f64 / 48000.0).ceil() as usize;
+        let hi = (hi_hz * n as f64 / 48000.0).floor() as usize;
+        (lo..=hi).map(|k| re[k] * re[k] + im[k] * im[k]).sum()
+    };
+    let mid_high = band_energy(&single, 9000.0, 12000.0);
+    let upper_high = band_energy(&single, 18000.0, 21000.0);
+    assert!(
+        mid_high > upper_high * 1.5,
+        "expected natural high-frequency roll-off: 9-12k={mid_high}, 18-21k={upper_high}"
+    );
+
+    // Explicit crossover above the measured edge must protect the band up to
+    // crossover while still extending aperiodic texture above crossover.
+    let (_, protected) = render(2, Some(edge + 4000.0));
+    let below_cross = band_energy(&protected, edge + 500.0, edge + 3000.0);
+    let above_cross = band_energy(&protected, edge + 5000.0, edge + 9000.0);
+    assert!(
+        above_cross > below_cross * 20.0,
+        "crossover protection failed: below={below_cross}, above={above_cross}"
+    );
+
+    // Pure tonal signal must not leak broadband aperiodic energy at non-harmonic bins.
     let tone = Soundtrack::new(
         16000,
         1,
@@ -220,7 +277,8 @@ fn aperiodic_texture_is_reconstructed_deterministically_without_tonal_leakage() 
     );
     let stop = AtomicBool::new(false);
     let schedule = ConversionSchedule::new(2, 65536);
-    let engine = Spectrum::new(&config, &schedule, &stop);
+    let compute = cpu_compute(config.fft_size);
+    let engine = Spectrum::new(&config, &schedule, &compute, &stop);
     let edge = engine.edge(&tone).unwrap();
     let dry = engine.resample(&tone).unwrap();
     let high = engine.extend(&dry, 1, edge, edge).unwrap();
@@ -234,4 +292,209 @@ fn aperiodic_texture_is_reconstructed_deterministically_without_tonal_leakage() 
     }
     let leakage = 2.0 * in_phase.hypot(quadrature) / (end - start) as f64;
     assert!(leakage < 0.0001, "tonal leakage was {leakage}");
+}
+
+#[test]
+fn heterogeneous_compute_planner_evaluates_discovery_policy_precision_and_budget() {
+    let gib = 1024u64 * 1024 * 1024;
+    let host_cap = MemoryCapacity {
+        system_total: 32 * gib,
+        system_available: 24 * gib,
+        accelerator_total: 16 * gib,
+        accelerator_available: 12 * gib,
+        unified: false,
+    };
+    let discrete_gpu = OsAccelerator {
+        device: OsDevice {
+            kind: OsKind::Gpu,
+            name: "Discrete GPU".into(),
+            path: "/dev/dri/renderD128".into(),
+        },
+        dispatch_identity: Some("gpu:00000000:01:00.0".into()),
+        vendor_id: 0x10de,
+        device_id: 0x2684,
+        device_bytes: 16 * gib,
+        available_bytes: 12 * gib,
+        headroom_bytes: Some(12 * gib),
+        backing: MemoryBacking::Device,
+        shared_bytes: 0,
+        vector_bytes: 0,
+        workgroup: (1024, 1024, 64),
+        unified: false,
+        compute: true,
+        preference: ComputePreference::HighPerformance,
+        ml: None,
+    };
+    let unified_gpu = OsAccelerator {
+        device: OsDevice {
+            kind: OsKind::Gpu,
+            name: "Unified SoC GPU".into(),
+            path: "/dev/dri/renderD129".into(),
+        },
+        dispatch_identity: Some("gpu:00000000:02:00.0".into()),
+        vendor_id: 0x1002,
+        device_id: 0x150e,
+        device_bytes: 0,
+        available_bytes: 0,
+        headroom_bytes: None,
+        backing: MemoryBacking::System,
+        shared_bytes: 32 * gib,
+        vector_bytes: 0,
+        workgroup: (1024, 1024, 64),
+        unified: true,
+        compute: true,
+        preference: ComputePreference::HighPerformance,
+        ml: None,
+    };
+    let policy_std = BudgetPolicy::new(ResourceMode::Standard, host_cap);
+
+    // 1. Eligible verified discrete GPU under auto policy.
+    let plan = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&discrete_gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        false,
+        policy_std,
+    );
+    assert!(plan.eligible && plan.use_gpu);
+    assert_eq!(plan.planned_backend, "gpu");
+    assert_eq!(plan.planned_device, "Discrete GPU");
+    assert_eq!(plan.precision, "f32");
+    assert!(plan.fallback_reason.is_none());
+
+    // 2. Eligible unified-memory GPU (coherent backing, never double-counted).
+    let unified_cap = MemoryCapacity {
+        system_total: 32 * gib,
+        system_available: 24 * gib,
+        accelerator_total: 0,
+        accelerator_available: 0,
+        unified: true,
+    };
+    let unified_plan = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&unified_gpu),
+        &Ok("Unified SoC GPU".into()),
+        true,
+        2048,
+        false,
+        BudgetPolicy::new(ResourceMode::Standard, unified_cap),
+    );
+    assert!(unified_plan.eligible && unified_plan.use_gpu);
+    assert!(unified_plan.discovered[0].unified);
+    assert_eq!(unified_plan.discovered[0].dedicated_bytes, 0);
+
+    // 3. User disables accelerators via policy="cpu".
+    let disabled = compute::plan_compute_from_inventory(
+        "cpu",
+        std::slice::from_ref(&discrete_gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        false,
+        policy_std,
+    );
+    assert!(!disabled.eligible && !disabled.use_gpu);
+    assert_eq!(disabled.planned_backend, "multicore_cpu");
+    assert!(disabled
+        .fallback_reason
+        .as_deref()
+        .unwrap()
+        .contains("disabled by policy"));
+
+    // 4. Double-precision f64 audio stays on CPU f64 FFT (R7).
+    let f64_plan = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&discrete_gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        true,
+        policy_std,
+    );
+    assert!(!f64_plan.use_gpu);
+    assert_eq!(f64_plan.precision, "f64");
+    assert!(f64_plan.fallback_reason.as_deref().unwrap().contains("f64"));
+
+    // 5. Masked/unavailable driver (e.g. CUDA_VISIBLE_DEVICES="") falls back truthfully.
+    let masked = compute::plan_compute_from_inventory(
+        "auto",
+        std::slice::from_ref(&discrete_gpu),
+        &Err("GPU disabled by CUDA_VISIBLE_DEVICES".into()),
+        true,
+        2048,
+        false,
+        policy_std,
+    );
+    assert!(!masked.use_gpu);
+    assert_eq!(
+        masked.fallback_reason.as_deref(),
+        Some("GPU disabled by CUDA_VISIBLE_DEVICES")
+    );
+
+    // 6. Explicit NPU policy falls back truthfully when NPU lacks complex STFT operator.
+    let npu_plan = compute::plan_compute_from_inventory(
+        "npu",
+        std::slice::from_ref(&discrete_gpu),
+        &Ok("Discrete GPU".into()),
+        true,
+        2048,
+        false,
+        policy_std,
+    );
+    assert!(!npu_plan.use_gpu);
+    assert!(npu_plan.fallback_reason.as_deref().unwrap().contains("NPU"));
+}
+
+#[test]
+fn gpu_dft_basis_matches_cpu_fft_forward_and_inverse() {
+    let n = 64usize;
+    let half = n / 2 + 1;
+    let batch = 3usize;
+    let basis = compute::GpuDftBasis::new(n);
+    let twiddles = Twiddles::new(n);
+
+    let mut frames_col_major = vec![0.0f32; n * batch];
+    for col in 0..batch {
+        for j in 0..n {
+            let f = 3.0 + col as f64 * 4.0;
+            let sample = (0.6 * (TAU * f * j as f64 / n as f64).sin()
+                + 0.25 * (TAU * (f + 5.0) * j as f64 / n as f64).cos())
+                as f32;
+            frames_col_major[j * batch + col] = sample;
+        }
+    }
+
+    let fwd = basis.forward_cpu_reference(&frames_col_major, batch);
+    for col in 0..batch {
+        let mut re = vec![0.0f64; n];
+        let mut im = vec![0.0f64; n];
+        for j in 0..n {
+            re[j] = f64::from(frames_col_major[j * batch + col]);
+        }
+        twiddles.fft(&mut re, &mut im, false);
+        for k in 0..half {
+            let got_re = f64::from(fwd[k * batch + col]);
+            let got_im = f64::from(fwd[(half + k) * batch + col]);
+            assert!(
+                (got_re - re[k]).abs() < 1e-4 && (got_im - im[k]).abs() < 1e-4,
+                "forward DFT mismatch at col={col} k={k}: got=({got_re},{got_im}) want=({},{})",
+                re[k],
+                im[k]
+            );
+        }
+    }
+
+    let inv = basis.inverse_cpu_reference(&fwd, batch);
+    for col in 0..batch {
+        for j in 0..n {
+            let got = f64::from(inv[j * batch + col]);
+            let want = f64::from(frames_col_major[j * batch + col]);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "inverse DFT round-trip mismatch at col={col} j={j}: got={got} want={want}"
+            );
+        }
+    }
 }
