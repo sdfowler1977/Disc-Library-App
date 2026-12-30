@@ -379,7 +379,6 @@ fn properties_tilt_shift(_name: &str, props: &mut Value) {
 }
 
 #[inline(never)]
-#[inline(never)]
 fn properties_motion_blur(_name: &str, props: &mut Value) {
             props["strength"] = json!({"type":"number","minimum":0});
             props["angle"] = json!({"type":"number"});
@@ -405,6 +404,24 @@ fn properties_motion_blur(_name: &str, props: &mut Value) {
                     "center_y": {"type": "number"}
                 }
             });
+}
+
+#[inline(never)]
+fn properties_bloom_effect(_name: &str, props: &mut Value) {
+            for key in ["source", "output"] {
+                props[key] = json!({"type":"string","minLength":1});
+            }
+            for (key, description) in [
+                ("threshold", "Linear highlight level relative to diffuse white"),
+                ("softness", "Half-width of the threshold knee in linear light"),
+                ("radius", "Width of the broadest halo in pixels"),
+                ("intensity", "Gain applied to the scattered light"),
+            ] {
+                props[key] = json!({"type":"number","minimum":0,"description":description});
+            }
+            props["tint"] = json!({"type":"string","description":"RGB multipliers in #RRGGBB notation"});
+            props["blend"] = json!({"type":"number","minimum":0,"maximum":1});
+            props["workers"] = json!({"type":"integer","minimum":0,"description":"Zero uses all available CPUs"});
 }
 
 fn properties_watercolor_effect(_name: &str, props: &mut Value) {
@@ -756,6 +773,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("kaleidoscope", properties_kaleidoscope),
     ("tilt_shift", properties_tilt_shift),
     ("motion_blur", properties_motion_blur),
+    ("bloom_effect", properties_bloom_effect),
     ("watercolor_effect", properties_watercolor_effect),
     ("psd_sequence", properties_psd_sequence),
     ("dds_sequence", properties_dds_sequence),
@@ -811,7 +829,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
             "default":0.05,"description":"Duration of each smoothed edge as a fraction of the period"});
         props["bitrate_kbps"]["maximum"] = json!(u32::MAX);
     }
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "bloom_effect") {
         schema["required"] = json!(["source", "output"]);
     }
     if name == "combing_detection" {

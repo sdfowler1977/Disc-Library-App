@@ -284,6 +284,7 @@ fn cli_operation(name: &str, args: &[String]) -> R<String> {
             | "tga_sequence_export"
             | "space_time_restoration"
             | "combing_detection"
+            | "bloom_effect"
     ) {
         disc_os_ffi::fs::install_shutdown_handler();
     }

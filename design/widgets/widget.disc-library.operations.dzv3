@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e6b8d50b457ba761ea712ca714fbb1b5bf51bda6d657a4cc5d4dbbee52183488",
+  "content_digest": "sha256:5a0e9d98fbad9ff797bb6521d4104305e07668c943a743c63f8a99310bfe28e3",
   "controls": {
     "combing_detection": {
       "label": "Combing detection",
@@ -347,6 +347,20 @@
         "workers:uint",
         "max_cached_frames:uint",
         "bitrate_kbps:uint"
+      ]
+    },
+    "bloom_effect": {
+      "label": "Bloom lighting",
+      "fields": [
+        "source:path",
+        "output:path",
+        "threshold:float",
+        "softness:float",
+        "radius:float",
+        "intensity:float",
+        "tint:text",
+        "blend:float",
+        "workers:uint"
       ]
     },
     "watercolor_effect": {

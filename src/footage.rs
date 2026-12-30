@@ -1080,21 +1080,46 @@ fn decode_png_sample_rgb16(
         .map_err(|e| e.to_string())
 }
 
-/// Probe the bit depth and alpha flag of a PNG-in-MOV track from its first
-/// sample's IHDR chunk without decoding the pixel body.
-fn probe_mp4_png_depth_alpha(path: &Path, video: &mp4::Mp4Track) -> (u8, bool) {
+/// A PNG movie can carry its transfer and primaries in the sample alone.
+/// Read the ancillary chunks before IDAT without inflating the image.
+fn probe_mp4_png(
+    path: &Path,
+    video: &mp4::Mp4Track,
+) -> (u8, bool, Option<disc_library::time_remap::ColorMetadata>) {
     let Ok(mut file) = std::fs::File::open(path) else {
-        return (8, true);
+        return (8, true, None);
     };
     let Ok(sample) = mp4::read_sample(&mut file, video, 0) else {
-        return (8, true);
+        return (8, true, None);
     };
-    if sample.len() >= 29 && &sample[..8] == b"\x89PNG\r\n\x1a\n" && &sample[12..16] == b"IHDR" {
-        let depth = if sample[24] > 8 { 16u8 } else { 8u8 };
-        let has_alpha = matches!(sample[25], 4 | 6);
-        return (depth, has_alpha);
+    if sample.len() < 33 || !sample.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") {
+        return (8, true, None);
     }
-    (8, true)
+    let depth = if sample[24] > 8 { 16 } else { 8 };
+    let mut has_alpha = matches!(sample[25], 4 | 6);
+    let mut color = None;
+    let mut rest = &sample[33..];
+    while rest.len() >= 12 {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        if len > rest.len() - 12 {
+            break;
+        }
+        match &rest[4..8] {
+            b"IDAT" | b"IEND" => break,
+            b"tRNS" => has_alpha = true,
+            b"cICP" if len == 4 && rest[10..12] == [0, 1] => {
+                color = Some(disc_library::time_remap::ColorMetadata {
+                    primaries: u16::from(rest[8]),
+                    transfer_characteristics: u16::from(rest[9]),
+                    matrix_coefficients: 0,
+                    full_range: true,
+                });
+            }
+            _ => {}
+        }
+        rest = &rest[len + 12..];
+    }
+    (depth, has_alpha, color)
 }
 
 fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
@@ -1174,7 +1199,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
             }
             (16u8, chroma, false, fallback_color, out)
         } else if video.codec == "png " {
-            let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
+            let (bd, alpha, embedded) = probe_mp4_png(path, video);
             let mut out = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 let sample = mp4::read_sample(&mut file, video, index)?;
@@ -1189,7 +1214,7 @@ fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
                 bd,
                 disc_library::time_remap::ChromaSubsampling::Yuv444,
                 alpha,
-                fallback_color,
+                container_color.or(embedded).unwrap_or(fallback_color),
                 out,
             )
         } else if let Some(profile) = codec_fourcc(&video.codec)
@@ -1903,13 +1928,14 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
                 true,
             )
         } else if video.codec == "png " {
-            let (bd, alpha) = probe_mp4_png_depth_alpha(path, video);
+            let (bd, alpha, embedded) = probe_mp4_png(path, video);
+            let color = container_color.or(embedded);
             (
                 bd,
                 disc_library::time_remap::ChromaSubsampling::Yuv444,
                 alpha,
-                fallback_color,
-                container_color.is_some(),
+                color.unwrap_or(fallback_color),
+                color.is_some(),
                 false,
             )
         } else if video.codec == "b64a" {
@@ -3717,6 +3743,7 @@ pub(crate) struct CompressedAudioTrack {
     pub durations: Vec<u32>,
     pub media_start: u64,
     pub video_delay_ms: u64,
+    pub audio_delay_ms: u64,
 }
 
 pub(crate) fn mp4_compressed_audio(
@@ -3771,6 +3798,7 @@ pub(crate) fn mp4_compressed_audio(
             samples,
             durations: track.sample_durations.clone(),
             media_start: track.media_start,
+            audio_delay_ms: track.start_delay_ms,
             video_delay_ms: tracks
                 .iter()
                 .find(|track| track.is_video())
