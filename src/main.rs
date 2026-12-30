@@ -19,8 +19,10 @@ mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod beat_analysis;
+mod generation_loss_operation;
 mod bridge;
 mod capture;
+mod capture_performance;
 mod capture_select;
 mod universal_auto_capture;
 mod audio_sub_widgets;
@@ -49,6 +51,7 @@ mod loudness_normalizer;
 mod audio_phaser;
 mod audio_reverb;
 mod dereverberation;
+mod stereo_media;
 mod tremolo_media;
 mod vibrato;
 mod surround_upmix;
@@ -213,6 +216,9 @@ mod remote_disc;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
 mod container_input;
+#[cfg(test)]
+#[path = "../tests/support/teletext.rs"]
+mod teletext_recording;
 fn main() {
     disc_os_ffi::fs::ensure_system_env();
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);

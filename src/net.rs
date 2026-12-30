@@ -1040,6 +1040,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_reverb"
                 | "audio_dereverberation"
                 | "audio_vibrato"
+                | "audio_stereo_widening"
                 | "surround_upmix"
                 | "library_export"
                 | "library_search"
