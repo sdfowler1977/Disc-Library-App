@@ -31344,6 +31344,53 @@ mod operation_tests {
     }
 
     #[test]
+    fn subtitle_alignment_panel_resource_mode_auto_runs_and_overrides_saved_mode() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("subtitle-resource-mode-auto");
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/spoken_language/english_speech.mp3");
+        let subtitles = data.path.join("speech.srt");
+        fs::write(&subtitles, "1\n00:00:01,000 --> 00:00:02,000\nSpeech\n\n").unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:subtitle_alignment:{"resource_mode":"yolo"}"#).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:subtitle_alignment").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:subtitles").unwrap();
+        app.input(subtitles.to_str().unwrap());
+
+        // Navigate to the page holding resource_mode and verify its auto choice renders.
+        let fields = app.operation.visible_fields();
+        let page = fields
+            .iter()
+            .position(|spec| spec.starts_with("resource_mode:"))
+            .unwrap()
+            / 9;
+        app.action(&format!("op:fields:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:resource_mode:auto"));
+
+        // Selecting standard runs in standard mode, then switching back to auto
+        // emits "resource_mode": "auto" and succeeds under the active global policy.
+        app.action("op:choice:resource_mode:standard").unwrap();
+        execute(&mut app, &mut canvas);
+        let std_resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(std_resp["resource_mode"], "standard");
+
+        app.action("op:choice:resource_mode:auto").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["resource_mode"], "auto");
+        execute(&mut app, &mut canvas);
+        let auto_resp = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(auto_resp["resource_mode"], "standard");
+        assert_eq!(auto_resp["files"][0]["matched"], 1);
+    }
+
+    #[test]
     fn live_voice_chain_panel_renders_and_processes_real_flac() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("voice-panel");

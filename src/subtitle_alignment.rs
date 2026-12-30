@@ -358,19 +358,17 @@ fn config_of(input: &Value) -> R<Config> {
         None => 0,
     };
     if let Some(raw) = text_of(input, "resource_mode")? {
-        config.resource_mode = Some(match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" => {
-                return Err("resource_mode carries auto, which the CLI omits".to_string())
-            }
-            "standard" => ResourceMode::Standard,
-            "performance" => ResourceMode::Performance,
-            "yolo" => ResourceMode::Yolo,
+        config.resource_mode = match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => None,
+            "standard" => Some(ResourceMode::Standard),
+            "performance" => Some(ResourceMode::Performance),
+            "yolo" => Some(ResourceMode::Yolo),
             other => {
                 return Err(format!(
                     "Unknown resource_mode {other:?}. It reads auto, standard, performance, yolo."
                 ))
             }
-        });
+        };
     }
     Ok(config)
 }
@@ -818,13 +816,61 @@ fn robust_linear_fit(pairs: &[Pair]) -> Option<(f64, f64)> {
     Some((scale, offset))
 }
 
-/// Match cue starts to detected speech onsets in order.
-///
-/// Every cue takes the closest speech onset within the search window, and no
-/// two cues take the same onset: a later cue can only match a later onset.
-/// Cues that find no onset stay unmatched and keep their timing through the
-/// transform of their nearest matched neighbour.
-fn match_cues(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -> Vec<Option<usize>> {
+/// Similarity between a cue's duration and a detected speech segment's
+/// duration, in `[0.0, 1.0]`. Used as a secondary tie-breaker alongside onset
+/// alignment.
+fn duration_similarity(cue: &Cue, segment: &SpeechSegment) -> f64 {
+    let cue_dur = cue.end_ms.saturating_sub(cue.start_ms) as f64;
+    let seg_dur = segment.end_ms.saturating_sub(segment.start_ms) as f64;
+    let longest = cue_dur.max(seg_dur);
+    if longest <= 0.0 {
+        return 0.0;
+    }
+    cue_dur.min(seg_dur) / longest
+}
+
+/// Prefix-maximum Fenwick tree over `0..size` for strictly increasing segment
+/// assignment dynamic programming.
+struct PrefixMax {
+    tree: Vec<(f64, Option<usize>)>,
+}
+
+impl PrefixMax {
+    fn new(size: usize) -> Self {
+        Self {
+            tree: vec![(0.0, None); size + 1],
+        }
+    }
+
+    /// Maximum `(score, node)` over indices `0..exclusive_end`.
+    fn query(&self, mut exclusive_end: usize) -> (f64, Option<usize>) {
+        let mut best = (0.0, None);
+        while exclusive_end > 0 {
+            let entry = self.tree[exclusive_end];
+            if entry.0 > best.0 {
+                best = entry;
+            }
+            exclusive_end &= exclusive_end - 1;
+        }
+        best
+    }
+
+    /// Record `(score, node)` at `index`.
+    fn update(&mut self, index: usize, score: f64, node: usize) {
+        let mut pos = index + 1;
+        while pos < self.tree.len() {
+            if score > self.tree[pos].0 {
+                self.tree[pos] = (score, Some(node));
+            }
+            pos += pos & pos.wrapping_neg();
+        }
+    }
+}
+
+/// Greedy nearest-onset matching in order. Kept as one candidate in the
+/// matcher pool so sequential multi-insertion tracks remain covered alongside
+/// global-prior candidates.
+fn match_cues_greedy(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -> Vec<Option<usize>> {
     let mut matches = vec![None; cues.len()];
     let mut earliest = 0usize;
     for (index, cue) in cues.iter().enumerate() {
@@ -852,6 +898,619 @@ fn match_cues(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -> Vec<O
         }
     }
     matches
+}
+
+/// Globally optimal strictly-increasing cue-to-segment assignment around
+/// per-cue predicted speech onset targets, bounded by both `window_ms`
+/// (relative to the raw cue start) and `local_radius` (relative to the
+/// predicted target).
+fn match_around_targets(
+    cues: &[Cue],
+    segments: &[SpeechSegment],
+    window_ms: f64,
+    local_radius: f64,
+    target_for: impl Fn(usize) -> f64,
+) -> Vec<Option<usize>> {
+    const MAX_CANDS_PER_CUE: usize = 16;
+    if cues.is_empty() || segments.is_empty() {
+        return vec![None; cues.len()];
+    }
+    let radius = local_radius.max(1.0);
+    let mut bit = PrefixMax::new(segments.len());
+    let mut nodes: Vec<(usize, usize, Option<usize>)> = Vec::with_capacity(cues.len() * 2);
+    let mut best_end: (f64, Option<usize>) = (0.0, None);
+    let mut cue_cands: Vec<(usize, f64)> = Vec::new();
+    let mut pending_updates: Vec<(usize, f64, usize)> = Vec::new();
+
+    for (cue_idx, cue) in cues.iter().enumerate() {
+        let cue_start = cue.start_ms as f64;
+        let target = target_for(cue_idx);
+        let lo_time = (cue_start - window_ms).max(target - radius);
+        let hi_time = (cue_start + window_ms).min(target + radius);
+        if lo_time > hi_time {
+            continue;
+        }
+        let lo = segments.partition_point(|seg| (seg.start_ms as f64) < lo_time);
+        let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= hi_time);
+        if lo >= hi {
+            continue;
+        }
+        cue_cands.clear();
+        for seg_idx in lo..hi {
+            let err = (segments[seg_idx].start_ms as f64 - target).abs();
+            cue_cands.push((seg_idx, err));
+        }
+        if cue_cands.len() > MAX_CANDS_PER_CUE {
+            cue_cands.sort_by(|a, b| a.1.total_cmp(&b.1));
+            cue_cands.truncate(MAX_CANDS_PER_CUE);
+            cue_cands.sort_unstable_by_key(|entry| entry.0);
+        }
+        pending_updates.clear();
+        for &(seg_idx, err) in &cue_cands {
+            let dur_bonus = duration_similarity(cue, &segments[seg_idx]) * 0.08;
+            let weight = 1.0 - 0.85 * (err / radius).min(1.0) + dur_bonus;
+            let (prev_score, prev_node) = bit.query(seg_idx);
+            let total = prev_score + weight;
+            let node_id = nodes.len();
+            nodes.push((cue_idx, seg_idx, prev_node));
+            pending_updates.push((seg_idx, total, node_id));
+            if total > best_end.0 {
+                best_end = (total, Some(node_id));
+            }
+        }
+        for &(seg_idx, total, node_id) in &pending_updates {
+            bit.update(seg_idx, total, node_id);
+        }
+    }
+
+    let mut matches = vec![None; cues.len()];
+    let mut cursor = best_end.1;
+    while let Some(node_id) = cursor {
+        let (cue_idx, seg_idx, prev) = nodes[node_id];
+        matches[cue_idx] = Some(seg_idx);
+        cursor = prev;
+    }
+    matches
+}
+
+/// Discover the strongest global offset consensus peaks across `(cues, segments)`
+/// under a fixed `prior_scale`, using two-scale sliding-window distinct-cue
+/// density with per-cue kernel refinement.
+fn find_offset_peaks(
+    cues: &[Cue],
+    cue_indices: &[usize],
+    segments: &[SpeechSegment],
+    prior_scale: f64,
+    window_ms: f64,
+    frame_ms: usize,
+    max_peaks: usize,
+) -> Vec<f64> {
+    if cue_indices.is_empty() || segments.is_empty() || max_peaks == 0 {
+        return Vec::new();
+    }
+    const MAX_PAIRS: usize = 120_000;
+    let sampled: Vec<usize> = if cue_indices.len() <= 32 {
+        cue_indices.to_vec()
+    } else {
+        let probe_step = (cue_indices.len() / 16).max(1);
+        let mut probe_sum = 0usize;
+        let mut probe_count = 0usize;
+        for &idx in cue_indices.iter().step_by(probe_step) {
+            let raw = cues[idx].start_ms as f64;
+            let lo = segments.partition_point(|seg| (seg.start_ms as f64) < raw - window_ms);
+            let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= raw + window_ms);
+            probe_sum += hi.saturating_sub(lo);
+            probe_count += 1;
+        }
+        let avg_per_cue = (probe_sum / probe_count.max(1)).max(1);
+        let target_cues = (MAX_PAIRS / avg_per_cue).clamp(32, 300);
+        if cue_indices.len() <= target_cues {
+            cue_indices.to_vec()
+        } else {
+            (0..target_cues)
+                .map(|k| cue_indices[k * (cue_indices.len() - 1) / (target_cues - 1)])
+                .collect()
+        }
+    };
+
+    let mut deltas: Vec<(f64, u32, f32)> = Vec::new();
+    for (slot, &cue_idx) in sampled.iter().enumerate() {
+        let cue = &cues[cue_idx];
+        let raw = cue.start_ms as f64;
+        let scaled = prior_scale * raw;
+        let lo = segments.partition_point(|seg| (seg.start_ms as f64) < raw - window_ms);
+        let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= raw + window_ms);
+        for seg in &segments[lo..hi] {
+            let delta = (seg.start_ms as f64) - scaled;
+            deltas.push((delta, slot as u32, duration_similarity(cue, seg) as f32));
+        }
+    }
+    if deltas.is_empty() {
+        return Vec::new();
+    }
+    deltas.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let tight_tol = (frame_ms as f64 * 3.0).max(60.0).min(window_ms.max(1.0));
+    let wide_tol = (frame_ms as f64 * 11.0).max(220.0).min(window_ms.max(1.0));
+    let tolerances: &[f64] = if (wide_tol - tight_tol).abs() < 10.0 {
+        &[wide_tol]
+    } else {
+        &[tight_tol, wide_tol]
+    };
+
+    let mut scored_peaks: Vec<(f64, f64)> = Vec::new();
+    let mut counts = vec![0u32; sampled.len()];
+
+    for &tol in tolerances {
+        counts.fill(0);
+        let mut distinct = 0usize;
+        let mut left = 0usize;
+        let mut windows: Vec<(usize, f64, usize, usize)> = Vec::with_capacity(deltas.len());
+        for right in 0..deltas.len() {
+            let r_slot = deltas[right].1 as usize;
+            if counts[r_slot] == 0 {
+                distinct += 1;
+            }
+            counts[r_slot] += 1;
+            while deltas[right].0 - deltas[left].0 > 2.0 * tol {
+                let l_slot = deltas[left].1 as usize;
+                counts[l_slot] -= 1;
+                if counts[l_slot] == 0 {
+                    distinct -= 1;
+                }
+                left += 1;
+            }
+            while left < right && counts[deltas[left].1 as usize] > 1 {
+                let l_slot = deltas[left].1 as usize;
+                counts[l_slot] -= 1;
+                left += 1;
+            }
+            let span = deltas[right].0 - deltas[left].0;
+            windows.push((distinct, span, left, right));
+        }
+
+        windows.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| {
+                    let ca = (deltas[a.2].0 + deltas[a.3].0).abs();
+                    let cb = (deltas[b.2].0 + deltas[b.3].0).abs();
+                    ca.total_cmp(&cb)
+                })
+        });
+
+        let mut accepted_centers: Vec<f64> = Vec::new();
+        let mut best_per_cue: Vec<(f64, f64)> = vec![(0.0, 0.0); sampled.len()];
+        let mut touched: Vec<usize> = Vec::new();
+        for &(_d, _span, l, r) in &windows {
+            let mid = 0.5 * (deltas[l].0 + deltas[r].0);
+            if accepted_centers.iter().any(|&c| (c - mid).abs() < tol * 0.5) {
+                continue;
+            }
+            let eval_lo = deltas.partition_point(|entry| entry.0 < mid - tol);
+            let eval_hi = deltas.partition_point(|entry| entry.0 <= mid + tol);
+            touched.clear();
+            for &(delta, slot_u32, dur_sim) in &deltas[eval_lo..eval_hi] {
+                let slot = slot_u32 as usize;
+                let dist = (delta - mid).abs();
+                let w = (1.0 - 0.75 * (dist / tol.max(1.0))) * (1.0 + 0.15 * f64::from(dur_sim));
+                if best_per_cue[slot].0 == 0.0 {
+                    touched.push(slot);
+                }
+                if w > best_per_cue[slot].0 {
+                    best_per_cue[slot] = (w, delta);
+                }
+            }
+            let mut score = 0.0;
+            let mut refined_vals: Vec<f64> = Vec::with_capacity(touched.len());
+            for &slot in &touched {
+                let (w, delta) = best_per_cue[slot];
+                score += w;
+                refined_vals.push(delta);
+                best_per_cue[slot] = (0.0, 0.0);
+            }
+            let refined = median(&refined_vals);
+            accepted_centers.push(refined);
+            scored_peaks.push((score, refined));
+            if accepted_centers.len() >= max_peaks * 2 {
+                break;
+            }
+        }
+    }
+
+    scored_peaks.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| a.1.abs().total_cmp(&b.1.abs()))
+    });
+    let mut peaks: Vec<f64> = Vec::new();
+    let dedup_gap = tight_tol * 0.75;
+    for &(_score, center) in &scored_peaks {
+        if peaks.iter().all(|&existing| (existing - center).abs() >= dedup_gap) {
+            peaks.push(center);
+            if peaks.len() >= max_peaks {
+                break;
+            }
+        }
+    }
+    peaks
+}
+
+fn best_local_emission(
+    cue: &Cue,
+    segments: &[SpeechSegment],
+    raw: f64,
+    target: f64,
+    window_ms: f64,
+    radius: f64,
+    sigma: f64,
+) -> f64 {
+    let lo_time = (raw - window_ms).max(target - radius);
+    let hi_time = (raw + window_ms).min(target + radius);
+    if lo_time > hi_time {
+        return 0.0;
+    }
+    let lo = segments.partition_point(|seg| (seg.start_ms as f64) < lo_time);
+    let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= hi_time);
+    let mut best = 0.0f64;
+    for seg in &segments[lo..hi] {
+        let err = (seg.start_ms as f64 - target).abs();
+        let accuracy = 1.0 / (1.0 + (err / sigma).powi(2));
+        let score = accuracy * (1.0 + 0.08 * duration_similarity(cue, seg));
+        if score > best {
+            best = score;
+        }
+    }
+    best
+}
+
+/// Choose a piecewise-constant sequence of offset peaks across cues using
+/// Viterbi dynamic programming, then solve the exact monotonic assignment
+/// around the chosen per-cue targets.
+fn match_piecewise_peaks(
+    cues: &[Cue],
+    segments: &[SpeechSegment],
+    peaks: &[f64],
+    prior_scale: f64,
+    window_ms: f64,
+    local_radius: f64,
+    frame_ms: usize,
+    min_segment_cues: usize,
+) -> Vec<Option<usize>> {
+    let k = peaks.len();
+    if cues.is_empty() || segments.is_empty() || k < 2 {
+        return vec![None; cues.len()];
+    }
+    let radius = local_radius.max(1.0);
+    let sigma = (frame_ms as f64 * 6.0).max(120.0);
+    let switch_penalty = (min_segment_cues as f64 * 0.75).clamp(1.2, 4.0);
+    let mut prev_dp = vec![0.0f64; k];
+    let mut back = vec![vec![0usize; k]; cues.len()];
+
+    for (cue_idx, cue) in cues.iter().enumerate() {
+        let raw = cue.start_ms as f64;
+        let scaled = prior_scale * raw;
+        let mut next_dp = vec![f64::NEG_INFINITY; k];
+        for p in 0..k {
+            let target = scaled + peaks[p];
+            let emission =
+                best_local_emission(cue, segments, raw, target, window_ms, radius, sigma);
+            if cue_idx == 0 {
+                next_dp[p] = emission;
+                back[0][p] = p;
+            } else {
+                let mut best_val = f64::NEG_INFINITY;
+                let mut best_prev = p;
+                for prev_p in 0..k {
+                    let cand = prev_dp[prev_p]
+                        + emission
+                        - if prev_p == p { 0.0 } else { switch_penalty };
+                    if cand > best_val {
+                        best_val = cand;
+                        best_prev = prev_p;
+                    }
+                }
+                next_dp[p] = best_val;
+                back[cue_idx][p] = best_prev;
+            }
+        }
+        prev_dp = next_dp;
+    }
+
+    let mut state = prev_dp
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let mut chosen = vec![0usize; cues.len()];
+    for cue_idx in (0..cues.len()).rev() {
+        chosen[cue_idx] = state;
+        state = back[cue_idx][state];
+    }
+    match_around_targets(cues, segments, window_ms, radius, |cue_idx| {
+        prior_scale * cues[cue_idx].start_ms as f64 + peaks[chosen[cue_idx]]
+    })
+}
+
+/// Build `Pair` values from a candidate matching.
+fn pairs_from_matches(
+    cues: &[Cue],
+    segments: &[SpeechSegment],
+    matches: &[Option<usize>],
+) -> Vec<Pair> {
+    matches
+        .iter()
+        .enumerate()
+        .filter_map(|(index, segment)| {
+            segment.map(|segment| Pair {
+                cue_index: index,
+                cue_ms: cues[index].start_ms as f64,
+                seg_ms: segments[segment].start_ms as f64,
+            })
+        })
+        .collect()
+}
+
+/// Score a candidate cue-to-segment matching by its fitted inlier accuracy,
+/// duration agreement, segment parsimony, and drift plausibility.
+fn score_candidate_matching(
+    matches: &[Option<usize>],
+    cues: &[Cue],
+    segments: &[SpeechSegment],
+    config: &Config,
+) -> Option<(bool, f64)> {
+    let pairs = pairs_from_matches(cues, segments, matches);
+    if pairs.is_empty() {
+        return None;
+    }
+    let widest = pairs
+        .iter()
+        .map(|pair| (pair.seg_ms - pair.cue_ms).abs())
+        .fold(0.0f64, f64::max);
+    let within_max_offset = widest <= config.max_offset_ms;
+
+    let mut eval_config = config.clone();
+    eval_config.offset_ms = 0.0;
+    let fit = fit_alignment(&pairs, &eval_config).ok()?;
+
+    let sigma = (config.frame_ms as f64 * 6.0).max(120.0);
+    let mut accuracy = 0.0;
+    for (pair, seg_idx) in pairs.iter().zip(pair_segments(&fit.segments)) {
+        let fit_seg = &fit.segments[seg_idx];
+        let residual = (pair.seg_ms - (fit_seg.scale * pair.cue_ms + fit_seg.offset_ms)).abs();
+        let weight = 1.0 / (1.0 + (residual / sigma).powi(2));
+        let seg = &segments[matches[pair.cue_index].expect("matched cue carries segment")];
+        let dur_bonus = 0.08 * duration_similarity(&cues[pair.cue_index], seg);
+        accuracy += weight * (1.0 + dur_bonus);
+    }
+
+    let seg_penalty = 0.35 * fit.segments.len().saturating_sub(1) as f64;
+    let explicit_fps = config.source_fps.is_some() && config.target_fps.is_some();
+    let drift_penalty = if explicit_fps {
+        0.0
+    } else {
+        fit.segments
+            .iter()
+            .map(|seg| {
+                let dev = (seg.scale - 1.0).abs();
+                if dev <= 0.005 {
+                    0.0
+                } else if dev <= 0.18 {
+                    dev * 1.5
+                } else {
+                    2.0 + dev * 4.0
+                }
+            })
+            .sum::<f64>()
+    };
+    let abs_deltas: Vec<f64> = pairs
+        .iter()
+        .map(|pair| (pair.seg_ms - pair.cue_ms).abs())
+        .collect();
+    let offset_tiebreak = 1.0e-4 * (median(&abs_deltas) / config.search_window_ms.max(1.0));
+    let total = accuracy - seg_penalty - drift_penalty - offset_tiebreak;
+    Some((within_max_offset, total))
+}
+
+/// Match cue starts to detected speech onsets using global offset consensus,
+/// drift/piecewise priors, and strictly-increasing assignment DP so shifted
+/// subtitles in dense speech lock onto the true global offset rather than
+/// neighboring speech bursts.
+fn match_cues_with_config(
+    cues: &[Cue],
+    segments: &[SpeechSegment],
+    config: &Config,
+) -> Vec<Option<usize>> {
+    if cues.is_empty() || segments.is_empty() {
+        return vec![None; cues.len()];
+    }
+    let window_ms = config.search_window_ms;
+    let prior_scale = match (config.source_fps, config.target_fps) {
+        (Some(source), Some(target)) => source / target,
+        _ => 1.0,
+    };
+
+    if cues.len() == 1 {
+        let cue = &cues[0];
+        let raw = cue.start_ms as f64;
+        let target = prior_scale * raw;
+        let lo = segments.partition_point(|seg| (seg.start_ms as f64) < raw - window_ms);
+        let hi = segments.partition_point(|seg| (seg.start_ms as f64) <= raw + window_ms);
+        let best = (lo..hi).min_by(|&a, &b| {
+            let da = (segments[a].start_ms as f64 - target).abs();
+            let db = (segments[b].start_ms as f64 - target).abs();
+            da.total_cmp(&db).then_with(|| {
+                duration_similarity(cue, &segments[b])
+                    .total_cmp(&duration_similarity(cue, &segments[a]))
+            })
+        });
+        return vec![best];
+    }
+
+    let all_indices: Vec<usize> = (0..cues.len()).collect();
+    let mut peaks = find_offset_peaks(
+        cues,
+        &all_indices,
+        segments,
+        prior_scale,
+        window_ms,
+        config.frame_ms,
+        10,
+    );
+    let tight_radius = (config.frame_ms as f64 * 12.0).max(250.0).min(window_ms);
+    let med_radius = config.segment_gap_ms.clamp(600.0, 2_500.0).min(window_ms);
+
+    let mut priors: Vec<(f64, f64)> = peaks.iter().map(|&offset| (prior_scale, offset)).collect();
+    if peaks.iter().all(|&offset| offset.abs() > tight_radius * 0.5) {
+        priors.push((prior_scale, 0.0));
+    }
+
+    // Also probe early/late cue subsets to surface linear drift priors and
+    // per-passage offsets when drift or insertions spread the global histogram.
+    let mut multi_peaks = peaks.clone();
+    if cues.len() >= 4 {
+        let third = (cues.len() / 3).max(2);
+        let early_idx: Vec<usize> = (0..third).collect();
+        let late_idx: Vec<usize> = (cues.len() - third..cues.len()).collect();
+        let early_peaks = find_offset_peaks(
+            cues,
+            &early_idx,
+            segments,
+            prior_scale,
+            window_ms,
+            config.frame_ms,
+            3,
+        );
+        let late_peaks = find_offset_peaks(
+            cues,
+            &late_idx,
+            segments,
+            prior_scale,
+            window_ms,
+            config.frame_ms,
+            3,
+        );
+        for &p in early_peaks.iter().chain(late_peaks.iter()) {
+            if multi_peaks.iter().all(|&existing| (existing - p).abs() >= 120.0) {
+                multi_peaks.push(p);
+            }
+        }
+        if config.detect_drift && (config.source_fps.is_none() || config.target_fps.is_none()) {
+            let early_times: Vec<f64> = early_idx.iter().map(|&i| cues[i].start_ms as f64).collect();
+            let late_times: Vec<f64> = late_idx.iter().map(|&i| cues[i].start_ms as f64).collect();
+            let t_early = median(&early_times);
+            let t_late = median(&late_times);
+            if t_late - t_early >= 2_000.0 {
+                for &de in &early_peaks {
+                    for &dl in &late_peaks {
+                        let scale = 1.0 + (dl - de) / (t_late - t_early);
+                        if (0.85..=1.18).contains(&scale) && (scale - 1.0).abs() > 0.002 {
+                            let offset = de - (scale - 1.0) * t_early;
+                            priors.push((scale, offset));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<Vec<Option<usize>>> = Vec::new();
+    let mut push_unique = |cand: Vec<Option<usize>>| {
+        if cand.iter().any(Option::is_some) && !candidates.iter().any(|existing| existing == &cand) {
+            candidates.push(cand);
+        }
+    };
+
+    for (idx, &(scale, offset)) in priors.iter().enumerate() {
+        let med_match = match_around_targets(cues, segments, window_ms, med_radius, |i| {
+            scale * cues[i].start_ms as f64 + offset
+        });
+        // One-step ICP refit around the candidate prior.
+        let pairs = pairs_from_matches(cues, segments, &med_match);
+        if pairs.len() >= 2 {
+            let (ref_offset, ref_scale) = fit_piece(&pairs, config);
+            let ref_scale_ok = (config.source_fps.is_some() && config.target_fps.is_some())
+                || (0.82..=1.22).contains(&ref_scale);
+            if ref_scale_ok
+                && ((ref_offset - offset).abs() > 10.0 || (ref_scale - scale).abs() > 0.0005)
+            {
+                let refined = match_around_targets(cues, segments, window_ms, med_radius, |i| {
+                    ref_scale * cues[i].start_ms as f64 + ref_offset
+                });
+                push_unique(refined);
+            }
+        }
+        push_unique(med_match);
+        if idx < 4 && (med_radius - tight_radius).abs() > 50.0 {
+            let tight_match = match_around_targets(cues, segments, window_ms, tight_radius, |i| {
+                scale * cues[i].start_ms as f64 + offset
+            });
+            push_unique(tight_match);
+        }
+    }
+
+    if config.detect_segments
+        && cues.len() >= config.min_segment_cues.saturating_mul(2)
+        && multi_peaks.len() >= 2
+    {
+        multi_peaks.truncate(8);
+        let piecewise = match_piecewise_peaks(
+            cues,
+            segments,
+            &multi_peaks,
+            prior_scale,
+            window_ms,
+            med_radius.min(1_500.0),
+            config.frame_ms,
+            config.min_segment_cues,
+        );
+        push_unique(piecewise);
+    }
+
+    // Keep greedy nearest-onset in the candidate pool for tightly packed
+    // multi-insertion tracks where each short passage steps independently.
+    push_unique(match_cues_greedy(cues, segments, window_ms));
+    drop(push_unique);
+
+    // Also evaluate the raw global peak set if no candidate matched yet.
+    if candidates.is_empty() && !peaks.is_empty() {
+        let p = peaks.remove(0);
+        let fallback = match_around_targets(cues, segments, window_ms, window_ms, |i| {
+            prior_scale * cues[i].start_ms as f64 + p
+        });
+        if fallback.iter().any(Option::is_some) {
+            candidates.push(fallback);
+        }
+    }
+
+    let mut best_match: Option<Vec<Option<usize>>> = None;
+    let mut best_key: Option<(bool, f64)> = None;
+    for candidate in candidates {
+        if let Some(key) = score_candidate_matching(&candidate, cues, segments, config) {
+            let better = match best_key {
+                None => true,
+                Some((prev_ok, prev_score)) => {
+                    (key.0 && !prev_ok) || (key.0 == prev_ok && key.1 > prev_score)
+                }
+            };
+            if better {
+                best_key = Some(key);
+                best_match = Some(candidate);
+            }
+        }
+    }
+    best_match.unwrap_or_else(|| vec![None; cues.len()])
+}
+
+/// Match cue starts to detected speech onsets in order.
+#[cfg(test)]
+fn match_cues(cues: &[Cue], segments: &[SpeechSegment], window_ms: f64) -> Vec<Option<usize>> {
+    let config = Config {
+        search_window_ms: window_ms,
+        max_offset_ms: window_ms,
+        ..Config::default()
+    };
+    match_cues_with_config(cues, segments, &config)
 }
 
 /// Fit the alignment of the matched pairs: a constant offset, an optional
@@ -1154,7 +1813,7 @@ fn analyse_source(request: &Request, source: &Path, workers: usize) -> R<Analysi
         ));
     }
 
-    let matches = match_cues(&cues, &speech, request.config.search_window_ms);
+    let matches = match_cues_with_config(&cues, &speech, &request.config);
     let pairs: Vec<Pair> = matches
         .iter()
         .enumerate()
@@ -2501,5 +3160,175 @@ mod tests {
             error.contains("carries no detectable speech"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn resource_mode_auto_maps_to_active_policy() {
+        for raw in ["", "auto", " AUTO "] {
+            let config = config_of(&json!({ "resource_mode": raw }))
+                .expect("auto resource_mode validates");
+            assert!(config.resource_mode.is_none(), "expected None for {raw:?}");
+        }
+        assert_eq!(
+            config_of(&json!({ "resource_mode": "standard" })).unwrap().resource_mode,
+            Some(ResourceMode::Standard)
+        );
+        assert_eq!(
+            config_of(&json!({ "resource_mode": "performance" })).unwrap().resource_mode,
+            Some(ResourceMode::Performance)
+        );
+        assert_eq!(
+            config_of(&json!({ "resource_mode": "yolo" })).unwrap().resource_mode,
+            Some(ResourceMode::Yolo)
+        );
+        assert!(config_of(&json!({ "resource_mode": "bogus" })).is_err());
+
+        for mode in ["auto", "standard", "performance", "yolo"] {
+            let mut saved = Map::new();
+            saved.insert("resource_mode".into(), json!(mode));
+            validate_defaults(&saved)
+                .unwrap_or_else(|e| panic!("saved resource_mode {mode:?} should validate: {e}"));
+        }
+
+        let (media, subtitles) = fixture("resource-mode-auto");
+        let summary = operation(&json!({
+            "action": "analyze",
+            "source": media.display().to_string(),
+            "subtitles": subtitles.display().to_string(),
+            "resource_mode": "auto",
+        }))
+        .expect("operation with resource_mode auto succeeds");
+        assert_eq!(
+            summary["resource_mode"],
+            json!(memory_budget::shared_system_policy().mode.key())
+        );
+        assert_eq!(summary["files"][0]["matched"], json!(2));
+    }
+
+    #[test]
+    fn dense_speech_with_large_offset_locks_onto_true_global_offset() {
+        // Irregular dense speech bursts spaced 450..950 ms apart.
+        let onsets = [
+            600u64, 1_150, 1_800, 2_350, 3_100, 3_620, 4_450, 5_020, 5_900, 6_450, 7_350, 8_100,
+            8_720, 9_650, 10_200, 11_150, 11_800, 12_520,
+        ];
+        let segments: Vec<SpeechSegment> = onsets
+            .iter()
+            .enumerate()
+            .map(|(i, &start)| speech(start, start + 220 + (i as u64 % 3) * 80))
+            .collect();
+        // Subtitles correspond to bursts 5..14, shifted earlier by 2,500 ms
+        // (more than 3x the inter-speech spacing, so greedy locks onto earlier bursts).
+        let true_offset = 2_500i64;
+        let cues: Vec<Cue> = (5..14)
+            .map(|i| {
+                let start = (onsets[i] as i64 - true_offset) as u64;
+                let dur = 220 + (i as u64 % 3) * 80;
+                cue(start, start + dur, &format!("Cue {i}"))
+            })
+            .collect();
+
+        // Confirm naive greedy indeed locks onto wrong neighboring bursts here.
+        let greedy = match_cues_greedy(&cues, &segments, 30_000.0);
+        assert_ne!(
+            greedy,
+            (5..14).map(Some).collect::<Vec<_>>(),
+            "fixture must exercise greedy neighbor-locking"
+        );
+
+        let config = Config::default();
+        let matches = match_cues_with_config(&cues, &segments, &config);
+        assert_eq!(matches, (5..14).map(Some).collect::<Vec<_>>());
+        let pairs = pairs_from_matches(&cues, &segments, &matches);
+        let fit = fit_alignment(&pairs, &config).expect("fit succeeds");
+        assert_eq!(fit.segments.len(), 1);
+        assert!((fit.offset_ms - 2_500.0).abs() <= 1.0, "offset {}", fit.offset_ms);
+        assert!(fit.residual_mad_ms <= 1.0, "mad {}", fit.residual_mad_ms);
+    }
+
+    #[test]
+    fn dense_speech_with_large_offset_and_drift_recovers_both() {
+        // Dense irregular bursts where true cues match a 4% framerate drift + 2,200 ms offset.
+        let cue_starts = [
+            1_000u64, 2_100, 3_600, 4_900, 6_800, 8_200, 10_300, 11_900, 13_800, 15_700, 17_400,
+            19_600,
+        ];
+        let mut onset_list: Vec<u64> = Vec::new();
+        // Distractor bursts near unshifted cue positions and in between.
+        for t in (800u64..24_000).step_by(900) {
+            onset_list.push(t);
+        }
+        let true_onsets: Vec<u64> = cue_starts
+            .iter()
+            .map(|&t| ((t as f64) * 1.04 + 2_200.0).round() as u64)
+            .collect();
+        // Keep distractors at least 260 ms away from true onsets so segments stay distinct.
+        onset_list.retain(|&t| true_onsets.iter().all(|&tr| t.abs_diff(tr) >= 260));
+        onset_list.extend_from_slice(&true_onsets);
+        onset_list.sort_unstable();
+
+        let segments: Vec<SpeechSegment> = onset_list
+            .iter()
+            .map(|&start| speech(start, start + 220))
+            .collect();
+        let cues: Vec<Cue> = cue_starts
+            .iter()
+            .enumerate()
+            .map(|(i, &start)| cue(start, start + 220, &format!("Drift {i}")))
+            .collect();
+
+        let config = Config::default();
+        let matches = match_cues_with_config(&cues, &segments, &config);
+        let pairs = pairs_from_matches(&cues, &segments, &matches);
+        assert_eq!(pairs.len(), cues.len(), "all drifted cues matched: {matches:?}");
+        let fit = fit_alignment(&pairs, &config).expect("drift fit succeeds");
+        assert!(fit.drift_detected);
+        assert!((fit.scale - 1.04).abs() <= 0.002, "scale {}", fit.scale);
+        assert!((fit.offset_ms - 2_200.0).abs() <= 15.0, "offset {}", fit.offset_ms);
+        assert!(fit.residual_mad_ms <= 5.0, "mad {}", fit.residual_mad_ms);
+    }
+
+    #[test]
+    fn dense_speech_with_inserted_speech_break_splits_cleanly() {
+        // Passage 1: 6 cues at +1,500 ms.
+        // Inserted 5 s commercial containing 6 unrelated speech bursts.
+        // Passage 2: 6 cues at +6,500 ms.
+        let p1_cues = [1_000u64, 1_850, 2_900, 3_650, 4_700, 5_550];
+        let p2_cues = [6_600u64, 7_450, 8_600, 9_400, 10_550, 11_350];
+        let mut onsets: Vec<u64> = Vec::new();
+        // Leading distractors near unshifted passage 1.
+        onsets.extend_from_slice(&[950, 1_700, 2_200]);
+        // True passage 1 (+1,500 ms).
+        for &c in &p1_cues {
+            onsets.push(c + 1_500);
+        }
+        // Inserted speech break between 7,500 and 12,500 ms.
+        onsets.extend_from_slice(&[7_600, 8_400, 9_250, 10_150, 11_050, 12_100]);
+        // True passage 2 (+6,500 ms).
+        for &c in &p2_cues {
+            onsets.push(c + 6_500);
+        }
+        onsets.sort_unstable();
+
+        let segments: Vec<SpeechSegment> = onsets
+            .iter()
+            .map(|&start| speech(start, start + 240))
+            .collect();
+        let cues: Vec<Cue> = p1_cues
+            .iter()
+            .chain(p2_cues.iter())
+            .enumerate()
+            .map(|(i, &start)| cue(start, start + 240, &format!("Line {i}")))
+            .collect();
+
+        let config = Config::default();
+        let matches = match_cues_with_config(&cues, &segments, &config);
+        let pairs = pairs_from_matches(&cues, &segments, &matches);
+        assert_eq!(pairs.len(), 12, "all 12 cues matched across break: {matches:?}");
+        let fit = fit_alignment(&pairs, &config).expect("piecewise fit succeeds");
+        assert_eq!(fit.segments.len(), 2, "two segments: {:?}", fit.segments);
+        assert!((fit.segments[0].offset_ms - 1_500.0).abs() <= 5.0);
+        assert!((fit.segments[1].offset_ms - 6_500.0).abs() <= 5.0);
+        assert!(fit.residual_mad_ms <= 5.0);
     }
 }

@@ -1506,3 +1506,262 @@ fn a_scoped_failure_names_what_it_will_not_do_and_writes_nothing() {
     );
     assert_eq!(healthy["files"][0]["matched"], json!(2));
 }
+
+#[test]
+fn resource_mode_auto_works_across_cli_settings_and_served_rpc() {
+    let dir = scratch("resource-mode-auto");
+    let data = dir.data();
+    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    assert!(media.exists(), "real spoken English MP3 fixture exists");
+    let subtitles = dir.join("spoken.srt");
+    fs::write(&subtitles, srt_text(&[(1_000, 2_000, "Real speech line")])).unwrap();
+
+    // 1. CLI accepts "auto" and resolves it to the active global policy ("standard").
+    let cli_auto = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "auto",
+        }),
+    );
+    assert_eq!(cli_auto["resource_mode"], json!("standard"));
+    assert_eq!(cli_auto["files"][0]["matched"], json!(1));
+
+    // 2. Settings registry accepts saving {"resource_mode":"auto"}.
+    let saved_auto = settings_set(&data, r#"{"resource_mode":"auto"}"#);
+    assert!(
+        saved_auto.status.success(),
+        "saving resource_mode=auto succeeds: {}",
+        combined(&saved_auto)
+    );
+    let after_saved_auto = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    assert_eq!(after_saved_auto["resource_mode"], json!("standard"));
+
+    // 3. Explicit "auto" overrides a saved "yolo" default back to active global policy.
+    let saved_yolo = settings_set(&data, r#"{"resource_mode":"yolo"}"#);
+    assert!(
+        saved_yolo.status.success(),
+        "saving resource_mode=yolo succeeds: {}",
+        combined(&saved_yolo)
+    );
+    let from_saved_yolo = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+        }),
+    );
+    assert_eq!(from_saved_yolo["resource_mode"], json!("yolo"));
+
+    let overridden_to_auto = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "auto",
+        }),
+    );
+    assert_eq!(overridden_to_auto["resource_mode"], json!("standard"));
+
+    // 4. Served MCP RPC accepts the advertised "auto" enum value and stays healthy.
+    let rpc_data = dir.join("rpc-data");
+    let server = Serve::start_in(&rpc_data);
+    let rpc_auto = server.structured(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "auto",
+        }),
+    );
+    assert_eq!(rpc_auto["resource_mode"], json!("standard"));
+    assert_eq!(rpc_auto["files"][0]["matched"], json!(1));
+
+    // Invalid resource_mode stays a clean scoped error on CLI and RPC without harming subsequent calls.
+    let cli_bad = operation_fails(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "bogus",
+        }),
+    );
+    assert!(
+        cli_bad.contains("resource_mode") && cli_bad.contains("bogus"),
+        "{cli_bad}"
+    );
+
+    let rpc_bad = server.call(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "bogus",
+        }),
+    );
+    assert_eq!(rpc_bad["isError"], json!(true), "{rpc_bad}");
+    assert!(rpc_bad.to_string().contains("resource_mode"), "{rpc_bad}");
+
+    let rpc_after = server.structured(
+        "subtitle_alignment",
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": subtitles.to_string_lossy(),
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(rpc_after["resource_mode"], json!("yolo"));
+}
+
+#[test]
+fn dense_speech_on_real_spoken_audio_recovers_true_global_offset() {
+    let dir = scratch("dense-speech");
+    let data = dir.data();
+
+    // Part 1: Real spoken English MP3 fixture with 15 real speech segments.
+    let media = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spoken_language/english_speech.mp3");
+    let probe_srt = dir.join("probe.srt");
+    fs::write(&probe_srt, srt_text(&[(1_000, 2_000, "Probe")])).unwrap();
+    let probe = operation(
+        &data,
+        json!({
+            "action": "analyze",
+            "source": media.to_string_lossy(),
+            "subtitles": probe_srt.to_string_lossy(),
+        }),
+    );
+    let speech = probe["files"][0]["speech_segment_list"]
+        .as_array()
+        .expect("real speech segments detected");
+    assert!(
+        speech.len() >= 8,
+        "expected dense speech segments in english_speech.mp3, got {}",
+        speech.len()
+    );
+
+    // Build subtitles from real interior speech segments shifted earlier by 3,500 ms
+    // (larger than half the inter-speech spacing in the recording).
+    let shift_ms: u64 = 3_500;
+    let selected: Vec<(u64, u64)> = speech
+        .iter()
+        .filter_map(|seg| {
+            let start = seg["start_ms"].as_u64()?;
+            let end = seg["end_ms"].as_u64()?;
+            (start > shift_ms + 500).then_some((start, end))
+        })
+        .take(8)
+        .collect();
+    assert!(selected.len() >= 6, "enough shifted real speech segments");
+
+    let shifted_cues: Vec<(u64, u64, String)> = selected
+        .iter()
+        .enumerate()
+        .map(|(i, &(start, end))| {
+            (
+                start - shift_ms,
+                end - shift_ms,
+                format!("Real spoken cue {}", i + 1),
+            )
+        })
+        .collect();
+    let shifted_refs: Vec<(u64, u64, &str)> = shifted_cues
+        .iter()
+        .map(|(s, e, t)| (*s, *e, t.as_str()))
+        .collect();
+    let shifted_srt = dir.join("english_shifted_dense.srt");
+    fs::write(&shifted_srt, srt_text(&shifted_refs)).unwrap();
+
+    let aligned_srt = dir.join("english_aligned_dense.srt");
+    let applied = operation(
+        &data,
+        json!({
+            "action": "apply",
+            "source": media.to_string_lossy(),
+            "subtitles": shifted_srt.to_string_lossy(),
+            "output": aligned_srt.to_string_lossy(),
+            "resource_mode": "auto",
+        }),
+    );
+    let file = &applied["files"][0];
+    assert_eq!(file["matched"], json!(selected.len()));
+    assert_eq!(file["confidence"], json!("high"), "{file}");
+    assert!(
+        (file["offset_ms"].as_f64().unwrap() - shift_ms as f64).abs() <= 40.0,
+        "recovered true +3500 ms global offset on real speech: {file}"
+    );
+    assert!(
+        file["residual_ms"]["mad"].as_f64().unwrap() <= 40.0,
+        "low residual MAD on dense real speech: {file}"
+    );
+    let written = parse_srt(&fs::read_to_string(&aligned_srt).unwrap()).unwrap();
+    assert_eq!(written.len(), selected.len());
+    for (cue, &(true_start, _)) in written.iter().zip(&selected) {
+        assert!(
+            (cue.start_ms as i64 - true_start as i64).abs() <= 40,
+            "cue landed on true speech onset {true_start} ms: {cue:?}"
+        );
+    }
+
+    // Part 2: Dense WAV bursts spaced 600..900 ms apart with a +2,600 ms shift.
+    let dense_wav = dir.join("dense.wav");
+    let bursts: Vec<(u64, u64)> = [
+        600u64, 1_240, 1_960, 2_580, 3_340, 3_960, 4_820, 5_460, 6_360, 7_020, 7_900, 8_640,
+        9_300, 10_220, 10_860, 11_780,
+    ]
+    .iter()
+    .map(|&s| (s, s + 240))
+    .collect();
+    burst_wav(&dense_wav, 13_000, &bursts);
+    let dense_cues: Vec<(u64, u64, String)> = bursts[5..13]
+        .iter()
+        .enumerate()
+        .map(|(i, &(s, e))| (s - 2_600, e - 2_600, format!("Dense line {}", i + 1)))
+        .collect();
+    let dense_refs: Vec<(u64, u64, &str)> = dense_cues
+        .iter()
+        .map(|(s, e, t)| (*s, *e, t.as_str()))
+        .collect();
+    let dense_srt = dir.join("dense.srt");
+    fs::write(&dense_srt, srt_text(&dense_refs)).unwrap();
+    let dense_out = dir.join("dense_aligned.srt");
+    let dense_res = operation(
+        &data,
+        json!({
+            "action": "apply",
+            "source": dense_wav.to_string_lossy(),
+            "subtitles": dense_srt.to_string_lossy(),
+            "output": dense_out.to_string_lossy(),
+        }),
+    );
+    let dense_file = &dense_res["files"][0];
+    assert_eq!(dense_file["matched"], json!(8));
+    assert_eq!(dense_file["confidence"], json!("high"), "{dense_file}");
+    assert!(
+        (dense_file["offset_ms"].as_f64().unwrap() - 2_600.0).abs() <= 25.0,
+        "recovered +2600 ms offset on dense bursts: {dense_file}"
+    );
+    let dense_written = parse_srt(&fs::read_to_string(&dense_out).unwrap()).unwrap();
+    for (cue, &(true_start, _)) in dense_written.iter().zip(&bursts[5..13]) {
+        assert!(
+            (cue.start_ms as i64 - true_start as i64).abs() <= 25,
+            "dense cue landed on true burst {true_start} ms: {cue:?}"
+        );
+    }
+}
