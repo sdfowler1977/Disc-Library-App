@@ -398,8 +398,11 @@ impl Reference {
             }
         }
         let point = other.points[best];
-        let confidence =
-            f64::from(point.coverage) / (1.0 + (f64::from(error) / settings.tolerance).powi(2));
+        // A distant keyframe may show a completely different surface at
+        // this coordinate. Give outliers no vote, or their small residual
+        // weight will eventually overwrite a reliable motion track.
+        let residual = f64::from(error) / settings.tolerance;
+        let confidence = f64::from(point.coverage) * (1.0 - residual * residual).max(0.0).powi(2);
         (point.color, confidence)
     }
 }
@@ -499,16 +502,30 @@ impl Colorizer {
             let guided = settings.reference_strength * contribution.min(1.0);
             color = color.mix(guide, guided);
             let mut inherited = false;
+            let mut tracked = color;
             if let Some(old) = history {
                 let (prior, confidence) = current.correspondence(i, old, &settings);
                 // A reliable direct match follows the reference timeline
                 // without a lag. History fills uncertain and occluded areas.
-                let share = settings.propagation * confidence * (1.0 - guided);
+                let reliable = confidence * (1.0 - guided);
+                let share = settings.propagation * reliable;
+                // Keep a matched reference color separate from its display
+                // mix. Reapplying the propagation slider to the stored hint
+                // would make the paint fade exponentially as an object
+                // moves beyond the original guide's search neighborhood.
+                tracked = color.mix(
+                    prior,
+                    if !references.is_empty() && settings.reference_strength > 0.0 {
+                        reliable
+                    } else {
+                        share
+                    },
+                );
                 color = color.mix(prior, share);
                 inherited = share > 0.0 && current.points[i].coverage > 0.0;
             }
             Sample {
-                color,
+                color: tracked,
                 rgb: color.rgb(light(frame, i, weights), weights, settings.saturation, deep),
                 inherited,
             }
@@ -667,6 +684,59 @@ mod tests {
             .unwrap();
         assert_eq!(engine.stats.cuts, 1);
         assert_eq!(cut, fresh);
+    }
+
+    #[test]
+    fn a_painted_subject_can_travel_beyond_the_search_radius_without_leaving_a_tint() {
+        let stop = AtomicBool::new(false);
+        let scene = |center: usize| {
+            let mut frame = Frame::solid(96, 40, 24000).unwrap();
+            for p in 0..frame.red.len() {
+                if (p % 96).abs_diff(center).pow(2) + (p / 96).abs_diff(20).pow(2) < 13 * 13 {
+                    [frame.red[p], frame.green[p], frame.blue[p]] = [42900; 3];
+                }
+            }
+            frame
+        };
+        let first = scene(16);
+        let mut paint = first.clone();
+        for i in 0..first.red.len() {
+            [paint.red[i], paint.green[i], paint.blue[i]] = if first.red[i] == 42900 {
+                [63000, 34000, 11000]
+            } else {
+                [11000, 24000, 42000]
+            };
+        }
+        let guide = Reference::new(&first, &paint, options(), &stop).unwrap();
+        for propagation in [0.75, 1.0] {
+            let mut engine = Colorizer::new(Settings {
+                propagation,
+                ..options()
+            })
+            .unwrap();
+            for center in (16..=80).step_by(4) {
+                let mut picture = scene(center);
+                engine
+                    .apply(&mut picture, &[(&guide, 1.0)], center == 16, &stop)
+                    .unwrap();
+                let chroma = |x: usize| {
+                    let i = 20 * 96 + x;
+                    i32::from(picture.red[i]) - i32::from(picture.blue[i])
+                };
+                assert!(
+                    chroma(center) > 34000,
+                    "subject at {center}: {}",
+                    chroma(center)
+                );
+                if center >= 48 {
+                    assert!(
+                        chroma(16) < -15000,
+                        "background at {center}: {}",
+                        chroma(16)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
