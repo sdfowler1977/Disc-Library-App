@@ -40,6 +40,26 @@ use settings_registry::{
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
 
 #[test]
+fn capture_performance_settings_preserve_runtime_periods_and_summary_consent() {
+    let mut settings = SettingsRegistry::new();
+    assert!(settings.get_bool("capture_performance.enabled").unwrap());
+    assert!(!settings.get_bool("capture_performance.record_summary").unwrap());
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        let key = format!("capture_performance.{name}");
+        assert!(settings.set_user(&key, SettingValue::Int(0)).is_err());
+        settings.set_user(&key, SettingValue::Int(7777)).unwrap();
+    }
+    settings.set_user("capture_performance.record_summary", SettingValue::Bool(true)).unwrap();
+    settings.set_user("capture_performance.ring_capacity", SettingValue::Int(0)).unwrap();
+    let saved = SettingsRegistry::from_json_value(&settings.to_json()).unwrap();
+    assert!(saved.get_bool("capture_performance.record_summary").unwrap());
+    assert_eq!(saved.get_u64("capture_performance.ring_capacity").unwrap(), 0);
+    for name in ["sample_every_frames", "persist_every_frames", "window_frames"] {
+        assert_eq!(saved.get_u64(&format!("capture_performance.{name}")).unwrap(), 7777);
+    }
+}
+
+#[test]
 fn the_render_delay_settings_are_read_back() {
     let mut registry = SettingsRegistry::new();
 

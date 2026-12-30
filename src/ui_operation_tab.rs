@@ -2131,6 +2131,46 @@ fn health_status_destination_lines(destination: &OperationValue) -> Vec<String> 
     lines
 }
 
+fn capture_performance_lines(result: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match result["action"].as_str().unwrap_or_default() {
+        "enable" => lines.push("Monitoring enabled".into()),
+        "disable" => lines.push("Monitoring disabled".into()),
+        "reset" => lines.push("Measurements cleared".into()),
+        "thresholds" => {
+            for &field in crate::capture_performance::PerformanceThresholds::FIELDS {
+                push_wrapped(&mut lines, format!("{}  {}", field.replace('_', " "), result["thresholds"][field]));
+            }
+        }
+        _ => {
+            push_wrapped(&mut lines, format!("{} frames  ·  {} drops  ·  {} audio underruns",
+                result["frames"], result["dropped_frames"], result["audio_underruns"]));
+            for (key, title, unit) in [
+                ("cpu_load_percent", "CPU", "%"), ("memory_load_percent", "Memory", "%"),
+                ("render_ms", "Render", " ms"), ("encoder_ms", "Encode", " ms"),
+                ("write_lag_ms", "Write lag", " ms"),
+            ] {
+                let stats = if result["action"] == "summary" { &result[key] } else { &result["totals"][key] };
+                if let (Some(avg), Some(max)) = (stats["avg"].as_f64(), stats["max"].as_f64()) {
+                    push_wrapped(&mut lines, format!("{title}  {avg:.2}{unit} average  ·  {max:.2}{unit} peak"));
+                } else {
+                    lines.push(format!("{title}  No measurement"));
+                }
+            }
+            lines.push(format!("Warnings  {}", result["warnings"]["total"]));
+            for warning in result["warnings"]["active"].as_array().into_iter().flatten() {
+                if let Some(message) = warning["message"].as_str() {
+                    push_wrapped(&mut lines, message.replace('_', " "));
+                }
+            }
+            if let Some(error) = result["sidecar_error"].as_str() {
+                push_wrapped(&mut lines, format!("Summary could not be saved  {error}"));
+            }
+        }
+    }
+    lines
+}
+
 /// Turn a stream health result into the lines the operations page shows.
 fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -12107,6 +12147,9 @@ fn operation_result_lines(
                 return Some((lines, "Transport"));
             }
         }
+        if kind == "capture_performance" {
+            return Some((capture_performance_lines(resp), "Capture performance"));
+        }
         if kind == "stream_health" {
             let lines = format_stream_health_lines(resp);
             if !lines.is_empty() {
@@ -12357,6 +12400,7 @@ fn operation_result_lines(
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
+                | "capture_performance"
                 | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
@@ -13768,6 +13812,8 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "capture_performance" {
+            if self.action != "thresholds" { fields.clear(); }
         } else if self.kind == "stream_health" {
             // Each stream health action reads its own fields, and the engine
             // refuses a field the action does not accept. The panel shows and
@@ -14507,6 +14553,7 @@ impl OperationPanel {
                 | "source_scroll"
                 | "streaming_outputs"
                 | "stream_health"
+                | "capture_performance"
                 | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
@@ -16560,6 +16607,7 @@ impl App {
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
+                || value == "capture_performance"
                 || value == "jpeg2000"
                 || value == "audio_fingerprint"
                 || value == "sdi_input"
@@ -19483,6 +19531,8 @@ impl App {
                             format_streaming_outputs_lines(&v).join("\n")
                         } else if self.operation.kind == "transport_rist" {
                             format_transport_rist_lines(&v).join("\n")
+                        } else if self.operation.kind == "capture_performance" {
+                            capture_performance_lines(&v).join("\n")
                         } else if self.operation.kind == "stream_health" {
                             format_stream_health_lines(&v).join("\n")
                         } else if self.operation.kind == "jpeg2000" {
@@ -31964,6 +32014,37 @@ mod operation_tests {
         let hk_payload: OperationValue =
             serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
         assert_eq!(hk_payload["bindings"]["Ctrl+Shift+C"]["kind"], "add_chapter_marker");
+    }
+
+    #[test]
+    fn capture_performance_panel_sends_only_fields_for_the_selected_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("capture-performance-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:capture_performance").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.action("op:action:thresholds").unwrap();
+        *app.operation.field_mut("encoder_ms_warn").unwrap() = "12.5".into();
+        *app.operation.field_mut("window_frames").unwrap() = "3".into();
+        let request = app.operation.payload().unwrap();
+        let response = crate::engine_cli::gui_operation("capture_performance", &request).unwrap();
+        assert_eq!(response["thresholds"]["window_frames"], 3);
+        assert_eq!(response["thresholds"]["encoder_ms_warn"], 12.5);
+        assert!(capture_performance_lines(&response).iter().any(|line| line.contains("12.5")));
+        for action in ["status", "enable", "disable", "reset", "summary"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert!(app.operation.visible_fields().is_empty());
+            let request = app.operation.payload().unwrap();
+            let value: OperationValue = serde_json::from_str(&request).unwrap();
+            assert_eq!(value, serde_json::json!({"action": action}));
+            let response = crate::engine_cli::gui_operation("capture_performance", &request);
+            if action == "status" {
+                assert!(response.is_err());
+            } else {
+                assert!(!capture_performance_lines(&response.unwrap()).is_empty());
+            }
+        }
     }
 
     #[test]

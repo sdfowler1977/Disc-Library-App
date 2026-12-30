@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6b3318369a5c2e1526e6b4a1e2257caab6cce6ed7ec5ad1f1c9fd462f8ca6e4b",
+  "content_digest": "sha256:cf16b19c5f721a9de36c7419c2af03da830248b0591e1dab84b7e9a77a2eec97",
   "controls": {
     "teletext_subtitles": {
       "label": "Teletext subtitles",
@@ -1558,6 +1558,35 @@
         "frames_sent:uint",
         "bytes_sent:uint",
         "recorded_at_ms:uint"
+      ]
+    },
+    "capture_performance": {
+      "label": "Capture performance",
+      "actions": [
+        "status",
+        "thresholds",
+        "enable",
+        "disable",
+        "reset",
+        "summary"
+      ],
+      "fields": [
+        "cpu_warn_percent:float",
+        "cpu_critical_percent:float",
+        "memory_warn_percent:float",
+        "memory_critical_percent:float",
+        "encoder_ms_warn:float",
+        "encoder_ms_critical:float",
+        "render_ms_warn:float",
+        "render_ms_critical:float",
+        "write_lag_ms_warn:float",
+        "write_lag_ms_critical:float",
+        "dropped_frames_warn:uint",
+        "dropped_frames_critical:uint",
+        "audio_underruns_warn:uint",
+        "audio_underruns_critical:uint",
+        "window_frames:uint",
+        "ring_capacity:uint"
       ]
     },
     "jpeg2000": {
