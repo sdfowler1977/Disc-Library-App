@@ -1502,6 +1502,8 @@ pub fn resume_chapters(id: &str) -> R<String> {
     let _ = printer.join();
     job.persist()?;
     crate::reliability::finish(&job);
+    drop(_owner);
+    job.notify_outcome();
     result.map(|p| p.display().to_string())
 }
 #[test]
