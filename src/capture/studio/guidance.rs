@@ -201,7 +201,10 @@ impl StudioSession {
             settings.studio.upscale_target = Some(floor);
             self.video_processing.output_size = None;
         }
-        let (width, height) = match self.video_processing.output_size {
+        let (width, height) = match self
+            .video_processing
+            .planned_output_size(picture.width, picture.height)
+        {
             Some(size) => size,
             None => output_geometry(
                 picture.width,

@@ -709,3 +709,211 @@ fn served_rpc_advertises_executes_ordinary_and_isolates_scoped_failure() {
     let tracks = mp4::read_tracks(&output).expect("parse RPC recorded MP4");
     assert_eq!(tracks.iter().find(|t| t.is_video()).unwrap().width, 96);
 }
+
+#[test]
+fn overwrite_atomic_publish_apply_rollback_and_scaling_mode_persistence() {
+    let s = Scratch::new("atomic-rollback-scaling");
+    let real_source = s.dir.join("real-source.mp4");
+    let corrupt_source = s.dir.join("corrupt-source.mp4");
+    let existing_output = s.dir.join("existing-output.mp4");
+    let sentinel = b"PREEXISTING-SENTINEL-OUTPUT-PAYLOAD";
+
+    author_real_media_mp4(&real_source, 96, 64, 5);
+    fs::write(&corrupt_source, b"not-an-mp4-at-all").expect("write corrupt source");
+    fs::write(&existing_output, sentinel).expect("write sentinel destination");
+
+    // 1. Create and apply Baseline-Fit profile (scaling_mode = "fit").
+    profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "Baseline-Fit",
+            "container": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "width": 128,
+            "height": 80,
+            "scaling_mode": "fit",
+            "scaling_filter": "bicubic",
+            "fps_num": 30000,
+            "fps_den": 1001,
+            "bitrate_kbps": 3000,
+            "audio_channels": "stereo",
+            "audio_sample_rate_hz": 48000,
+            "audio_bitrate_kbps": 192
+        }),
+    );
+    let base_applied = profile_op(
+        &s.dir,
+        json!({
+            "action": "apply",
+            "profile": "Baseline-Fit",
+            "target": "all"
+        }),
+    );
+    assert_eq!(base_applied["applied_settings"]["video.scaling_mode"], "fit");
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
+        "fit"
+    );
+    let cap_settings_base = fs::read_to_string(s.dir.join("capture-settings"))
+        .expect("capture-settings written after apply");
+    assert!(
+        cap_settings_base.contains("cap.basic.scaling_mode=fit"),
+        "basic scaling_mode must persist in capture-settings:\n{cap_settings_base}"
+    );
+    assert!(
+        cap_settings_base.contains("cap.adv.scaling_mode=fit"),
+        "studio scaling_mode must persist in capture-settings:\n{cap_settings_base}"
+    );
+
+    // 2. Create Candidate-Upscale profile (scaling_mode = "upscale").
+    profile_op(
+        &s.dir,
+        json!({
+            "action": "create",
+            "name": "Candidate-Upscale",
+            "container": "mp4",
+            "video_codec": "h264",
+            "audio_codec": "aac",
+            "width": 128,
+            "height": 96,
+            "scaling_mode": "upscale",
+            "scaling_filter": "lanczos",
+            "fps_num": 30,
+            "fps_den": 1,
+            "bitrate_kbps": 3500,
+            "audio_channels": "stereo",
+            "audio_sample_rate_hz": 48000,
+            "audio_bitrate_kbps": 192
+        }),
+    );
+
+    // 3. Apply with source-only or output-only fails BEFORE persisting settings.
+    let err_src_only = profile_op_err(
+        &s.dir,
+        json!({
+            "action": "apply",
+            "profile": "Candidate-Upscale",
+            "target": "studio",
+            "source": real_source.to_string_lossy()
+        }),
+    );
+    assert!(
+        err_src_only.contains("source") && err_src_only.contains("output"),
+        "{err_src_only}"
+    );
+    let err_out_only = profile_op_err(
+        &s.dir,
+        json!({
+            "action": "apply",
+            "profile": "Candidate-Upscale",
+            "target": "studio",
+            "output": existing_output.to_string_lossy()
+        }),
+    );
+    assert!(
+        err_out_only.contains("source") && err_out_only.contains("output"),
+        "{err_out_only}"
+    );
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "capture.studio_profile"])["value"],
+        "Baseline-Fit"
+    );
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
+        "fit"
+    );
+
+    // 4. Record with overwrite=true and malformed source fails without deleting existing output.
+    let err_bad_record = profile_op_err(
+        &s.dir,
+        json!({
+            "action": "record",
+            "profile": "Candidate-Upscale",
+            "target": "studio",
+            "source": corrupt_source.to_string_lossy(),
+            "output": existing_output.to_string_lossy(),
+            "overwrite": true
+        }),
+    );
+    assert!(!err_bad_record.is_empty());
+    assert_eq!(
+        fs::read(&existing_output).expect("existing output must remain intact"),
+        sentinel
+    );
+    // Scoped failure isolation: unrelated list succeeds immediately afterwards.
+    let listed = profile_op(&s.dir, json!({ "action": "list" }));
+    assert_eq!(listed["count"], 2);
+
+    // 5. Apply with overwrite=true and malformed source rolls back settings AND preserves existing output.
+    let err_bad_apply = profile_op_err(
+        &s.dir,
+        json!({
+            "action": "apply",
+            "profile": "Candidate-Upscale",
+            "target": "all",
+            "source": corrupt_source.to_string_lossy(),
+            "output": existing_output.to_string_lossy(),
+            "overwrite": true
+        }),
+    );
+    assert!(
+        err_bad_apply.to_ascii_lowercase().contains("mp4"),
+        "expected media decode error on bad apply, got: {err_bad_apply}"
+    );
+    assert_eq!(
+        fs::read(&existing_output).expect("existing output must remain intact after failed apply"),
+        sentinel
+    );
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "capture.studio_profile"])["value"],
+        "Baseline-Fit"
+    );
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
+        "fit"
+    );
+    let cap_settings_after_fail = fs::read_to_string(s.dir.join("capture-settings"))
+        .expect("capture-settings rolled back");
+    assert!(cap_settings_after_fail.contains("cap.adv.scaling_mode=fit"));
+    assert!(!cap_settings_after_fail.contains("cap.adv.scaling_mode=upscale"));
+
+    // 6. Apply with overwrite=true and a real playable source succeeds, atomically replaces output,
+    // persists scaling_mode="upscale", and leaves zero staging files behind.
+    let ok_apply = profile_op(
+        &s.dir,
+        json!({
+            "action": "apply",
+            "profile": "Candidate-Upscale",
+            "target": "all",
+            "source": real_source.to_string_lossy(),
+            "output": existing_output.to_string_lossy(),
+            "overwrite": true
+        }),
+    );
+    assert_eq!(ok_apply["applied_settings"]["video.scaling_mode"], "upscale");
+    assert_eq!(ok_apply["execution"]["frames_encoded"], 5);
+    assert_eq!(ok_apply["execution"]["width"], 128);
+    assert_eq!(ok_apply["execution"]["height"], 96);
+    assert_eq!(
+        cli_json(&s.dir, &["--settings-get", "video.scaling_mode"])["value"],
+        "upscale"
+    );
+    let cap_settings_ok = fs::read_to_string(s.dir.join("capture-settings"))
+        .expect("capture-settings updated");
+    assert!(cap_settings_ok.contains("cap.basic.scaling_mode=upscale"));
+    assert!(cap_settings_ok.contains("cap.adv.scaling_mode=upscale"));
+
+    let tracks = mp4::read_tracks(&existing_output).expect("replaced output is a valid MP4");
+    let vtrack = tracks.iter().find(|t| t.is_video()).expect("video track");
+    assert_eq!(vtrack.width, 128);
+    assert_eq!(vtrack.height, 96);
+    for entry in fs::read_dir(&s.dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains(".tmp."),
+            "no staging temp file may remain after atomic publish: {name}"
+        );
+    }
+}

@@ -139,6 +139,7 @@ pub struct StudioVideoProcessing {
     pub filter_preset: String,
     pub overlay_lower_third: String,
     pub output_size: Option<(u32, u32)>,
+    pub scaling_mode: String,
     pub downscale_filter: String,
 }
 
@@ -155,12 +156,43 @@ impl Default for StudioVideoProcessing {
             filter_preset: "none".into(),
             overlay_lower_third: String::new(),
             output_size: None,
+            scaling_mode: "stretch".into(),
             downscale_filter: "lanczos".into(),
         }
     }
 }
 
 impl StudioVideoProcessing {
+    pub fn planned_output_size(&self, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+        let (target_w, target_h) = self.output_size?;
+        let even = |v: u32| (v.max(16) / 2) * 2;
+        let mode = self.scaling_mode.trim().to_ascii_lowercase();
+        let dims = if mode == "source" || target_w == 0 || target_h == 0 {
+            (even(src_w), even(src_h))
+        } else {
+            match mode.as_str() {
+                "fit" => {
+                    let sx = f64::from(target_w) / f64::from(src_w.max(1));
+                    let sy = f64::from(target_h) / f64::from(src_h.max(1));
+                    let scale = sx.min(sy);
+                    let w = ((f64::from(src_w) * scale) * 0.5).round() as u32 * 2;
+                    let h = ((f64::from(src_h) * scale) * 0.5).round() as u32 * 2;
+                    (w.max(16), h.max(16))
+                }
+                "upscale" => {
+                    if src_h >= target_h && src_w >= target_w {
+                        (even(src_w), even(src_h))
+                    } else {
+                        (even(target_w), even(target_h))
+                    }
+                }
+                // "stretch" | "fill"
+                _ => (even(target_w), even(target_h)),
+            }
+        };
+        Some(dims)
+    }
+
     pub fn from_registry(reg: &disc_library::settings_registry::SettingsRegistry) -> Self {
         use disc_library::settings_registry::Origin;
         let is_explicit = |k: &str| -> bool {
@@ -190,6 +222,7 @@ impl StudioVideoProcessing {
             filter_preset: reg.get_text("video.filter_preset").unwrap_or_else(|_| "none".into()),
             overlay_lower_third: reg.get_text("video.overlay_lower_third").unwrap_or_default(),
             output_size,
+            scaling_mode: reg.get_text("video.scaling_mode").unwrap_or_else(|_| "stretch".into()),
             downscale_filter: reg.get_text("video.downscale_filter").unwrap_or_else(|_| "lanczos".into()),
         }
     }
@@ -283,7 +316,12 @@ impl StudioSession {
                 .and_then(|v| u32::try_from(v).ok())
                 .filter(|&v| v > 0)
                 .unwrap_or(KEY_INTERVAL_SECONDS);
-            if let Some((ow, oh)) = proc.output_size {
+            let (base_w, base_h) = session
+                .scenes
+                .active_scene()
+                .map(|s| (s.width, s.height))
+                .unwrap_or((session.encoder.width, session.encoder.height));
+            if let Some((ow, oh)) = proc.planned_output_size(base_w, base_h) {
                 if let Ok(enc) = EncoderConfig::from_settings(&settings.studio, ow, oh) {
                     if let Ok(pkt) = Packetizer::new(enc, key_interval_secs) {
                         session.encoder = enc;
@@ -587,9 +625,11 @@ impl StudioSession {
         // Apply live 16-bit broadcast video filter grade (`disc_library::video_filters::FilterChain`).
         apply_broadcast_filter_preset(&mut canvas, &self.video_processing.filter_preset);
 
-        // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.downscale_filter`)
+        // Apply explicit output canvas scaling (`video.output_width` x `video.output_height` + `video.scaling_mode` + `video.downscale_filter`)
         // or the shared unified multi-architecture Live VSR hook.
-        let mut canvas = if let Some((ow, oh)) = self.video_processing.output_size {
+        let mut canvas = if let Some((ow, oh)) =
+            self.video_processing.planned_output_size(canvas.width, canvas.height)
+        {
             if ow != canvas.width || oh != canvas.height {
                 resize_bgra_frame(&canvas, ow, oh, &self.video_processing.downscale_filter)?
             } else {

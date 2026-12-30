@@ -2755,9 +2755,14 @@ fn custom_capture_profiles_settings_and_operation_register_and_validate() {
         "aac"
     );
     assert_eq!(
+        registry.get_text("custom_capture_profiles.default_scaling_mode").unwrap(),
+        "fit"
+    );
+    assert_eq!(
         registry.get_text("custom_capture_profiles.default_scaling_filter").unwrap(),
         "lanczos"
     );
+    assert_eq!(registry.get_text("video.scaling_mode").unwrap(), "stretch");
 
     // Valid overrides persist and round-trip through JSON.
     registry
@@ -2776,7 +2781,13 @@ fn custom_capture_profiles_settings_and_operation_register_and_validate() {
         .set_user("custom_capture_profiles.default_audio_codec", SettingValue::Text("flac".into()))
         .unwrap();
     registry
+        .set_user("custom_capture_profiles.default_scaling_mode", SettingValue::Text("upscale".into()))
+        .unwrap();
+    registry
         .set_user("custom_capture_profiles.default_scaling_filter", SettingValue::Text("bicubic".into()))
+        .unwrap();
+    registry
+        .set_user("video.scaling_mode", SettingValue::Text("fit".into()))
         .unwrap();
 
     // Invalid choices are refused without disturbing stored values.
@@ -2790,7 +2801,13 @@ fn custom_capture_profiles_settings_and_operation_register_and_validate() {
         .set_user("custom_capture_profiles.default_audio_codec", SettingValue::Text("wma".into()))
         .is_err());
     assert!(registry
+        .set_user("custom_capture_profiles.default_scaling_mode", SettingValue::Text("crop".into()))
+        .is_err());
+    assert!(registry
         .set_user("custom_capture_profiles.default_scaling_filter", SettingValue::Text("nearest".into()))
+        .is_err());
+    assert!(registry
+        .set_user("video.scaling_mode", SettingValue::Text("crop".into()))
         .is_err());
 
     let saved = registry.to_json_string();
@@ -2800,7 +2817,9 @@ fn custom_capture_profiles_settings_and_operation_register_and_validate() {
     assert_eq!(loaded.get_text("custom_capture_profiles.default_container").unwrap(), "mkv");
     assert_eq!(loaded.get_text("custom_capture_profiles.default_video_codec").unwrap(), "hevc");
     assert_eq!(loaded.get_text("custom_capture_profiles.default_audio_codec").unwrap(), "flac");
+    assert_eq!(loaded.get_text("custom_capture_profiles.default_scaling_mode").unwrap(), "upscale");
     assert_eq!(loaded.get_text("custom_capture_profiles.default_scaling_filter").unwrap(), "bicubic");
+    assert_eq!(loaded.get_text("video.scaling_mode").unwrap(), "fit");
     assert!(registry.audit().is_empty());
 }
 

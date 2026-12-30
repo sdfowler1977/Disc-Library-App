@@ -772,7 +772,8 @@ impl CaptureProfile {
                     effective_container: container.key().to_owned(),
                     effective_protocol: None,
                     notes: vec![format!(
-                        "Basic capture: {} / {} + {} ({} ch, {} Hz) @ {} fps",
+                        "{}: {} / {} + {} ({} ch, {} Hz) @ {} fps",
+                        target.label(),
                         container.key(),
                         video_codec.key(),
                         self.audio.codec,
@@ -788,7 +789,8 @@ impl CaptureProfile {
                 effective_container: container.key().to_owned(),
                 effective_protocol: None,
                 notes: vec![format!(
-                    "Studio recording: {} / {} + {} ({} ch, {} Hz) @ {} fps",
+                    "{}: {} / {} + {} ({} ch, {} Hz) @ {} fps",
+                    target.label(),
                     container.key(),
                     video_codec.key(),
                     self.audio.codec,
@@ -947,7 +949,8 @@ impl CaptureProfile {
                     effective_container: wire_container.to_owned(),
                     effective_protocol: Some(protocol.id().to_owned()),
                     notes: vec![format!(
-                        "Streaming ({}): {} + {} ({} ch, {} kbps) @ {} kbps, {} fps, keyframe {}s",
+                        "{} ({}): {} + {} ({} ch, {} kbps) @ {} kbps, {} fps, keyframe {}s",
+                        target.label(),
                         protocol.label(),
                         video_codec.key(),
                         self.audio.codec,
@@ -971,6 +974,7 @@ impl CaptureProfile {
                     matrix.insert(
                         target.key().to_owned(),
                         json!({
+                            "label": target.label(),
                             "compatible": true,
                             "effective_container": info.effective_container,
                             "effective_protocol": info.effective_protocol,
@@ -982,6 +986,7 @@ impl CaptureProfile {
                     matrix.insert(
                         target.key().to_owned(),
                         json!({
+                            "label": target.label(),
                             "compatible": false,
                             "reason": reason,
                         }),
@@ -1397,22 +1402,112 @@ pub fn profile_path(dir: &Path, name: &str) -> R<PathBuf> {
     Ok(dir.join(format!("{safe}.json")))
 }
 
-/// Write a file atomically via a temporary sibling file and rename.
-fn write_atomic(path: &Path, content: &str) -> R<()> {
+/// Write raw bytes atomically via a temporary sibling file and rename.
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> R<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Cannot create folder '{}': {e}", parent.display()))?;
         }
     }
-    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, content.as_bytes())
-        .map_err(|e| format!("Cannot write '{}': {e}", tmp.display()))?;
+    let tmp = sibling_staging_path(path)?;
+    fs::write(&tmp, bytes).map_err(|e| format!("Cannot write '{}': {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("Cannot publish '{}': {e}", path.display())
     })
+}
+
+/// Write a file atomically via a temporary sibling file and rename.
+fn write_atomic(path: &Path, content: &str) -> R<()> {
+    write_atomic_bytes(path, content.as_bytes())
+}
+
+/// Build a unique sibling staging path in `target`'s parent directory, keeping
+/// any file extension intact so container writers see the expected extension.
+fn sibling_staging_path(target: &Path) -> R<PathBuf> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("Path '{}' must name a destination file", target.display()))?;
+    let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staged_name = match target.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => {
+            let stem = target
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name);
+            format!(".{stem}.tmp.{pid}.{seq}.{ext}")
+        }
+        _ => format!(".{file_name}.tmp.{pid}.{seq}"),
+    };
+    Ok(match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(staged_name),
+        _ => PathBuf::from(staged_name),
+    })
+}
+
+struct StagingCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct SettingsRollbackSnapshot {
+    prev_reg: SettingsRegistry,
+    studio_path: PathBuf,
+    studio_existed: bool,
+    engine_path: PathBuf,
+    prev_engine_bytes: Option<Vec<u8>>,
+}
+
+impl SettingsRollbackSnapshot {
+    fn capture(prev_reg: &SettingsRegistry) -> Self {
+        let studio_path = crate::queue::home().join("studio.json");
+        let engine_path = EngineSettings::settings_path();
+        Self {
+            prev_reg: prev_reg.clone(),
+            studio_existed: studio_path.exists(),
+            studio_path,
+            prev_engine_bytes: fs::read(&engine_path).ok(),
+            engine_path,
+        }
+    }
+
+    fn rollback(&self) {
+        if self.studio_existed {
+            let _ = crate::engine_cli::save_runtime_settings(&self.prev_reg);
+        } else {
+            let _ = fs::remove_file(&self.studio_path);
+        }
+        match &self.prev_engine_bytes {
+            Some(bytes) => {
+                let _ = write_atomic_bytes(&self.engine_path, bytes);
+            }
+            None => {
+                let _ = fs::remove_file(&self.engine_path);
+            }
+        }
+    }
 }
 
 /// Resolve and validate an external export path (refusing `..`, directories,
@@ -1774,6 +1869,10 @@ pub fn apply_profile_to_registry(
             SettingValue::Text(profile.video.fps_mode.clone()),
         ));
         updates.push((
+            "video.scaling_mode",
+            SettingValue::Text(profile.video.scaling_mode.clone()),
+        ));
+        updates.push((
             "video.downscale_filter",
             SettingValue::Text(profile.video.scaling_filter.clone()),
         ));
@@ -1874,10 +1973,17 @@ pub fn apply_profile_to_registry(
                     ));
                 }
                 updates.push(("cap.basic.fps", SettingValue::Int(i128::from(rounded_fps))));
-                if profile.video.scaling_mode == "upscale" && profile.video.height > 0 {
+                if profile.video.scaling_mode == "upscale" {
+                    if matches!(profile.video.height, 1080 | 1440 | 2160) {
+                        updates.push((
+                            "cap.basic.upscale",
+                            SettingValue::Text(profile.video.height.to_string()),
+                        ));
+                    }
+                } else {
                     updates.push((
                         "cap.basic.upscale",
-                        SettingValue::Int(i128::from(profile.video.height)),
+                        SettingValue::Text("none".to_owned()),
                     ));
                 }
             }
@@ -2042,6 +2148,7 @@ pub fn apply_profile_to_engine_settings(
                 probe.basic.upscale_target =
                     (profile.video.scaling_mode == "upscale" && profile.video.height > 0)
                         .then_some(profile.video.height);
+                probe.basic.scaling_mode = profile.video.scaling_mode.clone();
                 if let Some(track) = audio_track.clone() {
                     probe.basic.audio_tracks = vec![track];
                 }
@@ -2065,9 +2172,11 @@ pub fn apply_profile_to_engine_settings(
                 if profile.video.height >= 2 && profile.video.height % 2 == 0 {
                     probe.studio.output_height = profile.video.height;
                 }
+                probe.studio.scaling_mode = profile.video.scaling_mode.clone();
                 probe.studio.upscale_target =
                     (profile.video.scaling_mode == "upscale" && profile.video.height > 0)
                         .then_some(profile.video.height);
+                probe.studio.scaling_mode = profile.video.scaling_mode.clone();
                 if let Some(track) = audio_track.clone() {
                     probe.studio.audio_tracks = vec![track];
                 }
@@ -2088,6 +2197,7 @@ pub fn apply_profile_to_engine_settings(
                 if profile.video.height >= 2 && profile.video.height % 2 == 0 {
                     probe.studio.output_height = profile.video.height;
                 }
+                probe.studio.scaling_mode = profile.video.scaling_mode.clone();
                 let endpoint = endpoint_override
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2453,22 +2563,18 @@ pub fn execute_profile_on_media(
             output.display()
         ));
     }
-    if output.exists() {
-        if overwrite {
-            fs::remove_file(output)
-                .map_err(|e| format!("Cannot replace existing output '{}': {e}", output.display()))?;
-        } else {
-            return Err(format!(
-                "Output path '{}' already exists (set overwrite: true to replace it)",
-                output.display()
-            ));
-        }
+    if output.is_dir() {
+        return Err(format!(
+            "Output path '{}' names a directory, not a file",
+            output.display()
+        ));
     }
-    if let Some(parent) = output.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Cannot create output folder '{}': {e}", parent.display()))?;
-        }
+    let staged_path = sibling_staging_path(output)?;
+    if output.exists() && !overwrite {
+        return Err(format!(
+            "Output path '{}' already exists (set overwrite: true to replace it)",
+            output.display()
+        ));
     }
 
     let (workers, mode) = resolve_worker_count(requested_workers, resource_mode)?;
@@ -2558,24 +2664,51 @@ pub fn execute_profile_on_media(
         opts.target_audio_channels = Some(target_ch);
     }
 
-    let mut sink = ContainerMediaSink::create(output, opts)?;
-    let frame_period_us = ((1_000_000.0 * f64::from(profile.video.fps_den))
-        / f64::from(profile.video.fps_num.max(1)))
-    .round()
-    .max(1.0) as u64;
-    let is_cfr = profile.video.frame_timing == "cfr";
-    for (idx, frame) in scaled_frames.iter().enumerate() {
-        if is_cfr {
-            sink.push_bgra(&frame.bgra)?;
-        } else {
-            let pts_us = (idx as u64).saturating_mul(frame_period_us);
-            sink.push_bgra_vfr(&frame.bgra, pts_us, frame_period_us)?;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create output folder '{}': {e}", parent.display()))?;
         }
     }
-    if has_audio && !prepared_audio.is_empty() {
-        sink.push_audio(&prepared_audio)?;
+
+    // Encode into a sibling staging file and publish atomically so any decode,
+    // scale, or encode failure leaves any preexisting output intact.
+    let mut staging_guard = StagingCleanupGuard::new(staged_path.clone());
+    let report = {
+        let mut sink = ContainerMediaSink::create(&staged_path, opts)?;
+        let frame_period_us = ((1_000_000.0 * f64::from(profile.video.fps_den))
+            / f64::from(profile.video.fps_num.max(1)))
+        .round()
+        .max(1.0) as u64;
+        let is_cfr = profile.video.frame_timing == "cfr";
+        for (idx, frame) in scaled_frames.iter().enumerate() {
+            if is_cfr {
+                sink.push_bgra(&frame.bgra)?;
+            } else {
+                let pts_us = (idx as u64).saturating_mul(frame_period_us);
+                sink.push_bgra_vfr(&frame.bgra, pts_us, frame_period_us)?;
+            }
+        }
+        if has_audio && !prepared_audio.is_empty() {
+            sink.push_audio(&prepared_audio)?;
+        }
+        sink.finish_with_report()?
+    };
+
+    if output.exists() && !overwrite {
+        return Err(format!(
+            "Output path '{}' already exists (set overwrite: true to replace it)",
+            output.display()
+        ));
     }
-    let report = sink.finish_with_report()?;
+    fs::rename(&staged_path, output).map_err(|e| {
+        format!(
+            "Cannot atomically publish '{}' to '{}': {e}",
+            staged_path.display(),
+            output.display()
+        )
+    })?;
+    staging_guard.disarm();
 
     let out_bytes = fs::read(output)
         .map_err(|e| format!("Cannot inspect encoded output '{}': {e}", output.display()))?;
@@ -2633,7 +2766,7 @@ pub fn normalize_action(raw: &str) -> R<&'static str> {
         "apply" | "use" | "activate" => Ok("apply"),
         "record" | "capture" | "run" => Ok("record"),
         other => Err(format!(
-            "Unknown custom_capture_profiles action {other:?}; expected one of {}",
+            "Unknown {OPERATION} action {other:?}; expected one of {}",
             ALL_ACTIONS.join(", ")
         )),
     }
@@ -2797,9 +2930,9 @@ pub fn validate_request_object(fields: &Map<String, Value>) -> R<()> {
     };
     let allowed = allowed_fields_for_action(action)?;
     for key in fields.keys() {
-        if !allowed.contains(&key.as_str()) {
+        if !FIELDS.contains(&key.as_str()) || !allowed.contains(&key.as_str()) {
             return Err(format!(
-                "Unknown custom_capture_profiles field {key:?} for action {action:?}"
+                "Unknown {OPERATION} field {key:?} for action {action:?}"
             ));
         }
     }
@@ -2811,7 +2944,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     for (k, v) in values {
         if !SAVED_DEFAULT_FIELDS.contains(&k.as_str()) {
             return Err(format!(
-                "Unknown saved default field {k:?} for custom_capture_profiles"
+                "Unknown saved default field {k:?} for {OPERATION}"
             ));
         }
         match k.as_str() {
@@ -3092,7 +3225,7 @@ fn profile_json(profile: &CaptureProfile) -> Value {
 pub fn operation(request: &Value) -> R<Value> {
     let map = request
         .as_object()
-        .ok_or("The custom_capture_profiles request must be a JSON object")?;
+        .ok_or_else(|| format!("The {OPERATION} request must be a JSON object"))?;
     validate_request_object(map)?;
 
     let action = match map.get("action") {
@@ -3408,38 +3541,57 @@ pub fn operation(request: &Value) -> R<Value> {
                 text_opt(map, "stream_protocol")?.filter(|s| !s.trim().is_empty());
             let endpoint_override = text_opt(map, "endpoint")?.filter(|s| !s.trim().is_empty());
 
-            // Validate & apply cleanly into SettingsRegistry and EngineSettings before saving either.
-            let mut reg = crate::engine_cli::runtime_settings()?;
+            // Validate optional real-media execution parameters BEFORE mutating or saving settings.
+            let source_opt = text_opt(map, "source")?.filter(|s| !s.trim().is_empty());
+            let output_opt = text_opt(map, "output")?.filter(|s| !s.trim().is_empty());
+            let media_exec = match (source_opt, output_opt) {
+                (Some(src), Some(dst)) => {
+                    let workers = u32_opt(map, "workers")?.map(|w| w as usize);
+                    let rmode = text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
+                    let _ = resolve_worker_count(workers, &rmode)?;
+                    Some((src, dst, workers, rmode))
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    return Err("Provide both 'source' and 'output' together to execute real media recording during apply".into());
+                }
+                (None, None) => None,
+            };
+
+            // Validate & apply cleanly into cloned SettingsRegistry and EngineSettings before saving either.
+            let prev_reg = crate::engine_cli::runtime_settings()?;
+            let mut next_reg = prev_reg.clone();
             let updates = apply_profile_to_registry(
                 &profile,
                 apply_target,
                 proto_override.as_deref(),
                 endpoint_override.as_deref(),
-                &mut reg,
+                &mut next_reg,
             )?;
-            let mut engine = EngineSettings::load();
+            let mut next_engine = EngineSettings::load();
             apply_profile_to_engine_settings(
                 &profile,
                 apply_target,
                 proto_override.as_deref(),
                 endpoint_override.as_deref(),
-                &mut engine,
+                &mut next_engine,
             )?;
-            crate::engine_cli::save_runtime_settings(&reg)?;
-            engine.save()?;
 
-            // Optional real-media execution when source + output are supplied.
-            let source_opt = text_opt(map, "source")?.filter(|s| !s.trim().is_empty());
-            let output_opt = text_opt(map, "output")?.filter(|s| !s.trim().is_empty());
-            let execution = match (source_opt, output_opt) {
-                (Some(src), Some(dst)) => {
+            let snapshot = SettingsRollbackSnapshot::capture(&prev_reg);
+            crate::engine_cli::save_runtime_settings(&next_reg)?;
+            if let Err(err) = next_engine.save() {
+                snapshot.rollback();
+                return Err(err);
+            }
+
+            // Optional real-media execution when source + output are supplied; roll back persisted
+            // settings on any execution failure so failed applies never leave mutated state behind.
+            let execution = match media_exec {
+                Some((src, dst, workers, rmode)) => {
                     let exec_target = match apply_target {
                         ApplyTarget::One(t) => t,
                         ApplyTarget::All => CaptureTarget::Studio,
                     };
-                    let workers = u32_opt(map, "workers")?.map(|w| w as usize);
-                    let rmode = text_opt(map, "resource_mode")?.unwrap_or_else(|| "auto".to_owned());
-                    Some(execute_profile_on_media(
+                    match execute_profile_on_media(
                         &profile,
                         exec_target,
                         proto_override.as_deref(),
@@ -3449,12 +3601,15 @@ pub fn operation(request: &Value) -> R<Value> {
                         overwrite,
                         workers,
                         &rmode,
-                    )?)
+                    ) {
+                        Ok(res) => Some(res),
+                        Err(err) => {
+                            snapshot.rollback();
+                            return Err(err);
+                        }
+                    }
                 }
-                (Some(_), None) | (None, Some(_)) => {
-                    return Err("Provide both 'source' and 'output' together to execute real media recording during apply".into());
-                }
-                (None, None) => None,
+                None => None,
             };
 
             let applied_map: Map<String, Value> = updates
@@ -3687,5 +3842,205 @@ mod tests {
         .is_err());
         assert_eq!(reg.get_text("output.video_encoder").unwrap(), before);
         assert_eq!(reg.get_text("capture.stream_profile").unwrap(), "");
+    }
+
+    #[test]
+    fn overwrite_malformed_source_preserves_preexisting_output_and_cleans_staging() {
+        let root = temp_store("atomic-overwrite");
+        let corrupt_src = root.join("corrupt.mp4");
+        let existing_out = root.join("existing.mp4");
+        let sentinel = b"PREEXISTING-SENTINEL-OUTPUT-CONTENT";
+        fs::write(&corrupt_src, b"not-a-valid-mp4-stream").unwrap();
+        fs::write(&existing_out, sentinel).unwrap();
+
+        let profile = CaptureProfile::new("Atomic-Overwrite-Test");
+        let err = execute_profile_on_media(
+            &profile,
+            CaptureTarget::Studio,
+            None,
+            None,
+            &corrupt_src,
+            &existing_out,
+            true,
+            None,
+            "auto",
+        )
+        .expect_err("malformed source must fail");
+        assert!(!err.is_empty());
+        assert!(
+            existing_out.is_file(),
+            "existing output must remain on disk after failed overwrite"
+        );
+        assert_eq!(
+            fs::read(&existing_out).unwrap(),
+            sentinel,
+            "existing output bytes must remain untouched after failed overwrite"
+        );
+        for entry in fs::read_dir(&root).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains(".tmp."),
+                "leftover staging file found after failed overwrite: {name}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_persists_scaling_mode_and_rolls_back_on_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("custom-capture-profiles-rollback");
+        let store = data.path.join("profiles");
+
+        // 1. Apply baseline profile with scaling_mode = "fit".
+        let mut baseline = CaptureProfile::new("Baseline-Fit");
+        baseline.video.width = 1280;
+        baseline.video.height = 720;
+        baseline.video.scaling_mode = "fit".to_owned();
+        baseline.video.scaling_filter = "bicubic".to_owned();
+        create_profile(&store, &baseline, false).unwrap();
+
+        let applied_base = operation(&json!({
+            "action": "apply",
+            "directory": store.to_string_lossy(),
+            "profile": "Baseline-Fit",
+            "target": "all"
+        }))
+        .unwrap();
+        assert_eq!(applied_base["applied_settings"]["video.scaling_mode"], "fit");
+        let reg_after_base = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(reg_after_base.get_text("video.scaling_mode").unwrap(), "fit");
+        assert_eq!(
+            reg_after_base.get_text("capture.studio_profile").unwrap(),
+            "Baseline-Fit"
+        );
+        let engine_after_base = EngineSettings::load();
+        assert_eq!(engine_after_base.basic.scaling_mode, "fit");
+        assert_eq!(engine_after_base.studio.scaling_mode, "fit");
+
+        // 2. Create candidate profile with scaling_mode = "upscale".
+        let mut candidate = CaptureProfile::new("Candidate-Upscale");
+        candidate.video.width = 1920;
+        candidate.video.height = 1080;
+        candidate.video.scaling_mode = "upscale".to_owned();
+        candidate.video.scaling_filter = "lanczos".to_owned();
+        create_profile(&store, &candidate, false).unwrap();
+
+        // 3. Mismatched source-only or output-only apply fails BEFORE saving settings.
+        let src_only_err = operation(&json!({
+            "action": "apply",
+            "directory": store.to_string_lossy(),
+            "profile": "Candidate-Upscale",
+            "target": "studio",
+            "source": data.path.join("missing.mp4").to_string_lossy()
+        }))
+        .expect_err("source without output must fail");
+        assert!(src_only_err.contains("source") && src_only_err.contains("output"));
+
+        let out_only_err = operation(&json!({
+            "action": "apply",
+            "directory": store.to_string_lossy(),
+            "profile": "Candidate-Upscale",
+            "target": "studio",
+            "output": data.path.join("unused.mp4").to_string_lossy()
+        }))
+        .expect_err("output without source must fail");
+        assert!(out_only_err.contains("source") && out_only_err.contains("output"));
+
+        let reg_check = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(
+            reg_check.get_text("capture.studio_profile").unwrap(),
+            "Baseline-Fit"
+        );
+        assert_eq!(reg_check.get_text("video.scaling_mode").unwrap(), "fit");
+        assert_eq!(EngineSettings::load().studio.scaling_mode, "fit");
+
+        // 4. Apply with bad source + existing sentinel output + overwrite=true rolls back settings AND preserves sentinel output.
+        let corrupt = data.path.join("bad.mp4");
+        let sentinel_out = data.path.join("sentinel.mp4");
+        let sentinel_bytes = b"KEEP-ME-ON-APPLY-FAILURE";
+        fs::write(&corrupt, b"invalid-mp4").unwrap();
+        fs::write(&sentinel_out, sentinel_bytes).unwrap();
+
+        let exec_err = operation(&json!({
+            "action": "apply",
+            "directory": store.to_string_lossy(),
+            "profile": "Candidate-Upscale",
+            "target": "all",
+            "source": corrupt.to_string_lossy(),
+            "output": sentinel_out.to_string_lossy(),
+            "overwrite": true
+        }))
+        .expect_err("apply with corrupt media source must fail");
+        assert!(
+            exec_err.to_ascii_lowercase().contains("mp4"),
+            "expected media decode error triggering rollback, got: {exec_err}"
+        );
+
+        let reg_rolled_back = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(
+            reg_rolled_back.get_text("capture.studio_profile").unwrap(),
+            "Baseline-Fit"
+        );
+        assert_eq!(
+            reg_rolled_back.get_text("video.scaling_mode").unwrap(),
+            "fit"
+        );
+        let engine_rolled_back = EngineSettings::load();
+        assert_eq!(engine_rolled_back.basic.scaling_mode, "fit");
+        assert_eq!(engine_rolled_back.studio.scaling_mode, "fit");
+        assert_eq!(
+            fs::read(&sentinel_out).unwrap(),
+            sentinel_bytes,
+            "failed apply overwrite must preserve existing output bytes"
+        );
+
+        // 5. Applying Candidate-Upscale (1080p) without media succeeds and persists both video.scaling_mode and cap.basic.upscale.
+        let ok_upscale = operation(&json!({
+            "action": "apply",
+            "directory": store.to_string_lossy(),
+            "profile": "Candidate-Upscale",
+            "target": "all"
+        }))
+        .unwrap();
+        assert_eq!(ok_upscale["applied_settings"]["video.scaling_mode"], "upscale");
+        assert_eq!(ok_upscale["applied_settings"]["cap.basic.upscale"], "1080");
+        let reg_upscale = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(reg_upscale.get_text("video.scaling_mode").unwrap(), "upscale");
+        assert_eq!(reg_upscale.get_text("cap.basic.upscale").unwrap(), "1080");
+        let engine_upscale = EngineSettings::load();
+        assert_eq!(engine_upscale.basic.scaling_mode, "upscale");
+        assert_eq!(engine_upscale.basic.upscale_target, Some(1080));
+        assert_eq!(engine_upscale.studio.scaling_mode, "upscale");
+        assert_eq!(engine_upscale.studio.upscale_target, Some(1080));
+    }
+
+    #[test]
+    fn operation_constants_fields_and_target_labels_are_consistent() {
+        assert_eq!(OPERATION, "custom_capture_profiles");
+        for action in ALL_ACTIONS {
+            let allowed = allowed_fields_for_action(action).unwrap();
+            for field in allowed {
+                assert!(
+                    FIELDS.contains(field),
+                    "field {field:?} for action {action:?} must be listed in FIELDS"
+                );
+            }
+        }
+        for field in SAVED_DEFAULT_FIELDS {
+            assert!(
+                FIELDS.contains(field),
+                "saved default field {field:?} must be listed in FIELDS"
+            );
+        }
+        let profile = CaptureProfile::new("Label-Check");
+        let matrix = profile.compatibility_matrix();
+        for target in CaptureTarget::ALL {
+            assert_eq!(
+                matrix[target.key()]["label"].as_str(),
+                Some(target.label())
+            );
+        }
     }
 }

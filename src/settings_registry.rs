@@ -10838,6 +10838,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
+        "custom_capture_profiles.default_scaling_mode",
+        "Default scaling mode for new custom capture profiles",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("fit".into()),
+        Rule::Choice(&["source", "fit", "fill", "stretch", "upscale"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
         "custom_capture_profiles.default_scaling_filter",
         "Default scaling filter for new custom capture profiles",
         ValueType::Text,
@@ -12156,6 +12166,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Live 16-bit broadcast video filter grade",
             "none",
             &["none", "cinema_warm", "broadcast_crisp", "noir", "hdr_punch", "vintage_film"],
+        ),
+        (
+            "video.scaling_mode",
+            "Output resolution scaling mode",
+            "stretch",
+            &["source", "fit", "fill", "stretch", "upscale"],
         ),
         (
             "video.downscale_filter",
