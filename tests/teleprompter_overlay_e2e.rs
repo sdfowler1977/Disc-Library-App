@@ -971,6 +971,180 @@ fn the_prompter_previews_as_a_still_picture() {
     assert_eq!(receipt["width"], json!(320));
     assert_eq!(receipt["height"], json!(180));
     assert!(plain.is_file(), "the plain preview exists");
+
+    // Preview refuses to replace an existing file without overwrite, replaces
+    // it when overwrite is true, and never overwrites its own source.
+    let held = refused(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": preview.to_str().unwrap(),
+            "text": "UPDATED SCRIPT",
+            "font_size": 4,
+            "at_ms": 500,
+        }),
+    );
+    assert!(held.contains("already exists"), "{held}");
+    assert_eq!(fs::read(&preview).unwrap(), bytes);
+
+    let replaced = operation(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": preview.to_str().unwrap(),
+            "text": "UPDATED SCRIPT",
+            "font_size": 4,
+            "at_ms": 500,
+            "overwrite": true,
+            "workers": 2,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(replaced["width"], json!(WIDTH));
+    assert_eq!(replaced["height"], json!(HEIGHT));
+    let updated_bytes = fs::read(&preview).unwrap();
+    assert_eq!(&updated_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_ne!(updated_bytes, bytes, "overwrite must replace the preview image");
+
+    let source_bytes = fs::read(&source).unwrap();
+    let collision = refused(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": source.to_str().unwrap(),
+            "text": SCRIPT,
+            "overwrite": true,
+        }),
+    );
+    assert!(collision.contains("source"), "{collision}");
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+}
+
+#[test]
+fn render_with_duration_ms_trims_video_and_soundtracks_together() {
+    let dir = scratch("render-duration-ms");
+    let source = write_recording(dir.path());
+    let output = dir.path().join("trimmed.mp4");
+
+    let source_tracks = mp4::read_tracks(&source).unwrap();
+    let source_audio = source_tracks
+        .iter()
+        .find(|track| track.is_audio())
+        .expect("source has audio");
+
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "render",
+            "source": source.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "text": SCRIPT,
+            "font_size": 4,
+            "duration_ms": 500,
+        }),
+    );
+    assert_eq!(receipt["frames"], json!(16));
+    assert_eq!(receipt["audio_tracks"], json!(1));
+    let kept_samples = receipt["audio_samples"].as_u64().unwrap() as usize;
+    assert!(
+        kept_samples > 0 && kept_samples < source_audio.sizes.len(),
+        "audio samples must be trimmed (kept={kept_samples}, source={})",
+        source_audio.sizes.len()
+    );
+
+    let out_tracks = mp4::read_tracks(&output).unwrap();
+    let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
+    let out_audio = out_tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(out_video.sizes.len(), 16);
+    assert_eq!(out_audio.sizes.len(), kept_samples);
+    let video_dur_ms = (out_video
+        .sample_durations
+        .iter()
+        .map(|&d| u64::from(d))
+        .sum::<u64>()
+        * 1000)
+        / u64::from(out_video.timescale);
+    let audio_dur_ms = (out_audio
+        .sample_durations
+        .iter()
+        .map(|&d| u64::from(d))
+        .sum::<u64>()
+        * 1000)
+        / u64::from(out_audio.timescale);
+    assert!(
+        audio_dur_ms <= video_dur_ms && video_dur_ms.saturating_sub(audio_dur_ms) <= 30,
+        "trimmed audio ({audio_dur_ms} ms) must match trimmed video ({video_dur_ms} ms)"
+    );
+    assert_eq!(decode(&output).frames.len(), 16);
+
+    // Multi-track movie where track 2 has a start_delay_ms beyond duration_ms
+    // and track 1 starts at 0 with priming samples: track 2 is omitted cleanly
+    // while track 1 is trimmed to the rendered video duration.
+    let multi = dir.path().join("multi.mp4");
+    let (w, h) = (320, 180);
+    let config = H264EncoderConfig::new(w, h, 30, 600);
+    let mut encoder = RealH264Encoder::with_config(config);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut writer =
+        Mp4Writer::create(&multi, w as u32, h as u32, 30, &MediaTags::default(), &[]).unwrap();
+    writer.set_picture_rate(30, 1).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let y = vec![32u8; w * h];
+    let uv = vec![128u8; w * h / 4];
+    for frame in 0..30u64 {
+        let (sample, _) =
+            encoder.encode_yuv420p(&topology, &y, &uv, &uv, frame * 1_000_000 / 30, frame == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    let main = writer.add_audio(AudioTrackSpec::pcm(
+        "Main",
+        *b"eng",
+        48_000,
+        1,
+        mp4::PcmDepth::Bits16,
+    ));
+    writer.set_audio_media_start(main, 480).unwrap();
+    for _ in 0..20 {
+        writer.write_pcm_samples(main, &vec![0.25; 2400]).unwrap();
+    }
+    let late = writer.add_audio(AudioTrackSpec::pcm(
+        "Late",
+        *b"fra",
+        48_000,
+        1,
+        mp4::PcmDepth::Bits16,
+    ));
+    writer.set_audio_lead_ms(late, 600);
+    for _ in 0..10 {
+        writer.write_pcm_samples(late, &vec![0.125; 2400]).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let trimmed_multi = dir.path().join("trimmed-multi.mp4");
+    let multi_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "render",
+            "source": multi.to_str().unwrap(),
+            "output": trimmed_multi.to_str().unwrap(),
+            "text": "TRIM",
+            "font_size": 3,
+            "duration_ms": 200,
+        }),
+    );
+    assert_eq!(multi_receipt["frames"], json!(7));
+    assert_eq!(multi_receipt["audio_tracks"], json!(1));
+    let multi_tracks = mp4::read_tracks(&trimmed_multi).unwrap();
+    let multi_audio: Vec<_> = multi_tracks.into_iter().filter(|t| t.is_audio()).collect();
+    assert_eq!(multi_audio.len(), 1);
+    assert_eq!(multi_audio[0].name, "Main");
+    assert_eq!(multi_audio[0].media_start, 480);
+    assert_eq!(multi_audio[0].sizes.len(), 4);
 }
 
 // ---------------------------------------------------------------------------

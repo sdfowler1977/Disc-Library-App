@@ -1543,12 +1543,15 @@ impl Mp4Writer {
     /// changed which language a player opened by default, and made verification
     /// compare the digests in a different order from the one they were built in.
     fn ordered_audio(&self) -> Vec<usize> {
-        (0..self.audio.len()).collect()
+        (0..self.audio.len())
+            .filter(|&i| !self.audio[i].sizes.is_empty())
+            .collect()
     }
 
     fn audio_duration_ms(&self) -> u32 {
         self.audio
             .iter()
+            .filter(|state| !state.sizes.is_empty())
             .map(|state| {
                 let sr = u64::from(state.timescale.max(1));
                 let ticks: u64 = if state.durations.is_empty() {

@@ -271,48 +271,54 @@ impl ColorSpace {
         }
     }
 
+    /// Luma weights `(Kr, Kb)` for the active H.273 matrix coefficients.
+    fn luma_weights(&self) -> (f64, f64) {
+        match self.matrix {
+            5 | 6 => (0.299, 0.114), // BT.601 / SMPTE 170M
+            9 => (0.2627, 0.0593),   // BT.2020 NCL
+            _ => (0.2126, 0.0722),   // BT.709
+        }
+    }
+
     /// Convert an eight bit red, green and blue triple into luma and chroma.
     pub fn rgb_to_yuv(&self, rgb: [u8; 3]) -> (f32, f32, f32) {
-        let r = f32::from(rgb[0]);
-        let g = f32::from(rgb[1]);
-        let b = f32::from(rgb[2]);
-        if self.full_range {
-            let y = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
-            let u = 0.5 + 0.5389 * (b / 255.0 - y);
-            let v = 0.5 + 0.6350 * (r / 255.0 - y);
-            return (y * 255.0, u * 255.0, v * 255.0);
-        }
-        match self.matrix {
-            6 => (
-                16.0 + (65.738 * r + 129.057 * g + 25.064 * b) / 255.0,
-                128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 255.0,
-                128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 255.0,
-            ),
-            _ => (
-                16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0,
-                128.0 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255.0,
-                128.0 + (112.0 * r - 93.786 * g - 18.214 * b) / 255.0,
-            ),
-        }
+        let (kr, kb) = self.luma_weights();
+        let kg = 1.0 - kr - kb;
+        let r = f64::from(rgb[0]) / 255.0;
+        let g = f64::from(rgb[1]) / 255.0;
+        let b = f64::from(rgb[2]) / 255.0;
+        let y_norm = kr * r + kg * g + kb * b;
+        let cb = (b - y_norm) / (2.0 * (1.0 - kb));
+        let cr = (r - y_norm) / (2.0 * (1.0 - kr));
+        let (y_min, y_span, c_span) = if self.full_range {
+            (0.0, 255.0, 255.0)
+        } else {
+            (16.0, 219.0, 224.0)
+        };
+        let y = (y_min + y_span * y_norm).clamp(0.0, 255.0);
+        let u = (128.0 + c_span * cb).clamp(0.0, 255.0);
+        let v = (128.0 + c_span * cr).clamp(0.0, 255.0);
+        (y as f32, u as f32, v as f32)
     }
 
     /// Convert luma and chroma back into an eight bit red, green and blue
     /// triple.
     pub fn yuv_to_rgb(&self, y: f32, u: f32, v: f32) -> [u8; 3] {
-        let (y, u, v) = if self.full_range {
-            (y / 255.0, u / 255.0 - 0.5, v / 255.0 - 0.5)
+        let (kr, kb) = self.luma_weights();
+        let kg = 1.0 - kr - kb;
+        let (y_min, y_span, c_span) = if self.full_range {
+            (0.0, 255.0, 255.0)
         } else {
-            (
-                (y - 16.0) / 219.0,
-                (u - 128.0) / 224.0,
-                (v - 128.0) / 224.0,
-            )
+            (16.0, 219.0, 224.0)
         };
-        let r = y + 1.402 * v;
-        let g = y - 0.344_136 * u - 0.714_136 * v;
-        let b = y + 1.772 * u;
-        let clamp = |value: f32| value.round().clamp(0.0, 255.0) as u8;
-        [clamp(r * 255.0), clamp(g * 255.0), clamp(b * 255.0)]
+        let yn = (f64::from(y) - y_min) / y_span;
+        let cb = (f64::from(u) - 128.0) / c_span;
+        let cr = (f64::from(v) - 128.0) / c_span;
+        let r = yn + 2.0 * (1.0 - kr) * cr;
+        let b = yn + 2.0 * (1.0 - kb) * cb;
+        let g = (yn - kr * r - kb * b) / kg;
+        let clamp = |value: f64| (value * 255.0).round().clamp(0.0, 255.0) as u8;
+        [clamp(r), clamp(g), clamp(b)]
     }
 }
 
@@ -1084,7 +1090,7 @@ struct Overlay {
     band_coverage: Vec<u8>,
     picture_width: u32,
     picture_height: u32,
-    _coverage_memory: crate::memory_budget::HostMemoryLease,
+    _coverage_memory: crate::memory_budget::BudgetLease,
 }
 
 fn zero_bytes(len: usize) -> R<Vec<u8>> {
@@ -1104,11 +1110,15 @@ fn picture_bytes(width: u32, height: u32, bytes_per_pixel: usize) -> R<usize> {
 }
 
 impl Overlay {
-    fn new(config: &OverlayConfig, picture_width: u32, picture_height: u32) -> R<Self> {
+    fn new(config: &OverlayConfig, picture_width: u32, picture_height: u32, yolo: bool) -> R<Self> {
         let font = script_font().ok_or("The script font is unavailable")?;
         let layout = layout_for(config, picture_width, picture_height)?;
         let bytes = picture_bytes(picture_width, picture_height, 2)?;
-        let memory = crate::memory_budget::reserve_host_memory(bytes as u64, 0)?;
+        let memory = crate::memory_budget::BudgetLease::reserve(
+            "teleprompter overlay",
+            bytes as u64,
+            yolo,
+        )?;
         Ok(Self {
             layout,
             font,
@@ -1307,8 +1317,27 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
     let output = path_field(input, "output")?
         .ok_or("The teleprompter preview needs an output path")?;
     let source = path_field(input, "source")?;
+    let overwrite = bool_field(input, "overwrite")?.unwrap_or(false);
+    let yolo = bool_field(input, "yolo")?.unwrap_or(false);
+    let workers_req = u32_field(input, "workers", 0)?;
+    if output.exists() && !overwrite {
+        return Err(format!(
+            "The output {} already exists. Pass overwrite to replace it.",
+            output.display()
+        ));
+    }
+    if let Some(source) = &source {
+        if disc_os_ffi::fs::same_file_identity(source, &output) {
+            return Err("The output must be different from the source".into());
+        }
+    }
     let at_ms = uint_field(input, "at_ms")?
         .unwrap_or_else(|| session.map_or(0, |s| s.elapsed_ms(now_ms())));
+    let mut topology = crate::media_pipeline::active_topology(yolo);
+    if workers_req != 0 {
+        topology.default_workers = workers_req as usize;
+    }
+    let effective_workers = topology.default_workers.max(1);
     let _preview_memory;
     let mut picture = match &source {
         Some(source) => {
@@ -1325,7 +1354,11 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
             layout_for(config, width, height)?;
             // The background and the converted RGB planes coexist until PNG encoding.
             let bytes = picture_bytes(width, height, 9)?;
-            _preview_memory = crate::memory_budget::reserve_host_memory(bytes as u64, 0)?;
+            _preview_memory = crate::memory_budget::BudgetLease::reserve(
+                "teleprompter preview",
+                bytes as u64,
+                yolo,
+            )?;
             checkerboard(width, height, ColorSpace::default())
         }
     };
@@ -1333,7 +1366,7 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
         return Err("The preview picture size must be greater than zero".into());
     }
     let space = picture.space;
-    let mut overlay = Overlay::new(config, picture.width, picture.height)?;
+    let mut overlay = Overlay::new(config, picture.width, picture.height, yolo)?;
     let (chroma_step_x, chroma_step_y) = chroma_geometry(
         picture.width,
         picture.height,
@@ -1348,11 +1381,11 @@ fn preview(input: &Value, config: &OverlayConfig, session: Option<&Session>) -> 
         chroma_step_x,
         chroma_step_y,
         space,
-        usize::MAX,
+        effective_workers,
     );
     let frame = picture_to_frame(&picture, space, chroma_step_x, chroma_step_y)?;
     let bytes = crate::color_scopes::media::encode_png(&frame)?;
-    let written = write_output(&output, &bytes, false)?;
+    let written = write_output(&output, &bytes, overwrite)?;
     Ok(json!({
         "operation": OPERATION,
         "action": "preview",
@@ -1464,6 +1497,47 @@ fn output_end(ticks: u64, clock: u32, num: u32, den: u32) -> R<u64> {
 fn timestamp_us(ticks: u64, clock: u32) -> R<u64> {
     let value = (u128::from(ticks) * 1_000_000 + u128::from(clock / 2)) / u128::from(clock);
     u64::try_from(value).map_err(|_| "The video timestamp overflows".into())
+}
+
+/// Count how many leading samples from an audio track fit within a movie
+/// duration of `limit_ticks / limit_clock` seconds, accounting for the track's
+/// `timescale`, movie-level `start_delay_ms`, and `media_start` priming ticks.
+fn trimmed_audio_sample_count(
+    sample_durations: &[u32],
+    audio_timescale: u32,
+    start_delay_ms: u64,
+    media_start: u64,
+    limit_ticks: u128,
+    limit_clock: u32,
+) -> usize {
+    if sample_durations.is_empty() || audio_timescale == 0 || limit_clock == 0 || limit_ticks == 0 {
+        return 0;
+    }
+    let video_ms_scaled = limit_ticks.saturating_mul(1000);
+    let delay_ms_scaled = u128::from(start_delay_ms).saturating_mul(u128::from(limit_clock));
+    if delay_ms_scaled >= video_ms_scaled {
+        return 0;
+    }
+    let remaining_ms_scaled = video_ms_scaled - delay_ms_scaled;
+    let denom = 1000u128 * u128::from(limit_clock);
+    let avail_play_ticks = remaining_ms_scaled
+        .saturating_mul(u128::from(audio_timescale))
+        / denom;
+    let max_media_ticks = u128::from(media_start).saturating_add(avail_play_ticks);
+    let mut cursor = 0u128;
+    let mut keep = 0usize;
+    for &duration in sample_durations {
+        let next = cursor.saturating_add(u128::from(duration));
+        if next > max_media_ticks {
+            break;
+        }
+        cursor = next;
+        keep += 1;
+    }
+    if cursor <= u128::from(media_start) {
+        return 0;
+    }
+    keep
 }
 
 /// The encoder and its working memory live only for the picture pass.
@@ -1606,7 +1680,7 @@ fn render(
     if width == 0 || height == 0 {
         return Err("The source picture size is unknown".into());
     }
-    let mut overlay = Overlay::new(config, width, height)?;
+    let mut overlay = Overlay::new(config, width, height, options.yolo)?;
     let timeline = if video.timescale > 0 && video.duration_ticks > 0 {
         Some(video.presentation_timeline()?)
     } else {
@@ -1673,6 +1747,7 @@ fn render(
     let paused = session.is_some_and(|s| s.state == "paused");
     let mut durations = AccountedVec::new("teleprompter durations", options.yolo);
     let mut frames = 0u64;
+    let mut truncated = false;
     let limit = options.duration_ms;
     video_track::stream_ordered_video_frames_from(
         &mut file,
@@ -1715,6 +1790,7 @@ fn render(
                 let pts_us = timestamp_us(ticks, clock)?;
                 let elapsed_ms = (pts_us.saturating_add(500)) / 1000;
                 if limit.is_some_and(|limit| elapsed_ms > limit) {
+                    truncated = true;
                     return Ok(false);
                 }
                 if frames >= u64::from(u32::MAX) {
@@ -1763,25 +1839,50 @@ fn render(
     if frames == 0 {
         return Err("The source does not hold a decodable picture".into());
     }
+    let video_ticks: u128 = if !durations.as_slice().is_empty() {
+        durations.as_slice().iter().map(|&d| u128::from(d)).sum()
+    } else {
+        u128::from(frames).saturating_mul(u128::from(delta))
+    };
     if durations.as_slice().iter().any(|&duration| duration != delta) {
         let (values, lease) = durations.into_parts();
         writer.take_video_durations(values, lease, options.yolo)?;
     }
 
-    let audio_tracks = indices.len();
+    let audio_limit = if truncated {
+        Some((video_ticks, clock))
+    } else {
+        options.duration_ms.map(|ms| (u128::from(ms), 1000u32))
+    };
+    let mut audio_tracks = 0usize;
     let mut audio_samples = 0u64;
     for (audio, index) in tracks.iter().filter(|t| t.is_audio()).zip(indices) {
         check()?;
         if audio.sample_durations.len() != audio.sizes.len() {
             return Err("Incomplete source audio timing".into());
         }
-        let largest = audio.sizes.iter().copied().max().unwrap_or(0) as usize;
+        let keep = match audio_limit {
+            Some((limit_ticks, limit_clock)) => trimmed_audio_sample_count(
+                &audio.sample_durations,
+                audio.timescale,
+                audio.start_delay_ms,
+                audio.media_start,
+                limit_ticks,
+                limit_clock,
+            ),
+            None => audio.sample_durations.len(),
+        };
+        if keep == 0 {
+            continue;
+        }
+        audio_tracks += 1;
+        let largest = audio.sizes[..keep].iter().copied().max().unwrap_or(0) as usize;
         let _memory = crate::memory_budget::BudgetLease::reserve(
             "teleprompter audio sample", largest as u64, options.yolo,
         )?;
         let mut sample = Vec::new();
         sample.try_reserve_exact(largest).map_err(|e| format!("Cannot allocate audio: {e}"))?;
-        for (i, &duration) in audio.sample_durations.iter().enumerate() {
+        for (i, &duration) in audio.sample_durations[..keep].iter().enumerate() {
             check()?;
             mp4::read_sample_into(&mut file, audio, i, &mut sample)
                 .map_err(|e| format!("Cannot read the audio sample: {e}"))?;
@@ -1948,7 +2049,7 @@ pub struct LiveFrame {
 
 impl LiveFrame {
     fn new(session: Session, now: u64) -> R<Self> {
-        let overlay = Overlay::new(&session.config, session.width, session.height)?;
+        let overlay = Overlay::new(&session.config, session.width, session.height, false)?;
         let bytes = picture_bytes(session.width, session.height, 4)?;
         let memory = crate::memory_budget::reserve_host_memory(bytes as u64, 0)?;
         let mut frame = Self {
@@ -2146,6 +2247,7 @@ fn playback(input: &Value, action: &str) -> R<Value> {
 }
 
 /// Run the operation.
+#[allow(dead_code)]
 pub fn operation(input: &Value) -> R<Value> {
     operation_with_cancel(input, None)
 }
@@ -2211,7 +2313,7 @@ mod tests {
         let mut config = config_with("Scene change");
         config.text_color = [244, 92, 26];
         config.background_color = [20, 58, 115];
-        let mut overlay = Overlay::new(&config, 640, 362).unwrap();
+        let mut overlay = Overlay::new(&config, 640, 362, false).unwrap();
         for (sx, sy) in [(2, 2), (2, 1), (1, 1)] {
             let mut draw = |workers| {
                 let mut y = vec![32; 640 * 362];
@@ -2494,16 +2596,159 @@ mod tests {
 
     #[test]
     fn colours_follow_the_picture_matrix() {
-        let wide = ColorSpace::from_track(Some(1), Some(false), 1920);
-        let narrow = ColorSpace::from_track(Some(6), Some(false), 640);
-        assert_eq!(wide.matrix, 1);
-        assert_eq!(narrow.matrix, 6);
-        let (y, u, v) = wide.rgb_to_yuv([255, 255, 255]);
-        assert!((y - 235.0).abs() < 1.0);
-        assert!((u - 128.0).abs() < 1.0);
-        assert!((v - 128.0).abs() < 1.0);
-        let round_trip = wide.yuv_to_rgb(y, u, v);
-        assert!(round_trip.iter().all(|value| *value >= 250));
+        let bt709_limited = ColorSpace::from_track(Some(1), Some(false), 1920);
+        let bt601_limited = ColorSpace::from_track(Some(6), Some(false), 640);
+        let bt709_full = ColorSpace::from_track(Some(1), Some(true), 1920);
+        let bt601_full = ColorSpace::from_track(Some(6), Some(true), 640);
+        assert_eq!(bt709_limited.matrix, 1);
+        assert_eq!(bt601_limited.matrix, 6);
+
+        // White maps identically across matrices in limited range.
+        let (y, u, v) = bt709_limited.rgb_to_yuv([255, 255, 255]);
+        assert!((y - 235.0).abs() < 0.01);
+        assert!((u - 128.0).abs() < 0.01);
+        assert!((v - 128.0).abs() < 0.01);
+
+        // Saturated primaries must follow distinct BT.709 vs BT.601 coefficients.
+        let (y709_r, u709_r, v709_r) = bt709_limited.rgb_to_yuv([255, 0, 0]);
+        let (y601_r, u601_r, v601_r) = bt601_limited.rgb_to_yuv([255, 0, 0]);
+        assert!((y709_r - (16.0 + 219.0 * 0.2126)).abs() < 0.02, "BT.709 red Y={y709_r}");
+        assert!((y601_r - (16.0 + 219.0 * 0.299)).abs() < 0.02, "BT.601 red Y={y601_r}");
+        assert!((y601_r - y709_r) > 18.0, "BT.709 and BT.601 red luma must differ");
+        assert!((u709_r - u601_r).abs() > 10.0, "BT.709 and BT.601 red Cb must differ");
+        assert!((v709_r - 240.0).abs() < 0.02 && (v601_r - 240.0).abs() < 0.02);
+
+        let (y709_g, _, _) = bt709_limited.rgb_to_yuv([0, 255, 0]);
+        let (y601_g, _, _) = bt601_limited.rgb_to_yuv([0, 255, 0]);
+        assert!((y709_g - (16.0 + 219.0 * 0.7152)).abs() < 0.02, "BT.709 green Y={y709_g}");
+        assert!((y601_g - (16.0 + 219.0 * 0.587)).abs() < 0.02, "BT.601 green Y={y601_g}");
+
+        let (y709_b, u709_b, _) = bt709_limited.rgb_to_yuv([0, 0, 255]);
+        let (y601_b, u601_b, _) = bt601_limited.rgb_to_yuv([0, 0, 255]);
+        assert!((y709_b - (16.0 + 219.0 * 0.0722)).abs() < 0.02, "BT.709 blue Y={y709_b}");
+        assert!((y601_b - (16.0 + 219.0 * 0.114)).abs() < 0.02, "BT.601 blue Y={y601_b}");
+        assert!((u709_b - 240.0).abs() < 0.02 && (u601_b - 240.0).abs() < 0.02);
+
+        // Full-range BT.601 must also differ from full-range BT.709.
+        let (y709_full_r, _, _) = bt709_full.rgb_to_yuv([255, 0, 0]);
+        let (y601_full_r, _, _) = bt601_full.rgb_to_yuv([255, 0, 0]);
+        assert!((y709_full_r - 255.0 * 0.2126).abs() < 0.02);
+        assert!((y601_full_r - 255.0 * 0.299).abs() < 0.02);
+
+        // Round-trip all primaries, secondaries, black and white across every
+        // matrix and range combination, both floating-point and 8-bit quantized.
+        let palette = [
+            [0, 0, 0],
+            [255, 255, 255],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+            [0, 255, 255],
+            [255, 0, 255],
+            [244, 92, 26],
+            [20, 58, 115],
+        ];
+        for space in [bt709_limited, bt601_limited, bt709_full, bt601_full] {
+            for rgb in palette {
+                let (yy, uu, vv) = space.rgb_to_yuv(rgb);
+                let exact = space.yuv_to_rgb(yy, uu, vv);
+                for ch in 0..3 {
+                    assert!(
+                        exact[ch].abs_diff(rgb[ch]) <= 1,
+                        "matrix={} full={} rgb={rgb:?} -> yuv=({yy},{uu},{vv}) -> {exact:?}",
+                        space.matrix,
+                        space.full_range
+                    );
+                }
+                let q = space.yuv_to_rgb(yy.round(), uu.round(), vv.round());
+                for ch in 0..3 {
+                    assert!(
+                        q[ch].abs_diff(rgb[ch]) <= 2,
+                        "quantized matrix={} full={} rgb={rgb:?} -> {q:?}",
+                        space.matrix,
+                        space.full_range
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn trimmed_audio_accounts_for_timescale_delay_and_priming() {
+        // 16 frames @ 30 fps = 533.333... ms -> 25600 ticks @ 48 kHz = 25 AAC packets.
+        let aac_48k = vec![1024u32; 95];
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 0, 0, 16, 30), 25);
+
+        // 16 frames @ 30 fps @ 44.1 kHz = 23520 ticks -> 22 AAC packets (22528 <= 23520).
+        let aac_44k = vec![1024u32; 90];
+        assert_eq!(trimmed_audio_sample_count(&aac_44k, 44_100, 0, 0, 16, 30), 22);
+
+        // Priming samples (`media_start = 1024`) are preserved in addition to playable audio.
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 0, 1024, 16, 30), 26);
+
+        // A start delay reduces the playable window; a delay at or beyond video drops the track.
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 100, 0, 16, 30), 20);
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 534, 0, 16, 30), 0);
+
+        // Priming-only coverage with zero playable ticks produces zero samples.
+        assert_eq!(trimmed_audio_sample_count(&aac_48k, 48_000, 520, 1024, 16, 30), 0);
+    }
+
+    #[test]
+    fn preview_honours_overwrite_and_protects_existing_files() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("teleprompter-preview-overwrite");
+        let output = data.path.join("preview.png");
+        operation(&json!({
+            "action": "preview",
+            "output": output,
+            "text": "FIRST",
+            "width": 160,
+            "height": 90,
+            "font_size": 2,
+            "margin_left": 4,
+            "margin_right": 4,
+            "margin_top": 4,
+            "margin_bottom": 4,
+        }))
+        .unwrap();
+        let first = fs::read(&output).unwrap();
+        let refused = operation(&json!({
+            "action": "preview",
+            "output": output,
+            "text": "SECOND",
+            "width": 160,
+            "height": 90,
+            "font_size": 2,
+            "margin_left": 4,
+            "margin_right": 4,
+            "margin_top": 4,
+            "margin_bottom": 4,
+        }))
+        .unwrap_err();
+        assert!(refused.contains("already exists"), "{refused}");
+        assert_eq!(fs::read(&output).unwrap(), first);
+
+        operation(&json!({
+            "action": "preview",
+            "output": output,
+            "text": "SECOND",
+            "width": 160,
+            "height": 90,
+            "font_size": 2,
+            "margin_left": 4,
+            "margin_right": 4,
+            "margin_top": 4,
+            "margin_bottom": 4,
+            "overwrite": true,
+            "workers": 2,
+            "yolo": true,
+        }))
+        .unwrap();
+        let second = fs::read(&output).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(&second[..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]
@@ -2546,13 +2791,8 @@ mod tests {
 
     #[test]
     fn a_session_runs_pauses_and_resumes() {
-        let directory = std::env::temp_dir().join(format!(
-            "teleprompter-session-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
-        let previous = std::env::var_os("DISC_LIBRARY_DATA");
-        std::env::set_var("DISC_LIBRARY_DATA", &directory);
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("teleprompter-session");
         let response = operation(&json!({
             "action": "start",
             "session": "prompter",
@@ -2568,10 +2808,5 @@ mod tests {
         assert_eq!(resumed["session"]["state"], "running");
         let stopped = operation(&json!({"action": "stop", "session": "prompter"})).unwrap();
         assert_eq!(stopped["stopped"], true);
-        match previous {
-            Some(value) => std::env::set_var("DISC_LIBRARY_DATA", value),
-            None => std::env::remove_var("DISC_LIBRARY_DATA"),
-        }
-        let _ = std::fs::remove_dir_all(&directory);
     }
 }

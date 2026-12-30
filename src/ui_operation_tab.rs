@@ -12077,7 +12077,22 @@ impl OperationPanel {
         if self.kind == "teleprompter_overlay" {
             fields.retain(|field| match self.action {
                 "pause" | "resume" | "restart" | "status" | "stop" => *field == "session:text",
-                "preview" if matches!(field.split(':').next(), Some("codec" | "container")) => false,
+                "preview"
+                    if matches!(
+                        field.split(':').next(),
+                        Some(
+                            "codec"
+                                | "container"
+                                | "bitrate_kbps"
+                                | "quality"
+                                | "duration_ms"
+                                | "fps"
+                                | "fps_den"
+                        )
+                    ) =>
+                {
+                    false
+                }
                 "start" => !matches!(field.split(':').next(), Some("source" | "output" | "at_ms"
                     | "codec" | "container" | "bitrate_kbps" | "quality" | "duration_ms" | "workers" | "overwrite" | "yolo")),
                 _ => true,
@@ -18601,8 +18616,6 @@ impl App {
                 ("teleprompter_overlay", "preview") => "Preview",
                 ("teleprompter_overlay", "render") => "Render",
                 ("teleprompter_overlay", "start") => "Start",
-                ("teleprompter_overlay", "pause") => "Pause",
-                ("teleprompter_overlay", "resume") => "Resume",
                 ("teleprompter_overlay", "restart") => "Restart",
                 ("teleprompter_overlay", "stop") => "Stop",
                 ("clip_color_match", "analyze") => "Analyse",
