@@ -8269,6 +8269,15 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SettingsRegistry::new(),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("capture_container") {
+        let normalized = raw.trim().to_ascii_lowercase();
+        if let Some(container) = crate::container_recording::RecordingContainer::parse(&normalized) {
+            let _ = reg.set_session(
+                "output.container",
+                SettingValue::Text(container.key().to_owned()),
+            );
+        }
+    }
     if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
         reg.set_session("memory_budget.mode", SettingValue::Text(raw))
             .map_err(|e| e.to_string())?;
@@ -10253,6 +10262,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     && field != "voice_preset"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
+                    continue
+                }
+                None if name == "speech_boost"
+                    && field == "enabled"
+                    && origin == Origin::BuiltInDefault =>
+                {
+                    // Standalone `--speech-boost` targets multitrack audio/video
+                    // containers (MKA/MKV/MP4/MOV), so a recording-container
+                    // default such as FLV must not disable offline speech boost
+                    // unless the caller explicitly saved `speech_boost.enabled`.
                     continue
                 }
                 None if matches!(name, "premiere_ingest" | "png_sequence" | "motion_blur")
@@ -13989,6 +14008,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 }
                 "ui.window_backend" => {
                     crate::overrides::remove_cli_override("window_backend");
+                }
+                "output.container" => {
+                    crate::overrides::remove_cli_override("capture_container");
                 }
                 _ => {}
             }
