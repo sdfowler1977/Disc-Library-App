@@ -763,6 +763,58 @@ fn a_written_sequence_is_never_destroyed_without_the_overwrite() {
 }
 
 #[test]
+fn a_deeply_nested_unknown_key_does_not_make_the_operation_forget() {
+    let scratch = Scratch::new("deep-manifest");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = root.join("sequence");
+
+    export(
+        &data,
+        &source,
+        &output,
+        json!({ "pixel_format": "rgba32", "alpha": "keep" }),
+    );
+    assert!(output.join("frame0001.pcx").is_file());
+
+    // Something leaves a key nested far deeper than the old fixed cap beside
+    // the written pictures. The scanner skips it iteratively, so the manifest
+    // still names what the operation wrote and the overwrite policy holds.
+    let manifest = output.join(".pcx-sequence.json");
+    let mut recorded: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).expect("the manifest is there"))
+            .expect("the manifest is JSON");
+    let mut deep = json!([]);
+    for _ in 0..200 {
+        deep = json!([deep]);
+    }
+    recorded["deep"] = deep;
+    fs::write(&manifest, recorded.to_string()).expect("the manifest is rewritten");
+
+    let answer = export(
+        &data,
+        &source,
+        &output,
+        json!({ "pixel_format": "rgba32", "alpha": "keep", "overwrite": true }),
+    );
+    assert_eq!(answer["frames"], json!(FRAMES));
+
+    // The rewritten manifest names the written pictures again.
+    let rewritten: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest).expect("the manifest is there"))
+            .expect("the manifest is JSON");
+    assert!(
+        rewritten["files"]
+            .as_object()
+            .expect("the manifest names the written files")
+            .contains_key("frame0001.pcx"),
+        "the manifest names the written picture: {rewritten}"
+    );
+}
+
+#[test]
 fn a_saved_setting_names_the_choice() {
     let scratch = Scratch::new("settings");
     let root = scratch.path();

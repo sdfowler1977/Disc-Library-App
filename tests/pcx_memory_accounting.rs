@@ -145,7 +145,13 @@ fn a_replaced_picture_releases_its_reservation() {
     let base = shared_reserved_host_bytes();
     let mut decoded = pcx::decode(&bytes).expect("the picture reads back");
     assert_eq!(shared_reserved_host_bytes(), base + RETAINED);
-    decoded = pcx::decode(&bytes).expect("the picture reads back again");
+    // The replacement is built before the old picture is dropped, exactly as
+    // assigning over the binding does.
+    let previous = std::mem::replace(
+        &mut decoded,
+        pcx::decode(&bytes).expect("the picture reads back again"),
+    );
+    drop(previous);
     assert_eq!(
         shared_reserved_host_bytes(),
         base + RETAINED,

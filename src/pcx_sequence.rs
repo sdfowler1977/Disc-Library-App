@@ -434,9 +434,14 @@ struct ManifestWire<'a> {
     rate: Option<[u32; 2]>,
 }
 
-/// Maximum JSON nesting depth accepted by the manifest parser so malformed
-/// deeply nested sidecar files fail cleanly without stack overflow.
-const MAX_JSON_DEPTH: usize = 128;
+/// What [`JsonScanner::skip_value`] expects the cursor to carry next while it
+/// walks one JSON value: a value, an object key followed by its colon, or the
+/// separator that closes a whole value against an open container.
+enum SkipExpect {
+    Value,
+    Key,
+    After,
+}
 
 /// A validated JSON string slice within the raw manifest buffer.
 ///
@@ -646,9 +651,11 @@ fn decode_json_escaped_to_stack(raw_inner: &str, dst: &mut [u8]) -> usize {
 
 /// Zero-allocation RFC 8259 streaming JSON scanner for manifest documents.
 ///
-/// Every heap allocation happens inside `Manifest::record_json_entry`, strictly
+/// Heap allocation happens only inside `Manifest::record_json_entry`, strictly
 /// after reserving the exact decoded byte count and `BTreeMap` node overhead
-/// against the active R16 host-memory ledger.
+/// against the active R16 host-memory ledger, and inside the explicit
+/// container stack that `skip_value` carries, so a manifest nested arbitrarily
+/// deep costs heap, never call-stack frames.
 struct JsonScanner<'a> {
     src: &'a str,
     bytes: &'a [u8],
@@ -833,71 +840,102 @@ impl<'a> JsonScanner<'a> {
         Ok(&self.src[start..self.pos])
     }
 
-    /// Validate and skip any JSON value with zero heap allocation.
-    fn skip_value(&mut self, depth: usize) -> Result<(), String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON nesting depth exceeded".to_owned());
-        }
-        self.skip_ws();
-        match self.peek() {
-            Some(b'"') => {
-                let _ = self.scan_string()?;
-                Ok(())
-            }
-            Some(b't') => self.expect_literal(b"true"),
-            Some(b'f') => self.expect_literal(b"false"),
-            Some(b'n') => self.expect_literal(b"null"),
-            Some(b'-' | b'0'..=b'9') => {
-                let _ = self.scan_number()?;
-                Ok(())
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b']') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b']') => {
-                            self.pos += 1;
-                            return Ok(());
-                        }
-                        _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+    /// Validate and skip any JSON value.
+    ///
+    /// Open containers ride an explicit heap stack instead of the call stack,
+    /// so a manifest nested arbitrarily deep costs heap, never frames; the
+    /// recursive scanner this replaces refused nesting past a fixed cap and
+    /// would still have overflowed the call stack below it.
+    fn skip_value(&mut self) -> Result<(), String> {
+        // One flag per open container: `true` is an object, `false` an array.
+        let mut stack: Vec<bool> = Vec::new();
+        let mut expect = SkipExpect::Value;
+        loop {
+            self.skip_ws();
+            match expect {
+                SkipExpect::Value => match self.peek() {
+                    Some(b'"') => {
+                        let _ = self.scan_string()?;
+                        expect = SkipExpect::After;
                     }
-                }
-            }
-            Some(b'{') => {
-                self.pos += 1;
-                self.skip_ws();
-                if self.peek() == Some(b'}') {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                loop {
+                    Some(b't') => {
+                        self.expect_literal(b"true")?;
+                        expect = SkipExpect::After;
+                    }
+                    Some(b'f') => {
+                        self.expect_literal(b"false")?;
+                        expect = SkipExpect::After;
+                    }
+                    Some(b'n') => {
+                        self.expect_literal(b"null")?;
+                        expect = SkipExpect::After;
+                    }
+                    Some(b'-' | b'0'..=b'9') => {
+                        let _ = self.scan_number()?;
+                        expect = SkipExpect::After;
+                    }
+                    Some(b'[') => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.peek() == Some(b']') {
+                            self.pos += 1;
+                            expect = SkipExpect::After;
+                        } else {
+                            stack.push(false);
+                        }
+                    }
+                    Some(b'{') => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.peek() == Some(b'}') {
+                            self.pos += 1;
+                            expect = SkipExpect::After;
+                        } else {
+                            stack.push(true);
+                            expect = SkipExpect::Key;
+                        }
+                    }
+                    _ => return Err(format!("unexpected JSON token at byte {}", self.pos)),
+                },
+                SkipExpect::Key => {
                     let _ = self.scan_string()?;
                     self.expect_byte(b':')?;
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws();
-                    match self.peek() {
-                        Some(b',') => self.pos += 1,
-                        Some(b'}') => {
+                    expect = SkipExpect::Value;
+                }
+                SkipExpect::After => {
+                    // The innermost open container still owes a separator; it
+                    // leaves the stack only when its own closer is consumed,
+                    // so later elements of the same container keep their
+                    // container to answer against.
+                    let Some(&object) = stack.last() else {
+                        return Ok(());
+                    };
+                    match (object, self.peek()) {
+                        (false, Some(b',')) => {
                             self.pos += 1;
-                            return Ok(());
+                            expect = SkipExpect::Value;
                         }
-                        _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+                        (true, Some(b',')) => {
+                            self.pos += 1;
+                            expect = SkipExpect::Key;
+                        }
+                        (false, Some(b']')) | (true, Some(b'}')) => {
+                            self.pos += 1;
+                            stack.pop();
+                        }
+                        (false, _) => {
+                            return Err(format!("expected ',' or ']' at byte {}", self.pos));
+                        }
+                        (true, _) => {
+                            return Err(format!("expected ',' or '}}' at byte {}", self.pos));
+                        }
                     }
                 }
             }
-            _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
         }
     }
 
-    fn parse_optional_u64(&mut self, depth: usize) -> Result<Option<u64>, String> {
+    fn parse_optional_u64(&mut self) -> Result<Option<u64>, String> {
         self.skip_ws();
         if matches!(self.peek(), Some(b'-' | b'0'..=b'9')) {
             let text = self.scan_number()?;
@@ -906,17 +944,14 @@ impl<'a> JsonScanner<'a> {
             }
             return Ok(None);
         }
-        self.skip_value(depth)?;
+        self.skip_value()?;
         Ok(None)
     }
 
-    fn parse_optional_rate(&mut self, depth: usize) -> Result<Option<(u32, u32)>, String> {
-        if depth > MAX_JSON_DEPTH {
-            return Err("JSON nesting depth exceeded".to_owned());
-        }
+    fn parse_optional_rate(&mut self) -> Result<Option<(u32, u32)>, String> {
         self.skip_ws();
         if self.peek() != Some(b'[') {
-            self.skip_value(depth)?;
+            self.skip_value()?;
             return Ok(None);
         }
         self.pos += 1;
@@ -925,7 +960,7 @@ impl<'a> JsonScanner<'a> {
             self.pos += 1;
             return Ok(None);
         }
-        let first = self.parse_optional_u64(depth + 1)?;
+        let first = self.parse_optional_u64()?;
         self.skip_ws();
         match self.peek() {
             Some(b']') => {
@@ -935,13 +970,13 @@ impl<'a> JsonScanner<'a> {
             Some(b',') => self.pos += 1,
             _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
         }
-        let second = self.parse_optional_u64(depth + 1)?;
+        let second = self.parse_optional_u64()?;
         self.skip_ws();
         let mut extra = false;
         while self.peek() == Some(b',') {
             extra = true;
             self.pos += 1;
-            self.skip_value(depth + 1)?;
+            self.skip_value()?;
             self.skip_ws();
         }
         if self.peek() != Some(b']') {
@@ -970,21 +1005,11 @@ impl<'a> JsonScanner<'a> {
         ))
     }
 
-    fn parse_files_object(
-        &mut self,
-        manifest: &mut Manifest,
-        depth: usize,
-    ) -> Result<(), ManifestLoadError> {
-        if depth > MAX_JSON_DEPTH {
-            return Err(Self::parse_err(
-                &manifest.path,
-                "JSON nesting depth exceeded".to_owned(),
-            ));
-        }
+    fn parse_files_object(&mut self, manifest: &mut Manifest) -> Result<(), ManifestLoadError> {
         self.skip_ws();
         if self.peek() != Some(b'{') {
             return self
-                .skip_value(depth)
+                .skip_value()
                 .map_err(|msg| Self::parse_err(&manifest.path, msg));
         }
         self.pos += 1;
@@ -1006,7 +1031,7 @@ impl<'a> JsonScanner<'a> {
                     .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
                 manifest.record_json_entry(name, digest)?;
             } else {
-                self.skip_value(depth + 1)
+                self.skip_value()
                     .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
             }
             self.skip_ws();
@@ -1041,16 +1066,16 @@ impl<'a> JsonScanner<'a> {
                     self.expect_byte(b':')
                         .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
                     if key.eq_ascii("files") {
-                        self.parse_files_object(manifest, 1)?;
+                        self.parse_files_object(manifest)?;
                     } else if key.eq_ascii("rate") {
                         if let Some(rate) = self
-                            .parse_optional_rate(1)
+                            .parse_optional_rate()
                             .map_err(|msg| Self::parse_err(&manifest.path, msg))?
                         {
                             manifest.rate = Some(rate);
                         }
                     } else {
-                        self.skip_value(1)
+                        self.skip_value()
                             .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
                     }
                     self.skip_ws();
@@ -1070,7 +1095,7 @@ impl<'a> JsonScanner<'a> {
                 }
             }
         } else {
-            self.skip_value(0)
+            self.skip_value()
                 .map_err(|msg| Self::parse_err(&manifest.path, msg))?;
         }
         self.skip_ws();
@@ -3533,5 +3558,170 @@ mod tests {
 
         drop(manifest);
         assert_eq!(shared_reserved_host_bytes(), base);
+    }
+
+    /// Write a sidecar manifest verbatim into `dir` and load it strictly, so a
+    /// test sees exactly what the scanner accepts or refuses.
+    fn load_manifest_text(dir: &Path, text: &str) -> Result<Manifest, String> {
+        fs::write(dir.join(MANIFEST_NAME), text).expect("the sidecar is written");
+        Manifest::load(Manifest::folder(dir)).map_err(|error| error.into_message())
+    }
+
+    /// The scratch folder and budget a scanner test runs under: a roomy
+    /// Standard ceiling held until the scratch drops.
+    struct ScannerScratch {
+        dir: PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+        _restore: RestoreBudget,
+    }
+
+    impl ScannerScratch {
+        fn new(label: &str) -> Self {
+            use crate::memory_budget::{
+                apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+            };
+            use std::sync::{Mutex, OnceLock};
+
+            static SCANNER_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            let guard = SCANNER_LOCK
+                .get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let restore = RestoreBudget(shared_config());
+
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("bloat")
+                .join("tmp")
+                .join(format!("pcx-scanner-unit-{label}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("scratch dir created");
+            apply_shared_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(64 * 1024 * 1024),
+                reserve: None,
+            });
+            ScannerScratch {
+                dir,
+                _guard: guard,
+                _restore: restore,
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.dir
+        }
+    }
+
+    impl Drop for ScannerScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Restores the budget configuration the scanner scratch replaced.
+    struct RestoreBudget(crate::memory_budget::BudgetConfig);
+
+    impl Drop for RestoreBudget {
+        fn drop(&mut self) {
+            let _ = crate::memory_budget::apply_shared_config(self.0);
+        }
+    }
+
+    #[test]
+    fn a_manifest_nested_far_deeper_than_the_call_stack_loads() {
+        let scratch = ScannerScratch::new("deep-nesting");
+
+        // 250 000 nested arrays under an unknown key: far past the old fixed
+        // cap, and far past any call stack a recursive scanner could walk.
+        const DEPTH: usize = 250_000;
+        let mut text = String::with_capacity(2 * DEPTH + 256);
+        text.push_str("{\"version\":1,\"files\":{\"frame000000.pcx\":\"");
+        text.push_str(&"a".repeat(64));
+        text.push_str("\"},\"rate\":[24,1],\"deep\":");
+        for _ in 0..DEPTH {
+            text.push('[');
+        }
+        for _ in 0..DEPTH {
+            text.push(']');
+        }
+        text.push('}');
+
+        let loaded = load_manifest_text(scratch.path(), &text)
+            .expect("a 250 000-deep manifest loads without overflowing the stack");
+        assert_eq!(
+            loaded.files.len(),
+            1,
+            "the deep key hides nothing from the files it sits beside"
+        );
+        assert_eq!(
+            loaded.rate,
+            Some((24, 1)),
+            "the rate parses beside the deep key"
+        );
+        drop(loaded);
+    }
+
+    #[test]
+    fn a_deeply_nested_malformed_manifest_fails_cleanly() {
+        let scratch = ScannerScratch::new("deep-malformed");
+
+        // A malformed token 100 000 arrays deep must be refused with the same
+        // message the scanner reports at any other depth, not by crashing.
+        const DEPTH: usize = 100_000;
+        let mut text = String::with_capacity(2 * DEPTH + 64);
+        text.push_str("{\"deep\":");
+        for _ in 0..DEPTH {
+            text.push('[');
+        }
+        text.push('x');
+        for _ in 0..DEPTH {
+            text.push(']');
+        }
+        text.push('}');
+
+        let error = match load_manifest_text(scratch.path(), &text) {
+            Ok(_) => panic!("the malformed token deep inside is refused, but it loaded"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("unexpected JSON token"),
+            "the deep refusal names the unexpected token: {error}"
+        );
+    }
+
+    #[test]
+    fn empty_containers_and_separator_errors_keep_their_original_shape() {
+        let scratch = ScannerScratch::new("container-shape");
+
+        // Empty containers at every nesting level load, and an empty rate
+        // array carries no rate.
+        let loaded = load_manifest_text(
+            scratch.path(),
+            "{\"files\":{},\"rate\":[],\"deep\":[[],{},[[[]]],{\"a\":[]}]}",
+        )
+        .expect("empty containers and an empty rate load");
+        assert!(loaded.files.is_empty());
+        assert_eq!(loaded.rate, None);
+        drop(loaded);
+
+        // The separator refusals keep the byte positions and wording the
+        // recursive scanner reported, including the missing trailing commas.
+        let refusals = [
+            ("{\"deep\":[1 x]}", "expected ',' or ']'"),
+            ("{\"deep\":{\"a\":1 2}}", "expected ',' or '}'"),
+            ("{\"deep\":[1,]}", "unexpected JSON token"),
+            ("{\"deep\":{\"a\":1,}}", "expected '\"'"),
+            ("{\"deep\":[}", "unexpected JSON token"),
+        ];
+        for (text, reason) in refusals {
+            let error = match load_manifest_text(scratch.path(), text) {
+                Ok(_) => panic!("{text} is refused, but it loaded"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains(reason),
+                "the refusal of {text} names {reason:?}: {error}"
+            );
+        }
     }
 }
