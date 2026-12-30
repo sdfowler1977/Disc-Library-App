@@ -3543,7 +3543,7 @@ pub struct Mp4Metadata {
     pub tags: Vec<(String, String)>,
 }
 
-const ID3V1_GENRES: &[&str] = &[
+pub const ID3V1_GENRES: &[&str] = &[
     "Blues", "Classic Rock", "Country", "Dance", "Disco", "Funk", "Grunge", "Hip-Hop", "Jazz",
     "Metal", "New Age", "Oldies", "Other", "Pop", "R&B", "Rap", "Reggae", "Rock", "Techno",
     "Industrial", "Alternative", "Ska", "Death Metal", "Pranks", "Soundtrack", "Euro-Techno",
