@@ -55,6 +55,7 @@ fn properties_watch_state(_name: &str, props: &mut Value) {
 #[inline(never)]
 fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
 
+
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
                 ("min_qp", 0, 51), ("max_qp", 0, 51), ("qp_step", 1, 51),
@@ -67,6 +68,17 @@ fn properties_target_quality_encoding(_name: &str, props: &mut Value) {
             props["block_size"]["minimum"] = json!(2);
             props["adaptive_window"]["minimum"] = json!(4);
         
+}
+
+#[inline(never)]
+fn properties_generation_loss_detection(_name: &str, props: &mut Value) {
+            for key in ["sensitivity", "cut_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":100});
+            }
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+            props["output"]["description"] = json!("Optional JSON report path");
+            props["min_repetitions"]["minimum"] = json!(3);
 }
 
 #[inline(never)]
@@ -808,6 +820,7 @@ static OPERATION_PROPERTY_PATCHERS: &[(&str, fn(&str, &mut Value))] = &[
     ("teletext_subtitles", properties_teletext_subtitles),
     ("library_playlists", properties_library_playlists),
     ("silence_splitting", properties_silence_splitting),
+    ("generation_loss_detection", properties_generation_loss_detection),
     ("combing_detection", properties_combing_detection),
     ("watch_state", properties_watch_state),
     ("target_quality_encoding", properties_target_quality_encoding),
@@ -887,7 +900,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     if matches!(name, "target_quality_encoding" | "bloom_effect") {
         schema["required"] = json!(["source", "output"]);
     }
-    if name == "combing_detection" {
+    if matches!(name, "generation_loss_detection" | "combing_detection") {
         schema["required"] = json!(["source"]);
         schema["additionalProperties"] = json!(false);
     }
