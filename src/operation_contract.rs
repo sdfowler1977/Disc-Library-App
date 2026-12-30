@@ -16,6 +16,21 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "video_outpainting" => {
+            for key in ["source", "output", "aspect_ratio"] {
+                props[key]["minLength"] = json!(1);
+            }
+            for key in ["blend", "temporal_strength", "scene_cut_threshold"] {
+                props[key] = json!({"type":"number","minimum":0,"maximum":1});
+            }
+            for key in ["width", "height", "patch_size", "candidates"] {
+                props[key]["minimum"] = json!(1);
+            }
+            props["aspect_ratio"]["description"] = json!("Smallest exact W:H canvas containing the source. Omit when specifying dimensions.");
+            props["protect_source"]["description"] = json!("Keep every original sample. Off lets the feather cross the seam.");
+            props["temporal_radius"]["description"] = json!("Frames before and after each picture. Zero uses spatial synthesis only.");
+            props["workers"]["description"] = json!("Zero uses all available CPU cores.");
+        }
         "watch_state" => {
             props["threshold_percent"] = json!({"type":"number","minimum":0,"maximum":100});
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
@@ -492,8 +507,11 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = crate::bridge::operation_tool(name, description, defaults);
     crate::net::enrich_tool(&mut entry);
     let schema = &mut entry["inputSchema"];
-    if name == "target_quality_encoding" {
+    if matches!(name, "target_quality_encoding" | "video_outpainting") {
         schema["required"] = json!(["source", "output"]);
+    }
+    if name == "video_outpainting" {
+        schema["additionalProperties"] = json!(false);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");

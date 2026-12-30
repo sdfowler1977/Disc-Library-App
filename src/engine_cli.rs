@@ -20,6 +20,9 @@ use std::time::{Duration, Instant};
 use crate::disc::R;
 use crate::drive_health::{condition_name, BinSeverity, CareArea, GapSeverity};
 
+#[path = "video_outpainting_media.rs"]
+pub(crate) mod video_outpainting;
+
 /// Inspect current compute selection with actual device discovery.
 pub fn accelerator_probe(args: &[String]) -> R<String> {
     sync_memory_budget_settings()?;
@@ -7308,6 +7311,8 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --auto-reframe '{"source":"movie.mp4","output":"vertical.mp4","aspect":"9:16"}'
 --auto-reframe '{"source":"movie.mp4","output":"square.mkv","aspect":"1:1"}'
 --auto-reframe '{"source":"movie.mp4","output":"filled.mp4","aspect":"4:5","fill":"blur"}'
+--video-outpainting '{"source":"movie.mp4","output":"wide.mp4","aspect_ratio":"16:9","horizontal":"both","protect_source":true}'
+--video-outpainting '{"source":"picture.png","output":"canvas.png","width":2400,"height":1600,"vertical":"top","feather":12,"blend":0.8,"workers":4}'
 --dvd-remote inspect    '{"source":"disc"}'
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
@@ -8191,6 +8196,14 @@ fn operation_defaults_inner(
     if name == "rolling_shutter" {
         crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "video_outpainting" {
+        if values.contains_key("overwrite") {
+            return Err("Choose overwrite for each export".into());
+        }
+        let defaults = Value::Object(values.clone());
+        crate::operation_contract::check(name, &defaults, true)?;
+        video_outpainting::settings(&defaults)?;
+    }
     if name == "caption_burn_in" {
         crate::caption_burn_in::validate_saved_defaults(&values)?;
     }
@@ -8501,6 +8514,11 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "video_outpainting" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            video_outpainting::operation(&x, Some(cancel), None)
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8678,16 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn outpainting_defaults() -> R<Value> {
+    merged_operation_fields("video_outpainting", &json!({}), true, true)
+}
+
+pub(crate) fn gui_outpainting(input: &str, progress: &video_outpainting::Progress) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let fields = operation_input("video_outpainting", input, true)?;
+    video_outpainting::operation(&fields, Some(&progress.cancel), Some(progress))
 }
 
 pub(crate) fn gui_target_quality(
@@ -9068,6 +9096,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_remote"
                 | "color_scopes"
                 | "rolling_shutter"
+                | "video_outpainting"
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
@@ -9838,6 +9867,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             fields.remove("spill");
         }
     }
+    // A per-job target replaces the saved geometry as a unit. A saved
+    // aspect ratio must never turn a width-only edit into a conflicting job.
+    if name == "video_outpainting" && ["aspect_ratio", "width", "height"].iter().any(|k| explicit.contains_key(*k)) {
+        for key in ["aspect_ratio", "width", "height"] {
+            fields.remove(key);
+        }
+    }
     if name == "capture_studio_widgets" {
         merge_widget_state_layer(&mut fields, explicit);
     } else {
@@ -10540,6 +10576,10 @@ fn run_operation_inner(
         "rolling_shutter" => {
             sync_memory_budget_settings()?;
             crate::rolling_shutter::operation(&x)
+        }
+        "video_outpainting" => {
+            sync_memory_budget_settings()?;
+            video_outpainting::operation(&x, None, None)
         }
         "motion_tracking_masks" => {
             sync_memory_budget_settings()?;

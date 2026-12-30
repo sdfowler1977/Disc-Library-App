@@ -6572,6 +6572,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "video_outpainting",
+        "Video and image outpainting. Choose aspect_ratio (W:H) or canvas width and height. Controls include horizontal and vertical extension, blend, feather, protect_source, patch_size, candidates, temporal_radius, temporal_strength, search_radius, scene_cut_threshold, workers and per-export overwrite. PNG or PPM for pictures, MP4 or MOV for video.",
+        r#"{"horizontal":"both","vertical":"both","protect_source":true,"blend":0.8,"feather":8,"patch_size":16,"candidates":48,"temporal_radius":2,"temporal_strength":1.0,"search_radius":24,"scene_cut_threshold":0.16,"workers":0}"#,
+    ),
+    (
         "watercolor_effect",
         "Watercolour painting (source, output, wash_strength, edge_intensity, palette_detail, paper_texture, blend, paper_color, temporal_smooth, workers, bitrate_kbps)",
         "{}",

@@ -10941,6 +10941,22 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "video_outpainting" {
+            let mut lines = vec![
+                format!("{} × {}  →  {} × {}   ·   {} frames   ·   {} workers",
+                    resp["source_width"], resp["source_height"], resp["width"], resp["height"],
+                    resp["frames"], resp["workers"]),
+                format!("Left {}   Right {}   Top {}   Bottom {} px   ·   {}",
+                    resp["left"], resp["right"], resp["top"], resp["bottom"],
+                    if resp["protect_source"] == true { "Source protected" } else { "Blended edge" }),
+            ];
+            if let Some(audio) = resp["audio_tracks"].as_u64() {
+                lines.push(format!("{} pixels from neighbours   ·   {} propagated   ·   {audio} audio tracks",
+                    resp["revealed_pixels"], resp["propagated_pixels"]));
+            }
+            push_wrapped(&mut lines, format!("Saved {}", resp["output"].as_str()?));
+            return Some((lines, "Canvas"));
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -11205,6 +11221,7 @@ fn operation_result_lines(
                 | "caption_burn_in"
                 | "clip_color_match"
                 | "video_stabilizer"
+                | "video_outpainting"
                 | "library_export"
                 | "timecode_slate"
                 | "video_capture_device"
@@ -11799,12 +11816,16 @@ struct OperationPanel {
     archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    outpainting: Option<std::sync::Arc<crate::engine_cli::video_outpainting::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(progress) = &self.outpainting {
+            progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11903,6 +11924,7 @@ impl Default for OperationPanel {
             archive_progress_rx: None,
             archive_progress: None,
             movie: None,
+            outpainting: None,
             quality: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
@@ -13120,7 +13142,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "video_outpainting") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14650,6 +14672,9 @@ impl App {
             return Ok(());
         }
         if key == "op:cancel-movie" {
+            if let Some(progress) = &self.operation.outpainting {
+                progress.cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
             if let Some(movie) = &self.operation.movie { movie.cancel(); }
             return Ok(());
         }
@@ -15166,6 +15191,14 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "video_outpainting" {
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.height.clear();
+                let defaults = crate::engine_cli::outpainting_defaults()?;
+                self.operation.bool_defaults.insert("protect_source".into(), defaults["protect_source"] == true);
+                self.operation.remap_defaults = defaults;
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16631,7 +16664,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "video_outpainting") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -16641,7 +16674,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if movie && self.operation.kind == "video_outpainting" {
+                "Choose the output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16684,17 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if self.operation.kind == "video_outpainting" && movie {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Picture");
+                    let ext = match source.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+                        "ppm" | "png" | "jpg" | "jpeg" | "bmp" => "png",
+                        "mov" => "mov",
+                        _ => "mp4",
+                    };
+                    path.push(format!("{stem}-canvas.{ext}"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16728,7 +16773,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "video_outpainting") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16782,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "video_outpainting" {
+                let progress = std::sync::Arc::new(crate::engine_cli::video_outpainting::Progress::default());
+                self.operation.outpainting = Some(progress.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_outpainting(&payload, &progress));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17036,17 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "video_outpainting" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Image or movie".into(),
+                "output" => "PNG, PPM, MP4 or MOV".into(),
+                "workers" if default == 0 => "All cores (0)".into(),
+                "aspect_ratio" => default.as_str().unwrap_or("e.g. 16:9").into(),
+                "width" | "height" if default.is_null() => "Source size".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17144,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "video_outpainting")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17405,6 +17466,9 @@ impl App {
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
+        if let Some(progress) = &self.operation.outpainting {
+            self.operation.result = progress.status();
+        }
         if self.operation.kind == "ab_compare" && self.operation.ab_open {
             self.draw_ab_preview(c, w, h);
             return;
@@ -17439,6 +17503,7 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.outpainting = None;
                 self.operation.quality = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
@@ -18555,6 +18620,14 @@ impl App {
             274
         };
         let col = (width - 64) / 3;
+        if self.operation.kind == "video_outpainting" {
+            let hint = if self.operation.field_page == 0 {
+                "Enter a ratio or canvas dimensions. Choose which edges to extend."
+            } else {
+                "Set the feather in pixels. A temporal radius of zero uses only the current frame."
+            };
+            c.txt(x + 24, 237, width - 232, hint, 14, false, SOFT);
+        }
         if self.operation.kind == "photo_slideshow" {
             let hint = match (self.operation.field("controls"), self.operation.field_page) {
                 ("auto", _) => "Choose where to save your movie. Short soundtracks repeat to the end.",
@@ -18668,7 +18741,10 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "video_outpainting" {
+                    let name = if key == "protect_source" { "Protect source" } else { "Overwrite output" };
+                    format!("{name}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18836,6 +18912,8 @@ impl App {
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
                         ("video_stabilizer", "border") => "Border".into(),
+                        ("video_outpainting", "horizontal") => "Horizontal extension".into(),
+                        ("video_outpainting", "vertical") => "Vertical extension".into(),
                         ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
                     }
@@ -18962,6 +19040,11 @@ impl App {
                             "smooth" => "Smooth", "bezier" => "Bezier", "hold" => "Hold", "linear" => "Linear",
                             other => other,
                         }
+                    } else if self.operation.kind == "video_outpainting" {
+                        match *choice {
+                            "both" => "Both", "left" => "Left", "right" => "Right",
+                            "top" => "Top", "bottom" => "Bottom", other => other,
+                        }
                     } else if self.operation.kind == "video_stabilizer" {
                         match *choice {
                             "crop" => "Crop",
@@ -19080,7 +19163,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "video_outpainting")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19174,17 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "video_outpainting" {
+                    match key {
+                        "source" => "Source", "output" => "Output", "aspect_ratio" => "Aspect ratio",
+                        "width" => "Canvas width (px)", "height" => "Canvas height (px)",
+                        "blend" => "Seam blend (0–1)", "feather" => "Feather (px)", "workers" => "Workers",
+                        "patch_size" => "Patch size (px)", "candidates" => "Patches to compare",
+                        "search_radius" => "Motion search radius (px)", "temporal_radius" => "Frames on each side",
+                        "temporal_strength" => "Temporal blend (0–1)", "scene_cut_threshold" => "Scene cut threshold (0–1)",
+                        other => other,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19447,6 +19540,8 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "video_outpainting" {
+                "Extend canvas"
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19466,7 +19561,7 @@ impl App {
         );
         if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
-        } else if self.operation.movie.is_some() {
+        } else if self.operation.movie.is_some() || self.operation.outpainting.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
         } else if self.operation.watch_folder_stop.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
@@ -24378,6 +24473,102 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    #[test]
+    fn video_outpainting_panel_edits_both_pages_cancels_and_recovers() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("outpainting-panel");
+        let source = data.path.join("source.mp4");
+        let output = data.path.join("canvas.mp4");
+        let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
+        for shift in [0, 2, 4, 6] {
+            let mut bytes = Vec::new();
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = ((x + shift) * 17 + y * 13) as u8;
+                    bytes.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            movie.push_bgra(&bytes).unwrap();
+        }
+        movie.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_OUTPAINTING_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(), name);
+            }
+        };
+        app.action(r#"cfg:set:video_outpainting:{"aspect_ratio":"2:1","workers":1,"vertical":"bottom"}"#).unwrap();
+        for invalid in [r#"{"overwrite":true}"#, r#"{"source":"elsewhere"}"#, r#"{"blend":2}"#,
+            r#"{"aspect_ratio":"0:9"}"#, r#"{"horizontal":"west"}"#, r#"{"patch_size":0}"#] {
+            assert!(app.action(&format!("cfg:set:video_outpainting:{invalid}")).is_err(), "{invalid}");
+        }
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "video_outpainting").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:video_outpainting"));
+        app.action("op:kind:video_outpainting").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["vertical"], "bottom");
+        assert!(app.operation.effective_bool("protect_source"));
+        for action in ["field:source", "field:output", "pick:source", "pick:output", "field:aspect_ratio",
+                       "field:width", "field:height", "choice:horizontal:left", "choice:vertical:top",
+                       "toggle:protect_source", "toggle:overwrite", "fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:{action}")), "{action}");
+        }
+        for (key, text) in [("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
+                             ("width", "88"), ("height", "56")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(text);
+        }
+        app.action("op:choice:horizontal:left").unwrap();
+        app.action("op:choice:vertical:top").unwrap();
+        app.action("op:toggle:protect_source").unwrap();
+        assert!(!app.operation.effective_bool("protect_source"));
+        app.action("op:toggle:protect_source").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "canvas");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for (key, value) in [("blend", "0.6"), ("feather", "3"), ("workers", "2"),
+                             ("patch_size", "8"), ("candidates", "12"), ("search_radius", "5"),
+                             ("temporal_radius", "1"), ("temporal_strength", "0.9"), ("scene_cut_threshold", "0.2")] {
+            let action = format!("op:field:{key}");
+            assert!(app.hits.iter().any(|h| h.action == action), "{action}");
+            app.action(&action).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "synthesis");
+        fs::write(&output, b"previous export").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-movie").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), b"previous export");
+        assert!(!app.operation.effective_bool("overwrite"));
+        let good = std::mem::replace(&mut app.operation.source, data.path.join("missing.mp4").to_string_lossy().into_owned());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("source"), "{}", app.operation.result);
+        assert_eq!(fs::read(&output).unwrap(), b"previous export");
+        app.operation.source = good;
+        app.action("op:toggle:overwrite").unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["left"], 24);
+        assert_eq!(result["top"], 8);
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["protect_source"], true);
+        assert_eq!(result["temporal_radius"], 1);
+        let clip = crate::footage::read(&output).unwrap();
+        assert_eq!((clip.width, clip.height, clip.frames.len()), (88, 56, 4));
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "result");
     }
 
     #[test]

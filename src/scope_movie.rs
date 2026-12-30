@@ -218,17 +218,25 @@ fn png_size(p: &[u8]) -> R<(u32, u32, u16)> {
     }
     Ok((w, h, depth * channels))
 }
+/// One independent picture per presentation interval. The codec configuration
+/// belongs to the new samples, while timing and track edits belong to the source.
+pub(crate) struct VisualEntry {
+    pub dimensions: (u32, u32, u16),
+    pub codec: [u8; 4],
+    pub config: Option<([u8; 4], Vec<u8>)>,
+}
+
 fn video_stbl(
     old: &[u8],
     sizes: &[u32],
     durations: &[u32],
     first_pts: i32,
     offset: u64,
-    dimensions: (u32, u32, u16),
+    visual: &VisualEntry,
 ) -> R<Vec<u8>> {
-    let (w, h, depth) = dimensions;
+    let (w, h, depth) = visual.dimensions;
     if w > 65535 || h > 65535 {
-        return Err("PNG dimensions exceed MOV sample entry".into());
+        return Err("Picture dimensions exceed movie sample entry".into());
     }
     let mut entry = vec![0u8; 78];
     entry[6..8].copy_from_slice(&1u16.to_be_bytes());
@@ -239,7 +247,30 @@ fn video_stbl(
     entry[40..42].copy_from_slice(&1u16.to_be_bytes());
     entry[74..76].copy_from_slice(&depth.to_be_bytes());
     entry[76..78].copy_from_slice(&0xffffu16.to_be_bytes());
-    let sample = atom(b"png ", &entry)?;
+    if let Some((kind, data)) = &visual.config {
+        entry.extend(atom(kind, data)?);
+    }
+    if visual.codec != *b"png " {
+        let entries = find(old, b"stsd")?
+            .get(8..)
+            .ok_or("Truncated sample description")?;
+        let (_, start, end) = children(entries)?
+            .into_iter()
+            .next()
+            .ok_or("Missing visual sample")?;
+        let extras = entries
+            .get(start + 78..end)
+            .ok_or("Truncated visual sample")?;
+        for (tag, s, e) in children(extras)? {
+            if matches!(
+                &tag,
+                b"colr" | b"mdcv" | b"clli" | b"pasp" | b"fiel" | b"gama"
+            ) {
+                entry.extend(atom(&tag, &extras[s..e])?);
+            }
+        }
+    }
+    let sample = atom(&visual.codec, &entry)?;
     let mut sd = vec![0; 8];
     sd[4..8].copy_from_slice(&1u32.to_be_bytes());
     sd.extend(sample);
@@ -404,19 +435,32 @@ fn transform_trak(
     first_pts: i32,
     video_offset: u64,
     mapping: &HashMap<u64, u64>,
-    dim: (u32, u32, u16),
+    visual: &VisualEntry,
 ) -> R<Vec<u8>> {
-    replace(trak, b"mdia", &mut |mdia| {
+    let mut track = replace(trak, b"mdia", &mut |mdia| {
         replace(mdia, b"minf", &mut |minf| {
             replace(minf, b"stbl", &mut |stbl| {
                 if video {
-                    video_stbl(stbl, sizes, durations, first_pts, video_offset, dim)
+                    video_stbl(stbl, sizes, durations, first_pts, video_offset, visual)
                 } else {
                     audio_stbl(stbl, mapping)
                 }
             })
         })
-    })
+    })?;
+    if video && visual.codec != *b"png " {
+        let (w, h, _) = visual.dimensions;
+        for (tag, s, e) in children(&track)? {
+            if &tag == b"tkhd" {
+                if e - s < 84 {
+                    return Err("Truncated video track header".into());
+                }
+                track[e - 8..e - 4].copy_from_slice(&(w << 16).to_be_bytes());
+                track[e - 4..e].copy_from_slice(&(h << 16).to_be_bytes());
+            }
+        }
+    }
+    Ok(track)
 }
 /// Inspect atom boundaries without reading compressed payloads.
 fn top_level(input: &mut File, mut visit: impl FnMut(&[u8], u64, u64) -> R<()>) -> R<()> {
@@ -473,6 +517,39 @@ pub(super) fn render(
     if !matches!(format, "mp4" | "mov") {
         return render_timeline(source, output, out, format, cancelled, grade);
     }
+    rewrite_iso(source, out, true, cancelled, |input, out, count| {
+        let mut sizes = Vec::with_capacity(count);
+        let mut dimensions = None;
+        visit_iso(source, input, preserve, count, cancelled, &mut |picture| {
+            let p = grade(picture)?;
+            let dim = png_size(&p)?;
+            if dimensions.is_some_and(|old| old != dim) {
+                return Err("Movie frame dimensions changed".into());
+            }
+            dimensions = Some(dim);
+            sizes.push(u32::try_from(p.len()).map_err(|_| "PNG sample exceeds 4 GiB")?);
+            out.write_all(&p).map_err(|e| e.to_string())
+        })?;
+        Ok((
+            sizes,
+            VisualEntry {
+                dimensions: dimensions.ok_or("Movie has no display pictures")?,
+                codec: *b"png ",
+                config: None,
+            },
+        ))
+    })
+}
+
+/// Rebuild a movie around newly encoded pictures while copying the original
+/// audio packets, sample tables, presentation clock, chapters and edit lists.
+pub(crate) fn rewrite_iso(
+    source: &Path,
+    out: &mut File,
+    quicktime: bool,
+    cancelled: &dyn Fn() -> bool,
+    encode: impl FnOnce(&mut File, &mut File, usize) -> R<(Vec<u32>, VisualEntry)>,
+) -> R<usize> {
     let mut input = File::open(source).map_err(|e| e.to_string())?;
     let len = input.metadata().map_err(|e| e.to_string())?.len();
     let mut media = Vec::new();
@@ -523,49 +600,41 @@ pub(super) fn render(
         if &handler[8..12] == b"vide" {
             video_count += 1;
             (durations, first_pts) = presentation_durations(stbl)?
-        } else if &handler[8..12] == b"soun" {
+        } else if matches!(
+            &handler[8..12],
+            b"soun" | b"subt" | b"sbtl" | b"text" | b"clcp" | b"tmcd"
+        ) {
             chunks.extend(audio_chunks(stbl, &media)?);
         } else {
-            return Err("movie contains an unsupported non-audio track".into());
+            return Err("Movie contains an unsupported auxiliary track".into());
         }
     }
     if video_count != 1 {
-        return Err("movie grade requires exactly one video track".into());
+        return Err("Movie requires exactly one video track".into());
     }
-    let ftyp_box = atom(b"ftyp", b"qt  \0\0\0\0qt  ")?;
+    let ftyp_box = atom(
+        b"ftyp",
+        if quicktime {
+            b"qt  \0\0\0\0qt  "
+        } else {
+            b"isom\0\0\x02\0isomiso2mp41"
+        },
+    )?;
     out.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     out.set_len(0).map_err(|e| e.to_string())?;
     out.write_all(&ftyp_box).map_err(|e| e.to_string())?;
     let video_header = out.stream_position().map_err(|e| e.to_string())?;
     out.write_all(&[0; 16]).map_err(|e| e.to_string())?;
     let video_offset = video_header + 16;
-    let mut sizes = Vec::with_capacity(durations.len());
-    let mut dimensions = None;
-    visit_iso(
-        source,
-        &mut input,
-        preserve,
-        durations.len(),
-        cancelled,
-        &mut |picture| {
-            let p = grade(picture)?;
-            let dim = png_size(&p)?;
-            if let Some(old) = dimensions {
-                if old != dim {
-                    return Err("movie frame dimensions changed".into());
-                }
-            } else {
-                dimensions = Some(dim)
-            }
-            sizes.push(u32::try_from(p.len()).map_err(|_| "PNG sample exceeds 4 GiB")?);
-            out.write_all(&p).map_err(|e| e.to_string())
-        },
-    )?;
+    let (sizes, visual) = encode(&mut input, out, durations.len())?;
+    if sizes.len() != durations.len() || sizes.contains(&0) {
+        return Err("Movie sample count does not match the source clock".into());
+    }
     chunks.sort_unstable_by_key(|c| c.0);
     let mut mapping = HashMap::new();
     for (old, bytes) in chunks {
         if cancelled() {
-            return Err("Movie grade cancelled".into());
+            return Err("Movie export cancelled".into());
         }
         if mapping.contains_key(&old) {
             continue;
@@ -591,31 +660,25 @@ pub(super) fn render(
         .map_err(|e| e.to_string())?;
     out.seek(SeekFrom::Start(audio_end))
         .map_err(|e| e.to_string())?;
-    let dim = dimensions.ok_or("Movie has no display pictures")?;
     let mut body = Vec::new();
     for (tag, s, e) in children(&moov)? {
         if &tag == b"trak" {
             let tr = &moov[s..e];
             let handler = find(find(tr, b"mdia")?, b"hdlr")?;
             let is_video = &handler[8..12] == b"vide";
-            let is_audio = &handler[8..12] == b"soun";
-            if is_video || is_audio {
-                body.extend(atom(
-                    b"trak",
-                    &transform_trak(
-                        tr,
-                        is_video,
-                        &sizes,
-                        &durations,
-                        first_pts,
-                        video_offset,
-                        &mapping,
-                        dim,
-                    )?,
-                )?)
-            } else {
-                body.extend(atom(&tag, tr)?)
-            }
+            body.extend(atom(
+                b"trak",
+                &transform_trak(
+                    tr,
+                    is_video,
+                    &sizes,
+                    &durations,
+                    first_pts,
+                    video_offset,
+                    &mapping,
+                    &visual,
+                )?,
+            )?)
         } else {
             body.extend(playback_atom(&tag, &moov[s..e])?)
         }
