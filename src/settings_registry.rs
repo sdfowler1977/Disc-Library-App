@@ -6514,6 +6514,14 @@ pub const TARGET_QUALITY_DEFAULTS_JSON: &str = concat!(
     r#""cut_margin_percent":250,"cut_gap_frames":1,"hard_cut_percent":30}"#
 );
 
+pub const LIP_SYNC_DEFAULTS: &str = concat!(
+    r#"{"mode":"drift","offset_mode":"auto","offset_ms":0.0,"drift_ppm":0.0,"target_ms":0.0,"#,
+    r#""sensitivity":0.7,"max_offset_ms":1000.0,"step_ms":5.0,"window_ms":3000.0,"min_confidence":0.25,"#,
+    r#""audio_track":0,"speech_low_hz":100.0,"speech_high_hz":3800.0,"analysis_width":160,"#,
+    r#""mouth_mode":"auto","mouth_x":0.3,"mouth_y":0.5,"mouth_width":0.4,"mouth_height":0.35,"#,
+    r#""grain_ms":40.0,"search_ms":8.0,"workers":0}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "ad_breaks",
@@ -7109,6 +7117,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "clip_color_match",
         "Clip colour matching against a reference clip or frame (analyze, preview, match, export_lut; reference, targets, output, output_dir, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, match_strength, attributes, consistency, consistency_window, distribution_bins, analysis_frames, iterations, damping, contrast_damping, lut_edge, workers)",
         r#"{"match_strength":1.0,"attributes":["exposure","white_balance","contrast","saturation","color_distribution"],"consistency":"sequence","consistency_window":3,"distribution_bins":12,"analysis_frames":6,"iterations":12,"damping":0.7,"contrast_damping":0.6,"lut_edge":33,"workers":0}"#,
+    ),
+    (
+        "lip_sync_correction",
+        "Lip-sync correction for speech in MP4, MOV and PCM AVI. Analyze mouth motion and speech activity, shift audio by a constant offset or correct gradual drift while preserving pitch. Positive offsets mean late audio. Corrections need an output in the source container.",
+        LIP_SYNC_DEFAULTS,
     ),
     (
         "video_stabilizer",

@@ -21,6 +21,27 @@ fn properties(name: &str, props: &mut Value) {
             props["title"] = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
             props["source"]["minLength"] = json!(1);
         }
+        "lip_sync_correction" => {
+            for key in ["sensitivity", "min_confidence", "mouth_x", "mouth_y"] {
+                props[key]["minimum"] = json!(0);
+                props[key]["maximum"] = json!(1);
+            }
+            for key in ["window_ms", "step_ms", "grain_ms", "max_offset_ms", "speech_high_hz", "mouth_width", "mouth_height"] {
+                props[key]["exclusiveMinimum"] = json!(0);
+            }
+            for key in ["mouth_width", "mouth_height"] {
+                props[key]["maximum"] = json!(1);
+            }
+            for key in ["search_ms", "speech_low_hz"] {
+                props[key]["minimum"] = json!(0);
+            }
+            props["drift_ppm"]["exclusiveMinimum"] = json!(-1000000);
+            props["offset_ms"]["description"] = json!("Manual audio lag in ms. Positive means sound arrives late.");
+            props["target_ms"]["description"] = json!("Desired audio lag after correction in ms.");
+            props["audio_track"]["description"] = json!("Zero-based audio track in container order.");
+            props["source"]["minLength"] = json!(1);
+            props["output"]["minLength"] = json!(1);
+        }
         "target_quality_encoding" => {
             props["target_quality"] = json!({"type":"number","minimum":0,"maximum":100});
             for (key, min, max) in [
@@ -494,6 +515,8 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
     let schema = &mut entry["inputSchema"];
     if name == "target_quality_encoding" {
         schema["required"] = json!(["source", "output"]);
+    } else if name == "lip_sync_correction" {
+        schema["required"] = json!(["source"]);
     }
     let props = &mut schema["properties"];
     props.as_object_mut().unwrap().remove("input");

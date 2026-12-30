@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:6b16c544efb5915fe1a1657254eb9b10d967a31f31b4e1f99d6ee6236ad2717a",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -3727,6 +3727,36 @@
         "audio_sync_reference:path",
         "label:text",
         "execute:bool"
+      ]
+    },
+    "lip_sync_correction": {
+      "label": "Lip-sync correction",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:analyze|constant|drift",
+        "offset_mode:choice:auto|manual",
+        "offset_ms:float",
+        "drift_ppm:float",
+        "sensitivity:float",
+        "max_offset_ms:float",
+        "target_ms:float",
+        "audio_track:uint",
+        "mouth_mode:choice:auto|region",
+        "analysis_width:uint",
+        "mouth_x:float",
+        "mouth_y:float",
+        "mouth_width:float",
+        "mouth_height:float",
+        "step_ms:float",
+        "window_ms:float",
+        "min_confidence:float",
+        "speech_low_hz:float",
+        "speech_high_hz:float",
+        "grain_ms:float",
+        "search_ms:float",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "video_stabilizer": {

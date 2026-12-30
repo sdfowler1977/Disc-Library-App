@@ -6689,6 +6689,36 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_lip_sync_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(ms) = response["offset_ms"].as_f64() {
+        let direction = if ms < 0.0 { "early" } else { "late" };
+        lines.push(format!("Audio {:.1} ms {direction}   ·   Drift {:+.1} ppm   ·   Confidence {:.0}%",
+            ms.abs(), response["drift_ppm"].as_f64().unwrap_or_default(),
+            response["confidence"].as_f64().unwrap_or_default() * 100.0));
+    } else if let Some(note) = response["analysis_note"].as_str() {
+        push_wrapped(&mut lines, note.to_owned());
+    }
+    if let Some(ms) = response["applied_offset_ms"].as_f64() {
+        let direction = if ms < 0.0 { "Delayed" } else { "Advanced" };
+        lines.push(format!("{direction} {:.1} ms   ·   Clock correction {:+.1} ppm   ·   Pitch preserved",
+            ms.abs(), response["applied_drift_ppm"].as_f64().unwrap_or_default()));
+    }
+    lines.push(format!("{} × {}   ·   {} pictures   ·   Track {}   ·   {} Hz   ·   {} channels",
+        response["width"], response["height"], response["frames"], response["audio_track"],
+        response["sample_rate"], response["channels"]));
+    if let Some(path) = response["output"].as_str() {
+        push_wrapped(&mut lines, path.to_owned());
+    }
+    for window in response["observations"].as_array().into_iter().flatten() {
+        if let (Some(time), Some(lag), Some(confidence)) =
+            (window["time_ms"].as_f64(), window["lag_ms"].as_f64(), window["confidence"].as_f64()) {
+            lines.push(format!("{:.2} s   ·   Lag {lag:+.1} ms   ·   Confidence {:.0}%", time / 1000.0, confidence * 100.0));
+        }
+    }
+    lines
+}
+
 fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -10935,6 +10965,9 @@ fn operation_result_lines(
                 return Some((lines, "Match"));
             }
         }
+        if kind == "lip_sync_correction" {
+            return Some((format_lip_sync_lines(resp), "Speech timing"));
+        }
         if kind == "video_stabilizer" {
             let lines = format_video_stabilizer_lines(resp);
             if !lines.is_empty() {
@@ -11204,6 +11237,7 @@ fn operation_result_lines(
                 | "color_scopes"
                 | "caption_burn_in"
                 | "clip_color_match"
+                | "lip_sync_correction"
                 | "video_stabilizer"
                 | "library_export"
                 | "timecode_slate"
@@ -11800,11 +11834,15 @@ struct OperationPanel {
     archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
+    lip_sync_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.lip_sync_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11904,6 +11942,7 @@ impl Default for OperationPanel {
             archive_progress: None,
             movie: None,
             quality: None,
+            lip_sync_cancel: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
         }
@@ -13120,7 +13159,7 @@ impl OperationPanel {
         } else {
             self.dynamic_editing.clone()
         };
-        if matches!(self.kind, "per_app_audio" | "target_quality_encoding") && editing == "output" {
+        if matches!(self.kind, "per_app_audio" | "target_quality_encoding" | "lip_sync_correction") && editing == "output" {
             // Overwrite consent is specific to the path on screen.
             self.fields.remove("overwrite");
         }
@@ -14643,6 +14682,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-lip-sync" {
+            if let Some(cancel) = &self.operation.lip_sync_cancel {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Stopping…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15151,6 +15197,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "lip_sync_correction" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::lip_sync_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -16631,7 +16681,7 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "lip_sync_correction") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
@@ -16653,6 +16703,12 @@ impl App {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
+                    self.operation.fields.remove("overwrite");
+                } else if self.operation.kind == "lip_sync_correction" && movie {
+                    let source = std::path::Path::new(&self.operation.source);
+                    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("Video");
+                    let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+                    path.push(format!("{stem}-sync.{ext}"));
                     self.operation.fields.remove("overwrite");
                 } else if self.operation.kind == "video_stabilizer" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
@@ -16728,7 +16784,7 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
-            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding") {
+            if matches!(name.as_str(), "per_app_audio" | "target_quality_encoding" | "lip_sync_correction") {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
             }
@@ -16737,7 +16793,13 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "lip_sync_correction" {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.lip_sync_cancel = Some(cancel.clone());
+                thread::spawn(move || {
+                    let _ = tx.send(crate::engine_cli::gui_lip_sync(&payload, &cancel));
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17047,15 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "lip_sync_correction" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "MP4, MOV or PCM AVI".into(),
+                "output" => "Same format as source".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17153,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "lip_sync_correction")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17440,6 +17510,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.lip_sync_cancel = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17487,6 +17558,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "lip_sync_correction" {
+                            format_lip_sync_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -18668,7 +18741,9 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "lip_sync_correction" && key == "overwrite" {
+                    format!("Replace existing file   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -18731,6 +18806,9 @@ impl App {
                     match (self.operation.kind, key) {
                         ("music_video_rip", "container") => "Container".into(),
                         ("target_quality_encoding", "shortfall") => "If below target".into(),
+                        ("lip_sync_correction", "mode") => "Correction".into(),
+                        ("lip_sync_correction", "offset_mode") => "Audio lag".into(),
+                        ("lip_sync_correction", "mouth_mode") => "Mouth location".into(),
                         ("music_video_rip", "cut_mode") => "Cut mode".into(),
                         ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
@@ -18945,7 +19023,13 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "target_quality_encoding" {
+                    let choice_label = if self.operation.kind == "lip_sync_correction" {
+                        match *choice {
+                            "analyze" => "Analyze", "constant" => "Shift", "drift" => "Drift",
+                            "auto" => "Auto", "manual" => "Manual", "region" => "Region",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "target_quality_encoding" {
                         if *choice == "fail" { "Stop" } else { "Save + warn" }
                     } else if self.operation.kind == "music_video_rip" {
                         match *choice {
@@ -19080,7 +19164,7 @@ impl App {
                                     OperationValue::Number(n) => n.to_string() == *choice,
                                     _ => false,
                                 })
-                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding")
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer" | "target_quality_encoding" | "lip_sync_correction")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -19091,7 +19175,21 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "lip_sync_correction" {
+                    match key {
+                        "source" => "Source video", "output" => "Output for Shift or Drift",
+                        "offset_ms" => "Manual lag (ms, + late)", "drift_ppm" => "Manual drift (ppm)",
+                        "target_ms" => "Desired lag (ms)", "sensitivity" => "Sensitivity (0–1)",
+                        "max_offset_ms" => "Search either side (ms)", "step_ms" => "Lag step (ms)",
+                        "window_ms" => "Drift window (ms)", "min_confidence" => "Minimum confidence (0–1)",
+                        "analysis_width" => "Analysis width (px, 0 = source)", "audio_track" => "Audio track (first = 0)",
+                        "speech_low_hz" => "Speech band low (Hz)", "speech_high_hz" => "Speech band high (Hz)",
+                        "mouth_x" => "Region left (0–1)", "mouth_y" => "Region top (0–1)",
+                        "mouth_width" => "Region width (0–1)", "mouth_height" => "Region height (0–1)",
+                        "grain_ms" => "Audio grain (ms)", "search_ms" => "Waveform search (ms)",
+                        "workers" => "CPU workers", _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19445,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "lip_sync_correction");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19447,6 +19545,11 @@ impl App {
                 }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "lip_sync_correction" {
+                let mode = self.operation.field("mode");
+                if mode == "analyze" || (mode.is_empty() && self.operation.remap_defaults["mode"] == "analyze") {
+                    "Analyze timing"
+                } else { "Correct audio" }
             } else if self.operation.kind == "target_quality_encoding" {
                 "Encode MP4"
             } else if self.operation.kind == "library_export" {
@@ -19464,7 +19567,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.lip_sync_cancel.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-lip-sync", "Cancel", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -20052,6 +20157,7 @@ impl App {
                                     | "color_scopes"
                                     | "caption_burn_in"
                                     | "clip_color_match"
+                                    | "lip_sync_correction"
                                     | "video_stabilizer"
                                     | "library_export"
                                     | "timecode_slate"
@@ -24378,6 +24484,83 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    mod lip_sync_fixture {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/lip_sync_media.rs"));
+    }
+
+    #[test]
+    fn lip_sync_panel_exposes_timing_controls_and_cancels_before_publication() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("speech-timing-panel");
+        let source = data.path.join("speech.mov");
+        let output = data.path.join("corrected.mov");
+        lip_sync_fixture::movie(&source, 160, 0, 4);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_LIP_SYNC_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(), name);
+            }
+        };
+        app.action(r#"cfg:set:lip_sync_correction:{"mode":"constant","workers":2,"sensitivity":0.8}"#).unwrap();
+        for invalid in [r#"{"source":"x.mov"}"#, r#"{"overwrite":true}"#, r#"{"min_confidence":1.01}"#] {
+            assert!(app.action(&format!("cfg:set:lip_sync_correction:{invalid}")).is_err());
+        }
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|v| *v == "lip_sync_correction").unwrap()/4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:lip_sync_correction"));
+        app.action("op:kind:lip_sync_correction").unwrap();
+        assert_eq!(app.operation.remap_defaults["mode"], "constant");
+        for (page, fields) in widget_list("lip_sync_correction", "fields").chunks(9).enumerate() {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            for spec in fields {
+                let parts: Vec<_> = spec.split(':').collect();
+                let controls = match parts[1] {
+                    "choice" => parts[2].split('|').map(|v| format!("op:choice:{}:{v}",parts[0])).collect(),
+                    "bool" => vec![format!("op:toggle:{}", parts[0])],
+                    _ => vec![format!("op:field:{}",parts[0])],
+                };
+                for action in controls {
+                    let hit = app.hits.iter().find(|h| h.action == action).expect(&action);
+                    assert!(hit.w > 0 && hit.y + hit.h <= 900, "{action}");
+                }
+            }
+            snapshot(&mut canvas, ["timing", "mouth", "speech"][page]);
+        }
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        for (key, path) in [("source", &source), ("output", &output)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        app.action("op:choice:offset_mode:manual").unwrap();
+        app.action("op:field:offset_ms").unwrap();
+        app.input("160");
+        std::fs::write(&output, b"existing").unwrap();
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:cancel-lip-sync"));
+        app.action("op:cancel-lip-sync").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(std::fs::read(&output).unwrap(), b"existing");
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:choice:offset_mode:auto").unwrap();
+        execute(&mut app, &mut canvas);
+        let result = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(result["workers"], 2);
+        assert_eq!(result["mode"], "constant");
+        assert!((result["applied_offset_ms"].as_f64().unwrap()-160.).abs()<35., "{result}");
+        assert!(app.operation.result.contains("Confidence"));
+        assert!(std::fs::metadata(&output).unwrap().len()>1000);
+        snapshot(&mut canvas, "correction");
     }
 
     #[test]

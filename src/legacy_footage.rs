@@ -7,6 +7,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub(crate) mod asf;
+pub(crate) mod avi_sound;
 pub(crate) mod bink;
 pub(crate) mod dv;
 pub(crate) mod smacker;
@@ -114,6 +115,7 @@ fn avi_movie(
 
 #[derive(Default)]
 struct Stream {
+    start: u32,
     kind: [u8; 4],
     handler: [u8; 4],
     scale: u32,
@@ -132,6 +134,7 @@ fn avi_stream(file: &mut File, span: MediaSpan, budget: &mut ParseBudget) -> Res
                 result.handler.copy_from_slice(&payload[4..8]);
                 result.scale = u32le(&payload, 20)?;
                 result.rate = u32le(&payload, 24)?;
+                result.start = u32le(&payload, 28)?;
             }
             b"strf" => format = Some(part),
             _ => {}

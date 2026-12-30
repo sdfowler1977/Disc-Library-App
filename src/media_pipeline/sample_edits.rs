@@ -10,6 +10,9 @@ use super::super::h264::{
 use super::super::metadata::{looks_like_provenance, FORBIDDEN_MP4_BOXES};
 use super::*;
 use disc_library::interchange_atoms::{write_chpl, Chapter};
+#[path = "audio_replacement.rs"]
+mod audio_replacement;
+pub use audio_replacement::{replace_soundtrack, presentation_span};
 
 /// One output sample for an MP4 track copy.
 #[derive(Clone, Debug, PartialEq, Eq)]

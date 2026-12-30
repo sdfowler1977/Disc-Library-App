@@ -2321,7 +2321,7 @@ impl ProgramSink for MkvStreamingSink {
 // Host Registration
 // ---------------------------------------------------------------------------
 
-struct DiscLibraryStabilizerHost;
+pub(super) struct DiscLibraryStabilizerHost;
 
 impl StreamingHost for DiscLibraryStabilizerHost {
     fn probe(&self, source: &Path) -> R<SourceStreamInfo> {
