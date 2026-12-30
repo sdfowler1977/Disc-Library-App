@@ -2082,6 +2082,20 @@ pub fn build_wav_header_with_riff_limit(
     frames: u64,
     riff_limit: u64,
 ) -> R<(Vec<u8>, u64, bool)> {
+    float_wave_header(sample_rate, channels, frames, riff_limit, 32)
+}
+
+/// Streaming IEEE PCM header for either supported floating-point precision.
+pub(crate) fn float_wave_header(
+    sample_rate: u32,
+    channels: usize,
+    frames: u64,
+    riff_limit: u64,
+    bits: u16,
+) -> R<(Vec<u8>, u64, bool)> {
+    if !matches!(bits, 32 | 64) {
+        return Err("Expected 32 or 64 bit floating-point PCM".into());
+    }
     if channels == 0 {
         return Err("WAV export requires at least one audio channel".to_string());
     }
@@ -2090,7 +2104,7 @@ pub fn build_wav_header_with_riff_limit(
     }
     let channels_u16 = u16::try_from(channels)
         .map_err(|_| format!("WAV channel count {channels} exceeds 16-bit header range"))?;
-    let block_align = u16::try_from(u32::from(channels_u16) * 4)
+    let block_align = u16::try_from(u32::from(channels_u16) * u32::from(bits / 8))
         .map_err(|_| format!("WAV block align for {channels} channels exceeds 16-bit header range"))?;
     let byte_rate_u64 = u64::from(sample_rate)
         .checked_mul(u64::from(block_align))
@@ -2102,7 +2116,7 @@ pub fn build_wav_header_with_riff_limit(
     })?;
     let data_bytes = frames
         .checked_mul(u64::from(channels_u16))
-        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(u64::from(bits / 8)))
         .ok_or("WAV sample payload size overflows 64-bit addressing")?;
     let effective_limit = riff_limit.min(MAX_RIFF_DATA_BYTES);
 
@@ -2122,7 +2136,7 @@ pub fn build_wav_header_with_riff_limit(
         header.extend_from_slice(&sample_rate.to_le_bytes());
         header.extend_from_slice(&byte_rate.to_le_bytes());
         header.extend_from_slice(&block_align.to_le_bytes());
-        header.extend_from_slice(&32u16.to_le_bytes());
+        header.extend_from_slice(&bits.to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&data_size_u32.to_le_bytes());
         Ok((header, data_bytes, false))
@@ -2155,7 +2169,7 @@ pub fn build_wav_header_with_riff_limit(
         header.extend_from_slice(&sample_rate.to_le_bytes());
         header.extend_from_slice(&byte_rate.to_le_bytes());
         header.extend_from_slice(&block_align.to_le_bytes());
-        header.extend_from_slice(&32u16.to_le_bytes());
+        header.extend_from_slice(&bits.to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&u32::MAX.to_le_bytes());
         Ok((header, data_bytes, true))

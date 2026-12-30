@@ -6183,6 +6183,9 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
+    if descriptor.key == "speaker_diarization.speakers" {
+        crate::speaker_diarization::selection(value.as_text().ok_or("Expected a speaker selection")?)?;
+    }
     if descriptor.key == "video.transition_color" {
         let hex = value.as_text().unwrap_or_default();
         let hex = hex.strip_prefix('#').unwrap_or(hex);
@@ -6834,6 +6837,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "speech_boost",
         "An extra audio track with speech lifted inside the dialogue band and the noise and music around speech pulled down, held under a true-peak ceiling and written beside the source tracks it was derived from (enabled, name, language, boost_db, band_center_hz, band_width_hz, reduction_db, band_low_hz, band_high_hz, gate_floor_db, gate_ceiling_db, analysis_ms, modulation_window_ms, modulation_floor, modulation_ceiling, attack_ms, release_ms, rumble_cutoff_hz, hum_frequency_hz, hum_harmonics, hum_resonance, presence_frequency_hz, presence_gain_db, trim_db, limit, ceiling_db, limiter_attack_ms, limiter_release_ms, limiter_lookahead_ms, track, format, bitrate_kbps)",
         r#"{"enabled":true,"boost_db":6,"reduction_db":9,"limit":true,"ceiling_db":-1,"format":"auto"}"#,
+    ),
+    (
+        "speaker_diarization",
+        "Speaker turns in audio or a video soundtrack. Supply source and optional track, subtitles, output (.srt or .vtt), tracks_dir (aligned WAVs), report (JSON), speakers (all or comma-separated IDs), speaker_count (0 automatic), sensitivity, threshold_db, min_speech_ms, gap_ms, window_ms, cluster_threshold, switch_penalty, workers, resource_mode and overwrite.",
+        r#"{"track":0,"speakers":"all","speaker_count":0,"sensitivity":0.5,"threshold_db":-58,"min_speech_ms":180,"gap_ms":260,"window_ms":1500,"cluster_threshold":1.0,"switch_penalty":0.45,"workers":0,"resource_mode":"auto","overwrite":false}"#,
     ),
     (
         "spoken_language",
@@ -9495,6 +9503,37 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::NonNegative,
         BOTH_MODES,
         1,
+    ));
+    let speech = crate::speaker_diarization::Config::default();
+    for (key, label, default, unit, rule) in [
+        ("speaker_diarization.track", "Soundtrack index in file order, starting at zero", 0, Unit::Count, Rule::NonNegative),
+        ("speaker_diarization.speaker_count", "Speaker count, zero for automatic detection", 0, Unit::Count, Rule::NonNegative),
+        ("speaker_diarization.min_speech_ms", "Minimum speech duration in milliseconds", speech.min_speech_ms, Unit::Milliseconds, Rule::Positive),
+        ("speaker_diarization.gap_ms", "Pause to bridge within speech in milliseconds", speech.gap_ms, Unit::Milliseconds, Rule::NonNegative),
+        ("speaker_diarization.window_ms", "Speaker comparison window in milliseconds", speech.window_ms, Unit::Milliseconds, Rule::Positive),
+        ("speaker_diarization.workers", "Speaker analysis workers, zero for automatic", 0, Unit::Count, Rule::NonNegative),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default as i128), rule, BOTH_MODES, 1));
+    }
+    for (key, label, default, unit, rule) in [
+        ("speaker_diarization.sensitivity", "Speech detection sensitivity", speech.sensitivity, Unit::Fraction, Rule::BoundedFloat { min: 0., max: 1. }),
+        ("speaker_diarization.threshold_db", "Speech floor in dBFS", speech.threshold_db, Unit::Decibels, Rule::BoundedFloat { min: f64::MIN, max: 0. }),
+        ("speaker_diarization.cluster_threshold", "Distance needed to distinguish voices", speech.cluster_threshold, Unit::Ratio, Rule::Positive),
+        ("speaker_diarization.switch_penalty", "Penalty for a speaker change within continuous speech", speech.switch_penalty, Unit::Ratio, Rule::NonNegative),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Float, unit, SettingValue::Float(default), rule, BOTH_MODES, 1));
+    }
+    entries.push(descriptor(
+        "speaker_diarization.speakers", "Speaker selection, all or comma-separated numbers from one",
+        ValueType::Text, Unit::None, SettingValue::Text("all".into()), Rule::Text, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "speaker_diarization.resource_mode", "Speaker analysis resource mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()), Rule::Choice(&["auto", "standard", "performance", "yolo"]), BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "speaker_diarization.overwrite", "Replace existing speaker outputs", ValueType::Bool,
+        Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
     ));
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.

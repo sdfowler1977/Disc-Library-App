@@ -1908,6 +1908,11 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
 }
 
 pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
+    decode_wave_payload(bytes).map(|(track, _)| track)
+}
+
+/// Return the exact interleaved bytes as well, for lossless sample masking.
+pub(crate) fn decode_wave_payload(bytes: &[u8]) -> R<(Soundtrack, std::ops::Range<usize>)> {
     let mut reader = std::io::Cursor::new(bytes);
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
@@ -1916,7 +1921,7 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
         return Err("The file is not a wave file".into());
     }
     let mut format: Option<(u16, usize, u32, u16, Option<u32>)> = None;
-    let mut sound: Option<&[u8]> = None;
+    let mut sound: Option<std::ops::Range<usize>> = None;
     let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
@@ -1942,7 +1947,7 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
                 ]));
             }
             b"fmt " => format = Some(parse_format(body)?),
-            b"data" => sound = Some(body),
+            b"data" => sound = Some(start..end),
             _ => {}
         }
         if size % 2 == 1 {
@@ -1951,10 +1956,10 @@ pub(crate) fn decode_wave(bytes: &[u8]) -> R<Soundtrack> {
         }
     }
     let (code, channels, rate, bits, mask) = format.ok_or("The wave file carries no format")?;
-    let body = sound.ok_or("The wave file carries no sound")?;
-    let mut track = decode_samples(body, channels, rate, bits, code)?;
+    let payload = sound.ok_or("The wave file carries no sound")?;
+    let mut track = decode_samples(&bytes[payload.clone()], channels, rate, bits, code)?;
     track.channel_mask = mask;
-    Ok(track)
+    Ok((track, payload))
 }
 
 /// Stream at most `max_frames` frames from a WAV file without reading the full

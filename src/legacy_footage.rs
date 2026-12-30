@@ -1234,7 +1234,7 @@ pub(crate) struct MkvTrack {
     output_rate: u32,
     depth: u64,
     pub(crate) default_duration: u64,
-    codec_delay: u64,
+    pub(crate) codec_delay: u64,
     pub(crate) language: [u8; 3],
     pub(crate) name: String,
     pub(crate) default_track: bool,
@@ -2215,7 +2215,7 @@ pub(crate) fn read_matroska_audio_track(
     Ok((sound, bytes_read, decode_peak_bytes))
 }
 
-fn read_matroska_audio_track_inner(
+pub(crate) fn read_matroska_audio_track_inner(
     path: &Path,
     track_index: usize,
     budget_bytes: Option<u64>,

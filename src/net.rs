@@ -521,6 +521,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "auto_reframe"
                 | "speech_boost"
                 | "spoken_language"
+                | "speaker_diarization"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"

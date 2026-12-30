@@ -16,6 +16,7 @@ mod audio_mastering;
 mod auto_reframe;
 mod bonus_extras;
 mod speech_boost;
+mod speaker_turns;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod beat_analysis;

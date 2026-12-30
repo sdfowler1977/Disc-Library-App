@@ -10377,12 +10377,46 @@ fn format_remote_lines(report: &OperationValue) -> Vec<String> {
     }
     lines
 }
+fn speaker_lines(report: &OperationValue) -> Vec<String> {
+    let list = |key: &str| report[key].as_array().map_or(&[][..], Vec::as_slice);
+    let mut lines = vec![format!(
+        "{} speakers detected  ·  {} selected turns  ·  {} Hz  ·  {} channels  ·  {} workers",
+        report["speaker_count"], list("segments").len(), report["sample_rate"],
+        report["channels"], report["workers_used"]
+    )];
+    for key in ["output", "report"] {
+        if let Some(path) = report[key].as_str() {
+            push_wrapped(&mut lines, format!("{}   {path}", if key == "output" { "Subtitles" } else { "Report" }));
+        }
+    }
+    for track in list("tracks") {
+        push_wrapped(&mut lines, format!("Speaker {}   {}", track["speaker"], track["path"].as_str().unwrap_or_default()));
+    }
+    let clock = |ms: &OperationValue| {
+        let ms = ms.as_u64().unwrap_or_default();
+        format!("{}.{:03}", format_duration_ms(ms), ms % 1000)
+    };
+    for segment in list("segments") {
+        lines.push(format!("{}   –   {}      Speaker {}", clock(&segment["start_ms"]),
+            clock(&segment["end_ms"]), segment["speaker"]));
+    }
+    if report["settings"]["subtitles"].is_string() {
+        for cue in list("cues") {
+            push_wrapped(&mut lines, format!("{}   {}", clock(&cue["start_ms"]), cue["text"].as_str().unwrap_or_default()));
+        }
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "speaker_diarization" {
+            return Some((speaker_lines(resp), "Turns"));
+        }
         if kind == "ad_breaks" {
             let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
             let mut lines = vec![format!(
@@ -11801,10 +11835,14 @@ struct OperationPanel {
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     quality: Option<std::sync::Arc<crate::scene_cut::target_quality::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    speaker_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
 }
 impl Drop for OperationPanel {
     fn drop(&mut self) {
+        if let Some(stop) = &self.speaker_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(progress) = &self.quality {
             progress.cancel.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -11905,6 +11943,7 @@ impl Default for OperationPanel {
             movie: None,
             quality: None,
             watch_folder_stop: None,
+            speaker_stop: None,
             watch_folder_progress_rx: None,
         }
     }
@@ -13082,6 +13121,8 @@ impl OperationPanel {
         let raw = self.field(key);
         if raw.is_empty() && self.kind == "live_voice_chain" {
             self.voice_defaults[key].as_str().unwrap_or("")
+        } else if raw.is_empty() && self.kind == "speaker_diarization" {
+            self.remap_defaults[key].as_str().unwrap_or("")
         } else {
             raw
         }
@@ -14643,6 +14684,13 @@ impl App {
             self.operation.refreshing = false;
             self.operation.last_response = None;
         }
+        if key == "op:cancel-speakers" {
+            if let Some(stop) = &self.operation.speaker_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Cancelling speaker analysis…".into();
+            }
+            return Ok(());
+        }
         if key == "op:cancel-encode" {
             if let Some(progress) = &self.operation.quality {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -15151,6 +15199,10 @@ impl App {
                 self.operation.workers.clear();
                 self.operation.output.clear();
                 crate::engine_cli::quality_panel_defaults()?
+            } else if value == "speaker_diarization" {
+                self.operation.workers.clear();
+                self.operation.output.clear();
+                crate::engine_cli::speaker_panel_defaults()?
             } else if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
@@ -15166,6 +15218,9 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "speaker_diarization" {
+                self.operation.bool_defaults.insert("overwrite".into(), self.operation.remap_defaults["overwrite"] == true);
+            }
             if value == "desktop_audio_loopback" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for (key, fallback) in [("enabled", true), ("native_format", false)] {
@@ -16201,7 +16256,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export" | "speaker_diarization") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -16631,8 +16686,10 @@ impl App {
             let clip_report = self.operation.kind == "clip_color_match" && field == "report";
             let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
+            let speakers = self.operation.kind == "speaker_diarization";
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding") && field == "output";
-            let folder = color_report || timecode_report || movie || matches!(
+            let folder = (speakers && matches!(field, "output" | "report" | "tracks_dir"))
+                || color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
@@ -16641,7 +16698,9 @@ impl App {
                 || (self.operation.kind == "library_export" && self.operation.action != "embed_art" && field == "output")
                 || (self.operation.kind == "dvd_remote" && field == "source")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie {
+            let title = if speakers && folder {
+                "Choose a speaker output folder".into()
+            } else if movie {
                 "Choose the movie folder".into()
             } else if color_report || timecode_report {
                 "Choose the report folder".into()
@@ -16649,7 +16708,13 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if self.operation.kind == "target_quality_encoding" && movie {
+                if speakers && matches!(field, "output" | "report") {
+                    let extension = if field == "report" { "json" }
+                        else if self.operation.field("subtitles").to_ascii_lowercase().ends_with(".vtt") { "vtt" }
+                        else { "srt" };
+                    let stem = Path::new(&self.operation.source).file_stem().and_then(|s| s.to_str()).unwrap_or("audio");
+                    path.push(format!("{stem}-speakers.{extension}"));
+                } else if self.operation.kind == "target_quality_encoding" && movie {
                     let stem = std::path::Path::new(&self.operation.source).file_stem()
                         .and_then(|s| s.to_str()).unwrap_or("Video");
                     path.push(format!("{stem}-quality.mp4"));
@@ -16737,7 +16802,15 @@ impl App {
             self.operation.running = true;
             self.operation.refreshing = false;
             self.operation.result = "Running…".into();
-            if name == "target_quality_encoding" {
+            if name == "speaker_diarization" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.operation.speaker_stop = Some(stop.clone());
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| crate::speaker_turns::operation(&input, Some(&stop)));
+                    let _ = tx.send(result);
+                });
+            } else if name == "target_quality_encoding" {
                 let progress = std::sync::Arc::new(crate::scene_cut::target_quality::Progress::default());
                 self.operation.quality = Some(progress.clone());
                 thread::spawn(move || {
@@ -16985,7 +17058,19 @@ impl App {
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
         let default = self.operation.break_defaults.get(key).cloned();
-        let hint = if self.operation.kind == "target_quality_encoding" {
+        let hint = if self.operation.kind == "speaker_diarization" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "Audio or video file".into(),
+                "subtitles" => "Optional SRT or WebVTT".into(),
+                "output" => "Optional .srt or .vtt".into(),
+                "tracks_dir" => "Optional WAV folder".into(),
+                "report" => "Optional JSON file".into(),
+                "workers" | "speaker_count" if default == 0 => "Automatic (0)".into(),
+                "speakers" => default.as_str().unwrap_or("all").to_owned(),
+                _ => format!("Default   {default}"),
+            }
+        } else if self.operation.kind == "target_quality_encoding" {
             let default = &self.operation.remap_defaults[key];
             match key {
                 "source" => "Choose video".into(),
@@ -17083,7 +17168,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding")
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer" | "target_quality_encoding" | "speaker_diarization")
             || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
@@ -17440,6 +17525,7 @@ impl App {
                 self.operation.running = false;
                 self.operation.movie = None;
                 self.operation.quality = None;
+                self.operation.speaker_stop = None;
                 self.operation.watch_folder_stop = None;
                 self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
@@ -17487,6 +17573,8 @@ impl App {
                                 self.operation.remote_repeat_ms = delay;
                             }
                             format_remote_lines(&v).join("\n")
+                        } else if self.operation.kind == "speaker_diarization" {
+                            speaker_lines(&v).join("\n")
                         } else if self.operation.kind == "target_quality_encoding" {
                             format_target_quality_lines(&v).join("\n")
                         } else if self.operation.kind == "layout_scaling" {
@@ -19091,7 +19179,19 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "target_quality_encoding" {
+                let label = if self.operation.kind == "speaker_diarization" {
+                    match key {
+                        "source" => "Recording", "track" => "Audio track (from 0)",
+                        "subtitles" => "Original subtitles", "output" => "Speaker subtitles",
+                        "tracks_dir" => "Speaker tracks", "report" => "Turn report",
+                        "speakers" => "Speakers (all or 1, 3, …)", "speaker_count" => "Speaker count",
+                        "sensitivity" => "Speech sensitivity (0–1)", "threshold_db" => "Speech floor (dBFS)",
+                        "min_speech_ms" => "Shortest speech (ms)", "gap_ms" => "Bridge pauses up to (ms)",
+                        "window_ms" => "Voice window (ms)", "cluster_threshold" => "Voice distance threshold",
+                        "switch_penalty" => "Speaker change penalty", "workers" => "CPU workers",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "target_quality_encoding" {
                     match key {
                         "source" => "Source video", "output" => "Output MP4",
                         "target_quality" => "XYB target per frame (0–100)",
@@ -19347,7 +19447,7 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
-            let quality = self.operation.kind == "target_quality_encoding";
+            let quality = matches!(self.operation.kind, "target_quality_encoding" | "speaker_diarization");
             if quality {
                 c.txt(x + width - 307, top - 33, 125,
                     &format!("Fields {} of {pages}", self.operation.field_page + 1),
@@ -19415,6 +19515,8 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "speaker_diarization" {
+                "Find speakers"
             } else if self.operation.kind == "ad_breaks" {
                 match self.operation.action {
                     "auto" => "Save clean copy",
@@ -19464,7 +19566,9 @@ impl App {
             },
             1,
         );
-        if self.operation.quality.is_some() {
+        if self.operation.speaker_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-speakers", "Cancel analysis", 0);
+        } else if self.operation.quality.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-encode", "Cancel encode", 0);
         } else if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
@@ -19971,7 +20075,21 @@ impl App {
                 } else {
                     0
                 };
-                let lines_y =
+                let speaker_height = if self.operation.kind == "speaker_diarization"
+                    && result_bottom - result_y >= 80 && self.operation.last_response.is_some() {
+                    let report = self.operation.last_response.as_ref().unwrap();
+                    let frames = report["frames"].as_f64().unwrap_or(1.0).max(1.0);
+                    let bar = (width - 48).max(1);
+                    c.panel(x + 24, result_y + 33, bar, 9, 3, FIELD, LINE);
+                    for turn in report["segments"].as_array().into_iter().flatten() {
+                        let position = |key: &str| (turn[key].as_f64().unwrap_or_default() * bar as f64 / frames).round() as i32;
+                        let left = position("start_frame");
+                        let color = [CYAN, AMBER, GREEN, WHITE][turn["speaker"].as_u64().unwrap_or(1).saturating_sub(1) as usize % 4];
+                        c.panel(x + 24 + left, result_y + 33, (position("end_frame") - left).max(1), 9, 2, color, color);
+                    }
+                    26
+                } else { 0 };
+                let lines_y = speaker_height +
                     result_y + 24 + status_offset + queue_offset + progress_offset + archive_progress_offset;
                 let rendered = operation_result_lines(
                     self.operation.kind,
@@ -21198,6 +21316,77 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn speaker_diarization_panel_controls_results_and_cancel() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("speaker-panel");
+        let mut audio = disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(
+            &fs::read("tests/fixtures/spoken_language/english_speech.mp3").unwrap(),
+        ).unwrap();
+        audio.samples.truncate(4 * 16000);
+        let source = data.path.join("voice.wav");
+        let output = data.path.join("speakers.vtt");
+        let sound = crate::audio_mastering::Soundtrack::new(audio.sample_rate, audio.channels, audio.samples);
+        crate::audio_mastering::write_wave(&source, &sound, crate::audio_mastering::WaveFormat::Float32).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("settings_page").unwrap();
+        app.action("cfg:set:speaker_diarization.workers:3").unwrap();
+        app.action("cfg:set:speaker_diarization.sensitivity:0.65").unwrap();
+        assert!(app.action("cfg:set:speaker_diarization.sensitivity:2").is_err());
+        app.action("operations_page").unwrap();
+        app.action("op:kind:speaker_diarization").unwrap();
+        assert_eq!(app.operation.remap_defaults["workers"], 3);
+        assert_eq!(app.operation.remap_defaults["sensitivity"], 0.65);
+        let mut visible = BTreeSet::new();
+        for page in 0..2 {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            visible.extend(app.hits.iter().map(|hit| hit.action.clone()));
+            audio_panel_snapshot(&mut canvas, if page == 0 { "speaker-files" } else { "speaker-settings" });
+        }
+        for spec in widget_list("speaker_diarization", "fields") {
+            let key = spec.split(':').next().unwrap();
+            let action = match key {
+                "overwrite" => "op:toggle:overwrite".into(),
+                "resource_mode" => "op:choice:resource_mode:yolo".into(),
+                _ => format!("op:field:{key}"),
+            };
+            assert!(visible.contains(&action), "Missing {action}");
+            if spec.ends_with(":path") { assert!(visible.contains(&format!("op:pick:{key}"))); }
+        }
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        app.action("op:fields:0").unwrap();
+        for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap()),
+                             ("speakers","1"),("speaker_count","1"),("sensitivity","0.75")] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["workers_used"], 2);
+        assert_eq!(response["resource_mode"], "yolo");
+        assert_eq!(response["settings"]["sensitivity"], 0.75);
+        assert_eq!(response["selected_speakers"], json!([1]));
+        assert!(app.operation.result.contains("Speaker 1"), "{}", app.operation.result);
+        let original = fs::read_to_string(&output).unwrap();
+        assert!(original.contains("[Speaker 1]"));
+        audio_panel_snapshot(&mut canvas, "speaker-turns");
+        app.action("op:toggle:overwrite").unwrap();
+        app.action("op:execute").unwrap();
+        app.action("op:cancel-speakers").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        app.operation.source = data.path.join("missing.mp4").display().to_string();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("missing.mp4"), "{}", app.operation.result);
+        assert!(app.operation.last_response.is_none());
+        assert_eq!(fs::read_to_string(&output).unwrap(), original);
+    }
+
     #[test]
     fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
         let _lock = crate::overrides::test_env_lock();

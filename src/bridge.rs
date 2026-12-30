@@ -11498,6 +11498,28 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
                     "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
+            } else if name == "speaker_diarization" {
+                entry["inputSchema"]["required"] = json!(["source"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "source":{"type":"string","minLength":1},
+                    "subtitles":{"type":"string","minLength":1},
+                    "output":{"type":"string","minLength":1},
+                    "tracks_dir":{"type":"string","minLength":1},
+                    "report":{"type":"string","minLength":1},
+                    "track":{"type":"integer","minimum":0},
+                    "speakers":{"type":"string","minLength":1},
+                    "speaker_count":{"type":"integer","minimum":0},
+                    "sensitivity":{"type":"number","minimum":0,"maximum":1},
+                    "threshold_db":{"type":"number","minimum":f64::MIN,"maximum":0},
+                    "min_speech_ms":{"type":"integer","minimum":1},
+                    "gap_ms":{"type":"integer","minimum":0},
+                    "window_ms":{"type":"integer","minimum":1},
+                    "cluster_threshold":{"type":"number","exclusiveMinimum":0},
+                    "switch_penalty":{"type":"number","minimum":0},
+                    "workers":{"type":"integer","minimum":0},
+                    "resource_mode":{"type":"string","enum":["auto","standard","performance","yolo"]},
+                    "overwrite":{"type":"boolean"}
+                });
             } else if name == "spoken_language" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -12040,6 +12062,10 @@ impl App for Desktop {
             crate::engine_cli::sync_memory_budget_settings()?;
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::tga_sequence::operation_with_cancel(&merged, Some(cancel));
+        }
+        if k == "speaker_diarization" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::speaker_turns::operation(&merged, Some(cancel));
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());

@@ -8008,6 +8008,16 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "speaker_diarization" {
+        for field in ["subtitles", "report", "tracks_dir"] {
+            if values.contains_key(field) {
+                return Err(format!("Provide {field} with the operation"));
+            }
+        }
+        if let Some(ids) = values.get("speakers").and_then(Value::as_str) {
+            disc_library::speaker_diarization::selection(ids)?;
+        }
+    }
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
@@ -8501,6 +8511,10 @@ pub fn operation_cancellable(
     cancel: &std::sync::atomic::AtomicBool,
 ) -> R<Value> {
     match name {
+        "speaker_diarization" => {
+            let x = operation_input(name, input, false)?;
+            crate::speaker_turns::operation(&x, Some(cancel))
+        }
         "target_quality_encoding" => {
             sync_memory_budget_settings()?;
             let x = operation_input(name, input, false)?;
@@ -8660,6 +8674,10 @@ pub(crate) fn voice_panel_defaults() -> R<Value> {
 
 pub(crate) fn quality_panel_defaults() -> R<Value> {
     merged_operation_fields("target_quality_encoding", &json!({}), true, true)
+}
+
+pub(crate) fn speaker_panel_defaults() -> R<Value> {
+    merged_operation_fields("speaker_diarization", &json!({}), true, true)
 }
 
 pub(crate) fn gui_target_quality(
@@ -9062,7 +9080,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if gui
         && !matches!(
             name,
-            "library_export" | "library_search" | "live_voice_chain"
+            "library_export" | "library_search" | "live_voice_chain" | "speaker_diarization"
                 | "watch_state"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -9353,6 +9371,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "pcx_sequence" => Some("pcx_sequence."),
         "jpeg_xl_sequence_export" => Some("jpeg_xl_sequence_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "speaker_diarization" => Some("speaker_diarization."),
         "music_video_rip" => Some("music_video_rip."),
         "audio_ducking" => Some("audio_ducking."),
         "spherical_video" => Some("spherical_video."),
@@ -9503,7 +9522,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             // the document names. Without this the two settings would be
             // honoured or ignored by turns, depending on whether the
             // family setting happened to be left at its built-in value.
-            if name == "spoken_language"
+            if matches!(name, "spoken_language" | "speaker_diarization")
                 && saved_document_fields.iter().any(|saved| saved == field)
             {
                 continue;
@@ -10360,6 +10379,7 @@ fn run_operation_inner(
         "scene_cut" => crate::scene_cut::operation(&x),
         "target_quality_encoding" => crate::scene_cut::target_quality::operation(&x, None),
         "beat_analysis" => crate::beat_analysis::operation(&x),
+        "speaker_diarization" => crate::speaker_turns::operation(&x, crate::net::operation_token().as_deref()),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

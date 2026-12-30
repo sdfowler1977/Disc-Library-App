@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:27a5f100ba8cdedd16e71900131216bf69482cc3d2a21f2d03a75c30ab4f8656",
+  "content_digest": "sha256:8a737dc17348ba7cd3e7c65b41fd0f8c541a4d92f685598f1f93e253a39f5579",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -1531,6 +1531,30 @@
         "limiter_attack_ms:float",
         "limiter_release_ms:float",
         "limiter_lookahead_ms:float"
+      ]
+    },
+    "speaker_diarization": {
+      "label": "Speaker diarization",
+      "description": "Choose an audio or video file. Optionally label SRT or WebVTT cues and save one aligned WAV per speaker.",
+      "fields": [
+        "source:path",
+        "track:uint",
+        "subtitles:path",
+        "output:path",
+        "tracks_dir:path",
+        "report:path",
+        "speakers:text",
+        "speaker_count:uint",
+        "sensitivity:float",
+        "threshold_db:float",
+        "min_speech_ms:uint",
+        "gap_ms:uint",
+        "window_ms:uint",
+        "cluster_threshold:float",
+        "switch_penalty:float",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "overwrite:bool"
       ]
     },
     "spoken_language": {

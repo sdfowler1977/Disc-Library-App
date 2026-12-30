@@ -68,11 +68,21 @@ pub fn resample(input: &[f64], from: u32, to: u32) -> Vec<f64> {
     // downsampling kernel is scaled by the ratio and an upsampling kernel
     // keeps the full band. The limit of the kernel at zero distance is that
     // same scale, which is what keeps the passband flat.
+    let out_len = ((input.len() as f64) * ratio).round().max(1.0) as usize;
+    resample_range(input, from, to, 0..out_len)
+}
+
+/// Evaluate only the requested output clocks, with the same filter context
+/// on either side of each worker boundary as a single continuous pass.
+pub(crate) fn resample_range(input: &[f64], from: u32, to: u32, range: std::ops::Range<usize>) -> Vec<f64> {
+    if from == to {
+        return input[range].to_vec();
+    }
+    let ratio = f64::from(to) / f64::from(from);
     let cutoff = if ratio < 1.0 { ratio } else { 1.0 };
     let half = 16i64;
-    let out_len = ((input.len() as f64) * ratio).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for n in 0..out_len {
+    let mut out = Vec::with_capacity(range.len());
+    for n in range {
         let center = (n as f64 + 0.5) / ratio - 0.5;
         let start = (center - half as f64).ceil() as i64;
         let end = (center + half as f64).floor() as i64;
